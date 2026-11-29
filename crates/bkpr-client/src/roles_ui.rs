@@ -5,12 +5,50 @@ use bkpr_protocol::roles::{
     APPROVAL_TIMEOUT_MS, RoleApproval, RoleRequest, RoleRequestId, RoleResponse, WorkspaceRole,
 };
 use bkpr_protocol::{Operation, Payload, Size};
-use bkpr_tui_framework::{Rect, Role, Theme, UiSurface, safe_text};
+use bkpr_tui_framework::button::{Button, State as ButtonState};
+use bkpr_tui_framework::{Rect, Role, Theme, UiSurface, safe_text, scrollbar_thumb};
 use std::time::{Duration, Instant};
 
 pub(super) const ACTIVITY: &str = "roles:activity";
 pub(super) const SNAPSHOT: &str = "roles:snapshot";
 pub(super) const DECISION: &str = "roles:decision";
+
+const OBSERVATION_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(350),
+    Duration::from_secs(1),
+];
+
+#[derive(Default)]
+struct Retry {
+    failures: usize,
+    deadline: Option<Instant>,
+}
+
+impl Retry {
+    fn fail(&mut self, now: Instant) -> bool {
+        self.deadline = OBSERVATION_BACKOFF
+            .get(self.failures)
+            .map(|delay| now + *delay);
+        self.failures += 1;
+        self.deadline.is_none()
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.deadline.is_none_or(|deadline| deadline <= now)
+    }
+}
+
+fn roles_unsupported(error: &anyhow::Error) -> bool {
+    // This capability is required per request, not part of the handshake's baseline.
+    // Native admission returns its exact rejection text before dispatch; a lost
+    // receipt, a busy endpoint, or a different protocol rejection is not evidence.
+    let expected = format!(
+        "unsupported required native capabilities {:#x}",
+        bkpr_protocol::wire::CAP_WORKSPACE_ROLES
+    );
+    error.root_cause().to_string() == expected
+}
 
 pub(super) fn request(endpoint: &Endpoint, request: RoleRequest) -> Result<RoleResponse> {
     let mutation = matches!(
@@ -43,7 +81,9 @@ pub(super) struct State {
     reported: Option<bool>,
     sending_activity: Option<bool>,
     activity_pending: bool,
+    activity_retry: Retry,
     snapshot_pending: bool,
+    snapshot_retry: Retry,
     revision: u64,
     approvals: Vec<RoleApproval>,
     prompt_epoch: u64,
@@ -51,6 +91,12 @@ pub(super) struct State {
     surface_open: bool,
     presented: bool,
     pressed: Option<bool>,
+    scroll: usize,
+    painted_scroll: usize,
+    painted_geometry: Option<(u16, u16)>,
+    scroll_max: usize,
+    scroll_page: usize,
+    dismissed: Vec<(RoleRequestId, u64, Instant)>,
     deciding: Option<RoleRequestId>,
     spent: Vec<(RoleRequestId, Instant)>,
 }
@@ -64,17 +110,16 @@ impl State {
         self.eligible == Some(true)
     }
 
-    pub(super) fn observe(&mut self, eligible: bool, interaction: bool) {
+    fn observe(&mut self, eligible: bool) {
         if self.supported == Some(false) {
             return;
         }
         let changed = self.eligible != Some(eligible);
         if changed {
             self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
+            self.activity_retry = Retry::default();
+            self.snapshot_retry = Retry::default();
             self.snapshot_pending |= eligible;
-        }
-        if changed || eligible && interaction {
-            self.snapshot_pending |= eligible && self.approvals.is_empty();
             self.eligible = Some(eligible);
             self.activity_pending = true;
         }
@@ -84,7 +129,10 @@ impl State {
     }
 
     pub(super) fn next_activity(&mut self) -> Option<RoleRequest> {
-        if !self.activity_pending || self.sending_activity.is_some() {
+        if !self.activity_pending
+            || self.sending_activity.is_some()
+            || !self.activity_retry.ready(Instant::now())
+        {
             return None;
         }
         let eligible = self.eligible();
@@ -96,6 +144,7 @@ impl State {
     pub(super) fn complete_activity(&mut self, supported: bool) {
         self.supported = Some(supported);
         if supported {
+            self.activity_retry = Retry::default();
             if self.sending_activity == Some(true) && self.reported != Some(true) {
                 self.snapshot_pending = true;
             }
@@ -103,20 +152,48 @@ impl State {
         } else {
             self.sending_activity = None;
             self.activity_pending = false;
+            self.snapshot_pending = false;
             self.clear_prompt();
         }
     }
 
-    fn activity_failed(&mut self) {
-        self.sending_activity = None;
+    fn activity_failed(&mut self) -> bool {
+        let sent = self.sending_activity.take();
         self.reported = None;
+        self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
         self.clear_prompt();
+        if sent != self.eligible {
+            // A newer focus event supersedes this failed registration.
+            return false;
+        }
+        let exhausted = self.activity_retry.fail(Instant::now());
+        self.activity_pending = !exhausted;
+        exhausted
+    }
+
+    fn snapshot_failed(&mut self) -> bool {
+        let stamp = self.snapshot_epoch.take();
+        if stamp != Some(self.prompt_epoch) || self.snapshot_pending {
+            // A new eligibility/revision event already requested a fresh read.
+            return false;
+        }
+        let exhausted = self.snapshot_retry.fail(Instant::now());
+        self.snapshot_pending = !exhausted;
+        exhausted
     }
 
     fn clear_prompt(&mut self) {
         self.approvals.clear();
-        self.presented = false;
-        self.pressed = None;
+        self.reset_view();
+    }
+
+    fn reset_view(&mut self) {
+        self.scroll = 0;
+        self.painted_scroll = 0;
+        self.painted_geometry = None;
+        self.scroll_max = 0;
+        self.scroll_page = 0;
+        self.mark_presented(false);
     }
 
     pub(super) fn invalidate(&mut self, revision: u64) {
@@ -124,6 +201,11 @@ impl State {
             self.revision = revision;
             self.clear_prompt();
             self.snapshot_pending = true;
+            self.snapshot_retry = Retry::default();
+            if self.reported.is_none() && self.sending_activity.is_none() && self.eligible() {
+                self.activity_pending = true;
+                self.activity_retry = Retry::default();
+            }
         }
     }
 
@@ -136,12 +218,22 @@ impl State {
             && self.eligible()
     }
 
-    fn has_work(&self) -> bool {
-        self.activity_pending && self.sending_activity.is_none() || self.can_snapshot()
+    fn retry_deadline(&self) -> Option<Instant> {
+        [
+            (self.activity_pending && self.sending_activity.is_none())
+                .then_some(self.activity_retry.deadline)
+                .flatten(),
+            self.can_snapshot()
+                .then_some(self.snapshot_retry.deadline)
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub(super) fn next_snapshot(&mut self) -> Option<RoleRequest> {
-        if self.can_snapshot() {
+        if self.can_snapshot() && self.snapshot_retry.ready(Instant::now()) {
             self.snapshot_epoch = Some(self.prompt_epoch);
             self.snapshot_pending = false;
             Some(RoleRequest::Snapshot {})
@@ -162,17 +254,24 @@ impl State {
         self.revision = revision;
         let now = Instant::now();
         self.spent.retain(|(_, until)| *until > now);
-        approvals.retain(|approval| !self.spent.iter().any(|(id, _)| id == &approval.id));
+        self.dismissed.retain(|(_, _, until)| *until > now);
+        approvals.retain(|approval| {
+            !self.spent.iter().any(|(id, _)| id == &approval.id)
+                && !self.dismissed.iter().any(|(id, generation, _)| {
+                    id == &approval.id && *generation == approval.decision_generation
+                })
+        });
         approvals.sort_unstable_by(|a, b| {
             a.expires_at_ms
                 .cmp(&b.expires_at_ms)
                 .then_with(|| a.id.0.cmp(&b.id.0))
         });
         if self.approvals.first() != approvals.first() {
-            self.mark_presented(false);
+            self.reset_view();
         }
         self.approvals = approvals;
         self.snapshot_pending = false;
+        self.snapshot_retry = Retry::default();
     }
 
     pub(super) fn prompt(&self) -> Option<&RoleApproval> {
@@ -187,6 +286,54 @@ impl State {
         self.presented = present;
         if !present {
             self.pressed = None;
+        }
+    }
+
+    pub(super) fn view(&self) -> View {
+        View {
+            scroll: self.scroll,
+            geometry: self.painted_geometry,
+            pressed: self.pressed,
+        }
+    }
+
+    pub(super) fn present(&mut self, presentation: Presentation) {
+        if self.painted_geometry != presentation.geometry {
+            self.pressed = None;
+        }
+        self.painted_geometry = presentation.geometry;
+        self.painted_scroll = presentation.scroll;
+        self.scroll_max = presentation.scroll_max;
+        self.scroll_page = presentation.scroll_page;
+        self.scroll = presentation.scroll;
+        self.mark_presented(presentation.actionable);
+    }
+
+    pub(super) fn scroll(&mut self, delta: isize, page: bool) {
+        let steps = if page {
+            delta.saturating_mul(self.scroll_page as isize)
+        } else {
+            delta
+        };
+        let next = self.scroll.saturating_add_signed(steps).min(
+            self.scroll_max
+                .min(self.painted_scroll.saturating_add(self.scroll_page)),
+        );
+        if self.scroll != next {
+            self.scroll = next;
+            self.mark_presented(false);
+        }
+    }
+
+    pub(super) fn dismiss(&mut self) {
+        if let Some(prompt) = self.prompt() {
+            self.dismissed.push((
+                prompt.id.clone(),
+                prompt.decision_generation,
+                Instant::now() + Duration::from_millis(APPROVAL_TIMEOUT_MS),
+            ));
+            self.approvals.remove(0);
+            self.reset_view();
         }
     }
     pub(super) fn pointer(&mut self, hit: Option<bool>, release: bool) -> Option<bool> {
@@ -227,6 +374,7 @@ impl State {
         self.prompt_epoch = self.prompt_epoch.wrapping_add(1);
         self.clear_prompt();
         self.snapshot_pending = true;
+        self.snapshot_retry = Retry::default();
     }
 }
 
@@ -235,7 +383,7 @@ impl App {
         let eligible = !self.options.read_only
             && !self.backgrounded
             && physical_focus.unwrap_or(self.roles.eligible() || interaction);
-        self.roles.observe(eligible, interaction);
+        self.roles.observe(eligible);
     }
 
     pub(super) fn clipboard_prompt_open(&self) -> bool {
@@ -288,19 +436,28 @@ impl App {
         })
     }
 
+    pub(super) fn role_retry_deadline(&self) -> Option<Instant> {
+        if self.jobs.is_full() {
+            None
+        } else {
+            self.roles.retry_deadline()
+        }
+    }
+
     pub(super) fn schedule_roles(&mut self) {
-        if !self.roles.has_work() || self.jobs.is_full() {
+        if self.jobs.is_full() {
             return;
         }
         if let Some(request) = self.roles.next_snapshot() {
-            if let Err(error) = self.submit_role_job(SNAPSHOT, request) {
-                self.roles.snapshot_epoch = None;
+            if let Err(error) = self.submit_role_job(SNAPSHOT, request)
+                && self.roles.snapshot_failed()
+            {
                 self.report_failure("Couldn't load workspace role requests.", &error);
             }
         } else if let Some(request) = self.roles.next_activity()
             && let Err(error) = self.submit_role_job(ACTIVITY, request)
+            && self.roles.activity_failed()
         {
-            self.roles.activity_failed();
             self.report_failure("Couldn't register for workspace roles.", &error);
         }
     }
@@ -324,14 +481,18 @@ impl App {
                     self.roles.complete_activity(true);
                     self.chat.set_roles_enabled(true);
                 }
-                Err(error) => {
-                    self.roles.activity_failed();
-                    if self.roles.supported.is_none() {
-                        self.chat.set_roles_enabled(false);
-                    }
-                    self.report_failure("Couldn't register for workspace roles.", &error);
+                Err(error) if roles_unsupported(&error) => {
+                    self.roles.complete_activity(false);
+                    self.chat.set_roles_enabled(false);
                 }
-                _ => self.roles.activity_failed(),
+                result => {
+                    if self.roles.activity_failed() {
+                        let error = result
+                            .err()
+                            .unwrap_or_else(|| anyhow!("unexpected role activity receipt"));
+                        self.report_failure("Couldn't register for workspace roles.", &error);
+                    }
+                }
             },
             SNAPSHOT => match result {
                 Ok(RoleResponse::Snapshot {
@@ -341,13 +502,13 @@ impl App {
                 }) => {
                     self.roles.apply_snapshot(revision, approvals);
                 }
-                result => {
-                    self.roles.snapshot_epoch = None;
+                result if self.roles.snapshot_failed() => {
                     let error = result
                         .err()
                         .unwrap_or_else(|| anyhow!("unexpected role snapshot"));
                     self.report_failure("Couldn't load workspace role requests.", &error);
                 }
+                _ => {}
             },
             DECISION => {
                 self.roles.pressed = None;
@@ -389,14 +550,60 @@ pub(super) fn finish(completion: jobs::Completion<Background>) -> Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct View {
+    scroll: usize,
+    geometry: Option<(u16, u16)>,
+    pressed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Presentation {
+    geometry: Option<(u16, u16)>,
+    scroll: usize,
+    scroll_max: usize,
+    scroll_page: usize,
+    actionable: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Paint {
-    source: Option<(RoleApproval, Size, u64, bool)>,
+    source: Option<RoleApproval>,
+    question: String,
+    wrapped_width: u16,
+    lines: Vec<String>,
+    rendered: Option<(Size, u64, usize)>,
 }
 
 impl Paint {
     pub(super) fn clear(&mut self) {
-        self.source = None;
+        self.rendered = None;
+    }
+
+    fn wrap(&mut self, prompt: &RoleApproval, width: u16) {
+        if self.source.as_ref() == Some(prompt) {
+            if self.wrapped_width == width {
+                return;
+            }
+        } else {
+            self.question = question(prompt);
+            self.source = Some(prompt.clone());
+        }
+        self.wrapped_width = width;
+        self.lines.clear();
+        self.lines.extend(
+            textwrap::wrap(&self.question, usize::from(width.saturating_sub(1)).max(1))
+                .into_iter()
+                .map(std::borrow::Cow::into_owned),
+        );
+        self.clear();
+    }
+
+    pub(super) fn preferred_height(&mut self, prompt: &RoleApproval, width: u16) -> u16 {
+        self.wrap(prompt, width);
+        u16::try_from(self.lines.len().saturating_add(4))
+            .unwrap_or(u16::MAX)
+            .max(10)
     }
 
     pub(super) fn paint(
@@ -405,17 +612,84 @@ impl Paint {
         size: Size,
         theme: &Theme,
         prompt: &RoleApproval,
-    ) -> bool {
-        if let Some((previous, old_size, old_theme, complete)) = &self.source
-            && previous == prompt
-            && *old_size == size
-            && *old_theme == theme.revision()
-        {
-            return *complete;
+        view: View,
+        (pointer, mut place): (
+            Option<(u16, u16)>,
+            impl FnMut(&mut bkpr_protocol::Frame, Rect, ButtonState) -> bool,
+        ),
+    ) -> Presentation {
+        self.wrap(prompt, size.cols);
+        let geometry = Some((size.cols, size.rows));
+        let has_buttons = size.cols >= 10 && size.rows >= 2;
+        let page = size.rows - u16::from(has_buttons);
+        let scroll_max = self.lines.len().saturating_sub(usize::from(page));
+        let same_geometry = geometry == view.geometry;
+        let scroll = if same_geometry {
+            view.scroll.min(scroll_max)
+        } else {
+            0
+        };
+        let actionable = has_buttons && scroll == scroll_max;
+        let key = (size, theme.revision(), scroll);
+        if self.rendered != Some(key) {
+            let mut rows: Vec<_> = self.lines[scroll..]
+                .iter()
+                .take(usize::from(page))
+                .enumerate()
+                .map(|(y, text)| {
+                    (
+                        line(y as u16, size.cols.saturating_sub(1)),
+                        text.clone(),
+                        false,
+                    )
+                })
+                .collect();
+            if let Some(thumb) = scrollbar_thumb(page, self.lines.len(), usize::from(page), scroll)
+                && size.cols > 1
+            {
+                rows.extend((0..page).map(|y| {
+                    let rect = Rect {
+                        x: size.cols - 1,
+                        ..line(y, 1)
+                    };
+                    (
+                        rect,
+                        if thumb.contains(&y) { "┃" } else { "│" }.into(),
+                        false,
+                    )
+                }));
+            }
+            surface.paint(size, rows, None);
+            surface.apply_theme(theme, Role::Panel, &[]);
+            self.rendered = Some(key);
         }
-        let complete = paint(surface, size, theme, prompt);
-        self.source = Some((prompt.clone(), size, theme.revision(), complete));
-        complete
+        if has_buttons {
+            for (rect, label, choice) in buttons(size.cols, size.rows) {
+                let state = if actionable {
+                    ButtonState::at(rect, pointer, same_geometry && view.pressed == Some(choice))
+                } else {
+                    ButtonState::Disabled
+                };
+                let graphical = place(&mut surface.frame, rect, state);
+                Button::new(label).paint(
+                    &mut surface.frame,
+                    rect,
+                    theme.style(Role::Panel),
+                    state,
+                    graphical,
+                );
+                surface.frame.rows[usize::from(rect.y)].cells[usize::from(rect.x + 1)]
+                    .style
+                    .bold = true;
+            }
+        }
+        Presentation {
+            geometry,
+            scroll,
+            scroll_max,
+            scroll_page: usize::from(page),
+            actionable,
+        }
     }
 }
 
@@ -457,43 +731,6 @@ fn question(prompt: &RoleApproval) -> String {
     } else {
         format!("Make {requester} the {role} for {workspace}?")
     }
-}
-
-pub(super) fn preferred_height(prompt: &RoleApproval, width: u16) -> u16 {
-    (textwrap::wrap(&question(prompt), usize::from(width).max(1)).len() as u16 + 4).max(10)
-}
-
-fn paint(surface: &mut UiSurface, size: Size, theme: &Theme, prompt: &RoleApproval) -> bool {
-    let question = question(prompt);
-    let lines = textwrap::wrap(&question, usize::from(size.cols).max(1));
-    let complete = lines.len() + 1 < usize::from(size.rows) && size.cols >= 20;
-    surface.paint(
-        size,
-        lines
-            .into_iter()
-            .take(usize::from(size.rows))
-            .enumerate()
-            .map(|(y, text)| (line(y as u16, size.cols), text.into_owned(), false))
-            .collect(),
-        None,
-    );
-    surface.apply_theme(theme, Role::Panel, &[]);
-    if complete {
-        use bkpr_tui_framework::button::{Button, State};
-        for (rect, label, _) in buttons(size.cols, size.rows) {
-            Button::new(label).paint(
-                &mut surface.frame,
-                rect,
-                theme.style(Role::Panel),
-                State::Idle,
-                false,
-            );
-            let shortcut =
-                &mut surface.frame.rows[usize::from(rect.y)].cells[usize::from(rect.x + 1)];
-            shortcut.style.bold = true;
-        }
-    }
-    complete
 }
 
 fn line(y: u16, width: u16) -> Rect {
@@ -550,10 +787,61 @@ mod tests {
         }
     }
 
+    fn show_approval(app: &mut App) {
+        app.roles.observe(true);
+        app.roles.next_activity().unwrap();
+        app.roles.complete_activity(true);
+        app.roles.next_snapshot().unwrap();
+        app.roles.apply_snapshot(1, vec![prompt()]);
+        app.roles.mark_presented(true);
+    }
+
+    #[test]
+    fn dismissed_approval_keeps_its_held_keys_out_of_the_pane() {
+        use super::super::tests::{attach_fixture, fixture, key, size};
+        use bkpr_protocol::KeyAction;
+
+        let (mut app, capture) = fixture();
+        attach_fixture(&mut app);
+        show_approval(&mut app);
+        let mut escape = key("Escape");
+        let mut sink = std::io::sink();
+        app.key(escape.clone(), &mut sink, size(), &[]).unwrap();
+        assert!(app.role_prompt().is_none());
+        for action in [KeyAction::Repeat, KeyAction::Release] {
+            escape.action = action;
+            app.key(escape.clone(), &mut sink, size(), &[]).unwrap();
+        }
+        assert!(capture.try_recv().is_err());
+        app.key(key("Escape"), &mut sink, size(), &[]).unwrap();
+        assert!(capture.try_recv().is_ok());
+    }
+
+    #[test]
+    fn approval_blocks_new_paste_but_finishes_the_admitted_offer() {
+        use super::super::tests::{attach_fixture, fixture};
+
+        let listing = b"5522;type=read:status=OK:pw=cHc=;";
+        let done = b"5522;type=read:status=DONE:pw=cHc=;";
+        let (mut app, _) = fixture();
+        attach_fixture(&mut app);
+        app.paste_reply(listing).unwrap();
+        let origin = app.paste_target.clone().unwrap();
+        show_approval(&mut app);
+        app.paste_reply(b"5522;type=read:status=DATA:pw=cHc=:mime=Lg==;dGV4dC9wbGFpbg==")
+            .unwrap();
+        app.paste_reply(done).unwrap();
+        let transfer = app.consent.take().unwrap();
+        assert!(transfer.state.allowed);
+        assert_eq!((transfer.pane, transfer.view), origin);
+        app.paste_reply(listing).unwrap();
+        assert!(app.paste_target.is_none() && app.paste_offer.is_none());
+    }
+
     #[test]
     fn withdrawn_prompt_cannot_act_and_late_snapshot_cannot_restore_it() {
         let mut state = State::default();
-        state.observe(true, false);
+        state.observe(true);
         assert!(matches!(
             state.next_activity(),
             Some(RoleRequest::Activity { eligible: true })
@@ -588,7 +876,7 @@ mod tests {
     #[test]
     fn replacement_prompt_cannot_receive_an_old_button_release() {
         let mut state = State::default();
-        state.observe(true, false);
+        state.observe(true);
         state.next_activity().unwrap();
         state.complete_activity(true);
         state.next_snapshot().unwrap();
@@ -611,16 +899,152 @@ mod tests {
     #[test]
     fn focus_change_retires_a_snapshot_in_flight() {
         let mut state = State::default();
-        state.observe(true, true);
+        state.observe(true);
         state.next_activity().unwrap();
         state.complete_activity(true);
         state.next_snapshot().unwrap();
-        state.observe(false, false);
-        state.observe(true, true);
+        state.observe(false);
+        state.observe(true);
         state.apply_snapshot(1, vec![prompt()]);
         assert!(state.prompt().is_none());
         state.next_snapshot().unwrap();
         state.apply_snapshot(1, vec![prompt()]);
         assert!(state.prompt().is_some());
+    }
+
+    #[test]
+    fn only_native_admission_rejection_marks_workspace_roles_unsupported() {
+        let rejection = anyhow!(
+            "unsupported required native capabilities {:#x}",
+            bkpr_protocol::wire::CAP_WORKSPACE_ROLES
+        );
+        assert!(roles_unsupported(
+            &rejection.context("reading endpoint receipt")
+        ));
+        assert!(!roles_unsupported(&anyhow!("native response deadline")));
+        assert!(!roles_unsupported(&anyhow!(
+            "unsupported required native capabilities 0x20"
+        )));
+    }
+
+    #[test]
+    fn observation_retries_are_bounded_and_fresh_events_rearm_them() {
+        let mut state = State::default();
+        state.observe(true);
+        state.next_activity().unwrap();
+        assert!(!state.activity_failed());
+        assert!(state.supported.is_none());
+        assert!(state.retry_deadline().is_some());
+        state.activity_retry.deadline = Some(Instant::now());
+        state.next_activity().unwrap();
+        state.complete_activity(true);
+
+        for _ in OBSERVATION_BACKOFF {
+            state.next_snapshot().unwrap();
+            assert!(!state.snapshot_failed());
+            assert!(state.retry_deadline().is_some());
+            state.snapshot_retry.deadline = Some(Instant::now());
+        }
+        state.next_snapshot().unwrap();
+        assert!(state.snapshot_failed());
+        assert!(state.retry_deadline().is_none());
+        state.observe(true);
+        assert!(state.next_activity().is_none());
+        assert!(state.next_snapshot().is_none());
+        state.invalidate(1);
+        state.next_snapshot().unwrap();
+        state.apply_snapshot(1, vec![prompt()]);
+        assert!(state.prompt().is_some());
+    }
+
+    #[test]
+    fn long_question_scrolls_before_actions_are_enabled() {
+        let mut state = State::default();
+        state.observe(true);
+        state.next_activity().unwrap();
+        state.complete_activity(true);
+        state.next_snapshot().unwrap();
+        state.apply_snapshot(1, vec![prompt()]);
+        let size = Size {
+            cols: 12,
+            rows: 3,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut surface = UiSurface::new(size);
+        let mut paint = Paint::default();
+        let theme = Theme::default();
+        let button = buttons(size.cols, size.rows)[0].0;
+        let pointer = Some((button.x, button.y));
+        let mut states = Vec::new();
+        let mut render = |state: &mut State| {
+            let presentation = paint.paint(
+                &mut surface,
+                size,
+                &theme,
+                state.prompt().unwrap(),
+                state.view(),
+                (pointer, |_: &mut bkpr_protocol::Frame, _, state| {
+                    states.push(state);
+                    false
+                }),
+            );
+            state.present(presentation);
+        };
+        render(&mut state);
+        assert!(state.decision(true).is_none());
+        state.scroll(1, true);
+        state.scroll(1, true);
+        assert_eq!(state.view().scroll, state.scroll_page);
+        for _ in 0..state.scroll_max {
+            if state.scroll == state.scroll_max {
+                break;
+            }
+            render(&mut state);
+            assert!(state.decision(true).is_none());
+            state.scroll(1, true);
+        }
+        assert_eq!(state.scroll, state.scroll_max);
+        assert!(state.decision(true).is_none());
+        render(&mut state);
+        assert!(state.decision(true).is_some());
+        assert_eq!(state.pointer(Some(true), false), None);
+        render(&mut state);
+        assert_eq!(
+            &states[..2],
+            &[ButtonState::Disabled, ButtonState::Disabled]
+        );
+        assert_eq!(
+            &states[states.len() - 4..],
+            &[
+                ButtonState::Hover,
+                ButtonState::Idle,
+                ButtonState::Pressed,
+                ButtonState::Idle
+            ],
+        );
+    }
+
+    #[test]
+    fn dismissal_is_local_and_only_hides_the_exact_assignment() {
+        let mut state = State::default();
+        state.observe(true);
+        state.next_activity().unwrap();
+        state.complete_activity(true);
+        state.next_snapshot().unwrap();
+        let mut approval = prompt();
+        state.apply_snapshot(1, vec![approval.clone()]);
+        state.dismiss();
+        assert!(state.prompt().is_none());
+        assert!(state.next_snapshot().is_none());
+        state.invalidate(2);
+        state.next_snapshot().unwrap();
+        state.apply_snapshot(2, vec![approval.clone()]);
+        assert!(state.prompt().is_none());
+        state.invalidate(3);
+        state.next_snapshot().unwrap();
+        approval.decision_generation += 1;
+        state.apply_snapshot(3, vec![approval.clone()]);
+        assert_eq!(state.prompt(), Some(&approval));
     }
 }

@@ -558,6 +558,7 @@ struct App {
     selection_epoch: u64,
     responses: Vec<DeviceResponse>,
     held: HashMap<String, HeldKey>,
+    role_keys: std::collections::HashSet<String>,
     key_events_report_releases: bool,
     input: InputPump,
     input_failures: HashMap<String, [Option<updates::InputFailure>; 3]>,
@@ -1091,6 +1092,16 @@ impl App {
         if action == Action::ShowDiagnostics {
             return self.latest_diagnostic().is_some();
         }
+        if action == Action::Chat(crate::keyguide::ChatAction::Choose)
+            && matches!(
+                self.guide_context(),
+                crate::keyguide::Context::ChatAssignment
+                    | crate::keyguide::Context::ChatInvite
+                    | crate::keyguide::Context::ChatDropdown
+            )
+        {
+            return self.chat.picker_available(self.options.read_only) || self.chat.picker_open();
+        }
         if let Action::Chat(action) = action {
             return self.chat.supports(action, self.options.read_only);
         }
@@ -1327,7 +1338,21 @@ impl App {
         }
         .context();
         if context == Context::Application && self.chat.visible() {
-            self.chat.context()
+            if self.chat.picker_open() {
+                Context::ChatDropdown
+            } else if self.chat.slash_completing() {
+                Context::ChatSlash
+            } else if self.chat.picker_available(self.options.read_only) {
+                if self.chat.assignment_selected() {
+                    Context::ChatAssignment
+                } else if self.chat.context() == Context::Chat {
+                    Context::ChatInvite
+                } else {
+                    self.chat.context()
+                }
+            } else {
+                self.chat.context()
+            }
         } else {
             context
         }
@@ -3460,7 +3485,11 @@ impl App {
                 });
             }
             Ok(None) if !listing && self.paste_offer.is_some() => {
+                if self.paste_target.is_some() {
+                    return Ok(());
+                }
                 if self.options.read_only
+                    || self.consent_prompt_open()
                     || self.state.sidebar.active
                     || self.picker_open()
                     || self.sidebar_menu.is_some()
@@ -4132,6 +4161,14 @@ impl App {
         rects: &[(String, Rect)],
     ) -> Result<bool> {
         match event.action {
+            KeyAction::Repeat if self.role_keys.contains(&event.key) => return Ok(false),
+            KeyAction::Release if self.role_keys.remove(&event.key) => return Ok(false),
+            KeyAction::Press => {
+                self.role_keys.remove(&event.key);
+            }
+            _ => {}
+        }
+        match event.action {
             KeyAction::Release if self.state.suppressed.remove(&event.key) => {
                 self.search_release(&event.key);
                 return Ok(false);
@@ -4302,15 +4339,24 @@ impl App {
         }
         if self.role_prompt().is_some() {
             use crate::keyguide::{self, Action, Context};
-            if !self.held.contains_key(&event.key) {
-                self.state.suppressed.insert(event.key.clone());
-            } else {
+            if self.held.contains_key(&event.key) {
                 return Ok(false);
             }
-            match keyguide::lookup(Context::RoleConsent, &event) {
-                Some(Action::ApproveRole) => self.decide_role(true),
-                Some(Action::DenyRole) => self.decide_role(false),
-                _ => {}
+            if self.key_events_report_releases && event.action == KeyAction::Press {
+                self.role_keys.insert(event.key.clone());
+            }
+            use crate::keyguide::{HistoryAction, Navigation};
+            if event.action == KeyAction::Press {
+                match keyguide::lookup(Context::RoleConsent, &event) {
+                    Some(Action::Cancel) => self.roles.dismiss(),
+                    Some(Action::Navigate(Navigation::Previous)) => self.roles.scroll(-1, false),
+                    Some(Action::Navigate(Navigation::Next)) => self.roles.scroll(1, false),
+                    Some(Action::History(HistoryAction::PageUp)) => self.roles.scroll(-1, true),
+                    Some(Action::History(HistoryAction::PageDown)) => self.roles.scroll(1, true),
+                    Some(Action::ApproveRole) => self.decide_role(true),
+                    Some(Action::DenyRole) => self.decide_role(false),
+                    _ => {}
+                }
             }
             return Ok(false);
         }
@@ -4716,9 +4762,11 @@ impl App {
             (event_button, action)
         });
         let point = (mouse.x, mouse.y);
+        let scene_target = hits.hit_test(mouse.x, mouse.y);
+        let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
-            && match hits.hit_test(mouse.x, mouse.y) {
-                Some("ui:chat") => true,
+            && match scene_target {
+                Some("ui:chat" | "ui:chat-picker") => true,
                 Some("ui:resize:edges") => self.chat.divider(point).is_some(),
                 _ => false,
             };
@@ -4729,7 +4777,7 @@ impl App {
             if !wheel {
                 self.last_button = button;
                 let release = action == MouseAction::Release && event_button == MouseButton::Left;
-                if release || action == MouseAction::Motion {
+                if release || action == MouseAction::Motion && button == MouseButton::Left {
                     self.chat.update_divider_drag(point, release);
                 }
                 if release {
@@ -4951,6 +4999,22 @@ impl App {
             let route = self
                 .overlays
                 .route_pointer(mouse.x, mouse.y, phase, event_button);
+            if self.role_prompt().is_some()
+                && matches!(
+                    route,
+                    PointerRoute::Target {
+                        id: "ui:modal",
+                        content: true
+                    }
+                )
+            {
+                self.button_pointer = Some(("ui:modal", point));
+                match event_button {
+                    MouseButton::WheelUp => self.roles.scroll(-3, false),
+                    MouseButton::WheelDown => self.roles.scroll(3, false),
+                    _ => {}
+                }
+            }
             if self.role_prompt().is_some()
                 && event_button == MouseButton::Left
                 && matches!(action, MouseAction::Press | MouseAction::Release)
@@ -5350,6 +5414,7 @@ impl App {
                     return Ok(());
                 }
                 if pick_image
+                    && !picker_target
                     && let Some((area, frame)) = self.chat.image_surface()
                     && let Some(image) = image_at(area, frame)
                 {
@@ -5358,6 +5423,7 @@ impl App {
                 }
                 if event_button == MouseButton::Left
                     && action == MouseAction::Press
+                    && !picker_target
                     && !self.options.read_only
                     && self.chat.begin_divider_drag(point)
                 {
@@ -5366,6 +5432,7 @@ impl App {
                 }
                 if event_button == MouseButton::Left
                     && action == MouseAction::Press
+                    && !picker_target
                     && self.history_selection_owner()
                     && self
                         .chat
@@ -5760,6 +5827,7 @@ impl App {
             selection_epoch: 0,
             responses: Vec::new(),
             held: HashMap::new(),
+            role_keys: Default::default(),
             key_events_report_releases: false,
             input,
             input_failures: HashMap::new(),
@@ -6275,7 +6343,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         size,
                         size.cols.saturating_sub(4).clamp(1, 82),
                         size.rows.min(app.role_prompt().map_or(6, |prompt| {
-                            roles_ui::preferred_height(
+                            role_paint.preferred_height(
                                 prompt,
                                 size.cols.saturating_sub(4).clamp(1, 82).saturating_sub(2),
                             )
@@ -6294,7 +6362,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let mut form_region = None;
             let mut modal_graphical = false;
             let mut channel_choice_rect = None;
-            let mut role_presented = false;
+            let mut role_presented = None;
             if let Some((outer, _)) = placement
                 && let Some(layout) = &picker_cards
             {
@@ -6397,7 +6465,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     (id == "ui:modal" && inner.contains(x, y)).then(|| (x - inner.x, y - inner.y))
                 });
                 if let Some(prompt) = app.role_prompt() {
-                    role_presented = role_paint.paint(&mut popup_surface, local, &theme, prompt);
+                    role_presented = Some(role_paint.paint(
+                        &mut popup_surface,
+                        local,
+                        &theme,
+                        prompt,
+                        app.roles.view(),
+                        (pointer, graphics.button_painter(true)),
+                    ));
                 } else if consent_open {
                     popup_surface.paint(
                         local,
@@ -6675,7 +6750,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 image_surface.frame.images.clear();
                 image_surface.frame.placements.clear();
             }
-            let guide_rect = app.guide_geometry(size);
+            let guide_rect = app.guide_geometry(size).filter(|guide| {
+                !role_open
+                    || placement.is_none_or(|(modal, _)| {
+                        guide.x + guide.width <= modal.x
+                            || modal.x + modal.width <= guide.x
+                            || guide.y + guide.height <= modal.y
+                            || modal.y + modal.height <= guide.y
+                    })
+            });
             let mut guide_draw_rect = None;
             if let Some(rect) = guide_rect {
                 graphics.retain_decoration_sources(&mut guide_effects);
@@ -6829,55 +6912,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             });
             let searching = search_query.is_some();
             app.theme_search(&mut search_surface, &theme, search_query);
-            let feedback_regions = if app.sidebar_resize_blocked() {
-                Vec::new()
-            } else if app.sidebar_resize_hover
-                || matches!(
-                    app.pointer_capture,
-                    Some(PointerCapture::SidebarResize { .. })
-                )
-            {
-                let sidebar = app.screen_geometry(size).0;
-                vec![Rect {
-                    x: sidebar.width,
-                    y: 0,
-                    width: u16::from(sidebar.width > 0),
-                    height: size.rows,
-                }]
-            } else {
-                app.resize_feedback(size)
-            };
-            let mut feedback_style = theme.style(Role::Base).clone();
-            feedback_style.foreground_source = ColorSource::Palette(6);
-            feedback_style.foreground = ui_colors
-                .palette
-                .get(&6)
-                .copied()
-                .unwrap_or(feedback_style.foreground);
-            if ui_colors.truecolor {
-                feedback_style.foreground_source = ColorSource::Rgb(feedback_style.foreground);
-            }
-            let feedback_resized = resize_feedback_surface.frame.size != size;
-            if feedback_resized {
-                resize_feedback_surface = UiSurface::new(size);
-            }
-            if feedback_resized
-                || feedback_regions != resize_feedback_regions
-                || resize_feedback_style.as_ref() != Some(&feedback_style)
-            {
-                resize_feedback_surface.frame.foreground = chrome_surface.frame.foreground;
-                resize_feedback_surface.frame.background = chrome_surface.frame.background;
-                resize_feedback_surface.frame.palette.clear();
-                // Only current strips are projected; every cell in them is
-                // rewritten, so stale cells outside those clips stay invisible.
-                window::paint_edge_feedback(
-                    &mut resize_feedback_surface.frame,
-                    &feedback_regions,
-                    &feedback_style,
-                );
-                resize_feedback_regions = feedback_regions;
-                resize_feedback_style = Some(feedback_style);
-            }
             let sidebar_active = tree.active;
             drop(tree);
             let mut toasts = shared_toasts.lock().unwrap();
@@ -7016,6 +7050,55 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     terminal.register_prepared_transports(&transports);
                 }
                 app.schedule_chat();
+            }
+            let feedback_regions = if app.sidebar_resize_blocked() {
+                Vec::new()
+            } else if app.sidebar_resize_hover
+                || matches!(
+                    app.pointer_capture,
+                    Some(PointerCapture::SidebarResize { .. })
+                )
+            {
+                let sidebar = app.screen_geometry(size).0;
+                vec![Rect {
+                    x: sidebar.width,
+                    y: 0,
+                    width: u16::from(sidebar.width > 0),
+                    height: size.rows,
+                }]
+            } else {
+                app.resize_feedback(size)
+            };
+            let mut feedback_style = theme.style(Role::Base).clone();
+            feedback_style.foreground_source = ColorSource::Palette(6);
+            feedback_style.foreground = ui_colors
+                .palette
+                .get(&6)
+                .copied()
+                .unwrap_or(feedback_style.foreground);
+            if ui_colors.truecolor {
+                feedback_style.foreground_source = ColorSource::Rgb(feedback_style.foreground);
+            }
+            let feedback_resized = resize_feedback_surface.frame.size != size;
+            if feedback_resized {
+                resize_feedback_surface = UiSurface::new(size);
+            }
+            if feedback_resized
+                || feedback_regions != resize_feedback_regions
+                || resize_feedback_style.as_ref() != Some(&feedback_style)
+            {
+                resize_feedback_surface.frame.foreground = chrome_surface.frame.foreground;
+                resize_feedback_surface.frame.background = chrome_surface.frame.background;
+                resize_feedback_surface.frame.palette.clear();
+                // Only current strips are projected; every cell in them is
+                // rewritten, so stale cells outside those clips stay invisible.
+                window::paint_edge_feedback(
+                    &mut resize_feedback_surface.frame,
+                    &feedback_regions,
+                    &feedback_style,
+                );
+                resize_feedback_regions = feedback_regions;
+                resize_feedback_style = Some(feedback_style);
             }
             app.history_clipboard(&mut out)?;
             fds.clear();
@@ -7297,6 +7380,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         content: SurfaceContent::Graphics,
                         rect,
                         frame: &chat_button_effects,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: faint_background,
+                    });
+                }
+                if chat_rect.is_some()
+                    && let Some((rect, frame)) = app.chat.picker_surface()
+                {
+                    surfaces.push(Surface {
+                        palette: None,
+                        id: "ui:chat-picker",
+                        content: SurfaceContent::All,
+                        rect,
+                        frame,
                         selection: &[],
                         search: &[],
                         focused: false,
@@ -7783,7 +7881,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         app.schedule_chat();
                     }
                 }
-                app.roles.mark_presented(role_presented);
+                if let Some(presentation) = role_presented {
+                    app.roles.present(presentation);
+                } else {
+                    app.roles.mark_presented(false);
+                }
                 let ready = unsafe {
                     libc::poll(
                         fds.as_mut_ptr(),
@@ -8317,6 +8419,7 @@ pub(super) mod tests {
                 selection_epoch: 0,
                 responses: Vec::new(),
                 held: HashMap::new(),
+                role_keys: Default::default(),
                 key_events_report_releases: true,
                 input,
                 input_failures: HashMap::new(),

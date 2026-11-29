@@ -1415,21 +1415,24 @@ the divider beside the thread or between Channels and Members to resize.
 When the terminal is too small for the Members pane, use Alt-u and press Esc
 to return to the thread without changing the draft. Read-only attachments
 can browse members.
-In an ordinary explicit-membership channel, use **Invite member** to select a
-live workspace agent who isn't already a member. The invite adds only that
-agent; it does not replace the member list or change the membership mode.
+In an ordinary explicit-membership channel, use **Invite member** (Alt-i)
+to open a dropdown of live workspace agents who aren't already members.
+Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
+and Esc closes. An invite adds only that agent without changing membership
+mode. Endpoints without live roster support don't offer this control.
 
 In a writable channel, type `/role coordinator @`, select an agent from the
-mention picker, then press Enter again to grant or replace Coordinator. Use
-`/role coordinator none` to clear it. Typing or pasting a name alone does not
-select that launch. These commands are not chat posts and don't open a consent
-dialog.
+workspace candidate picker, then press Enter again to grant or replace
+Coordinator. Use `/role coordinator none` to clear it. Typing or pasting a name
+alone does not select that launch, and the `@coordinator` alias isn't a target.
+These commands are not chat posts and don't open a consent dialog.
 
 When an agent requests Coordinator, its owning session routes the consent
 dialog to an eligible attachment. The dialog shows the requester, workspace
 and the holder who would be replaced. Press `y` to approve or `n` to deny.
-The dialog closes if the request is withdrawn. Read-only attachments don't
-receive role prompts.
+Scroll a clipped question with the wheel, arrows, or Page Up/Down. Esc
+dismisses the dialog without deciding the request. A withdrawn request
+closes its dialog. Read-only attachments don't receive role prompts.
 
 The current `#coordinator` thread is private to the user and the holder.
 Previous tenures are read-only archives visible to the user. A historical

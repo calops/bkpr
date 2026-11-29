@@ -469,6 +469,9 @@ impl App {
             return Vec::new();
         }
         if self.chat.visible() {
+            if let Some(rect) = self.chat.captured_divider() {
+                return vec![rect];
+            }
             return self
                 .resizing
                 .chat_hover

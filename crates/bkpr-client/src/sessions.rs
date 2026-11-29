@@ -1736,11 +1736,17 @@ impl Coordinator {
             .filter_map(|session| session.next_attempt)
             .chain(self.spinner.next_deadline())
             .chain(self.desktop.deadline())
+            .chain(
+                self.sessions
+                    .iter()
+                    .filter_map(|session| session.app.as_ref()?.role_retry_deadline()),
+            )
             .fold(timeout, |timeout, deadline| {
                 timeout.min(
                     deadline
                         .saturating_duration_since(now)
-                        .as_millis()
+                        .as_nanos()
+                        .div_ceil(1_000_000)
                         .min(i32::MAX as u128) as i32,
                 )
             })

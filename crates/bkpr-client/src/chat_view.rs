@@ -1,12 +1,14 @@
 use super::super::roles_ui;
-use super::{Active, Anchor, Chat, Draft, Send, chat_images};
+use super::{Active, Anchor, Chat, Draft, Picker, Roster, Send, chat_images};
 use bkpr_protocol::{
     ColorSource, Cursor, CursorShape, Frame, SelectionSpan, Size, Style, channels::*,
 };
 use bkpr_tui_framework::{
     Rect, Role, Theme, UiSurface,
     button::{Button, State as ButtonState},
-    clear, graphics_frame, markdown, safe_text, text, text_width, window,
+    clear,
+    dropdown::{Dropdown, Layout as DropdownLayout},
+    graphics_frame, markdown, safe_text, text, text_width, window,
 };
 use std::{
     borrow::Cow,
@@ -149,7 +151,8 @@ pub(super) enum Hit {
     Divider(bkpr_protocol::Axis),
     Invite,
     Assign,
-    AssignAgent(usize),
+    PickerBody,
+    PickerOption(usize),
 }
 
 impl Paint {
@@ -158,16 +161,15 @@ impl Paint {
     }
 }
 
-const CHANNEL_BUTTONS: [(Hit, &str); 5] = [
+const CHANNEL_BUTTONS: [(Hit, &str); 4] = [
     (Hit::Create, "\u{f0415} New channel"),
     (Hit::Manage, "\u{f0493} Settings"),
     (Hit::Members, "Members"),
     (Hit::MemberBack, MEMBER_BACK),
-    (Hit::Invite, "Invite member"),
 ];
 
 const MEMBER_BACK: &str = "Back";
-fn assignment_label(entry: &bkpr_protocol::channels::ChannelRosterEntry) -> String {
+pub(super) fn assignment_label(entry: &ChannelRosterEntry) -> String {
     let binding = entry.binding.as_ref().expect("eligible assignment choice");
     let suffix: String = binding.launch_id.chars().take(8).collect();
     format!(
@@ -186,7 +188,8 @@ fn is_channel_button(hit: Hit) -> bool {
             | Hit::MemberBack
             | Hit::Invite
             | Hit::Assign
-            | Hit::AssignAgent(_)
+            | Hit::PickerBody
+            | Hit::PickerOption(_)
     )
 }
 
@@ -273,8 +276,10 @@ pub(super) struct Paint {
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
     painted_buttons: [Option<(ButtonState, bool)>; CHANNEL_BUTTONS.len()],
-    assignment_menu: Option<bkpr_tui_framework::dropdown::Layout>,
-    assignment_face: Option<(ButtonState, bool, bool)>,
+    picker_menu: Option<DropdownLayout>,
+    picker_popup: UiSurface,
+    picker_face: Option<(ButtonState, bool)>,
+    picker_feedback: Option<(bool, Option<usize>)>,
     hovered_channel: Option<ChannelId>,
     row_highlights: [Option<Rect>; 2],
     inlays: Vec<(Rect, Rect, Option<u8>)>,
@@ -283,6 +288,7 @@ pub(super) struct Paint {
     images: Frame,
     history: Rect,
     completion_capacity: usize,
+    mention_visible: bool,
     member_page_rows: usize,
     members_max_scroll: usize,
     composer_width: u16,
@@ -359,8 +365,10 @@ impl Default for Paint {
             button_pointer: None,
             button_press: None,
             painted_buttons: [None; CHANNEL_BUTTONS.len()],
-            assignment_menu: None,
-            assignment_face: None,
+            picker_menu: None,
+            picker_popup: UiSurface::new(initial),
+            picker_face: None,
+            picker_feedback: None,
             hovered_channel: None,
             row_highlights: [None; 2],
             inlays: Vec::with_capacity(2),
@@ -369,6 +377,7 @@ impl Default for Paint {
             images: graphics_frame(initial),
             history: Rect::default(),
             completion_capacity: 0,
+            mention_visible: false,
             member_page_rows: 0,
             members_max_scroll: 0,
             composer_width: 1,
@@ -402,6 +411,9 @@ impl Paint {
         self.ranges.clear();
         self.rows.clear();
         self.completion_capacity = 0;
+        self.member_page_rows = 0;
+        self.mention_visible = false;
+        self.picker_menu = None;
         self.clear_selection();
         self.key = None;
     }
@@ -414,9 +426,28 @@ impl Paint {
             .map(|(_, hit)| *hit)
     }
 
+    pub(super) fn has_hit(&self, target: Hit) -> bool {
+        self.hits.iter().any(|(_, hit)| *hit == target)
+    }
+
+    pub(super) fn mention_visible(&self) -> bool {
+        self.mention_visible
+    }
+
+    pub(super) fn picker_page(&self) -> isize {
+        self.picker_menu
+            .map_or(0, |menu| menu.bounds().height as isize)
+    }
+
     pub(super) fn divider(&self, point: (u16, u16)) -> Option<(Rect, bkpr_protocol::Axis)> {
         let x = point.0.checked_sub(self.outer.x)?;
         let y = point.1.checked_sub(self.outer.y)?;
+        if self
+            .picker_menu
+            .is_some_and(|menu| menu.outer().contains(x, y))
+        {
+            return None;
+        }
         self.hits.iter().rev().find_map(|(rect, hit)| match hit {
             Hit::Divider(axis) if rect.contains(x, y) => Some((
                 Rect {
@@ -479,6 +510,7 @@ impl Paint {
         self.outer = key.outer;
         self.history = Rect::default();
         self.completion_capacity = 0;
+        self.mention_visible = false;
         self.member_page_rows = 0;
         self.members_max_scroll = 0;
         self.composer_width = 1;
@@ -488,8 +520,9 @@ impl Paint {
         self.rendered.clear();
         self.hits.clear();
         self.painted_buttons = [None; CHANNEL_BUTTONS.len()];
-        self.assignment_menu = None;
-        self.assignment_face = None;
+        self.picker_menu = None;
+        self.picker_face = None;
+        self.picker_feedback = None;
         self.row_highlights = [None; 2];
         self.inlays.clear();
         self.inlay_mask = None;
@@ -683,6 +716,29 @@ impl HistoryRow {
 }
 
 impl Chat {
+    pub(in crate::app) fn captured_divider(&self) -> Option<Rect> {
+        let axis = self.divider_drag?;
+        self.paint.hits.iter().find_map(|&(rect, hit)| {
+            (hit == Hit::Divider(axis)).then_some(Rect {
+                x: self.paint.outer.x + rect.x,
+                y: self.paint.outer.y + rect.y,
+                ..rect
+            })
+        })
+    }
+
+    pub(in crate::app) fn picker_surface(&self) -> Option<(Rect, &Frame)> {
+        let rect = self.paint.picker_menu?.outer();
+        Some((
+            Rect {
+                x: self.paint.outer.x + rect.x,
+                y: self.paint.outer.y + rect.y,
+                ..rect
+            },
+            &self.paint.picker_popup.frame,
+        ))
+    }
+
     pub(in crate::app) fn inlays(&self) -> &[(Rect, Rect, Option<u8>)] {
         &self.paint.inlays
     }
@@ -764,16 +820,21 @@ impl Chat {
         self.paint.button_press.is_some()
     }
 
-    pub(super) fn has_assignment_hit(&self, target: Hit) -> bool {
-        self.paint.key.is_some() && self.paint.hits.iter().any(|(_, hit)| *hit == target)
+    pub(super) fn invalidate_picker_hits(&mut self) {
+        self.paint
+            .hits
+            .retain(|(_, hit)| !matches!(hit, Hit::PickerOption(_) | Hit::PickerBody));
+        self.paint.picker_menu = None;
+        self.paint.button_press = None;
     }
 
     pub(super) fn invalidate_roster_hits(&mut self) {
         self.paint
             .hits
-            .retain(|(_, hit)| !matches!(hit, Hit::Mention(_) | Hit::AssignAgent(_)));
+            .retain(|(_, hit)| !matches!(hit, Hit::Mention(_)));
         self.paint.button_press = None;
         self.paint.completion_capacity = 0;
+        self.invalidate_picker_hits();
     }
 
     pub(in crate::app) fn release_button(&mut self, read_only: bool) -> super::Effect {
@@ -783,12 +844,8 @@ impl Chat {
             .button_pointer
             .and_then(|point| self.paint.button_at(point));
         if let Some((_, hit)) = pressed.filter(|pressed| Some(*pressed) == current) {
-            if let Hit::AssignAgent(index) = hit {
-                return if read_only {
-                    super::Effect::None
-                } else {
-                    self.assign_at(index)
-                };
+            if let Hit::PickerOption(index) = hit {
+                return self.choose_picker(index, read_only);
             }
             self.activate_button(hit, read_only);
         }
@@ -835,61 +892,96 @@ impl Chat {
                 paint.painted_buttons[index] = presentation;
             }
         }
-        if let Some(&(trigger, _)) = paint.hits.iter().find(|(_, hit)| *hit == Hit::Assign) {
-            let open = self.assign_cursor.is_some();
+        let trigger = paint.hits.iter().find_map(|&(rect, hit)| match hit {
+            Hit::Assign => Some((rect, Picker::Assign)),
+            Hit::Invite => Some((rect, Picker::Invite)),
+            _ => None,
+        });
+        if let Some((trigger, picker)) = trigger
+            && let Some(PaintKey {
+                backgrounds: [background, ..],
+                ..
+            }) = paint.key
+        {
+            let open = self.picker.is_some_and(|(open, _)| open == picker);
             let state = ButtonState::at(
                 trigger,
                 paint.button_pointer,
-                open || paint.button_press == Some((trigger, Hit::Assign)),
+                open || paint.button_press == Some((trigger, picker.hit())),
             );
             let graphical = place(effects, trigger, state, FormControlFace::Neutral);
-            let rim = paint.assignment_menu.is_some_and(|layout| {
-                layout.outer() != layout.bounds()
-                    && graphics.decorate_window_in_clipped(
-                        effects,
-                        layout.outer(),
-                        true,
-                        4096,
-                        &[layout.bounds()],
-                    )
-            });
-            if paint.assignment_face != Some((state, graphical, rim)) {
-                use bkpr_tui_framework::dropdown::Dropdown;
-                let background = paint.key.expect("painted assignment").backgrounds[0];
-                let (_, text, _) = Dropdown::new(&[(0, "Assign coordinator")])
+            if paint.picker_face != Some((state, graphical)) {
+                let (_, text, _) = Dropdown::new(&[(0, picker.label())])
                     .trigger_with_face(trigger, 0, open, graphical);
                 paint.card_line(theme, trigger, &text, Role::Accent, false, background);
-                if let Some(layout) = paint.assignment_menu {
-                    let active = self.active.as_ref().expect("assignment roster");
-                    let labels: Vec<_> = active
-                        .roster
-                        .iter()
-                        .filter(|entry| entry.binding.is_some())
-                        .map(assignment_label)
-                        .collect();
-                    let choices: Vec<_> = labels
-                        .iter()
-                        .enumerate()
-                        .map(|(i, label)| (i, label.as_str()))
-                        .collect();
-                    let mut popup = UiSurface::new(layout.outer().size(paint.surface.frame.size));
-                    Dropdown::new(&choices).paint_popup(
-                        &mut popup,
+                paint.picker_face = Some((state, graphical));
+            }
+        }
+        if let Some(layout) = paint.picker_menu
+            && let Some((picker, cursor)) = self.picker
+        {
+            let active = self.active.as_ref().expect("picker roster");
+            let hover = paint
+                .button_pointer
+                .and_then(|point| match paint.hit(point.0, point.1) {
+                    Some(Hit::PickerOption(index)) => Some(index),
+                    _ => None,
+                });
+            let outer = layout.outer();
+            let size = outer.size(paint.surface.frame.size);
+            let popup = &mut paint.picker_popup;
+            if popup.frame.size != size {
+                popup.paint(size, Vec::new(), None);
+            }
+            popup.frame.images.clear();
+            popup.frame.placements.clear();
+            let body = layout.bounds();
+            let rim = outer != body
+                && graphics.decorate_window_in_clipped(
+                    &mut popup.frame,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        ..outer
+                    },
+                    true,
+                    4096,
+                    &[Rect {
+                        x: body.x - outer.x,
+                        y: body.y - outer.y,
+                        ..body
+                    }],
+                );
+            if paint.picker_feedback != Some((rim, hover)) {
+                if let Some(choices) = picker
+                    .choices(active, &self.candidates)
+                    .filter(|choices| !choices.is_empty())
+                {
+                    Dropdown::new(choices).paint_popup(
+                        popup,
                         layout,
                         usize::MAX,
-                        (self.assign_cursor.unwrap_or_default(), None),
+                        (cursor, hover),
                         theme,
                         rim,
                     );
-                    let area = layout.outer();
-                    for (y, row) in popup.frame.rows.iter().enumerate() {
-                        let x = usize::from(area.x);
-                        paint.surface.frame.rows[usize::from(area.y) + y].cells
-                            [x..x + usize::from(area.width)]
-                            .clone_from_slice(&row.cells[..usize::from(area.width)]);
-                    }
+                } else {
+                    let label = picker_status_label(picker, active, &self.candidates);
+                    let selected = if picker.failed(active, &self.candidates) {
+                        0
+                    } else {
+                        usize::MAX
+                    };
+                    Dropdown::new(&[(0, label)]).paint_popup(
+                        popup,
+                        layout,
+                        usize::MAX,
+                        (selected, hover),
+                        theme,
+                        rim,
+                    );
                 }
-                paint.assignment_face = Some((state, graphical, rim));
+                paint.picker_feedback = Some((rim, hover));
             }
         }
     }
@@ -1133,11 +1225,72 @@ impl Chat {
         let old_history = self.paint.history;
         self.paint.begin(key, theme);
         self.paint_contents(screen, key, theme, composer_text);
+        self.mount_picker(theme, backgrounds[0]);
         if geometry_changed
             || self.paint.history != old_history
             || self.paint.rows != self.paint.previous_rows
         {
             self.paint.clear_selection();
+        }
+    }
+
+    fn mount_picker(&mut self, theme: &Theme, background: ColorSource) {
+        let paint = &mut self.paint;
+        let Some((trigger, picker)) = paint.hits.iter().find_map(|&(rect, hit)| match hit {
+            Hit::Assign => Some((rect, Picker::Assign)),
+            Hit::Invite => Some((rect, Picker::Invite)),
+            _ => None,
+        }) else {
+            self.picker = None;
+            return;
+        };
+        let open = self.picker.filter(|(open, _)| *open == picker);
+        let (_, label, _) = Dropdown::new(&[(0, picker.label())]).trigger_with_face(
+            trigger,
+            0,
+            open.is_some(),
+            false,
+        );
+        paint.card_line(theme, trigger, &label, Role::Accent, false, background);
+        let Some((_, index)) = open else { return };
+        let active = self.active.as_ref().expect("picker owner");
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            width: paint.outer.width,
+            height: paint.outer.height,
+        };
+        let choices = picker
+            .choices(active, &self.candidates)
+            .filter(|choices| !choices.is_empty());
+        let anchor = Rect {
+            width: trigger
+                .width
+                .max(self.candidates.label_width)
+                .min(viewport.width),
+            ..trigger
+        };
+        let anchor = Rect {
+            x: anchor.x.min(viewport.width - anchor.width),
+            ..anchor
+        };
+        let layout = if let Some(choices) = choices {
+            Dropdown::new(choices).layout(anchor, viewport, index)
+        } else {
+            Dropdown::new(&[(0, "")]).layout(trigger, viewport, 0)
+        };
+        if let Some(layout) = layout {
+            paint.picker_menu = Some(layout);
+            paint.target(layout.outer(), Hit::PickerBody);
+            let count = choices.map_or(
+                usize::from(picker.failed(active, &self.candidates)),
+                |choices| choices.len(),
+            );
+            for index in layout.indices().take_while(|&index| index < count) {
+                if let Some(rect) = layout.row(index) {
+                    paint.target(rect, Hit::PickerOption(index));
+                }
+            }
         }
     }
 
@@ -1160,6 +1313,8 @@ impl Chat {
         self.images.start_frame();
         self.images_wanted.clear();
         let assignment_pending = self.assignment_pending();
+        let invite_available = self.can_picker(Picker::Invite, read_only);
+        let assign_available = self.can_picker(Picker::Assign, read_only);
         let paint = &mut self.paint;
         if let Some(active) = &mut self.active {
             active.history.visible_through = 0;
@@ -1186,11 +1341,7 @@ impl Chat {
                 paint,
                 theme,
                 full,
-                (
-                    list_background,
-                    true,
-                    !read_only && invite_available(summary),
-                ),
+                (list_background, true, invite_available),
                 &title,
                 active,
                 offset,
@@ -1247,11 +1398,7 @@ impl Chat {
                 paint,
                 theme,
                 rail,
-                (
-                    list_background,
-                    false,
-                    !read_only && invite_available(channel),
-                ),
+                (list_background, false, invite_available),
                 &title,
                 active,
                 &mut self.rail_members_scroll,
@@ -1434,60 +1581,10 @@ impl Chat {
                     false,
                     list_background,
                 );
-                if !read_only
-                    && !pending
-                    && self.roles_enabled == Some(true)
-                    && y + 1 < thread.y + thread.height
-                {
-                    use bkpr_tui_framework::dropdown::Dropdown;
+                if assign_available && y + 1 < thread.y + thread.height {
                     let width = 30.min(thread.width);
                     let trigger = row(thread.x + (thread.width - width) / 2, y + 1, width);
-                    let label = [(0, "Assign coordinator")];
-                    let (_, text, _) = Dropdown::new(&label).trigger_with_face(
-                        trigger,
-                        0,
-                        self.assign_cursor.is_some(),
-                        false,
-                    );
-                    paint.card_line(theme, trigger, &text, Role::Accent, false, list_background);
                     paint.target(trigger, Hit::Assign);
-                    if let Some(index) = self.assign_cursor {
-                        let active = self.active.as_ref().unwrap();
-                        let labels: Vec<_> = active
-                            .roster
-                            .iter()
-                            .filter(|entry| entry.binding.is_some())
-                            .map(assignment_label)
-                            .collect();
-                        let choices: Vec<_> = labels
-                            .iter()
-                            .enumerate()
-                            .map(|(i, label)| (i, label.as_str()))
-                            .collect();
-                        let menu = Dropdown::new(&choices);
-                        if active.roster_ready
-                            && let Some(layout) = menu.layout(trigger, thread, index)
-                        {
-                            paint.assignment_menu = Some(layout);
-                            for i in layout.indices() {
-                                if let Some(rect) = layout.row(i) {
-                                    paint.target(rect, Hit::AssignAgent(i));
-                                }
-                            }
-                        } else {
-                            let text =
-                                active
-                                    .roster_error
-                                    .as_deref()
-                                    .unwrap_or(if active.roster_ready {
-                                        "No eligible agents"
-                                    } else {
-                                        "Loading eligible agents…"
-                                    });
-                            let rect = row(trigger.x, trigger.y + 1, width);
-                            paint.card_line(theme, rect, text, Role::Muted, false, list_background);
-                        }
-                    }
                 }
                 return;
             }
@@ -1509,6 +1606,13 @@ impl Chat {
             return;
         };
         let draft = self.drafts.get(&active.id);
+        let completion_roster = draft.map(|draft| {
+            if draft.completing_role_target() {
+                &self.candidates
+            } else {
+                &active.members
+            }
+        });
         let history = &mut active.history;
         let new = summary
             .last_sequence
@@ -1617,14 +1721,15 @@ impl Chat {
         } else {
             0
         };
+        paint.mention_visible = completion_capacity != 0;
         let mut choices = [None; MAX_COMPLETIONS];
         if completion_capacity != 0
             && let Some(draft) = draft
-            && (active.roster_ready || draft.slash_completing())
+            && let Some(roster) = completion_roster
         {
             for (slot, choice) in choices
                 .iter_mut()
-                .zip(draft.choices(&active.roster, completion_capacity))
+                .zip(draft.choices(roster.ready_entries(), completion_capacity))
             {
                 *slot = Some(choice);
             }
@@ -1708,14 +1813,16 @@ impl Chat {
             && let Some(draft) = draft
         {
             if choice_count == 0 {
-                let label = active
-                    .roster_error
-                    .as_deref()
-                    .unwrap_or(if active.roster_ready {
-                        "No matching eligible agents · Esc cancels"
-                    } else {
-                        "Loading eligible agents…"
-                    });
+                let roster = completion_roster.expect("completion roster");
+                let label = if draft.completing_role_target() && self.roles_enabled != Some(true) {
+                    "Workspace roles unavailable"
+                } else if let Some((error, _)) = &roster.error {
+                    error
+                } else if roster.ready {
+                    "No matching eligible agents · Esc cancels"
+                } else {
+                    "Loading eligible agents…"
+                };
                 paint.card_line(
                     theme,
                     row(thread.x, completion_at, thread.width),
@@ -1837,8 +1944,14 @@ impl Chat {
     }
 }
 
-fn invite_available(channel: &ChannelSummary) -> bool {
-    super::chat_controls::Editor::can_invite(channel)
+fn picker_status_label(picker: Picker, active: &Active, candidates: &Roster) -> &'static str {
+    if picker.failed(active, candidates) {
+        "Retry · Load failed"
+    } else if picker.choices(active, candidates).is_some() {
+        "No eligible agents"
+    } else {
+        "Loading agents…"
+    }
 }
 
 fn rail_content(body: Rect) -> Rect {
@@ -1887,13 +2000,13 @@ fn paint_members(
     if rows == 0 {
         return;
     }
-    let status = if active.workspace_roster {
-        Some(("Loading members…", Role::Muted))
-    } else if let Some(error) = &active.roster_error {
+    paint.member_page_rows = rows;
+    let members = active.members.ready_entries();
+    let status = if let Some((error, _)) = &active.members.error {
         Some((error.as_str(), Role::Error))
-    } else if !active.roster_ready {
+    } else if !active.members.ready {
         Some(("Loading members…", Role::Muted))
-    } else if active.roster.is_empty() {
+    } else if members.is_empty() {
         Some(("No members", Role::Muted))
     } else {
         None
@@ -1909,7 +2022,7 @@ fn paint_members(
         );
         return;
     }
-    let mut remaining = active.roster.as_slice();
+    let mut remaining = members;
     let groups = MemberGroup::ALL.map(|group| {
         let end = remaining.partition_point(|entry| member_group(entry) == group);
         let (entries, rest) = remaining.split_at(end);
@@ -1920,8 +2033,7 @@ fn paint_members(
         .iter()
         .filter(|(_, entries)| !entries.is_empty())
         .count();
-    paint.member_page_rows = rows;
-    paint.members_max_scroll = (active.roster.len() + headings).saturating_sub(rows);
+    paint.members_max_scroll = (members.len() + headings).saturating_sub(rows);
     *offset = (*offset).min(paint.members_max_scroll);
     let mut y = body.y + 1;
     let mut skip = *offset;
@@ -2521,13 +2633,193 @@ mod tests {
         );
     }
 
+    fn agent(name: &str) -> ChannelRosterEntry {
+        let id = ParticipantId(name.into());
+        ChannelRosterEntry {
+            participant: Participant {
+                id: id.clone(),
+                kind: ParticipantKind::Agent,
+                display_name: name.into(),
+            },
+            binding: Some(ChannelMentionBinding {
+                participant_id: id,
+                launch_id: format!("{name}-launch"),
+                binding_generation: 12,
+            }),
+            role: None,
+        }
+    }
+
+    fn roster_job(
+        chat: &mut Chat,
+        channel: Option<&ChannelId>,
+        after: Option<&ParticipantId>,
+    ) -> String {
+        let (
+            kind,
+            super::super::Job::Request(ChannelRequest::UserRoster {
+                channel_id,
+                after: cursor,
+                ..
+            }),
+        ) = chat.next_roster_job(false).expect("visible roster read")
+        else {
+            panic!("expected roster request");
+        };
+        assert_eq!(channel_id.as_ref(), channel);
+        assert_eq!(cursor.as_ref(), after);
+        chat.track(kind)
+    }
+
+    fn finish_roster(
+        chat: &mut Chat,
+        key: &str,
+        participants: Vec<ChannelRosterEntry>,
+        next_after: Option<ParticipantId>,
+    ) {
+        chat.complete(
+            key,
+            Ok(Completion::Response(ChannelResponse::UserRoster {
+                participants,
+                next_after,
+            })),
+            true,
+        );
+        chat.redraw();
+    }
+
+    #[test]
+    fn inline_invite_reads_independent_rosters_and_retries_the_failed_page() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let mut summary = chat.summary().unwrap().clone();
+        summary.membership = MembershipMode::Explicit;
+        let channel = summary.id.clone();
+        chat.upsert(summary);
+        let theme = Theme::default();
+        let wide = Size {
+            cols: 85,
+            rows: 24,
+            ..size()
+        };
+        let mut shortcut = key("KeyI");
+        shortcut.modifiers = 4;
+
+        chat.set_roles_enabled(false);
+        paint_thread(&mut chat, wide, &theme);
+        assert!(!chat.paint.has_hit(Hit::Invite));
+        assert!(matches!(chat.key(&shortcut, false), Effect::None));
+        assert!(!chat.picker_open());
+
+        chat.set_roles_enabled(true);
+        paint_thread(&mut chat, wide, &theme);
+        let member_key = roster_job(&mut chat, Some(&channel), None);
+        assert!(
+            chat.next_roster_job(false).is_none(),
+            "closed Invite doesn't prefetch workspace"
+        );
+        assert!(chat.picker_available(false));
+        chat.key(&shortcut, false);
+        paint_thread(&mut chat, wide, &theme);
+        let workspace_key = roster_job(&mut chat, None, None);
+        let member = agent("member");
+        let candidate = agent("candidate");
+        let cursor = member.participant.id.clone();
+        finish_roster(
+            &mut chat,
+            &workspace_key,
+            vec![candidate.clone(), member.clone()],
+            Some(cursor.clone()),
+        );
+        finish_roster(&mut chat, &member_key, vec![member], None);
+        let failed = roster_job(&mut chat, None, Some(&cursor));
+        chat.complete(
+            &failed,
+            Err(anyhow::anyhow!("temporary roster error")),
+            true,
+        );
+        chat.redraw();
+        paint_thread(&mut chat, wide, &theme);
+        assert!(
+            chat.next_roster_job(false).is_none(),
+            "failure waits for retry"
+        );
+        assert_eq!(
+            chat.active.as_ref().unwrap().members.entries[0]
+                .participant
+                .id,
+            cursor
+        );
+        assert!(chat.paint.has_hit(Hit::PickerOption(0)));
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
+        let retry = roster_job(&mut chat, None, Some(&cursor));
+        finish_roster(&mut chat, &retry, Vec::new(), None);
+        paint_thread(&mut chat, wide, &theme);
+
+        assert!(chat.paint.has_hit(Hit::PickerOption(0)));
+        assert!(!chat.paint.has_hit(Hit::PickerOption(1)));
+        assert!(matches!(
+            chat.key(&key("Enter"), false),
+            Effect::Submit(_, super::super::Job::Request(ChannelRequest::InviteUser { channel_id, target }))
+                if channel_id == channel && Some(&target) == candidate.binding.as_ref()
+        ));
+        assert!(!chat.picker_open());
+    }
+
+    #[test]
+    fn workspace_candidate_read_survives_switching_the_visible_channel() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.set_roles_enabled(true);
+        let channel = chat.summary().unwrap().id.clone();
+        let theme = Theme::default();
+        let narrow = Size {
+            cols: 40,
+            rows: 12,
+            ..size()
+        };
+        paint_thread(&mut chat, narrow, &theme);
+        assert!(chat.next_roster_job(false).is_none());
+        chat.select(Chat::vacant_id());
+        paint_thread(&mut chat, narrow, &theme);
+        assert!(chat.picker_available(false));
+        chat.key(&key("Enter"), false);
+        paint_thread(&mut chat, narrow, &theme);
+        let job = roster_job(&mut chat, None, None);
+
+        chat.select(channel);
+        paint_thread(&mut chat, narrow, &theme);
+        let chosen = agent("candidate");
+        finish_roster(&mut chat, &job, vec![chosen.clone()], None);
+        assert!(chat.next_roster_job(false).is_none());
+
+        chat.select(Chat::vacant_id());
+        paint_thread(&mut chat, narrow, &theme);
+        chat.key(&key("Enter"), false);
+        paint_thread(&mut chat, narrow, &theme);
+        assert!(chat.next_roster_job(false).is_none());
+        let &(rect, _) = chat
+            .paint
+            .hits
+            .iter()
+            .find(|(_, hit)| *hit == Hit::PickerOption(0))
+            .unwrap();
+        chat.update_button_pointer(Some((rect.x, rect.y)));
+        assert!(chat.press_button());
+        assert!(matches!(
+            chat.release_button(false),
+            Effect::Submit(_, super::super::Job::Role(bkpr_protocol::roles::RoleRequest::Set { target, .. }))
+                if target == chosen.binding
+        ));
+    }
+
     #[test]
     fn only_painted_mention_rows_offer_keyboard_acceptance() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);
         let active = chat.active.as_mut().unwrap();
         let channel = active.id.clone();
-        active.roster = ["First", "Second"]
+        active.members.entries = ["First", "Second"]
             .into_iter()
             .map(|name| ChannelRosterEntry {
                 participant: Participant {
@@ -2543,7 +2835,7 @@ mod tests {
                 role: None,
             })
             .collect();
-        active.roster_ready = true;
+        active.members.ready = true;
         assert!(
             chat.drafts
                 .entry(channel.clone())

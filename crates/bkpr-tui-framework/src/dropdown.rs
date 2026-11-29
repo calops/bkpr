@@ -2,13 +2,13 @@
 use crate::{Rect, Role, RoleSpan, Theme, UiSurface, form, window};
 
 /// An ordered, borrowed set of choice values and sanitized, single-line labels.
-pub struct Dropdown<'a, T> {
-    choices: &'a [(T, &'a str)],
+pub struct Dropdown<'a, T, L = &'a str> {
+    choices: &'a [(T, L)],
 }
 
-impl<'a, T: Copy + Eq> Dropdown<'a, T> {
+impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
     /// Borrow choices in display and quick-cycle order.
-    pub const fn new(choices: &'a [(T, &'a str)]) -> Self {
+    pub const fn new(choices: &'a [(T, L)]) -> Self {
         Self { choices }
     }
 
@@ -61,7 +61,7 @@ impl<'a, T: Copy + Eq> Dropdown<'a, T> {
             line.push(left);
         }
         let used = self.index(value).map_or(0, |index| {
-            window::push_fit(&mut line, self.choices[index].1, width - reserved)
+            window::push_fit(&mut line, self.choices[index].1.as_ref(), width - reserved)
         });
         line.extend(std::iter::repeat_n(' ', usize::from(width - 1) - used));
         line.push(indicator);
@@ -126,6 +126,7 @@ impl<'a, T: Copy + Eq> Dropdown<'a, T> {
     pub fn option(&self, layout: Layout, index: usize, value: T) -> Option<window::TextLine> {
         let rect = layout.row(index)?;
         let (choice, label) = self.choices.get(index)?;
+        let label = label.as_ref();
         let prefix = if rect.width < 3 {
             ""
         } else if *choice == value {

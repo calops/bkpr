@@ -72,7 +72,10 @@ impl Draft {
         } else if let Some((start, text)) = target.filter(|(_, text)| text.starts_with('@')) {
             self.mentions
                 .iter()
-                .find(|mention| mention.bytes == (start..start + text.len()))
+                .find(|mention| {
+                    mention.coordinator_grant.is_none()
+                        && mention.bytes == (start..start + text.len())
+                })
                 .map(|mention| Some(&mention.binding))
                 .ok_or("Select an exact agent from the @ mention picker")
         } else {
@@ -599,6 +602,29 @@ mod tests {
             plain.post(ChannelId("desk".into())).unwrap(),
             ChannelRequest::PostUser { bindings, .. } if bindings.is_empty()
         ));
+    }
+
+    #[test]
+    fn editing_a_bound_coordinator_alias_into_a_role_command_cannot_grant_the_role() {
+        let mut roster = twin_roster();
+        roster[0].role = Some(bkpr_protocol::roles::RoleAttribution {
+            role: WorkspaceRole::Coordinator,
+            grant_id: RoleGrantId("existing-tenure".into()),
+        });
+        let mut draft = Draft::default();
+        draft.insert("@", true);
+        draft.select_mention(&roster, 2, None);
+        draft.edit(EditAction::Home);
+        let prefix = "/role coordinator ";
+        draft.insert(prefix, true);
+        assert_eq!(draft.input.value, "/role coordinator @coordinator ");
+        assert_eq!(draft.mentions.len(), 1);
+        assert_eq!(
+            draft.mentions[0].bytes,
+            prefix.len()..prefix.len() + "@coordinator".len()
+        );
+        assert!(draft.mentions[0].coordinator_grant.is_some());
+        assert!(matches!(draft.role_target(), Some(Err(_))));
     }
 
     #[test]
