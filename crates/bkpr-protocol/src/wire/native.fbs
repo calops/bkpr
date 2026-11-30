@@ -444,6 +444,10 @@ table ChannelRequestUploadAttachment {
   alt_text:string;
   bytes:[ubyte] (required);
 }
+table ChannelRequestGetAttachmentThumbnail {
+  channel_id:string (required);
+  attachment_id:string (required);
+}
 table ChannelRequestGetAttachment {
   channel_id:string (required);
   attachment_id:string (required);
@@ -543,7 +547,8 @@ union ChannelRequest {
   ChannelRequestResolveAttachment,
   ChannelRequestBeginFile,
   ChannelRequestFileStatus,
-  ChannelRequestReadFile
+  ChannelRequestReadFile,
+  ChannelRequestGetAttachmentThumbnail
 }
 table OperationChannels { request:ChannelRequest (required); }
 enum WorkspaceRole:ubyte { Coordinator = 1 }
@@ -1021,6 +1026,10 @@ table ChannelResponseChanges {
   more:bool;
   status:ChannelSubscriptionStatus;
 }
+table ChannelResponseAttachmentThumbnail {
+  attachment_id:string (required);
+  bytes:[ubyte];
+}
 table ChannelResponseAttachmentUploaded { attachment:AttachmentDescriptor (required); }
 table ChannelResponseAttachment {
   attachment:AttachmentDescriptor (required);
@@ -1079,7 +1088,8 @@ union ChannelResponse {
   ChannelResponseCatalogChanges,
   ChannelResponseCatalogReset,
   ChannelResponseUserRoster,
-  ChannelResponseAttachmentResolved
+  ChannelResponseAttachmentResolved,
+  ChannelResponseAttachmentThumbnail
 }
 table ChannelPayload { response:ChannelResponse (required); }
 table RoleAttribution { role:WorkspaceRole = Coordinator; grant_id:string (required); }

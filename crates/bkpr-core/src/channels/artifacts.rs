@@ -11,7 +11,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bkpr_protocol::channels::{MANAGED_ARTIFACT_MARKER, MAX_FILE_ATTACHMENT_BYTES};
+use bkpr_protocol::channels::{
+    AttachmentFile, AttachmentId, MANAGED_ARTIFACT_MARKER, MAX_FILE_ATTACHMENT_BYTES,
+};
 use sha2::{Digest, Sha256, digest::Output};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -244,6 +246,7 @@ impl Artifacts {
 
     /// Returns the absolute path of an existing private, read-only regular snapshot.
     /// Pass the display name used when starting the writer.
+    #[cfg(test)]
     pub(super) fn path(&self, id: &str, display_name: &str) -> Result<PathBuf> {
         let path = self.0.artifact_path(id, display_name)?;
         let metadata = fs::symlink_metadata(&path).context("inspect channel artifact")?;
@@ -251,8 +254,28 @@ impl Artifacts {
         Ok(path)
     }
 
-    /// Opens the same snapshot without following links and pins the checked inode for reads.
-    pub(super) fn open_reader(&self, id: &str, display_name: &str) -> Result<File> {
+    /// Pin the canonical private artifact and verify its committed identity and extent.
+    pub(super) fn open_snapshot(
+        &self,
+        id: &AttachmentId,
+        file: &AttachmentFile,
+        byte_len: u32,
+        stamp: &[u8; 40],
+    ) -> Result<File> {
+        let id = id.as_ref();
+        ensure!(
+            file.host_path == self.0.artifact_path(id, &file.display_name)?,
+            "attachment snapshot identity changed"
+        );
+        let (reader, metadata) = self.open_reader(id, &file.display_name)?;
+        ensure!(
+            metadata.len() == u64::from(byte_len) && &file_stamp(&metadata) == stamp,
+            "attachment snapshot changed"
+        );
+        Ok(reader)
+    }
+
+    pub(super) fn open_reader(&self, id: &str, display_name: &str) -> Result<(File, Metadata)> {
         let mut leaf = [0; LEAF_BUFFER_BYTES];
         let leaf = artifact_name(id, display_name, &mut leaf)?;
         self.0.check()?;
@@ -269,8 +292,9 @@ impl Artifacts {
         }
         // SAFETY: openat returned a fresh owned descriptor.
         let file = unsafe { File::from_raw_fd(fd) };
-        check_snapshot(&file.metadata()?)?;
-        Ok(file)
+        let metadata = file.metadata()?;
+        check_snapshot(&metadata)?;
+        Ok((file, metadata))
     }
 
     /// Unlinks the checked snapshot for the original display name; absence is a no-op.
@@ -876,7 +900,7 @@ mod tests {
         let mut published = publish(&artifacts, &id, bytes);
         published.retain();
         assert_eq!(artifacts.path(&id, DISPLAY_NAME).unwrap(), path);
-        let mut reader = artifacts.open_reader(&id, DISPLAY_NAME).unwrap();
+        let (mut reader, _) = artifacts.open_reader(&id, DISPLAY_NAME).unwrap();
         artifacts.remove(&id, DISPLAY_NAME).unwrap();
         artifacts.remove(&id, DISPLAY_NAME).unwrap();
         artifacts.sync_removals().unwrap();

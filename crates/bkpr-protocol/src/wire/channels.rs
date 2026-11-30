@@ -257,6 +257,15 @@ pub(super) fn write_request(
             );
             G::create_channel_request_upload_attachment(b, offset)
         }
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id,
+            attachment_id,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let attachment = write_text(b, attachment_id.as_ref(), budget)?;
+            let offset = g::ChannelRequestGetAttachmentThumbnail::create(b, channel, attachment);
+            G::create_channel_request_get_attachment_thumbnail(b, offset)
+        }
         ChannelRequest::GetAttachment {
             channel_id,
             attachment_id,
@@ -450,6 +459,10 @@ pub(super) fn read_request(
                 },
             }
         }
+        R::ChannelRequestGetAttachmentThumbnail(v) => ChannelRequest::GetAttachmentThumbnail {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
+        },
         R::ChannelRequestGetAttachment(v) => ChannelRequest::GetAttachment {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
@@ -616,6 +629,22 @@ pub(super) fn write_response(
             let offset = g::ChannelResponseChanges::create(b, cursor, changes, *more, status);
             G::create_channel_response_changes(b, offset)
         }
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id,
+            bytes,
+        } => {
+            let id = write_text(b, attachment_id.as_ref(), budget)?;
+            let bytes = bytes
+                .as_ref()
+                .map(|bytes| -> Result<_> {
+                    valid_thumbnail_size(bytes.len())?;
+                    budget.bytes(bytes.len())?;
+                    Ok(b.create_vector(bytes.as_ref()))
+                })
+                .transpose()?;
+            let offset = g::ChannelResponseAttachmentThumbnail::create(b, id, bytes);
+            G::create_channel_response_attachment_thumbnail(b, offset)
+        }
         ChannelResponse::AttachmentUploaded { attachment } => {
             valid_png_attachment(attachment.media_type)?;
             let attachment = write_descriptor(b, attachment, budget, 1)?;
@@ -778,6 +807,20 @@ pub(super) fn read_response(
             let attachment = read_descriptor(v.attachment()?, budget, 1)?;
             attachment.require_resolved_file()?;
             ChannelResponse::AttachmentResolved { attachment }
+        }
+        R::ChannelResponseAttachmentThumbnail(v) => {
+            let attachment_id = AttachmentId(read_id(v.attachment_id()?, budget)?);
+            let bytes = v
+                .bytes()?
+                .map(|bytes| {
+                    valid_thumbnail_size(bytes.len())?;
+                    retain_binary(bytes, owner, budget)
+                })
+                .transpose()?;
+            ChannelResponse::AttachmentThumbnail {
+                attachment_id,
+                bytes,
+            }
         }
         R::ChannelResponseCatalogSnapshot(v) => ChannelResponse::CatalogSnapshot {
             channels: read_vector(v.channels()?, MAX_PAGE_LIMIT.into(), budget, |v, b| {

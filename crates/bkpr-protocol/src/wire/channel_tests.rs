@@ -322,6 +322,10 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             channel_id: channel(),
             attachment_id: attachment_id(),
         },
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id: channel(),
+            attachment_id: attachment_id(),
+        },
         ChannelRequest::CatalogSnapshot {
             after: Some(catalog_page()),
             limit: 1,
@@ -615,6 +619,14 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
         ChannelResponse::AttachmentResolved {
             attachment: file_descriptor(),
         },
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id: attachment_id(),
+            bytes: Some(bytes::Bytes::from_static(&[0, 255, 6])),
+        },
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id: attachment_id(),
+            bytes: None,
+        },
         ChannelResponse::CatalogSnapshot {
             channels: vec![summary()],
             cursor: catalog_cursor(),
@@ -645,7 +657,12 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
             panic!("expected channel response")
         };
         assert_eq!(actual, expected);
-        if let ChannelResponse::Attachment { bytes, .. } = actual {
+        let retained = match &actual {
+            ChannelResponse::Attachment { bytes, .. } => Some(bytes),
+            ChannelResponse::AttachmentThumbnail { bytes, .. } => bytes.as_ref(),
+            _ => None,
+        };
+        if let Some(bytes) = retained {
             let start = bytes.as_ptr() as usize;
             assert!(wire_start <= start && start + bytes.len() <= wire_end);
         }
@@ -1371,6 +1388,32 @@ fn resolve_attachment_appends_an_observational_native_request() {
     );
 }
 
+#[test]
+fn thumbnail_request_appends_an_observational_native_request() {
+    let mut b = Builder::new();
+    let channel_id = b.create_string("channel");
+    let attachment = b.create_string("attachment");
+    let request = g::ChannelRequestGetAttachmentThumbnail::create(&mut b, channel_id, attachment);
+    let request =
+        g::ChannelRequest::create_channel_request_get_attachment_thumbnail(&mut b, request);
+    assert_eq!(request.tag(), 25);
+    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::Operation::create_operation_channels(&mut b, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
+    else {
+        panic!("expected channel operation");
+    };
+    assert!(request.is_observational());
+    assert_eq!(
+        request,
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id: channel(),
+            attachment_id: attachment_id(),
+        }
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn resolved_file_preserves_non_utf8_host_path_in_native_and_json() {
@@ -1473,6 +1516,21 @@ fn native_history_budgets_each_expanded_file_descriptor() {
     let response = g::ChannelResponse::create_channel_response_history(&mut b, response);
     let error = decode_native_channel_response(&mut b, response).unwrap_err();
     assert!(error.contains("channel history page exceeds byte limit"));
+}
+
+#[test]
+fn native_thumbnail_rejects_empty_and_oversized_vectors() {
+    for size in [0, MAX_THUMBNAIL_BYTES + 1] {
+        let mut b = Builder::new();
+        let id = b.create_string("attachment");
+        let bytes = b.create_vector(vec![0u8; size].as_slice());
+        let response = g::ChannelResponseAttachmentThumbnail::create(&mut b, id, Some(bytes));
+        let response =
+            g::ChannelResponse::create_channel_response_attachment_thumbnail(&mut b, response);
+        assert_eq!(response.tag(), 18);
+        let error = decode_native_channel_response(&mut b, response).unwrap_err();
+        assert!(error.contains("thumbnail size outside bounds"));
+    }
 }
 
 fn decode_native_channel_response(
@@ -1671,6 +1729,39 @@ fn attachment_json_accepts_size_limit_and_rejects_malformed_or_oversized_input()
             .is_err()
         );
     }
+}
+
+#[test]
+fn thumbnail_json_is_optional_and_canonically_bounded() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    for bytes in [None, Some(bytes::Bytes::from_static(&[0, 255, 128, 1]))] {
+        let response = ChannelResponse::AttachmentThumbnail {
+            attachment_id: attachment_id(),
+            bytes,
+        };
+        let value = serde_json::to_value(&response).unwrap();
+        if let ChannelResponse::AttachmentThumbnail { bytes: Some(_), .. } = &response {
+            assert_eq!(value["bytes"], "AP+AAQ==");
+        } else {
+            assert!(value.get("bytes").is_none());
+        }
+        assert_eq!(
+            serde_json::from_value::<ChannelResponse>(value).unwrap(),
+            response
+        );
+    }
+
+    let oversized = STANDARD.encode(vec![0; MAX_THUMBNAIL_BYTES + 1]);
+    assert_eq!(oversized.len(), MAX_THUMBNAIL_BYTES.div_ceil(3) * 4);
+    assert!(
+        serde_json::from_value::<ChannelResponse>(json!({
+            "kind": "attachment_thumbnail",
+            "attachment_id": attachment_id(),
+            "bytes": oversized,
+        }))
+        .is_err()
+    );
 }
 
 fn resolved_span(start: u32, end: u32) -> ChannelResolvedMentionSpan {

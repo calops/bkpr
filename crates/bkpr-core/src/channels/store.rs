@@ -2,6 +2,7 @@ use super::{
     ChannelAccessLost, ChannelAuthority, ChannelRoutes, STALE_USER_MENTION, WakeTarget,
     WorkspaceParticipant,
     artifacts::{Artifacts, DiskVolume},
+    thumbnail,
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::ChannelAttentionKind;
@@ -9,8 +10,9 @@ use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelChange, ChannelChangeKind,
     ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage, ChannelPost, ChannelRequest,
     ChannelResolvedMentionSpan, ChannelResponse, ChannelRosterEntry, ChannelSettings,
-    ChannelSummary, MAX_HISTORY_BYTES, MAX_MEMBERS, MAX_MENTIONS, MembershipMode, MessageId,
-    MessageSummary, Participant, ParticipantId, ParticipantKind, PostIntent, WakePolicy,
+    ChannelSummary, MAX_ATTACHMENT_BYTES, MAX_HISTORY_BYTES, MAX_MEMBERS, MAX_MENTIONS,
+    MembershipMode, MessageId, MessageSummary, Participant, ParticipantId, ParticipantKind,
+    PostIntent, WakePolicy,
 };
 use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleThread, WorkspaceRole};
 use rusqlite::{
@@ -480,6 +482,61 @@ impl Store {
         let (channel, authority) = self.access(id, admit, caller_workspace)?;
         channel.require_shared()?;
         self.require_compose(id, &channel, &authority)
+    }
+
+    pub(super) fn thumbnail_source(
+        &self,
+        channel: &ChannelId,
+        attachment_id: &AttachmentId,
+        admit: &impl Fn(&str) -> Result<ChannelAuthority>,
+        caller_workspace: Option<&str>,
+        exact_binding: Option<(&str, u64)>,
+    ) -> Result<Option<thumbnail::Input>> {
+        let (_, authority) = self.file_access(channel, admit, caller_workspace)?;
+        if let Some((_, bytes)) = self.legacy_attachment(channel, attachment_id)? {
+            return Ok(Some(thumbnail::Input::Legacy(bytes)));
+        }
+        let principal = files::file_principal(&authority, exact_binding)?;
+        let (attachment, stamp) = self
+            .stored_file(channel, attachment_id, &authority.actor.id, &principal)?
+            .context("channel attachment unavailable")?;
+        if !attachment.may_have_thumbnail()
+            || !(1..=thumbnail::MAX_SOURCE_BYTES).contains(&(attachment.byte_len as usize))
+        {
+            return Ok(None);
+        }
+        Ok(Some(thumbnail::Input::Snapshot {
+            artifacts: self.artifacts.clone(),
+            id: attachment.id,
+            file: attachment.file.context("missing attachment file metadata")?,
+            byte_len: attachment.byte_len,
+            stamp,
+        }))
+    }
+
+    pub(super) fn recheck_thumbnail(
+        &self,
+        channel: &ChannelId,
+        attachment_id: &AttachmentId,
+        admit: &impl Fn(&str) -> Result<ChannelAuthority>,
+        caller_workspace: Option<&str>,
+        exact_binding: Option<(&str, u64)>,
+        legacy: bool,
+    ) -> Result<()> {
+        let (_, authority) = self.file_access(channel, admit, caller_workspace)?;
+        let available = if legacy {
+            self.query_legacy_attachment(channel, attachment_id, false, |_| Ok(()))?
+        } else {
+            let principal = files::file_principal(&authority, exact_binding)?;
+            self.query_stored_file(
+                channel,
+                attachment_id,
+                &authority.actor.id,
+                &principal,
+                |_| Ok(()),
+            )?
+        };
+        available.context("channel attachment unavailable")
     }
 
     pub(super) fn request(
@@ -2209,21 +2266,59 @@ impl Store {
     }
 
     fn attachment(&self, id: &ChannelId, attachment_id: &AttachmentId) -> Result<ChannelResponse> {
-        self.connection
+        let (attachment, bytes) = self
+            .legacy_attachment(id, attachment_id)?
+            .context("channel attachment unavailable")?;
+        Ok(ChannelResponse::Attachment {
+            attachment,
+            bytes: bytes.into(),
+        })
+    }
+
+    fn legacy_attachment(
+        &self,
+        id: &ChannelId,
+        attachment_id: &AttachmentId,
+    ) -> Result<Option<(AttachmentDescriptor, Vec<u8>)>> {
+        let retained = self.query_legacy_attachment(id, attachment_id, true, |row| {
+            Ok((
+                json::<AttachmentDescriptor>(row, 0)?,
+                row.get::<_, Vec<u8>>(1)?,
+            ))
+        })?;
+        if let Some((attachment, bytes)) = &retained {
+            ensure!(
+                &attachment.id == attachment_id && attachment.byte_len as usize == bytes.len(),
+                "channel attachment identity or size mismatch"
+            );
+        }
+        Ok(retained)
+    }
+
+    fn query_legacy_attachment<T>(
+        &self,
+        id: &ChannelId,
+        attachment_id: &AttachmentId,
+        read_bytes: bool,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self
+            .connection
             .query_row(
-                "SELECT a.descriptor,a.bytes FROM attachments a
+                "SELECT a.descriptor, CASE WHEN ?5 THEN a.bytes END FROM attachments a
                  LEFT JOIN staged_attachments s ON s.id=a.id
-                 WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)",
-                params![id.as_ref(), attachment_id.as_ref(), unix_time_ms()?],
-                |r| {
-                    Ok(ChannelResponse::Attachment {
-                        attachment: json(r, 0)?,
-                        bytes: r.get::<_, Vec<u8>>(1)?.into(),
-                    })
-                },
+                 WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)
+                   AND length(a.bytes) BETWEEN 1 AND ?4",
+                params![
+                    id.as_ref(),
+                    attachment_id.as_ref(),
+                    unix_time_ms()?,
+                    MAX_ATTACHMENT_BYTES,
+                    read_bytes,
+                ],
+                read,
             )
-            .optional()?
-            .context("channel attachment unavailable")
+            .optional()?)
     }
 }
 

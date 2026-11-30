@@ -167,58 +167,6 @@ pub(crate) fn encode(
     (encoded.len() <= MAX_PNG_BYTES).then(|| encoded.into())
 }
 
-// Reader stops inflating after the expected pixels and then drains IDAT without
-// validating its zlib trailer. Feed the maintained streaming decoder through
-// IEND with output headroom, so its inflater must verify completion and Adler-32.
-// Call only after bounded Reader validation: StreamingDecoder has no public
-// allocation-limit setter, but reuses the same already-validated metadata path.
-fn verify_complete_stream(
-    mut encoded: &[u8],
-    options: png::DecodeOptions,
-    output_limit: usize,
-) -> Option<()> {
-    let mut decoder = png::StreamingDecoder::new_with_options(options);
-    let mut buffer = vec![0; output_limit.checked_add(1)?.min(64 * 1024)];
-    let mut region = png::UnfilterRegion::default();
-    let mut total = 0usize;
-    let mut flushed = false;
-    let mut stalled = false;
-    loop {
-        // Preserve the inflater's lookback region, not the full decoded image.
-        // In particular, never call its finish path with a full output buffer:
-        // png deliberately tolerates missing trailers in that situation.
-        if region.available != 0 {
-            buffer.copy_within(region.available..region.filled, 0);
-            region.filled -= region.available;
-            region.available = 0;
-        }
-        let previous_filled = region.filled;
-        let (consumed, event) = decoder
-            .update(encoded, Some(&mut region.as_buf(&mut buffer)))
-            .ok()?;
-        let produced = region.filled.checked_sub(previous_filled)?;
-        total = total.checked_add(produced)?;
-        if total > output_limit {
-            return None;
-        }
-        encoded = encoded.get(consumed..)?;
-        match event {
-            png::Decoded::ImageDataFlushed => flushed = true,
-            png::Decoded::ChunkComplete(png::chunk::IEND) => {
-                return (flushed && total != 0).then_some(());
-            }
-            _ => {}
-        }
-        // An empty IDAT advances to CRC processing without consuming input or
-        // producing pixels. Permit that state transition, but not a stuck loop.
-        let no_progress = consumed == 0 && produced == 0;
-        if encoded.is_empty() || (no_progress && stalled) {
-            return None;
-        }
-        stalled = no_progress;
-    }
-}
-
 /// Decode exact packed eight-bit pixels on a graphics worker, never while rendering.
 /// Fixed-header preflight bounds dimensions/output before any codec allocation;
 /// the maintained PNG decoder owns all syntax, checksum and decompression checks.
@@ -289,7 +237,7 @@ pub(crate) fn decode(
     {
         return None;
     }
-    verify_complete_stream(encoded, options, filtered_limit)?;
+    bkpr_protocol::image_source::verify_png_stream(encoded, options, filtered_limit, || true)?;
     Some(pixels)
 }
 

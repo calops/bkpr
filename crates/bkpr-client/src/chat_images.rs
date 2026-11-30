@@ -3,11 +3,11 @@
 use crate::transport::Endpoint;
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    Frame, IMAGE_MAX_BYTES, Image, ImageLayer, ImageSource, ImageSourceEncoding, Operation,
-    Payload, PixelFormat, Placement, Size,
+    Frame, Image, ImageLayer, ImageSource, ImageSourceEncoding, Operation, Payload, PixelFormat,
+    Placement, Size,
     channels::{
-        AttachmentId, AttachmentMediaType, ChannelId, ChannelRequest, ChannelResponse,
-        MAX_ATTACHMENT_BYTES,
+        AttachmentId, ChannelId, ChannelRequest, ChannelResponse, MAX_THUMBNAIL_BYTES,
+        MAX_THUMBNAIL_DIMENSION,
     },
     image_source::decode_png_rgba,
 };
@@ -20,46 +20,57 @@ use std::{
     },
 };
 
-/// Rows reserved below the ordinary image label, independent of load or decode status.
-pub(super) const PREVIEW_ROWS: u16 = 6;
-
 const MAX_ENTRIES: usize = 64;
-const MAX_ENCODED_BYTES: usize = 32 * 1024 * 1024;
-// Attachments are limited to this extent by the channel upload contract.
-const MAX_DIMENSION: u32 = 4096;
+
+/// Preview box within a tile in scene cells, before vertical viewport clipping.
+pub(super) struct PreviewArea {
+    /// First column of the preview box.
+    pub(super) col: u16,
+    /// First row relative to the history viewport; may be above it.
+    pub(super) row: i32,
+    /// Width before clipping at the right scene edge.
+    pub(super) columns: u16,
+    /// Full box height, including rows scrolled out of view.
+    pub(super) rows: u16,
+}
+
 // A stable scene surface can outlive any chat cache or channel selection.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Immutable canonical image and its original Kitty transport, produced off the UI thread.
+/// Immutable canonical raster and its prepared Kitty payload, produced off the UI thread.
 pub(super) struct Loaded {
     image: Arc<Image>,
     transport: PreparedTransport,
 }
 
-/// Fetch one exact PNG through the owning endpoint and decode it on a worker.
+/// Request only a bounded preview through the owning endpoint and decode it on a worker.
 pub(super) fn load(
     endpoint: &Endpoint,
     channel_id: ChannelId,
     attachment_id: AttachmentId,
 ) -> Result<Loaded> {
     let response = endpoint.checked_payload(Operation::Channels {
-        request: ChannelRequest::GetAttachment {
+        request: ChannelRequest::GetAttachmentThumbnail {
             channel_id,
             attachment_id: attachment_id.clone(),
         },
     })?;
-    let Payload::Channels(ChannelResponse::Attachment { attachment, bytes }) = response else {
-        anyhow::bail!("unexpected channel attachment reply");
+    let Payload::Channels(ChannelResponse::AttachmentThumbnail {
+        attachment_id: returned,
+        bytes,
+    }) = response
+    else {
+        anyhow::bail!("unexpected channel thumbnail reply");
     };
-    ensure!(
-        attachment.id == attachment_id && attachment.media_type == AttachmentMediaType::Png,
-        "unexpected channel attachment identity or format"
-    );
-    decode(&bytes)
+    ensure!(returned == attachment_id, "unexpected thumbnail identity");
+    decode(&bytes.context("no thumbnail available")?)
 }
 
 fn decode(bytes: &[u8]) -> Result<Loaded> {
-    ensure!(bytes.len() <= MAX_ATTACHMENT_BYTES, "attachment byte limit");
+    ensure!(
+        (1..=MAX_THUMBNAIL_BYTES).contains(&bytes.len()),
+        "thumbnail byte limit"
+    );
     let dimensions = bytes
         .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
         .and_then(|header| header.get(..8))
@@ -67,12 +78,12 @@ fn decode(bytes: &[u8]) -> Result<Loaded> {
     let width = u32::from_be_bytes(dimensions[..4].try_into()?);
     let height = u32::from_be_bytes(dimensions[4..].try_into()?);
     ensure!(
-        (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height),
-        "attachment dimensions exceed limits"
+        (1..=MAX_THUMBNAIL_DIMENSION).contains(&width)
+            && (1..=MAX_THUMBNAIL_DIMENSION).contains(&height),
+        "thumbnail dimensions exceed limits"
     );
     let format = PixelFormat::Rgba;
     let len = width as usize * height as usize * format.bytes_per_pixel();
-    ensure!(len <= IMAGE_MAX_BYTES, "attachment pixel limit");
     let pixels = decode_png_rgba(bytes, width, height, format, len)?;
     let generation = NEXT_GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -108,19 +119,13 @@ enum State {
     Fallback,
 }
 
-fn png_bytes(image: &Image) -> usize {
-    image.source.as_ref().map_or(0, |source| source.bytes.len())
-}
-
-/// Bounded attachment cache for one endpoint's live authority. In-flight keys
-/// deduplicate requests; failed and over-budget previews retain the text fallback.
+/// Bounded previews for one endpoint's live authority. Each entry admits at
+/// most one worker and retains at most one protocol-bounded raster and PNG.
 #[derive(Default)]
 pub(super) struct Cache {
     channels: HashMap<ChannelId, HashMap<AttachmentId, Slot>>,
     frame: u64,
     count: usize,
-    decoded: usize,
-    encoded: usize,
 }
 
 impl Cache {
@@ -137,7 +142,7 @@ impl Cache {
             slot.last_visible = frame;
             return false;
         }
-        if self.count >= MAX_ENTRIES && !self.evict(false) {
+        if self.count >= MAX_ENTRIES && !self.evict() {
             return false;
         }
         let slot = Slot {
@@ -180,14 +185,11 @@ impl Cache {
         attachment: &AttachmentId,
         result: Result<Loaded>,
     ) -> Option<PreparedTransport> {
-        if !self
-            .slot(channel, attachment)
-            .is_some_and(|slot| matches!(slot.state, State::Pending))
-        {
+        let slot = self.slot(channel, attachment)?;
+        if !matches!(slot.state, State::Pending) {
             return None;
         }
-        let loaded = result.ok().filter(|loaded| self.reserve(&loaded.image));
-        let slot = self.slot(channel, attachment).unwrap();
+        let loaded = result.ok();
         if let Some(Loaded { image, transport }) = loaded {
             slot.state = State::Ready(image);
             Some(transport)
@@ -197,13 +199,6 @@ impl Cache {
         }
     }
 
-    pub(super) fn unavailable(&self, channel: &ChannelId, attachment: &AttachmentId) -> bool {
-        self.channels
-            .get(channel)
-            .and_then(|entries| entries.get(attachment))
-            .is_some_and(|slot| matches!(slot.state, State::Fallback))
-    }
-
     /// Add a ready preview to the history-local graphics frame. A negative row
     /// leaves partially scrolled images to ordinary scene clipping.
     pub(super) fn append(
@@ -211,22 +206,20 @@ impl Cache {
         frame: &mut Frame,
         channel: &ChannelId,
         attachment: &AttachmentId,
-        col: u16,
-        row: i32,
-        columns: u16,
+        area: PreviewArea,
     ) {
         let visible_frame = self.frame;
         let Some(slot) = self.slot(channel, attachment) else {
             return;
         };
-        if row >= i32::from(frame.size.rows) || row <= -i32::from(PREVIEW_ROWS) {
+        if area.row >= i32::from(frame.size.rows) || area.row + i32::from(area.rows) <= 0 {
             return;
         }
         slot.last_visible = visible_frame;
         let State::Ready(image) = &slot.state else {
             return;
         };
-        let Some(placement) = placement(image, frame.size, col, row, columns) else {
+        let Some(placement) = placement(image, frame.size, area) else {
             return;
         };
         if !frame.images.iter().any(|entry| Arc::ptr_eq(entry, image)) {
@@ -239,29 +232,9 @@ impl Cache {
         self.channels.get_mut(channel)?.get_mut(attachment)
     }
 
-    fn reserve(&mut self, image: &Image) -> bool {
-        let decoded = image.pixels.len();
-        let encoded = png_bytes(image);
-        // Match the compositor's aggregate canonical pixel limit for this frame.
-        while self.decoded + decoded > IMAGE_MAX_BYTES || self.encoded + encoded > MAX_ENCODED_BYTES
-        {
-            if !self.evict(true) {
-                return false;
-            }
-        }
-        self.decoded += decoded;
-        self.encoded += encoded;
-        true
-    }
-
-    fn evict(&mut self, needs_bytes: bool) -> bool {
+    fn evict(&mut self) -> bool {
         let evictable = |slot: &Slot| {
-            slot.last_visible != self.frame
-                && match slot.state {
-                    State::Pending => false,
-                    State::Ready(_) => true,
-                    State::Fallback => !needs_bytes,
-                }
+            slot.last_visible != self.frame && !matches!(slot.state, State::Pending)
         };
         let Some(oldest) = self
             .channels
@@ -273,16 +246,13 @@ impl Cache {
         else {
             return false;
         };
-        let Some((_, slot)) = self.channels.values_mut().find_map(|entries| {
+        if !self.channels.values_mut().any(|entries| {
             entries
                 .extract_if(|_, slot| slot.last_visible == oldest && evictable(slot))
                 .next()
-        }) else {
+                .is_some()
+        }) {
             return false;
-        };
-        if let State::Ready(image) = slot.state {
-            self.decoded -= image.pixels.len();
-            self.encoded -= png_bytes(&image);
         }
         self.count -= 1;
         self.channels.retain(|_, entries| !entries.is_empty());
@@ -290,10 +260,10 @@ impl Cache {
     }
 }
 
-fn placement(image: &Image, size: Size, col: u16, row: i32, columns: u16) -> Option<Placement> {
-    let max_width =
-        u32::from(columns.min(size.cols.saturating_sub(col))).checked_mul(size.cell_width)?;
-    let max_height = u32::from(PREVIEW_ROWS).checked_mul(size.cell_height)?;
+fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> {
+    let max_width = u32::from(area.columns.min(size.cols.saturating_sub(area.col)))
+        .checked_mul(size.cell_width)?;
+    let max_height = u32::from(area.rows).checked_mul(size.cell_height)?;
     if max_width == 0 || max_height == 0 {
         return None;
     }
@@ -310,10 +280,12 @@ fn placement(image: &Image, size: Size, col: u16, row: i32, columns: u16) -> Opt
             max_height,
         )
     };
-    // A Kitty scaled draw must end exactly on cell edges to use the original
-    // PNG without rasterizing a resized copy. Shift at most one cell per axis.
-    let offset_x = (size.cell_width - width % size.cell_width) % size.cell_width;
-    let offset_y = (size.cell_height - height % size.cell_height) % size.cell_height;
+    // Center the image with a cell-aligned trailing edge, so Kitty can use
+    // the prepared PNG for a scaled draw rather than rasterizing a new copy.
+    let (x, offset_x) = centered_axis(max_width, width, size.cell_width);
+    let (y, offset_y) = centered_axis(max_height, height, size.cell_height);
+    let col = i32::from(area.col) + x as i32;
+    let row = area.row + y as i32;
     let top = i64::from(row) * i64::from(size.cell_height) + i64::from(offset_y);
     let bottom = i64::from(size.rows) * i64::from(size.cell_height);
     if size.rows == 0 || top >= bottom || top + i64::from(height) <= 0 {
@@ -323,7 +295,7 @@ fn placement(image: &Image, size: Size, col: u16, row: i32, columns: u16) -> Opt
         image_id: image.id,
         generation: image.generation,
         placement_id: 0,
-        col: i32::from(col),
+        col,
         row,
         offset_x,
         offset_y,
@@ -336,6 +308,11 @@ fn placement(image: &Image, size: Size, col: u16, row: i32, columns: u16) -> Opt
         layer: ImageLayer::BelowText,
         z: -1,
     })
+}
+
+fn centered_axis(space: u32, extent: u32, cell: u32) -> (u32, u32) {
+    let offset = (cell - extent % cell) % cell;
+    ((space - extent - offset) / 2 / cell, offset)
 }
 
 #[cfg(test)]
@@ -359,13 +336,19 @@ mod tests {
             cell_width: 10,
             cell_height: 20,
         };
-        let preview = placement(&image, size, 2, -1, 12).unwrap();
+        let area = |row| PreviewArea {
+            col: 2,
+            row,
+            columns: 12,
+            rows: 6,
+        };
+        let preview = placement(&image, size, area(-2)).unwrap();
         assert_eq!((preview.width, preview.height), (120, 67));
         assert_eq!((preview.col, preview.row), (2, -1));
         assert_eq!((preview.source_width, preview.source_height), (160, 90));
         assert_eq!((preview.width + preview.offset_x) % size.cell_width, 0);
         assert_eq!((preview.height + preview.offset_y) % size.cell_height, 0);
-        assert!(placement(&image, size, 2, -4, 12).is_none());
+        assert!(placement(&image, size, area(-5)).is_none());
     }
 
     #[test]
@@ -390,5 +373,28 @@ mod tests {
         assert!(cache.begin(&other, &attachment));
         cache.cancel(&other, &attachment);
         assert!(cache.begin(&other, &attachment));
+    }
+
+    #[test]
+    fn cache_backs_off_at_capacity_and_evicts_only_inactive_completed_entries() {
+        let mut cache = Cache::default();
+        let channel = ChannelId("channel".into());
+        let keys: Vec<_> = (0..MAX_ENTRIES)
+            .map(|index| AttachmentId(index.to_string()))
+            .collect();
+        for key in &keys {
+            assert!(cache.begin(&channel, key));
+        }
+        let next = AttachmentId("next".into());
+        cache.start_frame();
+        assert!(!cache.begin(&channel, &next));
+        let first = &keys[0];
+        assert!(
+            cache
+                .finish(&channel, first, Err(anyhow::anyhow!("no thumbnail")))
+                .is_none()
+        );
+        assert!(cache.begin(&channel, &next));
+        assert!(!cache.begin(&channel, &keys[1]));
     }
 }

@@ -337,6 +337,7 @@ dependencies = [
  "fs2",
  "httpdate",
  "ignore",
+ "image",
  "iprfc",
  "jwt-simple",
  "libc",

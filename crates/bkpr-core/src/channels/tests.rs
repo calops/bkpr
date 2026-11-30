@@ -1541,6 +1541,116 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
 }
 
 #[test]
+fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+
+    let f = Fixture::new();
+    let channel = f.create(
+        &f.user,
+        WORKSPACE,
+        MembershipMode::Explicit,
+        vec![f.a.id.clone()],
+        quiet(),
+    );
+    let other = f.create(
+        &f.user,
+        OTHER_WORKSPACE,
+        MembershipMode::WorkspaceWide,
+        Vec::new(),
+        quiet(),
+    );
+    let original = png();
+    let legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
+    let access = super::FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        admit: &|workspace| f.authority(&f.user, workspace),
+        cancelled: &|| false,
+    };
+    let publish = |name: &str, source: &[u8]| {
+        let super::FileUploadStart::Write(mut file) = f
+            .engine
+            .begin_file(
+                &access,
+                &channel,
+                name,
+                AttachmentFileSpec {
+                    display_name: name.into(),
+                    mime_type: "image/png".into(),
+                    byte_len: source.len() as u64,
+                    download_only: false,
+                    alt_text: None,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("a fresh upload must have a writer");
+        };
+        file.write_all(source).unwrap();
+        f.engine
+            .finish_file(&access, file, &format!("{:x}", Sha256::digest(source)))
+            .unwrap()
+    };
+    let bulk = publish("valid.png", &original);
+    let corrupt = publish("broken.png", &original[..original.len() - 8]);
+    let preview = |channel: &ChannelId, attachment_id: &AttachmentId| {
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id: channel.clone(),
+            attachment_id: attachment_id.clone(),
+        }
+    };
+
+    assert!(f.as_actor(&f.a, preview(&channel, &bulk.id)).is_err());
+    let mut note = post("thumbnail fixture");
+    note.attachments = [&legacy, &bulk, &corrupt]
+        .into_iter()
+        .map(|attachment| attachment.id.clone())
+        .collect();
+    f.request(send(&channel, note)).unwrap();
+    for attachment in [&legacy, &bulk] {
+        assert!(f.as_actor(&f.b, preview(&channel, &attachment.id)).is_err());
+        assert!(f.request(preview(&other, &attachment.id)).is_err());
+        let ChannelResponse::AttachmentThumbnail {
+            attachment_id,
+            bytes: Some(bytes),
+        } = f.as_actor(&f.a, preview(&channel, &attachment.id)).unwrap()
+        else {
+            panic!("the channel member must receive a thumbnail");
+        };
+        assert_eq!(attachment_id, attachment.id);
+        assert_ne!(&bytes[..], original.as_slice());
+        let reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (1, 1));
+    }
+    let materialized = f
+        .engine
+        .with_store(|store| {
+            Ok(store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_files WHERE legacy_id=?1)",
+                [legacy.id.as_ref()],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(!materialized);
+    assert_eq!(
+        f.as_actor(&f.a, preview(&channel, &corrupt.id)).unwrap(),
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id: corrupt.id,
+            bytes: None,
+        }
+    );
+    f.request(ChannelRequest::SetMembership {
+        channel_id: channel.clone(),
+        membership: MembershipMode::Explicit,
+        members: Vec::new(),
+    })
+    .unwrap();
+    assert!(f.as_actor(&f.a, preview(&channel, &bulk.id)).is_err());
+}
+
+#[test]
 fn history_and_subscription_pages_are_bounded_resumable_and_actor_filtered() {
     let f = Fixture::new();
     let id = f.wide(quiet());

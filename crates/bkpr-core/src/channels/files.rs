@@ -6,7 +6,7 @@ use bkpr_protocol::channels::{
     ChannelId, ChannelMessage, ChannelResponse, MAX_ID_BYTES, MAX_UNPOSTED_ATTACHMENT_BYTES,
     ParticipantId,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
@@ -183,9 +183,9 @@ impl ChannelEngine {
         let mut writer = artifacts.start(id.as_ref(), bytes.len() as u64, &display_name)?;
         writer.write_all(&bytes)?;
         let (mut published, sha256) = writer.finish_computed()?;
-        let reader = artifacts.open_reader(id.as_ref(), &display_name)?;
+        let (reader, metadata) = artifacts.open_reader(id.as_ref(), &display_name)?;
         ensure!(
-            &crate::channels::artifacts::file_stamp(&reader.metadata()?) == published.stamp(),
+            &crate::channels::artifacts::file_stamp(&metadata) == published.stamp(),
             "attachment snapshot changed"
         );
         attachment.file = Some(AttachmentFile {
@@ -467,7 +467,7 @@ fn valid_scope(access: &FileAccess<'_>, key: &str) -> Result<()> {
 }
 
 impl Store {
-    fn file_access(
+    pub(super) fn file_access(
         &self,
         channel: &ChannelId,
         admit: &dyn Fn(&str) -> Result<ChannelAuthority>,
@@ -557,33 +557,53 @@ impl Store {
         actor: &ParticipantId,
         principal: &str,
     ) -> Result<Option<(AttachmentDescriptor, std::fs::File)>> {
-        let now = unix_time_ms()?;
-        let stored: Option<(AttachmentDescriptor, [u8; 40])> = self.connection.query_row(
+        self.stored_file(channel, id, actor, principal)?
+            .map(|(attachment, stamp)| {
+                let file = attachment.file.as_ref().context("missing attachment file metadata")?;
+                let reader = self.artifacts.open_snapshot(&attachment.id, file, attachment.byte_len, &stamp)?;
+                Ok((attachment, reader))
+            })
+            .transpose()
+    }
+
+    pub(super) fn stored_file(
+        &self,
+        channel: &ChannelId,
+        id: &AttachmentId,
+        actor: &ParticipantId,
+        principal: &str,
+    ) -> Result<Option<(AttachmentDescriptor, [u8; 40])>> {
+        let stored = self.query_stored_file(channel, id, actor, principal, |row| {
+            Ok((json::<AttachmentDescriptor>(row, 0)?, row.get(1)?))
+        })?;
+        if let Some((attachment, _)) = &stored {
+            ensure!(
+                &attachment.id == id
+                    && attachment
+                        .file
+                        .as_ref()
+                        .is_some_and(|file| file.session_id == self.session_id),
+                "attachment snapshot identity changed"
+            );
+        }
+        Ok(stored)
+    }
+
+    pub(super) fn query_stored_file<T>(
+        &self,
+        channel: &ChannelId,
+        id: &AttachmentId,
+        actor: &ParticipantId,
+        principal: &str,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self.connection.query_row(
             "SELECT f.descriptor,f.stamp FROM channel_files f LEFT JOIN staged_attachments s ON f.legacy_id=s.id
              WHERE f.channel_id=?1 AND f.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)
              AND (f.expires_ms IS NULL OR (f.expires_ms>?3 AND f.actor=?4 AND f.principal=?5))",
-            params![channel.as_ref(), id.as_ref(), now, actor.as_ref(), principal], |r| Ok((json(r, 0)?, r.get(1)?)),
-        ).optional()?;
-        if let Some((attachment, stamp)) = stored {
-            let file = attachment
-                .file
-                .as_ref()
-                .context("missing attachment file metadata")?;
-            ensure!(
-                file.session_id == self.session_id
-                    && file.host_path == self.artifacts.path(id.as_ref(), &file.display_name)?,
-                "attachment snapshot identity changed"
-            );
-            let reader = self
-                .artifacts
-                .open_reader(id.as_ref(), &file.display_name)?;
-            ensure!(
-                stamp == crate::channels::artifacts::file_stamp(&reader.metadata()?),
-                "attachment snapshot changed"
-            );
-            return Ok(Some((attachment, reader)));
-        }
-        Ok(None)
+            params![channel.as_ref(), id.as_ref(), unix_time_ms()?, actor.as_ref(), principal],
+            read,
+        ).optional()?)
     }
 }
 

@@ -37,6 +37,10 @@ pub(crate) const MAX_FILE_PATH_BYTES: usize = 4096;
 /// Reserved empty, owner-read-only file identifying a daemon-managed artifact directory.
 pub const MANAGED_ARTIFACT_MARKER: &std::ffi::CStr = c".bkpr-managed-artifacts-v1";
 
+/// Maximum encoded bytes in a static, generated attachment thumbnail.
+pub const MAX_THUMBNAIL_BYTES: usize = 128 * 1024;
+/// Maximum width and height in pixels of an attachment thumbnail.
+pub const MAX_THUMBNAIL_DIMENSION: u32 = 160;
 /// Maximum UTF-8 bytes in an opaque identifier or idempotency key.
 pub const MAX_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in a channel name or participant display label.
@@ -514,6 +518,17 @@ impl AttachmentDescriptor {
             .map_err(serde::de::Error::custom)?;
         Ok(attachment)
     }
+
+    /// Whether this attachment's declared media type has a thumbnail decoder.
+    /// This is a hint; source contents, size and caller authority are not verified.
+    pub fn may_have_thumbnail(&self) -> bool {
+        match self.media_type {
+            AttachmentMediaType::Png => true,
+            AttachmentMediaType::File => self.file.as_ref().is_some_and(|file| {
+                !file.download_only && file.mime_type.eq_ignore_ascii_case("image/png")
+            }),
+        }
+    }
 }
 
 /// Position in one durable channel's change stream, separate from post sequence.
@@ -977,9 +992,16 @@ pub enum ChannelRequest {
         /// Exact immutable resource to resolve.
         attachment_id: AttachmentId,
     },
+    /// Request a bounded display raster, never the original attachment.
+    GetAttachmentThumbnail {
+        /// Exact owning channel.
+        channel_id: ChannelId,
+        /// Exact immutable resource to preview.
+        attachment_id: AttachmentId,
+    },
 }
 
-/// Typed channel replies. Only a legacy PNG fetch includes attachment contents.
+/// Typed channel replies. History and roster projections never carry attachment bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelResponse {
@@ -1117,6 +1139,18 @@ pub enum ChannelResponse {
         )]
         attachment: AttachmentDescriptor,
     },
+    /// A static raster derived from an attachment under current channel read authority.
+    AttachmentThumbnail {
+        /// Exact resource this preview describes.
+        attachment_id: AttachmentId,
+        /// A bounded, generated PNG; absent when no preview is available.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "thumbnail_bytes"
+        )]
+        bytes: Option<bytes::Bytes>,
+    },
 }
 
 impl fmt::Debug for ChannelResponse {
@@ -1134,6 +1168,7 @@ impl fmt::Debug for ChannelResponse {
             Self::Changes { .. } => "Changes",
             Self::AttachmentUploaded { .. } => "AttachmentUploaded",
             Self::Attachment { .. } => "Attachment",
+            Self::AttachmentThumbnail { .. } => "AttachmentThumbnail",
             Self::CatalogSnapshot { .. } => "CatalogSnapshot",
             Self::CatalogChanges { .. } => "CatalogChanges",
             Self::CatalogReset {} => "CatalogReset",
@@ -1146,8 +1181,8 @@ impl fmt::Debug for ChannelResponse {
 
 mod attachment_bytes {
     use super::{
-        AttachmentDescriptor, AttachmentMediaType, MAX_ATTACHMENT_BYTES, valid_attachment_size,
-        valid_png_attachment, validate_png_attachment_bytes,
+        AttachmentDescriptor, AttachmentMediaType, MAX_ATTACHMENT_BYTES, valid_png_attachment,
+        validate_png_attachment_bytes,
     };
     use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
@@ -1203,16 +1238,36 @@ mod attachment_bytes {
     }
 
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        valid_attachment_size(bytes.len()).map_err(<S::Error as ser::Error>::custom)?;
+        serialize_bounded::<S, MAX_ATTACHMENT_BYTES>(bytes, serializer)
+    }
+
+    pub(super) fn serialize_bounded<S: Serializer, const MAX: usize>(
+        bytes: &[u8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if !(1..=MAX).contains(&bytes.len()) {
+            return Err(ser::Error::custom("channel attachment size outside bounds"));
+        }
         serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>, T: From<Vec<u8>>>(
         deserializer: D,
     ) -> Result<T, D::Error> {
-        struct AttachmentBytes;
+        deserialize_bounded::<D, T, MAX_ATTACHMENT_BYTES>(deserializer)
+    }
 
-        impl de::Visitor<'_> for AttachmentBytes {
+    pub(super) fn deserialize_bounded<
+        'de,
+        D: Deserializer<'de>,
+        T: From<Vec<u8>>,
+        const MAX: usize,
+    >(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        struct AttachmentBytes<const MAX: usize>;
+
+        impl<const MAX: usize> de::Visitor<'_> for AttachmentBytes<MAX> {
             type Value = Vec<u8>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1220,9 +1275,7 @@ mod attachment_bytes {
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
-                if text.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4
-                    || !text.len().is_multiple_of(4)
-                {
+                if text.len() > MAX.div_ceil(3) * 4 || !text.len().is_multiple_of(4) {
                     return Err(E::custom("invalid Base64 attachment length"));
                 }
                 let padding = if text.ends_with("==") {
@@ -1230,12 +1283,48 @@ mod attachment_bytes {
                 } else {
                     usize::from(text.ends_with('='))
                 };
-                valid_attachment_size(text.len() / 4 * 3 - padding).map_err(E::custom)?;
+                if !(1..=MAX).contains(&(text.len() / 4 * 3 - padding)) {
+                    return Err(E::custom("channel attachment size outside bounds"));
+                }
                 STANDARD.decode(text).map_err(E::custom)
             }
         }
 
-        deserializer.deserialize_str(AttachmentBytes).map(T::from)
+        deserializer
+            .deserialize_str(AttachmentBytes::<MAX>)
+            .map(T::from)
+    }
+}
+
+mod thumbnail_bytes {
+    use super::{MAX_THUMBNAIL_BYTES, attachment_bytes};
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &Option<Bytes>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => {
+                attachment_bytes::serialize_bounded::<S, MAX_THUMBNAIL_BYTES>(bytes, serializer)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Bytes>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Encoded(#[serde(deserialize_with = "deserialize_png")] Bytes);
+
+        fn deserialize_png<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+            attachment_bytes::deserialize_bounded::<D, Bytes, MAX_THUMBNAIL_BYTES>(deserializer)
+        }
+
+        Option::<Encoded>::deserialize(deserializer).map(|value| value.map(|png| png.0))
     }
 }
 
@@ -1254,6 +1343,7 @@ impl ChannelRequest {
                 | Self::Subscribe { .. }
                 | Self::GetAttachment { .. }
                 | Self::ResolveAttachment { .. }
+                | Self::GetAttachmentThumbnail { .. }
                 | Self::CatalogSnapshot { .. }
                 | Self::CatalogSubscribe { .. }
                 | Self::FileStatus { .. }
@@ -1426,6 +1516,10 @@ impl ChannelRequest {
                 attachment_id,
             }
             | Self::ResolveAttachment {
+                channel_id,
+                attachment_id,
+            }
+            | Self::GetAttachmentThumbnail {
                 channel_id,
                 attachment_id,
             } => {
@@ -1648,6 +1742,14 @@ pub(crate) fn valid_attachment_size(size: usize) -> Result<()> {
     ensure!(
         (1..=MAX_ATTACHMENT_BYTES).contains(&size),
         "channel attachment size outside bounds"
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_thumbnail_size(size: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_THUMBNAIL_BYTES).contains(&size),
+        "channel thumbnail size outside bounds"
     );
     Ok(())
 }

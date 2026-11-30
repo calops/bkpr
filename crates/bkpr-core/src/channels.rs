@@ -23,6 +23,7 @@ mod artifacts;
 mod store;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
 
 const MAX_REQUESTS: usize = 16;
 const MAX_SUBSCRIBERS: usize = 16;
@@ -338,6 +339,38 @@ impl ChannelEngine {
             self.acquire_store(deadline, &cancelled)
                 .map_err(StoreAdmission::into_error)
         };
+        if let ChannelRequest::GetAttachmentThumbnail {
+            channel_id,
+            attachment_id,
+        } = request
+        {
+            let work = thumbnail::Work::admit()?;
+            let deadline = work.deadline();
+            let writer = || with_store(deadline.min(Instant::now() + STORE_WAIT));
+            let admit = |workspace: &str| admit(workspace, RosterScope::Workspace);
+            let input = writer()?.run(&workspace_open, |store| {
+                store.thumbnail_source(&channel_id, &attachment_id, &admit, routes.workspace)
+            })?;
+            let mut bytes = input.and_then(|input| work.render(input));
+            if bytes.is_some() {
+                // Worker scheduling cannot extend the original read grant.
+                writer()?.run(&workspace_open, |store| {
+                    store
+                        .attachment_reader(&channel_id, &admit, routes.workspace)
+                        .map(|_| ())
+                })?;
+                if Instant::now() >= deadline {
+                    bytes = None;
+                }
+            }
+            return Ok((
+                ChannelResponse::AttachmentThumbnail {
+                    attachment_id,
+                    bytes,
+                },
+                false,
+            ));
+        }
         if let ChannelRequest::UploadAttachment { channel_id, upload } = &request {
             let mut writer = with_store(Instant::now() + STORE_WAIT)?;
             writer.run(&workspace_open, |store| {
