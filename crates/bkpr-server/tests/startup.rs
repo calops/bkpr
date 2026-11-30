@@ -2153,6 +2153,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         &endpoint.socket,
         &authority,
         ChannelRequest::History {
+            supports_file_attachments: true,
             channel_id: channel.id.clone(),
             before: None,
             after: None,
@@ -2188,6 +2189,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         }
     ));
     let read = ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: channel.id,
         message_id: message.id.clone(),
     };

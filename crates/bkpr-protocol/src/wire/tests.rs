@@ -387,6 +387,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
                     before: None,
                     after: Some(0),
                     limit: 10,
+                    supports_file_attachments: true,
                 }),
             },
             14,

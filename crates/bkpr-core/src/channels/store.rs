@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 #[path = "catalog.rs"]
 pub(super) mod catalog;
+#[path = "files.rs"]
+pub(super) mod files;
 #[path = "legacy.rs"]
 mod legacy;
 #[path = "role_threads.rs"]
@@ -39,7 +41,7 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 18;
+const STORE_VERSION: i64 = 19;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
 const STORE_NAME: &str = "channels.sqlite3";
@@ -142,6 +144,8 @@ const WAKE_QUEUE_SCHEMA: &str = "
 
 pub(crate) struct Store {
     pub(super) connection: Connection,
+    artifacts: super::artifacts::Artifacts,
+    session_id: String,
     pub(super) retirement_epoch: u64,
     pub(super) catalog_epoch: Option<u64>,
     pub(super) launch_active: Option<Arc<OnceLock<Box<super::LaunchActive>>>>,
@@ -300,8 +304,11 @@ impl Store {
                     WHERE pending=1 AND launch_id IS NULL;",
             )?;
         }
-        if version < STORE_VERSION {
+        if version < 18 {
             tx.execute_batch(include_str!("role_threads.sql"))?;
+        }
+        if version < STORE_VERSION {
+            tx.execute_batch(include_str!("files.sql"))?;
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
         if version != 0 {
@@ -318,8 +325,22 @@ impl Store {
         if version == 0 {
             directory.sync_all()?;
         }
+        let artifacts = super::artifacts::Artifacts::open(root)?;
+        {
+            let mut keep =
+                connection.prepare("SELECT EXISTS(SELECT 1 FROM channel_files WHERE id=?1)")?;
+            artifacts.recover(|id| Ok(keep.query_row([id], |row| row.get(0))?))?;
+        }
+        connection.execute("DELETE FROM channel_file_unlinks", [])?;
+        let session_id = connection.query_row(
+            "SELECT store_id FROM catalog_identity WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(Self {
             connection,
+            artifacts,
+            session_id,
             retirement_epoch: 0,
             catalog_epoch: None,
             launch_active: None,
@@ -441,6 +462,10 @@ impl Store {
         let (channel, authority) = self.access(id, admit, caller_workspace)?;
         channel.require_shared()?;
         self.require_compose(id, &channel, &authority)
+    }
+
+    pub(super) fn set_session_id(&mut self, session_id: &str) {
+        self.session_id = session_id.to_owned();
     }
 
     pub(super) fn request(
@@ -581,6 +606,7 @@ impl Store {
             | ChannelRequest::Read { channel_id, .. }
             | ChannelRequest::MarkRead { channel_id, .. }
             | ChannelRequest::UploadAttachment { channel_id, .. }
+            | ChannelRequest::ResolveAttachment { channel_id, .. }
             | ChannelRequest::GetAttachment { channel_id, .. } => channel_id,
             _ => unreachable!("workspace and subscription routes are handled separately"),
         };
@@ -594,6 +620,7 @@ impl Store {
             | ChannelRequest::PostUser { .. }
             | ChannelRequest::PostUserWithCoordinator { .. }
             | ChannelRequest::UploadAttachment { .. }
+            | ChannelRequest::ResolveAttachment { .. }
             | ChannelRequest::GetAttachment { .. } => channel.require_shared()?,
             _ => {}
         }
@@ -689,25 +716,33 @@ impl Store {
                 before,
                 after,
                 limit,
+                supports_file_attachments,
             } => Ok((
-                self.history(
-                    &channel_id,
-                    &channel,
-                    channel.delegation_workspace(&authority, routes.workspace),
-                    before,
-                    after,
-                    limit,
+                files::compatible_read(
+                    self.history(
+                        &channel_id,
+                        &channel,
+                        channel.delegation_workspace(&authority, routes.workspace),
+                        before,
+                        after,
+                        limit,
+                    )?,
+                    supports_file_attachments,
                 )?,
                 false,
             )),
             ChannelRequest::Read {
                 channel_id,
                 message_id,
+                supports_file_attachments,
             } => Ok((
-                self.read(
-                    &channel_id,
-                    &message_id,
-                    channel.delegation_workspace(&authority, routes.workspace),
+                files::compatible_read(
+                    self.read(
+                        &channel_id,
+                        &message_id,
+                        channel.delegation_workspace(&authority, routes.workspace),
+                    )?,
+                    supports_file_attachments,
                 )?,
                 false,
             )),
@@ -730,6 +765,19 @@ impl Store {
                 channel_id,
                 attachment_id,
             } => Ok((self.attachment(&channel_id, &attachment_id)?, false)),
+            ChannelRequest::ResolveAttachment {
+                channel_id,
+                attachment_id,
+            } => Ok((
+                ChannelResponse::AttachmentResolved {
+                    attachment: self.resolve_file(
+                        &channel_id,
+                        &attachment_id,
+                        &authority.actor.id,
+                    )?,
+                },
+                false,
+            )),
             _ => unreachable!("workspace and subscription routes are handled separately"),
         }
     }
@@ -1439,7 +1487,13 @@ impl Store {
             );
         }
         if !message.attachments.is_empty() {
-            promote_attachments(&tx, id, &message.attachments, message.posted_at_ms)?;
+            promote_attachments(
+                &tx,
+                id,
+                &message.attachments,
+                &message.author.id,
+                message.posted_at_ms,
+            )?;
         }
         let wake_count = u32::try_from(wakes.len())?;
         insert_post(
@@ -1764,6 +1818,7 @@ impl Store {
             before,
             after,
             limit,
+            ..
         } = request
         else {
             unreachable!("compact history requires a history request");
@@ -1891,6 +1946,7 @@ impl Store {
         let ChannelRequest::Read {
             channel_id,
             message_id,
+            ..
         } = request
         else {
             unreachable!("compact message requires a read request");
@@ -2000,7 +2056,7 @@ impl Store {
         if !message.attachments.is_empty() {
             let mut statement = self
                 .connection
-                .prepare("SELECT descriptor FROM attachments WHERE channel_id=?1 AND id=?2")?;
+                .prepare("SELECT descriptor FROM channel_attachment_descriptors WHERE channel_id=?1 AND id=?2")?;
             for attachment in &message.attachments {
                 attachments.push(
                     statement.query_row(params![id.as_ref(), attachment.as_ref()], |row| {
@@ -2090,11 +2146,14 @@ impl Store {
 
     fn upload(&mut self, id: &ChannelId, upload: AttachmentUpload) -> Result<ChannelResponse> {
         let now = unix_time_ms()?;
+        self.reclaim_files()?;
+        self.check_capacity(upload.bytes.len() as u64, 1, false)?;
         let attachment = AttachmentDescriptor {
             id: AttachmentId(new_id()),
             media_type: upload.media_type,
             alt_text: upload.alt_text,
             byte_len: upload.bytes.len().try_into()?,
+            file: None,
         };
         let tx = self.connection.transaction()?;
         let staged: u64 = tx.query_row(
@@ -2208,6 +2267,7 @@ fn promote_attachments(
     tx: &Transaction<'_>,
     channel: &ChannelId,
     ids: &[AttachmentId],
+    actor: &ParticipantId,
     now: u64,
 ) -> Result<()> {
     let mut lookup = tx.prepare(
@@ -2217,6 +2277,9 @@ fn promote_attachments(
     let mut promote = tx.prepare("DELETE FROM staged_attachments WHERE id=?1")?;
     let mut credited = 0;
     for id in ids {
+        if files::promote_file(tx, channel, id, actor, now)? {
+            continue;
+        }
         let bytes: Option<u64> = lookup
             .query_row(params![channel.as_ref(), id.as_ref(), now], |row| {
                 row.get(0)

@@ -2026,6 +2026,7 @@ impl Coordinator {
                         .checked_observation_payload_async(
                             Operation::Channels {
                                 request: ChannelRequest::Read {
+                                    supports_file_attachments: true,
                                     channel_id,
                                     message_id: message_id.clone(),
                                 },
@@ -2806,7 +2807,7 @@ mod tests {
                 }
                 let mut stream = accept();
                 assert!(matches!(read_owned(&mut stream),
-                    Operation::Channels { request: ChannelRequest::Read { channel_id, message_id } }
+                    Operation::Channels { request: ChannelRequest::Read { channel_id, message_id, .. } }
                         if channel_id == expected.channel_id && message_id == expected.message_id
                 ));
                 reply(

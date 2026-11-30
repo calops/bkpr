@@ -2402,13 +2402,23 @@ fn paint_history(
         }
         line += entry.layout.len().max(1);
         for attachment in &entry.message.attachments {
+            let bulk_file =
+                attachment.media_type == bkpr_protocol::channels::AttachmentMediaType::File;
             if let Some(y) = relative(line) {
                 let alt = attachment
                     .alt_text
                     .as_deref()
                     .filter(|alt| !alt.trim().is_empty())
+                    .or_else(|| {
+                        attachment
+                            .file
+                            .as_ref()
+                            .map(|file| file.display_name.as_str())
+                    })
                     .unwrap_or("PNG image");
-                let prefix = if graphics && images.unavailable(channel, &attachment.id) {
+                let prefix = if bulk_file {
+                    "File"
+                } else if graphics && images.unavailable(channel, &attachment.id) {
                     "Image unavailable"
                 } else {
                     "Image"
@@ -2424,7 +2434,7 @@ fn paint_history(
             line += 1;
             if graphics {
                 let preview = usize::from(chat_images::PREVIEW_ROWS);
-                if line < end && line + preview > start {
+                if !bulk_file && line < end && line + preview > start {
                     wanted.push(attachment.id.clone());
                     images.append(
                         &mut paint.images,

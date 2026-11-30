@@ -72,7 +72,63 @@ fn descriptor() -> AttachmentDescriptor {
         media_type: AttachmentMediaType::Png,
         alt_text: Some("private picture".into()),
         byte_len: 3,
+        file: None,
     }
+}
+
+fn file_descriptor() -> AttachmentDescriptor {
+    AttachmentDescriptor {
+        media_type: AttachmentMediaType::File,
+        byte_len: MAX_FILE_ATTACHMENT_BYTES as u32,
+        file: Some(AttachmentFile {
+            session_id: "owning-session".into(),
+            host_path: if cfg!(windows) {
+                r"C:\private\artifact".into()
+            } else {
+                "/private/artifact".into()
+            },
+            display_name: "résumé.txt".into(),
+            mime_type: "text/plain".into(),
+            sha256: "0123456789abcdef".repeat(4),
+            download_only: true,
+        }),
+        ..descriptor()
+    }
+}
+
+fn native_descriptor(
+    b: &mut Builder,
+    descriptor: &AttachmentDescriptor,
+) -> Offset<g::AttachmentDescriptor> {
+    let id = b.create_string(descriptor.id.as_ref());
+    let alt_text = descriptor
+        .alt_text
+        .as_ref()
+        .map(|text| b.create_string(text));
+    let file = descriptor.file.as_ref().map(|file| {
+        let session_id = b.create_string(&file.session_id);
+        let host_path = b.create_vector(file.host_path.as_os_str().as_encoded_bytes());
+        let display_name = b.create_string(&file.display_name);
+        let mime_type = b.create_string(&file.mime_type);
+        let sha256 = b.create_string(&file.sha256);
+        g::AttachmentFile::create(
+            b,
+            session_id,
+            host_path,
+            display_name,
+            mime_type,
+            sha256,
+            file.download_only,
+        )
+    });
+    g::AttachmentDescriptor::create(
+        b,
+        id,
+        g::AttachmentMediaType::from(descriptor.media_type),
+        alt_text,
+        descriptor.byte_len,
+        file,
+    )
 }
 
 fn renderable_message() -> ChannelMessage {
@@ -219,16 +275,19 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             before: Some(8),
             after: None,
             limit: 16,
+            supports_file_attachments: false,
         },
         ChannelRequest::History {
             channel_id: channel(),
             before: None,
             after: Some(0),
             limit: 16,
+            supports_file_attachments: true,
         },
         ChannelRequest::Read {
             channel_id: channel(),
             message_id: message_id(),
+            supports_file_attachments: true,
         },
         ChannelRequest::MarkRead {
             channel_id: channel(),
@@ -256,6 +315,10 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             },
         },
         ChannelRequest::GetAttachment {
+            channel_id: channel(),
+            attachment_id: attachment_id(),
+        },
+        ChannelRequest::ResolveAttachment {
             channel_id: channel(),
             attachment_id: attachment_id(),
         },
@@ -549,6 +612,9 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
             attachment,
             bytes: bytes::Bytes::from_static(&[0, 255, 6]),
         },
+        ChannelResponse::AttachmentResolved {
+            attachment: file_descriptor(),
+        },
         ChannelResponse::CatalogSnapshot {
             channels: vec![summary()],
             cursor: catalog_cursor(),
@@ -767,18 +833,21 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
             before: None,
             after: None,
             limit: MAX_PAGE_LIMIT + 1,
+            supports_file_attachments: false,
         },
         ChannelRequest::History {
             channel_id: channel(),
             before: Some(9),
             after: Some(0),
             limit: 1,
+            supports_file_attachments: false,
         },
         ChannelRequest::History {
             channel_id: channel(),
             before: Some(0),
             after: None,
             limit: 1,
+            supports_file_attachments: false,
         },
         ChannelRequest::ListArchivedWorkspaces {
             after: Some(String::new()),
@@ -957,12 +1026,373 @@ fn native_fetch_rejects_descriptor_size_mismatch() {
         g::AttachmentMediaType::Png,
         None::<Offset<str>>,
         2,
+        None::<Offset<g::AttachmentFile>>,
     );
     let bytes = b.create_vector([0u8, 255, 6]);
     let response = g::ChannelResponseAttachment::create(&mut b, attachment, bytes);
     let response = g::ChannelResponse::create_channel_response_attachment(&mut b, response);
     let error = decode_native_channel_response(&mut b, response).unwrap_err();
     assert!(error.contains("attachment size mismatch"));
+}
+
+#[test]
+fn legacy_channel_byte_paths_reject_bulk_files() {
+    let request = ChannelRequest::UploadAttachment {
+        channel_id: channel(),
+        upload: AttachmentUpload {
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            bytes: vec![0],
+        },
+    };
+    let mut codec = Codec::new();
+    assert!(serde_json::to_value(&request).is_err());
+    assert!(
+        serde_json::from_value::<ChannelRequest>(json!({
+            "method": "upload_attachment",
+            "channel_id": channel(),
+            "upload": { "media_type": "file", "bytes": "AA==" }
+        }))
+        .is_err()
+    );
+    assert!(
+        codec
+            .encode_request(&Request::new(Operation::Channels { request }))
+            .is_err()
+    );
+
+    let mut b = Builder::new();
+    let channel = b.create_string("channel");
+    let bytes = b.create_vector([0u8]);
+    let request = g::ChannelRequestUploadAttachment::create(
+        &mut b,
+        channel,
+        g::AttachmentMediaType::File,
+        None::<Offset<str>>,
+        bytes,
+    );
+    let request = g::ChannelRequest::create_channel_request_upload_attachment(&mut b, request);
+    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::Operation::create_operation_channels(&mut b, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    assert!(
+        decode_request(b.finish(root, None))
+            .unwrap_err()
+            .to_string()
+            .contains("only PNG")
+    );
+
+    let mut attachment = file_descriptor();
+    attachment.byte_len = 1;
+    let response = ChannelResponse::Attachment {
+        attachment: attachment.clone(),
+        bytes: bytes::Bytes::from_static(&[0]),
+    };
+    assert!(serde_json::to_value(&response).is_err());
+    assert!(
+        serde_json::from_value::<ChannelResponse>(json!({
+            "kind": "attachment", "attachment": attachment, "bytes": "AA=="
+        }))
+        .is_err()
+    );
+    assert!(codec.encode_response(&reply(response)).is_err());
+
+    b.clear();
+    let descriptor = native_descriptor(&mut b, &attachment);
+    let bytes = b.create_vector([0u8]);
+    let response = g::ChannelResponseAttachment::create(&mut b, descriptor, bytes);
+    let response = g::ChannelResponse::create_channel_response_attachment(&mut b, response);
+    assert!(
+        decode_native_channel_response(&mut b, response)
+            .unwrap_err()
+            .contains("only PNG")
+    );
+}
+
+#[test]
+fn file_descriptor_requires_bounded_complete_metadata() {
+    let valid = file_descriptor();
+    let mut malformed = Vec::new();
+    let mut missing = valid.clone();
+    missing.file = None;
+    malformed.push(missing);
+    let mut too_large = valid.clone();
+    too_large.byte_len += 1;
+    malformed.push(too_large);
+    let mut relative = valid.clone();
+    relative.file.as_mut().unwrap().host_path = "relative/artifact".into();
+    malformed.push(relative);
+    let mut embedded_nul = valid.clone();
+    embedded_nul
+        .file
+        .as_mut()
+        .unwrap()
+        .host_path
+        .push("nul\0path");
+    malformed.push(embedded_nul);
+    let mut long_path = valid.clone();
+    long_path
+        .file
+        .as_mut()
+        .unwrap()
+        .host_path
+        .push("x".repeat(MAX_FILE_PATH_BYTES));
+    malformed.push(long_path);
+    let mut bad_digest = valid.clone();
+    bad_digest
+        .file
+        .as_mut()
+        .unwrap()
+        .sha256
+        .make_ascii_uppercase();
+    malformed.push(bad_digest);
+    let mut bad_session = valid.clone();
+    bad_session.file.as_mut().unwrap().session_id.clear();
+    malformed.push(bad_session);
+
+    let mut codec = Codec::new();
+    let mut b = Builder::new();
+    for attachment in malformed {
+        b.clear();
+        let raw = native_descriptor(&mut b, &attachment);
+        let response = g::ChannelResponseAttachmentResolved::create(&mut b, raw);
+        let response =
+            g::ChannelResponse::create_channel_response_attachment_resolved(&mut b, response);
+        assert_eq!(response.tag(), 17);
+        assert!(decode_native_channel_response(&mut b, response).is_err());
+        assert!(
+            codec
+                .encode_response(&reply(ChannelResponse::AttachmentResolved { attachment }))
+                .is_err()
+        );
+    }
+
+    for byte_len in [0, MAX_FILE_ATTACHMENT_BYTES as u32] {
+        let response = reply(ChannelResponse::AttachmentResolved {
+            attachment: AttachmentDescriptor {
+                byte_len,
+                ..valid.clone()
+            },
+        });
+        let actual = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+        let Some(Payload::Channels(ChannelResponse::AttachmentResolved { attachment })) =
+            actual.result
+        else {
+            panic!("expected resolved file descriptor");
+        };
+        assert_eq!(attachment.byte_len, byte_len);
+        assert_eq!(attachment.file, valid.file);
+    }
+}
+
+#[test]
+fn file_metadata_validation_applies_before_reserving() {
+    for name in ["", "   ", ".", "..", "../report", r"a\b", "bad\nname"] {
+        assert!(valid_file_metadata(name, "text/plain").is_err());
+    }
+    assert!(valid_file_metadata(&"x".repeat(256), "text/plain").is_err());
+    for mime in [
+        "",
+        "text",
+        "text/",
+        "/plain",
+        "text/pläin",
+        "text/plain; charset=UTF-8",
+        "text/*",
+    ] {
+        assert!(valid_file_metadata("report.txt", mime).is_err());
+    }
+    assert!(valid_file_metadata("report.json", "application/vnd.bkpr+json").is_ok());
+    let mut spec = AttachmentFileSpec {
+        display_name: "résumé.txt".into(),
+        mime_type: "text/plain".into(),
+        byte_len: MAX_FILE_ATTACHMENT_BYTES,
+        download_only: true,
+        alt_text: Some("x".repeat(MAX_ALT_TEXT_BYTES)),
+    };
+    assert!(spec.validate().is_ok());
+    spec.byte_len += 1;
+    assert!(spec.validate().is_err());
+    spec.byte_len = 0;
+    spec.alt_text.as_mut().unwrap().push('x');
+    assert!(spec.validate().is_err());
+    spec.alt_text = None;
+    assert!(spec.validate().is_ok());
+}
+
+#[test]
+fn legacy_attachment_json_and_read_requests_omit_the_extension() {
+    let old_json = json!({
+        "id": attachment_id(),
+        "media_type": "image/png",
+        "alt_text": "private picture",
+        "byte_len": 3,
+    });
+    assert_eq!(serde_json::to_value(descriptor()).unwrap(), old_json);
+    assert_eq!(
+        serde_json::from_value::<AttachmentDescriptor>(old_json).unwrap(),
+        descriptor()
+    );
+    for (legacy, legacy_request) in [
+        (
+            json!({ "method": "history", "channel_id": channel(), "limit": 1 }),
+            ChannelRequest::History {
+                channel_id: channel(),
+                before: None,
+                after: None,
+                limit: 1,
+                supports_file_attachments: false,
+            },
+        ),
+        (
+            json!({ "method": "read", "channel_id": channel(), "message_id": message_id() }),
+            ChannelRequest::Read {
+                channel_id: channel(),
+                message_id: message_id(),
+                supports_file_attachments: false,
+            },
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<ChannelRequest>(legacy).unwrap(),
+            legacy_request
+        );
+        assert!(
+            serde_json::to_value(&legacy_request)
+                .unwrap()
+                .get("supports_file_attachments")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn resolve_attachment_appends_an_observational_native_request() {
+    let mut b = Builder::new();
+    let channel = b.create_string("channel");
+    let attachment = b.create_string("attachment");
+    let request = g::ChannelRequestResolveAttachment::create(&mut b, channel, attachment);
+    let request = g::ChannelRequest::create_channel_request_resolve_attachment(&mut b, request);
+    assert_eq!(request.tag(), 21);
+    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::Operation::create_operation_channels(&mut b, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
+    else {
+        panic!("expected channel operation");
+    };
+    assert!(request.is_observational());
+    assert_eq!(
+        request,
+        ChannelRequest::ResolveAttachment {
+            channel_id: ChannelId("channel".into()),
+            attachment_id: attachment_id(),
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolved_file_preserves_non_utf8_host_path_in_native_and_json() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let mut attachment = file_descriptor();
+    let raw_path = b"/private/artifact-\xff";
+    let file = attachment.file.as_mut().unwrap();
+    file.host_path = OsString::from_vec(raw_path.to_vec()).into();
+    assert!(!format!("{file:?}").contains("private"));
+    let resolved = ChannelResponse::AttachmentResolved { attachment };
+    let json = serde_json::to_value(&resolved).unwrap();
+    assert_eq!(
+        json["attachment"]["file"]["host_path"]["unix_bytes"],
+        json!(raw_path)
+    );
+    assert!(json.get("bytes").is_none());
+    assert_eq!(
+        serde_json::from_value::<ChannelResponse>(json).unwrap(),
+        resolved
+    );
+
+    let mut codec = Codec::new();
+    let wire = codec.encode_response(&reply(resolved.clone())).unwrap();
+    assert!(wire.windows(raw_path.len()).any(|part| part == raw_path));
+    let Some(Payload::Channels(actual)) = decode_response(wire).unwrap().result else {
+        panic!("expected resolved file descriptor");
+    };
+    assert_eq!(actual, resolved);
+}
+
+#[test]
+fn native_history_budgets_each_expanded_file_descriptor() {
+    let mut row = renderable_message();
+    row.attachments[0] = file_descriptor();
+    let count = MAX_HISTORY_BYTES / MAX_POST_BYTES;
+    row.text.clear();
+    row.text = "x".repeat(MAX_HISTORY_BYTES / count - row.content_bytes());
+    let history = |row: &ChannelMessage| {
+        reply(ChannelResponse::History {
+            messages: vec![row.clone(); count],
+            next_before: None,
+            next_after: None,
+            cursor: cursor(count as u64),
+        })
+    };
+    let mut codec = Codec::new();
+    codec.encode_response(&history(&row)).unwrap();
+    row.attachments[0]
+        .file
+        .as_mut()
+        .unwrap()
+        .host_path
+        .push("longer");
+    let error = codec
+        .encode_response(&history(&row))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("channel history page exceeds byte limit"));
+
+    let mut b = Builder::new();
+    let id = b.create_string(row.message.id.as_ref());
+    let author_id = b.create_string(row.message.author.id.as_ref());
+    let author_name = b.create_string(&row.message.author.display_name);
+    let author =
+        g::ChannelParticipant::create(&mut b, author_id, g::ParticipantKind::User, author_name);
+    let mention = b.create_string(row.message.mentions[0].as_ref());
+    let mentions = b.create_vector([mention]);
+    let reply_to = b.create_string(row.message.reply_to.as_ref().unwrap().as_ref());
+    let attachment_id = b.create_string(row.message.attachments[0].as_ref());
+    let attachment_ids = b.create_vector([attachment_id]);
+    let summary = g::ChannelMessageSummary::create(
+        &mut b,
+        id,
+        1u64,
+        author,
+        0u64,
+        g::PostIntent::Note,
+        mentions,
+        Some(reply_to),
+        attachment_ids,
+        None::<Offset<[Offset<g::ChannelResolvedMentionSpan>]>>,
+        None::<Offset<g::ChannelSource>>,
+        None::<Offset<g::RoleAttribution>>,
+    );
+    let descriptor = native_descriptor(&mut b, &row.attachments[0]);
+    let attachments = b.create_vector([descriptor]);
+    let text = b.create_string(&row.text);
+    let alias = g::ChannelMessage::create(&mut b, summary, text, attachments, None::<Offset<str>>);
+    let messages = b.create_vector(vec![alias; count].as_slice());
+    let channel = b.create_string("channel");
+    let cursor = g::ChannelCursor::create(&mut b, channel, count as u64);
+    let response = g::ChannelResponseHistory::create(
+        &mut b,
+        messages,
+        None::<Offset<g::OptionalU64>>,
+        None::<Offset<g::OptionalU64>>,
+        cursor,
+    );
+    let response = g::ChannelResponse::create_channel_response_history(&mut b, response);
+    let error = decode_native_channel_response(&mut b, response).unwrap_err();
+    assert!(error.contains("channel history page exceeds byte limit"));
 }
 
 fn decode_native_channel_response(

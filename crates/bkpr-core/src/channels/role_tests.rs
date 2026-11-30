@@ -32,6 +32,7 @@ fn install(f: &Fixture, grant: &RoleGrant) -> Result<Option<RoleGrant>> {
 
 fn fetch(channel_id: &ChannelId, message: &MessageSummary) -> ChannelRequest {
     ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: channel_id.clone(),
         message_id: message.id.clone(),
     }

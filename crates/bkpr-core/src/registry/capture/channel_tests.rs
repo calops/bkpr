@@ -285,6 +285,7 @@ fn channel(
 
 fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
+        supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
         after: None,
@@ -1173,6 +1174,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             &registry,
             None,
             ChannelRequest::Read {
+                supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
             },
@@ -1189,6 +1191,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                 &registry,
                 None,
                 ChannelRequest::Read {
+                    supports_file_attachments: true,
                     channel_id: selector,
                     message_id,
                 },
@@ -1958,6 +1961,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &registry,
         &b,
         ChannelRequest::History {
+            supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,
             after: None,

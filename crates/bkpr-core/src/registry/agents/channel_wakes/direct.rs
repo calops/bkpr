@@ -11,6 +11,7 @@ impl Registry {
         connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
         ChannelRequest::Read {
+            supports_file_attachments: true,
             channel_id: channel_id.clone(),
             message_id: message_id.clone(),
         }

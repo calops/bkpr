@@ -1578,6 +1578,7 @@ impl Chat {
                 return Some((
                     JobKind::History { epoch, load },
                     Job::Request(ChannelRequest::History {
+                        supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
                         after,

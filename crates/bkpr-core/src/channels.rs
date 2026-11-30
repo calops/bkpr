@@ -18,6 +18,8 @@ use std::{
 };
 
 pub(crate) use store::catalog::CatalogRead;
+pub use store::files::{FileAccess, FileUpload, FileUploadStart, FileUploadStatus};
+mod artifacts;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -124,6 +126,8 @@ pub(crate) enum RosterScope<'a> {
 /// Channel storage and bounded subscription admission for one exclusively leased session.
 pub struct ChannelEngine {
     root: Arc<Path>,
+    session_id: Option<String>,
+    uploads: Arc<Mutex<store::files::ActiveUploads>>,
     store: Mutex<StoreSlot>,
     store_ready: Condvar,
     retirement_epoch: AtomicU64,
@@ -183,6 +187,8 @@ impl ChannelEngine {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root: root.into(),
+            session_id: None,
+            uploads: Arc::default(),
             store: Mutex::new(StoreSlot::Idle(None)),
             store_ready: Condvar::new(),
             retirement_epoch: AtomicU64::new(0),
@@ -199,6 +205,7 @@ impl ChannelEngine {
 
     pub(crate) fn for_session(root: PathBuf, session: &SessionInfo) -> Self {
         let mut engine = Self::new(root);
+        engine.session_id = Some(session.session_id.clone());
         engine.attention_origin = Some(
             serde_json::to_string(&attention_session(session))
                 .expect("typed attention origin serialization is infallible"),
@@ -472,6 +479,9 @@ impl ChannelEngine {
                 if writer.store.is_none() {
                     let mut store =
                         store::Store::open(&self.root).map_err(StoreAdmission::Storage)?;
+                    if let Some(id) = &self.session_id {
+                        store.set_session_id(id);
+                    }
                     store.launch_active = Some(self.launch_active.clone());
                     writer.store = Some(store);
                 }
@@ -826,6 +836,7 @@ fn validate_image(upload: &AttachmentUpload) -> Result<()> {
                 "animated PNG attachments are unsupported"
             );
         }
+        AttachmentMediaType::File => anyhow::bail!("legacy uploads require a PNG raster"),
     }
     Ok(())
 }

@@ -115,6 +115,7 @@ fn history(
     store
         .request(
             ChannelRequest::History {
+                supports_file_attachments: true,
                 channel_id: id.clone(),
                 before: None,
                 after: None,

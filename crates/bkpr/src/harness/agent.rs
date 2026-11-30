@@ -487,6 +487,7 @@ impl ChannelToolRequest {
                 after,
                 limit,
             } => ChannelRequest::History {
+                supports_file_attachments: true,
                 channel_id,
                 before,
                 after,

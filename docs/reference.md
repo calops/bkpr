@@ -884,6 +884,25 @@ the managed launch's host. Upload accepts a regular PNG file up to 4 MiB, not
 a URL or a symlink source. The daemon receives typed attachment bytes, not
 paths, and checks the current launch and channel access.
 
+Channel history carries attachment metadata, not file contents. A file
+descriptor identifies the owning session, immutable attachment ID, filename,
+MIME type, byte count, SHA-256 and path on the session host. The path isn't a
+capability. A local consumer must use the owning endpoint and its filesystem
+permissions; an SSH client must not interpret a remote path as local.
+`ResolveAttachment` checks current channel access and returns metadata without
+sending the file. For an old PNG this operation creates a read-only snapshot
+on demand; reading history does not.
+
+The file store accepts empty files and files through 1 GiB inclusive.
+Four streams may reserve space per session, with up to 4 GiB and 4096 unposted
+files, 32 GiB and 65536 retained files overall, and 256 MiB kept free at bulk
+admission. Posted originals stay with recoverable session history. Unposted
+files expire after 24 hours; admission reclaims expired files rather than
+evicting posted ones. A dropped partial transfer never yields an attachment ID.
+Only the uploader may post a newly staged bulk attachment. Posting its IDs is
+one transaction with the message. An older client can still read PNG history;
+a history page with a bulk file requires a client that supports file attachments.
+
 Discovery excludes self. `workspace` means backend execution membership, not a
 viewer's layout or repository directory. Explicit `session` and `all` scopes are
 limited to this daemon; `repository` compares canonical common Git directories

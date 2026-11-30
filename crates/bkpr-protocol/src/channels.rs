@@ -5,7 +5,10 @@
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 /// Maximum records in a list, roster, history or subscription page.
 pub const MAX_PAGE_LIMIT: u16 = 64;
@@ -23,8 +26,11 @@ pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_POST_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 bytes in a retained direct message.
 pub const MAX_DIRECT_MESSAGE_BYTES: usize = 64 * 1024;
-/// Maximum encoded bytes in one raster attachment.
+/// Maximum encoded bytes in one legacy PNG attachment.
 pub const MAX_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes in one immutable file attachment, inclusive.
+pub const MAX_FILE_ATTACHMENT_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_FILE_PATH_BYTES: usize = 4096;
 /// Maximum UTF-8 bytes in an opaque identifier or idempotency key.
 pub const MAX_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in a channel name or participant display label.
@@ -306,19 +312,26 @@ impl fmt::Debug for ChannelPost {
     }
 }
 
-/// Supported raster attachment media types; never inferred from a path or URL.
+/// Whether an immutable attachment uses the bounded PNG or bulk file path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttachmentMediaType {
     /// A bounded PNG raster image.
     #[serde(rename = "image/png")]
     Png,
+    /// An immutable file whose contents never travel in channel frames.
+    #[serde(rename = "file")]
+    File,
 }
 
-/// Upload bytes for a channel-owned immutable attachment.
+/// PNG bytes for the legacy bounded channel upload.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentUpload {
-    /// Format the uploaded bytes must decode as.
+    /// Only PNG is accepted by this bounded byte path.
+    #[serde(
+        serialize_with = "attachment_bytes::serialize_png_media",
+        deserialize_with = "attachment_bytes::deserialize_png_media"
+    )]
     pub media_type: AttachmentMediaType,
     /// Optional display or fallback description.
     pub alt_text: Option<String>,
@@ -336,18 +349,104 @@ impl fmt::Debug for AttachmentUpload {
     }
 }
 
-/// Immutable attachment metadata. Only a fetch returns the raster bytes.
+/// Immutable attachment metadata. File contents are not included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentDescriptor {
     /// Resource reference usable only in its owning channel.
     pub id: AttachmentId,
-    /// Validated format of the stored raster.
+    /// Whether the resource is a legacy PNG or a bulk file.
     pub media_type: AttachmentMediaType,
     /// Optional display or fallback description.
     pub alt_text: Option<String>,
-    /// Exact size of the encoded raster in bytes.
+    /// Exact size of the stored contents in bytes.
+    /// File attachments may be empty and are capped at [`MAX_FILE_ATTACHMENT_BYTES`].
     pub byte_len: u32,
+    /// Required for bulk files; older PNG attachments may not have host-local metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<AttachmentFile>,
+}
+
+/// Host-local metadata for one immutable session-owned attachment artifact.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentFile {
+    /// Durable identity of the owning session endpoint, not its current incarnation.
+    pub session_id: String,
+    /// Absolute path on the owning host, not a capability or necessarily a local path.
+    /// Must be NUL-free and at most 4096 encoded bytes.
+    #[serde(with = "crate::path_wire")]
+    pub host_path: PathBuf,
+    /// Display basename, independent of the storage key.
+    pub display_name: String,
+    /// Media type without parameters; does not establish that contents are safe to render.
+    pub mime_type: String,
+    /// Lowercase hexadecimal SHA-256 of the exact stored contents.
+    pub sha256: String,
+    /// The artifact is exposed as a download, not as an inline preview.
+    pub download_only: bool,
+}
+
+impl fmt::Debug for AttachmentFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentFile").finish_non_exhaustive()
+    }
+}
+
+impl AttachmentFile {
+    /// Validate bounded artifact metadata and the absolute host path without accessing it.
+    pub fn validate(&self) -> Result<()> {
+        valid_id(&self.session_id)?;
+        valid_file_metadata(&self.display_name, &self.mime_type)?;
+        valid_file_sha256(&self.sha256)?;
+        valid_file_host_path(&self.host_path)
+    }
+
+    fn content_bytes(&self) -> usize {
+        self.session_id.len()
+            + self.host_path.as_os_str().as_encoded_bytes().len()
+            + self.display_name.len()
+            + self.mime_type.len()
+            + self.sha256.len()
+            + size_of::<bool>()
+    }
+}
+
+/// Caller-supplied file metadata used before the session reserves upload storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentFileSpec {
+    /// UTF-8 display basename, not a storage key.
+    pub display_name: String,
+    /// Media type without parameters.
+    pub mime_type: String,
+    /// Exact number of bytes the sender will transfer.
+    pub byte_len: u64,
+    /// Whether the sender requests download-only presentation.
+    pub download_only: bool,
+    /// Optional display or fallback description.
+    pub alt_text: Option<String>,
+}
+
+impl AttachmentFileSpec {
+    /// Validate file metadata, alt text and the inclusive 1 GiB size bound.
+    pub fn validate(&self) -> Result<()> {
+        valid_file_metadata(&self.display_name, &self.mime_type)?;
+        valid_alt_text(self.alt_text.as_deref())?;
+        valid_file_attachment_size(self.byte_len)
+    }
+}
+
+impl AttachmentDescriptor {
+    pub(crate) fn validate(&self) -> Result<()> {
+        valid_id(self.id.as_ref())?;
+        valid_alt_text(self.alt_text.as_deref())?;
+        valid_attachment_descriptor_size(self.media_type, self.file.is_some(), self.byte_len)?;
+        if let Some(file) = &self.file {
+            file.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Position in one durable channel's change stream, separate from post sequence.
@@ -510,8 +609,8 @@ pub struct ChannelMessage {
 }
 
 impl ChannelMessage {
-    /// Count UTF-8 bytes of the body and variable-size metadata, reference identities
-    /// and mention offsets. Raster bytes are fetched separately and do not count.
+    /// Count body bytes and variable-size metadata, including raw host path bytes,
+    /// reference identities and mention offsets. Attachment contents do not count.
     pub fn content_bytes(&self) -> usize {
         let message = &self.message;
         self.text.len()
@@ -552,6 +651,10 @@ impl ChannelMessage {
                 .map(|attachment| {
                     attachment.id.as_ref().len()
                         + attachment.alt_text.as_ref().map_or(0, String::len)
+                        + attachment
+                            .file
+                            .as_ref()
+                            .map_or(0, AttachmentFile::content_bytes)
                 })
                 .sum::<usize>()
     }
@@ -671,6 +774,9 @@ pub enum ChannelRequest {
         after: Option<u64>,
         /// Maximum number of posts, which may be reduced by [`MAX_HISTORY_BYTES`].
         limit: u16,
+        /// Opt in to bulk file descriptors, which legacy decoders cannot read.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_file_attachments: bool,
     },
     /// Read one message, without moving the caller's read position.
     Read {
@@ -678,6 +784,9 @@ pub enum ChannelRequest {
         channel_id: ChannelId,
         /// Exact message to read.
         message_id: MessageId,
+        /// Opt in to bulk file descriptors, which legacy decoders cannot read.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_file_attachments: bool,
     },
     /// Advance this participant's read position, independent of notification delivery.
     MarkRead {
@@ -770,9 +879,17 @@ pub enum ChannelRequest {
         /// Part of the retry fingerprint; not a channel access grant.
         coordinator_grant_id: crate::roles::RoleGrantId,
     },
+    /// Resolve immutable metadata under the owning channel's current access policy.
+    /// Does not read or transfer file contents.
+    ResolveAttachment {
+        /// Owning channel.
+        channel_id: ChannelId,
+        /// Exact immutable resource to resolve.
+        attachment_id: AttachmentId,
+    },
 }
 
-/// Typed channel replies. Only an attachment fetch includes encoded raster bytes.
+/// Typed channel replies. Only a legacy PNG fetch includes attachment contents.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChannelResponse {
@@ -858,13 +975,16 @@ pub enum ChannelResponse {
         /// Reference and metadata of the stored resource.
         attachment: AttachmentDescriptor,
     },
-    /// Fetched immutable attachment.
+    /// Fetched immutable legacy PNG.
+    #[serde(
+        serialize_with = "attachment_bytes::serialize_response",
+        deserialize_with = "attachment_bytes::deserialize_response"
+    )]
     Attachment {
         /// Metadata of the resource.
         attachment: AttachmentDescriptor,
         /// Encoded raster; native decoding shares the receive allocation, and
         /// diagnostic JSON uses padded standard Base64.
-        #[serde(with = "attachment_bytes")]
         bytes: bytes::Bytes,
     },
     /// Page of the live catalog at a fixed baseline, ordered by workspace and channel ID.
@@ -894,6 +1014,11 @@ pub enum ChannelResponse {
         /// Exclusive continuation when more records are available.
         next_after: Option<ParticipantId>,
     },
+    /// Resolved metadata for one immutable attachment, with no file contents.
+    AttachmentResolved {
+        /// Immutable attachment metadata.
+        attachment: AttachmentDescriptor,
+    },
 }
 
 impl fmt::Debug for ChannelResponse {
@@ -915,16 +1040,70 @@ impl fmt::Debug for ChannelResponse {
             Self::CatalogChanges { .. } => "CatalogChanges",
             Self::CatalogReset {} => "CatalogReset",
             Self::UserRoster { .. } => "UserRoster",
+            Self::AttachmentResolved { .. } => "AttachmentResolved",
         };
         f.debug_struct(variant).finish_non_exhaustive()
     }
 }
 
 mod attachment_bytes {
-    use super::{MAX_ATTACHMENT_BYTES, valid_attachment_size};
+    use super::{
+        AttachmentDescriptor, AttachmentMediaType, MAX_ATTACHMENT_BYTES, valid_attachment_size,
+        valid_png_attachment, validate_png_attachment_bytes,
+    };
     use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
-    use serde::{Deserializer, Serializer, de, ser};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
     use std::fmt;
+
+    pub(super) fn serialize_png_media<S: Serializer>(
+        media: &AttachmentMediaType,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        valid_png_attachment(*media).map_err(ser::Error::custom)?;
+        media.serialize(serializer)
+    }
+
+    pub(super) fn deserialize_png_media<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AttachmentMediaType, D::Error> {
+        let media = AttachmentMediaType::deserialize(deserializer)?;
+        valid_png_attachment(media).map_err(de::Error::custom)?;
+        Ok(media)
+    }
+
+    pub(super) fn serialize_response<S: Serializer>(
+        attachment: &AttachmentDescriptor,
+        bytes: &bytes::Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Fields<'a> {
+            attachment: &'a AttachmentDescriptor,
+            #[serde(serialize_with = "serialize")]
+            bytes: &'a [u8],
+        }
+
+        validate_png_attachment_bytes(attachment, bytes.len()).map_err(ser::Error::custom)?;
+        attachment.validate().map_err(ser::Error::custom)?;
+        Fields { attachment, bytes }.serialize(serializer)
+    }
+
+    pub(super) fn deserialize_response<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<(AttachmentDescriptor, bytes::Bytes), D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            attachment: AttachmentDescriptor,
+            #[serde(deserialize_with = "deserialize")]
+            bytes: bytes::Bytes,
+        }
+
+        let Fields { attachment, bytes } = Fields::deserialize(deserializer)?;
+        validate_png_attachment_bytes(&attachment, bytes.len()).map_err(de::Error::custom)?;
+        attachment.validate().map_err(de::Error::custom)?;
+        Ok((attachment, bytes))
+    }
 
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         valid_attachment_size(bytes.len()).map_err(<S::Error as ser::Error>::custom)?;
@@ -977,6 +1156,7 @@ impl ChannelRequest {
                 | Self::Read { .. }
                 | Self::Subscribe { .. }
                 | Self::GetAttachment { .. }
+                | Self::ResolveAttachment { .. }
                 | Self::CatalogSnapshot { .. }
                 | Self::CatalogSubscribe { .. }
         )
@@ -1102,6 +1282,7 @@ impl ChannelRequest {
                 before,
                 after,
                 limit,
+                ..
             } => {
                 valid_id(channel_id.as_ref())?;
                 ensure!(*before != Some(0), "channel history bound cannot be zero");
@@ -1114,6 +1295,7 @@ impl ChannelRequest {
             Self::Read {
                 channel_id,
                 message_id,
+                ..
             } => {
                 valid_id(channel_id.as_ref())?;
                 valid_id(message_id.as_ref())
@@ -1136,10 +1318,15 @@ impl ChannelRequest {
             }
             Self::UploadAttachment { channel_id, upload } => {
                 valid_id(channel_id.as_ref())?;
+                valid_png_attachment(upload.media_type)?;
                 valid_alt_text(upload.alt_text.as_deref())?;
                 valid_attachment_size(upload.bytes.len())
             }
             Self::GetAttachment {
+                channel_id,
+                attachment_id,
+            }
+            | Self::ResolveAttachment {
                 channel_id,
                 attachment_id,
             } => {
@@ -1241,6 +1428,99 @@ pub(crate) fn valid_alt_text(value: Option<&str>) -> Result<()> {
             |text| text.len() <= MAX_ALT_TEXT_BYTES && !text.chars().any(char::is_control)
         ),
         "invalid attachment alt text"
+    );
+    Ok(())
+}
+
+/// Validate a display basename (up to 255 UTF-8 bytes) and a bare ASCII media type.
+/// Reject separators, control characters, dot components and MIME parameters.
+pub fn valid_file_metadata(display_name: &str, mime_type: &str) -> Result<()> {
+    ensure!(
+        display_name.len() <= 255
+            && !display_name.trim().is_empty()
+            && !matches!(display_name, "." | "..")
+            && !display_name.contains(['/', '\\'])
+            && !display_name.chars().any(char::is_control),
+        "invalid attachment display name"
+    );
+    let valid_token = |token: &str| {
+        (1..=127).contains(&token.len())
+            && token.as_bytes()[0].is_ascii_alphanumeric()
+            && token.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    ensure!(
+        mime_type
+            .split_once('/')
+            .is_some_and(|(kind, subtype)| valid_token(kind) && valid_token(subtype)),
+        "invalid attachment MIME type"
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_file_host_path(path: &Path) -> Result<()> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    ensure!(
+        bytes.len() <= MAX_FILE_PATH_BYTES && path.is_absolute() && !bytes.contains(&0),
+        "invalid attachment host path"
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_file_sha256(sha256: &str) -> Result<()> {
+    ensure!(
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid attachment SHA-256"
+    );
+    Ok(())
+}
+
+fn valid_file_attachment_size(size: u64) -> Result<()> {
+    ensure!(
+        size <= MAX_FILE_ATTACHMENT_BYTES,
+        "channel file attachment size exceeds limit"
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_attachment_descriptor_size(
+    media_type: AttachmentMediaType,
+    has_file: bool,
+    byte_len: u32,
+) -> Result<()> {
+    match media_type {
+        AttachmentMediaType::Png => valid_attachment_size(byte_len as usize),
+        AttachmentMediaType::File => {
+            ensure!(has_file, "file attachment metadata is missing");
+            valid_file_attachment_size(u64::from(byte_len))
+        }
+    }
+}
+
+pub(crate) fn valid_png_attachment(media_type: AttachmentMediaType) -> Result<()> {
+    ensure!(
+        media_type == AttachmentMediaType::Png,
+        "only PNG attachments can use the legacy byte path"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_png_attachment_bytes(
+    attachment: &AttachmentDescriptor,
+    len: usize,
+) -> Result<()> {
+    valid_png_attachment(attachment.media_type)?;
+    ensure!(
+        attachment.byte_len as usize == len,
+        "attachment size mismatch"
     );
     Ok(())
 }

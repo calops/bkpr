@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "file_tests.rs"]
+mod file_tests;
+
 #[path = "role_tests.rs"]
 mod role_tests;
 
@@ -393,6 +396,7 @@ fn posted(response: ChannelResponse) -> MessageSummary {
 
 fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequest {
     ChannelRequest::History {
+        supports_file_attachments: true,
         channel_id: channel.clone(),
         before,
         after: None,
@@ -516,6 +520,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
         f.as_actor(
             &f.b,
             ChannelRequest::Read {
+                supports_file_attachments: true,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -552,6 +557,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
         f.as_actor(
             &f.b,
             ChannelRequest::Read {
+                supports_file_attachments: true,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -909,6 +915,7 @@ fn wake_claim_uses_oldest_channel_and_caps_each_batch_in_sequence_order() {
         .with_store(|store| {
             store.compact_message(
                 ChannelRequest::Read {
+                    supports_file_attachments: true,
                     channel_id: ChannelId("#desk".into()),
                     message_id: between.id.clone(),
                 },
@@ -1216,6 +1223,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     changed.source.as_mut().unwrap().message_id = MessageId("different-source-post".into());
     assert!(run(send(&id, changed)).is_err());
     let ChannelResponse::Message { message: actual } = run(ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: id.clone(),
         message_id: message.id.clone(),
     })
@@ -1514,6 +1522,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
             if messages.len() == 1 && messages[0].message == message && messages[0].attachments == [attachment.clone()])
     );
     let response = run(ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: id,
         message_id: message.id.clone(),
     })
@@ -2050,6 +2059,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
     }
     f.as_actor(&f.a, mark(&id, count)).unwrap();
     let after = |after| ChannelRequest::History {
+        supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
         after: Some(after),
@@ -2142,6 +2152,7 @@ fn compact_history_pages_bound_serialized_mention_metadata() {
             .with_store(|store| {
                 store.compact_history(
                     ChannelRequest::History {
+                        supports_file_attachments: true,
                         channel_id: id.clone(),
                         before: None,
                         after: Some(bound),
