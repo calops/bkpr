@@ -21,8 +21,10 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
+import random
 import pwd
 import select
 import shlex
@@ -225,7 +227,7 @@ def measure(owned: OwnedProcesses, tools: dict[str, Path], argv: list, work: Pat
     try:
         completed = subprocess.run([str(tools["time"]), "-q", "-f", "%M %U %S", "-o", str(usage),
                                     *map(str, argv)], env=env, cwd=work, input=batch,
-                                   capture_output=True, timeout=120, check=False)
+                                   capture_output=True, timeout=900, check=False)
         elapsed = (time.monotonic_ns() - start) / 1_000_000_000
     finally:
         stop.set()
@@ -267,12 +269,14 @@ os.execv(command[0], command)
 
 def workload(owned: OwnedProcesses, tools: dict[str, Path], work: Path, client_env: dict[str, str],
              configs: dict[str, Path], result: dict,
-             product: tuple[Path, dict[str, str], Path] | None) -> None:
+             product: tuple[Path, dict[str, str], Path] | None, sizes: tuple[int, ...],
+             topology_filter: str | None) -> None:
     source, dest = work / "source", work / "destination"
-    for size in SIZES:
+    for size in sizes:
+        generator = random.Random(size)
         with source.open("wb") as stream:
             for _ in range(size // MIB):
-                stream.write(os.urandom(MIB))
+                stream.write(generator.randbytes(MIB))
             stream.flush()
             os.fsync(stream.fileno())
         checksum = digest(source)
@@ -281,6 +285,8 @@ def workload(owned: OwnedProcesses, tools: dict[str, Path], work: Path, client_e
         if product:
             probe, endpoint_env, state = product
             for topology in ("local", *configs):
+                if topology_filter is not None and topology != topology_filter:
+                    continue
                 values = {**endpoint_env, "HOST": DESTINATION if topology in configs else "",
                           "SSH_CONFIG": str(configs.get(topology, "")), "SOURCE": str(source),
                           "DESTINATION": str(dest), "SIZE": str(size)}
@@ -310,7 +316,12 @@ def workload(owned: OwnedProcesses, tools: dict[str, Path], work: Path, client_e
             if metrics["exit"] == 0:
                 case["destination"] = file_size(dest)
                 case["verified"] = digest(dest) == checksum
-                case["mib_per_second"] = size / MIB / metrics["seconds"]
+                if product:
+                    stages = json.loads(metrics["stdout"])["stage_ns"]
+                    case["mib_per_second"] = {stage: size * 1e9 / (MIB * stages[stage])
+                                              for stage in ("upload", "download")}
+                else:
+                    case["mib_per_second"] = size / MIB / metrics["seconds"]
             else:
                 case["verified"] = False
                 if reflink_unavailable:
@@ -330,9 +341,14 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="new evidence directory on the measured filesystem")
     parser.add_argument("--pair", type=Path, help="immutable matching native bkpr and bkprd")
     parser.add_argument("--probe", type=Path, help="native probe executable (product mode)")
+    parser.add_argument("--size-mib", type=int, choices=tuple(size // MIB for size in SIZES))
+    parser.add_argument("--topology", choices=("local", "ssh-clear", "ssh-shaped"),
+                        help="limit the product matrix to one topology")
     args = parser.parse_args()
     if bool(args.pair) != bool(args.probe):
         parser.error("--pair and --probe are required together")
+    if args.topology and not args.probe:
+        parser.error("--topology requires --probe")
     if sys.platform != "linux" or os.getuid() == 0:
         parser.error("requires a non-root Linux login")
     if args.pair:
@@ -407,6 +423,8 @@ def main() -> None:
                             "home": host_env["HOME"], "isolated_environment": True}
                 opened = request(args.pair, host_env, daemon, family, "session_open", name=SESSION,
                                  defaults=defaults, initial=None)
+                other = request(args.pair, host_env, daemon, family, "session_open",
+                                name=f"{SESSION}-other", defaults=defaults, initial=None)
                 session = Path(opened["socket"])
                 ready = root / "echo-ready"
                 responder = """
@@ -446,10 +464,12 @@ for line in sys.stdin.buffer:
                 result["disk"]["daemon_filesystem"] = owned.command([tools["df"], "-B1", "-T", state]).stdout.decode()
                 result["remote_state_mask"] = "same-UID, private bind mount in the remote probe only"
                 product = (args.probe, {"SOCKET": str(session), "DAEMON_SOCKET": str(daemon),
+                                        "OTHER_SOCKET": str(other["socket"]),
                                         "SESSION": SESSION, "REMOTE_BKPR": str(remote),
                                         "PANE": pane_id, "WORKSPACE": workspace_id}, state)
             write_json(out / "summary.json", result)
-            workload(owned, tools, work, client_env, configs, result, product)
+            sizes = (args.size_mib * MIB,) if args.size_mib else SIZES
+            workload(owned, tools, work, client_env, configs, result, product, sizes, args.topology)
         finally:
             owned.close()
 

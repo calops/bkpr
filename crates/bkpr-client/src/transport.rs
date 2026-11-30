@@ -70,21 +70,30 @@ async fn request_frame_async(
     frame: Vec<u8>,
     response_limit: usize,
 ) -> Result<Response> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     tokio::time::timeout(Duration::from_secs(15), async {
         stream.write_all(&frame).await?;
-        let mut header = [0; wire::HEADER_LEN];
-        stream.read_exact(&mut header).await?;
-        let length = wire::frame_payload_len(&header, Kind::Response, response_limit)?;
-        let mut payload = vec![0; length];
-        stream.read_exact(&mut payload).await?;
-        validate_response(wire::decode_response_owned(payload)?)
+        read_response_async(stream, response_limit).await
     })
     .await
     .context("native response deadline")
     .and_then(|response| response)
     .context(OutcomeUnknown)
 }
+
+async fn read_response_async(
+    stream: &mut tokio::net::UnixStream,
+    limit: usize,
+) -> Result<Response> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0; wire::HEADER_LEN];
+    stream.read_exact(&mut header).await?;
+    let length = wire::frame_payload_len(&header, Kind::Response, limit)?;
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).await?;
+    validate_response(wire::decode_response_owned(payload)?)
+}
+
 #[derive(Debug)]
 struct OutcomeUnknown;
 impl std::fmt::Display for OutcomeUnknown {
@@ -203,6 +212,7 @@ fn request_client_stream(
 }
 
 const FILE_RECEIPT_LIMIT: usize = 16 * 1024;
+pub(crate) const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn file_admission(
     stream: &mut UnixStream,
@@ -221,8 +231,18 @@ pub(crate) fn file_admission(
     )?)
 }
 
-pub(crate) fn file_receipt(stream: &mut UnixStream) -> Result<Payload> {
-    checked_payload_response(read_response(stream, FILE_RECEIPT_LIMIT).context(OutcomeUnknown)?)
+/// The caller has written the complete FIN. Drain a bounded reply even after
+/// cancellation; a validated rejection is known, but a lost response is not.
+pub(crate) async fn file_receipt(stream: &mut tokio::net::UnixStream) -> Result<Payload> {
+    let response = tokio::time::timeout(
+        FILE_STREAM_TIMEOUT,
+        read_response_async(stream, FILE_RECEIPT_LIMIT),
+    )
+    .await
+    .context("file upload receipt deadline")
+    .and_then(|response| response)
+    .context(OutcomeUnknown)?;
+    checked_payload_response(response)
 }
 
 fn read_response(stream: &mut UnixStream, limit: usize) -> Result<Response> {

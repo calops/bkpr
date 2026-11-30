@@ -739,14 +739,18 @@ impl BoundSocket {
                             startup.cancel();
                         }
                         if bulk_files::is_opener(&request.operation) {
-                            drop(request_buffer);
-                            drop(pending_response.take());
                             let live = || !shutdown.load(Ordering::Acquire) && !closing.load(Ordering::Acquire);
                             let track_receipt = || PendingResponse::track_live(&responses, &live);
+                            // Keep the decoded body charged while waiting on authentication. Only a
+                            // validated request in a claimed transfer slot leaves the native path.
+                            let enter_stream = || {
+                                drop(request_buffer);
+                                drop(pending_response.take());
+                            };
                             let result = bulk_files::serve(
-                                registry, &stream, request.operation, &bulk_workers, &live, &track_receipt,
+                                registry, &stream, request.operation, &bulk_workers, &live, enter_stream, &track_receipt,
                             );
-                            if !matches!(result, Ok(None)) {
+                            if pending_response.is_none() && !matches!(result, Ok(None)) {
                                 pending_response = track_receipt().ok();
                             }
                             return result;

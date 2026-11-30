@@ -289,11 +289,17 @@ fn exercise(
     report: &mut Report,
 ) -> Result<()> {
     report.timed("pane_ready", || pane.wait_for(endpoint, READY))?;
-    let idle = report.timed("pane_idle_sample", || pane.sample(endpoint))?;
-    report.checks.insert(
-        "idle_input_to_visible_ns",
-        json!(nanos(idle.seen.duration_since(idle.sent))),
-    );
+    let idle = report.timed("pane_idle_sample", || {
+        (0..12)
+            .map(|_| {
+                let sample = pane.sample(endpoint)?;
+                Ok(nanos(sample.seen.duration_since(sample.sent)))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    report
+        .checks
+        .insert("idle_input_to_visible_ns", json!(idle));
 
     let cancel = CancellationToken::new();
     let client = TransferClient::User(endpoint);
@@ -363,6 +369,26 @@ fn exercise(
         .checks
         .insert("status_after_upload", json!("committed"));
     post_and_read(endpoint, channel, &uploaded, report)?;
+    if fixture.host.is_empty() {
+        report.timed("wrong_session", || {
+            let mut other = RegisteredClient::register(&env_path("BKPR_BENCH_OTHER_SOCKET")?)?;
+            ensure!(
+                other.info().name != fixture.session,
+                "expected unrelated session"
+            );
+            other.activate_once(false)?;
+            let client = TransferClient::User(other.endpoint());
+            let status = client.status(channel, &upload_key);
+            let descriptor = client.resolve(channel, &uploaded.id);
+            other.detach()?;
+            ensure!(
+                (matches!(status, Ok(None)) || status.is_err_and(|error| !outcome_unknown(&error)))
+                    && descriptor.is_err_and(|error| !outcome_unknown(&error)),
+                "another session could recover a foreign attachment"
+            );
+            Ok(())
+        })?;
+    }
 
     let destination = &fixture.destination;
     let wrong_channel = report.timed("download_wrong_channel", || {
@@ -456,6 +482,9 @@ fn verify_interruption_and_digest(
     let key = Uuid::new_v4().to_string();
     let interrupted = CancellationToken::new();
     let mut cancelled_at = None;
+    let mut second = Source::open(&path)?;
+    let second_key = Uuid::new_v4().to_string();
+    let mut concurrent = None;
     let stopped = report.timed("interrupt_upload", || {
         client.upload(
             channel,
@@ -466,6 +495,14 @@ fn verify_interruption_and_digest(
             |bytes| {
                 if bytes > 64 * 1024 && cancelled_at.is_none() {
                     cancelled_at = Some(bytes);
+                    concurrent = Some(client.upload(
+                        channel,
+                        &second_key,
+                        &mut second,
+                        metadata(),
+                        &CancellationToken::new(),
+                        |_| {},
+                    ));
                     interrupted.cancel();
                 }
             },
@@ -477,6 +514,14 @@ fn verify_interruption_and_digest(
             && stopped.is_err_and(|error| !outcome_unknown(&error)),
         "expected an interrupted upload after native bulk began and before its commit"
     );
+    let concurrent = concurrent.context("concurrent transfer did not start")??;
+    ensure!(
+        client.status(channel, &second_key)?.as_ref() == Some(&concurrent),
+        "cancelling the first transfer lost the concurrent upload receipt"
+    );
+    report
+        .checks
+        .insert("concurrent_upload", json!("committed_during_first_upload"));
     report
         .checks
         .insert("interrupted_upload_progress_bytes", json!(cancelled_at));
@@ -697,6 +742,10 @@ fn verify_open(
             !cache.try_exists()? || fs::read_dir(cache)?.next().is_none(),
             "local Open wrote a cache copy"
         );
+        report.checks.insert(
+            "managed_allocated_bytes",
+            json!(opened.metadata()?.blocks() * 512),
+        );
         report
             .checks
             .insert("open_mode", json!("managed_host_path_no_cache_copy"));
@@ -709,6 +758,10 @@ fn verify_open(
         Err(error) => return Err(error).context("stat of remote host path on the client"),
     };
     let cache_inode = inode(&opened)?;
+    report.checks.insert(
+        "cache_allocated_bytes",
+        json!(opened.metadata()?.blocks() * 512),
+    );
     ensure!(
         opened.starts_with(cache)
             && opened != file.host_path
@@ -1053,6 +1106,10 @@ fn measured_transfer<T>(
     if let Some(error) = latency_error {
         return Err(error);
     }
+    ensure!(
+        fully_within_count > 0,
+        "pane made no complete input-to-scene round trip during {stage}"
+    );
     Ok(value)
 }
 

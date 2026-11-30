@@ -105,6 +105,7 @@ impl Lease {
     fn revoke(&self) {
         let mut state = self.state.lock().unwrap();
         state.revoked = true;
+        self.cancellation.cancel();
         // Observations are cancellable; accepted mutations must drain their
         // actual reply rather than manufacturing an unknown outcome.
         for request in state
@@ -114,8 +115,6 @@ impl Lease {
         {
             let _ = request.stream.shutdown(Shutdown::Both);
         }
-        drop(state);
-        self.cancellation.cancel();
     }
 }
 /// Admission classes let remote observations exhaust only their own capacity.
@@ -277,11 +276,16 @@ impl Endpoint {
         self.lease.session_id.as_deref()
     }
 
+    pub(crate) fn file_cancellation(&self) -> &tokio_util::sync::CancellationToken {
+        &self.lease.cancellation
+    }
+
     pub(crate) fn with_file_stream<T>(
         &self,
         request: bkpr_protocol::channels::ChannelRequest,
-        cancel: &tokio_util::sync::CancellationToken,
-        run: impl FnOnce(&mut UnixStream, Payload) -> Result<T>,
+        cancel: &crate::channel_files::TransferCancellation<'_>,
+        runtime: &tokio::runtime::Runtime,
+        run: impl FnOnce(&mut crate::channel_files::FileStream<'_>, Payload) -> Result<T>,
     ) -> Result<T> {
         self.ensure_live()?;
         let authority = self
@@ -298,11 +302,20 @@ impl Endpoint {
         } else {
             ConnectionPurpose::Control
         };
-        let mut stream = self.connector.connect_cancellable(purpose, cancel)?;
-        let _guard = self.track_request(&stream, true)?;
-        crate::channel_files::with_cancel(&mut stream, cancel, |stream| {
+        let stream = runtime.block_on(async {
+            let user_cancel = cancel.user();
+            tokio::select! {
+                biased;
+                _ = self.wait_revoked() => Err(DetachedBeforeDispatch.into()),
+                stream = self.connector.connect_async(purpose, user_cancel) => stream,
+            }
+        })?;
+        self.ensure_live()?;
+        // FileStream watches the lease until FIN, then drains an upload receipt.
+        // Tracking it as an ordinary observation would close that receipt socket.
+        crate::channel_files::with_cancel(stream, cancel, runtime, |stream| {
             let op = Operation::Channels { request };
-            let payload = super::file_admission(stream, Some(authority), op)?;
+            let payload = super::file_admission(stream.socket(), Some(authority), op)?;
             run(stream, payload)
         })
     }
@@ -995,8 +1008,11 @@ impl Drop for RegisteredClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel_files::{Source, TransferClient, UploadMetadata};
     use bkpr_protocol::{ClientEvent, PROTOCOL_VERSION, Response};
+    use bkpr_protocol::{bulk, channels::*};
     use std::{io::Write, os::unix::net::UnixListener, sync::mpsc, thread};
+    use tokio_util::sync::CancellationToken;
 
     fn stop_endpoint(socket: &Path) -> Endpoint {
         Endpoint::new(
@@ -1006,6 +1022,139 @@ mod tests {
                 token: "fixture-token".into(),
             }),
         )
+    }
+
+    fn file_endpoint(socket: PathBuf) -> Endpoint {
+        Endpoint::from_connector(
+            Arc::new(LocalConnector(socket)),
+            Some(ClientAuthority {
+                client_id: "client".into(),
+                token: "fixture-token".into(),
+            }),
+            Some(session().session_id),
+        )
+    }
+
+    fn upload_fixture(
+        endpoint: &Endpoint,
+        path: &Path,
+        cancel: &CancellationToken,
+        progress: impl FnMut(u64),
+    ) -> Result<AttachmentDescriptor> {
+        TransferClient::User(endpoint).upload(
+            &ChannelId("fixture-channel".into()),
+            "fixture-key",
+            &mut Source::open(path)?,
+            UploadMetadata {
+                display_name: "source.txt",
+                media_type: "text/plain",
+                alt_text: None,
+            },
+            cancel,
+            progress,
+        )
+    }
+
+    #[test]
+    fn upload_drains_original_receipt_after_fin_and_cancellation() {
+        for retire_lease in [false, true] {
+            // Durable success, definite rejection, and a lost receipt are distinct.
+            for known in [Some(true), Some(false), None] {
+                let directory = tempfile::tempdir().unwrap();
+                let source = directory.path().join("source.txt");
+                std::fs::write(&source, []).unwrap();
+                let socket = directory.path().join("file.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                let endpoint = file_endpoint(socket);
+                let lease = endpoint.lease.clone();
+                let cancel = CancellationToken::new();
+                let server_cancel = cancel.clone();
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    assert!(matches!(
+                        read_request(&mut stream).operation,
+                        Operation::Client { request, .. }
+                            if matches!(*request, Operation::Channels {
+                                request: ChannelRequest::BeginFile { .. }
+                            })
+                    ));
+                    stream
+                        .write_all(&response(serde_json::json!({"ready": true})))
+                        .unwrap();
+                    bulk::receive(&mut stream, &mut std::io::sink(), 0).unwrap();
+                    if retire_lease {
+                        lease.revoke();
+                    } else {
+                        server_cancel.cancel();
+                    }
+                    if let Some(ok) = known {
+                        let result = ok.then(|| {
+                            Payload::Channels(ChannelResponse::AttachmentResolved {
+                                attachment: AttachmentDescriptor {
+                                    id: AttachmentId("fixture-attachment".into()),
+                                    media_type: AttachmentMediaType::File,
+                                    alt_text: None,
+                                    byte_len: 0,
+                                    file: Some(AttachmentFile {
+                                        session_id: session().session_id,
+                                        host_path: "/private/artifacts/file".into(),
+                                        display_name: "source.txt".into(),
+                                        mime_type: "text/plain".into(),
+                                        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                                        download_only: false,
+                                    }),
+                                },
+                            })
+                        });
+                        stream
+                            .write_all(&reply(Response {
+                                version: PROTOCOL_VERSION,
+                                ok,
+                                result,
+                                error: (!ok).then(|| "upload rejected".into()),
+                                failure: None,
+                            }))
+                            .unwrap();
+                    }
+                });
+                let result = upload_fixture(&endpoint, &source, &cancel, |_| {});
+                server.join().unwrap();
+                match known {
+                    Some(true) => assert_eq!(result.unwrap().id.as_ref(), "fixture-attachment"),
+                    Some(false) => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.to_string(), "upload rejected");
+                        assert!(!super::super::outcome_unknown(&error));
+                    }
+                    None => assert!(super::super::outcome_unknown(&result.unwrap_err())),
+                }
+                assert_eq!(endpoint.is_revoked(), retire_lease);
+            }
+        }
+    }
+
+    #[test]
+    fn lease_retirement_before_upload_fin_cancels_the_transfer() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        let socket = directory.path().join("file.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let endpoint = file_endpoint(socket);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream
+                .write_all(&response(serde_json::json!({"ready": true})))
+                .unwrap();
+            assert!(bulk::receive(&mut stream, &mut std::io::sink(), 7).is_err());
+        });
+        let error = upload_fixture(&endpoint, &source, &CancellationToken::new(), |_| {
+            endpoint.lease.revoke();
+        })
+        .unwrap_err();
+        assert!(!super::super::outcome_unknown(&error));
+        server.join().unwrap();
     }
 
     #[test]

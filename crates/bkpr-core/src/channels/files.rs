@@ -221,6 +221,17 @@ impl ChannelEngine {
         Ok((attachment, reader))
     }
 
+    /// Recheck the same channel ACL as `open_file` without resolving or opening a snapshot.
+    pub(crate) fn check_file_read(
+        &self,
+        access: &FileAccess<'_>,
+        channel: &ChannelId,
+    ) -> Result<()> {
+        self.with_role_store(&access.cancelled, |store| {
+            store.file_reader(access, channel).map(|_| ())
+        })
+    }
+
     /// Reserve bounded staging under the authenticated caller. Opens no caller-supplied path.
     pub fn begin_file(
         &self,
@@ -445,6 +456,11 @@ fn valid_scope(access: &FileAccess<'_>, key: &str) -> Result<()> {
 }
 
 impl Store {
+    fn file_reader(&self, access: &FileAccess<'_>, channel: &ChannelId) -> Result<ParticipantId> {
+        let (_, authority) = self.file_access(channel, access.admit, access.workspace)?;
+        Ok(authority.actor.id)
+    }
+
     fn file_access(
         &self,
         channel: &ChannelId,

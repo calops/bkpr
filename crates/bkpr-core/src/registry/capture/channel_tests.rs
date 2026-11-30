@@ -6,6 +6,7 @@ use bkpr_protocol::channels::{
 use bkpr_protocol::{AgentReceiverMode, AgentWakeOutcome, LayoutNode, Window, Workspace};
 
 const NATIVE_ID: &str = "owned-channel-conversation";
+const PAUSED_FILE_KEY: &str = "paused-download";
 
 #[path = "role_tests.rs"]
 mod role_tests;
@@ -46,7 +47,7 @@ fn channel_peer_fixture() {
         &socket,
         Operation::HarnessEvent {
             launch_id: grant.launch_id.clone(),
-            token: grant.token,
+            token: grant.token.clone(),
             event: CaptureEvent::Bind {
                 conversation_id: native,
                 source: ConversationSource::OmpExtension,
@@ -62,7 +63,102 @@ fn channel_peer_fixture() {
     assert_eq!(response["ok"], true, "{response}");
     fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();
     fs::rename(home.join("bound.tmp"), home.join("bound")).unwrap();
+    if home.join("pause-download").exists() {
+        paused_file_download(&home, &socket, grant);
+    }
     let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
+    use bkpr_protocol::channels::AttachmentId;
+    use std::os::fd::AsRawFd;
+
+    let request = home.join("download-request");
+    await_file(&request);
+    let (channel_id, attachment_id): (ChannelId, AttachmentId) =
+        serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
+    let status: bkpr_protocol::Response = serde_json::from_value(wire(
+        socket,
+        Operation::Agent {
+            launch_id: grant.launch_id.clone(),
+            token: grant.token.clone(),
+            guard: None,
+            request: AgentRequest::Channels {
+                request: Box::new(ChannelRequest::FileStatus {
+                    channel_id: channel_id.clone(),
+                    key: PAUSED_FILE_KEY.into(),
+                }),
+            },
+        },
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            status.result,
+            Some(Payload::Channels(ChannelResponse::AttachmentResolved { attachment }))
+                if attachment.id == attachment_id
+        ),
+        "{:?}",
+        status.error
+    );
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    wire::write_frame(
+        &mut stream,
+        wire::Kind::Request,
+        wire::Codec::new()
+            .encode_request(&Request::new(Operation::Agent {
+                launch_id: grant.launch_id,
+                token: grant.token,
+                guard: None,
+                request: AgentRequest::Channels {
+                    request: Box::new(ChannelRequest::ReadFile {
+                        channel_id,
+                        attachment_id,
+                    }),
+                },
+            }))
+            .unwrap(),
+    )
+    .unwrap();
+    let response = wire::read_frame(&mut stream, wire::Kind::Response, wire::MAX_RESPONSE).unwrap();
+    let reply = wire::decode_response(&response).unwrap();
+    let Some(Payload::Channels(ChannelResponse::AttachmentResolved { attachment })) = reply.result
+    else {
+        panic!("opening authorized file: {:?}", reply.error);
+    };
+    let mut header = [0; 12];
+    stream.read_exact(&mut header).unwrap();
+    let first_count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+    let mut first = [0; 64 * 1024];
+    assert!((1..=first.len()).contains(&first_count));
+    stream.read_exact(&mut first[..first_count]).unwrap();
+    fs::write(home.join("download-paused"), []).unwrap();
+    await_file(&home.join("membership-revoked"));
+
+    // Keep the receive window backed up: the peer must notice revocation
+    // during streaming rather than only when it eventually reaches FIN.
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
+    assert_ne!(descriptor.revents & libc::POLLHUP, 0);
+    let mut received = header.as_slice().chain(&first[..first_count]).chain(stream);
+    let error = bkpr_protocol::bulk::receive(
+        &mut received,
+        &mut std::io::sink(),
+        u64::from(attachment.byte_len),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    fs::write(home.join("download-closed-without-fin"), []).unwrap();
 }
 
 fn open(root: &Path) -> (Registry, ServerGuard) {
@@ -361,6 +457,105 @@ fn mention_as_user(id: &ChannelId, text: &str, binding: ChannelMentionBinding) -
         post,
         bindings: vec![binding],
     }
+}
+
+#[test]
+fn revoking_channel_membership_stops_a_paused_download_from_a_still_bound_agent() {
+    use crate::{channels::FileUploadStart, registry::files::FileAgent};
+    use bkpr_protocol::channels::AttachmentFileSpec;
+    use sha2::{Digest, Sha256};
+
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let spec = launch_spec(root, "reader", NATIVE_ID);
+    fs::write(spec.home.join("pause-download"), []).unwrap();
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let launch = live(&registry, &spec.home);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let ChannelResponse::Channel { channel: shared } = channel(
+        &registry,
+        None,
+        ChannelRequest::Create {
+            workspace_id: workspace.id.clone(),
+            name: "explicit-files".into(),
+            membership: MembershipMode::Explicit,
+            members: vec![launch.channel_participant.clone().unwrap()],
+            settings: Default::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected created channel");
+    };
+    let peer = Peer {
+        pid: launch.root.pid,
+        uid: unsafe { libc::geteuid() },
+        birth: launch.root.identity.clone(),
+    };
+    let attachment = registry
+        .with_file_agent(
+            FileAgent {
+                launch_id: &launch.grant.launch_id,
+                token: &launch.grant.token,
+                guard: None,
+                peer: &peer,
+            },
+            &|| true,
+            |access| {
+                let slab = [0x6b; 64 * 1024];
+                let FileUploadStart::Write(mut upload) = access.begin(
+                    &shared.id,
+                    PAUSED_FILE_KEY,
+                    AttachmentFileSpec {
+                        display_name: "paused.bin".into(),
+                        mime_type: "application/octet-stream".into(),
+                        download_only: true,
+                        alt_text: None,
+                        byte_len: (64 * slab.len()) as u64,
+                    },
+                )?
+                else {
+                    panic!("expected fresh transfer");
+                };
+                let mut hash = Sha256::new();
+                for _ in 0..64 {
+                    upload.write_all(&slab)?;
+                    hash.update(slab.as_slice());
+                }
+                access.finish(upload, &format!("{:x}", hash.finalize()))
+            },
+        )
+        .unwrap();
+    let request = spec.home.join("download-request.tmp");
+    fs::write(
+        &request,
+        serde_json::to_vec(&(&shared.id, &attachment.id)).unwrap(),
+    )
+    .unwrap();
+    fs::rename(request, spec.home.join("download-request")).unwrap();
+    await_file(&spec.home.join("download-paused"));
+    channel(
+        &registry,
+        None,
+        ChannelRequest::SetMembership {
+            channel_id: shared.id.clone(),
+            membership: MembershipMode::Explicit,
+            members: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(registry.file_agent_live(&launch, &workspace.id));
+    assert!(channel(&registry, Some(&launch), history(&shared.id)).is_err());
+    fs::write(spec.home.join("membership-revoked"), []).unwrap();
+    await_file(&spec.home.join("download-closed-without-fin"));
+    assert!(registry.file_agent_live(&launch, &workspace.id));
 }
 
 #[test]

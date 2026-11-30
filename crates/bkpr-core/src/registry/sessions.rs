@@ -122,6 +122,10 @@ impl ClientLease {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire) && !self.detached.load(Ordering::Acquire)
     }
+    /// The authenticated lease secret that must not enter durable channel file metadata.
+    pub(super) fn channel_token(&self) -> &str {
+        &self.token
+    }
     /// Checks the owner lifetime in addition to the request socket's liveness policy.
     pub(super) fn channel_connected(&self, peer_connected: impl FnOnce() -> bool) -> bool {
         self.role_connected() && peer_connected()

@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::bulk::MAX_BYTES as MAX_LENGTH;
 use sha2::{Digest, Sha256};
-use tokio_util::sync::CancellationToken;
+
+use super::TransferCancellation;
 
 const CACHE_BUDGET: CacheBudget = CacheBudget {
     bytes: 2 * MAX_LENGTH,
@@ -20,6 +21,12 @@ const OPEN_PROTECTION: Duration = Duration::from_secs(5 * 60);
 const CACHE_INCOMING: &CStr = c".incoming";
 const PAYLOAD: &CStr = c"payload";
 const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+const SHA256_HEX_LEN: usize = 64;
+// Handler hints are separate from the caller's content checks before launching a viewer.
+const CACHE_EXTENSIONS: &[&str] = &[
+    "bmp", "flac", "gif", "jpeg", "jpg", "log", "mov", "mp3", "mp4", "pdf", "png", "tif", "tiff",
+    "txt", "wav", "webm", "webp",
+];
 
 /// Metadata captured at file selection, used to reject a changed source at Send.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,11 +152,12 @@ impl Source {
     pub(super) fn copy_to(
         &mut self,
         output: &mut impl Write,
-        cancel: &CancellationToken,
+        cancel: &TransferCancellation<'_>,
     ) -> Result<[u8; 32]> {
         self.verify()?;
         let digest = copy_and_hash(&mut self.file, self.stamp.len(), output, cancel)?;
         self.verify()?;
+        check_cancel(cancel)?;
         Ok(digest)
     }
 }
@@ -159,7 +167,7 @@ pub(super) fn verified_source(
     path: &Path,
     length: u64,
     digest: [u8; 32],
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
 ) -> Result<Source> {
     check_cancel(cancel)?;
     check_length(length)?;
@@ -171,24 +179,42 @@ pub(super) fn verified_source(
     );
     source.file.rewind()?;
     source.verify()?;
+    check_cancel(cancel)?;
     Ok(source)
+}
+
+/// Holds the managed directory's identity even if its pathname changes.
+pub(super) struct ProtectedDirectory(File);
+
+pub(super) fn protected_directory(path: &Path) -> Result<ProtectedDirectory> {
+    open_directory(path)
+        .map(ProtectedDirectory)
+        .context("open managed attachment directory")
 }
 
 /// Receives verified bytes into a private sibling and publishes them atomically.
 /// The receiver must stop at the declared length and return the digest of what it wrote.
-/// Existing destinations are replaced only with consent.
+/// Existing destinations are replaced only with consent. A same-host caller pins the
+/// authorized artifact's parent before opening the source and passes the guard here.
 pub(super) fn download(
     destination: &Path,
+    protected_directory: Option<&ProtectedDirectory>,
     overwrite: bool,
     length: u64,
     digest: [u8; 32],
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
 ) -> Result<PathBuf> {
     check_length(length)?;
     check_cancel(cancel)?;
+    // Path::file_name discards trailing slashes and `/.`, which require a directory.
     let name = destination
-        .file_name()
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .filter(|name| !matches!(*name, b"" | b"." | b".."))
+        .map(OsStr::from_bytes)
         .context("missing download filename")?;
     let parent = destination
         .parent()
@@ -196,6 +222,12 @@ pub(super) fn download(
         .unwrap_or_else(|| Path::new("."));
     let directory =
         Directory::open(fs::canonicalize(parent).context("resolve download directory")?)?;
+    if let Some(protected) = protected_directory {
+        ensure!(
+            identity(&directory.file.metadata()?) != identity(&protected.0.metadata()?),
+            "cannot Download into the managed attachment directory"
+        );
+    }
     let policy = if overwrite {
         Publish::Overwrite
     } else {
@@ -209,12 +241,21 @@ pub(super) fn download(
 /// On a miss the receiver must stop at the declared length and return the digest of what it wrote.
 pub(super) fn cached_open(
     cache_root: &Path,
+    display_name: &str,
     length: u64,
     digest: [u8; 32],
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
 ) -> Result<PathBuf> {
-    cached_open_with_budget(cache_root, CACHE_BUDGET, length, digest, cancel, receive)
+    cached_open_with_budget(
+        cache_root,
+        CACHE_BUDGET,
+        display_name,
+        length,
+        digest,
+        cancel,
+        receive,
+    )
 }
 
 fn check_length(length: u64) -> Result<()> {
@@ -222,7 +263,7 @@ fn check_length(length: u64) -> Result<()> {
     Ok(())
 }
 
-fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+fn check_cancel(cancel: &TransferCancellation<'_>) -> Result<()> {
     ensure!(!cancel.is_cancelled(), "attachment transfer cancelled");
     Ok(())
 }
@@ -231,7 +272,7 @@ fn copy_and_hash(
     file: &mut File,
     mut remaining: u64,
     mut output: impl Write,
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
 ) -> Result<[u8; 32]> {
     check_cancel(cancel)?;
     let mut buffer = [0; 64 * 1024];
@@ -247,11 +288,27 @@ fn copy_and_hash(
         remaining -= count as u64;
     }
     check_cancel(cancel)?;
+    loop {
+        match file.read(&mut buffer[..1]) {
+            Ok(0) => break,
+            Ok(_) => anyhow::bail!("attachment source contains more bytes than declared"),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("check attachment source EOF"),
+        }
+    }
+    check_cancel(cancel)?;
     Ok(hasher.finalize().into())
 }
 
 fn identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY_FLAGS)
+        .open(path)
 }
 
 struct Directory {
@@ -261,11 +318,7 @@ struct Directory {
 
 impl Directory {
     fn open(path: PathBuf) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&path)
-            .context("open attachment directory")?;
+        let file = open_directory(&path).context("open attachment directory")?;
         let directory = Self { path, file };
         directory.verify()?;
         Ok(directory)
@@ -293,7 +346,7 @@ fn store(
     policy: Publish,
     length: u64,
     digest: [u8; 32],
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
 ) -> Result<PathBuf> {
     check_cancel(cancel)?;
@@ -321,15 +374,9 @@ fn store(
             .encode_lower(&mut generated[PREFIX..PREFIX + 32]);
         CStr::from_bytes_with_nul(&generated).expect("ASCII temporary name")
     };
-    let stage = Stage::create(&directory.file, stage_name)?;
-    let mut file = open_at(
-        &stage.file,
-        PAYLOAD,
-        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
-        0o600,
-    )
-    .context("create private attachment temporary file")?;
-    let written_digest = receive(&mut file)?;
+    let mut stage = Stage::create(&directory.file, stage_name)?;
+    let file = stage.create_payload()?;
+    let written_digest = receive(file)?;
     let metadata = file.metadata()?;
     ensure!(
         private_regular_file(&metadata),
@@ -365,6 +412,7 @@ struct Stage<'a> {
     parent: &'a File,
     name: &'a CStr,
     file: File,
+    payload: Option<File>,
 }
 
 impl<'a> Stage<'a> {
@@ -381,10 +429,26 @@ impl<'a> Stage<'a> {
             private_directory(&file.metadata()?),
             "unsafe attachment staging directory"
         );
-        Ok(Self { parent, name, file })
+        Ok(Self {
+            parent,
+            name,
+            file,
+            payload: None,
+        })
     }
 
-    fn publish(&self, destination: &CStr, overwrite: bool) -> io::Result<()> {
+    fn create_payload(&mut self) -> Result<&mut File> {
+        let file = open_at(
+            &self.file,
+            PAYLOAD,
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
+            0o600,
+        )
+        .context("create private attachment temporary file")?;
+        Ok(self.payload.insert(file))
+    }
+
+    fn publish(&mut self, destination: &CStr, overwrite: bool) -> io::Result<()> {
         let from = self.file.as_raw_fd();
         let to = self.parent.as_raw_fd();
         let result = unsafe {
@@ -395,6 +459,9 @@ impl<'a> Stage<'a> {
             }
         };
         if result == 0 {
+            if overwrite {
+                self.payload = None;
+            }
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -404,7 +471,19 @@ impl<'a> Stage<'a> {
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
-        let _ = unlink_at(&self.file, PAYLOAD, 0);
+        if let Some(owned) = &self.payload
+            && let Ok(entry) = open_at(
+                &self.file,
+                PAYLOAD,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0,
+            )
+            && let Ok(entry) = entry.metadata()
+            && let Ok(owned) = owned.metadata()
+            && identity(&entry) == identity(&owned)
+        {
+            let _ = unlink_at(&self.file, PAYLOAD, 0);
+        }
         if let Ok(entry) = open_at(self.parent, self.name, DIRECTORY_FLAGS, 0)
             && let Ok(entry) = entry.metadata()
             && let Ok(staged) = self.file.metadata()
@@ -518,12 +597,17 @@ fn cache_entries(directory: &Directory, max_entries: usize) -> Result<Vec<CacheE
             "unsafe attachment cache entry"
         );
         let name = entry.file_name();
-        let name = name.as_encoded_bytes();
+        let name = name.to_str().context("unexpected attachment cache entry")?;
+        let (digest, extension) = name
+            .split_once('.')
+            .map_or((name, None), |(hex, extension)| (hex, Some(extension)));
         ensure!(
-            name.len() == 64
-                && name
+            digest.len() == SHA256_HEX_LEN
+                && digest
+                    .as_bytes()
                     .iter()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                && extension.is_none_or(|extension| CACHE_EXTENSIONS.contains(&extension)),
             "unexpected attachment cache entry"
         );
         ensure!(
@@ -575,9 +659,10 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
 fn cached_open_with_budget(
     root: &Path,
     budget: CacheBudget,
+    display_name: &str,
     length: u64,
     digest: [u8; 32],
-    cancel: &CancellationToken,
+    cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
 ) -> Result<PathBuf> {
     check_length(length)?;
@@ -595,13 +680,27 @@ fn cached_open_with_budget(
     directory.verify()?;
     remove_abandoned_stage(&directory)?;
     let mut entries = cache_entries(&directory, budget.entries)?;
-    let mut hex = [0; 64];
-    for (byte, digits) in digest.iter().zip(hex.chunks_exact_mut(2)) {
+    let mut leaf = [0; SHA256_HEX_LEN + 1 + 16];
+    for (byte, digits) in digest
+        .iter()
+        .zip(leaf[..SHA256_HEX_LEN].chunks_exact_mut(2))
+    {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         digits[0] = HEX[usize::from(byte >> 4)];
         digits[1] = HEX[usize::from(byte & 0xf)];
     }
-    let name = std::str::from_utf8(&hex).expect("ASCII hex");
+    let mut end = SHA256_HEX_LEN;
+    if let Some(extension) = Path::new(display_name).extension().and_then(OsStr::to_str)
+        && let Some(safe) = CACHE_EXTENSIONS
+            .iter()
+            .find(|safe| extension.eq_ignore_ascii_case(safe))
+    {
+        leaf[end] = b'.';
+        end += 1;
+        leaf[end..end + safe.len()].copy_from_slice(safe.as_bytes());
+        end += safe.len();
+    }
+    let name = std::str::from_utf8(&leaf[..end]).expect("ASCII cache filename");
     let path = directory.path.join(name);
     if let Some(index) = entries.iter().position(|entry| entry.path == path) {
         let entry = entries.swap_remove(index);
@@ -617,6 +716,7 @@ fn cached_open_with_budget(
             if matches {
                 make_room(&mut entries, budget, length)?;
                 source.file.set_modified(SystemTime::now())?;
+                check_cancel(cancel)?;
                 return Ok(path);
             }
         }
@@ -640,7 +740,7 @@ fn cached_open_with_budget(
 
 fn remove_abandoned_stage(directory: &Directory) -> Result<()> {
     // The lease is held, so a previous writer with this staging entry must have exited.
-    let stage = match Stage::open(&directory.file, CACHE_INCOMING) {
+    let mut stage = match Stage::open(&directory.file, CACHE_INCOMING) {
         Ok(stage) => stage,
         Err(error)
             if error
@@ -658,10 +758,13 @@ fn remove_abandoned_stage(directory: &Directory) -> Result<()> {
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         0,
     ) {
-        Ok(file) => ensure!(
-            file.metadata()?.is_file(),
-            "unsafe abandoned attachment file"
-        ),
+        Ok(file) => {
+            ensure!(
+                file.metadata()?.is_file(),
+                "unsafe abandoned attachment file"
+            );
+            stage.payload = Some(file);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -674,6 +777,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::{Duration, UNIX_EPOCH};
+    use tokio_util::sync::CancellationToken;
 
     fn scratch() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
@@ -739,9 +843,9 @@ mod tests {
         file.write_all(b"clipboard").unwrap();
         let mut source = Source::from_file(file).unwrap();
         let mut output = Vec::new();
-        let copied = source
-            .copy_to(&mut output, &CancellationToken::new())
-            .unwrap();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let copied = source.copy_to(&mut output, &cancel).unwrap();
         assert_eq!(output, b"clipboard");
         assert_eq!(copied, digest(b"clipboard"));
         assert!(!source.executable());
@@ -755,19 +859,144 @@ mod tests {
         let path = root.join("source");
         fs::write(&path, b"test").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let cancel = CancellationToken::new();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
         let source = verified_source(&path, 4, digest(b"test"), &cancel).unwrap();
         assert!(source.executable());
         assert!(verified_source(&path, 3, digest(b"test"), &cancel).is_err());
         assert!(verified_source(&path, 4, digest(b"oops"), &cancel).is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_open_and_copy_reject_bytes_beyond_the_reported_size() {
+        // procfs reports zero length for this regular file even though a read returns bytes.
+        let path = Path::new("/proc/self/status");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let mut source = Source::open(path).unwrap();
+        assert!(source.is_empty());
+        assert_eq!(
+            source
+                .copy_to(&mut io::sink(), &cancel)
+                .unwrap_err()
+                .to_string(),
+            "attachment source contains more bytes than declared"
+        );
+        assert!(verified_source(path, 0, digest(b""), &cancel).is_err());
+    }
+
+    #[test]
+    fn failed_payload_creation_does_not_unlink_the_existing_entry() {
+        let (_temp, root) = scratch();
+        let parent = File::open(&root).unwrap();
+        let mut stage = Stage::create(&parent, c"stage").unwrap();
+        let payload = root.join("stage/payload");
+        fs::write(&payload, b"not ours").unwrap();
+        let error = stage.create_payload().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(stage);
+        assert_eq!(fs::read(payload).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn download_requires_a_regular_filename_and_preserves_unix_bytes() {
+        let (_temp, root) = scratch();
+        let name = OsStr::from_bytes(b"download-\xff");
+        let path = root.join(name);
+        fs::write(&path, b"unchanged").unwrap();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        for suffix in ["/", "/.", "/./"] {
+            let mut invalid = path.as_os_str().to_owned();
+            invalid.push(suffix);
+            assert!(
+                download(
+                    Path::new(&invalid),
+                    None,
+                    true,
+                    4,
+                    digest(b"test"),
+                    &cancel,
+                    |_| panic!("directory-only destinations must not invoke the receiver"),
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        let aliased = root.join(".").join(name);
+        let downloaded = download(
+            &aliased,
+            None,
+            true,
+            4,
+            digest(b"test"),
+            &cancel,
+            |output| write_bytes(output, b"test"),
+        )
+        .unwrap();
+        assert_eq!(downloaded.file_name(), Some(name));
+        assert_eq!(fs::read(path).unwrap(), b"test");
+    }
+
+    #[test]
+    fn download_protects_managed_artifact_directory_through_parent_aliases() {
+        let (_temp, root) = scratch();
+        let managed = root.join("channel-artifacts");
+        let alias = root.join("alias");
+        fs::create_dir(&managed).unwrap();
+        symlink(&managed, &alias).unwrap();
+        let original = managed.join("existing");
+        fs::write(&original, b"original").unwrap();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let protected = protected_directory(&managed).unwrap();
+        let reject = |path: &Path, overwrite| {
+            let error = download(
+                path,
+                Some(&protected),
+                overwrite,
+                4,
+                digest(b"test"),
+                &cancel,
+                |_| panic!("managed destinations must not invoke the receiver"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("managed attachment directory"));
+        };
+        reject(&managed.join("new"), false);
+        reject(&alias.join("existing"), true);
+        assert_eq!(fs::read_dir(&managed).unwrap().count(), 1);
+        let moved = root.join("moved");
+        fs::rename(&managed, &moved).unwrap();
+        fs::create_dir(&managed).unwrap();
+        let original = moved.join("existing");
+        reject(&original, true);
+        assert_eq!(fs::read(original).unwrap(), b"original");
+        let outside = root.join("new");
+        download(
+            &outside,
+            Some(&protected),
+            false,
+            4,
+            digest(b"test"),
+            &cancel,
+            |output| write_bytes(output, b"test"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(outside).unwrap(), b"test");
+    }
+
     #[test]
     fn destination_created_during_download_is_not_clobbered() {
         let (_temp, root) = scratch();
         let path = root.join("download");
-        let cancel = CancellationToken::new();
-        let result = download(&path, false, 4, digest(b"test"), &cancel, |output| {
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let result = download(&path, None, false, 4, digest(b"test"), &cancel, |output| {
             fs::write(&path, b"other")?;
             write_bytes(output, b"test")
         });
@@ -778,7 +1007,7 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), b"other");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        let existing = download(&path, false, 4, digest(b"test"), &cancel, |_| {
+        let existing = download(&path, None, false, 4, digest(b"test"), &cancel, |_| {
             panic!("an existing destination must not invoke the receiver")
         });
         assert_eq!(
@@ -786,7 +1015,7 @@ mod tests {
             Some(io::ErrorKind::AlreadyExists)
         );
 
-        download(&path, true, 4, digest(b"test"), &cancel, |output| {
+        download(&path, None, true, 4, digest(b"test"), &cancel, |output| {
             write_bytes(output, b"test")
         })
         .unwrap();
@@ -802,8 +1031,9 @@ mod tests {
         let displaced = root.join("displaced");
         fs::create_dir(&original).unwrap();
         let path = original.join("download");
-        let cancel = CancellationToken::new();
-        let result = download(&path, true, 4, digest(b"test"), &cancel, |output| {
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let result = download(&path, None, true, 4, digest(b"test"), &cancel, |output| {
             fs::rename(&original, &displaced)?;
             fs::create_dir(&original)?;
             fs::write(&path, b"replacement")?;
@@ -818,23 +1048,24 @@ mod tests {
     fn cancellation_or_invalid_download_never_publishes() {
         let (_temp, root) = scratch();
         let path = root.join("download");
-        let cancel = CancellationToken::new();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
         assert!(
-            download(&path, false, 4, digest(b"test"), &cancel, |output| {
+            download(&path, None, false, 4, digest(b"test"), &cancel, |output| {
                 write_bytes(output, b"oops")
             })
             .is_err()
         );
         assert!(
-            download(&path, false, 4, digest(b"test"), &cancel, |output| {
+            download(&path, None, false, 4, digest(b"test"), &cancel, |output| {
                 output.write_all(b"too long")?;
                 Ok(digest(b"test"))
             })
             .is_err()
         );
         assert!(
-            download(&path, false, 4, digest(b"test"), &cancel, |output| {
-                cancel.cancel();
+            download(&path, None, false, 4, digest(b"test"), &cancel, |output| {
+                token.cancel();
                 write_bytes(output, b"test")
             })
             .is_err()
@@ -846,25 +1077,103 @@ mod tests {
     fn cache_revalidates_hits_and_repairs_corrupted_contents() {
         let (_temp, root) = scratch();
         let cache = root.join("cache");
-        let cancel = CancellationToken::new();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
         let expected = digest(b"test");
-        let entry = cached_open(&cache, 4, expected, &cancel, |output| {
+        let entry = cached_open(&cache, "report.TXT", 4, expected, &cancel, |output| {
             write_bytes(output, b"test")
         })
         .unwrap();
         assert_eq!(entry.parent(), Some(cache.as_path()));
+        assert_eq!(entry.extension(), Some(OsStr::new("txt")));
         assert_eq!(fs::metadata(&entry).unwrap().mode() & 0o177, 0);
-        let reused = cached_open(&cache, 4, expected, &cancel, |_| {
+        let reused = cached_open(&cache, "renamed.txt", 4, expected, &cancel, |_| {
             panic!("a verified cache hit must not invoke the receiver")
         })
         .unwrap();
         assert_eq!(reused, entry);
         fs::write(&entry, b"oops").unwrap();
-        cached_open(&cache, 4, expected, &cancel, |output| {
+        cached_open(&cache, "report.txt", 4, expected, &cancel, |output| {
             write_bytes(output, b"test")
         })
         .unwrap();
         assert_eq!(fs::read(&entry).unwrap(), b"test");
+    }
+
+    #[test]
+    fn cache_keeps_only_normalized_handler_extensions() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let expected = digest(b"test");
+        let open = |name| {
+            cached_open(&cache, name, 4, expected, &cancel, |output| {
+                write_bytes(output, b"test")
+            })
+            .unwrap()
+        };
+        let passive = open("photo.JPEG");
+        assert_eq!(passive.extension(), Some(OsStr::new("jpeg")));
+        assert_eq!(passive.file_stem().unwrap().len(), SHA256_HEX_LEN);
+        let bare = open("no-extension");
+        assert!(bare.extension().is_none());
+        assert_eq!(bare.file_name(), passive.file_stem());
+        for name in [
+            "script.COMMAND",
+            "page.HTML",
+            "drawing.SVG",
+            "launch.desktop",
+        ] {
+            assert_eq!(open(name), bare);
+        }
+        assert_eq!(open("document.PDF").extension(), Some(OsStr::new("pdf")));
+        assert_eq!(open("run.LOG").extension(), Some(OsStr::new("log")));
+    }
+
+    #[test]
+    fn cache_protects_delayed_reads_and_refreshes_the_grace_on_a_hit() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let budget = CacheBudget {
+            bytes: 1,
+            entries: 1,
+        };
+        let expected = digest(b"a");
+        let open = |name, receive: fn(&mut File) -> Result<[u8; 32]>| {
+            cached_open_with_budget(&cache, budget, name, 1, expected, &cancel, receive)
+        };
+        let write = |output: &mut File| write_bytes(output, b"a");
+        let abandon = |_: &mut File| -> Result<[u8; 32]> {
+            panic!("a hit or protected full cache must not receive bytes")
+        };
+        let refuses_other = || {
+            assert!(
+                open("other.jpg", abandon)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("use Download")
+            );
+        };
+        let first = open("image.PNG", write).unwrap();
+        // Do not open a reader before the competing miss; this is a path-only handoff.
+        refuses_other();
+        assert_eq!(fs::read(&first).unwrap(), b"a");
+
+        let expire = |path: &Path| File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        expire(&first);
+        let refreshed = open("renamed.png", abandon).unwrap();
+        assert_eq!(refreshed, first);
+        refuses_other();
+        assert_eq!(fs::read(&refreshed).unwrap(), b"a");
+
+        expire(&refreshed);
+        let replacement = open("other.jpg", write).unwrap();
+        assert!(!refreshed.exists());
+        assert_eq!(replacement.extension(), Some(OsStr::new("jpg")));
+        assert_eq!(fs::read(replacement).unwrap(), b"a");
     }
 
     #[test]
@@ -875,17 +1184,18 @@ mod tests {
         fs::set_permissions(&unsafe_root, fs::Permissions::from_mode(0o777)).unwrap();
         let link = root.join("link");
         symlink(&unsafe_root, &link).unwrap();
-        let cancel = CancellationToken::new();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
         for path in [&unsafe_root, &link.join("cache")] {
             assert!(
-                cached_open(path, 1, digest(b"a"), &cancel, |_| {
+                cached_open(path, "a.txt", 1, digest(b"a"), &cancel, |_| {
                     panic!("unsafe caches must not invoke the receiver")
                 })
                 .is_err()
             );
         }
         let cache = root.join("cache");
-        let entry = cached_open(&cache, 1, digest(b"a"), &cancel, |output| {
+        let entry = cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |output| {
             write_bytes(output, b"a")
         })
         .unwrap();
@@ -894,7 +1204,7 @@ mod tests {
         fs::remove_file(&entry).unwrap();
         symlink(&external, &entry).unwrap();
         assert!(
-            cached_open(&cache, 1, digest(b"a"), &cancel, |_| {
+            cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |_| {
                 panic!("cache symlinks must not invoke the receiver")
             })
             .is_err()
@@ -906,7 +1216,8 @@ mod tests {
     fn cache_bounds_bytes_and_entry_count() {
         let (_temp, root) = scratch();
         let cache = root.join("cache");
-        let cancel = CancellationToken::new();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
         let budget = CacheBudget {
             bytes: 3,
             entries: 2,
@@ -915,6 +1226,7 @@ mod tests {
             cached_open_with_budget(
                 &cache,
                 budget,
+                "content",
                 bytes.len() as u64,
                 digest(bytes),
                 &cancel,
@@ -959,9 +1271,10 @@ mod tests {
             .create(&incoming)
             .unwrap();
         fs::write(incoming.join("payload"), b"abandoned").unwrap();
-        let cancel = CancellationToken::new();
-        cached_open(&cache, 1, digest(b"a"), &cancel, |output| {
-            let busy = cached_open(&cache, 1, digest(b"b"), &cancel, |_| {
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |output| {
+            let busy = cached_open(&cache, "b.txt", 1, digest(b"b"), &cancel, |_| {
                 panic!("the second receiver must not start")
             });
             assert_eq!(busy.unwrap_err().to_string(), "attachment cache is busy");

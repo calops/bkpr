@@ -12,6 +12,7 @@ use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentFileSpec, Attachme
 pub(crate) struct FileChannel<'a> {
     registry: &'a Registry,
     caller: Option<&'a Launch>,
+    token: &'a str,
     access: FileAccess<'a>,
 }
 
@@ -38,19 +39,16 @@ impl FileChannel<'_> {
         key: &str,
         spec: AttachmentFileSpec,
     ) -> Result<FileUploadStart> {
-        if let Some(caller) = self.caller {
-            let token = caller.grant.token.as_str();
-            ensure!(
-                !key.contains(token)
-                    && !spec.display_name.contains(token)
-                    && !spec.mime_type.contains(token)
-                    && spec
-                        .alt_text
-                        .as_ref()
-                        .is_none_or(|text| !text.contains(token)),
-                "channel attachment metadata contains a private capability"
-            );
-        }
+        ensure!(
+            !key.contains(self.token)
+                && !spec.display_name.contains(self.token)
+                && !spec.mime_type.contains(self.token)
+                && spec
+                    .alt_text
+                    .as_ref()
+                    .is_none_or(|text| !text.contains(self.token)),
+            "channel attachment metadata contains a private capability"
+        );
         self.registry
             .inner
             .channels
@@ -77,13 +75,21 @@ impl FileChannel<'_> {
     /// Resolves the ordinary channel read ACL and opens the checked private file.
     pub(crate) fn open_file(
         &self,
-        channel_id: ChannelId,
-        attachment_id: AttachmentId,
+        channel_id: &ChannelId,
+        attachment_id: &AttachmentId,
     ) -> Result<(AttachmentDescriptor, File)> {
         self.registry
             .inner
             .channels
-            .open_file(&self.access, &channel_id, &attachment_id)
+            .open_file(&self.access, channel_id, attachment_id)
+    }
+
+    /// Rechecks the original channel's read ACL without opening or resolving the file again.
+    pub(crate) fn check_read(&self, channel_id: &ChannelId) -> Result<()> {
+        self.registry
+            .inner
+            .channels
+            .check_file_read(&self.access, channel_id)
     }
 }
 
@@ -98,6 +104,7 @@ impl Registry {
         let connected = || client.channel_connected(endpoint_live);
         self.with_file_channel(
             &self.inner.session.session_id,
+            client.channel_token(),
             None,
             None,
             &connected,
@@ -121,6 +128,7 @@ impl Registry {
         let connected = || endpoint_live() && lifetime.is_alive() && launch.channel_launch_alive();
         self.with_file_channel(
             &principal,
+            &launch.grant.token,
             Some(&launch),
             Some(&workspace),
             &connected,
@@ -131,6 +139,7 @@ impl Registry {
     fn with_file_channel<T>(
         &self,
         principal: &str,
+        token: &str,
         caller: Option<&Launch>,
         workspace: Option<&str>,
         connected: &dyn Fn() -> bool,
@@ -147,6 +156,7 @@ impl Registry {
         let channel = FileChannel {
             registry: self,
             caller,
+            token,
             access: FileAccess {
                 principal,
                 workspace,

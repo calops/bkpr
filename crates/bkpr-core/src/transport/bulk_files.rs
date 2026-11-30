@@ -23,47 +23,65 @@ const MIN_RATE_BYTES_PER_SECOND: u64 = 64 * 1024;
 const DEADLINE_GRACE_SECS: u64 = 30;
 const RECHECK: Duration = Duration::from_millis(100);
 
-/// Per-session nonwaiting capacity for upload and download streams.
+/// Independent nonwaiting admission for streaming and short status requests.
 #[derive(Default)]
-pub(super) struct Workers(AtomicUsize);
-struct Slot<'a>(&'a Workers);
+pub(super) struct Workers {
+    transfers: AtomicUsize,
+    status: AtomicUsize,
+}
+
+enum Opener {
+    Transfer,
+    Status,
+}
+
+struct Slot<'a>(&'a AtomicUsize);
 
 impl Workers {
-    fn claim(&self) -> Result<Slot<'_>> {
-        self.0
+    fn claim(&self, opener: Opener) -> Result<Slot<'_>> {
+        let (active, full) = match opener {
+            Opener::Transfer => (&self.transfers, "session file transfer capacity exhausted"),
+            Opener::Status => (&self.status, "session file status capacity exhausted"),
+        };
+        active
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < WORKERS).then_some(count + 1)
             })
-            .map_err(|_| anyhow::anyhow!("session file transfer capacity exhausted"))?;
-        Ok(Slot(self))
+            .map_err(|_| anyhow::anyhow!(full))?;
+        Ok(Slot(active))
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
 /// Whether this is a direct managed-client or agent channel file opener.
 pub(super) fn is_opener(operation: &Operation) -> bool {
+    opener(operation).is_some()
+}
+
+fn opener(operation: &Operation) -> Option<Opener> {
     let request = match operation {
         Operation::Client { request, .. } => match request.as_ref() {
             Operation::Channels { request } => request,
-            _ => return false,
+            _ => return None,
         },
         Operation::Agent {
             request: AgentRequest::Channels { request },
             ..
         } => request.as_ref(),
-        _ => return false,
+        _ => return None,
     };
-    matches!(
-        request,
-        ChannelRequest::BeginFile { .. }
-            | ChannelRequest::FileStatus { .. }
-            | ChannelRequest::ReadFile { .. }
-    )
+    match request {
+        ChannelRequest::BeginFile { .. } | ChannelRequest::ReadFile { .. } => {
+            Some(Opener::Transfer)
+        }
+        ChannelRequest::FileStatus { .. } => Some(Opener::Status),
+        _ => None,
+    }
 }
 
 /// Opens one authenticated file transaction; `None` means this socket entered bulk mode.
@@ -73,8 +91,10 @@ pub(super) fn serve(
     operation: Operation,
     workers: &Workers,
     endpoint_live: &dyn Fn() -> bool,
+    enter_stream: impl FnOnce(),
     track_receipt: &dyn Fn() -> Result<PendingResponse>,
 ) -> Result<Option<Payload>> {
+    let _slot = workers.claim(opener(&operation).context("invalid file opener")?)?;
     match operation {
         Operation::Client { authority, request } => {
             let client = registry.file_client(&authority, &request, stream)?;
@@ -84,7 +104,7 @@ pub(super) fn serve(
             registry.with_file_client(
                 &client,
                 &|| endpoint_live() && peer_connected(stream),
-                |access| transfer(access, stream, request, workers, track_receipt),
+                |access| transfer(access, stream, request, enter_stream, track_receipt),
             )
         }
         Operation::Agent {
@@ -102,7 +122,7 @@ pub(super) fn serve(
                     peer: &peer,
                 },
                 &|| endpoint_live() && peer_connected(stream),
-                |access| transfer(access, stream, *request, workers, track_receipt),
+                |access| transfer(access, stream, *request, enter_stream, track_receipt),
             )
         }
         _ => bail!("invalid file opener"),
@@ -113,7 +133,7 @@ fn transfer(
     access: &FileChannel<'_>,
     stream: &UnixStream,
     request: ChannelRequest,
-    workers: &Workers,
+    enter_stream: impl FnOnce(),
     track_receipt: &dyn Fn() -> Result<PendingResponse>,
 ) -> Result<Option<Payload>> {
     request.validate()?;
@@ -131,9 +151,9 @@ fn transfer(
             key,
             spec,
         } => {
-            let _slot = workers.claim()?;
+            enter_stream();
             let len = spec.byte_len;
-            let live = transfer_liveness(access);
+            let live = transfer_liveness(access, || access.live());
             let mut wire = TransferStream::new(stream, &live, len)?;
             let mut upload = match access.begin(&channel_id, &key, spec)? {
                 FileUploadStart::Ready(attachment) => return Ok(Some(uploaded(attachment))),
@@ -159,8 +179,8 @@ fn transfer(
             channel_id,
             attachment_id,
         } => {
-            let _slot = workers.claim()?;
-            let (attachment, mut file) = access.open_file(channel_id, attachment_id)?;
+            enter_stream();
+            let (attachment, mut file) = access.open_file(&channel_id, &attachment_id)?;
             let len = u64::from(attachment.byte_len);
             let expected: [u8; 64] = attachment
                 .file
@@ -170,9 +190,9 @@ fn transfer(
                 .as_bytes()
                 .try_into()
                 .context("invalid attachment digest")?;
-            let live = transfer_liveness(access);
+            let live = transfer_liveness(access, || access.check_read(&channel_id).is_ok());
             let mut wire = TransferStream::new(stream, &live, len)?;
-            ensure!(access.live(), ChannelAccessLost);
+            access.check_read(&channel_id)?;
             if send_native(
                 stream,
                 Ok(Payload::Channels(ChannelResponse::AttachmentResolved {
@@ -182,9 +202,9 @@ fn transfer(
             .is_ok()
             {
                 let _ = bulk::send(&mut file, &mut wire, len, |digest| {
-                    reject_queued_input(stream)?;
-                    ensure!(access.live(), ChannelAccessLost);
                     ensure!(hex_digest(digest) == expected, "attachment digest mismatch");
+                    access.check_read(&channel_id)?;
+                    reject_queued_input(stream)?;
                     Ok(())
                 });
             }
@@ -194,18 +214,21 @@ fn transfer(
     }
 }
 
-fn transfer_liveness<'a>(access: &'a FileChannel<'_>) -> impl Fn() -> bool + 'a {
-    let next_binding_check = Cell::new(Instant::now());
+fn transfer_liveness<'a>(
+    access: &'a FileChannel<'_>,
+    recheck: impl Fn() -> bool + 'a,
+) -> impl Fn() -> bool + 'a {
+    let next_check = Cell::new(Instant::now());
     move || {
         if !access.connected() {
             return false;
         }
         let now = Instant::now();
-        if now < next_binding_check.get() {
+        if now < next_check.get() {
             return true;
         }
-        next_binding_check.set(now + RECHECK);
-        access.live()
+        next_check.set(now + RECHECK);
+        recheck()
     }
 }
 
@@ -384,6 +407,7 @@ mod tests {
             client(Operation::Channels { request }),
             &workers,
             &|| true,
+            || panic!("unregistered client entered bulk mode"),
             &|| panic!("unregistered client entered the response drain"),
         )
         .expect_err("unregistered client entered the file path");
@@ -391,13 +415,46 @@ mod tests {
     }
 
     #[test]
-    fn worker_admission_is_bounded_independent_and_released_on_drop() {
+    fn opener_capacity_is_checked_before_authentication_and_status_has_its_own_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::open(&root.path().join("state")).unwrap();
+        let (server, _peer) = UnixStream::pair().unwrap();
         let workers = Workers::default();
-        let slots = std::array::from_fn::<_, WORKERS, _>(|_| workers.claim().unwrap());
-        assert!(workers.claim().is_err());
-        assert!(Workers::default().claim().is_ok());
-        drop(slots);
-        assert!(workers.claim().is_ok());
+        let send = |request| {
+            serve(
+                &registry,
+                &server,
+                client(Operation::Channels { request }),
+                &workers,
+                &|| true,
+                || panic!("unregistered client entered bulk mode"),
+                &|| panic!("unregistered client entered the response drain"),
+            )
+            .expect_err("unregistered client entered the file path")
+            .to_string()
+        };
+        let read = || ChannelRequest::ReadFile {
+            channel_id: ChannelId("channel".into()),
+            attachment_id: bkpr_protocol::channels::AttachmentId("attachment".into()),
+        };
+        let transfers =
+            std::array::from_fn::<_, WORKERS, _>(|_| workers.claim(Opener::Transfer).unwrap());
+        assert_eq!(send(read()), "session file transfer capacity exhausted");
+        assert_eq!(send(file_status()), "unknown or detached client");
+        let status =
+            std::array::from_fn::<_, WORKERS, _>(|_| workers.claim(Opener::Status).unwrap());
+        assert_eq!(
+            send(file_status()),
+            "session file status capacity exhausted"
+        );
+        drop(transfers);
+        assert_eq!(send(read()), "unknown or detached client");
+        assert_eq!(
+            send(file_status()),
+            "session file status capacity exhausted"
+        );
+        drop(status);
+        assert_eq!(send(file_status()), "unknown or detached client");
     }
 
     #[test]
