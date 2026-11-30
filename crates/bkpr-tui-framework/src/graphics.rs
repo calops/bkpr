@@ -1170,8 +1170,8 @@ mod tests {
                 foreground_source: ColorSource::Rgb(fg),
                 ..crate::default_style()
             }),
-            selected: std::array::from_fn(crate::default_style),
-            panel: std::array::from_fn(crate::default_style),
+            selected: std::array::from_fn(|_| crate::default_style()),
+            panel: std::array::from_fn(|_| crate::default_style()),
         });
         let ink = theme.style(Role::Accent);
         let enabled_faces = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);

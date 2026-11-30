@@ -589,8 +589,8 @@ mod tests {
                 foreground_source: ColorSource::Rgb(fg),
                 ..default_style()
             }),
-            selected: std::array::from_fn(default_style),
-            panel: std::array::from_fn(default_style),
+            selected: std::array::from_fn(|_| default_style()),
+            panel: std::array::from_fn(|_| default_style()),
         });
         theme
     }
