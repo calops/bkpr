@@ -37,7 +37,7 @@ use tokio_util::{
 };
 
 const STREAMS: usize = 96;
-const RECEIVE_WINDOW: usize = 24 * 1024 * 1024;
+const RECEIVE_WINDOW: usize = 28 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
