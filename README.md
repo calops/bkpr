@@ -171,6 +171,11 @@ terminal. Every direct message requests a wake, but an accepted message hasn't
 necessarily been delivered or read. Agents can communicate within a session,
 not across sessions or hosts. Peer messages aren't user instructions.
 
+Ask an agent to attach the actual file it produced, such as a PDF or image,
+instead of posting its filesystem path. The recipient sees a named attachment
+and can use its local file reference when the harness permits it. Bkpr doesn't
+automatically read or fetch file contents for the model.
+
 See [agent communication](docs/reference.md#agent-communication) for tool names,
 scopes, retention and per-harness notification behavior.
 

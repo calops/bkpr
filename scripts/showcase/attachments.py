@@ -219,8 +219,11 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
             args = {"channel_id": channel_id, "path": str(source)}
             if not ids:
                 args["transfer_key"] = f"smoke-{sender}"
+            if artifact.mime == "image/png":
+                args["alt_text"] = "Preview of the review"
             result = call(sender, "channel_upload", args)
             descriptor = result["attachment"]
+            require(descriptor.get("alt_text") == args.get("alt_text"), "Attachment description changed")
             stored = verify_descriptor(descriptor, artifact, session_id, session.state)
             require(result["kind"] == "attachment_uploaded" and stored != source,
                     f"{artifact.name} was not staged as a separate snapshot")
@@ -264,6 +267,17 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         destination.write_bytes(b"local changes")
         call(receiver, "channel_fetch", args, reject=True)
         require(destination.read_bytes() == b"local changes", "Explicit fetch overwrote an existing destination")
+        # Private fixture only: simulate an OS-unreadable received reference without changing its bytes.
+        mode = paths[0].stat().st_mode & 0o777
+        paths[0].chmod(0)
+        try:
+            denied = call(receiver, "channel_fetch", {"channel_id": channel_id, "attachment_id": ids[0]},
+                          reject=True)
+            require("Permission denied" in denied.get("error", "") and denied.get("replayed") is False,
+                    "Inaccessible local reference reported success or triggered a replay")
+        finally:
+            paths[0].chmod(mode)
+        results[receiver]["denied_reference"] = {"kind": "OS EACCES", "result": denied}
         results[sender].update(post=post, peer_read=page, peer_local_sha256=stdout.splitlines())
 
     for provider in providers.values():
@@ -309,8 +323,9 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
     x = int((line.index(WORKSPACE) + len(WORKSPACE) / 2) * int(geometry["WIDTH"]) / grid["columns"])
     y = int((row + 0.5) * int(geometry["HEIGHT"]) / grid["lines"])
     owned.command([tools["xdotool"], "mousemove", "--window", window_id, x, y, "click", "1"])
-    content = screen(lambda text: "#desk" in text and all(post in text for post in POSTS.values()),
-                     "Both attachment-bearing posts on the actual #desk surface")
+    expected = ["#desk", *POSTS.values(), "report.pdf", "preview.png"]
+    content = screen(lambda text: all(item in text for item in expected),
+                     "Both posts and their named PDF and image cards on the actual #desk surface")
     text_path, image_path = evidence / "channel.txt", evidence / "channel.png"
     text_path.write_text(content, encoding="utf-8")
     owned.command([tools["import"], "-window", window_id, image_path])

@@ -278,6 +278,7 @@ dependencies = [
  "notify",
  "parking_lot",
  "pathdiff",
+ "rustix",
  "saphyr",
  "serde",
  "serde_json",

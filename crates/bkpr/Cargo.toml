@@ -16,6 +16,7 @@ libc = "0.2"
 parking_lot = "0.12"
 notify = "8"
 pathdiff = "0.2.3"
+rustix = { version = "1", features = ["net"] }
 serde.workspace = true
 signal-hook = "0.3"
 socket2 = "0.6"

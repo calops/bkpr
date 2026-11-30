@@ -1288,6 +1288,7 @@ impl Registry {
                     detail,
                 );
                 identity["protocol_version"] = json!(bkpr_protocol::PROTOCOL_VERSION);
+                identity["session_id"] = json!(self.session_info().session_id);
                 identity["binding_revision"] = json!(own.binding_revision);
                 Ok(identity)
             }

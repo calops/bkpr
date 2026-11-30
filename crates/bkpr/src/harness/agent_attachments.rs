@@ -1,19 +1,10 @@
-use anyhow::{Context, Result, bail, ensure};
-use bkpr_protocol::{
-    AgentRequest, Payload,
-    channels::{
-        AttachmentId, AttachmentMediaType, AttachmentUpload, ChannelId, ChannelRequest,
-        ChannelResponse, MAX_ATTACHMENT_BYTES,
-    },
-};
+use anyhow::{Context, Result, ensure};
+use bkpr_client::channel_files::{Source, TransferClient, UploadMetadata, mime_from_name};
+use bkpr_protocol::channels::{AttachmentId, ChannelId};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    fs::OpenOptions,
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_PATH_BYTES: usize = 4096;
 
@@ -23,68 +14,94 @@ pub(super) const MAX_PATH_BYTES: usize = 4096;
 pub(in crate::harness) enum AttachmentToolRequest {
     ChannelUpload {
         channel_id: ChannelId,
-        path: PathBuf,
+        path: Option<PathBuf>,
+        transfer_key: Option<String>,
         alt_text: Option<String>,
     },
     ChannelFetch {
         channel_id: ChannelId,
         attachment_id: AttachmentId,
-        path: PathBuf,
+        path: Option<PathBuf>,
     },
 }
 
 impl AttachmentToolRequest {
     pub(super) fn dispatch(
         self,
-        send: impl FnOnce(AgentRequest) -> Result<Payload>,
+        client: &TransferClient<'_>,
+        cancel: &CancellationToken,
     ) -> Result<Value> {
-        let (request, destination) = match self {
+        match self {
             Self::ChannelUpload {
                 channel_id,
-                path,
+                path: None,
+                transfer_key,
+                alt_text,
+            } => {
+                ensure!(alt_text.is_none(), "status lookup does not accept alt_text");
+                let key =
+                    transfer_key.context("channel_upload requires a path or a transfer_key")?;
+                let attachment = client.status(&channel_id, &key)?;
+                Ok(json!({"kind":"attachment_status","transfer_key":key,"attachment":attachment}))
+            }
+            Self::ChannelUpload {
+                channel_id,
+                path: Some(path),
+                transfer_key,
                 alt_text,
             } => {
                 validate_path(&path)?;
-                let bytes = read_png(&path)?;
-                (
-                    ChannelRequest::UploadAttachment {
-                        channel_id,
-                        upload: AttachmentUpload {
-                            media_type: AttachmentMediaType::Png,
-                            alt_text,
-                            bytes,
-                        },
+                let display_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("attachment source needs a UTF-8 filename")?;
+                let mut source =
+                    Source::open(&path).context("open the attachment in the calling harness")?;
+                let key = transfer_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let attachment = client.upload(
+                    &channel_id,
+                    &key,
+                    &mut source,
+                    UploadMetadata {
+                        display_name,
+                        media_type: mime_from_name(display_name),
+                        alt_text: alt_text.as_deref(),
                     },
-                    None,
-                )
+                    cancel,
+                    |_| {},
+                ).with_context(|| format!("channel upload (check status with transfer_key {key:?} before retrying)"))?;
+                Ok(json!({"kind":"attachment_uploaded","attachment":attachment,"transfer_key":key}))
             }
             Self::ChannelFetch {
                 channel_id,
                 attachment_id,
                 path,
             } => {
-                validate_path(&path)?;
-                (
-                    ChannelRequest::GetAttachment {
-                        channel_id,
-                        attachment_id,
-                    },
-                    Some(path),
-                )
+                if let Some(destination) = path {
+                    validate_path(&destination)?;
+                    let attachment = client.download(
+                        &channel_id,
+                        &attachment_id,
+                        &destination,
+                        false,
+                        cancel,
+                    )?;
+                    Ok(json!({"kind":"attachment_fetched","attachment":attachment}))
+                } else {
+                    let attachment = client.resolve(&channel_id, &attachment_id)?;
+                    let file = attachment
+                        .file
+                        .as_ref()
+                        .context("attachment has no local reference")?;
+                    let source = Source::open(&file.host_path)
+                        .context("attachment is not readable by the calling harness")?;
+                    ensure!(
+                        source.len() == u64::from(attachment.byte_len),
+                        "attachment reference size does not match its descriptor"
+                    );
+                    Ok(json!({"kind":"attachment_resolved","attachment":attachment}))
+                }
             }
-        };
-        let payload = send(AgentRequest::Channels {
-            request: Box::new(request),
-        })?;
-        match (destination, payload) {
-            (None, Payload::Channels(ChannelResponse::AttachmentUploaded { attachment })) => {
-                Ok(json!({"kind":"attachment_uploaded","attachment":attachment}))
-            }
-            (Some(path), Payload::Channels(ChannelResponse::Attachment { attachment, bytes })) => {
-                write_png(&path, &bytes)?;
-                Ok(json!({"kind":"attachment_fetched","attachment":attachment}))
-            }
-            _ => bail!("unexpected native attachment response"),
         }
     }
 }
@@ -96,43 +113,5 @@ fn validate_path(path: &Path) -> Result<()> {
         path.is_absolute() && path.file_name().is_some(),
         "attachment path must name an absolute local file"
     );
-    Ok(())
-}
-
-fn read_png(path: &Path) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .context("open local PNG source")?;
-    let metadata = file.metadata().context("inspect local PNG source")?;
-    ensure!(metadata.is_file(), "PNG source must be a regular file");
-    let limit = MAX_ATTACHMENT_BYTES as u64;
-    ensure!(
-        (1..=limit).contains(&metadata.len()),
-        "PNG source size outside bounds (1 byte to 4 MiB)"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .context("read local PNG source")?;
-    ensure!(
-        (1..=MAX_ATTACHMENT_BYTES).contains(&bytes.len()),
-        "PNG source size outside bounds (1 byte to 4 MiB)"
-    );
-    Ok(bytes)
-}
-
-fn write_png(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("attachment destination has no parent directory")?;
-    let mut file =
-        tempfile::NamedTempFile::new_in(parent).context("open temporary local PNG destination")?;
-    file.write_all(bytes)
-        .context("write local PNG destination")?;
-    file.persist_noclobber(path)
-        .map_err(|error| error.error)
-        .context("publish local PNG destination without overwriting")?;
     Ok(())
 }

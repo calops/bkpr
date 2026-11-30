@@ -17,6 +17,7 @@ use bkpr_protocol::{AgentRequest, CaptureEvent, Operation, Payload};
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
 
+use super::super::agent::file_relay;
 use super::super::{Capture, NativeWake, scrub};
 #[path = "codex_peer.rs"]
 mod peer;
@@ -89,14 +90,24 @@ impl Authority {
         value: Value,
         selection: Option<(&Selection, u64)>,
     ) -> Result<Value> {
-        super::super::agent::resolve_request(value)?
-            .dispatch(|request| self.native_request(request, selection))
+        super::super::agent::resolve_request(value)?.dispatch(
+            |request| self.native_request(request, selection),
+            |_| anyhow::bail!("file operations must run in the calling MCP process"),
+        )
     }
     fn native_request(
         &self,
         request: AgentRequest,
         selection: Option<(&Selection, u64)>,
     ) -> Result<Payload> {
+        self.native_connection(request, selection)
+            .map(|(_, payload)| payload)
+    }
+    fn native_connection(
+        &self,
+        request: AgentRequest,
+        selection: Option<(&Selection, u64)>,
+    ) -> Result<(UnixStream, Payload)> {
         let subscription = matches!(request, AgentRequest::ReceiverSubscribe { .. });
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_read_timeout(Some(Duration::from_secs(if subscription {
@@ -116,7 +127,7 @@ impl Authority {
         }
         let _active = self.calls.track(&stream)?;
         drop(selected);
-        bkpr_client::transport::checked_stream_payload(
+        let payload = bkpr_client::transport::checked_stream_payload(
             &mut stream,
             Operation::Agent {
                 launch_id: self.launch_id.clone(),
@@ -125,7 +136,8 @@ impl Authority {
                 request,
             },
         )
-        .map_err(|error| super::super::sanitize_request_error(error, &self.token))
+        .map_err(|error| super::super::sanitize_request_error(error, &self.token))?;
+        Ok((stream, payload))
     }
     fn diagnostic(&self, message: &str) {
         let _ = (|| -> Result<()> {
@@ -234,10 +246,11 @@ fn validate_envelope<'a>(value: &'a Value, secret: &str) -> Result<&'a Value> {
     let request = value
         .get("request")
         .context("missing private agent request")?;
+    let method = request["method"]
+        .as_str()
+        .context("missing private request method")?;
     ensure!(
-        request["method"]
-            .as_str()
-            .is_some_and(super::super::agent::public_tool),
+        method == file_relay::METHOD || super::super::agent::public_tool(method),
         "native tools cannot mutate capture bindings or receiver authority"
     );
     super::super::agent::validate_control_request(request)?;
@@ -263,10 +276,26 @@ fn serve(
         bytes.len() <= MAX_FRAME && bytes.ends_with(b"\n"),
         "invalid bounded agent relay frame"
     );
+    let mut admitted = None;
     let result = (|| {
         let value = super::super::agy::strict_json(&bytes)?;
         let request = validate_envelope(&value, secret)?;
         peer.validate(root)?;
+        if request["method"] == file_relay::METHOD {
+            let request = file_relay::parse(request)?;
+            let kind = file_relay::ReplyKind::for_request(&request)?;
+            let (native, payload) = authority.native_connection(
+                AgentRequest::Channels {
+                    request: Box::new(request),
+                },
+                None,
+            )?;
+            let (value, pass) = kind.reply(payload)?;
+            if pass {
+                admitted = Some(native);
+            }
+            return Ok(value);
+        }
         authority.request(request.clone())
     })();
     let value = match result {
@@ -284,6 +313,9 @@ fn serve(
     stream.write_all(&bytes)?;
     stream.write_all(b"\n")?;
     stream.flush()?;
+    if let Some(native) = admitted {
+        file_relay::pass_stream(&stream, &native, || peer.validate(root))?;
+    }
     Ok(())
 }
 

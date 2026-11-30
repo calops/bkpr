@@ -12,6 +12,7 @@
 * **channels:** link posts to an exact source and include one authorized source page in a wake lookup on request ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** let managed agents upload and fetch PNG attachments without putting image bytes in tool context ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** retain immutable session-owned file snapshots with named, host-qualified attachment descriptors and authorized local resolution ([#120](https://github.com/calops/bkpr/issues/120))
+* **channels:** let managed agents attach regular files, recover upload receipts by key, and use named session-local snapshots without fetching file contents through MCP ([#122](https://github.com/calops/bkpr/issues/122))
 * **channels:** include a live author mention in the selected wake post so peers can address their reply without a roster lookup
 * **channels:** route private messages through the channel engine and preserve private history after acknowledgement and session restart ([#76](https://github.com/calops/bkpr/issues/76))
 * **channels:** expose a resumable session catalog and unread attention for local and SSH attachments ([#79](https://github.com/calops/bkpr/issues/79))
