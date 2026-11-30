@@ -1,0 +1,538 @@
+//! Worker-only desktop dispatch policy for authorized channel attachments.
+
+use crate::{channel_files::TransferClient, transport::Endpoint};
+use anyhow::{Context, Result, bail, ensure};
+use bkpr_protocol::{
+    Operation, Payload,
+    channels::{AttachmentDescriptor, ChannelId, ChannelRequest, ChannelResponse},
+};
+use std::{
+    env,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tokio_util::sync::CancellationToken;
+
+const DOWNLOAD_ONLY: &str = "This attachment type cannot be opened safely; use Download instead";
+const FILE_LOST: &str =
+    "The attachment changed or is no longer readable; reopen the attachment or use Download";
+
+/// An explicit local user action. Overwrite may only be set after destination confirmation.
+pub(super) enum Action {
+    /// Dispatch the verified snapshot to the client desktop's default handler.
+    Open,
+    /// Publish a copy at the exact client-local destination.
+    Download {
+        /// Exact client-local destination selected in the download form.
+        path: PathBuf,
+        /// Whether the user explicitly confirmed replacement.
+        overwrite: bool,
+    },
+}
+
+/// Outcome of one explicit desktop action. Open dispatch is not viewer presentation.
+#[derive(Debug)]
+pub(super) enum Receipt {
+    /// The client OS opener reported successful dispatch.
+    OpenDispatched,
+    /// A complete file was published at the selected destination.
+    DownloadedPath(PathBuf),
+    /// No data was published; the destination already exists and needs explicit consent.
+    DestinationExists(PathBuf),
+}
+
+/// Metadata-only Open affordance; the worker still checks current authority, mode and content.
+pub(super) fn offers_open(name: &str, media_type: &str) -> bool {
+    OpenFormat::from_label(name, media_type).is_some()
+}
+
+/// Run one action on the original endpoint, only on a worker. Never retry either action.
+pub(super) fn run(
+    endpoint: &Endpoint,
+    channel: &ChannelId,
+    descriptor: &AttachmentDescriptor,
+    action: Action,
+    cancel: &CancellationToken,
+) -> Result<Receipt> {
+    check_cancel(cancel)?;
+    let client = TransferClient::User(endpoint);
+    match action {
+        Action::Download { path, overwrite } => {
+            let result = client.download(channel, &descriptor.id, &path, overwrite, cancel);
+            finish_download(result, path, overwrite)
+        }
+        Action::Open => {
+            let opener = desktop_opener()?;
+            let resolved;
+            let descriptor = if descriptor.file.is_some() {
+                descriptor
+            } else {
+                resolved = resolve_legacy(endpoint, channel, descriptor, cancel)?;
+                &resolved
+            };
+            let file = descriptor.file.as_ref().context(DOWNLOAD_ONLY)?;
+            ensure!(!file.download_only, "{DOWNLOAD_ONLY}");
+            let format = OpenFormat::from_label(&file.display_name, &file.mime_type)
+                .context(DOWNLOAD_ONLY)?;
+            let cache = cache_root();
+            if endpoint.is_remote() {
+                ensure!(
+                    cache.is_some(),
+                    "Set an absolute XDG_CACHE_HOME or HOME for the desktop attachment cache, or use Download"
+                );
+            }
+            let path = client.open_path(
+                channel,
+                &descriptor.id,
+                cache.as_deref().unwrap_or(Path::new("")),
+                cancel,
+            )?;
+            let verified = VerifiedFile::open(path, format, u64::from(descriptor.byte_len), cancel)?;
+            dispatch(opener, &verified, endpoint, cancel)?;
+            Ok(Receipt::OpenDispatched)
+        }
+    }
+}
+
+fn finish_download(
+    result: Result<AttachmentDescriptor>,
+    path: PathBuf,
+    overwrite: bool,
+) -> Result<Receipt> {
+    match result {
+        Ok(_) => Ok(Receipt::DownloadedPath(path)),
+        Err(error)
+            if !overwrite
+                && error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
+                }) =>
+        {
+            Ok(Receipt::DestinationExists(path))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_legacy(
+    endpoint: &Endpoint,
+    channel: &ChannelId,
+    expected: &AttachmentDescriptor,
+    cancel: &CancellationToken,
+) -> Result<AttachmentDescriptor> {
+    let payload = endpoint.checked_payload(Operation::Channels {
+        request: ChannelRequest::ResolveAttachment {
+            channel_id: channel.clone(),
+            attachment_id: expected.id.clone(),
+        },
+    })?;
+    check_cancel(cancel)?;
+    let Payload::Channels(ChannelResponse::AttachmentResolved { attachment }) = payload else {
+        bail!("Unexpected attachment resolution reply; refresh the channel before opening");
+    };
+    ensure!(
+        attachment.id == expected.id
+            && attachment.byte_len == expected.byte_len
+            && attachment.media_type == expected.media_type,
+        "Attachment identity changed; refresh the channel before opening"
+    );
+    Ok(attachment)
+}
+
+fn cache_root() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".cache"))
+        })
+        .map(|path| path.join("bkpr/attachments"))
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<()> {
+    ensure!(!cancel.is_cancelled(), "Attachment action cancelled");
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OpenFormat {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Pdf,
+    Text,
+}
+
+impl OpenFormat {
+    fn from_label(name: &str, media_type: &str) -> Option<Self> {
+        let essence = media_type
+            .split_once(';')
+            .map_or(media_type, |(essence, _)| essence)
+            .trim();
+        let (_, format) = [
+            ("image/png", Self::Png),
+            ("image/jpeg", Self::Jpeg),
+            ("image/gif", Self::Gif),
+            ("image/webp", Self::Webp),
+            ("image/bmp", Self::Bmp),
+            ("application/pdf", Self::Pdf),
+            ("text/plain", Self::Text),
+        ]
+        .into_iter()
+        .find(|(known, _)| essence.eq_ignore_ascii_case(known))?;
+        format.matches_name(name).then_some(format)
+    }
+
+    fn matches_name(self, name: &str) -> bool {
+        if name.contains(['/', '\\'])
+            || name.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return false;
+        }
+        let Some(ext) = Path::new(name).extension().and_then(|ext| ext.to_str()) else {
+            return false;
+        };
+        let extensions: &[&str] = match self {
+            Self::Png => &["png"],
+            Self::Jpeg => &["jpg", "jpeg"],
+            Self::Gif => &["gif"],
+            Self::Webp => &["webp"],
+            Self::Bmp => &["bmp"],
+            Self::Pdf => &["pdf"],
+            Self::Text => &["txt", "log"],
+        };
+        extensions.iter().any(|known| ext.eq_ignore_ascii_case(known))
+    }
+
+    fn verify(self, file: &mut File, length: u64) -> Result<()> {
+        let header_len = match self {
+            Self::Text => return sniff_plain_text(file, length),
+            Self::Png => 16,
+            Self::Jpeg => 4,
+            Self::Gif => 6,
+            Self::Webp => 16,
+            Self::Bmp => 14,
+            Self::Pdf => 9,
+        };
+        let mut header = [0; 16];
+        let header = &mut header[..header_len];
+        file.read_exact(header).context(DOWNLOAD_ONLY)?;
+        let valid = match self {
+            Self::Png => header == b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
+            Self::Jpeg => {
+                header.starts_with(b"\xff\xd8\xff") && (0xc0..=0xfe).contains(&header[3])
+            }
+            Self::Gif => header == b"GIF87a" || header == b"GIF89a",
+            Self::Webp => {
+                header.starts_with(b"RIFF")
+                    && length == u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8
+                    && &header[8..12] == b"WEBP"
+                    && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+            }
+            Self::Bmp => {
+                header.starts_with(b"BM")
+                    && length == u64::from(u32::from_le_bytes(header[2..6].try_into()?))
+                    && header[6..10] == [0; 4]
+            }
+            Self::Pdf => {
+                header.starts_with(b"%PDF-")
+                    && matches!(&header[5..8], [b'1', b'.', b'0'..=b'7'] | b"2.0")
+                    && matches!(header[8], b'\r' | b'\n')
+            }
+            Self::Text => unreachable!(),
+        };
+        ensure!(valid, "{DOWNLOAD_ONLY}");
+        Ok(())
+    }
+}
+
+struct VerifiedFile {
+    path: PathBuf,
+    file: File,
+    snapshot: Metadata,
+}
+
+impl VerifiedFile {
+    fn open(path: PathBuf, format: OpenFormat, length: u64, cancel: &CancellationToken) -> Result<Self> {
+        check_cancel(cancel)?;
+        ensure!(
+            path.is_absolute()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| format.matches_name(name)),
+            "{DOWNLOAD_ONLY}"
+        );
+        let snapshot = fs::symlink_metadata(&path).context(FILE_LOST)?;
+        ensure!(snapshot.is_file() && snapshot.len() == length, "{FILE_LOST}");
+        ensure!(snapshot.mode() & 0o7111 == 0, "{DOWNLOAD_ONLY}");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .context(FILE_LOST)?;
+        ensure!(
+            same_snapshot(&snapshot, &file.metadata().context(FILE_LOST)?),
+            "{FILE_LOST}"
+        );
+        format.verify(&mut file, length)?;
+        Ok(Self {
+            path,
+            file,
+            snapshot,
+        })
+    }
+
+    fn recheck(&self) -> Result<()> {
+        ensure!(
+            same_snapshot(&self.snapshot, &self.file.metadata().context(FILE_LOST)?)
+                && same_snapshot(
+                    &self.snapshot,
+                    &fs::symlink_metadata(&self.path).context(FILE_LOST)?,
+                ),
+            "{FILE_LOST}"
+        );
+        Ok(())
+    }
+}
+
+fn same_snapshot(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.mode() == b.mode()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn sniff_plain_text(mut reader: impl Read, length: u64) -> Result<()> {
+    let mut bytes = [0; 8192];
+    let end = length.min(bytes.len() as u64) as usize;
+    let partial = length > end as u64;
+    let header = &mut bytes[..end];
+    reader.read_exact(header).context(FILE_LOST)?;
+    let text = match std::str::from_utf8(header) {
+        Ok(text) => text,
+        Err(error) if partial && error.error_len().is_none() => {
+            std::str::from_utf8(&header[..error.valid_up_to()])?
+        }
+        Err(_) => bail!("{DOWNLOAD_ONLY}"),
+    };
+    ensure!(
+        text.chars()
+            .all(|ch| matches!(ch, '\r' | '\n' | '\t') || !ch.is_control()),
+        "{DOWNLOAD_ONLY}"
+    );
+
+    // Only the leading header is relevant: markup or example code later in notes
+    // is not evidence of an active document.
+    let lead = text.trim_start_matches('\u{feff}').trim_start();
+    ensure!(
+        !lead.starts_with('<')
+            && !lead.starts_with("#!")
+            && !lead.starts_with("%!")
+            && !starts_ascii_case_insensitive(lead, "{\\rtf"),
+        "{DOWNLOAD_ONLY}"
+    );
+    let first_entry = lead
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with(['#', ';']));
+    if let Some(line) = first_entry {
+        ensure!(
+            !["[Desktop Entry]", "[KDE Desktop Entry]", "[InternetShortcut]"]
+                .into_iter()
+                .any(|group| starts_ascii_case_insensitive(line, group)),
+            "{DOWNLOAD_ONLY}"
+        );
+    } else {
+        ensure!(!partial, "{DOWNLOAD_ONLY}");
+    }
+    Ok(())
+}
+
+fn starts_ascii_case_insensitive(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|lead| lead.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_opener() -> Result<Command> {
+    ensure!(
+        ["DISPLAY", "WAYLAND_DISPLAY"]
+            .into_iter()
+            .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty())),
+        "No client desktop display is available; use Download or run Bkpr from a desktop terminal"
+    );
+    let mut command = Command::new("gio");
+    command.arg("open");
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_opener() -> Result<Command> {
+    Ok(Command::new("/usr/bin/open"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn desktop_opener() -> Result<Command> {
+    bail!("Desktop Open is unavailable on this client platform; use Download")
+}
+
+fn dispatch(
+    mut command: Command,
+    file: &VerifiedFile,
+    endpoint: &Endpoint,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    file.recheck()?;
+    check_cancel(cancel)?;
+    endpoint
+        .ensure_live()
+        .context("Attachment access was lost before opening; refresh the channel")?;
+    command
+        .arg(&file.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = command.status().map_err(|error| {
+        let advice = if cfg!(target_os = "linux") && error.kind() == io::ErrorKind::NotFound {
+            "gio is missing; install the GLib CLI on the client or use Download"
+        } else {
+            "Could not run the client desktop opener; check the desktop session or use Download"
+        };
+        anyhow::Error::new(error).context(advice)
+    })?;
+    ensure!(
+        status.success(),
+        "The desktop did not accept Open; check the desktop session and default app for this file type, or use Download ({status})"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn only_unconfirmed_destination_collision_requests_replacement() {
+        let path = PathBuf::from("/tmp/target.txt");
+        let publication_error = |kind| {
+            Err(anyhow::Error::new(io::Error::from(kind)).context("publishing download"))
+        };
+        assert!(matches!(
+            finish_download(
+                publication_error(io::ErrorKind::AlreadyExists),
+                path.clone(),
+                false,
+            )
+            .unwrap(),
+            Receipt::DestinationExists(original) if original == path
+        ));
+        assert!(
+            finish_download(
+                publication_error(io::ErrorKind::AlreadyExists),
+                path.clone(),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            finish_download(
+                publication_error(io::ErrorKind::PermissionDenied),
+                path,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn only_matching_external_formats_offer_open() {
+        for (name, media) in [
+            ("notes.TXT", "text/plain"),
+            ("notes.txt", " Text/Plain ; charset=utf-8"),
+            ("scan.JPEG", "image/jpeg"),
+            ("document.pdf", "application/pdf"),
+        ] {
+            assert!(offers_open(name, media), "{name}");
+        }
+        for (name, media) in [
+            ("job.desktop", "text/plain"),
+            ("job.desktop", "application/x-desktop"),
+            ("setup.command", "text/plain"),
+            ("site.html", "text/html"),
+            ("art.svg", "image/svg+xml"),
+            ("book.pdf", "application/octet-stream"),
+            ("book.txt", "application/pdf"),
+            ("../other.png", "image/png"),
+            ("misleading\u{202e}.png", "image/png"),
+        ] {
+            assert!(!offers_open(name, media), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_sniff_reads_only_the_prefix_and_allows_prose_with_examples() {
+        let mut bytes = vec![b'a'; 8191];
+        bytes.extend_from_slice("é\n夜".as_bytes());
+        sniff_plain_text(&bytes[..8192], bytes.len() as u64).unwrap();
+        let notes = "Notes:\n<element> example\n#! example\n東京".as_bytes();
+        sniff_plain_text(notes, notes.len() as u64).unwrap();
+
+        for header in [
+            b"\xef\xbb\xbf#!/bin/sh\nexit\n".as_slice(),
+            b"\n# launcher comment\n[Desktop Entry]\nName=Not notes",
+            b"\n\t<!doctype html>",
+            b"{\\rtf1 embedded}",
+            b"notes\xc3",
+            b"notes\0binary",
+        ] {
+            assert!(sniff_plain_text(header, header.len() as u64).is_err());
+        }
+    }
+
+    #[test]
+    fn verified_path_rejects_disguise_symlink_executable_and_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let path = root.path().join("report.pdf");
+        let pdf = b"%PDF-1.7\n";
+        fs::write(&path, b"\x7fELF code").unwrap();
+        assert!(
+            VerifiedFile::open(path.clone(), OpenFormat::Pdf, pdf.len() as u64, &cancel).is_err()
+        );
+        fs::write(&path, pdf).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            VerifiedFile::open(path.clone(), OpenFormat::Pdf, pdf.len() as u64, &cancel).is_err()
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let symlink_path = root.path().join("another.pdf");
+        symlink(&path, &symlink_path).unwrap();
+        assert!(
+            VerifiedFile::open(symlink_path, OpenFormat::Pdf, pdf.len() as u64, &cancel).is_err()
+        );
+        let original =
+            VerifiedFile::open(path.clone(), OpenFormat::Pdf, pdf.len() as u64, &cancel).unwrap();
+        original.recheck().unwrap();
+        fs::rename(&path, root.path().join("prior.pdf")).unwrap();
+        fs::write(&path, pdf).unwrap();
+        assert!(original.recheck().is_err());
+    }
+}

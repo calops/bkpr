@@ -7,6 +7,7 @@
   installShellFiles,
   ncurses,
   git,
+  glib,
   gh,
   openssh,
   openssl,
@@ -154,11 +155,7 @@ stdenvNoCC.mkDerivation (
       for program in bkpr bkprd; do
         makeWrapper ${binaries}/bin/"$program" "$out/bin/$program" \
           --suffix PATH : ${
-            lib.makeBinPath [
-              git
-              gh
-              openssh
-            ]
+            lib.makeBinPath ([ git gh openssh ] ++ lib.optionals stdenvNoCC.hostPlatform.isLinux [ glib ])
           } \
           --set BKPR_TERMINFO_DIR "${terminfo}/share/terminfo"
       done
