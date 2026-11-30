@@ -51,26 +51,6 @@ fn policy_spec(cols: u16) -> ViewSpec {
         clipboard: false,
     }
 }
-fn poll(registry: &Registry, pane_id: &str, view_id: &str) -> PaneSnapshot {
-    serde_json::from_value(
-        pane_request(
-            registry,
-            pane_id,
-            PaneRequest::Poll {
-                view_id: view_id.into(),
-                after: 0,
-                frame_after: 0,
-                resources: Vec::new(),
-                snapshot_after: 0,
-                wait_ms: 0,
-                row_deltas: false,
-                scene_encoding: None,
-            },
-        )
-        .unwrap(),
-    )
-    .unwrap()
-}
 fn geometry(registry: &Registry, pane_id: &str, view_id: &str) -> (u16, u16) {
     let snapshot = poll(registry, pane_id, view_id);
     (

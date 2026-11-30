@@ -204,7 +204,18 @@ fn context_uses_real_peer_or_exact_explicit_pane_and_is_read_only() {
     let (workspace, window, a) = fixture.workspace("owner");
     let b = fixture.standalone("unowned");
     let peer_a = fixture.peer(&a);
-    let before = serde_json::to_value(fixture.registry.snapshot().unwrap()).unwrap();
+    let before = wait_for("both panes' initial project observations", || {
+        let snapshot = fixture.registry.snapshot().unwrap();
+        snapshot
+            .panes
+            .iter()
+            .all(|pane| {
+                pane.project
+                    .as_ref()
+                    .is_some_and(|project| project.state != bkpr_protocol::ProjectState::Loading)
+            })
+            .then(|| serde_json::to_value(snapshot).unwrap())
+    });
     let durable = fs::read(fixture.root.path().join("registry.json")).unwrap();
     let terminal = || {
         call(
