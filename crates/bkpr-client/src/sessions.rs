@@ -1460,6 +1460,7 @@ impl Coordinator {
                     };
                     app.namespace = (index as u64 + 1, completion.generation);
                     app.state.remote = self.sessions[index].target.provenance();
+                    app.chat.file_host = app.state.remote.as_ref().map(|(host, _)| bkpr_tui_framework::safe_text(host));
                     app.notification_source = Some(self.sessions[index].target.label());
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);

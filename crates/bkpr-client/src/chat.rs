@@ -1,6 +1,8 @@
 use super::{chat_controls, chat_draft::Draft, chat_images, transport};
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
+use crate::attachment_desktop;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
@@ -228,12 +230,19 @@ struct Editor {
 
 enum PathTarget {
     Select(DraftTarget),
+    Download {
+        epoch: u64,
+        channel: ChannelId,
+        file: AttachmentDescriptor,
+        replace: Option<std::path::PathBuf>,
+    },
 }
 
 impl PathTarget {
     fn editable(&self, read_only: bool) -> bool {
         match self {
             Self::Select(_) => !read_only,
+            Self::Download { .. } => true,
         }
     }
 }
@@ -270,6 +279,7 @@ pub(super) enum JobKind {
     AssignRole(String),
     EditorRead(u64),
     EditorWrite(u64),
+    File { epoch: u64 },
     /// Validate an explicitly selected client-side source for its original draft.
     SelectDraftFile(DraftTarget),
     Image {
@@ -283,6 +293,7 @@ pub(super) enum Job {
     Request(ChannelRequest),
     Role(RoleRequest),
     Image(ChannelId, AttachmentId),
+    File(ChannelId, AttachmentDescriptor, attachment_desktop::Action, CancellationToken),
     /// Select a literal local path without a backend request.
     SelectDraftFile(std::path::PathBuf),
 }
@@ -291,6 +302,7 @@ pub(super) enum Completion {
     Response(ChannelResponse),
     Role(RoleResponse),
     Image(chat_images::Loaded),
+    File(AttachmentId, attachment_desktop::Receipt),
     /// Result of validating an explicitly entered local path.
     DraftFile(super::composer_files::DraftFile),
     History {
@@ -306,6 +318,10 @@ impl Job {
             Self::Request(request) => request,
             Self::Role(request) => {
                 return super::roles_ui::request(endpoint, request).map(Completion::Role);
+            }
+            Self::File(channel, file, action, cancel) => {
+                let receipt = attachment_desktop::run(endpoint, &channel, &file, action, &cancel)?;
+                return Ok(Completion::File(file.id, receipt));
             }
             Self::Image(channel, attachment) => {
                 return chat_images::load(endpoint, channel, attachment).map(Completion::Image);
@@ -375,6 +391,9 @@ pub(super) struct Chat {
     file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
+    pub(super) file_host: Option<String>,
+    file_guard: Option<DropGuard>,
+    existing_destination: Option<(u64, AttachmentId, std::path::PathBuf)>,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
     images_wanted: Vec<AttachmentId>,
     mark: Option<(ChannelId, u64)>,
@@ -382,6 +401,33 @@ pub(super) struct Chat {
 }
 
 impl Chat {
+    fn choose_download_path(&mut self, channel: ChannelId, file: AttachmentDescriptor) {
+        let replace = self.existing_destination.take()
+            .filter(|(epoch, id, _)| *epoch == self.epoch && *id == file.id)
+            .map(|(_, _, path)| path);
+        let (title, button, value) = if let Some(path) = &replace {
+            ("Destination exists on this client", "Replace file", path.to_string_lossy().into_owned())
+        } else {
+            ("Save attachment", "Download", String::new())
+        };
+        self.cancel_button_press();
+        self.path_prompt = Some((PathTarget::Download { epoch: self.epoch, channel, file, replace }, path_form::PathForm::new(title, button, value)));
+        self.redraw();
+    }
+
+    fn file_job(&mut self, channel: ChannelId, file: AttachmentDescriptor, action: attachment_desktop::Action) -> Effect {
+        if self.file_guard.is_some() {
+            self.notice = Some((Role::Warning, "Another file action is in progress".into()));
+            self.redraw();
+            return Effect::None;
+        }
+        let cancel = CancellationToken::new();
+        self.file_guard = Some(cancel.clone().drop_guard());
+        self.notice = Some((Role::Info, "Working on attachment…".into()));
+        self.redraw();
+        Effect::Submit(JobKind::File { epoch: self.epoch }, Job::File(channel, file, action, cancel))
+    }
+
     pub(super) fn workspace(&self) -> Option<&str> {
         self.workspace.as_deref()
     }
@@ -449,6 +495,7 @@ impl Chat {
         self.path_prompt = None;
         self.file_cursor = None;
         self.images_wanted.clear();
+        self.file_guard.take();
         self.mark = None;
         self.notice = None;
         self.hover_channel(None);
@@ -481,6 +528,7 @@ impl Chat {
             };
             active.members = Roster::default();
             active.invite_choices = None;
+            self.file_guard.take();
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
         }
@@ -683,6 +731,7 @@ impl Chat {
             self.select(id);
         } else {
             self.active = None;
+            self.file_guard.take();
             self.members_scroll = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
@@ -734,6 +783,7 @@ impl Chat {
         self.file_cursor = None;
         self.notice = None;
         self.images_wanted.clear();
+        self.file_guard.take();
         self.mark = None;
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
@@ -900,7 +950,7 @@ impl Chat {
             if !read_only {
                 editor.form.paste(text);
             }
-        } else if !self.channel_chooser
+        } else if !self.file_focused() && !self.channel_chooser
             && self.members_scroll.is_none()
             && self.writable(read_only)
             && let Some(active) = &self.active
@@ -1079,6 +1129,13 @@ impl Chat {
                         }
                         Effect::Submit(JobKind::SelectDraftFile(target), Job::SelectDraftFile(path))
                     }
+                    PathTarget::Download { epoch, channel, file, replace } => {
+                        if epoch != self.epoch || self.active.as_ref().is_none_or(|active| active.id != channel) {
+                            return Effect::None;
+                        }
+                        let overwrite = replace.as_deref() == Some(path.as_path());
+                        self.file_job(channel, file, attachment_desktop::Action::Download { path, overwrite })
+                    }
                 }
             }
         }
@@ -1126,6 +1183,8 @@ impl Chat {
             Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
+        } else if self.file_focused() {
+            Context::ChatAttachment
         } else if self.completing() {
             Context::ChatMention
         } else {
@@ -1140,6 +1199,8 @@ impl Chat {
             .and_then(|active| self.sends.get(&active.id));
         match action {
             ChatAction::Create => !read_only && self.catalog_ready && self.catalog_error.is_none(),
+            ChatAction::FocusAttachment => self.files_visible(),
+            ChatAction::Choose if self.file_focused() => true,
             ChatAction::Manage => !read_only && self.summary().is_some_and(Self::can_manage),
             ChatAction::Members => {
                 !self.paint.has_member_rail()
@@ -1415,6 +1476,18 @@ impl Chat {
             }
             return Effect::None;
         }
+        if self.file_focused() && !self.editor_open() {
+            match keyguide::lookup(Context::ChatAttachment, event) {
+                Some(Action::Chat(ChatAction::Choose)) => return self.activate_focused_file(),
+                Some(Action::Chat(ChatAction::Back)) => self.blur_file(),
+                Some(Action::Navigate(Navigation::Next)) => self.focus_file(true),
+                Some(Action::Navigate(Navigation::Previous)) => self.focus_file(false),
+                Some(Action::Navigate(Navigation::PageNext)) => self.page_file_details(true),
+                Some(Action::Navigate(Navigation::PagePrevious)) => self.page_file_details(false),
+                _ => {}
+            }
+            return Effect::None;
+        }
         if self.picker_available(read_only) {
             let (picker, context) = if self.assignment_selected() {
                 (Picker::Assign, Context::ChatAssignment)
@@ -1436,6 +1509,7 @@ impl Chat {
             |action| !matches!(action, Action::Chat(action) if !self.supports(action, read_only)),
         );
         match action {
+            Some(Action::Chat(ChatAction::FocusAttachment)) => self.focus_file(true),
             Some(Action::Chat(ChatAction::ChannelChooser)) => {
                 self.set_channel_chooser(!self.channel_chooser);
             }
@@ -1778,6 +1852,9 @@ impl Chat {
         use bkpr_protocol::{MouseAction as A, MouseButton as B};
         let hit = self.paint.hit(mouse.x, mouse.y);
         let writable = self.writable(read_only);
+        if button == B::Left && action == A::Press && !matches!(hit, Some(Hit::FileAction(..))) {
+            self.blur_file();
+        }
         if self.picker_open() {
             match (button, action, hit) {
                 (
@@ -1810,9 +1887,10 @@ impl Chat {
                     .saturating_add_signed(if button == B::WheelUp { -3 } else { 3 })
                     .min(self.ids.len().saturating_sub(1));
             }
-            (B::WheelUp | B::WheelDown, _, Some(Hit::History(_))) => {
+            (B::WheelUp | B::WheelDown, _, Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..))) => {
                 self.scroll(if button == B::WheelUp { -3 } else { 3 })
             }
+            (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {
                 if let Some(id) = self.ids.get(index).cloned() {
                     let viewport = self.list_cursor;
@@ -1917,6 +1995,9 @@ impl Chat {
                 }),
             ));
         }
+        if self.pending.values().any(|kind| matches!(kind, JobKind::Image { .. })) {
+            return None;
+        }
         for id in &self.images_wanted {
             if self.images.begin(channel, id) {
                 return Some((
@@ -2017,6 +2098,29 @@ impl Chat {
         admitted: bool,
     ) -> Option<(String, anyhow::Error)> {
         let kind = self.pending.remove(key)?;
+        if let JobKind::File { epoch } = kind {
+            if self.epoch == epoch {
+                self.file_guard.take();
+                match result {
+                    Ok(Completion::File(id, receipt)) => {
+                        self.notice = Some(match receipt {
+                            attachment_desktop::Receipt::OpenDispatched => (Role::Success, "Sent to the client desktop handler".into()),
+                            attachment_desktop::Receipt::DownloadedPath(path) => (Role::Success, format!("Downloaded to {}", safe_text(&path.to_string_lossy()))),
+                            attachment_desktop::Receipt::DestinationExists(path) => {
+                                self.existing_destination = Some((epoch, id, path));
+                                (Role::Warning, "Destination exists. Choose Download again to replace it or enter another path.".into())
+                            }
+                        });
+                    }
+                    result => {
+                        let err = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
+                        self.notice = Some((Role::Error, error_text(&err)));
+                        return Some(("Attachment action failed".into(), err));
+                    }
+                }
+            }
+            return None;
+        }
         if let JobKind::SelectDraftFile(target) = kind {
             self.end_stage(&target);
             let failed = match result {

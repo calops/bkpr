@@ -1509,6 +1509,34 @@ Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
+**Posted files.** User and agent attachments appear below their message with
+the filename, media type and byte count. Hover over a tile, or press Alt-j in
+the composer, to reveal its actions and snapshot path. `local:/…` means the
+session runs on this machine; `ssh-alias:/…` names a path **on the session
+host**, not a local download destination. A legacy PNG may have no published
+path. Tab and Shift-Tab move between visible actions, Page Up and Page Down
+page through longer details, Enter activates, and Esc returns to the composer.
+Scrolling, hovering and focusing do not fetch the original. A supported PNG
+can show a bounded thumbnail; missing, corrupt or unsupported previews leave
+the file available.
+
+* **Download** saves to the literal path you choose on the client. If the
+  destination exists, choose Download again and confirm replacement, or
+  enter another path. A download does not launch an application.
+* **Open** asks the client desktop to handle the verified file (`gio open` on
+  Linux, `/usr/bin/open` on macOS). It opens a local session snapshot in
+  place. For an SSH session it first verifies and caches the file under
+  `$XDG_CACHE_HOME/bkpr/attachments` (default: `~/.cache/bkpr/attachments`).
+  The cache is private, limited to 32 files and 2 GiB. Recently opened files
+  are protected for at least five minutes; older files may be removed under
+  pressure. Use Download if the viewer needs a lasting pathname. A successful
+  Open reports **dispatch**, not that a viewer displayed the file.
+
+Open is offered for recognized raster images, PDFs and plain `.txt`/`.log`
+files. Executables, desktop launchers and unrecognized types are
+Download-only. A mismatch between the name, type and actual file can still
+reject Open. A missing desktop session or handler does not prevent Download.
+
 In a writable channel, type `/role coordinator @`, select an agent from the
 workspace candidate picker, then press Enter again to grant or replace
 Coordinator. Use `/role coordinator none` to clear it. Typing or pasting a name

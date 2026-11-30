@@ -1366,6 +1366,8 @@ impl App {
         if context == Context::Application && self.chat.visible() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
+            } else if self.chat.context() == Context::ChatAttachment {
+                Context::ChatAttachment
             } else if self.chat.slash_completing() {
                 Context::ChatSlash
             } else if self.chat.picker_available(self.options.read_only) {
@@ -4885,7 +4887,9 @@ impl App {
             !wheel && matches!(event_button, MouseButton::Left | MouseButton::None),
         );
         self.button_pointer = None;
-        self.chat.update_button_pointer(None);
+        if !chat_target {
+            self.chat.update_button_pointer(None);
+        }
         if !chat_target && action == MouseAction::Release && event_button == MouseButton::Left {
             self.chat.cancel_button_press();
         }
@@ -7383,19 +7387,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         surfaces.extend(gutters);
                     }
                     surfaces.push(surface);
-                    if let Some((rect, frame)) = app.chat.image_surface() {
-                        surfaces.push(Surface {
-                            palette: None,
-                            id: "ui:chat-images",
-                            content: SurfaceContent::Graphics,
-                            rect,
-                            frame,
-                            selection: &[],
-                            search: &[],
-                            focused: false,
-                            faint: faint_background,
-                        });
-                    }
                 }
                 for (id, outer) in &rects {
                     let rect = app.pane_content(*outer);
@@ -7533,6 +7524,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         content: SurfaceContent::Graphics,
                         rect,
                         frame: &chat_button_effects,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: faint_background,
+                    });
+                }
+                if chat_rect.is_some()
+                    && let Some((rect, frame)) = app.chat.image_surface()
+                {
+                    surfaces.push(Surface {
+                        palette: None,
+                        id: "ui:chat-images",
+                        content: SurfaceContent::Graphics,
+                        rect,
+                        frame,
                         selection: &[],
                         search: &[],
                         focused: false,

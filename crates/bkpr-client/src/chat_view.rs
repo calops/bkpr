@@ -19,6 +19,10 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
+#[path = "chat_cards.rs"]
+mod cards;
+use cards::{CardKey, Cards};
+
 const MAX_NICK: u16 = 24;
 const LIST_MIN_WIDTH: u16 = 55;
 const MAX_COMPLETIONS: usize = 5;
@@ -28,15 +32,18 @@ pub(in crate::app) struct Entry {
     document: markdown::Document,
     width: u16,
     layout: markdown::Layout,
+    files: Vec<cards::FileLabel>,
 }
 
 impl Entry {
     pub(super) fn new(message: ChannelMessage) -> Self {
         let document = markdown::Document::parse(&message.text);
+        let files = message.attachments.iter().map(cards::FileLabel::new).collect();
         Self {
             message,
             document,
             width: 0,
+            files,
             layout: markdown::Layout::default(),
         }
     }
@@ -62,21 +69,11 @@ impl Entry {
             + usize::from(meta.role.is_some())
     }
 
-    fn len(&self, compact: bool, graphics: bool) -> usize {
+    fn len(&self, compact: bool, attachment_rows: u16) -> usize {
         usize::from(compact)
             + self.meta_rows()
             + self.layout.len().max(1)
-            + self.message.attachments.len()
-            + if graphics {
-                self.message
-                    .attachments
-                    .iter()
-                    .filter(|attachment| attachment.media_type == AttachmentMediaType::Png)
-                    .count()
-                    * usize::from(chat_images::PREVIEW_ROWS)
-            } else {
-                0
-            }
+            + self.files.len() * usize::from(attachment_rows)
     }
 }
 
@@ -146,6 +143,8 @@ pub(super) enum Hit {
     List,
     OpenChannels,
     History(Option<usize>),
+    File(CardKey),
+    FileAction(CardKey, usize),
     Composer,
     Attach,
     RemoveFile(usize),
@@ -288,6 +287,7 @@ impl HistorySelection {
 pub(super) struct Paint {
     pub(super) surface: UiSurface,
     pub(super) rendered: Vec<u64>,
+    cards: Cards,
     hits: Vec<(Rect, Hit)>,
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
@@ -392,6 +392,7 @@ impl Default for Paint {
         Self {
             surface: UiSurface::new(initial),
             rendered: Vec::new(),
+            cards: Cards::default(),
             hits: Vec::new(),
             button_pointer: None,
             button_press: None,
@@ -432,12 +433,13 @@ impl Default for Paint {
 impl Paint {
     fn button_at(&self, (x, y): (u16, u16)) -> Option<(Rect, Hit)> {
         self.hits.iter().rev().find_map(|&(rect, hit)| {
-            (button_hit(hit) && rect.contains(x, y)).then_some((rect, hit))
+            ((button_hit(hit) || matches!(hit, Hit::FileAction(..))) && rect.contains(x, y)).then_some((rect, hit))
         })
     }
 
     pub(super) fn invalidate_hits(&mut self) {
         self.hits.clear();
+        self.cards.clear();
         self.button_press = None;
         self.button_pointer = None;
         self.rendered.clear();
@@ -548,6 +550,7 @@ impl Paint {
         std::mem::swap(&mut self.rows, &mut self.previous_rows);
         self.rows.clear();
         self.key = Some(key);
+        self.cards.visible.clear();
         self.outer = key.outer;
         self.history = Rect::default();
         self.completion_capacity = 0;
@@ -877,9 +880,12 @@ impl Chat {
 
     pub(in crate::app) fn update_button_pointer(&mut self, point: Option<(u16, u16)>) {
         let outer = self.paint.outer;
-        self.paint.button_pointer = point
-            .filter(|&(x, y)| outer.contains(x, y))
+        let pointer = point.filter(|&(x, y)| outer.contains(x, y))
             .map(|(x, y)| (x - outer.x, y - outer.y));
+        if self.paint.cards.hovered(self.paint.button_pointer) != self.paint.cards.hovered(pointer) {
+            self.redraw();
+        }
+        self.paint.button_pointer = pointer;
     }
 
     /// Retire old index-based hits before a removal shifts file rows.
@@ -922,6 +928,9 @@ impl Chat {
             .button_pointer
             .and_then(|point| self.paint.button_at(point));
         if let Some((_, hit)) = pressed.filter(|pressed| Some(*pressed) == current) {
+            if let Hit::FileAction(key, action) = hit {
+                return self.activate_file(key, action);
+            }
             if let Hit::PickerOption(index) = hit {
                 return self.choose_picker(index, read_only);
             }
@@ -944,7 +953,7 @@ impl Chat {
 
     pub(in crate::app) fn cancel_button_press(&mut self) {
         self.paint.button_press = None;
-        self.paint.button_pointer = None;
+        self.update_button_pointer(None);
     }
 
     pub(in crate::app) fn paint_buttons(
@@ -981,6 +990,7 @@ impl Chat {
                 paint.painted_buttons[index] = presentation;
             }
         }
+        paint.cards.chrome(&mut paint.surface.frame, effects, theme, graphics, paint.button_pointer, paint.button_press);
         let trigger = paint.hits.iter().find_map(|&(rect, hit)| match hit {
             Hit::Assign => Some((rect, Picker::Assign)),
             Hit::Invite => Some((rect, Picker::Invite)),
@@ -1330,6 +1340,9 @@ impl Chat {
         self.paint.upload_progress = progress;
         self.paint_contents(screen, key, theme, composer_text);
         self.mount_picker(theme, backgrounds[0]);
+        if self.paint.cards.discard_hidden_focus() {
+            self.paint.key = None;
+        }
         if geometry_changed
             || self.paint.history != old_history
             || self.paint.rows != self.paint.previous_rows
@@ -1887,6 +1900,7 @@ impl Chat {
         }
         paint.history = history_rect;
         paint.images.size = history_rect.size(screen);
+        let cards_host = self.file_host.as_deref().unwrap_or("local");
         paint.target(history_rect, Hit::History(None));
         paint_history(
             paint,
@@ -1897,6 +1911,7 @@ impl Chat {
             history.anchor,
             theme,
             graphics,
+            cards_host,
         );
         history.visible_through = paint.rendered.last().copied().unwrap_or(0);
         if history.entries.is_empty() && history.error.is_none() && history_rect.height != 0 {
@@ -2063,7 +2078,7 @@ impl Chat {
                 },
                 rows: composer_rows,
                 max_rows: max_composer_rows,
-                focused: focused && !self.sends.contains_key(&active.id),
+                focused: focused && !self.sends.contains_key(&active.id) && paint.cards.focus.is_none(),
                 stable_thread: !draft_affects_thread(draft),
             };
             paint.composer = Some(composer);
@@ -2369,6 +2384,7 @@ fn paint_history(
     anchor: Option<Anchor>,
     theme: &Theme,
     graphics: bool,
+    host: &str,
 ) {
     let area = paint.history;
     if area.width == 0 || area.height == 0 {
@@ -2377,12 +2393,13 @@ fn paint_history(
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
+    let dimensions = bkpr_tui_framework::tile::Dimensions::new(width, paint.surface.frame.size);
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
         entry.wrap(width);
-        let len = entry.len(compact, graphics) + usize::from(index + 1 < entry_count);
+        let len = entry.len(compact, cards::rows(dimensions, width)) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
             start: total,
@@ -2603,52 +2620,6 @@ fn paint_history(
             });
         }
         line += entry.layout.len().max(1);
-        for attachment in &entry.message.attachments {
-            let bulk_file = attachment.media_type == AttachmentMediaType::File;
-            if let Some(y) = relative(line) {
-                let alt = attachment
-                    .alt_text
-                    .as_deref()
-                    .filter(|alt| !alt.trim().is_empty())
-                    .or_else(|| {
-                        attachment
-                            .file
-                            .as_ref()
-                            .map(|file| file.display_name.as_str())
-                    })
-                    .unwrap_or("PNG image");
-                let prefix = if bulk_file {
-                    "File"
-                } else if graphics && images.unavailable(channel, &attachment.id) {
-                    "Image unavailable"
-                } else {
-                    "Image"
-                };
-                paint.line(
-                    theme,
-                    row(x, y, width),
-                    &format!("[{prefix}: {}]", safe_text(alt)),
-                    Role::Info,
-                    false,
-                );
-            }
-            line += 1;
-            if graphics && !bulk_file {
-                let preview = usize::from(chat_images::PREVIEW_ROWS);
-                if line < end && line + preview > start {
-                    wanted.push(attachment.id.clone());
-                    images.append(
-                        &mut paint.images,
-                        channel,
-                        &attachment.id,
-                        gutter,
-                        line as i32 - start as i32,
-                        width,
-                    );
-                }
-                line += preview;
-            }
-        }
         paint.target(
             Rect {
                 x: area.x,
@@ -2658,6 +2629,14 @@ fn paint_history(
             },
             Hit::History(Some(index)),
         );
+        for (slot, (attachment, label)) in entry.message.attachments.iter().zip(&entry.files).enumerate() {
+            if line < end && line + usize::from(cards::rows(dimensions, width)) > start {
+                cards::paint_content(paint, images, wanted, channel, attachment, label,
+                    CardKey { sequence, slot }, dimensions, x,
+                    i32::from(area.y) + line as i32 - start as i32, width, theme, graphics, host);
+            }
+            line += usize::from(cards::rows(dimensions, width));
+        }
         if lower == message_end {
             paint.rendered.push(sequence);
         }

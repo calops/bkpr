@@ -141,17 +141,18 @@ struct SplitGeometry {
 }
 pub(crate) struct ChromeGraphics(
     SvgGraphics,
-    Option<[DecorationStyle; 23]>,
+    Option<[DecorationStyle; 24]>,
     Option<DecorationEvidence>,
     SplitGeometry,
     Option<[bkpr_tui_framework::button::Materials; 2]>,
     Option<bkpr_tui_framework::form::RecessedFields>,
+    Option<bkpr_tui_framework::tile::Materials>,
 );
 impl ChromeGraphics {
     pub(crate) fn new(cache_root: Option<std::path::PathBuf>) -> io::Result<Self> {
         std::hint::black_box(NOTICES);
         SvgGraphics::new_with_cache(ASSETS, 2, 1, cache_root)
-            .map(|graphics| Self(graphics, None, None, SplitGeometry::default(), None, None))
+            .map(|graphics| Self(graphics, None, None, SplitGeometry::default(), None, None, None))
     }
     pub(crate) fn register_uploads(&mut self, terminal: &mut bkpr_tui_framework::TerminalGuard) {
         self.0.register_uploads(terminal);
@@ -200,6 +201,7 @@ impl ChromeGraphics {
         if self.2 != Some(evidence) {
             self.4 = None;
             self.5 = None;
+            self.6 = None;
             self.1 = crate::appearance::decoration_styles(host, size).map(|[pane, popup]| {
                 let guide = |accent| DecorationStyle {
                     background: crate::appearance::guide_background(host, accent)
@@ -227,6 +229,12 @@ impl ChromeGraphics {
                 let buttons = crate::appearance::button_materials(host, size).with_disabled(muted_face);
                 let fields = crate::appearance::field_materials(pane.foreground, pane.background, size);
                 self.4 = Some([buttons, fields]);
+                let tile = bkpr_tui_framework::tile::Materials::new(
+                    crate::appearance::blend(pane.foreground, neutral, 14),
+                    size.cell_width,
+                    size.cell_height,
+                );
+                self.6 = Some(tile);
                 let [idle, hover, pressed] = *buttons.styles();
                 let [field, field_hover, field_pressed] = *fields.styles();
                 let recesses = crate::appearance::recessed_fields(host, size, pane);
@@ -256,6 +264,7 @@ impl ChromeGraphics {
                     buttons.disabled_style().expect("disabled button face configured"),
                     recessed,
                     recessed_focus,
+                    tile.style(),
                 ]
             });
             self.2 = Some(evidence);
@@ -266,6 +275,13 @@ impl ChromeGraphics {
             sources,
             self.1.as_ref().map_or(&[], |styles| styles.as_slice()),
         );
+    }
+
+    pub(crate) fn tile_materials<'a>(&'a self, effects: &'a mut Frame, base: u32) -> Option<bkpr_tui_framework::tile::Fancy<'a>> {
+        self.0.is_enabled().then_some(())?;
+        Some(bkpr_tui_framework::tile::Fancy {
+            graphics: &self.0, effects, tile: self.6?, buttons: self.4?[0], base,
+        })
     }
 
     pub(crate) fn button_keys(&self) -> [Option<bkpr_protocol::ImageKey>; 3] {

@@ -53,6 +53,8 @@ pub enum Context {
     ChatAssignment,
     /// Channel composer with an available Invite member control.
     ChatInvite,
+    /// Keyboard focus belongs to an action on a posted file.
+    ChatAttachment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +189,8 @@ pub enum ChatAction {
     /// Opens or dismisses the explicit keyboard channel chooser.
     ChannelChooser,
     Choose,
+    /// Move keyboard focus from the composer to a visible attachment.
+    FocusAttachment,
     Back,
 }
 
@@ -300,6 +304,8 @@ impl Action {
             }
             Self::Navigate(Navigation::First) => "first item",
             Self::Navigate(Navigation::Last) => "last item",
+            Self::Navigate(Navigation::PagePrevious) if context == Context::ChatAttachment => "previous file details",
+            Self::Navigate(Navigation::PageNext) if context == Context::ChatAttachment => "more file details",
             Self::Navigate(Navigation::PagePrevious) if context == Context::Finder => {
                 "preview page up"
             }
@@ -431,6 +437,8 @@ impl Action {
                 ChatAction::Edit(EditAction::End) => "end of line",
                 ChatAction::Edit(edit) => Self::Edit(edit).description(context),
                 ChatAction::ChannelChooser if context == Context::ChatChannels => "close chooser",
+                ChatAction::FocusAttachment => "focus posted files",
+                ChatAction::Choose if context == Context::ChatAttachment => "activate file action",
                 ChatAction::ChannelChooser => "choose channel",
                 ChatAction::Choose if context == Context::ChatMention => "select agent mention",
                 ChatAction::Choose if context == Context::ChatSlash => "complete command",
@@ -444,6 +452,7 @@ impl Action {
                     Context::ChatMention => "cancel mention",
                     Context::ChatSlash => "cancel completion",
                     Context::ChatDropdown => "close dropdown",
+                    Context::ChatAttachment => "return to composer",
                     Context::ChatControls => "close settings",
                     _ => "return to native pane",
                 },
@@ -479,6 +488,7 @@ const ROLE_CONSENT: u32 = 1 << 23;
 const CHAT_DROPDOWN: u32 = 1 << 24;
 const CHAT_ASSIGNMENT: u32 = 1 << 25;
 const CHAT_INVITE: u32 = 1 << 26;
+const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
@@ -539,6 +549,7 @@ impl Context {
             Self::ChatDropdown => CHAT_DROPDOWN,
             Self::ChatAssignment => CHAT_ASSIGNMENT,
             Self::ChatInvite => CHAT | CHAT_INVITE,
+            Self::ChatAttachment => CHAT_ATTACHMENT,
             Self::ChatControls => CHAT_CONTROLS,
             Self::LocalPath => LOCAL_PATH,
             Self::ChatMembers => CHAT_MEMBERS,
@@ -574,6 +585,7 @@ impl Context {
             Self::ChatDropdown => "Choose an agent",
             Self::ChatAssignment => "Coordinator",
             Self::ChatInvite => "Channel",
+            Self::ChatAttachment => "Attachment",
             Self::ChatControls => "Channel settings",
             Self::LocalPath => "Local path",
             Self::ChatMembers => "Channel members",
@@ -743,6 +755,11 @@ static BINDINGS: &[Binding] = &[
         0,
         false,
     ),
+    physical(CHAT, "KeyJ", ALT, "j", A::Chat(ChatAction::FocusAttachment), 6, false),
+    physical(CHAT_ATTACHMENT, "Tab", 0, "Tab", A::Navigate(N::Next), 2, true),
+    physical(CHAT_ATTACHMENT, "Tab", SHIFT, "Tab", A::Navigate(N::Previous), 3, true),
+    physical(CHAT_ATTACHMENT, "PageUp", 0, "PgUp", A::Navigate(N::PagePrevious), 4, true),
+    physical(CHAT_ATTACHMENT, "PageDown", 0, "PgDn", A::Navigate(N::PageNext), 5, true),
     physical(
         CHAT,
         "Enter",
@@ -789,7 +806,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_CHANNELS | CHAT_MENTION | CHAT_DROPDOWN,
+        CHAT_CHANNELS | CHAT_MENTION | CHAT_DROPDOWN | CHAT_ATTACHMENT,
         "Enter",
         0,
         "Enter",
@@ -807,7 +824,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS | CHAT_DROPDOWN,
+        CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS | CHAT_DROPDOWN | CHAT_ATTACHMENT,
         "Escape",
         0,
         "Esc",
