@@ -1462,10 +1462,12 @@ Both local and SSH chats read files from the machine running the client.
 
 On terminals offering MIME paste, pasting a copied file list stages those paths;
 a copied PNG or binary item is captured privately at paste time. Ordinary text,
-including a filename or URL, remains text. With Kitty's structured drag-and-drop
-protocol, drop a local file selection on the composer to stage a **copy**.
-Without a structured offer Bkpr cannot distinguish dragged path text from
-typed text; use **Attach** instead. Up to eight regular files fit in a post,
+including a filename or URL, remains text. Drop a local file selection onto the
+composer to stage a **copy** when the terminal supports Kitty's OSC 72 protocol.
+Nautilus 51.1 and Kitty 0.51.0 completed multi-file drops on Wayland; on X11
+the same pair reported drag motion but did not deliver the drop. On X11 use
+file-manager Copy then Kitty Paste, or **Attach**. If a terminal pastes path
+text instead, Bkpr leaves it as text. Up to eight regular files fit in a post,
 each at most 1 GiB. A failed upload retains the draft and does not post a subset.
 
 Type `@` in ordinary text and choose an agent from the channel's current roster.

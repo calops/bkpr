@@ -208,6 +208,11 @@ impl Device {
         out.flush()
     }
 
+    /// Whether a correlated physical reply confirmed OSC 72 support.
+    pub fn supported(&self) -> bool {
+        self.supported
+    }
+
     /// Whether the current physical terminal owns a copy-only URI-list registration.
     pub fn registered(&self) -> bool {
         self.registered.is_some()

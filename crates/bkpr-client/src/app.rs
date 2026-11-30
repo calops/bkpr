@@ -5921,12 +5921,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         matches!(options.clipboard_policy.as_str(), "ask" | "allow" | "deny"),
         "clipboard must be ask, allow or deny"
     );
-    let machine = if options.read_only {
-        None
-    } else {
-        bkpr_tui_framework::dnd::MachineId::local()
-    };
-    let mut composer_drop = composer_drop::ComposerDrop::new(machine);
+    let mut composer_drop = composer_drop::ComposerDrop::default();
     let terminal = TerminalGuard::enter()?;
     let initial_size = dimensions()?;
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
@@ -7190,7 +7185,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 },
             ]);
             fds.extend_from_slice(&session_fds);
-            fds.extend(composer_drop.poll());
             for (pane, view) in &app.views {
                 if view.retirement_requested || app.view_failures.contains_key(pane) {
                     continue;
@@ -7952,6 +7946,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     )? {
                         break hits.expect("composer drop changed the draft after rendering");
                     }
+                    fds.extend(composer_drop.poll());
                 }
                 if let Some(presentation) = role_presented {
                     app.roles.present(presentation);

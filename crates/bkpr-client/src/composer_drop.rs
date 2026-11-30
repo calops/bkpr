@@ -44,25 +44,30 @@ struct Transfer {
     selecting: bool,
 }
 
+#[derive(Default)]
+enum Machine {
+    #[default]
+    Unrequested,
+    LookingUp,
+    Available(MachineId),
+    Unavailable,
+}
+
+enum Work {
+    Identify(Option<MachineId>),
+    Select(Vec<DraftFile>),
+}
+
+#[derive(Default)]
 pub(super) struct ComposerDrop {
-    machine: Option<MachineId>,
+    machine: Machine,
     destination: Option<Destination>,
     hover: Option<Hover>,
     transfer: Option<Transfer>,
-    worker: Option<Jobs<Vec<DraftFile>>>,
+    worker: Option<Jobs<Work>>,
 }
 
 impl ComposerDrop {
-    pub(super) fn new(machine: Option<MachineId>) -> Self {
-        Self {
-            machine,
-            destination: None,
-            hover: None,
-            transfer: None,
-            worker: None,
-        }
-    }
-
     pub(super) fn owner(&self) -> Option<Owner> {
         self.destination.map(|destination| destination.owner)
     }
@@ -97,7 +102,10 @@ impl ComposerDrop {
         out: &mut impl Write,
         now: Instant,
     ) -> Result<bool> {
-        let eligible = visible && self.machine.is_some() && app.composer_drop_eligible();
+        let eligible = visible
+            && device.supported()
+            && !matches!(self.machine, Machine::Unavailable)
+            && app.composer_drop_eligible();
         let destination = eligible
             .then(|| app.chat.composer_drop_rect())
             .flatten()
@@ -122,12 +130,24 @@ impl ComposerDrop {
         }
         if let Some(worker) = self.worker.as_mut().filter(|worker| worker.is_full()) {
             for completion in worker.latest()? {
+                let files = match completion.result {
+                    Ok(Work::Identify(machine)) => {
+                        self.machine = machine.map_or(Machine::Unavailable, Machine::Available);
+                        continue;
+                    }
+                    Err(_) if matches!(self.machine, Machine::LookingUp) => {
+                        self.machine = Machine::Unavailable;
+                        continue;
+                    }
+                    Ok(Work::Select(files)) => Ok(files),
+                    Err(error) => Err(error),
+                };
                 let Some(transfer) = self.transfer.take() else {
                     continue;
                 };
                 app.chat.end_stage(&transfer.target);
                 changed = true;
-                let staged = completion.result.and_then(|files| {
+                let staged = files.and_then(|files| {
                     app.chat
                         .stage_files(&transfer.target, files)
                         .map_err(anyhow::Error::msg)
@@ -142,10 +162,23 @@ impl ComposerDrop {
                 }
             }
         }
-        if self.destination.is_some()
-            && let Some(machine) = &self.machine
-        {
-            device.register(out, machine)?;
+        if self.destination.is_some() {
+            match &self.machine {
+                Machine::Unrequested => {
+                    self.machine = if self
+                        .submit("composer-drop-machine", || {
+                            Ok(Work::Identify(MachineId::local()))
+                        })
+                        .is_ok()
+                    {
+                        Machine::LookingUp
+                    } else {
+                        Machine::Unavailable
+                    };
+                }
+                Machine::Available(machine) => device.register(out, machine)?,
+                Machine::LookingUp | Machine::Unavailable => {}
+            }
         }
         Ok(changed)
     }
@@ -276,7 +309,9 @@ impl ComposerDrop {
                     .as_ref()
                     .is_some_and(|transfer| !transfer.selecting)
                 {
-                    match self.select(bytes) {
+                    match self.submit("composer-drop-files", move || {
+                        select_uris(&bytes).map(Work::Select)
+                    }) {
                         Ok(()) => self.transfer.as_mut().unwrap().selecting = true,
                         Err(error) => self.fail(
                             app,
@@ -292,14 +327,15 @@ impl ComposerDrop {
         Ok(())
     }
 
-    fn select(&mut self, bytes: Vec<u8>) -> Result<()> {
+    fn submit(
+        &mut self,
+        key: &str,
+        work: impl FnOnce() -> Result<Work> + Send + 'static,
+    ) -> Result<()> {
         if self.worker.is_none() {
             self.worker = Some(Jobs::new(1)?);
         }
-        self.worker
-            .as_mut()
-            .unwrap()
-            .submit("composer-drop".into(), move || select_uris(&bytes))
+        self.worker.as_mut().unwrap().submit(key.into(), work)
     }
 }
 
