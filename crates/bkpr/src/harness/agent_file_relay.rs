@@ -160,16 +160,17 @@ fn receive_stream(relay: &UnixStream) -> Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_protocol::channels::{AttachmentId, ChannelId};
 
     #[test]
     fn file_admission_rejects_content_reads_and_unrelated_mutations() {
         for request in [
             ChannelRequest::GetAttachment {
-                channel_id: "channel".into(),
-                attachment_id: "attachment".into(),
+                channel_id: ChannelId("channel".into()),
+                attachment_id: AttachmentId("attachment".into()),
             },
             ChannelRequest::MarkRead {
-                channel_id: "channel".into(),
+                channel_id: ChannelId("channel".into()),
                 through: 7,
             },
         ] {
