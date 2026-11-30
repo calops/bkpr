@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use bkpr_protocol::channels::MAX_FILE_ATTACHMENT_BYTES;
+use bkpr_protocol::channels::{MANAGED_ARTIFACT_MARKER, MAX_FILE_ATTACHMENT_BYTES};
 use sha2::{Digest, Sha256, digest::Output};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -175,6 +175,7 @@ impl Artifacts {
             Err(error) => return Err(error).context("create channel artifact directory"),
         }
         let (file, metadata) = open_directory(&path)?;
+        ensure_owner_marker(&file)?;
         session
             .sync_all()
             .context("sync channel session directory")?;
@@ -370,6 +371,47 @@ fn open_directory(path: &Path) -> Result<(File, Metadata)> {
         "unsafe channel artifact directory"
     );
     Ok((file, metadata))
+}
+
+fn ensure_owner_marker(directory: &File) -> Result<()> {
+    const MARKER_MODE: libc::c_uint = 0o400;
+    let open_marker = |flags| {
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                MANAGED_ARTIFACT_MARKER.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | flags,
+                MARKER_MODE,
+            )
+        };
+        if fd == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    };
+    let marker = match open_marker(libc::O_CREAT | libc::O_EXCL) {
+        Ok(file) => {
+            file.set_permissions(Permissions::from_mode(MARKER_MODE))?;
+            file
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            open_marker(0).context("open channel artifact ownership marker")?
+        }
+        Err(error) => return Err(error).context("create channel artifact ownership marker"),
+    };
+    let metadata = marker.metadata()?;
+    check_snapshot(&metadata).context("unsafe channel artifact ownership marker")?;
+    ensure!(
+        metadata.len() == 0,
+        "nonempty channel artifact ownership marker"
+    );
+    marker
+        .sync_all()
+        .context("sync channel artifact ownership marker")?;
+    directory
+        .sync_all()
+        .context("sync channel artifact directory")
 }
 
 fn check_directory(path: &Path, device: u64, inode: u64) -> Result<()> {
@@ -877,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_lengths_digests_and_abandoned_writers_leave_no_files() {
+    fn bad_lengths_digests_and_abandoned_writers_leave_no_snapshots() {
         let root = private_root();
         let artifacts = Artifacts::open(root.path()).unwrap();
         let id = Uuid::new_v4().to_string();
@@ -910,8 +952,8 @@ mod tests {
         assert!(
             fs::read_dir(root.path().join(DIRECTORY))
                 .unwrap()
-                .next()
-                .is_none()
+                .all(|entry| entry.unwrap().file_name().as_bytes()
+                    == MANAGED_ARTIFACT_MARKER.to_bytes())
         );
     }
 
@@ -927,10 +969,6 @@ mod tests {
         assert_eq!(
             fs::read(artifacts.path(&id, DISPLAY_NAME).unwrap()).unwrap(),
             b"before"
-        );
-        assert_eq!(
-            fs::read_dir(root.path().join(DIRECTORY)).unwrap().count(),
-            1
         );
     }
 
@@ -963,6 +1001,38 @@ mod tests {
         assert!(!staged.exists());
         assert!(!alias.exists());
         assert!(artifacts.path(&orphan, DISPLAY_NAME).is_err());
+    }
+
+    #[test]
+    fn existing_private_directory_is_marked_without_disturbing_its_originals() {
+        let root = private_root();
+        let directory = root.path().join(DIRECTORY);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let original = directory.join(format!("{id}.txt"));
+        fs::write(&original, b"immutable").unwrap();
+        fs::set_permissions(&original, Permissions::from_mode(0o400)).unwrap();
+
+        let artifacts = Artifacts::open(root.path()).unwrap();
+        assert_eq!(artifacts.path(&id, DISPLAY_NAME).unwrap(), original);
+        assert_eq!(fs::read(&original).unwrap(), b"immutable");
+        let marker = directory.join(OsStr::from_bytes(MANAGED_ARTIFACT_MARKER.to_bytes()));
+        let metadata = fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.len(), 0);
+        assert_eq!(metadata.mode() & 0o7777, 0o400);
+        drop(artifacts);
+
+        let reopened = Artifacts::open(root.path()).unwrap();
+        assert_eq!(fs::symlink_metadata(&marker).unwrap().ino(), metadata.ino());
+        drop(reopened);
+        fs::remove_file(&marker).unwrap();
+        symlink(&original, &marker).unwrap();
+        assert!(Artifacts::open(root.path()).is_err());
+        assert_eq!(fs::read(original).unwrap(), b"immutable");
     }
 
     #[test]

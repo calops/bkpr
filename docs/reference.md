@@ -2175,15 +2175,17 @@ agent access, not the session user's access.
 
 Generic file transfers use a dedicated leased stream to the daemon that owns
 the channel. With SSH, selected source bytes travel over the existing bridge;
-neither side interprets the other host's path. History and subscriptions carry
-descriptors only. Upload completion and message acceptance are separate. If a
-connection is lost after finalization, query upload status with the original
-channel and key; do not repeat the upload or post on an ambiguous outcome.
+neither side interprets the other host's path. A subscription reports changes;
+request `History` or `Read` with `supports_file_attachments: true` to get file
+descriptors, not bytes. If an upload receipt is lost, query `FileStatus` with
+the original channel and transfer key. A finalized upload is not a posted message.
+Recover an uncertain post only with the identical post request and post key.
 
 An explicit download verifies the length and SHA-256 before publishing a
-private file. It will not replace an existing destination without overwrite
-consent. Remote Open uses a private cache (32 files, 2 GiB). It protects a
-verified path for five minutes after each successful Open. At capacity it
+private file. It won't replace a destination without overwrite consent or
+write into a daemon-managed artifact directory, even with consent. Remote Open
+uses a private cache (32 files, 2 GiB) and protects each verified path for five
+minutes after a successful Open. At capacity it
 rejects new opens rather than evict a protected path; use Download for a
 persistent copy. Executable and download-only attachments cannot be opened
 through this API.

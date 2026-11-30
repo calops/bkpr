@@ -31,6 +31,10 @@ pub const MAX_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum bytes in one immutable file attachment, inclusive.
 pub const MAX_FILE_ATTACHMENT_BYTES: u64 = 1 << 30;
 pub(crate) const MAX_FILE_PATH_BYTES: usize = 4096;
+
+/// Reserved empty, owner-read-only file identifying a daemon-managed artifact directory.
+pub const MANAGED_ARTIFACT_MARKER: &std::ffi::CStr = c".bkpr-managed-artifacts-v1";
+
 /// Maximum UTF-8 bytes in an opaque identifier or idempotency key.
 pub const MAX_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in a channel name or participant display label.

@@ -607,24 +607,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Rechecks the cached foreground participant and exact binding without scanning processes.
-    pub(super) fn file_agent_live(&self, launch: &Launch, workspace: &str) -> bool {
-        let state = self.inner.state.lock().unwrap();
-        if self.channel_registry_admission(&state, &|| true).is_err()
-            || !workspace_exists(&state, workspace)
-            || state.closing_workspaces.contains(workspace)
-        {
-            return false;
-        }
-        let Some(pane) = channel_pane(&state, &launch.grant.pane_id) else {
-            return false;
-        };
-        let agents = self.inner.agents.state.lock().unwrap();
-        let captures = self.inner.captures.lock().unwrap();
-        healthy_agents(&agents).is_ok()
-            && channel_caller(&state, pane, workspace, launch, &agents, &captures).is_ok()
-    }
-
     // `caller` is an OS-validated capture with a request-local binding witness.
     // Recheck that generation under the store's admission before any channel access.
     pub(super) fn channel_authority(

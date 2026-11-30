@@ -8,6 +8,7 @@ use bkpr_client::{
 use bkpr_protocol::{
     AttachResult, Frame, Operation, PaneRequest, Payload, RegistryResult, SOURCES_SCENE_ENCODING,
     Size, ViewSpec,
+    bulk::Admission,
     channels::{AttachmentDescriptor, ChannelId, ChannelPost, ChannelRequest, ChannelResponse},
 };
 use serde::Serialize;
@@ -21,7 +22,10 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -88,14 +92,19 @@ struct Fixture {
     source: PathBuf,
     destination: PathBuf,
     size: u64,
+    shaped: bool,
 }
 
 impl Fixture {
     fn from_env() -> Result<Self> {
         let host = env::var("BKPR_BENCH_HOST").context("BKPR_BENCH_HOST must be set")?;
+        let topology = env::var("BKPR_BENCH_TOPOLOGY").context("reading fixture topology")?;
         ensure!(
-            host.is_empty() || host == "benchhost",
-            "not an isolated fixture host"
+            matches!(
+                (host.as_str(), topology.as_str()),
+                ("", "local") | ("benchhost", "ssh-clear" | "ssh-shaped")
+            ),
+            "not an isolated fixture route"
         );
         let session = env::var("BKPR_BENCH_SESSION").context("reading fixture session name")?;
         let source = env_path("BKPR_BENCH_SOURCE")?;
@@ -109,6 +118,7 @@ impl Fixture {
             source,
             destination,
             size,
+            shaped: topology == "ssh-shaped",
         })
     }
 
@@ -191,6 +201,10 @@ fn run(report: &mut Report) -> Result<()> {
     report
         .checks
         .insert("latency_sample_gap_ns", json!(nanos(SAMPLE_GAP)));
+    report.checks.insert(
+        "payload_progress_sources",
+        json!({"upload": "source bytes read", "download": "private staged file length"}),
+    );
     let mut connection = report.timed("connect", || fixture.connect())?;
     let endpoint = connection.endpoint();
     let result = run_connected(&fixture, &endpoint, report);
@@ -315,31 +329,41 @@ fn exercise(
     report.checks.insert("source_sha256", json!(source_hash));
     let mut source = report.timed("open_source", || Source::open(&fixture.source))?;
     let missing = report.timed("status_before_upload", || {
-        client.status(channel, &upload_key)
+        client.status(channel, &upload_key, &cancel)
     })?;
     ensure!(missing.is_none(), "fresh fixture upload key already exists");
     report
         .checks
         .insert("status_before_upload", json!("missing"));
 
-    let mut upload_progress = None;
-    let uploaded = measured_transfer(pane, endpoint, report, "upload", || {
-        client.upload(
-            channel,
-            &upload_key,
-            &mut source,
-            UploadMetadata {
-                display_name,
-                media_type: MIME_TYPE,
-                alt_text: Some(ALT_TEXT),
-            },
-            &cancel,
-            |bytes| upload_progress = Some(bytes),
-        )
-    });
-    report
-        .checks
-        .insert("last_upload_progress_bytes", json!(upload_progress));
+    let upload_progress = AtomicU64::new(0);
+    let uploaded = measured_transfer(
+        pane,
+        endpoint,
+        report,
+        fixture,
+        "upload",
+        || Ok(Some(upload_progress.load(Ordering::Relaxed))),
+        || {
+            client.upload(
+                channel,
+                &upload_key,
+                &mut source,
+                UploadMetadata {
+                    display_name,
+                    media_type: MIME_TYPE,
+                    alt_text: Some(ALT_TEXT),
+                },
+                &cancel,
+                |bytes| upload_progress.store(bytes, Ordering::Relaxed),
+            )
+        },
+    );
+    let upload_progress = upload_progress.load(Ordering::Relaxed);
+    report.checks.insert(
+        "last_upload_progress_bytes",
+        json!((upload_progress > 0).then_some(upload_progress)),
+    );
     let uploaded = uploaded.context("uploading fixture attachment")?;
     let file = uploaded
         .file
@@ -359,7 +383,7 @@ fn exercise(
         .checks
         .insert("descriptor_sha256", json!(file.sha256));
     let status = report.timed("status_after_upload", || {
-        client.status(channel, &upload_key)
+        client.status(channel, &upload_key, &cancel)
     })?;
     ensure!(
         status.as_ref() == Some(&uploaded),
@@ -370,24 +394,13 @@ fn exercise(
         .insert("status_after_upload", json!("committed"));
     post_and_read(endpoint, channel, &uploaded, report)?;
     if fixture.host.is_empty() {
-        report.timed("wrong_session", || {
-            let mut other = RegisteredClient::register(&env_path("BKPR_BENCH_OTHER_SOCKET")?)?;
-            ensure!(
-                other.info().name != fixture.session,
-                "expected unrelated session"
-            );
-            other.activate_once(false)?;
-            let client = TransferClient::User(other.endpoint());
-            let status = client.status(channel, &upload_key);
-            let descriptor = client.resolve(channel, &uploaded.id);
-            other.detach()?;
-            ensure!(
-                (matches!(status, Ok(None)) || status.is_err_and(|error| !outcome_unknown(&error)))
-                    && descriptor.is_err_and(|error| !outcome_unknown(&error)),
-                "another session could recover a foreign attachment"
-            );
-            Ok(())
+        let status = report.timed("wrong_session", || {
+            verify_wrong_session(fixture, channel, &upload_key, &uploaded)
         })?;
+        report.checks.insert(
+            "wrong_session",
+            json!({"status": status, "resolve": "denied"}),
+        );
     }
 
     let destination = &fixture.destination;
@@ -424,9 +437,18 @@ fn exercise(
         .insert("download_no_clobber", json!("sentinel_preserved"));
     fs::remove_file(destination)?;
 
-    let downloaded = measured_transfer(pane, endpoint, report, "download", || {
-        client.download(channel, &uploaded.id, destination, false, &cancel)
-    })
+    let parent = destination
+        .parent()
+        .context("fixture download destination has no parent")?;
+    let downloaded = measured_transfer(
+        pane,
+        endpoint,
+        report,
+        fixture,
+        "download",
+        || staged_download_bytes(parent),
+        || client.download(channel, &uploaded.id, destination, false, &cancel),
+    )
     .context("downloading fixture attachment")?;
     ensure!(
         downloaded == uploaded,
@@ -448,7 +470,7 @@ fn exercise(
         .tempdir()?;
     verify_open(
         &client,
-        channel,
+        channels,
         &uploaded,
         &cache.path().join("files"),
         remote,
@@ -460,6 +482,55 @@ fn exercise(
         .tempdir()?;
     verify_interruption_and_digest(&client, endpoint, channel, scratch.path(), remote, report)?;
     verify_empty_file(&client, channel, scratch.path(), &cancel, report)
+}
+
+fn verify_wrong_session(
+    fixture: &Fixture,
+    channel: &ChannelId,
+    key: &str,
+    attachment: &AttachmentDescriptor,
+) -> Result<&'static str> {
+    let mut other = RegisteredClient::register(&env_path("BKPR_BENCH_OTHER_SOCKET")?)?;
+    ensure!(
+        other.info().name != fixture.session
+            && attachment
+                .file
+                .as_ref()
+                .is_some_and(|file| file.session_id != other.info().session_id),
+        "expected unrelated session"
+    );
+    other.activate_once(false)?;
+    // Inspect the backend's raw replies before the transfer client's session guard.
+    let status = other.endpoint().checked_payload(Operation::Channels {
+        request: ChannelRequest::FileStatus {
+            channel_id: channel.clone(),
+            key: key.into(),
+        },
+    });
+    let resolve = other.endpoint().checked_payload(Operation::Channels {
+        request: ChannelRequest::ResolveAttachment {
+            channel_id: channel.clone(),
+            attachment_id: attachment.id.clone(),
+        },
+    });
+    other.detach()?;
+    let status = match status {
+        Ok(Payload::Control(value)) if Admission::parse(&value) == Some(Admission::Missing) => {
+            "missing"
+        }
+        Err(error) if known_rejection(&error, "channel unavailable") => "denied",
+        Err(error) => return Err(error).context("querying upload status from the other session"),
+        Ok(_) => bail!("another session recovered a foreign upload status"),
+    };
+    match resolve {
+        Err(error) if known_rejection(&error, "channel unavailable") => Ok(status),
+        Err(error) => Err(error).context("resolving an attachment from the other session"),
+        Ok(_) => bail!("another session resolved a foreign attachment"),
+    }
+}
+
+fn known_rejection(error: &anyhow::Error, reason: &str) -> bool {
+    !outcome_unknown(error) && error.root_cause().to_string() == reason
 }
 
 fn verify_interruption_and_digest(
@@ -481,6 +552,7 @@ fn verify_interruption_and_digest(
     };
     let key = Uuid::new_v4().to_string();
     let interrupted = CancellationToken::new();
+    let cancel = CancellationToken::new();
     let mut cancelled_at = None;
     let mut second = Source::open(&path)?;
     let second_key = Uuid::new_v4().to_string();
@@ -500,7 +572,7 @@ fn verify_interruption_and_digest(
                         &second_key,
                         &mut second,
                         metadata(),
-                        &CancellationToken::new(),
+                        &cancel,
                         |_| {},
                     ));
                     interrupted.cancel();
@@ -516,7 +588,7 @@ fn verify_interruption_and_digest(
     );
     let concurrent = concurrent.context("concurrent transfer did not start")??;
     ensure!(
-        client.status(channel, &second_key)?.as_ref() == Some(&concurrent),
+        client.status(channel, &second_key, &cancel)?.as_ref() == Some(&concurrent),
         "cancelling the first transfer lost the concurrent upload receipt"
     );
     report
@@ -533,7 +605,6 @@ fn verify_interruption_and_digest(
         .insert("interrupted_upload", json!("not_committed"));
 
     if remote {
-        let cancel = CancellationToken::new();
         let key = Uuid::new_v4().to_string();
         let small = report.timed("upload_cache_digest_fixture", || {
             client.upload(channel, &key, &mut source, metadata(), &cancel, |_| {})
@@ -583,9 +654,13 @@ fn wait_for_interrupted_upload_cleanup(
                 key: key.into(),
             },
         })?;
-        match status {
-            Payload::Control(value) if value == json!({"missing": true}) => return Ok(()),
-            Payload::Control(value) if value == json!({"active": true}) => {
+        let admission = match status {
+            Payload::Control(value) => Admission::parse(&value),
+            _ => None,
+        };
+        match admission {
+            Some(Admission::Missing) => return Ok(()),
+            Some(Admission::Active) => {
                 ensure!(
                     start.elapsed() < PANE_DEADLINE,
                     "interrupted upload remained active"
@@ -703,13 +778,14 @@ fn post_and_read(
 
 fn verify_open(
     client: &TransferClient<'_>,
-    channel: &ChannelId,
+    channels: &FixtureChannels,
     attachment: &AttachmentDescriptor,
     cache: &Path,
     remote: bool,
     cancel: &CancellationToken,
     report: &mut Report,
 ) -> Result<()> {
+    let channel = &channels.desk;
     let file = attachment
         .file
         .as_ref()
@@ -784,6 +860,24 @@ fn verify_open(
         .checks
         .insert("open_mode", json!("distinct_client_cache_reused"));
     report.checks.insert("open_cache_sha256", json!(digest));
+    let denied = report.timed("open_cached_wrong_channel", || {
+        client.open_path(&channels.team, &attachment.id, cache, cancel)
+    });
+    match denied {
+        Err(error) if known_rejection(&error, "channel attachment unavailable") => {}
+        Err(error) => {
+            return Err(error).context("opening a warm attachment through another channel");
+        }
+        Ok(_) => bail!("wrong-channel Open reused an authorized cache file"),
+    }
+    ensure!(
+        inode(&opened)? == cache_inode && hash_file(&opened)? == (len, digest),
+        "wrong-channel Open changed the original cache file"
+    );
+    report.checks.insert(
+        "open_cached_wrong_channel",
+        json!("denied_with_cache_preserved"),
+    );
     if poisoned {
         verify_sentinel(&file.host_path, REMOTE_PATH_SENTINEL)?;
         report
@@ -860,6 +954,33 @@ fn hash_file(path: &Path) -> Result<(u64, String)> {
 fn inode(path: &Path) -> Result<(u64, u64)> {
     let metadata = fs::metadata(path)?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+fn staged_download_bytes(parent: &Path) -> Result<Option<u64>> {
+    // Only this fixture writes attachment stages in the destination directory.
+    let mut bytes = None;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".bkpr-attachment-")
+        {
+            continue;
+        }
+        match fs::symlink_metadata(entry.path().join("payload")) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file() && bytes.is_none(),
+                    "fixture expected one regular staged download"
+                );
+                bytes = Some(metadata.len());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("stat of staged fixture download"),
+        }
+    }
+    Ok(bytes)
 }
 
 struct VisiblePane {
@@ -990,6 +1111,8 @@ struct Latency {
     overlapping_count: usize,
     fully_within_count: usize,
     fully_within_ns: Option<Quantiles>,
+    fully_within_payload_count: usize,
+    fully_within_payload_ns: Option<Quantiles>,
     error: Option<String>,
 }
 
@@ -998,6 +1121,21 @@ struct LatencySample {
     sent_offset_ns: i64,
     visible_offset_ns: i64,
     latency_ns: u64,
+    fully_within_payload: bool,
+    payload_progress: PayloadProgress,
+}
+
+#[derive(Serialize)]
+struct PayloadProgress {
+    before_bytes: Option<u64>,
+    after_bytes: Option<u64>,
+}
+
+impl PayloadProgress {
+    fn advanced_interior(&self, len: u64) -> bool {
+        matches!((self.before_bytes, self.after_bytes), (Some(before), Some(after))
+            if 0 < before && before < after && after < len)
+    }
 }
 
 #[derive(Serialize)]
@@ -1008,11 +1146,26 @@ struct Quantiles {
     max: u64,
 }
 
+impl Quantiles {
+    fn for_samples(samples: &mut [u64]) -> Option<Self> {
+        samples.sort_unstable();
+        let count = samples.len();
+        samples.first().map(|&min| Self {
+            min,
+            p50: samples[(count * 50).div_ceil(100) - 1],
+            p95: samples[(count * 95).div_ceil(100) - 1],
+            max: samples[count - 1],
+        })
+    }
+}
+
 fn measured_transfer<T>(
     pane: &mut VisiblePane,
     endpoint: &Endpoint,
     report: &mut Report,
+    fixture: &Fixture,
     stage: &'static str,
+    progress: impl Fn() -> Result<Option<u64>> + Send,
     operation: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let (started, finished, result, samples, error) = thread::scope(|scope| {
@@ -1023,8 +1176,20 @@ fn measured_transfer<T>(
             wait_to_start
                 .recv()
                 .expect("transfer starts before sampling");
+            let mut sample = || -> Result<_> {
+                let before_bytes = progress()?;
+                let sample = pane.sample(endpoint)?;
+                let after_bytes = progress()?;
+                Ok((
+                    sample,
+                    PayloadProgress {
+                        before_bytes,
+                        after_bytes,
+                    },
+                ))
+            };
             loop {
-                match pane.sample(endpoint) {
+                match sample() {
                     Ok(sample) => samples.push(sample),
                     Err(error) => return (samples, Some(format!("{error:#}"))),
                 }
@@ -1064,31 +1229,36 @@ fn measured_transfer<T>(
             },
         },
     );
-    let overlapping_count = samples
-        .iter()
-        .filter(|sample| sample.sent < finished && sample.seen >= started)
-        .count();
-    let mut within: Vec<_> = samples
-        .iter()
-        .filter(|sample| sample.sent >= started && sample.seen <= finished)
-        .map(|sample| nanos(sample.seen.duration_since(sample.sent)))
-        .collect();
-    within.sort_unstable();
-    let fully_within_count = within.len();
-    let fully_within_ns = within.first().map(|&min| Quantiles {
-        min,
-        p50: within[(fully_within_count * 50).div_ceil(100) - 1],
-        p95: within[(fully_within_count * 95).div_ceil(100) - 1],
-        max: within[fully_within_count - 1],
-    });
+    let mut overlapping_count = 0;
+    let mut within = Vec::new();
+    let mut within_payload = Vec::new();
     let samples = samples
         .into_iter()
-        .map(|sample| LatencySample {
-            sent_offset_ns: offset_ns(sample.sent, started),
-            visible_offset_ns: offset_ns(sample.seen, started),
-            latency_ns: nanos(sample.seen.duration_since(sample.sent)),
+        .map(|(sample, payload_progress)| {
+            let latency_ns = nanos(sample.seen.duration_since(sample.sent));
+            if sample.sent < finished && sample.seen >= started {
+                overlapping_count += 1;
+            }
+            let fully_within = sample.sent >= started && sample.seen <= finished;
+            let fully_within_payload =
+                fully_within && payload_progress.advanced_interior(fixture.size);
+            if fully_within {
+                within.push(latency_ns);
+            }
+            if fully_within_payload {
+                within_payload.push(latency_ns);
+            }
+            LatencySample {
+                sent_offset_ns: offset_ns(sample.sent, started),
+                visible_offset_ns: offset_ns(sample.seen, started),
+                latency_ns,
+                fully_within_payload,
+                payload_progress,
+            }
         })
         .collect();
+    let fully_within_count = within.len();
+    let fully_within_payload_count = within_payload.len();
     let latency_error = error
         .as_ref()
         .map(|error| anyhow::anyhow!("{stage} pane latency sample: {error}"));
@@ -1098,7 +1268,9 @@ fn measured_transfer<T>(
             samples,
             overlapping_count,
             fully_within_count,
-            fully_within_ns,
+            fully_within_ns: Quantiles::for_samples(&mut within),
+            fully_within_payload_count,
+            fully_within_payload_ns: Quantiles::for_samples(&mut within_payload),
             error,
         },
     );
@@ -1109,6 +1281,10 @@ fn measured_transfer<T>(
     ensure!(
         fully_within_count > 0,
         "pane made no complete input-to-scene round trip during {stage}"
+    );
+    ensure!(
+        !fixture.shaped || fully_within_payload_count > 0,
+        "pane made no complete input-to-scene round trip bracketed by payload progress during shaped {stage}"
     );
     Ok(value)
 }

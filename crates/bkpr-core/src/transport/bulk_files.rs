@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    channels::{ChannelAccessLost, FileUploadStart, FileUploadStatus},
+    channels::{FileUploadStart, FileUploadStatus},
     registry::files::{FileAgent, FileChannel},
 };
 use anyhow::ensure;
@@ -140,8 +140,8 @@ fn transfer(
     match request {
         ChannelRequest::FileStatus { channel_id, key } => {
             let payload = match access.status(&channel_id, &key)? {
-                FileUploadStatus::Missing => Payload::Control(json!({"missing":true})),
-                FileUploadStatus::Active => Payload::Control(json!({"active":true})),
+                FileUploadStatus::Missing => bulk::Admission::Missing.into_payload(),
+                FileUploadStatus::Active => bulk::Admission::Active.into_payload(),
                 FileUploadStatus::Ready(attachment) => uploaded(attachment),
             };
             Ok(Some(payload))
@@ -153,23 +153,28 @@ fn transfer(
         } => {
             enter_stream();
             let len = spec.byte_len;
-            let live = transfer_liveness(access, || access.live());
-            let mut wire = TransferStream::new(stream, &live, len)?;
+            let check = |deadline| access.check_access(&channel_id, true, deadline);
+            let authority = TransferAuthority::new(access.cancellation(), &check);
+            let mut wire = TransferStream::new(stream, &authority, len)?;
             let mut upload = match access.begin(&channel_id, &key, spec)? {
                 FileUploadStart::Ready(attachment) => return Ok(Some(uploaded(attachment))),
                 FileUploadStart::Write(upload) => upload,
             };
-            ensure!(access.live(), ChannelAccessLost);
-            if send_native(stream, Ok(Payload::Control(json!({"ready":true})))).is_ok()
+            let deadline = wire.deadline;
+            authority.confirm(deadline)?;
+            if send_native(stream, Ok(bulk::Admission::Ready.into_payload())).is_ok()
                 && let Ok(digest) = bulk::receive_for_storage(&mut wire, &mut upload, len)
             {
                 let mut pending = None;
-                let receipt = reject_queued_input(stream).and_then(|()| {
+                let receipt = (|| {
+                    // A complete FIN alone does not admit publication.
+                    authority.confirm(deadline)?;
+                    reject_queued_input(stream)?;
                     pending = Some(track_receipt()?);
                     access
                         .finish(upload, digest_str(&hex_digest(&digest)))
                         .map(uploaded)
-                });
+                })();
                 let _ = send_native(stream, receipt);
                 drop(pending);
             }
@@ -190,9 +195,11 @@ fn transfer(
                 .as_bytes()
                 .try_into()
                 .context("invalid attachment digest")?;
-            let live = transfer_liveness(access, || access.check_read(&channel_id).is_ok());
-            let mut wire = TransferStream::new(stream, &live, len)?;
-            access.check_read(&channel_id)?;
+            let check = |deadline| access.check_access(&channel_id, false, deadline);
+            let authority = TransferAuthority::new(access.cancellation(), &check);
+            let mut wire = TransferStream::new(stream, &authority, len)?;
+            let deadline = wire.deadline;
+            authority.confirm(deadline)?;
             if send_native(
                 stream,
                 Ok(Payload::Channels(ChannelResponse::AttachmentResolved {
@@ -203,7 +210,7 @@ fn transfer(
             {
                 let _ = bulk::send(&mut file, &mut wire, len, |digest| {
                     ensure!(hex_digest(digest) == expected, "attachment digest mismatch");
-                    access.check_read(&channel_id)?;
+                    authority.confirm(deadline)?;
                     reject_queued_input(stream)?;
                     Ok(())
                 });
@@ -214,21 +221,31 @@ fn transfer(
     }
 }
 
-fn transfer_liveness<'a>(
-    access: &'a FileChannel<'_>,
-    recheck: impl Fn() -> bool + 'a,
-) -> impl Fn() -> bool + 'a {
-    let next_check = Cell::new(Instant::now());
-    move || {
-        if !access.connected() {
-            return false;
+struct TransferAuthority<'a> {
+    cancelled: &'a dyn Fn() -> bool,
+    check: &'a dyn Fn(Instant) -> Result<()>,
+    next_check: Cell<Instant>,
+}
+
+impl<'a> TransferAuthority<'a> {
+    fn new(cancelled: &'a dyn Fn() -> bool, check: &'a dyn Fn(Instant) -> Result<()>) -> Self {
+        Self {
+            cancelled,
+            check,
+            next_check: Cell::new(Instant::now()),
         }
-        let now = Instant::now();
-        if now < next_check.get() {
-            return true;
-        }
-        next_check.set(now + RECHECK);
-        recheck()
+    }
+
+    fn confirm(&self, deadline: Instant) -> Result<()> {
+        ensure!(
+            Instant::now() < deadline,
+            io::Error::from(ErrorKind::TimedOut)
+        );
+        (self.check)(deadline)?;
+        let checked = Instant::now();
+        ensure!(checked < deadline, io::Error::from(ErrorKind::TimedOut));
+        self.next_check.set(checked + RECHECK);
+        Ok(())
     }
 }
 
@@ -283,17 +300,21 @@ fn reject_queued_input(stream: &UnixStream) -> Result<()> {
 
 struct TransferStream<'a> {
     stream: &'a UnixStream,
-    live: &'a dyn Fn() -> bool,
+    authority: &'a TransferAuthority<'a>,
     deadline: Instant,
 }
 
 impl<'a> TransferStream<'a> {
-    fn new(stream: &'a UnixStream, live: &'a dyn Fn() -> bool, length: u64) -> Result<Self> {
+    fn new(
+        stream: &'a UnixStream,
+        authority: &'a TransferAuthority<'a>,
+        length: u64,
+    ) -> Result<Self> {
         stream.set_read_timeout(Some(RECHECK))?;
         stream.set_write_timeout(Some(RECHECK))?;
         Ok(Self {
             stream,
-            live,
+            authority,
             deadline: Instant::now()
                 + Duration::from_secs(
                     length.div_ceil(MIN_RATE_BYTES_PER_SECOND) + DEADLINE_GRACE_SECS,
@@ -304,11 +325,15 @@ impl<'a> TransferStream<'a> {
     fn io(&self, mut operation: impl FnMut(&UnixStream) -> io::Result<usize>) -> io::Result<usize> {
         let deadline = (Instant::now() + IDLE).min(self.deadline);
         loop {
-            if !(self.live)() {
+            if (self.authority.cancelled)() {
                 return Err(ErrorKind::ConnectionAborted.into());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(ErrorKind::TimedOut.into());
+            }
+            if now >= self.authority.next_check.get() && self.authority.confirm(deadline).is_err() {
+                return Err(ErrorKind::ConnectionAborted.into());
             }
             match operation(self.stream) {
                 Err(error)
@@ -471,17 +496,18 @@ mod tests {
     }
 
     #[test]
-    fn transfer_checks_revocation_before_consuming_queued_bytes() {
+    fn transfer_checks_cancellation_before_consuming_queued_bytes() {
         let (server, mut client) = UnixStream::pair().unwrap();
-        let live = AtomicBool::new(true);
-        let connected = || live.load(Ordering::Acquire);
-        let mut wire = TransferStream::new(&server, &connected, 2).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let check_cancel = || cancelled.load(Ordering::Acquire);
+        let authority = TransferAuthority::new(&check_cancel, &|_| Ok(()));
+        let mut wire = TransferStream::new(&server, &authority, 2).unwrap();
         client.write_all(b"a").unwrap();
         let mut byte = [0];
         wire.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"a");
         client.write_all(b"b").unwrap();
-        live.store(false, Ordering::Release);
+        cancelled.store(true, Ordering::Release);
         assert_eq!(
             wire.read(&mut byte).unwrap_err().kind(),
             ErrorKind::ConnectionAborted
@@ -495,7 +521,8 @@ mod tests {
     #[test]
     fn total_deadline_rejects_buffered_progress_and_post_fin_admission_rejects_shutdown() {
         let (server, mut client) = UnixStream::pair().unwrap();
-        let mut wire = TransferStream::new(&server, &|| true, 2).unwrap();
+        let authority = TransferAuthority::new(&|| false, &|_| Ok(()));
+        let mut wire = TransferStream::new(&server, &authority, 2).unwrap();
         client.write_all(b"a").unwrap();
         wire.read_exact(&mut [0]).unwrap();
         client.write_all(b"b").unwrap();

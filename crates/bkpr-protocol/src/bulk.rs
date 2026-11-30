@@ -4,6 +4,9 @@
 //! Data chunks contain between one byte and 64 KiB. A zero count is FIN,
 //! whose offset equals the full length and whose payload is the SHA-256 digest.
 
+mod admission;
+pub use admission::Admission;
+
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
@@ -38,6 +41,44 @@ pub fn send<R: Read, W: Write>(
     length: u64,
     before_finish: impl FnOnce(&[u8; 32]) -> Result<()>,
 ) -> Result<[u8; 32]> {
+    let fin = send_body(source, wire, length)?;
+    before_finish(fin.digest())?;
+    wire.write_all(&fin.encode()).context("writing bulk FIN")?;
+    Ok(fin.digest)
+}
+
+/// A checked source's FIN, not yet written to the stream.
+#[must_use = "a bulk transfer is incomplete without FIN"]
+pub struct PendingFin {
+    length: u64,
+    digest: [u8; HASH_BYTES],
+}
+
+impl PendingFin {
+    /// SHA-256 of the bytes that were sent in the body.
+    pub fn digest(&self) -> &[u8; HASH_BYTES] {
+        &self.digest
+    }
+
+    /// Encode the entire FIN for a caller that owns the write and receipt boundary.
+    pub fn encode(&self) -> [u8; HEADER_BYTES + HASH_BYTES] {
+        let mut bytes = [0; HEADER_BYTES + HASH_BYTES];
+        bytes[..HEADER_BYTES].copy_from_slice(&header(self.length, 0));
+        bytes[HEADER_BYTES..].copy_from_slice(&self.digest);
+        bytes
+    }
+}
+
+/// Write exactly `length` source bytes as ordered chunks without flushing or writing FIN.
+///
+/// Rejects lengths above [`MAX_BYTES`], premature EOF, extra source bytes and I/O
+/// errors. Only a successful return yields a FIN; on error the wire may contain
+/// an incomplete body.
+pub fn send_body<R: Read, W: Write>(
+    source: &mut R,
+    wire: &mut W,
+    length: u64,
+) -> Result<PendingFin> {
     let mut slab = slab(length)?;
     let mut hash = Sha256::new();
     let mut offset = 0;
@@ -60,13 +101,10 @@ pub fn send<R: Read, W: Write>(
             Err(error) => return Err(error).context("checking bulk source EOF"),
         }
     }
-    let digest: [u8; HASH_BYTES] = hash.finalize().into();
-    let mut fin = [0; HEADER_BYTES + HASH_BYTES];
-    fin[..HEADER_BYTES].copy_from_slice(&header(length, 0));
-    fin[HEADER_BYTES..].copy_from_slice(&digest);
-    before_finish(&digest)?;
-    wire.write_all(&fin).context("writing bulk FIN")?;
-    Ok(digest)
+    Ok(PendingFin {
+        length,
+        digest: hash.finalize().into(),
+    })
 }
 
 /// Receive exactly `length` bytes, returning the verified SHA-256 digest.

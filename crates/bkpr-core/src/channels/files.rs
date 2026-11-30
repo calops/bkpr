@@ -1,5 +1,5 @@
 use super::{Store, json, new_id, staging_expiry, unix_time_ms};
-use crate::channels::{ChannelAuthority, ChannelEngine, artifacts::ArtifactWriter};
+use crate::channels::{ChannelAuthority, ChannelEngine, STORE_WAIT, artifacts::ArtifactWriter};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentFile, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 const GIB: u64 = 1 << 30;
@@ -144,13 +145,13 @@ impl ChannelEngine {
             let (actor, principal) = authorize(store)?;
             store.open_stored_file(channel, id, &actor, &principal)
         };
-        if let Some(ready) = self.with_channel_store(&cancelled, |store| open_ready(store))? {
+        if let Some(ready) = self.with_file_store(cancelled, |store| open_ready(store))? {
             return Ok(ready);
         }
 
         self.clean_files(cancelled)?;
         let display_name = format!("{}.png", id.as_ref());
-        let admission = self.with_channel_store(&cancelled, |store| {
+        let admission = self.with_file_store(cancelled, |store| {
             if let Some(ready) = open_ready(store)? {
                 return Ok(ControlFlow::Break(ready));
             }
@@ -195,7 +196,7 @@ impl ChannelEngine {
             sha256,
             download_only: false,
         });
-        self.with_channel_store(&cancelled, |store| {
+        self.with_file_store(cancelled, |store| {
             authorize(store)?;
             let tx = store.connection.transaction()?;
             let inserted = tx.execute(
@@ -221,17 +222,27 @@ impl ChannelEngine {
         Ok((attachment, reader))
     }
 
-    /// Recheck the same channel ACL as `open_file` without resolving or opening a snapshot.
-    pub(crate) fn check_file_read(
+    /// Recheck the admitted channel's current read or compose ACL, without resolving the file again.
+    pub(crate) fn check_file_access(
         &self,
         access: &FileAccess<'_>,
         channel: &ChannelId,
+        compose: bool,
+        deadline: Instant,
     ) -> Result<()> {
-        self.with_channel_store(&access.cancelled, |store| {
-            store
-                .file_access(channel, access.admit, access.workspace)
-                .map(|_| ())
-        })
+        self.with_available_store(
+            deadline.min(Instant::now() + STORE_WAIT),
+            access.cancelled,
+            |writer| {
+                let store = writer.store.as_mut().unwrap();
+                if compose {
+                    store.file_sender(access, channel)?;
+                } else {
+                    store.file_access(channel, access.admit, access.workspace)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Reserve bounded staging under the authenticated caller. Opens no caller-supplied path.
@@ -246,11 +257,9 @@ impl ChannelEngine {
         spec.validate()?;
         valid_scope(access, key)?;
         let spec_hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&spec)?).into();
-        self.with_channel_store(&access.cancelled, |store| {
-            store.file_sender(access, channel)
-        })?;
+        self.with_file_store(access.cancelled, |store| store.file_sender(access, channel))?;
         self.clean_files(access.cancelled)?;
-        let admission = self.with_channel_store(&access.cancelled, |store| {
+        let admission = self.with_file_store(access.cancelled, |store| {
             let actor = store.file_sender(access, channel)?;
             if let Some((descriptor, hash)) = store.finalized(access, channel, key)? {
                 ensure!(
@@ -322,7 +331,7 @@ impl ChannelEngine {
         key: &str,
     ) -> Result<FileUploadStatus> {
         valid_scope(access, key)?;
-        self.with_channel_store(&access.cancelled, |store| {
+        self.with_file_store(access.cancelled, |store| {
             store.file_access(channel, access.admit, access.workspace)?;
             if let Some((descriptor, _)) = store.finalized(access, channel, key)? {
                 return Ok(FileUploadStatus::Ready(descriptor));
@@ -364,7 +373,7 @@ impl ChannelEngine {
             "transfer authority expired"
         );
         let mut published = writer.finish(expected_sha256)?;
-        self.with_channel_store(&access.cancelled, |store| {
+        self.with_file_store(access.cancelled, |store| {
             let r = &permit.reservation;
             ensure!(store.file_sender(access, &r.channel)? == actor, "transfer sender changed");
             let download_only = spec.download_only
@@ -400,22 +409,22 @@ impl ChannelEngine {
         })
     }
 
-    fn clean_files(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
-        let permit =
-            crate::channels::Permit::acquire(&self.requests, crate::channels::MAX_REQUESTS)?;
-        self.clean_files_admitted(cancelled, &permit)
-    }
-
-    pub(in crate::channels) fn clean_files_admitted(
+    fn with_file_store<T>(
         &self,
         cancelled: &dyn Fn() -> bool,
-        permit: &crate::channels::Permit<'_>,
-    ) -> Result<()> {
+        work: impl FnOnce(&mut Store) -> Result<T>,
+    ) -> Result<T> {
+        self.with_available_store(Instant::now() + STORE_WAIT, cancelled, |writer| {
+            work(writer.store.as_mut().unwrap())
+        })
+    }
+
+    /// Reclaim expired snapshots after ordinary request or bulk admission.
+    pub(in crate::channels) fn clean_files(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let Ok(_lane) = self.file_cleanup.try_lock() else {
             return Ok(());
         };
-        let (artifacts, batch) = self.with_admitted_store(permit, &cancelled, |writer| {
-            let store = writer.store.as_mut().unwrap();
+        let (artifacts, batch) = self.with_file_store(cancelled, |store| {
             store.reclaim_files()?;
             let active_ids = {
                 let active = self.uploads.lock().unwrap();
@@ -437,8 +446,8 @@ impl ChannelEngine {
                 entry.unlink(&artifacts)?;
             }
             artifacts.sync_removals()?;
-            self.with_admitted_store(permit, &cancelled, |writer| {
-                super::recovery_index::ack(&mut writer.store.as_mut().unwrap().connection, &batch)
+            self.with_file_store(cancelled, |store| {
+                super::recovery_index::ack(&mut store.connection, &batch)
             })?;
         }
         Ok(())

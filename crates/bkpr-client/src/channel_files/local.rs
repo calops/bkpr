@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::bulk::MAX_BYTES as MAX_LENGTH;
+use bkpr_protocol::channels::MANAGED_ARTIFACT_MARKER;
 use sha2::{Digest, Sha256};
 
 use super::TransferCancellation;
@@ -192,6 +193,13 @@ pub(super) fn protected_directory(path: &Path) -> Result<ProtectedDirectory> {
         .context("open managed attachment directory")
 }
 
+/// Checks a no-overwrite destination before starting a transfer, without following its leaf.
+pub(super) fn check_download_available(dest: &Path) -> Result<()> {
+    let (directory, name) = open_download_destination(dest)?;
+    directory.check_download_directory()?;
+    check_no_clobber(&directory.file, &name)
+}
+
 /// Receives verified bytes into a private sibling and publishes them atomically.
 /// The receiver must stop at the declared length and return the digest of what it wrote.
 /// Existing destinations are replaced only with consent. A same-host caller pins the
@@ -207,21 +215,8 @@ pub(super) fn download(
 ) -> Result<PathBuf> {
     check_length(length)?;
     check_cancel(cancel)?;
-    // Path::file_name discards trailing slashes and `/.`, which require a directory.
-    let name = destination
-        .as_os_str()
-        .as_bytes()
-        .rsplit(|&byte| byte == b'/')
-        .next()
-        .filter(|name| !matches!(*name, b"" | b"." | b".."))
-        .map(OsStr::from_bytes)
-        .context("missing download filename")?;
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let directory =
-        Directory::open(fs::canonicalize(parent).context("resolve download directory")?)?;
+    let (directory, name) = open_download_destination(destination)?;
+    directory.check_download_directory()?;
     if let Some(protected) = protected_directory {
         ensure!(
             identity(&directory.file.metadata()?) != identity(&protected.0.metadata()?),
@@ -233,7 +228,26 @@ pub(super) fn download(
     } else {
         Publish::NoClobber
     };
-    store(&directory, name, policy, length, digest, cancel, receive)
+    store(&directory, &name, policy, length, digest, cancel, receive)
+}
+
+fn open_download_destination(destination: &Path) -> Result<(Directory, CString)> {
+    // Path::file_name discards trailing slashes and `/.`, which require a directory.
+    let name = destination
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .filter(|name| !matches!(*name, b"" | b"." | b".."))
+        .context("missing download filename")?;
+    let name = CString::new(name).context("invalid download filename")?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory =
+        Directory::open(fs::canonicalize(parent).context("resolve download directory")?)?;
+    Ok((directory, name))
 }
 
 /// Returns a verified, non-executable cache copy for a currently authorized remote Open.
@@ -332,6 +346,44 @@ impl Directory {
         );
         Ok(())
     }
+
+    fn check_download_directory(&self) -> Result<()> {
+        // A malformed marker still reserves the directory.
+        ensure!(
+            entry_stat(&self.file, MANAGED_ARTIFACT_MARKER)?.is_none()
+                && !self.is_legacy_artifact_directory()?,
+            "cannot Download into the managed attachment directory"
+        );
+        Ok(())
+    }
+
+    fn is_legacy_artifact_directory(&self) -> Result<bool> {
+        // An unmarked store still has the original private directory and database layout.
+        if !self
+            .path
+            .file_name()
+            .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(b"channel-artifacts"))
+            || !private_directory(&self.file.metadata()?)
+        {
+            return Ok(false);
+        }
+        let uid = unsafe { libc::geteuid() };
+        if !entry_stat(&self.file, c"..")?.is_some_and(|parent| {
+            parent.st_uid == uid
+                && parent.st_mode & libc::S_IFMT == libc::S_IFDIR
+                && parent.st_mode & 0o077 == 0
+        }) {
+            return Ok(false);
+        }
+        Ok(
+            entry_stat(&self.file, c"../channels.sqlite3")?.is_some_and(|database| {
+                database.st_uid == uid
+                    && database.st_mode & libc::S_IFMT == libc::S_IFREG
+                    && database.st_mode & 0o077 == 0
+                    && database.st_nlink == 1
+            }),
+        )
+    }
 }
 
 enum Publish {
@@ -342,7 +394,7 @@ enum Publish {
 
 fn store(
     directory: &Directory,
-    name: &OsStr,
+    name: &CStr,
     policy: Publish,
     length: u64,
     digest: [u8; 32],
@@ -351,19 +403,11 @@ fn store(
 ) -> Result<PathBuf> {
     check_cancel(cancel)?;
     directory.verify()?;
-    let path = directory.path.join(name);
+    let path = directory.path.join(OsStr::from_bytes(name.to_bytes()));
     let overwrite = matches!(policy, Publish::Overwrite);
     if !overwrite {
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists))
-                    .context("attachment destination already exists");
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        check_no_clobber(&directory.file, name)?;
     }
-    let name = CString::new(name.as_bytes()).context("invalid download filename")?;
     let mut generated = *b".bkpr-attachment-00000000000000000000000000000000\0";
     let stage_name = if matches!(policy, Publish::Cache) {
         CACHE_INCOMING
@@ -399,11 +443,23 @@ fn store(
         SourceStamp::from_metadata(&staged.metadata()?)? == SourceStamp::from_metadata(&metadata)?,
         "attachment temporary file changed before publication"
     );
+    if !matches!(policy, Publish::Cache) {
+        // An existing directory may have become managed while bytes were in flight.
+        directory.check_download_directory()?;
+    }
     check_cancel(cancel)?;
     stage
-        .publish(&name, overwrite)
+        .publish(name, overwrite)
         .context("publish verified attachment")?;
     Ok(path)
+}
+
+fn check_no_clobber(directory: &File, name: &CStr) -> Result<()> {
+    if entry_stat(directory, name)?.is_some() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+            .context("attachment destination already exists");
+    }
+    Ok(())
 }
 
 // The sibling staging directory keeps the named payload private even in a shared parent.
@@ -451,21 +507,26 @@ impl<'a> Stage<'a> {
     fn publish(&mut self, destination: &CStr, overwrite: bool) -> io::Result<()> {
         let from = self.file.as_raw_fd();
         let to = self.parent.as_raw_fd();
-        let result = unsafe {
-            if overwrite {
-                libc::renameat(from, PAYLOAD.as_ptr(), to, destination.as_ptr())
-            } else {
-                libc::linkat(from, PAYLOAD.as_ptr(), to, destination.as_ptr(), 0)
+        if overwrite {
+            if unsafe { libc::renameat(from, PAYLOAD.as_ptr(), to, destination.as_ptr()) } == -1 {
+                return Err(io::Error::last_os_error());
             }
-        };
-        if result == 0 {
-            if overwrite {
-                self.payload = None;
-            }
-            Ok(())
         } else {
-            Err(io::Error::last_os_error())
+            match rename_noreplace(from, to, destination) {
+                Ok(()) => {}
+                Err(error) if unsupported_rename(&error) => {
+                    if unsafe { libc::linkat(from, PAYLOAD.as_ptr(), to, destination.as_ptr(), 0) }
+                        == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    return Ok(()); // Drop removes the staging link.
+                }
+                Err(error) => return Err(error),
+            }
         }
+        self.payload = None;
+        Ok(())
     }
 }
 
@@ -491,6 +552,71 @@ impl Drop for Stage<'_> {
         {
             let _ = unlink_at(self.parent, self.name, libc::AT_REMOVEDIR);
         }
+    }
+}
+
+fn unsupported_rename(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            // Linux can report EINVAL when a filesystem does not support this fixed flag.
+            || (cfg!(target_os = "linux") && code == libc::EINVAL)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace(from: libc::c_int, to: libc::c_int, destination: &CStr) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from,
+            PAYLOAD.as_ptr(),
+            to,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            from,
+            PAYLOAD.as_ptr(),
+            to,
+            destination.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_: libc::c_int, _: libc::c_int, _: &CStr) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+fn entry_stat(dir: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
+    let mut entry = std::mem::MaybeUninit::uninit();
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            entry.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        // SAFETY: successful fstatat initialized the result.
+        return Ok(Some(unsafe { entry.assume_init() }));
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(error)
     }
 }
 
@@ -630,29 +756,34 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
             .checked_add(entry.bytes)
             .context("attachment cache size overflow")
     })?;
-    if count >= budget.entries || bytes > budget.bytes {
-        entries.sort_unstable_by(|left, right| {
-            left.modified
-                .cmp(&right.modified)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        let now = SystemTime::now();
-        for entry in entries {
-            if now.duration_since(entry.modified).unwrap_or_default() < OPEN_PROTECTION {
-                break;
-            }
-            fs::remove_file(&entry.path).context("evict attachment cache entry")?;
-            count -= 1;
-            bytes -= entry.bytes;
-            if count < budget.entries && bytes <= budget.bytes {
-                break;
-            }
+    if count < budget.entries && bytes <= budget.bytes {
+        return Ok(());
+    }
+    entries.sort_unstable_by(|left, right| {
+        left.modified
+            .cmp(&right.modified)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let now = SystemTime::now();
+    let mut evict = 0;
+    for entry in &*entries {
+        if now.duration_since(entry.modified).unwrap_or_default() < OPEN_PROTECTION {
+            break;
+        }
+        count -= 1;
+        bytes -= entry.bytes;
+        evict += 1;
+        if count < budget.entries && bytes <= budget.bytes {
+            break;
         }
     }
     ensure!(
         count < budget.entries && bytes <= budget.bytes,
         "attachment cache is full of recently opened files; use Download"
     );
+    for entry in &entries[..evict] {
+        fs::remove_file(&entry.path).context("evict attachment cache entry")?;
+    }
     Ok(())
 }
 
@@ -680,7 +811,7 @@ fn cached_open_with_budget(
     directory.verify()?;
     remove_abandoned_stage(&directory)?;
     let mut entries = cache_entries(&directory, budget.entries)?;
-    let mut leaf = [0; SHA256_HEX_LEN + 1 + 16];
+    let mut leaf = [0; SHA256_HEX_LEN + 1 + 16 + 1];
     for (byte, digits) in digest
         .iter()
         .zip(leaf[..SHA256_HEX_LEN].chunks_exact_mut(2))
@@ -700,9 +831,9 @@ fn cached_open_with_budget(
         leaf[end..end + safe.len()].copy_from_slice(safe.as_bytes());
         end += safe.len();
     }
-    let name = std::str::from_utf8(&leaf[..end]).expect("ASCII cache filename");
-    let path = directory.path.join(name);
-    if let Some(index) = entries.iter().position(|entry| entry.path == path) {
+    let name = CStr::from_bytes_with_nul(&leaf[..=end]).expect("ASCII cache filename");
+    let path = directory.path.join(OsStr::from_bytes(name.to_bytes()));
+    let replace_corrupt = if let Some(index) = entries.iter().position(|entry| entry.path == path) {
         let entry = entries.swap_remove(index);
         if entry.bytes == length {
             let mut source = Source::open(&path)?;
@@ -720,12 +851,17 @@ fn cached_open_with_budget(
                 return Ok(path);
             }
         }
+        true
+    } else {
+        false
+    };
+    make_room(&mut entries, budget, length)?;
+    if replace_corrupt {
         fs::remove_file(&path).context("discard corrupted attachment cache entry")?;
     }
-    make_room(&mut entries, budget, length)?;
     store(
         &directory,
-        name.as_ref(),
+        name,
         Publish::Cache,
         length,
         digest,
@@ -792,6 +928,15 @@ mod tests {
     fn write_bytes(file: &mut File, bytes: &[u8]) -> Result<[u8; 32]> {
         file.write_all(bytes)?;
         Ok(digest(bytes))
+    }
+
+    fn mark_managed(directory: &Path) -> io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(directory.join(OsStr::from_bytes(MANAGED_ARTIFACT_MARKER.to_bytes())))?;
+        Ok(())
     }
 
     #[test]
@@ -991,6 +1136,117 @@ mod tests {
     }
 
     #[test]
+    fn remote_and_other_session_downloads_refuse_marked_destinations() {
+        let (_temp, root) = scratch();
+        let source = protected_directory(&root).unwrap();
+        let managed = root.join("channel-artifacts");
+        DirBuilder::new().mode(0o700).create(&managed).unwrap();
+        mark_managed(&managed).unwrap();
+        fs::write(managed.join("existing"), b"original").unwrap();
+        let moved = root.join("moved");
+        fs::rename(&managed, &moved).unwrap();
+        let alias = root.join("alias");
+        symlink(&moved, &alias).unwrap();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        for protected in [None, Some(&source)] {
+            for (name, overwrite) in [("new", false), ("existing", true)] {
+                let error = download(
+                    &alias.join(name),
+                    protected,
+                    overwrite,
+                    4,
+                    digest(b"test"),
+                    &cancel,
+                    |_| panic!("managed destinations must not invoke the receiver"),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("managed attachment directory"));
+            }
+        }
+        assert!(check_download_available(&alias.join("new")).is_err());
+        assert_eq!(fs::read(moved.join("existing")).unwrap(), b"original");
+        assert!(!moved.join("new").exists());
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pre_marker_directory_requires_the_private_legacy_store_layout() {
+        let (_temp, root) = scratch();
+        let session = root.join("session");
+        let directory = session.join("channel-artifacts");
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&directory)
+            .unwrap();
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let dest = directory.join("file");
+        check_download_available(&dest).unwrap();
+        download(&dest, None, false, 4, digest(b"test"), &cancel, |output| {
+            write_bytes(output, b"test")
+        })
+        .unwrap();
+
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(session.join("channels.sqlite3"))
+            .unwrap();
+        assert!(check_download_available(&directory.join("unused")).is_err());
+        let error = download(&dest, None, true, 4, digest(b"next"), &cancel, |_| {
+            panic!("legacy managed destinations must not invoke the receiver")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("managed attachment directory"));
+        assert_eq!(fs::read(dest).unwrap(), b"test");
+    }
+
+    #[test]
+    fn directory_marked_during_receipt_is_not_published_into() {
+        let (_temp, root) = scratch();
+        let dest = root.join("new");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let error = download(&dest, None, true, 4, digest(b"test"), &cancel, |output| {
+            mark_managed(&root)?;
+            write_bytes(output, b"test")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("managed attachment directory"));
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn no_overwrite_preflight_recognizes_dangling_links_and_allows_exclusive_publish() {
+        let (_temp, root) = scratch();
+        let path = root.join("download");
+        let absent = root.join("absent");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        symlink(&absent, &path).unwrap();
+        let error = check_download_available(&path).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_link(&path).unwrap(), absent);
+        fs::remove_file(&path).unwrap();
+        check_download_available(&path).unwrap();
+        let published = download(&path, None, false, 4, digest(b"test"), &cancel, |output| {
+            write_bytes(output, b"test")
+        })
+        .unwrap();
+        assert_eq!(published, path);
+        assert_eq!(fs::read(&path).unwrap(), b"test");
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
     fn destination_created_during_download_is_not_clobbered() {
         let (_temp, root) = scratch();
         let path = root.join("download");
@@ -1007,6 +1263,10 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), b"other");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(
+            kind(check_download_available(&path).unwrap_err()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
         let existing = download(&path, None, false, 4, digest(b"test"), &cancel, |_| {
             panic!("an existing destination must not invoke the receiver")
         });
@@ -1258,6 +1518,43 @@ mod tests {
                 .sum::<u64>()
                 <= budget.bytes
         );
+    }
+
+    #[test]
+    fn infeasible_cache_miss_preserves_both_eligible_and_protected_entries() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let budget = CacheBudget {
+            bytes: 4,
+            entries: 3,
+        };
+        let open = |bytes: &[u8], receive: fn(&mut File, &[u8]) -> Result<[u8; 32]>| {
+            cached_open_with_budget(
+                &cache,
+                budget,
+                "content",
+                bytes.len() as u64,
+                digest(bytes),
+                &cancel,
+                |output| receive(output, bytes),
+            )
+        };
+        let eligible = open(b"aa", write_bytes).unwrap();
+        let protected = open(b"bb", write_bytes).unwrap();
+        let expire = |path| File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        expire(&eligible);
+        let error = open(b"ccc", |_, _| panic!("the receiver must not start")).unwrap_err();
+        assert!(error.to_string().contains("use Download"));
+        assert_eq!(fs::read(&eligible).unwrap(), b"aa");
+        assert_eq!(fs::read(&protected).unwrap(), b"bb");
+
+        expire(&protected);
+        let replacement = open(b"ccc", write_bytes).unwrap();
+        assert!(!eligible.exists());
+        assert!(!protected.exists());
+        assert_eq!(fs::read(replacement).unwrap(), b"ccc");
     }
 
     #[test]

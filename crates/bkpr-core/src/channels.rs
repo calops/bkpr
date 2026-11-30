@@ -313,6 +313,7 @@ impl ChannelEngine {
                 )
                 .map(|response| (response, false));
         }
+        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
         if let ChannelRequest::ResolveAttachment {
             channel_id,
             attachment_id,
@@ -333,7 +334,6 @@ impl ChannelEngine {
             )?;
             return Ok((ChannelResponse::AttachmentResolved { attachment }, false));
         }
-        let permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
         let with_store = |deadline| {
             self.acquire_store(deadline, &cancelled)
                 .map_err(StoreAdmission::into_error)
@@ -349,7 +349,7 @@ impl ChannelEngine {
             })?;
             drop(writer);
             validate_image(upload)?;
-            self.clean_files_admitted(&cancelled, &permit)?;
+            self.clean_files(&cancelled)?;
         }
         let mut writer = with_store(Instant::now() + STORE_WAIT)?;
         writer.run(&workspace_open, |store| {
@@ -406,20 +406,29 @@ impl ChannelEngine {
         cancelled: &impl Fn() -> bool,
         work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
     ) -> Result<T> {
-        let permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
-        self.with_admitted_store(&permit, cancelled, work)
+        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        self.with_available_store(Instant::now() + STORE_WAIT, cancelled, work)
     }
 
-    fn with_admitted_store<T>(
+    fn with_available_store<T>(
         &self,
-        _permit: &Permit<'_>,
-        cancelled: &impl Fn() -> bool,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
         work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut writer = self
-            .acquire_store(Instant::now() + STORE_WAIT, cancelled)
+            .acquire_store(deadline, &cancelled)
             .map_err(StoreAdmission::into_error)?;
         work(&mut writer)
+    }
+
+    /// Simulates already admitted ordinary requests without holding the store.
+    #[cfg(test)]
+    pub(crate) fn with_request_capacity_exhausted<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _permits = std::array::from_fn::<_, MAX_REQUESTS, _>(|_| {
+            Permit::acquire(&self.requests, MAX_REQUESTS).unwrap()
+        });
+        work()
     }
 
     /// Defer only admission backpressure. Once work starts, its errors retain their meaning.

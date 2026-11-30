@@ -7,29 +7,19 @@ use crate::{
     harness::{Launch, Peer},
 };
 use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentFileSpec, AttachmentId, ChannelId};
+use std::time::Instant;
 
 /// Registry admission for a single authenticated channel file request.
 pub(crate) struct FileChannel<'a> {
     registry: &'a Registry,
-    caller: Option<&'a Launch>,
     token: &'a str,
     access: FileAccess<'a>,
 }
 
 impl FileChannel<'_> {
-    /// Checks the socket, peer process, retained lease and session lifetime.
-    pub(crate) fn connected(&self) -> bool {
-        !(self.access.cancelled)()
-    }
-
-    /// Checks the retained process and binding, workspace, socket and session lifetime.
-    pub(crate) fn live(&self) -> bool {
-        self.connected()
-            && self.caller.is_none_or(|launch| {
-                self.access
-                    .workspace
-                    .is_some_and(|workspace| self.registry.file_agent_live(launch, workspace))
-            })
+    /// Checks the original peer, lease, and session without taking the channel store.
+    pub(crate) fn cancellation(&self) -> &dyn Fn() -> bool {
+        self.access.cancelled
     }
 
     /// Starts or retrieves the authenticated principal's upload receipt.
@@ -65,7 +55,6 @@ impl FileChannel<'_> {
 
     /// Commits an upload only while the original authority and session remain live.
     pub(crate) fn finish(&self, upload: FileUpload, sha256: &str) -> Result<AttachmentDescriptor> {
-        ensure!(self.live(), ChannelAccessLost);
         self.registry
             .inner
             .channels
@@ -84,12 +73,17 @@ impl FileChannel<'_> {
             .open_file(&self.access, channel_id, attachment_id)
     }
 
-    /// Rechecks the original channel's read ACL without opening or resolving the file again.
-    pub(crate) fn check_read(&self, channel_id: &ChannelId) -> Result<()> {
+    /// Rechecks the original channel ACL without opening or resolving the file again.
+    pub(crate) fn check_access(
+        &self,
+        channel_id: &ChannelId,
+        compose: bool,
+        deadline: Instant,
+    ) -> Result<()> {
         self.registry
             .inner
             .channels
-            .check_file_read(&self.access, channel_id)
+            .check_file_access(&self.access, channel_id, compose, deadline)
     }
 }
 
@@ -126,7 +120,7 @@ impl Registry {
         let workspace = self.channel_caller_workspace(&launch)?;
         let principal =
             crate::channels::agent_mention_id(&launch.grant.launch_id, launch.binding_generation);
-        let connected = || endpoint_live() && lifetime.is_alive() && launch.channel_launch_alive();
+        let connected = || endpoint_live() && lifetime.is_alive();
         self.with_file_channel(
             &principal,
             &launch.grant.token,
@@ -156,7 +150,6 @@ impl Registry {
         };
         let channel = FileChannel {
             registry: self,
-            caller,
             token,
             access: FileAccess {
                 principal,
@@ -165,7 +158,7 @@ impl Registry {
                 cancelled: &cancelled,
             },
         };
-        ensure!(channel.live(), ChannelAccessLost);
+        ensure!(!cancelled(), ChannelAccessLost);
         action(&channel)
     }
 }

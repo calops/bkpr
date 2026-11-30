@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{Operation, Payload, bulk, channels::*};
 use std::{
     fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Seek},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -48,8 +48,8 @@ pub enum TransferClient<'a> {
     /// Launch-local caller without a bearer credential. Its trusted relay admits only the requested operation.
     Relay {
         /// Return the one-operation connection and its decoded first reply; never return credentials.
-        /// The caller owns cancellation and deadlines inside this synchronous callback.
-        /// Use [`with_cancellable_stream`] for the blocking relay exchange once connected.
+        /// Own the exchange's deadlines and capture the same token passed to the transfer call.
+        /// Use [`with_cancellable_stream`] for blocking I/O once connected.
         connect: &'a dyn Fn(ChannelRequest) -> Result<(UnixStream, Payload)>,
     },
 }
@@ -69,7 +69,7 @@ impl TransferClient<'_> {
         &self,
         request: ChannelRequest,
         cancel: &TransferCancellation<'_>,
-        run: impl FnOnce(&mut FileStream<'_>, Payload) -> Result<T>,
+        run: impl FnOnce(FileStream<'_>, Payload) -> Result<T>,
     ) -> Result<T> {
         if let Self::User(endpoint) = self {
             endpoint.ensure_live()?;
@@ -96,7 +96,7 @@ impl TransferClient<'_> {
                         }
                     }
                 })?;
-                with_cancel(stream, cancel, &runtime, |stream| {
+                with_cancel(stream, cancel, &runtime, |mut stream| {
                     let admission = transport::file_admission(stream.socket(), None, operation)?;
                     run(stream, admission)
                 })
@@ -110,6 +110,7 @@ impl TransferClient<'_> {
 
     /// Upload from byte zero on this worker. Progress counts source bytes read, not durable acceptance.
     /// Only a finalized receipt or a subsequent authorized status query establishes success.
+    /// An absent or mismatched receipt after FIN leaves the outcome unknown; never replay the upload.
     /// Path metadata detects ordinary edits, not every concurrent in-place write. The receipt
     /// identifies the byte stream read at Send, which can mix versions if another process writes
     /// concurrently; it does not attest to an atomic selection-time image.
@@ -140,69 +141,82 @@ impl TransferClient<'_> {
                 spec,
             },
             &cancel,
-            |stream, reply| {
-                let (digest, attachment) = match reply {
-                    Payload::Control(value) if flag(&value, "ready") => {
-                        let mut source_reader = Progress {
-                            inner: &source.file,
-                            bytes: 0,
-                            report: progress,
-                            cancel: &cancel,
-                        };
-                        let wire_fin = std::cell::Cell::new(false);
-                        let mut wire = UploadWire::new(stream, &wire_fin);
-                        let digest =
-                            bulk::send(&mut source_reader, &mut wire, source.len(), |_| {
-                                cancel.check()?;
-                                source.verify()?;
-                                // bulk::send makes exactly one write_all call for FIN after
-                                // this callback; no other bytes may follow it.
-                                wire_fin.set(true);
-                                Ok(())
-                            })?;
-                        let attachment =
-                            uploaded(wire.receipt()?).map_err(transport::mark_outcome_unknown)?;
-                        (digest, attachment)
-                    }
-                    reply => {
-                        let attachment = uploaded(reply)?;
-                        // Reusing a key cannot turn another same-size file into this Send.
-                        let digest = source.copy_to(&mut io::sink(), &cancel)?;
-                        (digest, attachment)
-                    }
-                };
-                let file = self.file(&attachment)?;
-                ensure!(
-                    u64::from(attachment.byte_len) == source.len()
-                        && decode_digest(&file.sha256)? == digest
-                        && file.display_name == metadata.display_name
-                        && file.mime_type == metadata.media_type
-                        && attachment.alt_text.as_deref() == metadata.alt_text
-                        && (!source.executable() || file.download_only),
-                    "finalized upload does not match the selected source"
-                );
-                Ok(attachment)
+            |mut stream, reply| {
+                if let Payload::Control(value) = &reply
+                    && let Some(bulk::Admission::Ready) = bulk::Admission::parse(value)
+                {
+                    let mut source_reader = Progress {
+                        inner: &source.file,
+                        bytes: 0,
+                        report: progress,
+                        cancel: &cancel,
+                    };
+                    let fin = bulk::send_body(&mut source_reader, stream.socket(), source.len())?;
+                    cancel.check()?;
+                    source.verify()?;
+                    let reply = stream.finish(&fin)?;
+                    return uploaded(reply)
+                        .and_then(|attachment| {
+                            self.match_upload(attachment, source, metadata, fin.digest())
+                        })
+                        .map_err(transport::mark_outcome_unknown);
+                }
+
+                let attachment = uploaded(reply)?;
+                // Reusing a key cannot turn another same-size file into this Send.
+                let digest = source.copy_to(&mut io::sink(), &cancel)?;
+                self.match_upload(attachment, source, metadata, &digest)
+                    .context("upload key already finalized for a different source")
             },
         )
     }
 
-    /// Query the original key without changing anything. Missing or expired returns `None`;
-    /// an active transfer returns an error rather than permission to restart.
-    pub fn status(&self, channel: &ChannelId, key: &str) -> Result<Option<AttachmentDescriptor>> {
+    fn match_upload(
+        &self,
+        attachment: AttachmentDescriptor,
+        source: &Source,
+        metadata: UploadMetadata<'_>,
+        digest: &[u8; 32],
+    ) -> Result<AttachmentDescriptor> {
+        let file = self.file(&attachment)?;
+        ensure!(
+            attachment.media_type == AttachmentMediaType::File
+                && u64::from(attachment.byte_len) == source.len()
+                && decode_digest(&file.sha256)? == *digest
+                && file.display_name == metadata.display_name
+                && file.mime_type == metadata.media_type
+                && attachment.alt_text.as_deref() == metadata.alt_text
+                && (!source.executable() || file.download_only),
+            "finalized upload does not match the selected source"
+        );
+        Ok(attachment)
+    }
+
+    /// Query the original key on this worker without changing anything. Missing or expired
+    /// returns `None`; an active transfer returns an error rather than permission to restart.
+    /// Caller cancellation or attachment retirement interrupts the query.
+    pub fn status(
+        &self,
+        channel: &ChannelId,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<AttachmentDescriptor>> {
         self.request(
             ChannelRequest::FileStatus {
                 channel_id: channel.clone(),
                 key: key.into(),
             },
-            &self.cancellation(&CancellationToken::new()),
+            &self.cancellation(cancel),
             |_, reply| {
-                if matches!(&reply, Payload::Control(value) if flag(value,"missing")) {
-                    return Ok(None);
+                if let Payload::Control(value) = &reply {
+                    match bulk::Admission::parse(value) {
+                        Some(bulk::Admission::Missing) => return Ok(None),
+                        Some(bulk::Admission::Active) => {
+                            bail!("file transfer is still active; do not restart");
+                        }
+                        _ => {}
+                    }
                 }
-                ensure!(
-                    !matches!(&reply, Payload::Control(value) if flag(value,"active")),
-                    "file transfer is still active; do not restart"
-                );
                 let descriptor = uploaded(reply)?;
                 self.file(&descriptor)?;
                 Ok(Some(descriptor))
@@ -210,9 +224,15 @@ impl TransferClient<'_> {
         )
     }
 
-    /// Resolve under current channel read authority. A remote `host_path` is metadata, not a client path.
-    pub fn resolve(&self, channel: &ChannelId, id: &AttachmentId) -> Result<AttachmentDescriptor> {
-        self.resolve_with(channel, id, &self.cancellation(&CancellationToken::new()))
+    /// Resolve on this worker under current channel read authority, until caller cancellation
+    /// or attachment retirement. A remote `host_path` is metadata, not a client path.
+    pub fn resolve(
+        &self,
+        channel: &ChannelId,
+        id: &AttachmentId,
+        cancel: &CancellationToken,
+    ) -> Result<AttachmentDescriptor> {
+        self.resolve_with(channel, id, &self.cancellation(cancel))
     }
 
     fn resolve_with(
@@ -267,7 +287,7 @@ impl TransferClient<'_> {
                 attachment_id: id.clone(),
             },
             cancel,
-            |stream, reply| {
+            |mut stream, reply| {
                 let attachment = resolved(reply, id)?;
                 self.file(&attachment)?;
                 receive(stream.socket(), attachment)
@@ -287,6 +307,11 @@ impl TransferClient<'_> {
     ) -> Result<AttachmentDescriptor> {
         let cancel = self.cancellation(cancel);
         if self.remote() {
+            if !overwrite && let Err(error) = local::check_download_available(dest) {
+                // Preserve authorization errors without opening a bulk read.
+                self.resolve_with(channel, id, &cancel)?;
+                return Err(error);
+            }
             return self.remote_file(channel, id, &cancel, |stream, attachment| {
                 let digest = decode_digest(&self.file(&attachment)?.sha256)?;
                 let length = u64::from(attachment.byte_len);
@@ -368,12 +393,6 @@ fn receive_file(stream: &mut UnixStream, out: &mut File, length: u64) -> Result<
         "bytes after bulk download FIN"
     );
     Ok(digest)
-}
-
-fn flag(value: &serde_json::Value, name: &str) -> bool {
-    value.as_object().is_some_and(|object| {
-        object.len() == 1 && object.get(name).and_then(serde_json::Value::as_bool) == Some(true)
-    })
 }
 
 fn uploaded(reply: Payload) -> Result<AttachmentDescriptor> {
@@ -458,7 +477,7 @@ impl<'a> TransferCancellation<'a> {
 }
 
 pub(crate) struct FileStream<'a> {
-    socket: Option<UnixStream>,
+    socket: UnixStream,
     cancel: &'a TransferCancellation<'a>,
     runtime: &'a Runtime,
     handoff: &'a CancellationToken,
@@ -466,49 +485,27 @@ pub(crate) struct FileStream<'a> {
 
 impl FileStream<'_> {
     pub(crate) fn socket(&mut self) -> &mut UnixStream {
-        self.socket.as_mut().expect("file stream is before FIN")
-    }
-}
-
-struct UploadWire<'a, 'b> {
-    file: &'a mut FileStream<'b>,
-    fin: &'a std::cell::Cell<bool>,
-    receipt: Option<tokio::net::UnixStream>,
-}
-
-impl<'a, 'b> UploadWire<'a, 'b> {
-    fn new(file: &'a mut FileStream<'b>, fin: &'a std::cell::Cell<bool>) -> Self {
-        Self {
-            file,
-            fin,
-            receipt: None,
-        }
+        &mut self.socket
     }
 
-    fn receipt(&mut self) -> Result<Payload> {
-        let stream = self.receipt.as_mut().expect("upload FIN was sent");
-        self.file.runtime.block_on(transport::file_receipt(stream))
-    }
-
-    fn write_fin(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn finish(self, fin: &bulk::PendingFin) -> Result<Payload> {
         // Hand off from the blocking I/O watcher before the FIN write. In the
         // new phase, cancellation races only the nonblocking write, never the
         // receipt. A pending or partial FIN leaves no completed transfer.
-        self.file.handoff.cancel();
-        let socket = self.file.socket.take().expect("upload has one FIN");
-        socket.set_nonblocking(true)?;
-        let cancel = self.file.cancel;
-        let socket = self.file.runtime.block_on(async {
-            let socket = tokio::net::UnixStream::from_std(socket)?;
+        self.handoff.cancel();
+        self.socket.set_nonblocking(true)?;
+        let bytes = fin.encode();
+        self.runtime.block_on(async {
+            let mut socket = tokio::net::UnixStream::from_std(self.socket)?;
             tokio::time::timeout(transport::FILE_STREAM_TIMEOUT, async {
-                let mut remaining = bytes;
+                let mut remaining = bytes.as_slice();
                 while !remaining.is_empty() {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => return Err(canceled_before_fin()),
+                        _ = self.cancel.cancelled() => return Err(canceled_before_fin()),
                         ready = socket.writable() => ready?,
                     }
-                    if cancel.is_cancelled() {
+                    if self.cancel.is_cancelled() {
                         return Err(canceled_before_fin());
                     }
                     match socket.try_write(remaining) {
@@ -521,11 +518,11 @@ impl<'a, 'b> UploadWire<'a, 'b> {
                 Ok::<_, io::Error>(())
             })
             .await
-            .map_err(io::Error::from)??;
-            Ok::<_, io::Error>(socket)
-        })?;
-        self.receipt = Some(socket);
-        Ok(())
+            .map_err(io::Error::from)
+            .and_then(|result| result)
+            .context("writing bulk FIN")?;
+            transport::file_receipt(&mut socket).await
+        })
     }
 }
 
@@ -534,24 +531,6 @@ fn canceled_before_fin() -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "file upload canceled before FIN",
     )
-}
-
-impl Write for UploadWire<'_, '_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file.socket().write(bytes)
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.fin.get() {
-            self.write_fin(bytes)
-        } else {
-            self.file.socket().write_all(bytes)
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Run an interruptible blocking exchange on a caller-owned stream (for
@@ -574,12 +553,12 @@ pub(crate) fn with_cancel<T>(
     stream: UnixStream,
     cancel: &TransferCancellation<'_>,
     runtime: &Runtime,
-    run: impl FnOnce(&mut FileStream<'_>) -> Result<T>,
+    run: impl FnOnce(FileStream<'_>) -> Result<T>,
 ) -> Result<T> {
     let interrupt = configure_stream(&stream, cancel)?;
     watch_stream(interrupt, cancel, |handoff| {
-        run(&mut FileStream {
-            socket: Some(stream),
+        run(FileStream {
+            socket: stream,
             cancel,
             runtime,
             handoff,
@@ -629,7 +608,7 @@ fn watch_stream<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::io::Write;
 
     #[test]
     fn retiring_lease_cancels_fin_waiting_on_socket_capacity() {
@@ -663,8 +642,8 @@ mod tests {
                     futures::executor::block_on(handoff.cancelled());
                     lease.cancel();
                 });
-                UploadWire::new(file, &Cell::new(true)).write_all(&[1; 44])?;
-                Ok(())
+                let fin = bulk::send_body(&mut io::empty(), &mut io::sink(), 0)?;
+                file.finish(&fin)
             })
         })
         .unwrap_err();

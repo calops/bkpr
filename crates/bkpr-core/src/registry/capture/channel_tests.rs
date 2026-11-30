@@ -3,10 +3,12 @@ use bkpr_protocol::channels::{
     ChannelId, ChannelMentionBinding, ChannelMentionSpan, ChannelPost, ChannelRequest,
     ChannelResponse, ChannelSource, MembershipMode, MessageId, ParticipantId, PostIntent,
 };
-use bkpr_protocol::{AgentReceiverMode, AgentWakeOutcome, LayoutNode, Window, Workspace};
+use bkpr_protocol::{AgentReceiverMode, AgentWakeOutcome, LayoutNode, Window, Workspace, bulk};
+use std::os::fd::AsRawFd;
 
 const NATIVE_ID: &str = "owned-channel-conversation";
 const PAUSED_FILE_KEY: &str = "paused-download";
+const PAUSED_UPLOAD_KEY: &str = "paused-upload";
 
 #[path = "role_tests.rs"]
 mod role_tests;
@@ -64,39 +66,29 @@ fn channel_peer_fixture() {
     fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();
     fs::rename(home.join("bound.tmp"), home.join("bound")).unwrap();
     if home.join("pause-download").exists() {
-        paused_file_download(&home, &socket, grant);
+        paused_file_download(&home, &socket, &grant);
+    } else if home.join("pause-upload").exists() {
+        paused_file_upload(&home, &socket, &grant);
     }
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
-fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
-    use bkpr_protocol::channels::AttachmentId;
-    use std::os::fd::AsRawFd;
-
-    let request = home.join("download-request");
-    await_file(&request);
-    let (channel_id, attachment_id): (ChannelId, AttachmentId) =
-        serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
-    let status = wire(
-        socket,
-        Operation::Agent {
-            launch_id: grant.launch_id.clone(),
-            token: grant.token.clone(),
-            guard: None,
-            request: AgentRequest::Channels {
-                request: Box::new(ChannelRequest::FileStatus {
-                    channel_id: channel_id.clone(),
-                    key: PAUSED_FILE_KEY.into(),
-                }),
-            },
+fn file_request(grant: &CaptureGrant, request: ChannelRequest) -> Operation {
+    Operation::Agent {
+        launch_id: grant.launch_id.clone(),
+        token: grant.token.clone(),
+        guard: None,
+        request: AgentRequest::Channels {
+            request: Box::new(request),
         },
-    );
-    assert_eq!(status["ok"], true, "{status}");
-    assert!(matches!(
-        serde_json::from_value::<ChannelResponse>(status["result"].clone()).unwrap(),
-        ChannelResponse::AttachmentResolved { attachment }
-            if attachment.id == attachment_id
-    ));
+    }
+}
+
+fn open_file_stream(
+    socket: &Path,
+    grant: &CaptureGrant,
+    request: ChannelRequest,
+) -> (UnixStream, bkpr_protocol::Response) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
@@ -105,22 +97,55 @@ fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
         &mut stream,
         wire::Kind::Request,
         wire::Codec::new()
-            .encode_request(&Request::new(Operation::Agent {
-                launch_id: grant.launch_id,
-                token: grant.token,
-                guard: None,
-                request: AgentRequest::Channels {
-                    request: Box::new(ChannelRequest::ReadFile {
-                        channel_id,
-                        attachment_id,
-                    }),
-                },
-            }))
+            .encode_request(&Request::new(file_request(grant, request)))
             .unwrap(),
     )
     .unwrap();
     let response = wire::read_frame(&mut stream, wire::Kind::Response, wire::MAX_RESPONSE).unwrap();
-    let reply = wire::decode_response(&response).unwrap();
+    (stream, wire::decode_response(&response).unwrap())
+}
+
+fn await_file_stream_close(stream: &UnixStream) {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
+    assert_ne!(descriptor.revents & libc::POLLHUP, 0);
+}
+
+fn paused_file_download(home: &Path, socket: &Path, grant: &CaptureGrant) {
+    use bkpr_protocol::channels::AttachmentId;
+
+    let request = home.join("download-request");
+    await_file(&request);
+    let (channel_id, attachment_id): (ChannelId, AttachmentId) =
+        serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
+    let status = wire(
+        socket,
+        file_request(
+            grant,
+            ChannelRequest::FileStatus {
+                channel_id: channel_id.clone(),
+                key: PAUSED_FILE_KEY.into(),
+            },
+        ),
+    );
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(matches!(
+        serde_json::from_value::<ChannelResponse>(status["result"].clone()).unwrap(),
+        ChannelResponse::AttachmentResolved { attachment }
+            if attachment.id == attachment_id
+    ));
+    let (mut stream, reply) = open_file_stream(
+        socket,
+        grant,
+        ChannelRequest::ReadFile {
+            channel_id,
+            attachment_id,
+        },
+    );
     let Some(Payload::Channels(ChannelResponse::AttachmentResolved { attachment })) = reply.result
     else {
         panic!("opening authorized file: {:?}", reply.error);
@@ -136,15 +161,9 @@ fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
 
     // Keep the receive window backed up: the peer must notice revocation
     // during streaming rather than only when it eventually reaches FIN.
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: 0,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
-    assert_ne!(descriptor.revents & libc::POLLHUP, 0);
+    await_file_stream_close(&stream);
     let mut received = header.as_slice().chain(&first[..first_count]).chain(stream);
-    let error = bkpr_protocol::bulk::receive(
+    let error = bulk::receive(
         &mut received,
         &mut std::io::sink(),
         u64::from(attachment.byte_len),
@@ -155,6 +174,63 @@ fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
         std::io::ErrorKind::UnexpectedEof
     );
     fs::write(home.join("download-closed-without-fin"), []).unwrap();
+}
+
+fn paused_file_upload(home: &Path, socket: &Path, grant: &CaptureGrant) {
+    use bkpr_protocol::channels::AttachmentFileSpec;
+
+    let request = home.join("upload-request");
+    await_file(&request);
+    let channel_id: ChannelId = serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
+    let byte_len = 4 * 1024 * 1024;
+    let (mut stream, reply) = open_file_stream(
+        socket,
+        grant,
+        ChannelRequest::BeginFile {
+            channel_id: channel_id.clone(),
+            key: PAUSED_UPLOAD_KEY.into(),
+            spec: AttachmentFileSpec {
+                display_name: "paused.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                download_only: true,
+                alt_text: None,
+                byte_len,
+            },
+        },
+    );
+    assert!(
+        matches!(&reply.result, Some(Payload::Control(value))
+            if matches!(bulk::Admission::parse(value), Some(bulk::Admission::Ready))),
+        "opening authorized upload: {:?}",
+        reply.error
+    );
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let status = || {
+        let reply = wire(
+            socket,
+            file_request(
+                grant,
+                ChannelRequest::FileStatus {
+                    channel_id: channel_id.clone(),
+                    key: PAUSED_UPLOAD_KEY.into(),
+                },
+            ),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        bulk::Admission::parse(&reply["result"])
+    };
+    let mut source = std::io::repeat(0x6b).take(byte_len);
+    let _fin = bulk::send_body(&mut source, &mut stream, byte_len).unwrap();
+    assert!(matches!(status(), Some(bulk::Admission::Active)));
+    fs::write(home.join("upload-paused"), []).unwrap();
+    await_file(&home.join("membership-revoked"));
+    await_file_stream_close(&stream);
+    fs::write(home.join("upload-closed"), []).unwrap();
+    await_file(&home.join("membership-restored"));
+    assert!(matches!(status(), Some(bulk::Admission::Missing)));
+    fs::write(home.join("upload-not-published"), []).unwrap();
 }
 
 fn open(root: &Path) -> (Registry, ServerGuard) {
@@ -547,11 +623,83 @@ fn revoking_channel_membership_stops_a_paused_download_from_a_still_bound_agent(
         },
     )
     .unwrap();
-    assert!(registry.file_agent_live(&launch, &workspace.id));
+    registry
+        .channel_authority(&workspace.id, Some(&launch), false, &|| true)
+        .unwrap();
     assert!(channel(&registry, Some(&launch), history(&shared.id)).is_err());
     fs::write(spec.home.join("membership-revoked"), []).unwrap();
     await_file(&spec.home.join("download-closed-without-fin"));
-    assert!(registry.file_agent_live(&launch, &workspace.id));
+    registry
+        .channel_authority(&workspace.id, Some(&launch), false, &|| true)
+        .unwrap();
+}
+
+#[test]
+fn paused_upload_survives_request_pressure_but_stops_when_channel_access_is_revoked() {
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let spec = launch_spec(root, "uploader", NATIVE_ID);
+    fs::write(spec.home.join("pause-upload"), []).unwrap();
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let launch = live(&registry, &spec.home);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let participant = launch.channel_participant.clone().unwrap();
+    let ChannelResponse::Channel { channel: shared } = channel(
+        &registry,
+        None,
+        ChannelRequest::Create {
+            workspace_id: workspace.id.clone(),
+            name: "explicit-files".into(),
+            membership: MembershipMode::Explicit,
+            members: vec![participant.clone()],
+            settings: Default::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected created channel");
+    };
+    let request = spec.home.join("upload-request.tmp");
+    fs::write(&request, serde_json::to_vec(&shared.id).unwrap()).unwrap();
+    registry.inner.channels.with_request_capacity_exhausted(|| {
+        assert_eq!(
+            channel(&registry, None, history(&shared.id))
+                .unwrap_err()
+                .to_string(),
+            "channel request capacity exceeded"
+        );
+        fs::rename(request, spec.home.join("upload-request")).unwrap();
+        await_file(&spec.home.join("upload-paused"));
+    });
+
+    let set_members = |members| {
+        channel(
+            &registry,
+            None,
+            ChannelRequest::SetMembership {
+                channel_id: shared.id.clone(),
+                membership: MembershipMode::Explicit,
+                members,
+            },
+        )
+        .unwrap();
+    };
+    set_members(Vec::new());
+    registry
+        .channel_authority(&workspace.id, Some(&launch), false, &|| true)
+        .unwrap();
+    fs::write(spec.home.join("membership-revoked"), []).unwrap();
+    await_file(&spec.home.join("upload-closed"));
+    set_members(vec![participant]);
+    fs::write(spec.home.join("membership-restored"), []).unwrap();
+    await_file(&spec.home.join("upload-not-published"));
 }
 
 #[test]

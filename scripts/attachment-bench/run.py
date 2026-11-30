@@ -6,12 +6,12 @@ Product: add --pair /absolute/immutable/pair --probe /absolute/native-probe
 
 The probe runs in private client HOME/XDG, with the BKPR_BENCH_* environment
 listed by --help. It must write the downloaded bytes to BKPR_BENCH_DESTINATION
-and print any product-specific metrics to stdout. Before running product
-mode, inspect the account's native SSH login shell and its system startup
-files; OpenSSH invokes it for remote commands. Substrate mode uses the
-internal SFTP subsystem and does not invoke the shell.
-Product mode requires unprivileged Linux user/mount namespaces; remote probes
-see a private directory at the daemon's state path to test identical-path files.
+and print one JSON object with positive `stage_ns.upload` and `stage_ns.download`
+durations in nanoseconds. Before a product run over SSH, inspect the account's
+native login shell and its system startup files; OpenSSH invokes it for remote
+commands. The SFTP baseline uses the internal subsystem without a login shell.
+SSH product probes require unprivileged user/mount namespaces. They see a
+private directory at the daemon's state path to test identical-path files.
 BKPR_BENCH_REMOTE_POISON_ROOT is present only in that remote client namespace.
 BKPR_BENCH_SESSION is the logical name; BKPR_BENCH_SOCKET is its local socket.
 BKPR_BENCH_HOST and BKPR_BENCH_SSH_CONFIG are empty for local calls.
@@ -47,8 +47,7 @@ SFTP_REQUESTS, SFTP_BUFFER = 64, 64 * 1024
 RSS_INTERVAL_SECONDS = 0.025
 DESTINATION = "benchhost"
 SESSION = "attachments-bench"
-PROBE_ENV = ("SOCKET DAEMON_SOCKET HOST SESSION SSH_CONFIG REMOTE_BKPR SOURCE "
-             "DESTINATION SIZE PANE WORKSPACE REMOTE_POISON_ROOT")
+PROBE_ENV = "SOCKET OTHER_SOCKET DAEMON_SOCKET HOST SESSION TOPOLOGY SSH_CONFIG REMOTE_BKPR SOURCE DESTINATION SIZE PANE WORKSPACE REMOTE_POISON_ROOT"
 
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(SHOWCASE), str(IMAGE_BENCH)]
@@ -287,7 +286,7 @@ def workload(owned: OwnedProcesses, tools: dict[str, Path], work: Path, client_e
             for topology in ("local", *configs):
                 if topology_filter is not None and topology != topology_filter:
                     continue
-                values = {**endpoint_env, "HOST": DESTINATION if topology in configs else "",
+                values = {**endpoint_env, "TOPOLOGY": topology, "HOST": DESTINATION if topology in configs else "",
                           "SSH_CONFIG": str(configs.get(topology, "")), "SOURCE": str(source),
                           "DESTINATION": str(dest), "SIZE": str(size)}
                 argv = [probe]
@@ -356,11 +355,16 @@ def main() -> None:
         for name in ("bkpr", "bkprd"):
             native(args.pair / name)
         args.probe = native(args.probe.absolute())
-    tools = {name: native(name) for name in ("ssh", "sshd", "ssh-keygen", "sftp", "cp", "dd", "time",
-                                           "df", "bash", "env")}
+    use_ssh = args.topology != "local"
+    required = ["time", "df", "bash"]
+    if use_ssh:
+        required.extend(("ssh", "sshd", "ssh-keygen"))
+    if not args.probe:
+        required.extend(("sftp", "cp", "dd"))
+    elif use_ssh:
+        required.extend(("env", "setpriv", "unshare"))
+    tools = {name: native(name) for name in required}
     tools["python"] = native(sys.executable)
-    if args.probe:
-        tools.update({name: native(name) for name in ("setpriv", "unshare")})
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     out = args.out.resolve()
     with tempfile.TemporaryDirectory(prefix="bkpa.", dir="/tmp") as namespace, \
@@ -388,27 +392,35 @@ def main() -> None:
                                                       IMAGE_BENCH / "run.py", SHOWCASE / "runtime.py")},
                       "tools": {name: {"path": str(path), "resolved": str(path.resolve())}
                                 for name, path in tools.items()},
-                      "link": {"mbit_per_direction": LINK_MBIT, "one_way_delay_ms": LINK_DELAY_MS},
-                      "sftp": {"outstanding_requests": SFTP_REQUESTS, "request_bytes": SFTP_BUFFER,
-                               "compression": False},
                       "rss": {"sample_interval_seconds": RSS_INTERVAL_SECONDS,
                               "sample_scope": "sum of RSS of owned descendants, shared pages may count twice",
                               "command_peak": "GNU time reported max RSS for the command"},
                       "disk": {"allocation": "st_blocks * 512, not unique physical bytes for a reflink",
-                               "cache": "source generated and fsynced before timing; warm, no destination sync",
+                               "source": "generated and fsynced before timing; warm",
+                               "destination": ("product download syncs the file before publication"
+                                               if args.probe else "copy substrate does not request a destination sync"),
                                "filesystem": owned.command([tools["df"], "-B1", "-T", work]).stdout.decode()},
                       "cases": []}
             for name, flag in (("ssh", "-V"), ("sshd", "-V"), ("python", "--version"), ("cp", "--version"),
                                ("dd", "--version"), ("df", "--version"), ("time", "--version"),
                                ("bash", "--version"), ("env", "--version")):
+                if name not in tools:
+                    continue
                 version = owned.command([tools[name], flag])
                 result["tools"][name]["version"] = (version.stdout or version.stderr).decode().splitlines()[0]
             for name in ("ssh-keygen", "sftp"):
-                result["tools"][name]["version"] = result["tools"]["ssh"]["version"]
-            result["link"]["rtt"] = link_rtt(owned, tools["python"])
-            configs = start_ssh(owned, root / "ssh", host_env, tools, bool(args.probe))
+                if name in tools:
+                    result["tools"][name]["version"] = result["tools"]["ssh"]["version"]
+            configs = {}
+            if use_ssh:
+                result["link"] = {"mbit_per_direction": LINK_MBIT, "one_way_delay_ms": LINK_DELAY_MS,
+                                  "rtt": link_rtt(owned, tools["python"])}
+                configs = start_ssh(owned, root / "ssh", host_env, tools, bool(args.probe))
+            if not args.probe:
+                result["sftp"] = {"outstanding_requests": SFTP_REQUESTS, "request_bytes": SFTP_BUFFER,
+                                  "compression": False}
             product = None
-            if args.probe:
+            if args.probe and use_ssh:
                 env_dump = owned.command([tools["ssh"], "-T", "-F", configs["ssh-clear"], "--",
                                           DESTINATION, f"{shlex.quote(str(tools['env']))} -0"]).stdout
                 ssh_env = dict(entry.split(b"=", 1) for entry in env_dump.split(b"\0") if b"=" in entry)
@@ -416,6 +428,7 @@ def main() -> None:
                        for key, value in host_env.items() if key == "HOME" or key.startswith("XDG_")):
                     raise RuntimeError("SSH login did not preserve the private HOME/XDG")
                 result["ssh_login_shell"] = str(native(pwd.getpwuid(os.getuid()).pw_shell))
+            if args.probe:
                 result["product_sha256"] = {name: digest(path) for name, path in (
                     ("bkpr", args.pair / "bkpr"), ("bkprd", args.pair / "bkprd"), ("probe", args.probe))}
                 _, daemon, family = start_host(owned, args.pair, host_env, host)
@@ -455,18 +468,20 @@ for line in sys.stdin.buffer:
                 result["pane_readiness"] = {"pane": pane_id, "workspace": workspace_id,
                                             "marker": "BKPR-BENCH-READY",
                                             "scope": "PTY application wrote and flushed; probe checks native scene"}
-                remote = root / "bkpr-remote"
-                environment = [f"{key}={value}" for key, value in host_env.items()]
-                command = shlex.join([str(tools["env"]), "-i", *environment, str(args.pair / "bkpr")])
-                remote.write_text(f'#!{tools["bash"]} --norc\nexec {command} "$@"\n')
-                remote.chmod(0o700)
+                values = {"SOCKET": str(session), "DAEMON_SOCKET": str(daemon),
+                          "OTHER_SOCKET": str(other["socket"]), "SESSION": SESSION,
+                          "PANE": pane_id, "WORKSPACE": workspace_id}
+                if use_ssh:
+                    remote = root / "bkpr-remote"
+                    environment = [f"{key}={value}" for key, value in host_env.items()]
+                    command = shlex.join([str(tools["env"]), "-i", *environment, str(args.pair / "bkpr")])
+                    remote.write_text(f'#!{tools["bash"]} --norc\nexec {command} "$@"\n')
+                    remote.chmod(0o700)
+                    values["REMOTE_BKPR"] = str(remote)
+                    result["remote_state_mask"] = "same-UID, private bind mount in the remote probe only"
                 state = Path(host_env["XDG_STATE_HOME"])
                 result["disk"]["daemon_filesystem"] = owned.command([tools["df"], "-B1", "-T", state]).stdout.decode()
-                result["remote_state_mask"] = "same-UID, private bind mount in the remote probe only"
-                product = (args.probe, {"SOCKET": str(session), "DAEMON_SOCKET": str(daemon),
-                                        "OTHER_SOCKET": str(other["socket"]),
-                                        "SESSION": SESSION, "REMOTE_BKPR": str(remote),
-                                        "PANE": pane_id, "WORKSPACE": workspace_id}, state)
+                product = (args.probe, values, state)
             write_json(out / "summary.json", result)
             sizes = (args.size_mib * MIB,) if args.size_mib else SIZES
             workload(owned, tools, work, client_env, configs, result, product, sizes, args.topology)

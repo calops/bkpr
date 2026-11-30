@@ -6,7 +6,7 @@
 
 ### Features
 
-* **channels:** stream generic file attachments over the owning local or SSH session without embedding bytes in channel history ([#121](https://github.com/calops/bkpr/issues/121)).
+* **channels:** stream generic file attachments over the owning local or SSH session, stop transfers on channel access loss, and protect managed originals during Download ([#121](https://github.com/calops/bkpr/issues/121)).
 * **channels:** expose shared agent channel tools and addressed native wakes ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** fetch an addressed or singleton wake's first body page and reply target in one authenticated call ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** link posts to an exact source and include one authorized source page in a wake lookup on request ([#75](https://github.com/calops/bkpr/issues/75))
