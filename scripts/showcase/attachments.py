@@ -28,9 +28,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 sys.dont_write_bytecode = True
+
+from PIL import Image
 
 from capture import Host, Session, native_process, objects, spawn_spec
 from provider import ScriptedProvider, native_harness, prepare_pi_profile, sanitize
@@ -44,6 +47,7 @@ SESSION = "attachment-smoke"
 WORKSPACE = "Artifact exchange"
 ACTORS = ("sender", "receiver")
 POSTS = {"sender": "Review artifacts from the sender.", "receiver": "Review artifacts from the receiver."}
+BLUE, GOLD = (76, 177, 228), (243, 200, 101)
 
 
 def require(condition: bool, message: str) -> None:
@@ -89,8 +93,8 @@ def png(marker: str) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    first = b"\x00" + b"\x4c\xb1\xe4" * 24 + b"\xf3\xc8\x65" * 24
-    second = b"\x00" + b"\xf3\xc8\x65" * 24 + b"\x4c\xb1\xe4" * 24
+    first = b"\x00" + bytes(BLUE) * 24 + bytes(GOLD) * 24
+    second = b"\x00" + bytes(GOLD) * 24 + bytes(BLUE) * 24
     return (b"\x89PNG\r\n\x1a\n"
             + chunk(b"IHDR", struct.pack(">IIBBBBB", 48, 32, 8, 2, 0, 0, 0))
             + chunk(b"tEXt", b"Comment\x00" + marker.encode())
@@ -289,6 +293,18 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         provider.stop("pi", "Verified the peer attachments locally by checksum.")
 
 
+def preview_samples(content: str, grid: dict, size: tuple[int, int]) -> list[tuple[int, int]]:
+    rows = content.splitlines()
+    top, line = next((i, row) for i, row in enumerate(rows) if "preview.png" in row)
+    before = line.split("preview.png", 1)[0]
+    left, right = before.rindex("╭"), before.rindex("╮")
+    bottom = next(i for i in range(top + 1, len(rows)) if rows[i][left:left + 1] == "╰")
+    cell_width, cell_height = size[0] / grid["columns"], size[1] / grid["lines"]
+    return [(int((left + 0.5 + (right - left) * x) * cell_width),
+             int((top + 0.5 + (bottom - top) * y) * cell_height))
+            for y in (1 / 3, 2 / 3) for x in (1 / 3, 2 / 3)]
+
+
 def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict:
     tools = {name: native(name) for name in ("Xvfb", "kitty", "script", "xdotool", "import")}
     env, pair, evidence = owned.env, session.pair, owned.evidence
@@ -335,10 +351,20 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
                      "Both posts and their named PDF and image cards on the actual #desk surface")
     text_path, image_path = evidence / "channel.txt", evidence / "channel.png"
     text_path.write_text(content, encoding="utf-8")
-    owned.command([tools["import"], "-window", window_id, image_path])
+    # Kitty's text grid can be ready before its graphics are physically visible.
+    deadline = time.monotonic() + 15
+    while True:
+        owned.command([tools["import"], "-window", window_id, image_path])
+        with Image.open(image_path) as frame:
+            points = preview_samples(content, grid, frame.size)
+            rgb = frame.convert("RGB")
+            if [rgb.getpixel(point) for point in points] == [BLUE, GOLD, GOLD, BLUE]:
+                break
+        require(time.monotonic() < deadline, "PNG tile did not present all four checkerboard quadrants")
     kitty("send-text", "--", "\x02d")
     require(terminal.wait(timeout=30) == 0, "Native TUI did not detach cleanly")
     return {"both_posts_visible": True, "screen_sha256": digest(text_path), "frame_sha256": digest(image_path),
+            "checkerboard_quadrants": points,
             "names_visible_without_hover": [artifact.name for actor in ACTORS for artifact in artifacts()[actor]
                                             if artifact.name in content],
             "scope": "Ordinary #desk rendering; inspect the framebuffer for #124 cards, not opener or hover proof."}
