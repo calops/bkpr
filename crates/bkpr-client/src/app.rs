@@ -5889,7 +5889,7 @@ impl App {
             notification_source: None,
             registry,
             state,
-            chat: chat::Chat::default(),
+            chat: chat::Chat::new(),
             roles: roles_ui::State::default(),
             views: HashMap::new(),
             pane_feedback: HashMap::new(),
@@ -6027,6 +6027,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         matches!(options.clipboard_policy.as_str(), "ask" | "allow" | "deny"),
         "clipboard must be ask, allow or deny"
     );
+    crate::download_paths::initialize();
     let mut composer_drop = composer_drop::ComposerDrop::default();
     let terminal = TerminalGuard::enter()?;
     let initial_size = dimensions()?;

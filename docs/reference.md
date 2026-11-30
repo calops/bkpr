@@ -1520,9 +1520,14 @@ Scrolling, hovering and focusing do not fetch the original. A supported PNG
 can show a bounded thumbnail; missing, corrupt or unsupported previews leave
 the file available.
 
-* **Download** saves to the literal path you choose on the client. If the
-  destination exists, choose Download again and confirm replacement, or
-  enter another path. A download does not launch an application.
+* **Download** opens **Save attachment** with the filename already filled in.
+  Press Enter or click **Download** to save in the displayed **client** Downloads
+  folder, including for SSH sessions. Edit the name or enter a relative path under
+  that folder; use an absolute path to choose another location. Linux uses the
+  XDG Downloads folder (default `~/Downloads`); macOS uses the native Downloads
+  folder. No shell expansion is performed. If the destination exists, choose
+  Download again and confirm replacement, or enter a different path. Saving
+  never launches an application.
 * **Open** asks the client desktop to handle the verified file (`gio open` on
   Linux, `/usr/bin/open` on macOS). It opens a local session snapshot in
   place. For an SSH session it first verifies and caches the file under

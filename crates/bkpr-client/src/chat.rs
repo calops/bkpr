@@ -1,11 +1,13 @@
 use super::{chat_controls, chat_draft::Draft, chat_images, transport};
 use crate::attachment_desktop;
+use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
 use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
 use bkpr_tui_framework::{EditAction, Role, UiSurface, safe_text};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::{
     borrow::Cow,
@@ -62,6 +64,25 @@ impl ComposerEdit<'_> {
             Self::Vertical(width, delta) => draft.move_vertical(width, delta),
         }
     }
+}
+
+/// Render a path or label losslessly without terminal controls or directional overrides.
+fn display_label(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\\' => value.push_str("\\\\"),
+                ch if ch.is_control() => value.extend(ch.escape_debug()),
+                ch if download_paths::unsafe_text_char(ch) => value.extend(ch.escape_unicode()),
+                ch => value.push(ch),
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(value, "\\x{byte:02x}").expect("writing to a String");
+        }
+    }
+    value
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -395,6 +416,7 @@ pub(super) struct Chat {
     next: u64,
     editor: Option<Editor>,
     path_prompt: Option<(PathTarget, path_form::PathForm)>,
+    downloads: Option<&'static download_paths::Directory>,
     file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
@@ -408,21 +430,42 @@ pub(super) struct Chat {
 }
 
 impl Chat {
+    /// Construct a chat with the physical client's previously resolved Downloads directory.
+    pub(super) fn new() -> Self {
+        Self {
+            downloads: download_paths::directory(),
+            ..Self::default()
+        }
+    }
+
     fn choose_download_path(&mut self, channel: ChannelId, file: AttachmentDescriptor) {
         let replace = self
             .existing_destination
             .take()
             .filter(|(epoch, id, _)| *epoch == self.epoch && *id == file.id)
             .map(|(_, _, path)| path);
-        let (title, button, value) = if let Some(path) = &replace {
+        let (title, button, value, replace) = if let Some(value) = replace
+            .as_deref()
+            .and_then(|path| download_paths::replacement_text(path, self.downloads))
+        {
             (
                 "Destination exists on this client",
                 "Replace file",
-                path.to_string_lossy().into_owned(),
+                value.to_owned(),
+                replace,
             )
         } else {
-            ("Save attachment", "Download", String::new())
+            (
+                "Save attachment",
+                "Download",
+                download_paths::suggested_name(&file).into(),
+                None,
+            )
         };
+        let mut form = path_form::PathForm::new(title, button, value);
+        if let Some(base) = self.downloads {
+            form = form.with_base(base.path());
+        }
         self.cancel_button_press();
         self.path_prompt = Some((
             PathTarget::Download {
@@ -431,7 +474,7 @@ impl Chat {
                 file,
                 replace,
             },
-            path_form::PathForm::new(title, button, value),
+            form,
         ));
         self.redraw();
     }
@@ -996,8 +1039,8 @@ impl Chat {
     }
 
     pub(super) fn editor_height(&self, width: u16, read_only: bool) -> Option<u16> {
-        if self.path_prompt.is_some() {
-            return Some(path_form::PathForm::HEIGHT);
+        if let Some((_, prompt)) = &self.path_prompt {
+            return Some(prompt.preferred_height(width));
         }
         Some(
             self.editor
@@ -1146,7 +1189,7 @@ impl Chat {
                 Effect::None
             }
             path_form::Action::Submit(path) => {
-                let Some((target, _)) = self.path_prompt.take() else {
+                let Some((target, mut form)) = self.path_prompt.take() else {
                     return Effect::None;
                 };
                 self.redraw();
@@ -1173,11 +1216,37 @@ impl Chat {
                         {
                             return Effect::None;
                         }
+                        let base = match download_paths::relative_base(&path, self.downloads) {
+                            Ok(base) => base,
+                            Err(error) => {
+                                let value = path.into_os_string().into_string().unwrap_or_default();
+                                form.reject(value, error);
+                                self.path_prompt = Some((
+                                    PathTarget::Download {
+                                        epoch,
+                                        channel,
+                                        file,
+                                        replace,
+                                    },
+                                    form,
+                                ));
+                                return Effect::None;
+                            }
+                        };
+                        let path = if let Some(base) = base {
+                            base.join(&path)
+                        } else {
+                            path
+                        };
                         let overwrite = replace.as_deref() == Some(path.as_path());
                         self.file_job(
                             channel,
                             file,
-                            attachment_desktop::Action::Download { path, overwrite },
+                            attachment_desktop::Action::Download {
+                                path,
+                                overwrite,
+                                create_base: base.and_then(download_paths::Directory::create_base),
+                            },
                         )
                     }
                 }
@@ -2159,7 +2228,10 @@ impl Chat {
                             }
                             attachment_desktop::Receipt::DownloadedPath(path) => (
                                 Role::Success,
-                                format!("Downloaded to {}", safe_text(&path.to_string_lossy())),
+                                format!(
+                                    "Downloaded to {}",
+                                    display_label(path.as_os_str().as_encoded_bytes())
+                                ),
                             ),
                             attachment_desktop::Receipt::DestinationExists(path) => {
                                 self.existing_destination = Some((epoch, id, path));
@@ -2766,9 +2838,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn download_confirmation_is_read_only_safe_and_bound_to_the_exact_local_path() {
-        use std::path::PathBuf;
+    fn download_fixture() -> (Chat, ChannelId, AttachmentDescriptor) {
+        static DOWNLOADS: std::sync::LazyLock<download_paths::Directory> =
+            std::sync::LazyLock::new(|| {
+                download_paths::Directory::new("/client/Downloads".into(), true).unwrap()
+            });
+        let (mut chat, channel) = open_chat();
+        chat.downloads = Some(&DOWNLOADS);
         let file = AttachmentDescriptor {
             id: AttachmentId("image".into()),
             media_type: AttachmentMediaType::Png,
@@ -2776,17 +2852,90 @@ mod tests {
             byte_len: 4096,
             file: None,
         };
-        let existing = PathBuf::from("/client/existing.png");
-        for (path, expected_overwrite) in [
-            (existing.clone(), true),
-            ("/client/different.png".into(), false),
+        (chat, channel, file)
+    }
+
+    #[test]
+    fn download_prefills_a_literal_basename_and_rejects_relative_parent_components() {
+        let (mut chat, channel, file) = download_fixture();
+        chat.choose_download_path(channel.clone(), file.clone());
+        let enter = KeyEvent {
+            key: "Enter".into(),
+            modifiers: 0,
+            text: String::new(),
+            action: KeyAction::Press,
+            unshifted_codepoint: 0,
+        };
+        let Effect::Submit(
+            _,
+            Job::File(
+                owner,
+                selected,
+                attachment_desktop::Action::Download {
+                    path,
+                    overwrite: false,
+                    create_base: Some(base),
+                },
+                _,
+            ),
+        ) = chat.key(&enter, true)
+        else {
+            panic!("confirm should save a new copy in client Downloads");
+        };
+        assert_eq!(owner, channel);
+        assert_eq!(selected.id, file.id);
+        assert_eq!(base, std::path::Path::new("/client/Downloads"));
+        assert_eq!(path, base.join("attachment.png"));
+
+        let (mut chat, channel, file) = download_fixture();
+        chat.choose_download_path(channel, file);
+        assert!(matches!(
+            chat.path_action(
+                path_form::Action::Submit("sub/../../escape.png".into()),
+                true
+            ),
+            Effect::None
+        ));
+        assert!(!chat.path_prompt.as_ref().unwrap().1.can_submit(true));
+        assert!(matches!(chat.key(&enter, true), Effect::None));
+    }
+
+    #[test]
+    fn download_confirmation_is_read_only_safe_and_bound_to_the_exact_local_path() {
+        use std::path::{Path, PathBuf};
+        let existing = PathBuf::from("/client/Downloads/existing.png");
+        for (entered, expected, expected_overwrite, expected_base) in [
+            (
+                "existing.png",
+                "/client/Downloads/existing.png",
+                true,
+                Some("/client/Downloads"),
+            ),
+            (
+                "different.png",
+                "/client/Downloads/different.png",
+                false,
+                Some("/client/Downloads"),
+            ),
+            (
+                "/client/Downloads/existing.png",
+                "/client/Downloads/existing.png",
+                true,
+                None,
+            ),
+            (
+                "/client/elsewhere.png",
+                "/client/elsewhere.png",
+                false,
+                None,
+            ),
         ] {
-            let (mut chat, channel) = open_chat();
+            let (mut chat, channel, file) = download_fixture();
             chat.existing_destination = Some((chat.epoch, file.id.clone(), existing.clone()));
             chat.choose_download_path(channel.clone(), file.clone());
             let (target, _) = chat.path_prompt.as_ref().expect("explicit Save form");
             assert!(target.editable(true));
-            let result = chat.path_action(path_form::Action::Submit(path.clone()), true);
+            let result = chat.path_action(path_form::Action::Submit(entered.into()), true);
             let Effect::Submit(
                 _,
                 Job::File(
@@ -2795,6 +2944,7 @@ mod tests {
                     attachment_desktop::Action::Download {
                         path: actual,
                         overwrite,
+                        create_base,
                     },
                     _,
                 ),
@@ -2802,12 +2952,13 @@ mod tests {
             else {
                 panic!("a client-local read-only download should be submitted");
             };
-            assert_eq!(
-                (owner, selected.id, actual, overwrite),
-                (channel, file.id.clone(), path, expected_overwrite)
-            );
+            assert_eq!(owner, channel);
+            assert_eq!(selected.id, file.id);
+            assert_eq!(actual, Path::new(expected));
+            assert_eq!(overwrite, expected_overwrite);
+            assert_eq!(create_base, expected_base.map(Path::new));
         }
-        let (mut chat, channel) = open_chat();
+        let (mut chat, channel, file) = download_fixture();
         chat.choose_download_path(channel, file);
         chat.close();
         assert!(matches!(

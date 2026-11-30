@@ -272,8 +272,15 @@ fn open_download_destination(destination: &Path) -> Result<(Directory, CString)>
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let directory =
-        Directory::open(fs::canonicalize(parent).context("resolve download directory")?)?;
+    let parent = fs::canonicalize(parent).map_err(|error| {
+        let context = if error.kind() == io::ErrorKind::NotFound {
+            "download directory does not exist; create it on this client or choose another path"
+        } else {
+            "resolve download directory"
+        };
+        anyhow::Error::new(error).context(context)
+    })?;
+    let directory = Directory::open(parent)?;
     Ok((directory, name))
 }
 

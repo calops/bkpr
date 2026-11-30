@@ -1,9 +1,10 @@
 //! Presentation of immutable posted files. Identity comes from the selected history, not a row index.
+use super::super::display_label;
 use super::{Chat, Hit, Paint, chat_images, row, style_cells};
 use crate::attachment_desktop;
 use bkpr_protocol::{Frame, channels::*};
 use bkpr_tui_framework::{Rect, Role, Theme, text, text_width, tile};
-use std::{cell::RefCell, fmt::Write as _, io::Write as _, ops::Range};
+use std::{cell::RefCell, io::Write as _, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 const DOWNLOAD: tile::Action = tile::Action {
@@ -64,29 +65,6 @@ impl FileLabel {
             layout: RefCell::new(None),
         }
     }
-}
-
-fn display_label(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len());
-    for chunk in bytes.utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            match ch {
-                '\\' => value.push_str("\\\\"),
-                '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{10eeee}' => value.extend(ch.escape_unicode()),
-                ch if ch.is_control() => value.extend(ch.escape_debug()),
-                ch => value.push(ch),
-            }
-        }
-        for byte in chunk.invalid() {
-            write!(value, "\\x{byte:02x}").expect("writing to a String");
-        }
-    }
-    value
 }
 
 #[derive(Clone, Copy, Default)]

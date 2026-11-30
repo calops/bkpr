@@ -9,7 +9,10 @@ use bkpr_tui_framework::{
     button::{Button, State},
     form::input_line,
 };
-use std::path::PathBuf;
+use std::{
+    cell::{Ref, RefCell},
+    path::{Path, PathBuf},
+};
 use termwiz::input::MouseEvent;
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -38,16 +41,50 @@ const CONTROLS: [Control; 2] = [Control::Confirm, Control::Cancel];
 pub(in crate::app) struct PathForm {
     title: &'static str,
     submit: &'static str,
+    base: Option<BaseHint>,
     input: TextInput,
-    control_error: bool,
+    rejection: Option<&'static str>,
     buttons: [Option<Rect>; CONTROLS.len()],
     pointer: Option<(u16, u16)>,
     pressed: Option<Control>,
 }
 
+struct BaseHint {
+    text: String,
+    wrapped: RefCell<(u16, Vec<String>)>,
+}
+
+impl BaseHint {
+    fn lines(&self, width: u16) -> Ref<'_, [String]> {
+        let width = width.saturating_sub(2 * u16::from(width >= 5)).max(1);
+        if self.wrapped.borrow().0 != width {
+            *self.wrapped.borrow_mut() = (
+                width,
+                bkpr_tui_framework::window::wrap_cells(&self.text, width).collect(),
+            );
+        }
+        Ref::map(self.wrapped.borrow(), |(_, rows)| rows.as_slice())
+    }
+}
+
 impl PathForm {
-    /// Preferred outer height, including the border, title, input, hint, and buttons.
-    pub(in crate::app) const HEIGHT: u16 = 6;
+    /// Preferred outer height, including the border, input, destination hint and buttons.
+    pub(in crate::app) fn preferred_height(&self, width: u16) -> u16 {
+        let hint_rows = self.base.as_ref().map_or(1, |base| {
+            base.lines(width).len() + usize::from(self.error().is_some())
+        });
+        u16::try_from(5 + hint_rows).unwrap_or(u16::MAX)
+    }
+
+    /// Display the client folder used for relative destinations without modifying the field.
+    pub(in crate::app) fn with_base(mut self, path: &Path) -> Self {
+        let display = super::display_label(path.as_os_str().as_encoded_bytes());
+        self.base = Some(BaseHint {
+            text: format!("Client Downloads: {display}"),
+            wrapped: RefCell::default(),
+        });
+        self
+    }
 
     /// Open a prompt with a literal path suggestion; invalid text is rejected.
     pub(in crate::app) fn new(title: &'static str, submit: &'static str, value: String) -> Self {
@@ -56,20 +93,32 @@ impl PathForm {
         Self {
             title,
             submit,
+            base: None,
             input: TextInput::new(value, MAX_PATH_BYTES),
-            control_error,
+            rejection: control_error.then_some(CONTROL_ERROR),
             buttons: [None; CONTROLS.len()],
             pointer: None,
             pressed: None,
         }
     }
 
+    /// Restore the rejected submission so the user can correct it without retyping it.
+    pub(in crate::app) fn reject(&mut self, value: String, error: &'static str) {
+        self.input = TextInput::new(value, MAX_PATH_BYTES);
+        self.rejection = Some(error);
+        self.cancel_press();
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.rejection.or_else(|| self.input.error())
+    }
+
     /// Insert text literally or reject the entire insertion if it contains controls.
     pub(in crate::app) fn paste(&mut self, text: &str) {
         if !text.is_empty() {
             self.cancel_press();
-            self.control_error = text.chars().any(char::is_control);
-            if !self.control_error {
+            self.rejection = text.chars().any(char::is_control).then_some(CONTROL_ERROR);
+            if self.rejection.is_none() {
                 self.input.insert(text);
             }
         }
@@ -85,7 +134,7 @@ impl PathForm {
     pub(in crate::app) fn can_submit(&self, writable: bool) -> bool {
         writable
             && !self.input.value.is_empty()
-            && !self.control_error
+            && self.rejection.is_none()
             && self.input.error().is_none()
     }
 
@@ -109,7 +158,7 @@ impl PathForm {
             Some(KeyAction::Edit(edit)) if writable => {
                 self.cancel_press();
                 if self.input.edit(edit) || edit == bkpr_tui_framework::EditAction::Clear {
-                    self.control_error = false;
+                    self.rejection = None;
                 }
             }
             None if writable && event.modifiers & 14 == 0 => self.paste(&event.text),
@@ -191,25 +240,35 @@ impl PathForm {
         for line in field {
             add(line, if writable { Role::Base } else { Role::Muted });
         }
-        let hint = if self.control_error {
-            Some(CONTROL_ERROR)
-        } else {
-            self.input.error()
-        };
-        if size.rows >= 4 {
-            add(
-                (
-                    row(2),
-                    hint.unwrap_or("Client-local path · no shell expansion")
-                        .into(),
-                    false,
-                ),
-                if hint.is_some() {
-                    Role::Error
-                } else {
-                    Role::Muted
-                },
-            );
+        let hint = self.error();
+        let hint_rows = size.rows.saturating_sub(3);
+        if hint_rows != 0 {
+            if let Some(error) = hint {
+                add((row(2), error.into(), false), Role::Error);
+            }
+            if let Some(base) = &self.base {
+                let first = 2 + u16::from(hint.is_some());
+                for (index, text) in base
+                    .lines(size.cols)
+                    .iter()
+                    .take(usize::from(hint_rows - u16::from(hint.is_some())))
+                    .enumerate()
+                {
+                    add(
+                        (row(first + index as u16), text.clone(), false),
+                        Role::Muted,
+                    );
+                }
+            } else if hint.is_none() {
+                add(
+                    (
+                        row(2),
+                        "Client-local path · no shell expansion".into(),
+                        false,
+                    ),
+                    Role::Muted,
+                );
+            }
         }
         let cursor = caret.filter(|_| writable).map(|x| Cursor {
             x,
@@ -281,11 +340,11 @@ mod tests {
                 cell_width: 9,
                 cell_height: 18,
             };
+            let mut form = PathForm::new("Attach local file", "Select file", path.into());
             let placement =
-                bkpr_tui_framework::overlay::Placement::centered(screen, 38, PathForm::HEIGHT);
+                bkpr_tui_framework::overlay::Placement::centered(screen, 38, form.preferred_height(36));
             let content = placement.content.size(screen);
             let mut surface = UiSurface::new(content);
-            let mut form = PathForm::new("Attach local file", "Select file", path.into());
             form.paint(
                 &mut surface,
                 &mut bkpr_tui_framework::graphics_frame(content),
@@ -311,6 +370,60 @@ mod tests {
                 Action::Submit(path.into())
             );
         }
+    }
+
+    #[test]
+    fn download_in_bordered_modal_accepts_a_click_on_its_visible_label() {
+        let screen = bkpr_protocol::Size {
+            cols: 44,
+            rows: 16,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let width = 38;
+        let mut form = PathForm::new("Save attachment", "Download", "手紙.txt".into())
+            .with_base(Path::new("/home/alice/Téléchargements"));
+        let placement = bkpr_tui_framework::overlay::Placement::centered(
+            screen,
+            width,
+            form.preferred_height(width - 2),
+        );
+        let content = placement.content.size(screen);
+        let mut surface = UiSurface::new(content);
+        form.paint(
+            &mut surface,
+            &mut bkpr_tui_framework::graphics_frame(content),
+            &Theme::default(),
+            &ChromeGraphics::new(None).unwrap(),
+            true,
+        );
+        let row = surface.frame.rows.last().expect("visible action row");
+        let x = row
+            .cells
+            .iter()
+            .position(|cell| cell.text == "D")
+            .expect("visible Download");
+        assert_eq!(
+            row.cells[x..x + 8]
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>(),
+            "Download"
+        );
+        let mouse = MouseEvent {
+            x: x as u16,
+            y: content.rows - 1,
+            mouse_buttons: termwiz::input::MouseButtons::LEFT,
+            modifiers: termwiz::input::Modifiers::empty(),
+        };
+        assert_eq!(
+            form.mouse(mouse.clone(), MouseAction::Press, MouseButton::Left, true),
+            Action::None
+        );
+        assert_eq!(
+            form.mouse(mouse, MouseAction::Release, MouseButton::Left, true),
+            Action::Submit("手紙.txt".into())
+        );
     }
 
     #[test]

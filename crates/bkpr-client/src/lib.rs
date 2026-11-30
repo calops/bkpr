@@ -12,6 +12,7 @@ mod chrome_graphics;
 mod ci;
 mod controller;
 mod desktop;
+mod download_paths;
 mod finder;
 mod form_fields;
 mod keyguide;

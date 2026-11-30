@@ -30,6 +30,8 @@ pub(super) enum Action {
         path: PathBuf,
         /// Whether the user explicitly confirmed replacement.
         overwrite: bool,
+        /// A missing conventional Downloads directory may be created on this worker.
+        create_base: Option<&'static Path>,
     },
 }
 
@@ -60,7 +62,14 @@ pub(super) fn run(
     check_cancel(cancel)?;
     let client = TransferClient::User(endpoint);
     match action {
-        Action::Download { path, overwrite } => {
+        Action::Download {
+            path,
+            overwrite,
+            create_base,
+        } => {
+            if let Some(base) = create_base {
+                crate::download_paths::create_default(base)?;
+            }
             let result = client.download(channel, &descriptor.id, &path, overwrite, cancel);
             finish_download(result, path, overwrite)
         }
