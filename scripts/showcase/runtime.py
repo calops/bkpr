@@ -206,7 +206,7 @@ class Changes:
         if self.fd < 0:
             raise OSError(ctypes.get_errno(), "inotify_init1")
         for path in set(paths):
-            if self.libc.inotify_add_watch(self.fd, os.fsencode(path), 0x00000D8E) < 0:
+            if self.libc.inotify_add_watch(self.fd, os.fsencode(path), 0x00000F8E) < 0:
                 self.close()
                 raise OSError(ctypes.get_errno(), f"inotify_add_watch: {path}")
 
