@@ -1510,13 +1510,14 @@ and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
 **Posted files.** Files in one message sit side by side and wrap at the width
-of the conversation. Each tile is six columns by three rows. Its label always
-shows the original filename, media type and readable size, never a temporary
-snapshot path. Hover to reveal the buttons, or press Alt-j in the composer to
-focus them. Tab and Shift-Tab move between actions, Enter activates the action
-named in the key guide, and Esc returns to the composer. Static PNGs can show
-a bounded thumbnail; JPEG and other image types show an image icon. Browsing
-never fetches the original.
+of the conversation. Each card shows a filetype icon, the original filename,
+media type and readable size, never a temporary snapshot path. Hover anywhere
+on the card, or press Alt-j in the composer, to replace the type and size with
+**Download** and **Open**. The filename and any PNG thumbnail stay visible;
+the buttons don't move neighboring cards. An unavailable Open cannot be
+selected. Tab and Shift-Tab move between actions, Enter activates the action
+named in the key guide, and Esc returns to the composer. Only PNGs request a
+bounded thumbnail. Browsing never fetches the original.
 
 * **Download** opens **Save attachment** with the filename already filled in.
   Press Enter or click **Download** to save in the displayed **client** Downloads

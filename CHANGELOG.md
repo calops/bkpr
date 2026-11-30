@@ -23,7 +23,7 @@
 * **channels:** add an exact live agent to an explicit channel without overwriting other members ([#109](https://github.com/calops/bkpr/issues/109))
 * **roles:** fence structured `@coordinator` mentions by the selected tenure and live binding ([#109](https://github.com/calops/bkpr/issues/109))
 * **tui:** approve Coordinator requests, grant or clear the role from the channel composer, and browse live channel members ([#110](https://github.com/calops/bkpr/issues/110)).
-* **tui:** wrap posted files into compact tiles with PNG thumbnails, filetype icons, client-local Download and verified desktop Open ([#124](https://github.com/calops/bkpr/issues/124)).
+* **tui:** wrap posted files into cards with inline filetype icons and PNG previews; hover or focus a card to Download or Open from the client desktop ([#124](https://github.com/calops/bkpr/issues/124)).
 
 ### Bug Fixes
 

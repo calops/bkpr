@@ -11,7 +11,7 @@ use bkpr_protocol::{
     },
     image_source::decode_png_rgba,
 };
-use bkpr_tui_framework::{PreparedTransport, image_viewer::fit_pixels, tile};
+use bkpr_tui_framework::{PreparedTransport, image_viewer::fit_pixels};
 use std::{
     collections::HashMap,
     sync::{
@@ -266,20 +266,19 @@ fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> 
     if cell.contains(&0) {
         return None;
     }
-    let inset = tile::face_inset(cell[0], cell[1]);
-    let radius = tile::corner_radius(cell[0], cell[1]);
-    let space = [max_width, max_height];
-    let fit = |align| {
-        let horizontal = fit_in_face(image, space, cell, [inset + radius, inset], align);
-        let vertical = fit_in_face(image, space, cell, [inset, inset + radius], align);
-        horizontal
-            .into_iter()
-            .chain(vertical)
-            .max_by_key(|(_, [width, height])| u64::from(*width) * u64::from(*height))
+    let (width, height) = fit_pixels(image, max_width, max_height)?;
+    // Kitty can scale the original raster directly when its trailing edges
+    // land on cell boundaries. Choose the closest such fit to the slot center.
+    let centered = |extent: u32, available: u32, cell: u32| {
+        let extent = u64::from(extent);
+        let cell = u64::from(cell);
+        let available = u64::from(available);
+        let end = ((available + extent + cell) / (2 * cell))
+            .clamp(extent.div_ceil(cell), available / cell);
+        (end * cell - extent) as u32
     };
-    // Native Kitty scaling needs both trailing edges on cell boundaries.
-    // Tiny tiles may have no interior cell boundary; use ordinary projection there.
-    let ([x, y], [width, height]) = fit(true).or_else(|| fit(false))?;
+    let x = centered(width, max_width, cell[0]);
+    let y = centered(height, max_height, cell[1]);
     let col = i32::from(area.col) + (x / cell[0]) as i32;
     let row = area.row.checked_add((y / cell[1]) as i32)?;
     let [offset_x, offset_y] = [x % cell[0], y % cell[1]];
@@ -308,43 +307,6 @@ fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> 
         layer: ImageLayer::BelowText,
         z: -1,
     })
-}
-
-fn fit_in_face(
-    image: &Image,
-    space: [u32; 2],
-    cell: [u32; 2],
-    lower: [u32; 2],
-    align: bool,
-) -> Option<([u32; 2], [u32; 2])> {
-    let mut upper = [
-        space[0].checked_sub(lower[0])?,
-        space[1].checked_sub(lower[1])?,
-    ];
-    if align {
-        for axis in 0..2 {
-            upper[axis] -= upper[axis] % cell[axis];
-        }
-    }
-    let (width, height) = fit_pixels(
-        image,
-        upper[0].checked_sub(lower[0])?,
-        upper[1].checked_sub(lower[1])?,
-    )?;
-    let extent = [width, height];
-    let start = std::array::from_fn(|axis| {
-        let center = (space[axis] - extent[axis]) / 2;
-        if !align {
-            return center;
-        }
-        let cell = u64::from(cell[axis]);
-        let extent = u64::from(extent[axis]);
-        let min_end = (u64::from(lower[axis]) + extent).div_ceil(cell);
-        let max_end = u64::from(upper[axis]) / cell;
-        let center_end = (u64::from(center) + extent + cell / 2) / cell;
-        (center_end.clamp(min_end, max_end) * cell - extent) as u32
-    });
-    Some((start, extent))
 }
 
 #[cfg(test)]
@@ -376,7 +338,7 @@ mod tests {
         };
         let full = placement(&image, size, area(0)).unwrap();
         let preview = placement(&image, size, area(-1)).unwrap();
-        assert_eq!((preview.width, preview.height), (48, 27));
+        assert_eq!((preview.width, preview.height), (60, 33));
         assert_eq!((preview.width, preview.height), (full.width, full.height));
         assert_eq!((preview.col, preview.row), (full.col, full.row - 1));
         assert_eq!(
@@ -390,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn tall_preview_respects_the_inset_and_rounded_corners() {
+    fn tall_preview_stays_in_its_slot_with_the_full_source() {
         let image = Image {
             id: 1,
             generation: 1,
@@ -417,12 +379,8 @@ mod tests {
         let p = placement(&image, size, area).unwrap();
         let left = p.col as u32 * size.cell_width + p.offset_x;
         let top = p.row as u32 * size.cell_height + p.offset_y;
-        let inset = tile::face_inset(size.cell_width, size.cell_height);
-        let radius = tile::corner_radius(size.cell_width, size.cell_height);
-        let right = face_width - left - p.width;
-        let bottom = face_height - top - p.height;
-        assert!(left.min(right).min(top).min(bottom) >= inset);
-        assert!(left.min(right).max(top.min(bottom)) >= inset + radius);
+        assert!(left + p.width <= face_width);
+        assert!(top + p.height <= face_height);
         assert_eq!((p.width + p.offset_x) % size.cell_width, 0);
         assert_eq!((p.height + p.offset_y) % size.cell_height, 0);
         assert!(p.height.abs_diff(p.width * 2) <= 1);
@@ -433,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn one_column_preview_uses_the_inner_pixels_without_native_alignment() {
+    fn one_column_preview_keeps_the_complete_image_and_native_alignment() {
         let image = Image {
             id: 1,
             generation: 1,
@@ -456,8 +414,8 @@ mod tests {
             rows: 3,
         };
         let preview = placement(&image, size, area).unwrap();
-        assert_eq!((preview.width, preview.height), (6, 30));
-        assert_eq!(preview.offset_x, 2);
+        assert_eq!((preview.width, preview.height), (10, 50));
+        assert_eq!(preview.offset_x + preview.width, size.cell_width);
     }
 
     #[test]

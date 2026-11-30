@@ -1146,31 +1146,57 @@ mod tests {
     }
 
     #[test]
-    fn prepared_tile_clips_original_outline_and_keeps_plain_button_geometry() {
+    fn prepared_card_preserves_clip_and_caption_geometry_or_falls_back_whole() {
         use crate::tile::{
-            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials, face_inset,
+            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials,
         };
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
-            cols: 20,
+            cols: 32,
             rows: 6,
             ..size(10)
         };
-        let fill = Materials::new([35; 3], size.cell_width, size.cell_height);
+        let fill_rgb = [35; 3];
+        let fill = Materials::new(fill_rgb, size.cell_width, size.cell_height);
         let ink = crate::default_style();
-        let buttons = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);
+        let fallback_rgb = [55; 3];
+        let border = bkpr_protocol::Style {
+            background: fallback_rgb,
+            background_source: ColorSource::Rgb(fallback_rgb),
+            ..ink.clone()
+        };
+        let enabled_faces = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);
+        let buttons = enabled_faces.with_disabled([70; 3]);
         let [idle, hover, pressed] = *buttons.styles();
         graphics.prepare_with_decorations(
             &host(),
             size,
             &[],
-            &[fill.style(), idle, hover, pressed],
+            &[
+                fill.style(),
+                idle,
+                hover,
+                pressed,
+                buttons.disabled_style().unwrap(),
+            ],
         );
         prepared(&mut graphics);
 
-        let icon = "󰇚";
+        let icon = "\u{f01da}";
+        let actions = Actions::new(
+            Action {
+                name: "Download",
+                icon,
+                enabled: true,
+            },
+            Some(Action {
+                name: "Open",
+                icon: "\u{f03cc}",
+                enabled: false,
+            }),
+        );
         let layout = Layout::new(
-            Dimensions::compact(size.cols),
+            Dimensions::card(actions.width(), true),
             (2, -1),
             crate::Rect {
                 x: 0,
@@ -1178,28 +1204,25 @@ mod tests {
                 width: size.cols,
                 height: size.rows,
             },
-            Actions::new(
-                Action {
-                    name: "Download",
-                    icon,
-                },
-                None,
-            ),
+            actions,
+            true,
         )
         .unwrap();
         let interaction = Interaction {
             focused: Some(0),
             ..Interaction::default()
         };
-        let mut plain = crate::blank(size);
-        let mut fancy = crate::blank(size);
+        let header = layout.text_row(0).unwrap();
+        let mut content = crate::blank(size);
+        crate::text(&mut content, header.x, header.y, "report.png", false);
+        let mut plain = content.clone();
         let mut effects = crate::graphics_frame(size);
-        let mut chrome = Chrome::default();
-        chrome.paint(&mut plain, layout, &ink, &ink, interaction, None, None);
-        chrome.paint(
+        Chrome.paint(&mut plain, layout, &border, &ink, interaction, None);
+        let mut fancy = plain.clone();
+        Chrome.paint(
             &mut fancy,
             layout,
-            &ink,
+            &border,
             &ink,
             interaction,
             Some(Fancy {
@@ -1209,17 +1232,38 @@ mod tests {
                 buttons,
                 base: 64,
             }),
-            None,
         );
-        let rect = layout.action(0).unwrap();
+        let primary = layout.action(0).unwrap();
+        let secondary = layout.text_row(2).unwrap();
+        assert!(layout.action(1).is_none());
         for frame in [&plain, &fancy] {
+            let cells = &frame.rows[usize::from(primary.y)].cells;
+            assert_eq!(cells[usize::from(primary.x + 1)].text, icon);
+            assert_eq!(cells[usize::from(primary.x + 4)].text, "D");
             assert_eq!(
-                frame.rows[usize::from(rect.y)].cells[usize::from(rect.x)].text,
-                icon
+                frame.rows[usize::from(header.y)].cells[usize::from(header.x)].text,
+                "r",
             );
         }
         assert_eq!(plain.rows[0].cells[2].text, "│");
         assert_eq!(fancy.rows[0].cells[2].text, " ");
+        assert_eq!(
+            fancy.rows[0].cells[usize::from(header.x)]
+                .style
+                .background_source,
+            ColorSource::Rgb(fill_rgb)
+        );
+        assert_eq!(
+            fancy.rows[0].cells[2].style.background_source,
+            ink.background_source
+        );
+        let bottom = layout.outer().y + layout.outer().height;
+        assert_eq!(
+            fancy.rows[usize::from(bottom - 1)].cells[usize::from(header.x)]
+                .style
+                .background_source,
+            ink.background_source
+        );
         assert_eq!(plain.cursor, fancy.cursor);
         let outer = layout.outer();
         assert!(effects.placements.iter().any(|placement| placement.z == -2));
@@ -1228,21 +1272,47 @@ mod tests {
             assert_eq!(placement.layer, bkpr_protocol::ImageLayer::BelowText);
             let x = placement.col as u32 * size.cell_width + placement.offset_x;
             let y = placement.row as u32 * size.cell_height + placement.offset_y;
-            let (bounds, inset) = if placement.z == 0 {
-                (rect, 0)
+            let bounds = if placement.z == -2 {
+                outer
+            } else if placement.row == i32::from(primary.y) {
+                primary
             } else {
-                (outer, face_inset(size.cell_width, size.cell_height))
+                secondary
             };
-            assert!(x >= u32::from(bounds.x) * size.cell_width + inset);
+            assert!(x >= u32::from(bounds.x) * size.cell_width);
             assert!(y >= u32::from(bounds.y) * size.cell_height);
-            assert!(
-                x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width - inset
-            );
+            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
+            let seam = if placement.z == -2 { 2 } else { 0 };
             assert!(
                 y + placement.height
-                    <= u32::from(bounds.y + bounds.height) * size.cell_height - inset
+                    <= u32::from(bounds.y + bounds.height) * size.cell_height - seam
             );
         }
+        assert!(
+            effects
+                .placements
+                .iter()
+                .any(|placement| { placement.z == 0 && placement.row == i32::from(secondary.y) })
+        );
+
+        let mut rejected = crate::graphics_frame(size);
+        Chrome.paint(
+            &mut content,
+            layout,
+            &border,
+            &ink,
+            interaction,
+            Some(Fancy {
+                graphics: &graphics,
+                effects: &mut rejected,
+                tile: fill,
+                buttons: enabled_faces,
+                base: 64,
+            }),
+        );
+        assert!(rejected.images.is_empty());
+        assert!(rejected.placements.is_empty());
+        assert_eq!(content.rows, plain.rows);
     }
 
     #[test]

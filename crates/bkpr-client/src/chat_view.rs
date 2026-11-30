@@ -58,7 +58,7 @@ impl Entry {
         self.message.message.sequence
     }
 
-    fn wrap(&mut self, width: u16, tile: tile::Dimensions) {
+    fn wrap(&mut self, width: u16) {
         if self.width == width {
             return;
         }
@@ -67,8 +67,7 @@ impl Entry {
         pack_files(
             &mut self.file_grid,
             width,
-            tile,
-            self.files.iter().map(cards::FileLabel::columns),
+            self.files.iter().map(cards::FileLabel::widths),
         );
     }
 
@@ -95,37 +94,28 @@ impl Entry {
     }
 }
 
-fn pack_files(
-    grid: &mut Vec<Rect>,
-    width: u16,
-    tile: tile::Dimensions,
-    labels: impl ExactSizeIterator<Item = u16>,
-) {
-    const GAP: u16 = 2;
-    const MIN_LABEL_COLUMNS: u16 = 12;
-    const PACK_LABEL_COLUMNS: u16 = 24;
+fn pack_files(grid: &mut Vec<Rect>, width: u16, widths: impl ExactSizeIterator<Item = (u16, u16)>) {
+    const GAP: u16 = 1;
 
     grid.clear();
-    grid.reserve_exact(labels.len());
-    let overhead = tile.width + 1;
+    grid.reserve_exact(widths.len());
     let (mut x, mut y, mut last_width) = (0u16, 0, 0);
-    for columns in labels {
-        let item_width =
-            (overhead + columns.clamp(MIN_LABEL_COLUMNS, PACK_LABEL_COLUMNS)).min(width);
+    for (packed, natural) in widths {
+        let item_width = packed.min(width);
         if item_width > width - x {
             // Width beyond the packing cap can only use spare columns on this row.
             widen_last_file(grid, width, last_width);
             x = 0;
-            y += tile.height;
+            y += tile::Dimensions::HEIGHT;
         }
         grid.push(Rect {
             x,
             y,
             width: item_width,
-            height: tile.height,
+            height: tile::Dimensions::HEIGHT,
         });
         x = (x + item_width).saturating_add(GAP).min(width);
-        last_width = overhead.saturating_add(columns);
+        last_width = natural;
     }
     widen_last_file(grid, width, last_width);
 }
@@ -2461,12 +2451,11 @@ fn paint_history(
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
-    let dimensions = tile::Dimensions::compact(width);
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry.wrap(width, dimensions);
+        entry.wrap(width);
         let len = entry.len(compact) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
@@ -2711,10 +2700,12 @@ fn paint_history(
                     &entry.message.attachments[slot],
                     &entry.files[slot],
                     CardKey { sequence, slot },
-                    dimensions,
+                    tile::Dimensions {
+                        width: bounds.width,
+                        height: bounds.height,
+                    },
                     x + bounds.x,
                     i32::from(area.y) + item_line as i32 - start as i32,
-                    bounds.width,
                     theme,
                     graphics,
                 );
@@ -2920,8 +2911,7 @@ mod tests {
         pack_files(
             &mut grid,
             width,
-            tile::Dimensions::compact(width),
-            [15, 70, 10, 10, 10].into_iter(),
+            [(22, 22), (31, 77), (19, 19), (19, 19), (19, 19)].into_iter(),
         );
         let bounds = |grid: &[Rect]| {
             grid.iter()
@@ -2931,20 +2921,15 @@ mod tests {
         assert_eq!(
             bounds(&grid),
             [
-                (0, 0, 22, 3),
-                (24, 0, 34, 3),
-                (0, 3, 19, 3),
-                (21, 3, 19, 3),
-                (0, 6, 19, 3),
+                (0, 0, 22, 5),
+                (23, 0, 35, 5),
+                (0, 5, 19, 5),
+                (20, 5, 19, 5),
+                (0, 10, 19, 5),
             ]
         );
-        pack_files(
-            &mut grid,
-            4,
-            tile::Dimensions::compact(4),
-            [15, 70].into_iter(),
-        );
-        assert_eq!(bounds(&grid), [(0, 0, 4, 3), (0, 3, 4, 3)]);
+        pack_files(&mut grid, 4, [(22, 22), (31, 77)].into_iter());
+        assert_eq!(bounds(&grid), [(0, 0, 4, 5), (0, 5, 4, 5)]);
     }
 
     fn attachment_post(sequence: u64, names: &[&str]) -> Entry {
@@ -3000,7 +2985,7 @@ mod tests {
             x: 2,
             y: 1,
             width: 84,
-            height: 12,
+            height: 20,
         };
         let mut anchor = None;
         let paint = |entries: &mut VecDeque<Entry>, history: Rect, anchor, focus| {
@@ -3042,22 +3027,19 @@ mod tests {
         let wide = paint(&mut entries, history, anchor, focus);
         let x = history.x + history_columns(history.width).1;
         let y = history.y;
-        let bounds = |x, y, height| Rect {
-            x,
-            y,
-            width: 6,
-            height,
-        };
-        assert_eq!(file_hit(&wide, 1, 0), bounds(x, y, 3));
-        assert_eq!(file_hit(&wide, 1, 1), bounds(x + 24, y, 3));
-        assert_eq!(file_hit(&wide, 1, 2), bounds(x, y + 3, 3));
-        assert_eq!(file_hit(&wide, 2, 0), bounds(x, y + 7, 3));
-        assert_eq!((wide.ranges[0].len, wide.ranges[1].start), (7, 7));
+        let first = file_hit(&wide, 1, 0);
+        let second = file_hit(&wide, 1, 1);
+        let third = file_hit(&wide, 1, 2);
+        assert_eq!((first.x, first.y), (x, y));
+        assert_eq!(second.y, first.y);
+        assert!(second.x > first.x + first.width);
+        assert_eq!((third.x, third.y), (x, y + first.height));
+        assert!(file_hit(&wide, 2, 0).y > third.y + third.height);
         assert_eq!(wide.rendered, [1, 2]);
         assert!(wide.has_hit(Hit::FileAction(target, 0)));
 
         history.width = 46;
-        history.height = 6;
+        history.height = 10;
         anchor = Some(Anchor {
             sequence: 1,
             line: 1,
@@ -3065,10 +3047,18 @@ mod tests {
         let mut narrow = paint(&mut entries, history, anchor, wide.cards.focus);
         let x = history.x + history_columns(history.width).1;
         assert_eq!(narrow.start, 1);
-        assert_eq!(narrow.ranges[1].start, 10);
-        assert_eq!(file_hit(&narrow, 1, 0), bounds(x, y, 2));
-        assert_eq!(file_hit(&narrow, 1, 1), bounds(x, y + 2, 3));
-        assert_eq!(file_hit(&narrow, 1, 2), bounds(x, y + 5, 1));
+        let first = file_hit(&narrow, 1, 0);
+        let second = file_hit(&narrow, 1, 1);
+        let third = file_hit(&narrow, 1, 2);
+        assert_eq!(
+            (first.x, first.y, first.height),
+            (x, y, tile::Dimensions::HEIGHT - 1)
+        );
+        assert_eq!((second.x, second.y), (x, first.y + first.height));
+        assert_eq!(
+            (third.x, third.y, third.height),
+            (x, second.y + second.height, 1)
+        );
         assert!(narrow.rendered.is_empty());
         assert!(!narrow.cards.discard_hidden_focus());
         assert_eq!(narrow.cards.focus, focus);

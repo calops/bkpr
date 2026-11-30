@@ -1,10 +1,11 @@
 //! Single-row controls with stable cell geometry across text and graphics modes.
 use crate::decoration::{DecorationGeometry, DecorationKind, DecorationStyle};
 use crate::graphics::SvgGraphics;
-use crate::{Rect, clear, text, text_width, window};
+use crate::{Rect, clear, text, text_width};
 use bkpr_protocol::Frame;
 use bkpr_protocol::{ColorSource, Style};
 use palette::color_difference::Wcag21RelativeContrast;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Visual state of a button; the owning surface decides whether to activate it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,30 +35,69 @@ impl State {
 }
 
 /// A borrowed, single-line button label. It doesn't own input or the cursor.
-pub struct Button<'a> {
-    label: &'a str,
-    wide_icon: bool,
+pub struct Button<'a>(Content<'a>);
+
+enum Content<'a> {
+    Caption(&'a str),
+    WideIcon(&'a str),
+    IconCaption { icon: &'a str, caption: &'a str },
 }
+
+const ICON_CAPTION_INSET: u16 = 3;
 
 impl<'a> Button<'a> {
     /// Create a button from a sanitized single-line text label or icon.
     pub fn new(label: &'a str) -> Self {
-        Self {
-            label,
-            wide_icon: false,
-        }
+        Self(Content::Caption(label))
     }
 
     /// Create a button with a single icon that needs two cells even if its Unicode width is one.
     pub fn wide_icon(label: &'a str) -> Self {
-        Self {
-            label,
-            wide_icon: true,
-        }
+        Self(Content::WideIcon(label))
+    }
+
+    /// Create a button with a sanitized icon (at most two cells) and text caption.
+    /// The icon reserves two cells followed by one blank when the full pair fits.
+    /// Narrow controls keep as much of the caption as fits without the icon.
+    pub fn icon_caption(icon: &'a str, caption: &'a str) -> Self {
+        Self(Content::IconCaption { icon, caption })
     }
 
     fn label_width(&self) -> usize {
-        text_width(self.label).max(if self.wide_icon { 2 } else { 0 })
+        match self.0 {
+            Content::Caption(caption) => text_width(caption),
+            Content::WideIcon(icon) => text_width(icon).max(2),
+            Content::IconCaption { caption, .. } => {
+                text_width(caption).saturating_add(usize::from(ICON_CAPTION_INSET))
+            }
+        }
+    }
+
+    fn fitted(&self, budget: u16) -> (Option<&str>, &str, u16) {
+        match self.0 {
+            Content::WideIcon(icon) => {
+                let width = text_width(icon).max(2);
+                if width <= usize::from(budget) {
+                    (None, icon, width as u16)
+                } else {
+                    (None, "", 0)
+                }
+            }
+            Content::IconCaption { icon, caption }
+                if budget >= ICON_CAPTION_INSET && !caption.is_empty() =>
+            {
+                let (label, used) = caption_prefix(caption, budget);
+                if label.len() == caption.len() && used <= budget - ICON_CAPTION_INSET {
+                    (Some(icon), label, used + ICON_CAPTION_INSET)
+                } else {
+                    (None, label, used)
+                }
+            }
+            Content::Caption(caption) | Content::IconCaption { caption, .. } => {
+                let (label, used) = caption_prefix(caption, budget);
+                (None, label, used)
+            }
+        }
     }
 
     /// Preferred cell width including the two side cells shared by both modes.
@@ -111,22 +151,19 @@ impl<'a> Button<'a> {
         clear(frame, rect);
         let framed = rect.width >= 3;
         let budget = rect.width - if framed { 2 } else { 0 };
-        let measured = self.label_width();
-        let clipped;
-        let (label, used) = if measured <= usize::from(budget) {
-            (self.label, measured as u16)
-        } else if self.wide_icon {
-            ("", 0)
-        } else {
-            clipped = window::fit(self.label, budget);
-            (clipped.as_str(), text_width(&clipped) as u16)
-        };
+        let (icon, label, used) = self.fitted(budget);
         let start = rect.x + (rect.width - used) / 2;
         if framed && !graphical {
             text(frame, rect.x, rect.y, "[", false);
             text(frame, rect.x + rect.width - 1, rect.y, "]", false);
         }
-        text(frame, start, rect.y, label, false);
+        let caption_start = if let Some(icon) = icon {
+            text(frame, start, rect.y, icon, false);
+            start + ICON_CAPTION_INSET
+        } else {
+            start
+        };
+        text(frame, caption_start, rect.y, label, false);
         let mut style = ink.clone();
         if graphical && contrast && state != State::Disabled {
             let face = crate::color::luminance(state.face(ink.foreground));
@@ -153,6 +190,20 @@ impl<'a> Button<'a> {
             cell.style.clone_from(&style);
         }
     }
+}
+
+fn caption_prefix(value: &str, budget: u16) -> (&str, u16) {
+    let mut end = 0;
+    let mut used = 0;
+    for (start, grapheme) in value.grapheme_indices(true) {
+        let width = unicode_width::UnicodeWidthStr::width(grapheme);
+        if width > usize::from(budget - used) {
+            break;
+        }
+        used += width as u16;
+        end = start + grapheme.len();
+    }
+    (&value[..end], used)
 }
 
 impl State {
@@ -301,6 +352,45 @@ pub(crate) fn place_row_face(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_caption_geometry_matches_across_modes_and_clips_at_graphemes() {
+        let icon = "\u{f01da}";
+        let button = Button::icon_caption(icon, "A界B");
+        let rect = Rect {
+            x: 2,
+            y: 0,
+            width: button.width(),
+            height: 1,
+        };
+        let size = bkpr_protocol::Size {
+            cols: rect.x + rect.width + 1,
+            rows: 1,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let ink = crate::default_style();
+        for graphical in [false, true] {
+            let mut frame = crate::blank(size);
+            button.paint(&mut frame, rect, &ink, State::Idle, graphical);
+            let cells = &frame.rows[0].cells[usize::from(rect.x)..];
+            assert_eq!(cells[1].text, icon);
+            assert_eq!(cells[2].text, " ");
+            assert_eq!(cells[3].text, " ");
+            assert_eq!(cells[4].text, "A");
+            assert_eq!(cells[5].text, "界");
+            assert_eq!(cells[6].width, 0);
+            assert_eq!(cells[7].text, "B");
+
+            let mut narrow = crate::blank(size);
+            let bounds = Rect { width: 4, ..rect };
+            button.paint(&mut narrow, bounds, &ink, State::Idle, graphical);
+            let cells = &narrow.rows[0].cells[usize::from(rect.x)..];
+            assert_eq!(cells[1].text, "A");
+            assert_eq!(cells[2].text, " ");
+            assert_eq!(cells[4].text, " ");
+        }
+    }
 
     #[test]
     fn disabled_face_keeps_the_caller_ink_and_label_column() {

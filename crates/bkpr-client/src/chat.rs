@@ -69,6 +69,11 @@ impl ComposerEdit<'_> {
 /// Render a path or label losslessly without terminal controls or directional overrides.
 fn display_label(bytes: &[u8]) -> String {
     let mut value = String::with_capacity(bytes.len());
+    push_display_label(&mut value, bytes);
+    value
+}
+
+fn push_display_label(value: &mut String, bytes: &[u8]) {
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
             match ch {
@@ -82,7 +87,6 @@ fn display_label(bytes: &[u8]) -> String {
             write!(value, "\\x{byte:02x}").expect("writing to a String");
         }
     }
-    value
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
