@@ -158,20 +158,23 @@ def launch_arguments(name: str) -> list[str]:
             return ["--no-alt-screen", "Stand by for patch review while Claude and Pi coordinate the Unicode handoff. Do not call tools."]
 
 
-def prepare_profiles(home: Path, base_url: str) -> dict[str, str]:
-    """Create supported private provider settings without native consent state."""
+def _loopback_model_url(base_url: str) -> str:
     endpoint = urlsplit(base_url)
     if (endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1"
             or endpoint.port is None or endpoint.path != "/v1"
             or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
-        raise ValueError("Showcase provider must be http://127.0.0.1:PORT/v1")
+        raise ValueError("Scripted provider must be http://127.0.0.1:PORT/v1")
+    return base_url
+
+
+def prepare_pi_profile(home: Path, providers: dict[str, str], *, default: str) -> None:
+    """Configure only native Pi's offline model endpoints, never its approvals."""
     home = home.resolve(strict=True)
     if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
-        raise ValueError("Showcase HOME must be an owned private directory")
-    bin_dir = home / ".showcase-bin"
-    bin_dir.mkdir(mode=0o700)
-    for name in _ROLES:
-        (bin_dir / name).symlink_to(native_harness(name))
+        raise ValueError("Fixture HOME must be an owned private directory")
+    urls = {name: _loopback_model_url(url) for name, url in providers.items()}
+    if default not in urls:
+        raise ValueError("Default Pi provider must have a loopback fixture endpoint")
     pi = home / ".pi"
     pi.mkdir(mode=0o700)
     agent = pi / "agent"
@@ -179,16 +182,30 @@ def prepare_profiles(home: Path, base_url: str) -> dict[str, str]:
     model = {"id": "pi", "name": "Scripted Pi", "reasoning": False,
              "input": ["text"], "contextWindow": 128000, "maxTokens": 4096,
              "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}
-    _json_file(agent / "models.json", {"providers": {_PROVIDER: {
-        "api": "openai-completions", "baseUrl": base_url,
-        "apiKey": FIXTURE_API_KEY, "models": [model]}}})
+    _json_file(agent / "models.json", {"providers": {
+        name: {"api": "openai-completions", "baseUrl": url, "apiKey": FIXTURE_API_KEY, "models": [model]}
+        for name, url in urls.items()
+    }})
     _json_file(agent / "settings.json", {
-        "defaultProvider": _PROVIDER, "defaultModel": "pi", "theme": "dark",
+        "defaultProvider": default, "defaultModel": "pi", "theme": "dark",
         "compaction": {"enabled": False}, "cacheWarming": "off",
         "retry": {"enabled": False}, "enableInstallTelemetry": False,
         "defaultTools": ["+codemode"],
     })
     _json_file(agent / "mcp.json", {"mcpServers": {}, "autoEnableCodemode": True})
+
+
+def prepare_profiles(home: Path, base_url: str) -> dict[str, str]:
+    """Create supported private provider settings without native consent state."""
+    home = home.resolve(strict=True)
+    _loopback_model_url(base_url)
+    if home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
+        raise ValueError("Showcase HOME must be an owned private directory")
+    bin_dir = home / ".showcase-bin"
+    bin_dir.mkdir(mode=0o700)
+    for name in _ROLES:
+        (bin_dir / name).symlink_to(native_harness(name))
+    prepare_pi_profile(home, {_PROVIDER: base_url}, default=_PROVIDER)
     claude = home / ".claude"
     claude.mkdir(mode=0o700)
     codex = home / ".codex"
@@ -490,11 +507,16 @@ class ScriptedProvider:
                 raise RuntimeError("Ambiguous native calls cannot receive fixture UI approval")
             return deepcopy(pending[0]) if pending else None
 
-    def tool(self, role: str, name: str, arguments: dict[str, Any] | None = None) -> None:
-        """Queue an operation translated through the native advertised tool inventory."""
+    def tool(self, role: str, name: str, arguments: dict[str, Any] | None = None, *, pi_envelope: bool = False) -> None:
+        """Queue a Bkpr MCP operation; optionally retain Pi codemode's entire result."""
         if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
             raise ValueError("Invalid Bkpr MCP tool name")
-        self._enqueue(role, {"kind": "tool", "name": name, "arguments": deepcopy(arguments or {})})
+        self._enqueue(role, {"kind": "tool", "name": name, "arguments": deepcopy(arguments or {}),
+                             **({"pi_envelope": True} if pi_envelope else {})})
+
+    def pi_bash(self, command: str) -> None:
+        """Queue a call to Pi's own advertised Bash tool, not a broker operation."""
+        self._enqueue("pi", {"kind": "pi_bash", "name": "bash", "arguments": {"command": command}})
 
     def stop(self, role: str, text: str) -> None:
         """Queue assistant text, never a fabricated tool result."""
@@ -512,10 +534,14 @@ class ScriptedProvider:
         if action["kind"] == "stop":
             return {"text": action["text"]}
         name, arguments = action["name"], action["arguments"]
-        if role == "pi":
+        if action["kind"] == "pi_bash":
+            tool = "bash"
+            parameters = arguments
+        elif role == "pi":
             tool = "codemode"
+            projection = "r" if action.get("pi_envelope") else "r.structuredContent ?? r"
             code = f'''const r = await tools.mcp__bkpr__{name}({json.dumps(arguments)});
-text("BKPR_RESULT:" + JSON.stringify({{name:{json.dumps(name)},result:r.structuredContent ?? r}}));'''
+text("BKPR_RESULT:" + JSON.stringify({{name:{json.dumps(name)},result:{projection}}}));'''
             parameters = {"code": code}
         elif role == "codex":
             tool = name
@@ -534,6 +560,8 @@ text("BKPR_RESULT:" + JSON.stringify({{name:{json.dumps(name)},result:r.structur
                 return {"tool": "WaitForMcpServers", "arguments": {"servers": ["bkpr"]}}
             raise ValueError(f"Native {role} did not offer required {advertised} tool")
         self._calls[role][f"showcase_{role}_{index}"] = {"name": name, "arguments": deepcopy(arguments)}
+        if action.get("pi_envelope"):
+            self._calls[role][f"showcase_{role}_{index}"]["pi_envelope"] = True
         response = {"tool": tool, "arguments": parameters}
         if role == "codex":
             response["namespace"] = "mcp__bkpr"
@@ -560,14 +588,16 @@ text("BKPR_RESULT:" + JSON.stringify({{name:{json.dumps(name)},result:r.structur
                 continue
             name = call["name"]
             content = _text(value)
-            if role == "pi":
+            if role == "pi" and name == "bash":
+                result = content
+            elif role == "pi":
                 marker = "BKPR_RESULT:"
                 if marker not in content:
                     raise ValueError(f"Native Pi tool {name} returned no MCP result marker")
                 wrapped, _ = json.JSONDecoder().raw_decode(content.split(marker, 1)[1])
                 if wrapped["name"] != name:
                     raise ValueError("Native Pi result marker does not match emitted tool")
-                result = _decode_result(wrapped["result"])
+                result = wrapped["result"] if call.get("pi_envelope") else _decode_result(wrapped["result"])
             elif role == "claude" and name != "native_mcp_startup" and not failed:
                 result = _claude_mcp_result(content)
             else:
