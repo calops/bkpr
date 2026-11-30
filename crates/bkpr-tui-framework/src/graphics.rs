@@ -1147,8 +1147,10 @@ mod tests {
 
     #[test]
     fn prepared_card_preserves_seams_and_caption_geometry_or_falls_back_whole() {
+        use crate::theme::{Role, Theme, ThemeStyles};
         use crate::tile::{
-            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials,
+            Action, Actions, Card, Dimensions, Interaction, Layout, Materials, PLACEMENT_IDS,
+            RenderContext,
         };
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
@@ -1156,31 +1158,25 @@ mod tests {
             rows: 6,
             ..size(10)
         };
+        let fg = [130; 3];
+        let bg = [20; 3];
+        let backdrop = ColorSource::Rgb(bg);
+        let fill = Materials::from_palette(fg, bg, size.cell_width, size.cell_height);
         let fill_rgb = [35; 3];
-        let fill = Materials::new(fill_rgb, size.cell_width, size.cell_height);
-        let ink = crate::default_style();
-        let fallback_rgb = [55; 3];
-        let border = bkpr_protocol::Style {
-            background: fallback_rgb,
-            background_source: ColorSource::Rgb(fallback_rgb),
-            ..ink.clone()
-        };
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| ThemeStyles {
+            base: std::array::from_fn(|_| bkpr_protocol::Style {
+                foreground: fg,
+                foreground_source: ColorSource::Rgb(fg),
+                ..crate::default_style()
+            }),
+            selected: std::array::from_fn(crate::default_style),
+            panel: std::array::from_fn(crate::default_style),
+        });
+        let ink = theme.style(Role::Accent);
         let enabled_faces = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);
         let buttons = enabled_faces.with_disabled([70; 3]);
         let [idle, hover, pressed] = *buttons.styles();
-        graphics.prepare_with_decorations(
-            &host(),
-            size,
-            &[],
-            &[
-                fill.style(),
-                idle,
-                hover,
-                pressed,
-                buttons.disabled_style().unwrap(),
-            ],
-        );
-        prepared(&mut graphics);
 
         let icon = "\u{f01da}";
         let actions = Actions::new(
@@ -1225,24 +1221,45 @@ mod tests {
             cap.style.background = rgb;
             cap.style.background_source = ColorSource::Rgb(rgb);
         }
+        let card = Card::new(layout, &content);
         let mut plain = content.clone();
         let mut effects = crate::graphics_frame(size);
-        Chrome.paint(&mut plain, layout, &border, &ink, interaction, None);
-        let mut fancy = plain.clone();
-        Chrome.paint(
-            &mut fancy,
-            layout,
-            &border,
-            &ink,
-            interaction,
-            Some(Fancy {
-                graphics: &graphics,
-                effects: &mut effects,
-                tile: fill,
-                buttons,
-                base: 64,
-            }),
+        RenderContext::new(
+            &mut plain,
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(buttons),
+            64,
+        )
+        .paint(&card, interaction);
+        assert!(effects.placements.is_empty());
+        graphics.prepare_with_decorations(
+            &host(),
+            size,
+            &[],
+            &[
+                fill.style(),
+                idle,
+                hover,
+                pressed,
+                buttons.disabled_style().unwrap(),
+            ],
         );
+        prepared(&mut graphics);
+
+        let mut fancy = plain.clone();
+        RenderContext::new(
+            &mut fancy,
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(buttons),
+            64,
+        )
+        .paint(&card, interaction);
         let primary = layout.action(0).unwrap();
         let secondary = layout.text_row(2).unwrap();
         assert!(layout.action(1).is_none());
@@ -1265,7 +1282,7 @@ mod tests {
             );
         }
         let caps = usize::from(outer.x);
-        assert_eq!(plain.rows[usize::from(outer.y)].cells[caps].text, "╭");
+        assert_eq!(plain.rows[usize::from(outer.y)].cells[caps].text, " ");
         assert_eq!(fancy.rows[usize::from(outer.y)].cells[caps].text, " ");
         for (row, rgb) in underlay.into_iter().enumerate() {
             let y = usize::from(outer.y) + row;
@@ -1276,7 +1293,7 @@ mod tests {
             let x = usize::from(header.x);
             assert_eq!(
                 plain.rows[y].cells[x].style.background_source,
-                ColorSource::Rgb(fallback_rgb)
+                ColorSource::Rgb(fill_rgb)
             );
             assert_eq!(
                 fancy.rows[y].cells[x].style.background_source,
@@ -1314,50 +1331,61 @@ mod tests {
         );
 
         let mut rejected = crate::graphics_frame(size);
-        Chrome.paint(
+        RenderContext::new(
             &mut content,
-            layout,
-            &border,
-            &ink,
-            interaction,
-            Some(Fancy {
-                graphics: &graphics,
-                effects: &mut rejected,
-                tile: fill,
-                buttons: enabled_faces,
-                base: 64,
-            }),
-        );
+            &mut rejected,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(enabled_faces),
+            64,
+        )
+        .paint(&card, interaction);
         assert!(rejected.images.is_empty());
         assert!(rejected.placements.is_empty());
         assert_eq!(content.rows, plain.rows);
 
-        let clipped = layout_at(-1);
         let mut cells = crate::blank(size);
+        let clipped = Card::new(layout_at(-1), &cells);
+        let second = Card::new(layout_at(3), &cells);
         let mut clipped_effects = crate::graphics_frame(size);
-        Chrome.paint(
+        let base = 64;
+        let mut ctx = RenderContext::new(
             &mut cells,
-            clipped,
-            &border,
-            &ink,
-            Interaction::default(),
-            Some(Fancy {
-                graphics: &graphics,
-                effects: &mut clipped_effects,
-                tile: fill,
-                buttons,
-                base: 64,
-            }),
+            &mut clipped_effects,
+            &theme,
+            &graphics,
+            backdrop,
+            None,
+            base,
         );
+        ctx.paint(&clipped, Interaction::default());
+        ctx.paint(&second, Interaction::default());
         assert!(clipped_effects.placements.iter().any(|placement| {
             placement.row == 0 && placement.offset_y == 0 && placement.z == -2
         }));
-        let bottom = u32::from(clipped.outer().height) * size.cell_height - 2;
-        assert!(clipped_effects.placements.iter().all(|placement| {
-            placement.row >= 0
-                && placement.row as u32 * size.cell_height + placement.offset_y + placement.height
-                    <= bottom
-        }));
+        let bottom = u32::from(clipped.layout.outer().height) * size.cell_height - 2;
+        let second_base = base + PLACEMENT_IDS;
+        for placement in &clipped_effects.placements {
+            if placement.row < i32::from(second.layout.outer().y) {
+                assert!((base..second_base).contains(&placement.placement_id));
+                assert!(placement.row >= 0);
+                assert!(
+                    placement.row as u32 * size.cell_height + placement.offset_y + placement.height
+                        <= bottom
+                );
+            } else {
+                assert!(
+                    (second_base..second_base + PLACEMENT_IDS).contains(&placement.placement_id)
+                );
+            }
+        }
+        assert!(
+            clipped_effects
+                .placements
+                .iter()
+                .any(|placement| placement.placement_id >= second_base)
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@
 * **channels:** add an exact live agent to an explicit channel without overwriting other members ([#109](https://github.com/calops/bkpr/issues/109))
 * **roles:** fence structured `@coordinator` mentions by the selected tenure and live binding ([#109](https://github.com/calops/bkpr/issues/109))
 * **tui:** approve Coordinator requests, grant or clear the role from the channel composer, and browse live channel members ([#110](https://github.com/calops/bkpr/issues/110)).
-* **tui:** show posted files as compact cards with PNG previews. Download any attachment or open it with the client desktop; Python opens in a text editor ([#124](https://github.com/calops/bkpr/issues/124)).
+* **tui:** show posted files as compact cards with PNG previews, a solid theme-colored face in plain mode and rounded corners in fancy mode. Download any attachment or open it with the client desktop; Python opens in a text editor ([#124](https://github.com/calops/bkpr/issues/124)).
 
 ### Bug Fixes
 

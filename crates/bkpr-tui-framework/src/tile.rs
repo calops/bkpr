@@ -1,9 +1,13 @@
-//! Rounded cards with a stable preview column, header and stacked actions.
+//! Cards with a stable preview column, header and stacked actions.
 use crate::button::{self, Button, State as ButtonState};
 use crate::decoration::{DecorationGeometry, DecorationKind, DecorationStyle};
 use crate::graphics::SvgGraphics;
-use crate::{Rect, window};
-use bkpr_protocol::{Frame, Style};
+use crate::theme::{Role, Theme};
+use crate::{Rect, default_style};
+use bkpr_protocol::{ColorSource, Frame, Style};
+
+mod content;
+pub use content::{Content, pack};
 
 const MATERIAL_IDS: u32 = 64;
 const PREVIEW_COLUMNS: u16 = 6;
@@ -306,8 +310,11 @@ pub fn vertical_inset(cell_width: u32, cell_height: u32) -> u32 {
 pub struct Materials(DecorationStyle);
 
 impl Materials {
-    /// Set the solid fill and derive a rounded radius from the host's physical cell dimensions.
-    pub fn new(fill: [u8; 3], cell_width: u32, cell_height: u32) -> Self {
+    /// Blend 14% ink into the backdrop and derive the radius from the host cell size.
+    pub fn from_palette(fg: [u8; 3], backdrop: [u8; 3], cell_width: u32, cell_height: u32) -> Self {
+        let fill = std::array::from_fn(|i| {
+            ((14 * u16::from(fg[i]) + 86 * u16::from(backdrop[i]) + 50) / 100) as u8
+        });
         Self(DecorationStyle {
             kind: DecorationKind::FlatSurface,
             background: fill,
@@ -365,44 +372,100 @@ impl Materials {
     }
 }
 
-/// Optional worker-prepared graphics for a paint. Unavailable materials fall back to cells.
-pub struct Fancy<'a> {
-    /// Shared decoration worker and prepared atlas cache.
-    pub graphics: &'a SvgGraphics,
-    /// Destination for tile and button placements, in the same coordinates as the cell frame.
-    pub effects: &'a mut Frame,
-    /// Flat tile fill.
-    pub tile: Materials,
-    /// Existing shared button faces, matching the button ink used for painting.
-    pub buttons: button::Materials,
-    /// Start of this tile's disjoint range of [`PLACEMENT_IDS`] placement IDs.
-    pub base: u32,
+type Background = ([u8; 3], ColorSource);
+
+/// One positioned card with its original row backgrounds for the rich seams.
+pub struct Card {
+    /// Shared geometry for caller content, preview and action hits.
+    pub layout: Layout,
+    underlay: [Option<Background>; CONTENT_ROWS as usize],
 }
 
-/// Paints a card and its shared controls into the ordinary scene frames.
-#[derive(Default)]
-pub struct Chrome;
+impl Card {
+    /// Capture the visible underlay before painting the face. The caller should
+    /// supply a frame with its backdrop already applied and reserve the layout's
+    /// footprint for the card.
+    pub fn new(layout: Layout, cells: &Frame) -> Self {
+        let outer = layout.outer;
+        let right = usize::from(layout.origin.0) + usize::from(layout.dimensions.width - 1);
+        let start = usize::from(outer.x);
+        let end = (start + usize::from(outer.width)).min(usize::from(cells.size.cols));
+        let side = if outer.x > layout.origin.0 && right < end {
+            right
+        } else {
+            start
+        };
+        let underlay = std::array::from_fn(|i| {
+            let y = u16::try_from(layout.origin.1 + i as i32).ok()?;
+            if side >= end || !outer.contains(outer.x, y) || y >= cells.size.rows {
+                return None;
+            }
+            let style = &cells.rows.get(usize::from(y))?.cells.get(side)?.style;
+            Some((style.background, style.background_source))
+        });
+        Self { layout, underlay }
+    }
+}
 
-impl Chrome {
-    /// Paint the side caps and fill after caller content, then paint revealed controls.
-    /// The caller reserves the entire card footprint and supplies the plain fill in
-    /// `border.background` and its source. Side cells keep the row's original
-    /// backdrop, which also backs fancy content so the pixel inset stays visible.
-    /// Content outside revealed controls and the cursor stay intact.
-    pub fn paint(
-        &self,
-        cells: &mut Frame,
-        mut layout: Layout,
-        border: &Style,
-        button_ink: &Style,
-        interaction: Interaction,
-        mut fancy: Option<Fancy<'_>>,
-    ) {
+/// Paints a sequence of cards and shared controls using the active scene capabilities.
+pub struct RenderContext<'a> {
+    cells: &'a mut Frame,
+    effects: &'a mut Frame,
+    graphics: &'a SvgGraphics,
+    button_ink: &'a Style,
+    buttons: Option<button::Materials>,
+    material: Option<Materials>,
+    fill: Background,
+    next_base: Option<u32>,
+}
+
+impl<'a> RenderContext<'a> {
+    /// Use the same theme fill for the plain rectangle and the prepared rounded face.
+    /// If either palette input lacks explicit RGB, use the native backdrop source
+    /// and do not request a graphical face.
+    pub fn new(
+        cells: &'a mut Frame,
+        effects: &'a mut Frame,
+        theme: &'a Theme,
+        graphics: &'a SvgGraphics,
+        backdrop: ColorSource,
+        buttons: Option<button::Materials>,
+        base: u32,
+    ) -> Self {
+        let material = match (theme.ink(Role::Base, false), backdrop) {
+            (ColorSource::Rgb(fg), ColorSource::Rgb(bg)) => Some(Materials::from_palette(
+                fg,
+                bg,
+                cells.size.cell_width,
+                cells.size.cell_height,
+            )),
+            _ => None,
+        };
+        let source = material.map_or(backdrop, |material| ColorSource::Rgb(material.0.surface));
+        Self {
+            cells,
+            effects,
+            graphics,
+            button_ink: theme.style(Role::Accent),
+            buttons,
+            material,
+            fill: (theme.resolve_background(source), source),
+            next_base: Some(base),
+        }
+    }
+
+    /// Paint after caller content, reserving a disjoint [`PLACEMENT_IDS`] range
+    /// even if the card is clipped or falls back to cells. The caller repaints
+    /// detail content when controls stop being revealed.
+    pub fn paint(&mut self, card: &Card, interaction: Interaction) {
+        let base = self.next_base;
+        self.next_base = base.and_then(|base| base.checked_add(PLACEMENT_IDS));
+        let mut layout = card.layout;
         let frame_bounds = Rect {
             x: 0,
             y: 0,
-            width: cells.size.cols,
-            height: cells.size.rows,
+            width: self.cells.size.cols,
+            height: self.cells.size.rows,
         };
         let Some(outer) = intersection(layout.outer, frame_bounds) else {
             return;
@@ -416,112 +479,84 @@ impl Chrome {
         } else {
             [None; 2]
         };
-        let graphical = fancy
-            .as_mut()
-            .is_some_and(|fancy| fancy.effects.size == cells.size && fancy.place(layout, &buttons));
-        Self::paint_face(cells, layout, border, graphical);
+        let graphical = base.is_some_and(|base| self.place(layout, &buttons, base));
+        self.paint_face(card, layout, graphical);
         for (action, rect, state) in buttons.into_iter().flatten() {
             action
                 .button()
-                .paint(cells, rect, button_ink, state, graphical);
+                .paint(self.cells, rect, self.button_ink, state, graphical);
         }
     }
 
-    fn paint_face(cells: &mut Frame, layout: Layout, border: &Style, graphical: bool) {
+    fn paint_face(&mut self, card: &Card, layout: Layout, graphical: bool) {
         let outer = layout.outer;
         let start = usize::from(outer.x);
         let end = start + usize::from(outer.width);
         let has_rim = layout.dimensions.width >= 3;
-        let last_x = layout.dimensions.width - 1;
-        let last_y = i32::from(Dimensions::HEIGHT - 1);
-        let (tl, tr, bl, br) = window::Border::Rounded.corners();
         let left = usize::from(layout.origin.0);
-        let right = left + usize::from(last_x);
-        let backdrop = if start > left && end == right + 1 {
-            right
-        } else {
-            left
-        };
+        let right = left + usize::from(layout.dimensions.width - 1);
+        let cap_style = default_style();
         for y in outer.y..outer.y + outer.height {
-            let Some(row) = cells.rows.get_mut(usize::from(y)) else {
+            let Some(row) = self
+                .cells
+                .rows
+                .get_mut(usize::from(y))
+                .and_then(|row| row.cells.get_mut(start..end))
+            else {
                 continue;
             };
-            let (background, source) = if graphical && has_rim {
-                let Some(cell) = row.cells.get(backdrop) else {
-                    continue;
-                };
-                (cell.style.background, cell.style.background_source)
+            let (background, source) = if graphical {
+                let row = (i32::from(y) - layout.origin.1) as usize;
+                card.underlay[row].unwrap_or(self.fill)
             } else {
-                (border.background, border.background_source)
+                self.fill
             };
-            let Some(row) = row.cells.get_mut(start..end) else {
-                continue;
-            };
-            let local_y = i32::from(y) - layout.origin.1;
-            for (x, cell) in (outer.x..outer.x + outer.width).zip(row) {
-                let local_x = x - layout.origin.0;
-                let rim = if has_rim {
-                    match (local_y, local_x) {
-                        (0, 0) => Some(tl),
-                        (0, x) if x == last_x => Some(tr),
-                        (y, 0) if y == last_y => Some(bl),
-                        (y, x) if y == last_y && x == last_x => Some(br),
-                        (_, x) if x == 0 || x == last_x => Some('│'),
-                        _ => None,
+            for (x, cell) in (start..end).zip(row) {
+                if has_rim && (x == left || x == right) {
+                    if cell.text != " " {
+                        cell.text.clear();
+                        cell.text.push(' ');
                     }
-                } else {
-                    None
-                };
-                if let Some(glyph) = rim {
-                    let glyph = if graphical { ' ' } else { glyph };
-                    cell.text.clear();
-                    cell.text.push(glyph);
                     cell.width = 1;
                     cell.hyperlink = None;
-                    if !graphical {
-                        let (background, source) =
-                            (cell.style.background, cell.style.background_source);
-                        cell.style.clone_from(border);
-                        cell.style.background = background;
-                        cell.style.background_source = source;
-                    }
-                } else if has_rim {
-                    cell.style.background = background;
-                    cell.style.background_source = source;
+                    cell.style.clone_from(&cap_style);
                 }
+                cell.style.background = background;
+                cell.style.background_source = source;
             }
         }
     }
-}
 
-impl Fancy<'_> {
     fn place(
         &mut self,
         layout: Layout,
         buttons: &[Option<(Action, Rect, ButtonState)>; 2],
+        base: u32,
     ) -> bool {
-        if self.base.checked_add(PLACEMENT_IDS - 1).is_none() {
+        let Some(material) = self.material else {
+            return false;
+        };
+        if self.effects.size != self.cells.size || base.checked_add(PLACEMENT_IDS - 1).is_none() {
             return false;
         }
         let images = self.effects.images.len();
         let placements = self.effects.placements.len();
-        if !self
-            .tile
-            .place(self.graphics, self.effects, layout, self.base)
-        {
+        if !material.place(self.graphics, self.effects, layout, base) {
             return false;
         }
         for (index, button) in buttons.iter().enumerate() {
             let Some((_, rect, state)) = *button else {
                 continue;
             };
-            if !self.buttons.place(
-                self.graphics,
-                self.effects,
-                rect,
-                state,
-                self.base + MATERIAL_IDS * (index as u32 + 1),
-            ) {
+            if !self.buttons.is_some_and(|materials| {
+                materials.place(
+                    self.graphics,
+                    self.effects,
+                    rect,
+                    state,
+                    base + MATERIAL_IDS * (index as u32 + 1),
+                )
+            }) {
                 self.effects.placements.truncate(placements);
                 self.effects.images.truncate(images);
                 return false;
@@ -534,7 +569,31 @@ impl Fancy<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bkpr_protocol::{ColorSource, Size};
+    use crate::graphics::SvgAsset;
+    use crate::theme::ThemeStyles;
+    use bkpr_protocol::Size;
+
+    fn graphics() -> SvgGraphics {
+        static ASSETS: &[SvgAsset] = &[SvgAsset {
+            id: 1,
+            svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        }];
+        SvgGraphics::new(ASSETS, 1, 1).unwrap()
+    }
+
+    fn rgb_theme(fg: [u8; 3]) -> Theme {
+        let mut theme = Theme::default();
+        theme.update(&crate::ColorProbe::default(), 0, |_| ThemeStyles {
+            base: std::array::from_fn(|_| Style {
+                foreground: fg,
+                foreground_source: ColorSource::Rgb(fg),
+                ..default_style()
+            }),
+            selected: std::array::from_fn(default_style),
+            panel: std::array::from_fn(default_style),
+        });
+        theme
+    }
 
     const DOWNLOAD: Action = Action {
         name: "Download",
@@ -630,6 +689,31 @@ mod tests {
     }
 
     #[test]
+    fn card_captures_visible_right_cap_when_left_cap_is_clipped() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let clip = Rect { x: 3, ..FULL };
+        let layout = card(actions, (2, -1), clip, false);
+        let outer = layout.outer();
+        let left = usize::from(outer.x);
+        let right = left + usize::from(outer.width) - 1;
+        let mut frame = crate::blank(SIZE);
+        frame.rows[0].cells[left].style.background_source = ColorSource::Palette(4);
+        for (row, rgb) in [[10; 3], [20; 3]].into_iter().enumerate() {
+            let style = &mut frame.rows[row].cells[right].style;
+            style.background = rgb;
+            style.background_source = ColorSource::Rgb(rgb);
+        }
+        assert_eq!(
+            Card::new(layout, &frame).underlay,
+            [
+                None,
+                Some(([10; 3], ColorSource::Rgb([10; 3]))),
+                Some(([20; 3], ColorSource::Rgb([20; 3]))),
+            ]
+        );
+    }
+
+    #[test]
     fn narrow_cards_drop_preview_before_caption_width_and_keep_rows() {
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
         for width in 1..=Dimensions::card(actions.width(), false).width {
@@ -659,6 +743,50 @@ mod tests {
     }
 
     #[test]
+    fn narrow_plain_faces_fill_every_cell_with_rgb_or_native_backdrop() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let graphics = graphics();
+        let theme = rgb_theme([100, 150, 200]);
+        let mut effects = crate::graphics_frame(SIZE);
+        for width in 1..=4 {
+            let dimensions = Dimensions {
+                width,
+                height: Dimensions::HEIGHT,
+            };
+            let layout = Layout::new(dimensions, (2, 1), FULL, actions, false).unwrap();
+            for (backdrop, fill) in [
+                (ColorSource::Default, ColorSource::Default),
+                (ColorSource::Palette(4), ColorSource::Palette(4)),
+                (
+                    ColorSource::Rgb([10, 20, 30]),
+                    ColorSource::Rgb([23, 38, 54]),
+                ),
+            ] {
+                let mut frame = crate::blank(SIZE);
+                let card = Card::new(layout, &frame);
+                RenderContext::new(
+                    &mut frame,
+                    &mut effects,
+                    &theme,
+                    &graphics,
+                    backdrop,
+                    None,
+                    1,
+                )
+                .paint(&card, Interaction::default());
+                for y in 1_u16..=3 {
+                    for x in 2..2 + width {
+                        let cell = &frame.rows[usize::from(y)].cells[usize::from(x)];
+                        assert_eq!(cell.text, " ");
+                        assert_eq!(cell.style.background_source, fill);
+                    }
+                }
+            }
+        }
+        assert!(effects.placements.is_empty());
+    }
+
+    #[test]
     fn idle_paint_preserves_content_and_hover_paints_disabled_control_without_a_hit() {
         let actions = Actions::new(
             DOWNLOAD,
@@ -672,34 +800,47 @@ mod tests {
         let details = layout.text_row(1).unwrap();
         let disabled = layout.text_row(2).unwrap();
         let (preview, _) = layout.preview().unwrap();
-        let border = Style {
-            background: [23, 42, 57],
-            background_source: ColorSource::Rgb([23, 42, 57]),
-            ..crate::default_style()
-        };
-        let ink = crate::default_style();
+        let fg = [100, 150, 200];
+        let fill = ColorSource::Rgb([23, 38, 54]);
+        let backdrop = ColorSource::Rgb([10, 20, 30]);
+        let theme = rgb_theme(fg);
+        let graphics = graphics();
+        let mut effects = crate::graphics_frame(SIZE);
         let mut frame = crate::blank(SIZE);
         crate::text(&mut frame, header.x, header.y, "界.png", false);
         crate::text(&mut frame, details.x, details.y, "image/png", false);
         crate::text(&mut frame, 1, 1, "X", false);
         let cursor = frame.cursor.clone();
-        Chrome.paint(
+        let card = Card::new(layout, &frame);
+        RenderContext::new(
             &mut frame,
-            layout,
-            &border,
-            &ink,
-            Interaction::default(),
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
             None,
-        );
-        assert_eq!(frame.rows[1].cells[2].text, "╭");
-        assert_eq!(frame.rows[2].cells[2].text, "│");
-        assert_eq!(frame.rows[3].cells[2].text, "╰");
+            1,
+        )
+        .paint(&card, Interaction::default());
+        let outer = layout.outer();
+        for y in outer.y..outer.y + outer.height {
+            let row = &frame.rows[usize::from(y)].cells;
+            let start = usize::from(outer.x);
+            let end = start + usize::from(outer.width);
+            assert_eq!(row[start].text, " ");
+            assert_eq!(row[end - 1].text, " ");
+            assert!(
+                row[start..end]
+                    .iter()
+                    .all(|cell| cell.style.background_source == fill && !cell.style.inverse)
+            );
+        }
         let cell =
             |frame: &Frame, rect: Rect| frame.rows[rect.y as usize].cells[rect.x as usize].clone();
         let title = cell(&frame, header);
         assert_eq!(title.text, "界");
         assert_eq!(title.width, 2);
-        assert_eq!(title.style.background_source, border.background_source);
+        assert_eq!(title.style.background_source, fill);
         assert_eq!(cell(&frame, details).text, "i");
         assert_eq!(frame.rows[1].cells[1].text, "X");
 
@@ -708,7 +849,16 @@ mod tests {
             ..Interaction::default()
         };
         assert!(hover.revealed(layout));
-        Chrome.paint(&mut frame, layout, &border, &ink, hover, None);
+        RenderContext::new(
+            &mut frame,
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
+            None,
+            1,
+        )
+        .paint(&card, hover);
         assert_eq!(cell(&frame, header), title);
         let cells = |rect: Rect| {
             let start = usize::from(rect.x);
@@ -718,6 +868,11 @@ mod tests {
         let secondary_cells = cells(disabled);
         assert_eq!(primary_cells[1].text, DOWNLOAD.icon);
         assert!(primary_cells.iter().any(|cell| cell.text == "D"));
+        assert_eq!(
+            primary_cells[1].style.foreground_source,
+            ColorSource::Rgb(fg)
+        );
+        assert_eq!(primary_cells[1].style.background_source, fill);
         assert!(secondary_cells.iter().any(|cell| cell.text == OPEN.icon));
         assert!(
             secondary_cells
@@ -732,14 +887,20 @@ mod tests {
 
     #[test]
     fn fancy_atlas_has_transparent_corners_and_uniform_solid_color() {
-        let fill = [23, 42, 57];
-        let style = Materials::new(fill, SIZE.cell_width, SIZE.cell_height).style();
+        let fill = [23, 38, 54];
+        let style = Materials::from_palette(
+            [100, 150, 200],
+            [10, 20, 30],
+            SIZE.cell_width,
+            SIZE.cell_height,
+        )
+        .style();
         let cell = [SIZE.cell_width, SIZE.cell_height];
         let [width, height] = crate::decoration::atlas_size(style, cell).unwrap();
         let pixels = crate::decoration::rasterize(style, cell).unwrap();
         let center = ((height / 2 * width + width / 2) * 4) as usize;
         assert_eq!(pixels[3], 0);
-        assert_eq!(&pixels[center..center + 4], &[23, 42, 57, 255]);
+        assert_eq!(&pixels[center..center + 4], &[23, 38, 54, 255]);
         assert!(
             pixels
                 .chunks_exact(4)

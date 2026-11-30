@@ -94,7 +94,11 @@ Don't stop at a plausible performance explanation. Profile the bottleneck, chang
 
 Application components describe the UI once through `bkpr-tui-framework`. The framework handles fancy/plain presentation from observed terminal capabilities and user preferences. Sidebar, panes, popups and decorations share layout, clipping, ordered layers, hit testing, cursor policy, damage and one coordinated output path.
 
+`bkpr-client` contains no rendering logic by default. It owns Bkpr-specific state, semantic composition (what belongs where), commands and event-to-action policy. Drawing, layout mechanics, visual styling, presentation fallback, clipping and hit geometry belong in `bkpr-tui-framework`. Any exception requires a concrete, documented justification.
+
 Evaluate Ratatui or another maintained foundation underneath this boundary. Don't leak competing framework/pane/image render loops into application code. The framework presents backend scenes; it doesn't reparse pane output into a second terminal emulator.
+
+For every UI component, callers declare content, semantic intent, actions and interaction state once. Callers must not branch on plain/fancy mode or supply mode-specific styles, glyphs, borders or materials. The top-level TUI sets the active presentation mode on the attached frontend's shared render context and updates it when the preference changes; it is not process-global. Components consume that context automatically. The framework chooses and renders the presentation from the shared theme, capabilities and preferences, keeping geometry and hit regions consistent across modes. Extend the shared component when it cannot express the requested behavior.
 
 Use terminal-default colors and confirmed per-client capabilities, not a fixed theme or guessed RGB support. Decorative graphics may fall back to characters; meaningful unsupported content needs an honest indication. Keep fallback behavior coherent and user-selectable where appropriate, not a separate application implementation. Fancy presentation must not steal input, move the application cursor or add needless redraws when nothing changes.
 

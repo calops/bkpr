@@ -1,11 +1,11 @@
 //! Single-row controls with stable cell geometry across text and graphics modes.
+use crate::caption_prefix;
 use crate::decoration::{DecorationGeometry, DecorationKind, DecorationStyle};
 use crate::graphics::SvgGraphics;
 use crate::{Rect, clear, text, text_width};
 use bkpr_protocol::Frame;
 use bkpr_protocol::{ColorSource, Style};
 use palette::color_difference::Wcag21RelativeContrast;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// Visual state of a button; the owning surface decides whether to activate it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -190,20 +190,6 @@ impl<'a> Button<'a> {
             cell.style.clone_from(&style);
         }
     }
-}
-
-fn caption_prefix(value: &str, budget: u16) -> (&str, u16) {
-    let mut end = 0;
-    let mut used = 0;
-    for (start, grapheme) in value.grapheme_indices(true) {
-        let width = unicode_width::UnicodeWidthStr::width(grapheme);
-        if width > usize::from(budget - used) {
-            break;
-        }
-        used += width as u16;
-        end = start + grapheme.len();
-    }
-    (&value[..end], used)
 }
 
 impl State {

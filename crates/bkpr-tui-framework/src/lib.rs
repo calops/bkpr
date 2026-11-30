@@ -55,3 +55,19 @@ pub fn text_width(value: &str) -> usize {
 
     value.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
+
+/// Fit a borrowed caption at whole graphemes and return the number of cells used.
+fn caption_prefix(value: &str, budget: u16) -> (&str, u16) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut end = 0;
+    let mut used = 0;
+    for (start, grapheme) in value.grapheme_indices(true) {
+        let width = unicode_width::UnicodeWidthStr::width(grapheme);
+        if width > usize::from(budget - used) {
+            break;
+        }
+        used += width as u16;
+        end = start + grapheme.len();
+    }
+    (&value[..end], used)
+}

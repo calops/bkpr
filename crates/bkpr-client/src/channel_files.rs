@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Seek},
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;

@@ -1,11 +1,9 @@
 //! Presentation of immutable posted files. Identity comes from the selected history, not a row index.
 use super::super::display_label;
-use super::{Chat, Hit, Paint, chat_images, style_cells};
+use super::{Chat, Hit, Paint, chat_images};
 use crate::attachment_desktop;
-use bkpr_protocol::{Frame, channels::*};
-use bkpr_tui_framework::{Rect, Role, Theme, text, text_width, tile};
-use std::cell::Cell;
-use unicode_segmentation::UnicodeSegmentation;
+use bkpr_protocol::channels::*;
+use bkpr_tui_framework::{Rect, Theme, tile};
 
 const DOWNLOAD: tile::Action = tile::Action {
     name: "Download",
@@ -20,102 +18,32 @@ const OPEN: tile::Action = tile::Action {
 static FILE_ACTIONS: std::sync::LazyLock<tile::Actions> =
     std::sync::LazyLock::new(|| tile::Actions::new(DOWNLOAD, Some(OPEN)));
 
-pub(super) struct FileLabel {
-    lines: [String; 3],
-    widths: (u16, u16),
-    preview: bool,
-    clipped: Cell<(u16, [LineEnd; 3])>,
-}
-
-impl FileLabel {
-    pub(super) fn new(attachment: &AttachmentDescriptor) -> Self {
-        let file = attachment.file.as_ref();
-        let (name, mime) = file.map_or_else(
-            || {
-                (
-                    attachment
-                        .alt_text
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("image.png"),
-                    "image/png",
-                )
-            },
-            |file| (file.display_name.as_str(), file.mime_type.as_str()),
-        );
-        let icon = file_icon(name, mime);
-        let mut header = String::with_capacity(icon.len() + 1 + name.len());
-        header.push_str(icon);
-        header.push(' ');
-        super::super::push_display_label(&mut header, name.as_bytes());
-        let lines = [
-            header,
-            display_label(mime.as_bytes()),
-            FileSize(attachment.byte_len).to_string(),
-        ];
-        let columns = lines.iter().map(|line| text_width(line)).max().unwrap_or(0);
-        let columns = u16::try_from(columns).unwrap_or(u16::MAX);
-        let preview = attachment.may_have_thumbnail();
-        let minimum = FILE_ACTIONS.width();
-        let width = |columns: u16| tile::Dimensions::card(columns.max(minimum), preview).width;
-        Self {
-            lines,
-            widths: (width(columns.min(24)), width(columns)),
-            preview,
-            clipped: Cell::default(),
-        }
-    }
-
-    pub(super) fn widths(&self) -> (u16, u16) {
-        self.widths
-    }
-
-    fn paint(&self, paint: &mut Paint, layout: tile::Layout, revealed: bool, theme: &Theme) {
-        let width = layout.text_width();
-        if width == 0 {
-            return;
-        }
-        let (cached_width, mut ends) = self.clipped.get();
-        if cached_width != width {
-            ends = self.lines.each_ref().map(|line| {
-                let end = LineEnd::prefix(line, width);
-                if end.byte < line.len() && end.columns == width {
-                    LineEnd::prefix(line, width - 1)
-                } else {
-                    end
-                }
-            });
-            self.clipped.set((width, ends));
-        }
-        let frame = &mut paint.surface.frame;
-        for (i, ((line, end), role)) in self
-            .lines
-            .iter()
-            .zip(ends)
-            .zip([Role::Info, Role::Muted, Role::Secondary])
-            .enumerate()
-        {
-            if revealed && i != 0 {
-                break;
-            }
-            let Some(Rect { x, y, .. }) = layout.text_row(i) else {
-                continue;
-            };
-            text(frame, x, y, &line[..end.byte], false);
-            let truncated = end.byte < line.len();
-            if truncated {
-                text(frame, x + end.columns, y, "…", false);
-            }
-            style_cells(
-                frame,
-                x,
-                y,
-                end.columns + u16::from(truncated),
-                theme.style(role),
-                None,
-            );
-        }
-    }
+pub(super) fn file_label(attachment: &AttachmentDescriptor) -> tile::Content<'static> {
+    let file = attachment.file.as_ref();
+    let (name, mime) = file.map_or_else(
+        || {
+            (
+                attachment
+                    .alt_text
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("image.png"),
+                "image/png",
+            )
+        },
+        |file| (file.display_name.as_str(), file.mime_type.as_str()),
+    );
+    let icon = file_icon(name, mime);
+    let mut header = String::with_capacity(icon.len() + 1 + name.len());
+    header.push_str(icon);
+    header.push(' ');
+    super::super::push_display_label(&mut header, name.as_bytes());
+    let lines = [
+        header,
+        display_label(mime.as_bytes()),
+        FileSize(attachment.byte_len).to_string(),
+    ];
+    tile::Content::new(lines, &FILE_ACTIONS, attachment.may_have_thumbnail())
 }
 
 struct FileSize(u32);
@@ -179,29 +107,6 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct LineEnd {
-    byte: usize,
-    columns: u16,
-}
-
-impl LineEnd {
-    fn prefix(value: &str, columns: u16) -> Self {
-        let mut end = Self::default();
-        for (byte, glyph) in value.grapheme_indices(true) {
-            let advance = text_width(glyph);
-            if usize::from(end.columns) + advance > usize::from(columns) {
-                break;
-            }
-            end = Self {
-                byte: byte + glyph.len(),
-                columns: end.columns + advance as u16,
-            };
-        }
-        end
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat) struct CardKey {
     pub(super) sequence: u64,
@@ -210,14 +115,13 @@ pub(in crate::app::chat) struct CardKey {
 
 pub(super) struct PaintedCard {
     key: CardKey,
-    layout: tile::Layout,
+    tile: tile::Card,
 }
 
 #[derive(Default)]
 pub(super) struct Cards {
     pub(super) visible: Vec<PaintedCard>,
     pub(super) focus: Option<(CardKey, usize)>,
-    chrome: tile::Chrome,
 }
 
 impl Cards {
@@ -231,7 +135,7 @@ impl Cards {
             !self
                 .visible
                 .iter()
-                .any(|card| card.key == key && card.layout.action(i).is_some())
+                .any(|card| card.key == key && card.tile.layout.action(i).is_some())
         }) {
             self.set_focus(None);
             true
@@ -248,7 +152,7 @@ impl Cards {
         let (x, y) = pointer?;
         self.visible
             .iter()
-            .find(|c| c.layout.outer().contains(x, y))
+            .find(|c| c.tile.layout.outer().contains(x, y))
             .map(|c| c.key)
     }
 
@@ -271,44 +175,41 @@ impl Cards {
                 .focus
                 .filter(|_| step == 0 && start.is_some())
                 .map(|(_, i)| i);
-            if let Some(i) = card.layout.navigate(current, forward) {
+            if let Some(i) = card.tile.layout.navigate(current, forward) {
                 return Some((card.key, i));
             }
         }
         None
     }
 
+    fn interaction(
+        &self,
+        key: CardKey,
+        pointer: Option<(u16, u16)>,
+        press: Option<(Rect, Hit)>,
+    ) -> tile::Interaction {
+        tile::Interaction {
+            pointer,
+            focused: self
+                .focus
+                .filter(|(target, _)| *target == key)
+                .map(|(_, i)| i),
+            pressed: press.and_then(|(_, hit)| match hit {
+                Hit::FileAction(target, i) if target == key => Some(i),
+                _ => None,
+            }),
+        }
+    }
+
     pub(super) fn chrome(
-        &mut self,
-        cells: &mut Frame,
-        effects: &mut Frame,
-        theme: &Theme,
-        graphics: &crate::chrome_graphics::ChromeGraphics,
+        &self,
+        context: &mut tile::RenderContext<'_>,
         pointer: Option<(u16, u16)>,
         press: Option<(Rect, Hit)>,
     ) {
-        for (index, card) in self.visible.iter().enumerate() {
-            let interaction = tile::Interaction {
-                pointer,
-                focused: self
-                    .focus
-                    .filter(|(key, _)| *key == card.key)
-                    .map(|(_, i)| i),
-                pressed: press.and_then(|(_, hit)| match hit {
-                    Hit::FileAction(key, i) if key == card.key => Some(i),
-                    _ => None,
-                }),
-            };
-            let fancy =
-                graphics.tile_materials(effects, 1_000_000 + index as u32 * tile::PLACEMENT_IDS);
-            self.chrome.paint(
-                cells,
-                card.layout,
-                theme.style(Role::Muted),
-                theme.style(Role::Accent),
-                interaction,
-                fancy,
-            );
+        for card in &self.visible {
+            let interaction = self.interaction(card.key, pointer, press);
+            context.paint(&card.tile, interaction);
         }
     }
 }
@@ -320,7 +221,7 @@ pub(super) fn paint_content(
     wanted: &mut Vec<AttachmentId>,
     channel: &ChannelId,
     file: &AttachmentDescriptor,
-    label: &FileLabel,
+    label: &tile::Content<'_>,
     key: CardKey,
     dim: tile::Dimensions,
     x: u16,
@@ -329,20 +230,12 @@ pub(super) fn paint_content(
     graphics: bool,
 ) {
     let area = paint.history;
-    let Some(layout) = tile::Layout::new(dim, (x, y), area, *FILE_ACTIONS, label.preview) else {
+    let Some(layout) = label.layout(dim, (x, y), area) else {
         return;
     };
-    let focused = paint
+    let interaction = paint
         .cards
-        .focus
-        .filter(|(target, i)| *target == key && layout.action(*i).is_some())
-        .map(|(_, i)| i);
-    let interaction = tile::Interaction {
-        pointer: paint.button_pointer,
-        focused,
-        pressed: None,
-    };
-    let revealed = interaction.revealed(layout);
+        .interaction(key, paint.button_pointer, paint.button_press);
     paint.target(layout.outer(), Hit::File(key));
     if graphics && let Some(((left, top), body)) = layout.preview() {
         wanted.push(file.id.clone());
@@ -358,21 +251,23 @@ pub(super) fn paint_content(
             },
         );
     }
-    if revealed {
+    if interaction.revealed(layout) {
         for index in 0..2 {
             if let Some(rect) = layout.action(index) {
                 paint.target(rect, Hit::FileAction(key, index));
             }
         }
     }
-    paint.cards.visible.push(PaintedCard { key, layout });
-    label.paint(paint, layout, revealed, theme);
+    paint.cards.visible.push(PaintedCard {
+        key,
+        tile: label.mount(&mut paint.surface.frame, layout, interaction, theme),
+    });
 }
 
 impl Chat {
     pub(in crate::app::chat) fn focus_card(&mut self, key: CardKey) {
         if let Some(card) = self.paint.cards.visible.iter().find(|c| c.key == key)
-            && let Some(index) = card.layout.navigate(None, true)
+            && let Some(index) = card.tile.layout.navigate(None, true)
         {
             self.paint.cards.set_focus(Some((key, index)));
             self.redraw();
@@ -382,7 +277,7 @@ impl Chat {
     pub(in crate::app::chat) fn focused_file_action(&self) -> Option<&'static str> {
         let (key, index) = self.paint.cards.focus?;
         let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
-        card.layout.action(index)?;
+        card.tile.layout.action(index)?;
         Some(if index == 0 { DOWNLOAD.name } else { OPEN.name })
     }
 
@@ -516,7 +411,13 @@ mod tests {
             self.paint.hits.clear();
         }
 
-        fn draw(&mut self, key: CardKey, y: i32, file: &AttachmentDescriptor, label: &FileLabel) {
+        fn draw(
+            &mut self,
+            key: CardKey,
+            y: i32,
+            file: &AttachmentDescriptor,
+            label: &tile::Content<'_>,
+        ) {
             let area = self.paint.history;
             paint_content(
                 &mut self.paint,
@@ -538,7 +439,7 @@ mod tests {
         }
 
         fn labels(&self) -> Vec<String> {
-            let layout = self.paint.cards.visible[0].layout;
+            let layout = self.paint.cards.visible[0].tile.layout;
             (0..3)
                 .map(|i| {
                     let row = layout.text_row(i).unwrap();
@@ -559,10 +460,10 @@ mod tests {
         let mut fixture = Fixture::new(30);
         let top = 2;
         let file = attachment("résumé.pdf", "/private/temp/snapshot");
-        let label = FileLabel::new(&file);
+        let label = file_label(&file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
-        let idle = fixture.paint.cards.visible[0].layout;
+        let idle = fixture.paint.cards.visible[0].tile.layout;
         let expected = ["\u{f0226} résumé.pdf", "application/pdf", "113 B"];
         assert_eq!(fixture.labels(), expected);
         let download = idle.action(0).unwrap();
@@ -572,6 +473,7 @@ mod tests {
         fixture.reset_frame();
         fixture.paint.button_pointer = Some((idle.outer().x, idle.outer().y));
         let next = top as u16 + tile::Dimensions::HEIGHT;
+        use bkpr_tui_framework::text;
         text(
             &mut fixture.paint.surface.frame,
             area.x,
@@ -587,7 +489,7 @@ mod tests {
             false,
         );
         fixture.draw(KEY, top, &file, &label);
-        let hover = fixture.paint.cards.visible[0].layout;
+        let hover = fixture.paint.cards.visible[0].tile.layout;
         assert_eq!(hover.outer(), idle.outer());
         assert_eq!(hover.action(0), Some(download));
         assert_eq!(hover.action(1), Some(open));
@@ -630,7 +532,7 @@ mod tests {
                 &mut wanted,
                 &channel,
                 &file,
-                &FileLabel::new(&file),
+                &file_label(&file),
                 CardKey { slot, ..KEY },
                 tile::Dimensions {
                     width: 29,
@@ -643,8 +545,20 @@ mod tests {
             );
         }
         assert_eq!(wanted, [AttachmentId("diagram.png".into())]);
-        assert!(fixture.paint.cards.visible[0].layout.preview().is_some());
-        assert!(fixture.paint.cards.visible[1].layout.preview().is_none());
+        assert!(
+            fixture.paint.cards.visible[0]
+                .tile
+                .layout
+                .preview()
+                .is_some()
+        );
+        assert!(
+            fixture.paint.cards.visible[1]
+                .tile
+                .layout
+                .preview()
+                .is_none()
+        );
     }
 
     #[test]
@@ -654,7 +568,7 @@ mod tests {
         let metadata = file.file.as_mut().unwrap();
         metadata.mime_type = "application/octet-stream".into();
         metadata.download_only = true;
-        let label = FileLabel::new(&file);
+        let label = file_label(&file);
         let other = CardKey { slot: 1, ..KEY };
         let draw = |f: &mut Fixture| {
             f.draw(KEY, 2, &file, &label);

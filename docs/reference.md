@@ -1519,6 +1519,8 @@ the buttons don't move neighboring cards. Open is available for every file.
 Tab and Shift-Tab move between actions, Enter activates the action
 named in the key guide, and Esc returns to the composer. Only PNGs request a
 bounded thumbnail. Browsing never fetches the original.
+Plain cards are solid rectangles without an outline. Fancy cards round the
+corners of the same theme-colored surface; both modes use the same action targets.
 
 * **Download** opens **Save attachment** with the filename already filled in.
   Press Enter or click **Download** to save in the displayed **client** Downloads

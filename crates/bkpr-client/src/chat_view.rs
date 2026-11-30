@@ -32,18 +32,14 @@ pub(in crate::app) struct Entry {
     document: markdown::Document,
     width: u16,
     layout: markdown::Layout,
-    files: Vec<cards::FileLabel>,
+    files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
 }
 
 impl Entry {
     pub(super) fn new(message: ChannelMessage) -> Self {
         let document = markdown::Document::parse(&message.text);
-        let files = message
-            .attachments
-            .iter()
-            .map(cards::FileLabel::new)
-            .collect();
+        let files = message.attachments.iter().map(cards::file_label).collect();
         Self {
             message,
             document,
@@ -64,10 +60,10 @@ impl Entry {
         }
         self.width = width;
         self.document.layout(width.into(), &mut self.layout);
-        pack_files(
+        tile::pack(
             &mut self.file_grid,
             width,
-            self.files.iter().map(cards::FileLabel::widths),
+            self.files.iter().map(tile::Content::widths),
         );
     }
 
@@ -91,38 +87,6 @@ impl Entry {
                 .file_grid
                 .last()
                 .map_or(0, |item| usize::from(item.y + item.height))
-    }
-}
-
-fn pack_files(grid: &mut Vec<Rect>, width: u16, widths: impl ExactSizeIterator<Item = (u16, u16)>) {
-    const GAP: u16 = 1;
-
-    grid.clear();
-    grid.reserve_exact(widths.len());
-    let (mut x, mut y, mut last_width) = (0u16, 0, 0);
-    for (packed, natural) in widths {
-        let item_width = packed.min(width);
-        if item_width > width - x {
-            // Width beyond the packing cap can only use spare columns on this row.
-            widen_last_file(grid, width, last_width);
-            x = 0;
-            y += tile::Dimensions::HEIGHT;
-        }
-        grid.push(Rect {
-            x,
-            y,
-            width: item_width,
-            height: tile::Dimensions::HEIGHT,
-        });
-        x = (x + item_width).saturating_add(GAP).min(width);
-        last_width = natural;
-    }
-    widen_last_file(grid, width, last_width);
-}
-
-fn widen_last_file(grid: &mut [Rect], width: u16, natural_width: u16) {
-    if let Some(item) = grid.last_mut() {
-        item.width = item.width.max(natural_width.min(width - item.x));
     }
 }
 
@@ -1042,14 +1006,19 @@ impl Chat {
                 paint.painted_buttons[index] = presentation;
             }
         }
-        paint.cards.chrome(
-            &mut paint.surface.frame,
-            effects,
-            theme,
-            graphics,
-            paint.button_pointer,
-            paint.button_press,
-        );
+        if !paint.cards.visible.is_empty() {
+            let backdrop = paint.key.expect("painted cards").backgrounds[0];
+            let mut context = graphics.render_context(
+                &mut paint.surface.frame,
+                effects,
+                theme,
+                backdrop,
+                1_000_000,
+            );
+            paint
+                .cards
+                .chrome(&mut context, paint.button_pointer, paint.button_press);
+        }
         let trigger = paint.hits.iter().find_map(|&(rect, hit)| match hit {
             Hit::Assign => Some((rect, Picker::Assign)),
             Hit::Invite => Some((rect, Picker::Invite)),
@@ -2902,34 +2871,6 @@ mod tests {
             modifiers: 4,
             ..key(name)
         }
-    }
-
-    #[test]
-    fn file_grid_packs_whole_items_and_only_widens_row_end() {
-        let mut grid = Vec::new();
-        let width = 58;
-        pack_files(
-            &mut grid,
-            width,
-            [(22, 22), (31, 77), (19, 19), (19, 19), (19, 19)].into_iter(),
-        );
-        let bounds = |grid: &[Rect]| {
-            grid.iter()
-                .map(|r| (r.x, r.y, r.width, r.height))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            bounds(&grid),
-            [
-                (0, 0, 22, 3),
-                (23, 0, 35, 3),
-                (0, 3, 19, 3),
-                (20, 3, 19, 3),
-                (0, 6, 19, 3),
-            ]
-        );
-        pack_files(&mut grid, 4, [(22, 22), (31, 77)].into_iter());
-        assert_eq!(bounds(&grid), [(0, 0, 4, 3), (0, 3, 4, 3)]);
     }
 
     fn attachment_post(sequence: u64, names: &[&str]) -> Entry {
