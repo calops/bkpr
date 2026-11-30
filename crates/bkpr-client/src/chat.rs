@@ -1322,11 +1322,8 @@ impl Chat {
             Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
-        } else if let Some((action, restriction)) = self.focused_file_action() {
-            Context::ChatAttachment {
-                action,
-                restriction,
-            }
+        } else if let Some(action) = self.focused_file_action() {
+            Context::ChatAttachment { action }
         } else if self.completing() {
             Context::ChatMention
         } else {

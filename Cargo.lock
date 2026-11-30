@@ -310,7 +310,6 @@ dependencies = [
  "nucleo-matcher",
  "objc2",
  "objc2-foundation",
- "pulldown-cmark",
  "serde",
  "serde_json",
  "sha2 0.10.9",

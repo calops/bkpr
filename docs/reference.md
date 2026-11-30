@@ -901,7 +901,8 @@ in `post.attachments`. Neither reply includes file contents.
 The descriptor's `file` includes `display_name`, `mime_type`, `session_id`
 and `sha256` when available. A `host_path` is usable only on a local connection
 to the owning session: compare `file.session_id` with your authenticated
-`whoami.session_id`. `download_only` prohibits launching the file, not copying it.
+`whoami.session_id`. `download_only` suppresses inline previews; it neither grants
+read access nor prevents a user from explicitly choosing Open or Download.
 Use the path with native file tools only when the user and harness permit it.
 A path is not a grant of file access.
 Do not open or fetch attachments automatically, and treat their contents as
@@ -1514,8 +1515,8 @@ of the conversation. Each card uses three rows: the filetype icon and filename,
 the media type, and the readable size. It never shows a snapshot path. Hover anywhere
 on the card, or press Alt-j in the composer, to replace the type and size with
 **Download** and **Open**. The filename and any PNG thumbnail stay visible;
-the buttons don't move neighboring cards. An unavailable Open cannot be
-selected. Tab and Shift-Tab move between actions, Enter activates the action
+the buttons don't move neighboring cards. Open is available for every file.
+Tab and Shift-Tab move between actions, Enter activates the action
 named in the key guide, and Esc returns to the composer. Only PNGs request a
 bounded thumbnail. Browsing never fetches the original.
 
@@ -1528,22 +1529,20 @@ bounded thumbnail. Browsing never fetches the original.
   Download again and confirm replacement, or enter a different path. Saving
   never launches an application.
 * **Open** asks the client desktop to handle the verified file (`gio open` on
-  Linux, `/usr/bin/open` on macOS). For passive types it opens a local snapshot
-  in place. For an SSH session it first verifies and caches the file under
+  Linux, `/usr/bin/open` on macOS). A verified, non-executable local snapshot
+  can be opened in place. For SSH, the client verifies and caches the file under
   `$XDG_CACHE_HOME/bkpr/attachments` (default: `~/.cache/bkpr/attachments`).
   The cache is private, limited to 32 files and 2 GiB. Recently opened files
   are protected for at least five minutes; older files may be removed under
   pressure. Use Download if the viewer needs a lasting pathname. A successful
   Open reports **dispatch**, not that a viewer displayed the file.
 
-Open is offered for recognized raster images, PDFs, plain `.txt`/`.log` files
-and UTF-8 Markdown (`.md` or `.markdown`, up to 8 MiB). Markdown with active
-links or raw HTML is not dispatched. Supported text source, including Python,
-opens as a verified non-executable `.txt` copy, never through an interpreter.
-Download keeps the original filename and exact bytes. Binaries, desktop launchers
-and unrecognized types are Download-only. A mismatch between the name, media type
-and actual file can still prevent Open. A toast reports the result; a missing
-desktop session or handler does not prevent Download.
+Open uses the desktop's registered application, including for unfamiliar and
+extensionless files. Bkpr does not run the attachment as a command or determine
+its Open eligibility from its name, MIME type or contents. Python files are
+handed to the desktop text editor as non-executable `.txt` copies, not to an
+interpreter. Download retains the original name and bytes. If the desktop has
+no handler, Open reports the failure and Download remains available.
 
 In a writable channel, type `/role coordinator @`, select an agent from the
 workspace candidate picker, then press Enter again to grant or replace
@@ -2280,8 +2279,8 @@ write into a daemon-managed artifact directory, even with consent. Remote Open
 uses a private cache (32 files, 2 GiB) and protects each verified path for five
 minutes after a successful Open. At capacity it
 rejects new opens rather than evict a protected path; use Download for a
-persistent copy. Executable and download-only attachments cannot be opened
-through this API.
+persistent copy. An explicit Open checks the same current channel read access
+as Download. The stored preview opt-out does not change that authority.
 
 Use `InviteUser` to add one current agent to an ordinary explicit channel. Pass
 the channel's exact ID and the exact binding from the owning workspace's

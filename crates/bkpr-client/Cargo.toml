@@ -13,7 +13,6 @@ mime_guess = { version = "2.0.5", default-features = false }
 time.workspace = true
 bkpr-protocol = { path = "../bkpr-protocol" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
-pulldown-cmark = { version = "=0.13.6", default-features = false }
 termwiz = { version = "=0.23.3", default-features = false }
 libc = "0.2"
 signal-hook = "0.3"

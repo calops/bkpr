@@ -376,15 +376,13 @@ impl ChannelEngine {
         self.with_file_store(access.cancelled, |store| {
             let r = &permit.reservation;
             ensure!(store.file_sender(access, &r.channel)? == actor, "transfer sender changed");
-            let download_only = spec.download_only
-                || published.download_only(&spec.display_name, &spec.mime_type);
             let file = AttachmentFile {
                 session_id: store.session_id.clone(),
                 host_path: published.path().to_owned(),
                 display_name: spec.display_name,
                 mime_type: spec.mime_type,
                 sha256: expected_sha256.to_owned(),
-                download_only,
+                download_only: spec.download_only,
             };
             file.validate()?;
             let attachment = AttachmentDescriptor {

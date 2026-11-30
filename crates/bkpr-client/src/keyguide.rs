@@ -57,8 +57,6 @@ pub enum Context {
     ChatAttachment {
         /// Name of the action Enter will activate.
         action: &'static str,
-        /// Why only Download is available, when the descriptor rules out Open.
-        restriction: Option<&'static str>,
     },
 }
 
@@ -443,7 +441,7 @@ impl Action {
                 ChatAction::FocusAttachment => "focus posted files",
                 ChatAction::ChannelChooser => "choose channel",
                 ChatAction::Choose => match context {
-                    Context::ChatAttachment { action, .. } => action,
+                    Context::ChatAttachment { action } => action,
                     Context::ChatMention => "select agent mention",
                     Context::ChatSlash => "complete command",
                     Context::ChatDropdown => "select agent",
@@ -2135,10 +2133,6 @@ fn render_hints(
     let inner_columns = provisional.saturating_sub(overhead);
     // Reserve notice rows before laying out whole logical groups. A notice must
     // never force the caller to truncate a chord group or its explanation.
-    let notice = notice.or(match context {
-        Context::ChatAttachment { restriction, .. } => restriction,
-        _ => None,
-    });
     let notice: Vec<_> = notice
         .filter(|_| provisional >= 8)
         .map(|text| {

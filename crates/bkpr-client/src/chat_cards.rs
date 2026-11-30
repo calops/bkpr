@@ -17,12 +17,12 @@ const OPEN: tile::Action = tile::Action {
     icon: "\u{f03cc}",
     enabled: true,
 };
+static FILE_ACTIONS: std::sync::LazyLock<tile::Actions> =
+    std::sync::LazyLock::new(|| tile::Actions::new(DOWNLOAD, Some(OPEN)));
 
 pub(super) struct FileLabel {
     lines: [String; 3],
     widths: (u16, u16),
-    restriction: Option<&'static str>,
-    actions: tile::Actions,
     preview: bool,
     clipped: Cell<(u16, [LineEnd; 3])>,
 }
@@ -30,7 +30,7 @@ pub(super) struct FileLabel {
 impl FileLabel {
     pub(super) fn new(attachment: &AttachmentDescriptor) -> Self {
         let file = attachment.file.as_ref();
-        let (name, mime, restriction) = file.map_or_else(
+        let (name, mime) = file.map_or_else(
             || {
                 (
                     attachment
@@ -39,17 +39,9 @@ impl FileLabel {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("image.png"),
                     "image/png",
-                    (attachment.media_type != AttachmentMediaType::Png)
-                        .then_some("Download only: unknown format"),
                 )
             },
-            |file| {
-                (
-                    file.display_name.as_str(),
-                    file.mime_type.as_str(),
-                    attachment_desktop::open_restriction(file, attachment.byte_len),
-                )
-            },
+            |file| (file.display_name.as_str(), file.mime_type.as_str()),
         );
         let icon = file_icon(name, mime);
         let mut header = String::with_capacity(icon.len() + 1 + name.len());
@@ -63,21 +55,12 @@ impl FileLabel {
         ];
         let columns = lines.iter().map(|line| text_width(line)).max().unwrap_or(0);
         let columns = u16::try_from(columns).unwrap_or(u16::MAX);
-        let actions = tile::Actions::new(
-            DOWNLOAD,
-            Some(tile::Action {
-                enabled: restriction.is_none(),
-                ..OPEN
-            }),
-        );
         let preview = attachment.may_have_thumbnail();
-        let minimum = actions.width();
+        let minimum = FILE_ACTIONS.width();
         let width = |columns: u16| tile::Dimensions::card(columns.max(minimum), preview).width;
         Self {
             lines,
             widths: (width(columns.min(24)), width(columns)),
-            restriction,
-            actions,
             preview,
             clipped: Cell::default(),
         }
@@ -228,7 +211,6 @@ pub(in crate::app::chat) struct CardKey {
 pub(super) struct PaintedCard {
     key: CardKey,
     layout: tile::Layout,
-    restriction: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -347,7 +329,7 @@ pub(super) fn paint_content(
     graphics: bool,
 ) {
     let area = paint.history;
-    let Some(layout) = tile::Layout::new(dim, (x, y), area, label.actions, label.preview) else {
+    let Some(layout) = tile::Layout::new(dim, (x, y), area, *FILE_ACTIONS, label.preview) else {
         return;
     };
     let focused = paint
@@ -383,11 +365,7 @@ pub(super) fn paint_content(
             }
         }
     }
-    paint.cards.visible.push(PaintedCard {
-        key,
-        layout,
-        restriction: label.restriction,
-    });
+    paint.cards.visible.push(PaintedCard { key, layout });
     label.paint(paint, layout, revealed, theme);
 }
 
@@ -401,16 +379,11 @@ impl Chat {
         }
     }
 
-    pub(in crate::app::chat) fn focused_file_action(
-        &self,
-    ) -> Option<(&'static str, Option<&'static str>)> {
+    pub(in crate::app::chat) fn focused_file_action(&self) -> Option<&'static str> {
         let (key, index) = self.paint.cards.focus?;
         let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
         card.layout.action(index)?;
-        Some((
-            if index == 0 { DOWNLOAD.name } else { OPEN.name },
-            card.restriction,
-        ))
+        Some(if index == 0 { DOWNLOAD.name } else { OPEN.name })
     }
 
     pub(in crate::app::chat) fn files_visible(&self) -> bool {
@@ -677,7 +650,10 @@ mod tests {
     #[test]
     fn keyboard_traversal_preserves_card_identity_in_a_shared_row() {
         let mut fixture = Fixture::new(64);
-        let file = attachment("report.pdf", "/private/snapshot");
+        let mut file = attachment("README", "/private/snapshot");
+        let metadata = file.file.as_mut().unwrap();
+        metadata.mime_type = "application/octet-stream".into();
+        metadata.download_only = true;
         let label = FileLabel::new(&file);
         let other = CardKey { slot: 1, ..KEY };
         let draw = |f: &mut Fixture| {

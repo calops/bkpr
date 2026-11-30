@@ -611,27 +611,33 @@ fn verify_interruption_and_digest(
         })?;
         let cache = scratch.join("cache");
         let first = report.timed("open_cache_digest_fixture", || {
-            client.open_path(channel, &small.id, &cache, &cancel)
+            client.open_path(channel, &small, Some(&cache), &cancel)
         })?;
+        let first_path = first.path()?;
         ensure!(
-            first.starts_with(&cache),
+            first_path.starts_with(&cache),
             "digest fixture Open escaped its cache"
         );
         OpenOptions::new()
             .write(true)
-            .open(&first)?
+            .open(first_path)?
             .write_all(&[1])?;
-        let (len, wrong) = hash_file(&first)?;
+        let (len, wrong) = hash_file(first_path)?;
         let (_, expected) = hash_file(&path)?;
         ensure!(
             len == LENGTH && wrong != expected,
             "expected a same-length cache digest mismatch"
         );
-        let repaired = report.timed("open_repair_cache_digest", || {
-            client.open_path(channel, &small.id, &cache, &cancel)
-        })?;
         ensure!(
-            repaired == first && hash_file(&repaired)? == (LENGTH, expected),
+            first.path().is_err(),
+            "Open accepted a changed verified path"
+        );
+        let repaired = report.timed("open_repair_cache_digest", || {
+            client.open_path(channel, &small, Some(&cache), &cancel)
+        })?;
+        let repaired = repaired.path()?;
+        ensure!(
+            repaired == first_path && hash_file(repaired)? == (LENGTH, expected),
             "Open reused a corrupt digest or failed to refresh its private cache"
         );
         report
@@ -806,9 +812,10 @@ fn verify_open(
     } else {
         false
     };
-    let opened = report.timed("open", || {
-        client.open_path(channel, &attachment.id, cache, cancel)
+    let target = report.timed("open", || {
+        client.open_path(channel, attachment, Some(cache), cancel)
     })?;
+    let opened = target.path()?;
     if !remote {
         ensure!(
             opened == file.host_path && opened.is_file(),
@@ -833,7 +840,7 @@ fn verify_open(
         Err(error) if error.kind() == io::ErrorKind::NotFound && !poisoned => None,
         Err(error) => return Err(error).context("stat of remote host path on the client"),
     };
-    let cache_inode = inode(&opened)?;
+    let cache_inode = inode(opened)?;
     report.checks.insert(
         "cache_allocated_bytes",
         json!(opened.metadata()?.blocks() * 512),
@@ -844,16 +851,17 @@ fn verify_open(
             && client_host_inode != Some(cache_inode),
         "remote Open did not materialize a distinct client cache file"
     );
-    let (len, digest) = report.timed("hash_open_cache", || hash_file(&opened))?;
+    let (len, digest) = report.timed("hash_open_cache", || hash_file(opened))?;
     ensure!(
         len == u64::from(attachment.byte_len) && digest == file.sha256,
         "remote Open cache changed fixture content"
     );
     let reopened = report.timed("open_cached", || {
-        client.open_path(channel, &attachment.id, cache, cancel)
+        client.open_path(channel, attachment, Some(cache), cancel)
     })?;
+    let reopened = reopened.path()?;
     ensure!(
-        reopened == opened && inode(&reopened)? == cache_inode,
+        reopened == opened && inode(reopened)? == cache_inode,
         "remote second Open did not reuse the cache file"
     );
     report

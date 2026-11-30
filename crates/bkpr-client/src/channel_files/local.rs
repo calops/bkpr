@@ -25,11 +25,7 @@ const CACHE_INCOMING: &CStr = c".incoming";
 const PAYLOAD: &CStr = c"payload";
 const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 const SHA256_HEX_LEN: usize = 64;
-// Handler hints are separate from the caller's content checks before launching a viewer.
-const CACHE_EXTENSIONS: &[&str] = &[
-    "bmp", "flac", "gif", "jpeg", "jpg", "log", "markdown", "md", "mov", "mp3", "mp4", "pdf",
-    "png", "tif", "tiff", "txt", "wav", "webm", "webp",
-];
+const CACHE_NAME_BYTES: usize = 255;
 
 /// Metadata captured at file selection, used to reject a changed source at Send.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +70,7 @@ impl SourceStamp {
 }
 
 /// A regular attachment source with an admitted identity, size and change timestamps.
+#[derive(Debug)]
 pub struct Source {
     pub(super) file: File,
     path: Option<PathBuf>,
@@ -133,9 +130,22 @@ impl Source {
         })
     }
 
-    /// Reports whether the admitted source had any execute bit set.
-    pub(super) fn executable(&self) -> bool {
-        self.stamp.mode & 0o111 != 0
+    pub(super) fn reusable_for_open(&self, display_name: &str) -> Result<bool> {
+        let metadata = self.file.metadata()?;
+        let actual = self.path.as_deref().and_then(open_extension);
+        let expected = open_extension(Path::new(display_name));
+        Ok(private_regular_file(&metadata)
+            && self.stamp.mode & 0o222 == 0
+            && match (actual, expected) {
+                (Some(actual), Some(expected)) => actual.eq_ignore_ascii_case(expected),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+
+    pub(super) fn verified_path(&self) -> Result<&Path> {
+        self.verify()?;
+        self.path.as_deref().context("attachment has no Open path")
     }
 
     /// Rejects descriptor changes and, for a selected path, a changed or replaced entry.
@@ -190,27 +200,6 @@ impl Source {
     }
 }
 
-/// Opens and verifies an already authorized same-host original before it can be opened locally.
-pub(super) fn verified_source(
-    path: &Path,
-    length: u64,
-    digest: [u8; 32],
-    cancel: &TransferCancellation<'_>,
-) -> Result<Source> {
-    check_cancel(cancel)?;
-    check_length(length)?;
-    let mut source = Source::open(path)?;
-    ensure!(
-        source.len() == length
-            && copy_and_hash(&mut source.file, length, io::sink(), cancel)? == digest,
-        "attachment length or digest mismatch"
-    );
-    source.file.rewind()?;
-    source.verify()?;
-    check_cancel(cancel)?;
-    Ok(source)
-}
-
 /// Holds the managed directory's identity even if its pathname changes.
 pub(super) struct ProtectedDirectory(File);
 
@@ -255,7 +244,7 @@ pub(super) fn download(
     } else {
         Publish::NoClobber
     };
-    store(&directory, &name, policy, length, digest, cancel, receive)
+    store(&directory, &name, policy, length, digest, cancel, receive).map(|stored| stored.path)
 }
 
 fn open_download_destination(destination: &Path) -> Result<(Directory, CString)> {
@@ -284,26 +273,21 @@ fn open_download_destination(destination: &Path) -> Result<(Directory, CString)>
     Ok((directory, name))
 }
 
-pub(super) enum CacheContent<'a> {
-    Attachment(&'a str),
-    SourceText,
-}
-
 /// Return a verified, non-executable cache copy for a currently authorized Open.
-/// A source-text entry is validated before publication or reuse and always ends in `.txt`.
+/// The caller supplies the handler pathname hint separately from the contents.
 /// On a miss `receive` returns the digest of the bytes it wrote.
 pub(super) fn cache_verified(
     cache_root: &Path,
-    content: CacheContent<'_>,
+    display_name: &str,
     length: u64,
     digest: [u8; 32],
     cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
-) -> Result<PathBuf> {
+) -> Result<Source> {
     cache_verified_with_budget(
         cache_root,
         CACHE_BUDGET,
-        content,
+        display_name,
         length,
         digest,
         cancel,
@@ -444,6 +428,12 @@ enum Publish {
     Cache,
 }
 
+struct Stored {
+    path: PathBuf,
+    file: File,
+    stamp: SourceStamp,
+}
+
 fn store(
     directory: &Directory,
     name: &CStr,
@@ -452,7 +442,7 @@ fn store(
     digest: [u8; 32],
     cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
-) -> Result<PathBuf> {
+) -> Result<Stored> {
     check_cancel(cancel)?;
     directory.verify()?;
     let path = directory.path.join(OsStr::from_bytes(name.to_bytes()));
@@ -491,8 +481,9 @@ fn store(
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         0,
     )?;
+    let stamp = SourceStamp::from_metadata(&metadata)?;
     ensure!(
-        SourceStamp::from_metadata(&staged.metadata()?)? == SourceStamp::from_metadata(&metadata)?,
+        SourceStamp::from_metadata(&staged.metadata()?)? == stamp,
         "attachment temporary file changed before publication"
     );
     if !matches!(policy, Publish::Cache) {
@@ -503,7 +494,11 @@ fn store(
     stage
         .publish(name, overwrite)
         .context("publish verified attachment")?;
-    Ok(path)
+    Ok(Stored {
+        path,
+        file: staged,
+        stamp,
+    })
 }
 
 fn check_no_clobber(directory: &File, name: &CStr) -> Result<()> {
@@ -785,7 +780,11 @@ fn cache_entries(directory: &Directory, max_entries: usize) -> Result<Vec<CacheE
                     .as_bytes()
                     .iter()
                     .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                && extension.is_none_or(|extension| CACHE_EXTENSIONS.contains(&extension)),
+                && extension.is_none_or(|extension| {
+                    !extension.is_empty()
+                        && !extension.contains(['.', '\\'])
+                        && !extension.chars().any(char::is_control)
+                }),
             "unexpected attachment cache entry"
         );
         ensure!(
@@ -839,99 +838,21 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
     Ok(())
 }
 
-fn validate_source_text(
-    file: &mut File,
-    mut remaining: u64,
-    cancel: &TransferCancellation<'_>,
-) -> Result<()> {
-    const UNSAFE: &str = "This attachment is not safe source text; use Download instead";
-    ensure!(remaining <= super::MAX_SOURCE_TEXT_BYTES, "{UNSAFE}");
-    file.rewind()?;
-    let mut buffer = [0; 8192];
-    let mut tail = 0;
-    let mut leading = true;
-    let mut comment = false;
-    let mut prefix = [0; 32];
-    let mut used = 0;
-    let safe_prefix = |prefix: &[u8]| {
-        !prefix.starts_with(b"<")
-            && !prefix.starts_with(b"MZ")
-            && !prefix.starts_with(b"%!")
-            && [
-                b"{\\rtf".as_slice(),
-                b"[Desktop Entry]",
-                b"[KDE Desktop Entry]",
-                b"[InternetShortcut]",
-            ]
-            .into_iter()
-            .all(|kind| {
-                !prefix
-                    .get(..kind.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(kind))
-            })
-    };
-    while remaining > 0 {
-        check_cancel(cancel)?;
-        let count = remaining.min((buffer.len() - tail) as u64) as usize;
-        file.read_exact(&mut buffer[tail..tail + count])
-            .context(UNSAFE)?;
-        remaining -= count as u64;
-        let input = &buffer[..tail + count];
-        let text = match std::str::from_utf8(input) {
-            Ok(text) => text,
-            Err(error) if error.error_len().is_none() && remaining > 0 => {
-                std::str::from_utf8(&input[..error.valid_up_to()]).context(UNSAFE)?
-            }
-            Err(error) => return Err(error).context(UNSAFE),
-        };
-        for ch in text.chars() {
-            ensure!(
-                !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'),
-                "{UNSAFE}"
-            );
-            if !leading {
-                continue;
-            }
-            if matches!(ch, '\r' | '\n') {
-                if used != 0 {
-                    ensure!(safe_prefix(&prefix[..used]), "{UNSAFE}");
-                    leading = false;
-                }
-                comment = false;
-            } else if !comment {
-                if used == 0 && (ch.is_whitespace() || ch == '\u{feff}') {
-                    continue;
-                }
-                if used == 0 && matches!(ch, '#' | ';') {
-                    comment = true;
-                    continue;
-                }
-                prefix[used] = if ch.is_ascii() { ch as u8 } else { 0x80 };
-                used += 1;
-                if used == prefix.len() {
-                    ensure!(safe_prefix(&prefix), "{UNSAFE}");
-                    leading = false;
-                }
-            }
-        }
-        let valid = text.len();
-        let total = input.len();
-        tail = total - valid;
-        buffer.copy_within(valid..total, 0);
-    }
-    ensure!(!leading || safe_prefix(&prefix[..used]), "{UNSAFE}");
-    Ok(())
+fn open_extension(path: &Path) -> Option<&str> {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .filter(|ext| !ext.is_empty())
 }
 
 fn cache_verified_with_budget(
     root: &Path,
     budget: CacheBudget,
-    content: CacheContent<'_>,
+    display_name: &str,
     length: u64,
     digest: [u8; 32],
     cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
-) -> Result<PathBuf> {
+) -> Result<Source> {
     check_length(length)?;
     check_cancel(cancel)?;
     ensure!(
@@ -947,7 +868,7 @@ fn cache_verified_with_budget(
     directory.verify()?;
     remove_abandoned_stage(&directory)?;
     let mut entries = cache_entries(&directory, budget.entries)?;
-    let mut leaf = [0; SHA256_HEX_LEN + 1 + 16 + 1];
+    let mut leaf = [0; CACHE_NAME_BYTES + 1];
     for (byte, digits) in digest
         .iter()
         .zip(leaf[..SHA256_HEX_LEN].chunks_exact_mut(2))
@@ -957,19 +878,15 @@ fn cache_verified_with_budget(
         digits[1] = HEX[usize::from(byte & 0xf)];
     }
     let mut end = SHA256_HEX_LEN;
-    let display_name = match content {
-        CacheContent::Attachment(name) => name,
-        CacheContent::SourceText => "source.txt",
-    };
-    if let Some(extension) = Path::new(display_name).extension().and_then(OsStr::to_str)
-        && let Some(safe) = CACHE_EXTENSIONS
-            .iter()
-            .find(|safe| extension.eq_ignore_ascii_case(safe))
+    if let Some(extension) = open_extension(Path::new(display_name))
+        && extension.len() < CACHE_NAME_BYTES - end
     {
         leaf[end] = b'.';
         end += 1;
-        leaf[end..end + safe.len()].copy_from_slice(safe.as_bytes());
-        end += safe.len();
+        let suffix = &mut leaf[end..end + extension.len()];
+        suffix.copy_from_slice(extension.as_bytes());
+        suffix.make_ascii_lowercase();
+        end += suffix.len();
     }
     let name = CStr::from_bytes_with_nul(&leaf[..=end]).expect("ASCII cache filename");
     let path = directory.path.join(OsStr::from_bytes(name.to_bytes()));
@@ -981,18 +898,13 @@ fn cache_verified_with_budget(
                 private_regular_file(&source.file.metadata()?),
                 "unsafe attachment cache entry"
             );
-            let matches = copy_and_hash(&mut source.file, length, io::sink(), cancel)? == digest;
-            source.verify()?;
-            directory.verify()?;
-            if matches {
-                if matches!(content, CacheContent::SourceText) {
-                    validate_source_text(&mut source.file, length, cancel)?;
-                    source.verify()?;
-                }
+            source.file.set_modified(SystemTime::now())?;
+            source.stamp = SourceStamp::from_metadata(&source.file.metadata()?)?;
+            if source.copy_to(&mut io::sink(), cancel)? == digest {
+                directory.verify()?;
                 make_room(&mut entries, budget, length)?;
-                source.file.set_modified(SystemTime::now())?;
                 check_cancel(cancel)?;
-                return Ok(path);
+                return Ok(source);
             }
         }
         true
@@ -1003,22 +915,35 @@ fn cache_verified_with_budget(
     if replace_corrupt {
         fs::remove_file(&path).context("discard corrupted attachment cache entry")?;
     }
-    store(
+    let stored = store(
         &directory,
         name,
         Publish::Cache,
         length,
         digest,
         cancel,
-        |file| {
-            let actual = receive(file)?;
-            if matches!(content, CacheContent::SourceText) {
-                validate_source_text(file, length, cancel)?;
-            }
-            file.set_modified(SystemTime::now())?;
-            Ok(actual)
-        },
-    )
+        receive,
+    )?;
+    // Publishing and removing the staging link changes ctime. Keep the read
+    // descriptor from the verified stage, then check the new pathname against it.
+    let metadata = stored.file.metadata()?;
+    let stamp = SourceStamp::from_metadata(&metadata)?;
+    ensure!(
+        private_regular_file(&metadata)
+            && stamp.identity == stored.stamp.identity
+            && stamp.modified == stored.stamp.modified
+            && stamp.mode == stored.stamp.mode
+            && stamp.length == stored.stamp.length,
+        "attachment cache entry changed during publication"
+    );
+    let source = Source {
+        file: stored.file,
+        path: Some(stored.path),
+        stamp,
+    };
+    source.verify()?;
+    check_cancel(cancel)?;
+    Ok(source)
 }
 
 fn remove_abandoned_stage(directory: &Directory) -> Result<()> {
@@ -1140,28 +1065,13 @@ mod tests {
         let copied = source.copy_to(&mut output, &cancel).unwrap();
         assert_eq!(output, b"clipboard");
         assert_eq!(copied, digest(b"clipboard"));
-        assert!(!source.executable());
         source.file.set_len(0).unwrap();
         assert!(source.verify().is_err());
     }
 
-    #[test]
-    fn local_open_validates_digest_and_length() {
-        let (_temp, root) = scratch();
-        let path = root.join("source");
-        fs::write(&path, b"test").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let token = CancellationToken::new();
-        let cancel = TransferCancellation::new(&token);
-        let source = verified_source(&path, 4, digest(b"test"), &cancel).unwrap();
-        assert!(source.executable());
-        assert!(verified_source(&path, 3, digest(b"test"), &cancel).is_err());
-        assert!(verified_source(&path, 4, digest(b"oops"), &cancel).is_err());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
-    fn local_open_and_copy_reject_bytes_beyond_the_reported_size() {
+    fn copying_rejects_bytes_beyond_the_reported_size() {
         // procfs reports zero length for this regular file even though a read returns bytes.
         let path = Path::new("/proc/self/status");
         let token = CancellationToken::new();
@@ -1175,7 +1085,6 @@ mod tests {
                 .to_string(),
             "attachment source contains more bytes than declared"
         );
-        assert!(verified_source(path, 0, digest(b""), &cancel).is_err());
     }
 
     #[test]
@@ -1488,14 +1397,9 @@ mod tests {
         cancel: &TransferCancellation<'_>,
         receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
     ) -> Result<PathBuf> {
-        cache_verified(
-            root,
-            CacheContent::Attachment(name),
-            length,
-            digest,
-            cancel,
-            receive,
-        )
+        cache_verified(root, name, length, digest, cancel, receive)?
+            .verified_path()
+            .map(Path::to_path_buf)
     }
 
     #[test]
@@ -1526,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_keeps_only_normalized_handler_extensions() {
+    fn cache_preserves_handler_suffixes_and_keeps_extensionless_paths_bare() {
         let (_temp, root) = scratch();
         let cache = root.join("cache");
         let token = CancellationToken::new();
@@ -1538,103 +1442,24 @@ mod tests {
             })
             .unwrap()
         };
-        let passive = open("photo.JPEG");
-        assert_eq!(passive.extension(), Some(OsStr::new("jpeg")));
-        assert_eq!(passive.file_stem().unwrap().len(), SHA256_HEX_LEN);
+        let photo = open("photo.JPEG");
+        assert_eq!(photo.extension(), Some(OsStr::new("jpeg")));
+        assert_eq!(photo.file_stem().unwrap().len(), SHA256_HEX_LEN);
         let bare = open("no-extension");
         assert!(bare.extension().is_none());
-        assert_eq!(bare.file_name(), passive.file_stem());
-        for name in [
-            "script.COMMAND",
-            "page.HTML",
-            "drawing.SVG",
-            "launch.desktop",
+        assert_eq!(bare.file_name(), photo.file_stem());
+        for (name, suffix) in [
+            ("script.COMMAND", "command"),
+            ("page.HTML", "html"),
+            ("drawing.SVG", "svg"),
+            ("launch.desktop", "desktop"),
+            ("data.custom-type", "custom-type"),
+            ("data.形式", "形式"),
         ] {
-            assert_eq!(open(name), bare);
+            let path = open(name);
+            assert_eq!(path.extension(), Some(OsStr::new(suffix)));
+            assert_eq!(fs::read(path).unwrap(), b"test");
         }
-        assert_eq!(open("document.PDF").extension(), Some(OsStr::new("pdf")));
-        assert_eq!(open("run.LOG").extension(), Some(OsStr::new("log")));
-    }
-
-    #[test]
-    fn markdown_cache_publishes_and_reuses_verified_handler_paths() {
-        let (_temp, root) = scratch();
-        let cache = root.join("cache");
-        let token = CancellationToken::new();
-        let cancel = TransferCancellation::new(&token);
-        let bytes = b"# Meeting notes\n";
-        let expected = digest(bytes);
-        let length = bytes.len() as u64;
-        for (name, suffix) in [("Meeting Notes.MD", "md"), ("Plan.Markdown", "markdown")] {
-            let leaf = format!("{:x}.{suffix}", Sha256::digest(bytes));
-            assert!(
-                cached_open(&cache, name, length, expected, &cancel, |output| {
-                    write_bytes(output, b"# Other content\n")
-                })
-                .is_err()
-            );
-            assert!(!cache.join(&leaf).exists());
-            let entry = cached_open(&cache, name, length, expected, &cancel, |output| {
-                write_bytes(output, bytes)
-            })
-            .unwrap();
-            assert_eq!(entry.parent(), Some(cache.as_path()));
-            assert_eq!(entry.file_name(), Some(OsStr::new(&leaf)));
-            assert_eq!(fs::read(&entry).unwrap(), bytes);
-            let reused = cached_open(&cache, name, length, expected, &cancel, |_| {
-                panic!("a verified Markdown cache hit must not invoke the receiver")
-            })
-            .unwrap();
-            assert_eq!(entry, reused);
-        }
-    }
-
-    #[test]
-    fn source_open_publishes_only_verified_non_executable_txt() {
-        let (_temp, root) = scratch();
-        let cache = root.join("cache");
-        let token = CancellationToken::new();
-        let cancel = TransferCancellation::new(&token);
-        let mut script = b"#!/usr/bin/env python3\n# ".to_vec();
-        script.resize(8191, b' ');
-        script.extend_from_slice("夜\nprint('source, not execution')\n".as_bytes());
-        let publish = |bytes: &[u8]| {
-            cache_verified(
-                &cache,
-                CacheContent::SourceText,
-                bytes.len() as u64,
-                digest(bytes),
-                &cancel,
-                |file| write_bytes(file, bytes),
-            )
-        };
-        let path = publish(&script).unwrap();
-        assert_eq!(
-            path,
-            cache.join(format!("{:x}.txt", Sha256::digest(&script)))
-        );
-        assert_eq!(fs::read(&path).unwrap(), script);
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7177, 0);
-        let reused = cache_verified(
-            &cache,
-            CacheContent::SourceText,
-            script.len() as u64,
-            digest(&script),
-            &cancel,
-            |_| panic!("a verified source cache hit must not fetch again"),
-        )
-        .unwrap();
-        assert_eq!(reused, path);
-
-        script.push(0xc3);
-        assert!(publish(&script).is_err());
-        assert!(publish(b"\x7fELF").is_err());
-        assert!(publish(b"<!DOCTYPE html>\n<script>example()</script>").is_err());
-        let mut launcher = b"#!/usr/bin/env python3\n# ".to_vec();
-        launcher.resize(8193, b' ');
-        launcher.extend_from_slice(b"\n; launcher comment\n[Desktop Entry]\nType=Application\n");
-        assert!(publish(&launcher).is_err());
-        assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
     }
 
     #[test]
@@ -1649,15 +1474,8 @@ mod tests {
         };
         let expected = digest(b"a");
         let open = |name, receive: fn(&mut File) -> Result<[u8; 32]>| {
-            cache_verified_with_budget(
-                &cache,
-                budget,
-                CacheContent::Attachment(name),
-                1,
-                expected,
-                &cancel,
-                receive,
-            )
+            cache_verified_with_budget(&cache, budget, name, 1, expected, &cancel, receive)
+                .and_then(|source| source.verified_path().map(Path::to_path_buf))
         };
         let write = |output: &mut File| write_bytes(output, b"a");
         let abandon = |_: &mut File| -> Result<[u8; 32]> {
@@ -1672,7 +1490,7 @@ mod tests {
             );
         };
         let first = open("image.PNG", write).unwrap();
-        // Do not open a reader before the competing miss; this is a path-only handoff.
+        // The desktop handler may wait before reopening the verified pathname.
         refuses_other();
         assert_eq!(fs::read(&first).unwrap(), b"a");
 
@@ -1740,12 +1558,13 @@ mod tests {
             cache_verified_with_budget(
                 &cache,
                 budget,
-                CacheContent::Attachment("content"),
+                "content",
                 bytes.len() as u64,
                 digest(bytes),
                 &cancel,
                 |output| write_bytes(output, bytes),
             )
+            .and_then(|source| source.verified_path().map(Path::to_path_buf))
         };
         let first = add(b"aa").unwrap();
         assert!(add(b"bb").unwrap_err().to_string().contains("use Download"));

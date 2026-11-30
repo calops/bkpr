@@ -20,7 +20,6 @@ use uuid::Uuid;
 
 const DIRECTORY: &str = "channel-artifacts";
 const STAGING_PREFIX: &str = ".pending-";
-const CONTENT_PREFIX_BYTES: usize = 256;
 const MAX_EXTENSION_BYTES: usize = 16;
 const LEAF_BUFFER_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1 + MAX_EXTENSION_BYTES + 1;
 /// Minimum available headroom used by the attachment admission budget.
@@ -240,7 +239,6 @@ impl Artifacts {
             length,
             written: 0,
             sha256: Sha256::new(),
-            prefix: [0; CONTENT_PREFIX_BYTES],
         })
     }
 
@@ -545,7 +543,6 @@ pub(super) struct ArtifactWriter {
     length: u64,
     written: u64,
     sha256: Sha256,
-    prefix: [u8; CONTENT_PREFIX_BYTES],
 }
 
 impl ArtifactWriter {
@@ -593,11 +590,9 @@ impl ArtifactWriter {
             .persist_noclobber(&self.path)
             .map_err(|error| error.error)
             .context("publish channel artifact")?;
-        let prefix = &self.prefix[..self.written.min(CONTENT_PREFIX_BYTES as u64) as usize];
         let mut published = PublishedArtifact {
             directory: self.directory,
             path: self.path,
-            content: executable_content(prefix),
             stamp: [0; 40],
             rollback: true,
         };
@@ -655,11 +650,6 @@ impl Write for ArtifactWriter {
         let count = self.record_result(result)?;
         self.reservation.record_write(count as u64);
         self.sha256.update(&bytes[..count]);
-        if self.written < CONTENT_PREFIX_BYTES as u64 {
-            let start = self.written as usize;
-            let end = CONTENT_PREFIX_BYTES.min(start + count);
-            self.prefix[start..end].copy_from_slice(&bytes[..end - start]);
-        }
         self.written += count as u64;
         Ok(count)
     }
@@ -674,7 +664,6 @@ impl Write for ArtifactWriter {
 pub(super) struct PublishedArtifact {
     directory: Arc<Directory>,
     path: PathBuf,
-    content: ExecutableContent,
     stamp: [u8; 40],
     rollback: bool,
 }
@@ -690,29 +679,6 @@ impl PublishedArtifact {
         &self.stamp
     }
 
-    /// Flags executable or launcher artifacts, except source labels that can be copied as text.
-    pub(super) fn download_only(&self, display_name: &str, mime_type: &str) -> bool {
-        if matches!(self.content, ExecutableContent::Restricted) {
-            return true;
-        }
-        if bkpr_protocol::channels::is_source_text_label(display_name, mime_type) {
-            return false;
-        }
-        if matches!(self.content, ExecutableContent::Script)
-            || display_extension(display_name).is_some_and(|extension| {
-                EXECUTABLE_EXTENSIONS
-                    .iter()
-                    .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-            })
-        {
-            return true;
-        }
-        let mime = mime_type.split(';').next().unwrap_or_default().trim_ascii();
-        EXECUTABLE_MIME_TYPES
-            .iter()
-            .any(|candidate| mime.eq_ignore_ascii_case(candidate))
-    }
-
     /// Hands rollback to the durable intent before a potentially ambiguous SQLite commit.
     pub(super) fn retain(&mut self) {
         self.rollback = false;
@@ -724,130 +690,6 @@ impl Drop for PublishedArtifact {
         if self.rollback && self.directory.unlink(&self.path).is_ok() {
             let _ = self.directory.sync();
         }
-    }
-}
-
-const EXECUTABLE_EXTENSIONS: &[&str] = &[
-    "app",
-    "appimage",
-    "applescript",
-    "bat",
-    "bin",
-    "class",
-    "cmd",
-    "com",
-    "command",
-    "deb",
-    "desktop",
-    "dll",
-    "dmg",
-    "dylib",
-    "elf",
-    "exe",
-    "hta",
-    "inetloc",
-    "jar",
-    "js",
-    "jse",
-    "lnk",
-    "msi",
-    "msp",
-    "pkg",
-    "pl",
-    "ps1",
-    "psm1",
-    "py",
-    "rb",
-    "reg",
-    "rpm",
-    "run",
-    "scpt",
-    "scr",
-    "sh",
-    "so",
-    "url",
-    "vb",
-    "vbe",
-    "vbs",
-    "wasm",
-    "webloc",
-    "workflow",
-    "wsf",
-    "wsh",
-];
-
-const EXECUTABLE_MIME_TYPES: &[&str] = &[
-    "application/javascript",
-    "application/vnd.apple.installer+xml",
-    "application/vnd.microsoft.portable-executable",
-    "application/wasm",
-    "application/x-applescript",
-    "application/x-apple-diskimage",
-    "application/x-deb",
-    "application/x-desktop",
-    "application/x-dosexec",
-    "application/x-executable",
-    "application/x-jar",
-    "application/x-mach-binary",
-    "application/x-ms-shortcut",
-    "application/x-msdos-program",
-    "application/x-msdownload",
-    "application/x-msi",
-    "application/x-pie-executable",
-    "application/x-rpm",
-    "application/x-sharedlib",
-    "application/x-shellscript",
-    "text/javascript",
-    "text/x-shellscript",
-];
-
-enum ExecutableContent {
-    Ordinary,
-    Script,
-    Restricted,
-}
-
-fn executable_content(prefix: &[u8]) -> ExecutableContent {
-    if prefix.starts_with(b"MZ")
-        || matches!(
-            prefix.get(..4),
-            Some(
-                b"\x7fELF"
-                    | b"\0asm"
-                    | b"\xfe\xed\xfa\xce"
-                    | b"\xce\xfa\xed\xfe"
-                    | b"\xfe\xed\xfa\xcf"
-                    | b"\xcf\xfa\xed\xfe"
-                    | b"\xca\xfe\xba\xbe"
-                    | b"\xbe\xba\xfe\xca"
-                    | b"\xca\xfe\xba\xbf"
-                    | b"\xbf\xba\xfe\xca"
-            )
-        )
-        || prefix.starts_with(b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0F")
-    {
-        return ExecutableContent::Restricted;
-    }
-    let text = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
-    if text
-        .split(|&byte| byte == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .find(|line| !line.is_empty() && !line.starts_with(b"#") && !line.starts_with(b";"))
-        .is_some_and(|line| {
-            [
-                b"[Desktop Entry]".as_slice(),
-                b"[KDE Desktop Entry]",
-                b"[InternetShortcut]",
-            ]
-            .into_iter()
-            .any(|group| line.eq_ignore_ascii_case(group))
-        })
-    {
-        ExecutableContent::Restricted
-    } else if text.starts_with(b"#!") {
-        ExecutableContent::Script
-    } else {
-        ExecutableContent::Ordinary
     }
 }
 
@@ -1112,25 +954,5 @@ mod tests {
         symlink(&target, artifact_root.join(format!("{STAGING_PREFIX}{id}"))).unwrap();
         assert!(artifacts.remove_pending(&id).is_err());
         assert_eq!(fs::read(target).unwrap(), b"untouched");
-    }
-
-    #[test]
-    fn executable_content_or_labels_are_download_only() {
-        let root = private_root();
-        let artifacts = Artifacts::open(root.path()).unwrap();
-        let id = Uuid::new_v4().to_string();
-        for bytes in [
-            b"\x7fELF".as_slice(),
-            b"MZ executable",
-            b"\xcf\xfa\xed\xfe",
-            b"#!/bin/sh\n",
-            b"# launcher\n[Desktop Entry]\nType=Application\n",
-        ] {
-            assert!(publish(&artifacts, &id, bytes).download_only("photo.png", "image/png"));
-        }
-        let plain = publish(&artifacts, &id, b"ordinary contents");
-        assert!(plain.download_only("App.Desktop. ", "application/octet-stream"));
-        assert!(plain.download_only("report", "Application/X-Executable; charset=binary"));
-        assert!(!plain.download_only("report.txt", "text/plain"));
     }
 }

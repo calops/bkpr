@@ -214,7 +214,7 @@ fn legacy_upload_can_reclaim_expired_files_in_the_last_request_slot() -> Result<
 }
 
 #[test]
-fn resolved_text_preserves_original_suffix_and_explicit_restrictions() -> Result<()> {
+fn resolved_files_preserve_suffixes_and_only_sender_thumbnail_preferences() -> Result<()> {
     let f = Fixture::new();
     let channel = f.wide(quiet());
     let access = FileAccess {
@@ -223,56 +223,45 @@ fn resolved_text_preserves_original_suffix_and_explicit_restrictions() -> Result
         admit: &|ws| f.authority(&f.user, ws),
         cancelled: &|| false,
     };
-    let markdown = "text/markdown";
-    let python = "text/x-python";
-    let script = b"#!/usr/bin/env python3\nprint('fixture')\n".as_slice();
-    for (key, name, suffix, mime, bytes, requested_only, download_only) in [
+    let shell = b"#!/bin/sh\nexit\n".as_slice();
+    let binary = b"\x7fELF".as_slice();
+    let desktop = b"[Desktop Entry]\nType=Application\n".as_slice();
+    let python = b"#!/usr/bin/env python3\nprint('fixture')\n".as_slice();
+    for (name, suffix, mime, bytes, requested_only) in [
         (
-            "notes",
-            "Meeting Notes.MD",
+            "Notes.MD",
             "md",
-            markdown,
-            b"# Meeting notes\n".as_slice(),
-            false,
+            "text/markdown",
+            b"# Notes\n".as_slice(),
             false,
         ),
         (
-            "plan",
             "Plan.Markdown",
             "markdown",
-            markdown,
-            b"# Plan\n".as_slice(),
-            false,
+            "text/markdown",
+            b"# Plan\n",
             false,
         ),
+        ("Script.MD", "md", "text/markdown", shell, false),
+        ("Launcher.Desktop", "desktop", "text/plain", desktop, false),
+        ("Named.Exe", "exe", "text/plain", b"fixture", false),
         (
-            "script",
-            "Script.MD",
-            "md",
-            markdown,
-            b"#!/bin/sh\nexit\n".as_slice(),
+            "Metadata",
+            "",
+            "application/x-executable",
+            b"fixture",
             false,
-            true,
         ),
-        ("source", "Script.PY", "py", python, script, false, false),
-        ("restricted", "Private.py", "py", python, script, true, true),
-        (
-            "disguise",
-            "Launcher.py",
-            "py",
-            python,
-            b"[Desktop Entry]\nType=Application\n",
-            false,
-            true,
-        ),
-        ("binary", "Binary.py", "py", python, b"\x7fELF", false, true),
+        ("Binary.TXT", "txt", "text/plain", binary, false),
+        ("Script.PY", "py", "text/x-python", python, false),
+        ("Private.py", "py", "text/x-python", python, true),
     ] {
         let mut upload_spec = spec(bytes.len() as u64);
         upload_spec.display_name = name.into();
         upload_spec.mime_type = mime.into();
         upload_spec.download_only = requested_only;
         let FileUploadStart::Write(mut writer) =
-            f.engine.begin_file(&access, &channel, key, upload_spec)?
+            f.engine.begin_file(&access, &channel, name, upload_spec)?
         else {
             panic!("expected new upload");
         };
@@ -280,15 +269,20 @@ fn resolved_text_preserves_original_suffix_and_explicit_restrictions() -> Result
         let attachment =
             f.engine
                 .finish_file(&access, writer, &format!("{:x}", Sha256::digest(bytes)))?;
-        let mut message = post(key);
+        let mut message = post(name);
         message.attachments.push(attachment.id.clone());
         f.request(send(&channel, message))?;
         let (resolved, mut reader) = f.engine.open_file(&access, &channel, &attachment.id)?;
+        assert_eq!(resolved, attachment);
         let file = resolved.file.unwrap();
         assert_eq!(file.display_name, name);
-        let leaf = format!("{}.{suffix}", attachment.id.as_ref());
+        let leaf = if suffix.is_empty() {
+            attachment.id.as_ref().to_owned()
+        } else {
+            format!("{}.{suffix}", attachment.id.as_ref())
+        };
         assert_eq!(file.host_path.file_name().unwrap(), leaf.as_str());
-        assert_eq!(file.download_only, download_only);
+        assert_eq!(file.download_only, requested_only);
         assert_eq!(reader.metadata()?.mode() & 0o777, 0o400);
         let mut opened = Vec::new();
         reader.read_to_end(&mut opened)?;

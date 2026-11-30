@@ -16,16 +16,67 @@ use std::{
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_SOURCE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+/// An authorized, digest-verified file held open until the caller hands it to the desktop.
+#[derive(Debug)]
+pub struct OpenTarget {
+    source: Source,
+    plain_text: bool,
+}
+
+impl OpenTarget {
+    /// Recheck that the pathname and held descriptor still identify the verified file.
+    /// Call immediately before dispatch; an external viewer reopens the path independently.
+    pub fn path(&self) -> Result<&Path> {
+        self.source.verified_path()
+    }
+
+    /// Whether this target must use the native plain-text editor association.
+    pub(crate) fn plain_text(&self) -> bool {
+        self.plain_text
+    }
+}
 
 /// Guess an advisory MIME type from the display basename, never from file contents.
 /// Unknown extensions use `application/octet-stream`.
 pub fn mime_from_name(name: &str) -> &'static str {
-    source_text_mime(name).unwrap_or_else(|| {
+    if python_source_extension(python_extension(name)) {
+        "text/x-python"
+    } else {
         mime_guess::from_path(name)
             .first_raw()
             .unwrap_or("application/octet-stream")
-    })
+    }
+}
+
+fn python_extension(name: &str) -> &str {
+    name.trim_end_matches([' ', '.'])
+        .rsplit_once('.')
+        .map_or("", |(_, ext)| ext)
+}
+
+fn python_source_extension(ext: &str) -> bool {
+    ["py", "pyw", "pyi"]
+        .iter()
+        .any(|value| ext.eq_ignore_ascii_case(value))
+}
+
+fn is_python_label(name: &str, media_type: &str) -> bool {
+    let ext = python_extension(name);
+    python_source_extension(ext)
+        || ["pyc", "pyo", "pyz", "pyzw"]
+            .iter()
+            .any(|value| ext.eq_ignore_ascii_case(value))
+        || [
+            "text/x-python",
+            "application/x-python",
+            "text/python",
+            "application/python",
+            "application/x-python-code",
+            "application/x-python-bytecode",
+            "application/x-python-archive",
+        ]
+        .iter()
+        .any(|value| media_type.eq_ignore_ascii_case(value))
 }
 
 /// Presentation metadata to snapshot with the selected file.
@@ -130,13 +181,11 @@ impl TransferClient<'_> {
         let cancel = self.cancellation(cancel);
         source.verify()?;
         source.file.rewind()?;
-        let restrict_original = source.executable()
-            && !is_source_text_label(metadata.display_name, metadata.media_type);
         let spec = AttachmentFileSpec {
             display_name: metadata.display_name.into(),
             mime_type: metadata.media_type.into(),
             byte_len: source.len(),
-            download_only: restrict_original,
+            download_only: false,
             alt_text: metadata.alt_text.map(str::to_owned),
         };
         spec.validate()?;
@@ -192,7 +241,7 @@ impl TransferClient<'_> {
                 && file.display_name == metadata.display_name
                 && file.mime_type == metadata.media_type
                 && attachment.alt_text.as_deref() == metadata.alt_text
-                && (!source.executable() || file.download_only),
+                && !file.download_only,
             "finalized upload does not match the selected source"
         );
         Ok(attachment)
@@ -350,97 +399,65 @@ impl TransferClient<'_> {
         Ok(attachment)
     }
 
-    /// Reauthorize Open, reject download-only files, and return a verified path on this client.
-    /// Remote originals enter the private cache only on a miss. Does not launch a viewer.
-    /// Verification does not pin the path once an external viewer reopens it.
+    /// Resolve under current read authority and verify the exact selected attachment.
+    /// Reuse a suitable immutable same-host snapshot; otherwise materialize a private non-executable
+    /// cache copy. Python labels always get a `.txt` copy for plain-text dispatch.
     pub fn open_path(
         &self,
         channel: &ChannelId,
-        id: &AttachmentId,
-        cache_root: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<PathBuf> {
-        let cancel = self.cancellation(cancel);
-        let attachment = self.resolve_with(channel, id, &cancel)?;
-        let file = self.file(&attachment)?;
-        ensure!(!file.download_only, "attachment is download-only");
-        ensure!(
-            !is_source_text_label(&file.display_name, &file.mime_type),
-            "source attachments may only be opened as text"
-        );
-        let length = u64::from(attachment.byte_len);
-        let digest = decode_digest(&file.sha256)?;
-        if !self.remote() {
-            let source = local::verified_source(&file.host_path, length, digest, &cancel)?;
-            ensure!(
-                !source.executable(),
-                "local attachment is executable; download only"
-            );
-            cancel.check()?;
-            return Ok(file.host_path.clone());
-        }
-        self.cache_verified(
-            &attachment,
-            channel,
-            cache_root,
-            local::CacheContent::Attachment(&file.display_name),
-            &cancel,
-        )
-    }
-
-    /// Reauthorize source-text presentation and materialize an inert, verified `.txt` cache copy.
-    /// The original path is never returned, even for a same-host session.
-    pub(crate) fn open_source_text_path(
-        &self,
-        channel: &ChannelId,
         expected: &AttachmentDescriptor,
-        cache_root: &Path,
+        cache_root: Option<&Path>,
         cancel: &CancellationToken,
-    ) -> Result<PathBuf> {
+    ) -> Result<OpenTarget> {
         let cancel = self.cancellation(cancel);
         let attachment = self.resolve_with(channel, &expected.id, &cancel)?;
-        ensure!(&attachment == expected, "attachment changed before Open");
-        let file = self.file(&attachment)?;
         ensure!(
-            !file.download_only && is_source_text_label(&file.display_name, &file.mime_type),
-            "attachment cannot be opened as source text; use Download instead"
+            if expected.file.is_some() {
+                &attachment == expected
+            } else {
+                attachment.byte_len == expected.byte_len
+                    && attachment.media_type == expected.media_type
+            },
+            "attachment changed before Open; refresh the channel"
         );
-        ensure!(
-            u64::from(attachment.byte_len) <= MAX_SOURCE_TEXT_BYTES,
-            "attachment is too large to open as source text; use Download instead"
-        );
-        self.cache_verified(
-            &attachment,
-            channel,
-            cache_root,
-            local::CacheContent::SourceText,
-            &cancel,
-        )
-    }
-
-    fn cache_verified(
-        &self,
-        attachment: &AttachmentDescriptor,
-        channel: &ChannelId,
-        cache_root: &Path,
-        content: local::CacheContent<'_>,
-        cancel: &TransferCancellation<'_>,
-    ) -> Result<PathBuf> {
-        let file = self.file(attachment)?;
+        let file = attachment.file.as_ref().expect("resolved file metadata");
         let length = u64::from(attachment.byte_len);
         let digest = decode_digest(&file.sha256)?;
-        local::cache_verified(cache_root, content, length, digest, cancel, |out| {
-            if self.remote() {
-                self.remote_file(channel, &attachment.id, cancel, |stream, current| {
-                    ensure!(&current == attachment, "attachment changed before download");
+        let plain_text = is_python_label(&file.display_name, &file.mime_type);
+        let remote = self.remote();
+        let mut source = if remote {
+            None
+        } else {
+            let mut source = Source::open(&file.host_path)?;
+            ensure!(source.len() == length, "attachment length mismatch");
+            if !plain_text && source.reusable_for_open(&file.display_name)? {
+                ensure!(
+                    source.copy_to(&mut io::sink(), &cancel)? == digest,
+                    "attachment digest mismatch"
+                );
+                return Ok(OpenTarget { source, plain_text });
+            }
+            Some(source)
+        };
+        let cache_root = cache_root.context(
+            "Set an absolute XDG_CACHE_HOME or HOME for the desktop attachment cache, or use Download",
+        )?;
+        let name = if plain_text {
+            "source.txt"
+        } else {
+            &file.display_name
+        };
+        let source = local::cache_verified(cache_root, name, length, digest, &cancel, |out| {
+            if let Some(source) = &mut source {
+                source.copy_to(out, &cancel)
+            } else {
+                self.remote_file(channel, &attachment.id, &cancel, |stream, current| {
+                    ensure!(current == attachment, "attachment changed before download");
                     receive_file(stream, out, length)
                 })
-            } else {
-                let mut source = Source::open(&file.host_path)?;
-                ensure!(source.len() == length, "attachment length mismatch");
-                source.copy_to(out, cancel)
             }
-        })
+        })?;
+        Ok(OpenTarget { source, plain_text })
     }
 }
 
@@ -666,8 +683,31 @@ fn watch_stream<T>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn python_editor_routing_uses_filename_or_mime_not_content_eligibility() {
+        for (name, mime) in [
+            ("script.PY", "application/octet-stream"),
+            ("window.PyW", "text/plain"),
+            ("script.py. ", "application/octet-stream"),
+            ("types.pyi", "text/plain"),
+            ("module.pyc", "application/octet-stream"),
+            ("tool.pyz", "application/zip"),
+            ("entrypoint", "application/x-python-bytecode"),
+            ("entrypoint", "Text/X-Python"),
+            ("entrypoint.txt", "Application/X-Python"),
+        ] {
+            assert!(super::is_python_label(name, mime), "{name}: {mime}");
+        }
+        assert!(!super::is_python_label("script.py.pdf", "application/pdf"));
+        assert!(!super::is_python_label(
+            "source",
+            "application/x-python-unknown"
+        ));
+    }
+
     use super::*;
-    use std::io::Write;
+    use sha2::{Digest, Sha256};
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
     #[test]
     fn retiring_lease_cancels_fin_waiting_on_socket_capacity() {
@@ -771,5 +811,186 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.to_string(), "attachment length mismatch");
+    }
+
+    #[test]
+    fn open_preserves_attachment_bytes_and_verifies_the_handoff_inode() {
+        let bytes = b"\x7fELF\0<!doctype html>\xc3[Desktop Entry]";
+        for (display_name, host_leaf, mime_type, mode, suffix, plain_text, cache_copy) in [
+            (
+                "report.md",
+                "snapshot.md",
+                "text/markdown",
+                0o400,
+                Some("md"),
+                false,
+                false,
+            ),
+            (
+                "index.HTML",
+                "snapshot",
+                "text/html",
+                0o400,
+                Some("html"),
+                false,
+                true,
+            ),
+            (
+                "attachment",
+                "snapshot",
+                "application/octet-stream",
+                0o400,
+                None,
+                false,
+                false,
+            ),
+            (
+                "tool.custom",
+                "snapshot.custom",
+                "application/octet-stream",
+                0o700,
+                Some("custom"),
+                false,
+                true,
+            ),
+            (
+                "script.PY",
+                "snapshot.py",
+                "application/octet-stream",
+                0o400,
+                Some("txt"),
+                true,
+                true,
+            ),
+            (
+                "input.bin",
+                "snapshot.bin",
+                "text/x-python",
+                0o400,
+                Some("txt"),
+                true,
+                true,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let host_path = root.join(host_leaf);
+            fs::write(&host_path, bytes).unwrap();
+            fs::set_permissions(&host_path, fs::Permissions::from_mode(mode)).unwrap();
+            let file = AttachmentFile {
+                session_id: "fixture-session".into(),
+                host_path: host_path.clone(),
+                display_name: display_name.into(),
+                mime_type: mime_type.into(),
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+                download_only: true,
+            };
+            let attachment = AttachmentDescriptor {
+                id: AttachmentId("fixture-attachment".into()),
+                media_type: AttachmentMediaType::File,
+                alt_text: None,
+                byte_len: bytes.len() as u32,
+                file: Some(file),
+            };
+            let channel = ChannelId("fixture-channel".into());
+            let connect = |request| {
+                let ChannelRequest::ResolveAttachment {
+                    channel_id,
+                    attachment_id,
+                } = request
+                else {
+                    panic!("expected Open to resolve under current authority");
+                };
+                assert_eq!(channel_id, channel);
+                assert_eq!(attachment_id, attachment.id);
+                let (socket, _peer) = UnixStream::pair()?;
+                Ok((
+                    socket,
+                    Payload::Channels(ChannelResponse::AttachmentResolved {
+                        attachment: attachment.clone(),
+                    }),
+                ))
+            };
+            let client = TransferClient::Relay { connect: &connect };
+            let cancel = CancellationToken::new();
+            let cache = root.join("cache");
+            let target = client
+                .open_path(&channel, &attachment, Some(&cache), &cancel)
+                .unwrap();
+            assert_eq!(target.plain_text(), plain_text);
+            let path = target.path().unwrap();
+            assert_eq!(path.extension().and_then(|ext| ext.to_str()), suffix);
+            assert_eq!(path.starts_with(&cache), cache_copy);
+            if !cache_copy {
+                assert_eq!(path, host_path);
+            }
+            if plain_text {
+                let hash = &attachment.file.as_ref().unwrap().sha256;
+                assert_eq!(path, cache.join(format!("{hash}.txt")));
+                let downloads = root.join("downloads");
+                fs::create_dir(&downloads).unwrap();
+                let saved = downloads.join(display_name);
+                client
+                    .download(&channel, &attachment.id, &saved, false, &cancel)
+                    .unwrap();
+                assert_eq!(fs::read(saved).unwrap(), bytes);
+            }
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o7177, 0);
+
+            fs::rename(path, root.join("verified-previous-inode")).unwrap();
+            fs::write(path, bytes).unwrap();
+            assert!(target.path().is_err());
+        }
+    }
+
+    #[test]
+    fn open_rejects_a_changed_identity_or_wrong_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let host_path = directory.path().join("snapshot");
+        fs::write(&host_path, b"wrong bytes").unwrap();
+        fs::set_permissions(&host_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let attachment = AttachmentDescriptor {
+            id: AttachmentId("fixture-attachment".into()),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: 11,
+            file: Some(AttachmentFile {
+                session_id: "fixture-session".into(),
+                host_path,
+                display_name: "attachment".into(),
+                mime_type: "application/octet-stream".into(),
+                sha256: format!("{:x}", Sha256::digest(b"right bytes")),
+                download_only: false,
+            }),
+        };
+        let connect = |_| {
+            let (socket, _peer) = UnixStream::pair()?;
+            Ok((
+                socket,
+                Payload::Channels(ChannelResponse::AttachmentResolved {
+                    attachment: attachment.clone(),
+                }),
+            ))
+        };
+        let client = TransferClient::Relay { connect: &connect };
+        let channel = ChannelId("fixture-channel".into());
+        let cancel = CancellationToken::new();
+        let mut stale = attachment.clone();
+        stale.file.as_mut().unwrap().sha256 = "0".repeat(64);
+        assert_eq!(
+            client
+                .open_path(&channel, &stale, None, &cancel)
+                .unwrap_err()
+                .to_string(),
+            "attachment changed before Open; refresh the channel"
+        );
+        assert_eq!(
+            client
+                .open_path(&channel, &attachment, None, &cancel)
+                .unwrap_err()
+                .to_string(),
+            "attachment digest mismatch"
+        );
     }
 }
