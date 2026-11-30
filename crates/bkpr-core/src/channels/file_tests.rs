@@ -214,6 +214,68 @@ fn legacy_upload_can_reclaim_expired_files_in_the_last_request_slot() -> Result<
 }
 
 #[test]
+fn resolved_markdown_retains_a_safe_snapshot_suffix_and_executable_restriction() -> Result<()> {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let access = FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        admit: &|ws| f.authority(&f.user, ws),
+        cancelled: &|| false,
+    };
+    for (key, name, suffix, bytes, download_only) in [
+        (
+            "notes",
+            "Meeting Notes.MD",
+            "md",
+            b"# Meeting notes\n".as_slice(),
+            false,
+        ),
+        (
+            "plan",
+            "Plan.Markdown",
+            "markdown",
+            b"# Plan\n".as_slice(),
+            false,
+        ),
+        (
+            "script",
+            "Script.MD",
+            "md",
+            b"#!/bin/sh\nexit\n".as_slice(),
+            true,
+        ),
+    ] {
+        let mut upload_spec = spec(bytes.len() as u64);
+        upload_spec.display_name = name.into();
+        upload_spec.mime_type = "text/markdown".into();
+        let FileUploadStart::Write(mut writer) =
+            f.engine.begin_file(&access, &channel, key, upload_spec)?
+        else {
+            panic!("expected new upload");
+        };
+        writer.write_all(bytes)?;
+        let attachment =
+            f.engine
+                .finish_file(&access, writer, &format!("{:x}", Sha256::digest(bytes)))?;
+        let mut message = post(key);
+        message.attachments.push(attachment.id.clone());
+        f.request(send(&channel, message))?;
+        let (resolved, mut reader) = f.engine.open_file(&access, &channel, &attachment.id)?;
+        let file = resolved.file.unwrap();
+        assert_eq!(file.display_name, name);
+        let leaf = format!("{}.{suffix}", attachment.id.as_ref());
+        assert_eq!(file.host_path.file_name().unwrap(), leaf.as_str());
+        assert_eq!(file.download_only, download_only);
+        assert_eq!(reader.metadata()?.mode() & 0o777, 0o400);
+        let mut opened = Vec::new();
+        reader.read_to_end(&mut opened)?;
+        assert_eq!(opened, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn incomplete_expired_and_uncommitted_uploads_do_not_escape_staging() {
     let f = Fixture::new();
     let channel = f.wide(quiet());
