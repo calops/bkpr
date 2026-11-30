@@ -109,7 +109,7 @@ impl Authority {
         selection: Option<(&Selection, u64)>,
     ) -> Result<(UnixStream, Payload)> {
         let subscription = matches!(request, AgentRequest::ReceiverSubscribe { .. });
-        let mut stream = UnixStream::connect(&self.socket)?;
+        let mut stream = super::super::connect_private_socket(&self.socket)?;
         stream.set_read_timeout(Some(Duration::from_secs(if subscription {
             30
         } else {

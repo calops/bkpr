@@ -642,25 +642,22 @@ fn request_cancellable(request: Value, cancel: &CancellationToken) -> Result<Val
             serde_json::from_value(request).context("invalid channel attachment arguments")?;
         return file.dispatch(
             &TransferClient::Relay {
-                connect: &|request| file_relay::connect(&socket, &token, request),
+                connect: &|request| file_relay::connect(&socket, &token, request, cancel),
             },
             cancel,
         );
     }
-    relay_request(&socket, &token, &request).map(|(_, response)| response)
+    let mut stream =
+        super::connect_private_socket(&socket).context("connect launch-local agent relay")?;
+    relay_request(&mut stream, &token, &request)
 }
 
-fn relay_request(
-    socket: &std::path::Path,
-    token: &str,
-    request: &Value,
-) -> Result<(UnixStream, Value)> {
-    let mut stream = UnixStream::connect(socket).context("connect launch-local agent relay")?;
+fn relay_request(stream: &mut UnixStream, token: &str, request: &Value) -> Result<Value> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let response = (|| -> Result<Value> {
-        write_frame(&mut stream, &json!({"token":token,"request":request}))?;
-        read_frame_bound(&mut BufReader::new(&mut stream), MAX_RESPONSE)?
+        write_frame(stream, &json!({"token":token,"request":request}))?;
+        read_frame_bound(&mut BufReader::new(stream), MAX_RESPONSE)?
             .context("agent relay closed without a response")
     })()
     .map_err(|error| {
@@ -670,7 +667,7 @@ fn relay_request(
             true,
         )
     })?;
-    Ok((stream, decode_relay_response(response, token)?))
+    decode_relay_response(response, token)
 }
 
 #[derive(serde::Deserialize)]

@@ -16,6 +16,7 @@ use std::{
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Launch-private relay method; never exposed in the public MCP tool catalog.
 pub(in crate::harness) const METHOD: &str = "channel_file_admission";
@@ -41,24 +42,31 @@ pub(super) fn connect(
     socket: &Path,
     token: &str,
     request: ChannelRequest,
+    cancel: &CancellationToken,
 ) -> Result<(UnixStream, Payload)> {
     let kind = ReplyKind::for_request(&request)?;
-    let (mut stream, value) =
-        super::relay_request(socket, token, &json!({"method":METHOD,"operation":request}))?;
-    if matches!(kind, ReplyKind::Begin) && value.get("ready") == Some(&Value::Bool(true)) {
-        // A newline reader may read ahead. Acknowledge the JSON reply before the sender emits SCM_RIGHTS.
-        stream.write_all(b"+")?;
-        let stream = receive_stream(&stream)?;
-        return Ok((stream, Payload::Control(value)));
-    }
-    let payload = if value.get("kind").is_some() {
-        Payload::Channels(
-            serde_json::from_value(value).context("invalid channel file admission reply")?,
-        )
-    } else {
-        Payload::Control(value)
-    };
-    Ok((stream, payload))
+    let mut relay =
+        super::super::connect_private_socket(socket).context("connect launch-local file relay")?;
+    let (admitted, payload) =
+        bkpr_client::channel_files::with_cancellable_stream(&mut relay, cancel, |stream| {
+            let value =
+                super::relay_request(stream, token, &json!({"method":METHOD,"operation":request}))?;
+            if matches!(kind, ReplyKind::Begin) && value.get("ready") == Some(&Value::Bool(true)) {
+                // A newline reader may read ahead. Acknowledge the JSON reply before the sender emits SCM_RIGHTS.
+                stream.write_all(b"+")?;
+                return Ok((Some(receive_stream(stream)?), Payload::Control(value)));
+            }
+            let payload = if value.get("kind").is_some() {
+                Payload::Channels(
+                    serde_json::from_value(value)
+                        .context("invalid channel file admission reply")?,
+                )
+            } else {
+                Payload::Control(value)
+            };
+            Ok((None, payload))
+        })?;
+    Ok((admitted.unwrap_or(relay), payload))
 }
 
 /// Expected response to a permitted, metadata-only admission request.
@@ -176,6 +184,47 @@ mod tests {
         ] {
             assert!(ReplyKind::for_request(&request).is_err());
         }
+    }
+
+    #[test]
+    fn cancel_during_handoff_closes_the_control_socket_without_waiting_for_a_descriptor()
+    -> Result<()> {
+        use bkpr_protocol::channels::AttachmentFileSpec;
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::net::UnixListener,
+            time::Duration,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("relay");
+        let listener = UnixListener::bind(&path)?;
+        let cancel = CancellationToken::new();
+        let request = ChannelRequest::BeginFile {
+            channel_id: ChannelId("channel".into()),
+            key: "transfer".into(),
+            spec: AttachmentFileSpec {
+                display_name: "sample.txt".into(),
+                mime_type: "text/plain".into(),
+                byte_len: 0,
+                download_only: false,
+                alt_text: None,
+            },
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let caller = scope.spawn(|| connect(&path, "private", request, &cancel));
+            let (mut control, _) = listener.accept()?;
+            control.set_read_timeout(Some(Duration::from_secs(3)))?;
+            BufReader::new(&control).read_until(b'\n', &mut Vec::new())?;
+            control.write_all(b"{\"result\":{\"ready\":true}}\n")?;
+            let mut byte = [0];
+            control.read_exact(&mut byte)?;
+            assert_eq!(byte, *b"+");
+            cancel.cancel();
+            assert_eq!(control.read(&mut byte)?, 0);
+            assert!(caller.join().unwrap().is_err());
+            Ok(())
+        })
     }
 
     #[test]
