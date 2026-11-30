@@ -1147,7 +1147,9 @@ mod tests {
 
     #[test]
     fn prepared_tile_clips_original_outline_and_keeps_plain_button_geometry() {
-        use crate::tile::{Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials};
+        use crate::tile::{
+            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials,
+        };
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
             cols: 20,
@@ -1158,7 +1160,12 @@ mod tests {
         let ink = crate::default_style();
         let buttons = crate::button::Materials::new(ink.foreground, 4, 1200, 400, 400);
         let [idle, hover, pressed] = *buttons.styles();
-        graphics.prepare_with_decorations(&host(), size, &[], &[fill.style(), idle, hover, pressed]);
+        graphics.prepare_with_decorations(
+            &host(),
+            size,
+            &[],
+            &[fill.style(), idle, hover, pressed],
+        );
         prepared(&mut graphics);
 
         let icon = "󰇚";

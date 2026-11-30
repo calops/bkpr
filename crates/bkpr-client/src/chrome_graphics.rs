@@ -151,8 +151,17 @@ pub(crate) struct ChromeGraphics(
 impl ChromeGraphics {
     pub(crate) fn new(cache_root: Option<std::path::PathBuf>) -> io::Result<Self> {
         std::hint::black_box(NOTICES);
-        SvgGraphics::new_with_cache(ASSETS, 2, 1, cache_root)
-            .map(|graphics| Self(graphics, None, None, SplitGeometry::default(), None, None, None))
+        SvgGraphics::new_with_cache(ASSETS, 2, 1, cache_root).map(|graphics| {
+            Self(
+                graphics,
+                None,
+                None,
+                SplitGeometry::default(),
+                None,
+                None,
+                None,
+            )
+        })
     }
     pub(crate) fn register_uploads(&mut self, terminal: &mut bkpr_tui_framework::TerminalGuard) {
         self.0.register_uploads(terminal);
@@ -277,10 +286,18 @@ impl ChromeGraphics {
         );
     }
 
-    pub(crate) fn tile_materials<'a>(&'a self, effects: &'a mut Frame, base: u32) -> Option<bkpr_tui_framework::tile::Fancy<'a>> {
+    pub(crate) fn tile_materials<'a>(
+        &'a self,
+        effects: &'a mut Frame,
+        base: u32,
+    ) -> Option<bkpr_tui_framework::tile::Fancy<'a>> {
         self.0.is_enabled().then_some(())?;
         Some(bkpr_tui_framework::tile::Fancy {
-            graphics: &self.0, effects, tile: self.6?, buttons: self.4?[0], base,
+            graphics: &self.0,
+            effects,
+            tile: self.6?,
+            buttons: self.4?[0],
+            base,
         })
     }
 

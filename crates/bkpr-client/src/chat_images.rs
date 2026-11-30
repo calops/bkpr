@@ -233,9 +233,8 @@ impl Cache {
     }
 
     fn evict(&mut self) -> bool {
-        let evictable = |slot: &Slot| {
-            slot.last_visible != self.frame && !matches!(slot.state, State::Pending)
-        };
+        let evictable =
+            |slot: &Slot| slot.last_visible != self.frame && !matches!(slot.state, State::Pending);
         let Some(oldest) = self
             .channels
             .values()

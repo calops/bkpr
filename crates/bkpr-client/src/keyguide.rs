@@ -304,8 +304,12 @@ impl Action {
             }
             Self::Navigate(Navigation::First) => "first item",
             Self::Navigate(Navigation::Last) => "last item",
-            Self::Navigate(Navigation::PagePrevious) if context == Context::ChatAttachment => "previous file details",
-            Self::Navigate(Navigation::PageNext) if context == Context::ChatAttachment => "more file details",
+            Self::Navigate(Navigation::PagePrevious) if context == Context::ChatAttachment => {
+                "previous file details"
+            }
+            Self::Navigate(Navigation::PageNext) if context == Context::ChatAttachment => {
+                "more file details"
+            }
             Self::Navigate(Navigation::PagePrevious) if context == Context::Finder => {
                 "preview page up"
             }
@@ -755,11 +759,51 @@ static BINDINGS: &[Binding] = &[
         0,
         false,
     ),
-    physical(CHAT, "KeyJ", ALT, "j", A::Chat(ChatAction::FocusAttachment), 6, false),
-    physical(CHAT_ATTACHMENT, "Tab", 0, "Tab", A::Navigate(N::Next), 2, true),
-    physical(CHAT_ATTACHMENT, "Tab", SHIFT, "Tab", A::Navigate(N::Previous), 3, true),
-    physical(CHAT_ATTACHMENT, "PageUp", 0, "PgUp", A::Navigate(N::PagePrevious), 4, true),
-    physical(CHAT_ATTACHMENT, "PageDown", 0, "PgDn", A::Navigate(N::PageNext), 5, true),
+    physical(
+        CHAT,
+        "KeyJ",
+        ALT,
+        "j",
+        A::Chat(ChatAction::FocusAttachment),
+        6,
+        false,
+    ),
+    physical(
+        CHAT_ATTACHMENT,
+        "Tab",
+        0,
+        "Tab",
+        A::Navigate(N::Next),
+        2,
+        true,
+    ),
+    physical(
+        CHAT_ATTACHMENT,
+        "Tab",
+        SHIFT,
+        "Tab",
+        A::Navigate(N::Previous),
+        3,
+        true,
+    ),
+    physical(
+        CHAT_ATTACHMENT,
+        "PageUp",
+        0,
+        "PgUp",
+        A::Navigate(N::PagePrevious),
+        4,
+        true,
+    ),
+    physical(
+        CHAT_ATTACHMENT,
+        "PageDown",
+        0,
+        "PgDn",
+        A::Navigate(N::PageNext),
+        5,
+        true,
+    ),
     physical(
         CHAT,
         "Enter",

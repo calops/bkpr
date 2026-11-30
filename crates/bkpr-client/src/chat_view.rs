@@ -38,7 +38,11 @@ pub(in crate::app) struct Entry {
 impl Entry {
     pub(super) fn new(message: ChannelMessage) -> Self {
         let document = markdown::Document::parse(&message.text);
-        let files = message.attachments.iter().map(cards::FileLabel::new).collect();
+        let files = message
+            .attachments
+            .iter()
+            .map(cards::FileLabel::new)
+            .collect();
         Self {
             message,
             document,
@@ -433,7 +437,8 @@ impl Default for Paint {
 impl Paint {
     fn button_at(&self, (x, y): (u16, u16)) -> Option<(Rect, Hit)> {
         self.hits.iter().rev().find_map(|&(rect, hit)| {
-            ((button_hit(hit) || matches!(hit, Hit::FileAction(..))) && rect.contains(x, y)).then_some((rect, hit))
+            ((button_hit(hit) || matches!(hit, Hit::FileAction(..))) && rect.contains(x, y))
+                .then_some((rect, hit))
         })
     }
 
@@ -880,9 +885,11 @@ impl Chat {
 
     pub(in crate::app) fn update_button_pointer(&mut self, point: Option<(u16, u16)>) {
         let outer = self.paint.outer;
-        let pointer = point.filter(|&(x, y)| outer.contains(x, y))
+        let pointer = point
+            .filter(|&(x, y)| outer.contains(x, y))
             .map(|(x, y)| (x - outer.x, y - outer.y));
-        if self.paint.cards.hovered(self.paint.button_pointer) != self.paint.cards.hovered(pointer) {
+        if self.paint.cards.hovered(self.paint.button_pointer) != self.paint.cards.hovered(pointer)
+        {
             self.redraw();
         }
         self.paint.button_pointer = pointer;
@@ -990,7 +997,14 @@ impl Chat {
                 paint.painted_buttons[index] = presentation;
             }
         }
-        paint.cards.chrome(&mut paint.surface.frame, effects, theme, graphics, paint.button_pointer, paint.button_press);
+        paint.cards.chrome(
+            &mut paint.surface.frame,
+            effects,
+            theme,
+            graphics,
+            paint.button_pointer,
+            paint.button_press,
+        );
         let trigger = paint.hits.iter().find_map(|&(rect, hit)| match hit {
             Hit::Assign => Some((rect, Picker::Assign)),
             Hit::Invite => Some((rect, Picker::Invite)),
@@ -2078,7 +2092,9 @@ impl Chat {
                 },
                 rows: composer_rows,
                 max_rows: max_composer_rows,
-                focused: focused && !self.sends.contains_key(&active.id) && paint.cards.focus.is_none(),
+                focused: focused
+                    && !self.sends.contains_key(&active.id)
+                    && paint.cards.focus.is_none(),
                 stable_thread: !draft_affects_thread(draft),
             };
             paint.composer = Some(composer);
@@ -2399,7 +2415,8 @@ fn paint_history(
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
         entry.wrap(width);
-        let len = entry.len(compact, cards::rows(dimensions, width)) + usize::from(index + 1 < entry_count);
+        let len = entry.len(compact, cards::rows(dimensions, width))
+            + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
             start: total,
@@ -2629,11 +2646,30 @@ fn paint_history(
             },
             Hit::History(Some(index)),
         );
-        for (slot, (attachment, label)) in entry.message.attachments.iter().zip(&entry.files).enumerate() {
+        for (slot, (attachment, label)) in entry
+            .message
+            .attachments
+            .iter()
+            .zip(&entry.files)
+            .enumerate()
+        {
             if line < end && line + usize::from(cards::rows(dimensions, width)) > start {
-                cards::paint_content(paint, images, wanted, channel, attachment, label,
-                    CardKey { sequence, slot }, dimensions, x,
-                    i32::from(area.y) + line as i32 - start as i32, width, theme, graphics, host);
+                cards::paint_content(
+                    paint,
+                    images,
+                    wanted,
+                    channel,
+                    attachment,
+                    label,
+                    CardKey { sequence, slot },
+                    dimensions,
+                    x,
+                    i32::from(area.y) + line as i32 - start as i32,
+                    width,
+                    theme,
+                    graphics,
+                    host,
+                );
             }
             line += usize::from(cards::rows(dimensions, width));
         }

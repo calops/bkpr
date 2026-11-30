@@ -26,7 +26,10 @@ impl Dimensions {
     /// cell aspect ratio. Unknown pixel metrics use a 1:2 width-to-height ratio.
     pub fn new(available_width: u16, size: Size) -> Self {
         if available_width == 0 {
-            return Self { width: 0, height: 0 };
+            return Self {
+                width: 0,
+                height: 0,
+            };
         }
         let [cw, ch] = if size.cell_width == 0 || size.cell_height == 0 {
             [1, 2]
@@ -38,8 +41,8 @@ impl Dimensions {
         let width = ((u64::from(MAX_HEIGHT) * ch + cw / 2) / cw)
             .clamp(u64::from(min_width), u64::from(max_width)) as u16;
         let min_height = if width >= 3 { 4 } else { 2 };
-        let height = ((u64::from(width) * cw + ch / 2) / ch)
-            .clamp(min_height, u64::from(MAX_HEIGHT)) as u16;
+        let height =
+            ((u64::from(width) * cw + ch / 2) / ch).clamp(min_height, u64::from(MAX_HEIGHT)) as u16;
         Self { width, height }
     }
 
@@ -139,7 +142,12 @@ impl Layout {
             place(1, x.saturating_add(primary), centered_row, secondary);
         } else {
             let primary = compact_width(width, primary);
-            place(0, x.saturating_add((width - primary) / 2), centered_row, primary);
+            place(
+                0,
+                x.saturating_add((width - primary) / 2),
+                centered_row,
+                primary,
+            );
         }
         Some(layout)
     }
@@ -195,7 +203,11 @@ impl Layout {
         let order = if forward { [0, 1] } else { [1, 0] };
         order.into_iter().find(|&index| {
             current.is_none_or(|current| {
-                if forward { index > current } else { index < current }
+                if forward {
+                    index > current
+                } else {
+                    index < current
+                }
             }) && self.action(index).is_some()
         })
     }
@@ -263,7 +275,11 @@ impl Interaction {
         if pointer == ButtonState::Pressed {
             pointer
         } else if let Some(focused) = self.focused {
-            if focused == index { ButtonState::Hover } else { ButtonState::Idle }
+            if focused == index {
+                ButtonState::Hover
+            } else {
+                ButtonState::Idle
+            }
         } else {
             pointer
         }
@@ -382,7 +398,9 @@ impl Chrome {
         let graphical = fancy.as_mut().is_some_and(|fancy| {
             fancy.effects.size == cells.size
                 && fancy.base.checked_add(PLACEMENT_IDS - 1).is_some()
-                && fancy.tile.place(fancy.graphics, fancy.effects, layout, fancy.base)
+                && fancy
+                    .tile
+                    .place(fancy.graphics, fancy.effects, layout, fancy.base)
         });
         self.paint_rim(cells, layout, border, graphical);
         if !interaction.revealed(layout) {
@@ -417,7 +435,11 @@ impl Chrome {
         if dimensions.inset() == 0 {
             return;
         }
-        if self.rim.as_ref().is_none_or(|(cached, _)| *cached != dimensions) {
+        if self
+            .rim
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != dimensions)
+        {
             let size = Size {
                 cols: dimensions.width,
                 rows: dimensions.height,
@@ -454,7 +476,10 @@ impl Chrome {
                 continue;
             };
             // A border strip consists only of the shared window's single-cell rule glyphs.
-            for (cell, glyph) in row.iter_mut().zip(label.chars().skip(usize::from(rect.x - x))) {
+            for (cell, glyph) in row
+                .iter_mut()
+                .zip(label.chars().skip(usize::from(rect.x - x)))
+            {
                 let (background, source) = (cell.style.background, cell.style.background_source);
                 cell.text.clear();
                 cell.text.push(if graphical { ' ' } else { glyph });
@@ -569,8 +594,8 @@ mod tests {
     #[test]
     fn moving_from_rim_to_control_keeps_buttons_visible_and_preserves_capture() {
         let dimensions = Dimensions::new(SIZE.cols, SIZE);
-        let layout = Layout::new(dimensions, (2, 1), FULL, Actions::new(DOWNLOAD, Some(OPEN)))
-            .unwrap();
+        let layout =
+            Layout::new(dimensions, (2, 1), FULL, Actions::new(DOWNLOAD, Some(OPEN))).unwrap();
         let hover = |x, y| Interaction {
             pointer: Some((x, y)),
             pressed: Some(0),
@@ -585,10 +610,7 @@ mod tests {
             hover(download.x, download.y).state(0, download),
             ButtonState::Pressed
         );
-        assert_eq!(
-            hover(open.x, open.y).state(1, open),
-            ButtonState::Hover
-        );
+        assert_eq!(hover(open.x, open.y).state(1, open), ButtonState::Hover);
     }
 
     #[test]
@@ -644,7 +666,11 @@ mod tests {
         let center = ((height / 2 * width + width / 2) * 4) as usize;
         assert_eq!(pixels[3], 0);
         assert_eq!(&pixels[center..center + 4], &[23, 42, 57, 255]);
-        assert!(pixels.chunks_exact(4).any(|pixel| (1..255).contains(&pixel[3])));
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| (1..255).contains(&pixel[3]))
+        );
         assert!(
             pixels
                 .chunks_exact(4)

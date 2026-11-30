@@ -90,7 +90,8 @@ pub(super) fn run(
                 cache.as_deref().unwrap_or(Path::new("")),
                 cancel,
             )?;
-            let verified = VerifiedFile::open(path, format, u64::from(descriptor.byte_len), cancel)?;
+            let verified =
+                VerifiedFile::open(path, format, u64::from(descriptor.byte_len), cancel)?;
             dispatch(opener, &verified, endpoint, cancel)?;
             Ok(Receipt::OpenDispatched)
         }
@@ -212,7 +213,9 @@ impl OpenFormat {
             Self::Pdf => &["pdf"],
             Self::Text => &["txt", "log"],
         };
-        extensions.iter().any(|known| ext.eq_ignore_ascii_case(known))
+        extensions
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
     }
 
     fn verify(self, file: &mut File, length: u64) -> Result<()> {
@@ -230,9 +233,7 @@ impl OpenFormat {
         file.read_exact(header).context(DOWNLOAD_ONLY)?;
         let valid = match self {
             Self::Png => header == b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR",
-            Self::Jpeg => {
-                header.starts_with(b"\xff\xd8\xff") && (0xc0..=0xfe).contains(&header[3])
-            }
+            Self::Jpeg => header.starts_with(b"\xff\xd8\xff") && (0xc0..=0xfe).contains(&header[3]),
             Self::Gif => header == b"GIF87a" || header == b"GIF89a",
             Self::Webp => {
                 header.starts_with(b"RIFF")
@@ -264,7 +265,12 @@ struct VerifiedFile {
 }
 
 impl VerifiedFile {
-    fn open(path: PathBuf, format: OpenFormat, length: u64, cancel: &CancellationToken) -> Result<Self> {
+    fn open(
+        path: PathBuf,
+        format: OpenFormat,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
         check_cancel(cancel)?;
         ensure!(
             path.is_absolute()
@@ -275,7 +281,10 @@ impl VerifiedFile {
             "{DOWNLOAD_ONLY}"
         );
         let snapshot = fs::symlink_metadata(&path).context(FILE_LOST)?;
-        ensure!(snapshot.is_file() && snapshot.len() == length, "{FILE_LOST}");
+        ensure!(
+            snapshot.is_file() && snapshot.len() == length,
+            "{FILE_LOST}"
+        );
         ensure!(snapshot.mode() & 0o7111 == 0, "{DOWNLOAD_ONLY}");
         let mut file = OpenOptions::new()
             .read(true)
@@ -353,9 +362,13 @@ fn sniff_plain_text(mut reader: impl Read, length: u64) -> Result<()> {
         .find(|line| !line.is_empty() && !line.starts_with(['#', ';']));
     if let Some(line) = first_entry {
         ensure!(
-            !["[Desktop Entry]", "[KDE Desktop Entry]", "[InternetShortcut]"]
-                .into_iter()
-                .any(|group| starts_ascii_case_insensitive(line, group)),
+            ![
+                "[Desktop Entry]",
+                "[KDE Desktop Entry]",
+                "[InternetShortcut]"
+            ]
+            .into_iter()
+            .any(|group| starts_ascii_case_insensitive(line, group)),
             "{DOWNLOAD_ONLY}"
         );
     } else {
@@ -432,9 +445,8 @@ mod tests {
     #[test]
     fn only_unconfirmed_destination_collision_requests_replacement() {
         let path = PathBuf::from("/tmp/target.txt");
-        let publication_error = |kind| {
-            Err(anyhow::Error::new(io::Error::from(kind)).context("publishing download"))
-        };
+        let publication_error =
+            |kind| Err(anyhow::Error::new(io::Error::from(kind)).context("publishing download"));
         assert!(matches!(
             finish_download(
                 publication_error(io::ErrorKind::AlreadyExists),

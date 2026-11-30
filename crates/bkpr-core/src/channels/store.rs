@@ -508,7 +508,9 @@ impl Store {
         Ok(Some(thumbnail::Input::Snapshot {
             artifacts: self.artifacts.clone(),
             id: attachment.id,
-            file: attachment.file.context("missing attachment file metadata")?,
+            file: attachment
+                .file
+                .context("missing attachment file metadata")?,
             byte_len: attachment.byte_len,
             stamp,
         }))

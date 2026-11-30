@@ -559,8 +559,16 @@ impl Store {
     ) -> Result<Option<(AttachmentDescriptor, std::fs::File)>> {
         self.stored_file(channel, id, actor, principal)?
             .map(|(attachment, stamp)| {
-                let file = attachment.file.as_ref().context("missing attachment file metadata")?;
-                let reader = self.artifacts.open_snapshot(&attachment.id, file, attachment.byte_len, &stamp)?;
+                let file = attachment
+                    .file
+                    .as_ref()
+                    .context("missing attachment file metadata")?;
+                let reader = self.artifacts.open_snapshot(
+                    &attachment.id,
+                    file,
+                    attachment.byte_len,
+                    &stamp,
+                )?;
                 Ok((attachment, reader))
             })
             .transpose()

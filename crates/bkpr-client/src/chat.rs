@@ -1,8 +1,7 @@
 use super::{chat_controls, chat_draft::Draft, chat_images, transport};
+use crate::attachment_desktop;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
-use crate::attachment_desktop;
-use tokio_util::sync::{CancellationToken, DropGuard};
 use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
@@ -12,6 +11,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 #[path = "chat_view.rs"]
 mod view;
@@ -279,7 +279,9 @@ pub(super) enum JobKind {
     AssignRole(String),
     EditorRead(u64),
     EditorWrite(u64),
-    File { epoch: u64 },
+    File {
+        epoch: u64,
+    },
     /// Validate an explicitly selected client-side source for its original draft.
     SelectDraftFile(DraftTarget),
     Image {
@@ -293,7 +295,12 @@ pub(super) enum Job {
     Request(ChannelRequest),
     Role(RoleRequest),
     Image(ChannelId, AttachmentId),
-    File(ChannelId, AttachmentDescriptor, attachment_desktop::Action, CancellationToken),
+    File(
+        ChannelId,
+        AttachmentDescriptor,
+        attachment_desktop::Action,
+        CancellationToken,
+    ),
     /// Select a literal local path without a backend request.
     SelectDraftFile(std::path::PathBuf),
 }
@@ -402,20 +409,39 @@ pub(super) struct Chat {
 
 impl Chat {
     fn choose_download_path(&mut self, channel: ChannelId, file: AttachmentDescriptor) {
-        let replace = self.existing_destination.take()
+        let replace = self
+            .existing_destination
+            .take()
             .filter(|(epoch, id, _)| *epoch == self.epoch && *id == file.id)
             .map(|(_, _, path)| path);
         let (title, button, value) = if let Some(path) = &replace {
-            ("Destination exists on this client", "Replace file", path.to_string_lossy().into_owned())
+            (
+                "Destination exists on this client",
+                "Replace file",
+                path.to_string_lossy().into_owned(),
+            )
         } else {
             ("Save attachment", "Download", String::new())
         };
         self.cancel_button_press();
-        self.path_prompt = Some((PathTarget::Download { epoch: self.epoch, channel, file, replace }, path_form::PathForm::new(title, button, value)));
+        self.path_prompt = Some((
+            PathTarget::Download {
+                epoch: self.epoch,
+                channel,
+                file,
+                replace,
+            },
+            path_form::PathForm::new(title, button, value),
+        ));
         self.redraw();
     }
 
-    fn file_job(&mut self, channel: ChannelId, file: AttachmentDescriptor, action: attachment_desktop::Action) -> Effect {
+    fn file_job(
+        &mut self,
+        channel: ChannelId,
+        file: AttachmentDescriptor,
+        action: attachment_desktop::Action,
+    ) -> Effect {
         if self.file_guard.is_some() {
             self.notice = Some((Role::Warning, "Another file action is in progress".into()));
             self.redraw();
@@ -425,7 +451,10 @@ impl Chat {
         self.file_guard = Some(cancel.clone().drop_guard());
         self.notice = Some((Role::Info, "Working on attachment…".into()));
         self.redraw();
-        Effect::Submit(JobKind::File { epoch: self.epoch }, Job::File(channel, file, action, cancel))
+        Effect::Submit(
+            JobKind::File { epoch: self.epoch },
+            Job::File(channel, file, action, cancel),
+        )
     }
 
     pub(super) fn workspace(&self) -> Option<&str> {
@@ -950,7 +979,8 @@ impl Chat {
             if !read_only {
                 editor.form.paste(text);
             }
-        } else if !self.file_focused() && !self.channel_chooser
+        } else if !self.file_focused()
+            && !self.channel_chooser
             && self.members_scroll.is_none()
             && self.writable(read_only)
             && let Some(active) = &self.active
@@ -1129,12 +1159,26 @@ impl Chat {
                         }
                         Effect::Submit(JobKind::SelectDraftFile(target), Job::SelectDraftFile(path))
                     }
-                    PathTarget::Download { epoch, channel, file, replace } => {
-                        if epoch != self.epoch || self.active.as_ref().is_none_or(|active| active.id != channel) {
+                    PathTarget::Download {
+                        epoch,
+                        channel,
+                        file,
+                        replace,
+                    } => {
+                        if epoch != self.epoch
+                            || self
+                                .active
+                                .as_ref()
+                                .is_none_or(|active| active.id != channel)
+                        {
                             return Effect::None;
                         }
                         let overwrite = replace.as_deref() == Some(path.as_path());
-                        self.file_job(channel, file, attachment_desktop::Action::Download { path, overwrite })
+                        self.file_job(
+                            channel,
+                            file,
+                            attachment_desktop::Action::Download { path, overwrite },
+                        )
                     }
                 }
             }
@@ -1887,9 +1931,11 @@ impl Chat {
                     .saturating_add_signed(if button == B::WheelUp { -3 } else { 3 })
                     .min(self.ids.len().saturating_sub(1));
             }
-            (B::WheelUp | B::WheelDown, _, Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..))) => {
-                self.scroll(if button == B::WheelUp { -3 } else { 3 })
-            }
+            (
+                B::WheelUp | B::WheelDown,
+                _,
+                Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..)),
+            ) => self.scroll(if button == B::WheelUp { -3 } else { 3 }),
             (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {
                 if let Some(id) = self.ids.get(index).cloned() {
@@ -1995,7 +2041,11 @@ impl Chat {
                 }),
             ));
         }
-        if self.pending.values().any(|kind| matches!(kind, JobKind::Image { .. })) {
+        if self
+            .pending
+            .values()
+            .any(|kind| matches!(kind, JobKind::Image { .. }))
+        {
             return None;
         }
         for id in &self.images_wanted {
@@ -2104,8 +2154,13 @@ impl Chat {
                 match result {
                     Ok(Completion::File(id, receipt)) => {
                         self.notice = Some(match receipt {
-                            attachment_desktop::Receipt::OpenDispatched => (Role::Success, "Sent to the client desktop handler".into()),
-                            attachment_desktop::Receipt::DownloadedPath(path) => (Role::Success, format!("Downloaded to {}", safe_text(&path.to_string_lossy()))),
+                            attachment_desktop::Receipt::OpenDispatched => {
+                                (Role::Success, "Sent to the client desktop handler".into())
+                            }
+                            attachment_desktop::Receipt::DownloadedPath(path) => (
+                                Role::Success,
+                                format!("Downloaded to {}", safe_text(&path.to_string_lossy())),
+                            ),
                             attachment_desktop::Receipt::DestinationExists(path) => {
                                 self.existing_destination = Some((epoch, id, path));
                                 (Role::Warning, "Destination exists. Choose Download again to replace it or enter another path.".into())
@@ -2113,8 +2168,10 @@ impl Chat {
                         });
                     }
                     result => {
-                        let err = result.err().unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
-                        self.notice = Some((Role::Error, error_text(&err)));
+                        let err = result
+                            .err()
+                            .unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
+                        self.notice = Some((Role::Error, safe_text(&format!("{err:#}"))));
                         return Some(("Attachment action failed".into(), err));
                     }
                 }
@@ -2707,6 +2764,56 @@ mod tests {
                 Send::Unknown(original) if original == &request
             ));
         }
+    }
+
+    #[test]
+    fn download_confirmation_is_read_only_safe_and_bound_to_the_exact_local_path() {
+        use std::path::PathBuf;
+        let file = AttachmentDescriptor {
+            id: AttachmentId("image".into()),
+            media_type: AttachmentMediaType::Png,
+            alt_text: None,
+            byte_len: 4096,
+            file: None,
+        };
+        let existing = PathBuf::from("/client/existing.png");
+        for (path, expected_overwrite) in [
+            (existing.clone(), true),
+            ("/client/different.png".into(), false),
+        ] {
+            let (mut chat, channel) = open_chat();
+            chat.existing_destination = Some((chat.epoch, file.id.clone(), existing.clone()));
+            chat.choose_download_path(channel.clone(), file.clone());
+            let (target, _) = chat.path_prompt.as_ref().expect("explicit Save form");
+            assert!(target.editable(true));
+            let result = chat.path_action(path_form::Action::Submit(path.clone()), true);
+            let Effect::Submit(
+                _,
+                Job::File(
+                    owner,
+                    selected,
+                    attachment_desktop::Action::Download {
+                        path: actual,
+                        overwrite,
+                    },
+                    _,
+                ),
+            ) = result
+            else {
+                panic!("a client-local read-only download should be submitted");
+            };
+            assert_eq!(
+                (owner, selected.id, actual, overwrite),
+                (channel, file.id.clone(), path, expected_overwrite)
+            );
+        }
+        let (mut chat, channel) = open_chat();
+        chat.choose_download_path(channel, file);
+        chat.close();
+        assert!(matches!(
+            chat.path_action(path_form::Action::Submit(existing), true),
+            Effect::None
+        ));
     }
 
     #[test]

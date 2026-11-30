@@ -54,7 +54,11 @@ impl FileLabel {
         Self {
             name: display_label(name.as_bytes()),
             path: file.map(|f| display_label(f.host_path.as_os_str().as_encoded_bytes())),
-            metadata: format!("{} · {} B", display_label(mime.as_bytes()), attachment.byte_len),
+            metadata: format!(
+                "{} · {} B",
+                display_label(mime.as_bytes()),
+                attachment.byte_len
+            ),
             actions: tile::Actions::new(DOWNLOAD, openable.then_some(OPEN)),
             preview: attachment.may_have_thumbnail(),
             layout: RefCell::new(None),
@@ -68,8 +72,12 @@ fn display_label(bytes: &[u8]) -> String {
         for ch in chunk.valid().chars() {
             match ch {
                 '\\' => value.push_str("\\\\"),
-                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}' | '\u{10eeee}' => value.extend(ch.escape_unicode()),
+                '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{10eeee}' => value.extend(ch.escape_unicode()),
                 ch if ch.is_control() => value.extend(ch.escape_debug()),
                 ch => value.push(ch),
             }
@@ -142,13 +150,19 @@ impl Wrapped {
             }
             let advance = advance as u16;
             if advance > columns - used {
-                ends.push(LineEnd { byte, columns: used });
+                ends.push(LineEnd {
+                    byte,
+                    columns: used,
+                });
                 used = 0;
             }
             used += advance;
         }
         if used != 0 {
-            ends.push(LineEnd { byte: value.len(), columns: used });
+            ends.push(LineEnd {
+                byte: value.len(),
+                columns: used,
+            });
         }
         true
     }
@@ -156,7 +170,11 @@ impl Wrapped {
     fn line<'a>(&'a self, value: &'a str, index: usize) -> (&'a str, u16) {
         let value = self.escaped.as_deref().unwrap_or(value);
         let end = self.ends[index];
-        let start = if index == 0 { 0 } else { self.ends[index - 1].byte };
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1].byte
+        };
         (&value[start..end.byte], end.columns)
     }
 }
@@ -224,7 +242,11 @@ impl LabelLayout {
         {
             let qualified = path.map_or_else(String::new, |path| format!("{host}:{path}"));
             self.details = Some(Details {
-                host: if path.is_some() { host.to_owned() } else { String::new() },
+                host: if path.is_some() {
+                    host.to_owned()
+                } else {
+                    String::new()
+                },
                 path_lines: Wrapped::new(&qualified, self.columns),
                 path: qualified,
                 rows: 0,
@@ -298,32 +320,69 @@ impl Cards {
 
     pub(super) fn hovered(&self, pointer: Option<(u16, u16)>) -> Option<(CardKey, Option<usize>)> {
         let (x, y) = pointer?;
-        self.visible.iter().find(|c| c.layout.outer().contains(x, y))
+        self.visible
+            .iter()
+            .find(|c| c.layout.outer().contains(x, y))
             .map(|c| (c.key, c.layout.action_at(x, y)))
     }
 
     fn next(&self, forward: bool) -> Option<(CardKey, usize)> {
-        let start = self.focus.and_then(|(key, _)| self.visible.iter().position(|c| c.key == key));
+        let start = self
+            .focus
+            .and_then(|(key, _)| self.visible.iter().position(|c| c.key == key));
         let count = self.visible.len();
         for step in 0..=count {
-            if count == 0 { break; }
-            let index = if forward { (start.unwrap_or(0) + step) % count }
-                else { (start.unwrap_or(count - 1) + count - step) % count };
+            if count == 0 {
+                break;
+            }
+            let index = if forward {
+                (start.unwrap_or(0) + step) % count
+            } else {
+                (start.unwrap_or(count - 1) + count - step) % count
+            };
             let card = &self.visible[index];
-            let current = self.focus.filter(|_| step == 0 && start.is_some()).map(|(_, i)| i);
-            if let Some(i) = card.layout.navigate(current, forward) { return Some((card.key, i)); }
+            let current = self
+                .focus
+                .filter(|_| step == 0 && start.is_some())
+                .map(|(_, i)| i);
+            if let Some(i) = card.layout.navigate(current, forward) {
+                return Some((card.key, i));
+            }
         }
         None
     }
 
-    pub(super) fn chrome(&mut self, cells: &mut Frame, effects: &mut Frame, theme: &Theme,
-        graphics: &crate::chrome_graphics::ChromeGraphics, pointer: Option<(u16,u16)>, press: Option<(Rect, Hit)>) {
+    pub(super) fn chrome(
+        &mut self,
+        cells: &mut Frame,
+        effects: &mut Frame,
+        theme: &Theme,
+        graphics: &crate::chrome_graphics::ChromeGraphics,
+        pointer: Option<(u16, u16)>,
+        press: Option<(Rect, Hit)>,
+    ) {
         for (index, card) in self.visible.iter().enumerate() {
-            let interaction = tile::Interaction { pointer,
-                focused: self.focus.filter(|(key, _)| *key == card.key).map(|(_, i)| i),
-                pressed: press.and_then(|(_, hit)| match hit { Hit::FileAction(key, i) if key == card.key => Some(i), _ => None }) };
-            let fancy = graphics.tile_materials(effects, 1_000_000 + index as u32 * tile::PLACEMENT_IDS);
-            self.chrome.paint(cells, card.layout, theme.style(Role::Muted), theme.style(Role::Accent), interaction, fancy);
+            let interaction = tile::Interaction {
+                pointer,
+                focused: self
+                    .focus
+                    .filter(|(key, _)| *key == card.key)
+                    .map(|(_, i)| i),
+                pressed: press.and_then(|(_, hit)| match hit {
+                    Hit::FileAction(key, i) if key == card.key => Some(i),
+                    _ => None,
+                }),
+            };
+            let fancy =
+                graphics.tile_materials(effects, 1_000_000 + index as u32 * tile::PLACEMENT_IDS);
+            self.chrome.paint(
+                cells,
+                card.layout,
+                theme.style(Role::Muted),
+                theme.style(Role::Accent),
+                interaction,
+                fancy,
+            );
         }
     }
 }
@@ -333,7 +392,12 @@ fn stacked(dim: tile::Dimensions, width: u16) -> bool {
 }
 
 pub(super) fn rows(dim: tile::Dimensions, width: u16) -> u16 {
-    dim.height + if stacked(dim, width) { STACKED_LABEL_ROWS } else { 0 }
+    dim.height
+        + if stacked(dim, width) {
+            STACKED_LABEL_ROWS
+        } else {
+            0
+        }
 }
 
 struct LabelArea {
@@ -351,9 +415,19 @@ struct DetailView {
 impl LabelArea {
     fn new(dim: tile::Dimensions, x: u16, y: i32, width: u16) -> Self {
         if stacked(dim, width) {
-            Self { x, y: y + i32::from(dim.height), columns: width, rows: STACKED_LABEL_ROWS }
+            Self {
+                x,
+                y: y + i32::from(dim.height),
+                columns: width,
+                rows: STACKED_LABEL_ROWS,
+            }
         } else {
-            Self { x: x + dim.width + 1, y, columns: width - dim.width - 1, rows: dim.height }
+            Self {
+                x: x + dim.width + 1,
+                y,
+                columns: width - dim.width - 1,
+                rows: dim.height,
+            }
         }
     }
 
@@ -366,8 +440,7 @@ impl LabelArea {
         view: Option<DetailView>,
     ) -> (usize, usize) {
         let history = paint.history;
-        let history_rows =
-            i32::from(history.y)..i32::from(history.y) + i32::from(history.height);
+        let history_rows = i32::from(history.y)..i32::from(history.y) + i32::from(history.height);
         if view.is_some() {
             // Page through the rows that can actually be seen at a scroll edge.
             let end = (self.y + i32::from(self.rows)).min(history_rows.end);
@@ -378,7 +451,10 @@ impl LabelArea {
             return (0, 0);
         }
         let mut cache = label.layout.borrow_mut();
-        if cache.as_ref().is_none_or(|layout| layout.columns != self.columns) {
+        if cache
+            .as_ref()
+            .is_none_or(|layout| layout.columns != self.columns)
+        {
             *cache = Some(LabelLayout::new(label, self.columns));
         }
         let layout = cache.as_mut().expect("initialized above");
@@ -393,7 +469,10 @@ impl LabelArea {
                 style_cells(frame, x, y, content.1, theme.style(role), None);
             }
         };
-        let metadata = (&label.metadata[..layout.metadata.byte], layout.metadata.columns);
+        let metadata = (
+            &label.metadata[..layout.metadata.byte],
+            layout.metadata.columns,
+        );
         let Some(view) = view else {
             if !layout.name.ends.is_empty() {
                 draw(0, 0, Role::Info, layout.name.line(&label.name, 0));
@@ -421,9 +500,15 @@ impl LabelArea {
         }
         if controls > 0 && last_page != 0 {
             let mut buffer = [0; 64];
+            let spare = self.columns.saturating_sub(metadata.1.saturating_add(2));
+            let hint_width = if controls == 2 && spare >= 4 {
+                spare
+            } else {
+                self.columns
+            };
             let hint = page_hint(
                 &mut buffer,
-                self.columns,
+                hint_width,
                 page,
                 last_page,
                 view.focus_page.is_some(),
@@ -440,11 +525,21 @@ impl LabelArea {
         }
         if controls == 2 || controls == 1 && last_page == 0 {
             let caption = LineEnd::prefix(view.caption, self.columns);
-            draw(offset, 0, Role::Accent, (&view.caption[..caption.byte], caption.columns));
+            draw(
+                offset,
+                0,
+                Role::Accent,
+                (&view.caption[..caption.byte], caption.columns),
+            );
             offset += 1;
         }
         for index in lines.path.clone() {
-            draw(offset, 0, Role::Secondary, details.path_lines.line(&details.path, index));
+            draw(
+                offset,
+                0,
+                Role::Secondary,
+                details.path_lines.line(&details.path, index),
+            );
             offset += 1;
         }
         (page, last_page)
@@ -458,7 +553,11 @@ fn page_hint(
     last_page: usize,
     focused: bool,
 ) -> (&str, u16) {
-    let (key, arrow) = if page < last_page { ("PgDn", "↓") } else { ("PgUp", "↑") };
+    let (key, arrow) = if page < last_page {
+        ("PgDn", "↓")
+    } else {
+        ("PgUp", "↑")
+    };
     let instruction = if !focused {
         "Click tile, PgDn"
     } else if page != 0 && page < last_page {
@@ -472,24 +571,46 @@ fn page_hint(
             .expect("page numbers and hint fit the buffer");
         let len = 64 - remaining.len();
         if len <= usize::from(columns) {
-            return (std::str::from_utf8(&buffer[..len]).expect("ASCII hint"), len as u16);
+            return (
+                std::str::from_utf8(&buffer[..len]).expect("ASCII hint"),
+                len as u16,
+            );
         }
     }
     if columns >= 4 { (key, 4) } else { (arrow, 1) }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_content(paint: &mut Paint, images: &mut chat_images::Cache, wanted: &mut Vec<AttachmentId>,
-    channel: &ChannelId, file: &AttachmentDescriptor, label: &FileLabel, key: CardKey, dim: tile::Dimensions,
-    x: u16, y: i32, width: u16, theme: &Theme, graphics: bool, host: &str) {
+pub(super) fn paint_content(
+    paint: &mut Paint,
+    images: &mut chat_images::Cache,
+    wanted: &mut Vec<AttachmentId>,
+    channel: &ChannelId,
+    file: &AttachmentDescriptor,
+    label: &FileLabel,
+    key: CardKey,
+    dim: tile::Dimensions,
+    x: u16,
+    y: i32,
+    width: u16,
+    theme: &Theme,
+    graphics: bool,
+    host: &str,
+) {
     let area = paint.history;
     let layout = tile::Layout::new(dim, (x, y), area, label.actions);
     let focused = paint
         .cards
         .focus
-        .filter(|(target, i)| *target == key && layout.is_some_and(|layout| layout.action(*i).is_some()))
+        .filter(|(target, i)| {
+            *target == key && layout.is_some_and(|layout| layout.action(*i).is_some())
+        })
         .map(|(_, i)| i);
-    let interaction = tile::Interaction { pointer: paint.button_pointer, focused, pressed: None };
+    let interaction = tile::Interaction {
+        pointer: paint.button_pointer,
+        focused,
+        pressed: None,
+    };
     let revealed = layout.is_some_and(|layout| interaction.revealed(layout));
     if let Some(layout) = layout {
         paint.target(layout.outer(), Hit::File(key));
@@ -499,20 +620,36 @@ pub(super) fn paint_content(paint: &mut Paint, images: &mut chat_images::Cache, 
         if graphics && label.preview {
             wanted.push(file.id.clone());
             if !revealed {
-                images.append(&mut paint.images, channel, &file.id, chat_images::PreviewArea {
-                    col: left - area.x, row: top - i32::from(area.y), columns: body.width, rows: body.height,
-                });
+                images.append(
+                    &mut paint.images,
+                    channel,
+                    &file.id,
+                    chat_images::PreviewArea {
+                        col: left - area.x,
+                        row: top - i32::from(area.y),
+                        columns: body.width,
+                        rows: body.height,
+                    },
+                );
             }
         }
         if revealed {
             for index in 0..2 {
-                if let Some(rect) = layout.action(index) { paint.target(rect, Hit::FileAction(key, index)); }
+                if let Some(rect) = layout.action(index) {
+                    paint.target(rect, Hit::FileAction(key, index));
+                }
             }
         } else if paint.images.placements.len() == prior {
             let glyph = if label.preview { "▧" } else { "≡" };
             let mid = top + i32::from(body.height / 2);
             if mid >= i32::from(area.y) && mid < i32::from(area.y + area.height) && body.width > 0 {
-                paint.line(theme, row(left + body.width / 2, mid as u16, 1), glyph, Role::Muted, false);
+                paint.line(
+                    theme,
+                    row(left + body.width / 2, mid as u16, 1),
+                    glyph,
+                    Role::Muted,
+                    false,
+                );
             }
         }
         paint.cards.visible.push(PaintedCard { key, layout });
@@ -522,10 +659,19 @@ pub(super) fn paint_content(paint: &mut Paint, images: &mut chat_images::Cache, 
             let (px, py) = interaction.pointer?;
             layout?.action_at(px, py)
         });
-        let caption = selected.and_then(|i| label.actions.name(i)).unwrap_or_else(|| {
-            if label.actions.name(1).is_some() { "Download · Open" } else { DOWNLOAD.name }
-        });
-        DetailView { caption, focus_page: focused.map(|_| paint.cards.detail_page) }
+        let caption = selected
+            .and_then(|i| label.actions.name(i))
+            .unwrap_or_else(|| {
+                if label.actions.name(1).is_some() {
+                    "Download · Open"
+                } else {
+                    DOWNLOAD.name
+                }
+            });
+        DetailView {
+            caption,
+            focus_page: focused.map(|_| paint.cards.detail_page),
+        }
     });
     let (page, last_page) = LabelArea::new(dim, x, y, width).paint(paint, label, theme, host, view);
     if focused.is_some() {
@@ -537,7 +683,8 @@ pub(super) fn paint_content(paint: &mut Paint, images: &mut chat_images::Cache, 
 impl Chat {
     pub(in crate::app::chat) fn focus_card(&mut self, key: CardKey) {
         if let Some(card) = self.paint.cards.visible.iter().find(|c| c.key == key)
-            && let Some(index) = card.layout.navigate(None, true) {
+            && let Some(index) = card.layout.navigate(None, true)
+        {
             self.paint.cards.set_focus(Some((key, index)));
             self.redraw();
         }
@@ -549,8 +696,12 @@ impl Chat {
         }
     }
 
-    pub(in crate::app::chat) fn files_visible(&self) -> bool { self.paint.cards.next(true).is_some() }
-    pub(in crate::app::chat) fn file_focused(&self) -> bool { self.paint.cards.focus.is_some() }
+    pub(in crate::app::chat) fn files_visible(&self) -> bool {
+        self.paint.cards.next(true).is_some()
+    }
+    pub(in crate::app::chat) fn file_focused(&self) -> bool {
+        self.paint.cards.focus.is_some()
+    }
     pub(in crate::app::chat) fn focus_file(&mut self, forward: bool) {
         let next = self.paint.cards.next(forward);
         self.paint.cards.set_focus(next);
@@ -563,29 +714,59 @@ impl Chat {
         }
     }
     pub(in crate::app::chat) fn activate_focused_file(&mut self) -> super::super::Effect {
-        self.paint.cards.focus.map_or(super::super::Effect::None, |(key, i)| self.activate_file(key,i))
+        self.paint
+            .cards
+            .focus
+            .map_or(super::super::Effect::None, |(key, i)| {
+                self.activate_file(key, i)
+            })
     }
     pub(super) fn activate_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
-        let Some(active) = &self.active else { return super::super::Effect::None; };
-        if !self.paint.has_hit(Hit::FileAction(key, action)) { return super::super::Effect::None; }
-        let Some(entry) = active.history.entries.iter().find(|entry| entry.sequence() == key.sequence) else { return super::super::Effect::None; };
-        let Some(file) = entry.message.attachments.get(key.slot) else { return super::super::Effect::None; };
+        let Some(active) = &self.active else {
+            return super::super::Effect::None;
+        };
+        if !self.paint.has_hit(Hit::FileAction(key, action)) {
+            return super::super::Effect::None;
+        }
+        let Some(entry) = active
+            .history
+            .entries
+            .iter()
+            .find(|entry| entry.sequence() == key.sequence)
+        else {
+            return super::super::Effect::None;
+        };
+        let Some(file) = entry.message.attachments.get(key.slot) else {
+            return super::super::Effect::None;
+        };
         let channel = active.id.clone();
         let file = file.clone();
-        if action == 0 { self.choose_download_path(channel, file); super::super::Effect::None }
-        else { self.file_job(channel, file, attachment_desktop::Action::Open) }
+        if action == 0 {
+            self.choose_download_path(channel, file);
+            super::super::Effect::None
+        } else {
+            self.file_job(channel, file, attachment_desktop::Action::Open)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bkpr_protocol::{ColorSource, Size};
+    use bkpr_protocol::Size;
     use bkpr_tui_framework::{ThemeStyles, UiSurface, default_style};
 
-    const KEY: CardKey = CardKey { sequence: 42, slot: 0 };
+    const KEY: CardKey = CardKey {
+        sequence: 42,
+        slot: 0,
+    };
     const HOST: &str = "ssh";
-    const SIZE: Size = Size { cols: 80, rows: 28, cell_width: 8, cell_height: 16 };
+    const SIZE: Size = Size {
+        cols: 80,
+        rows: 28,
+        cell_width: 8,
+        cell_height: 16,
+    };
 
     fn attachment(name: &str, path: &str) -> AttachmentDescriptor {
         AttachmentDescriptor {
@@ -609,7 +790,7 @@ mod tests {
         theme.update(&Default::default(), 0, |_| ThemeStyles {
             base: std::array::from_fn(|index| {
                 let mut style = default_style();
-                style.foreground = ColorSource::Rgb([index as u8, 0, 0]);
+                style.foreground = [index as u8, 0, 0];
                 style
             }),
             selected: std::array::from_fn(|_| default_style()),
@@ -628,7 +809,12 @@ mod tests {
         fn new(width: u16) -> Self {
             Self {
                 paint: Paint {
-                    history: Rect { x: 2, y: 2, width, height: 23 },
+                    history: Rect {
+                        x: 2,
+                        y: 2,
+                        width,
+                        height: 23,
+                    },
                     surface: UiSurface::new(SIZE),
                     ..Paint::default()
                 },
@@ -680,7 +866,12 @@ mod tests {
         }
 
         fn role_text(&self, role: Role) -> String {
-            self.paint.surface.frame.rows.iter().flat_map(|row| &row.cells)
+            self.paint
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
                 .filter(|cell| &cell.style == self.theme.style(role))
                 .map(|cell| cell.text.as_str())
                 .collect()
@@ -691,7 +882,10 @@ mod tests {
     fn narrow_hover_keeps_action_hits_and_reserved_label_rows() {
         let mut fixture = Fixture::new(8);
         let top = 2;
-        let file = attachment("abcd e\u{301}👩‍🔬  unusually long name.pdf", "/srv/snapshots/long.pdf");
+        let file = attachment(
+            "abcd e\u{301}👩‍🔬  unusually long name.pdf",
+            "/srv/snapshots/long.pdf",
+        );
         let label = FileLabel::new(&file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
@@ -706,23 +900,47 @@ mod tests {
         fixture.reset_frame();
         fixture.paint.button_pointer = Some((idle.outer().x, idle.outer().y));
         let next = top as u16 + rows(fixture.dim, area.width);
-        text(&mut fixture.paint.surface.frame, area.x, next, "next", false);
-        text(&mut fixture.paint.surface.frame, area.x + area.width, next - 1, "right", false);
+        text(
+            &mut fixture.paint.surface.frame,
+            area.x,
+            next,
+            "next",
+            false,
+        );
+        text(
+            &mut fixture.paint.surface.frame,
+            area.x + area.width,
+            next - 1,
+            "right",
+            false,
+        );
         fixture.draw(KEY, top, &file, &label);
         let hover = fixture.paint.cards.visible[0].layout;
         assert_eq!(hover.outer(), idle.outer());
         assert_eq!(hover.action(0), Some(download));
         assert_eq!(hover.action(1), Some(open));
-        assert_eq!(fixture.paint.button_at((download.x, download.y)), Some((download, Hit::FileAction(KEY, 0))));
-        assert_eq!(fixture.paint.button_at((open.x, open.y)), Some((open, Hit::FileAction(KEY, 1))));
+        assert_eq!(
+            fixture.paint.button_at((download.x, download.y)),
+            Some((download, Hit::FileAction(KEY, 0)))
+        );
+        assert_eq!(
+            fixture.paint.button_at((open.x, open.y)),
+            Some((open, Hit::FileAction(KEY, 1)))
+        );
         let labels = fixture.labels(top);
         assert_eq!(labels[0], "abcd e\u{301}👩‍🔬");
         assert!(labels[1].contains("PgDn"));
         assert_eq!(labels[2], "Download");
         assert_eq!(labels[3], "ssh:/srv");
         let cells = &fixture.paint.surface.frame.rows;
-        assert_eq!(cells[usize::from(next)].cells[usize::from(area.x)].text, "n");
-        assert_eq!(cells[usize::from(next - 1)].cells[usize::from(area.x + area.width)].text, "r");
+        assert_eq!(
+            cells[usize::from(next)].cells[usize::from(area.x)].text,
+            "n"
+        );
+        assert_eq!(
+            cells[usize::from(next - 1)].cells[usize::from(area.x + area.width)].text,
+            "r"
+        );
     }
 
     #[test]
@@ -786,7 +1004,12 @@ mod tests {
         fixture.draw(KEY, top, &file, &label);
         assert_eq!(
             &fixture.labels(top)[..4],
-            ["real name.pdf", "application/pdf · 113 B", "Download · Open", "ssh:/srv/real name.pdf"],
+            [
+                "real name.pdf",
+                "application/pdf · 113 B",
+                "Download · Open",
+                "ssh:/srv/real name.pdf"
+            ],
         );
         assert!(!fixture.labels(top).iter().any(|line| line.contains("Pg")));
         fixture.reset_frame();
@@ -813,7 +1036,10 @@ mod tests {
                 &label,
                 &fixture.theme,
                 HOST,
-                Some(DetailView { caption: OPEN.name, focus_page: Some(page) }),
+                Some(DetailView {
+                    caption: OPEN.name,
+                    focus_page: Some(page),
+                }),
             );
             assert_eq!(page, painted);
             name.push_str(&fixture.role_text(Role::Info));
