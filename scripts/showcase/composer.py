@@ -202,6 +202,7 @@ def exercise(ui, call, channel, session, results):
     ui.key('alt+a')
     ui.screen(lambda t: 'Attach local file' in t, 'Explicit Attach opened')
     ui.rc('send-text', '--', str(files[1]))
+    ui.screen(lambda t: str(files[1]) in t, 'Literal client path painted before confirmation')
     ui.key('Return')
     ui.screen(lambda t: files[1].name in t and 'Attach local file' not in t, 'Client path staged')
     files[1].write_bytes(b'changed-source')
