@@ -54,7 +54,12 @@ pub enum Context {
     /// Channel composer with an available Invite member control.
     ChatInvite,
     /// Keyboard focus belongs to an action on a posted file.
-    ChatAttachment,
+    ChatAttachment {
+        /// Name of the action Enter will activate.
+        action: &'static str,
+        /// Why only Download is available, when the descriptor rules out Open.
+        restriction: Option<&'static str>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,12 +309,6 @@ impl Action {
             }
             Self::Navigate(Navigation::First) => "first item",
             Self::Navigate(Navigation::Last) => "last item",
-            Self::Navigate(Navigation::PagePrevious) if context == Context::ChatAttachment => {
-                "previous file details"
-            }
-            Self::Navigate(Navigation::PageNext) if context == Context::ChatAttachment => {
-                "more file details"
-            }
             Self::Navigate(Navigation::PagePrevious) if context == Context::Finder => {
                 "preview page up"
             }
@@ -442,21 +441,23 @@ impl Action {
                 ChatAction::Edit(edit) => Self::Edit(edit).description(context),
                 ChatAction::ChannelChooser if context == Context::ChatChannels => "close chooser",
                 ChatAction::FocusAttachment => "focus posted files",
-                ChatAction::Choose if context == Context::ChatAttachment => "activate file action",
                 ChatAction::ChannelChooser => "choose channel",
-                ChatAction::Choose if context == Context::ChatMention => "select agent mention",
-                ChatAction::Choose if context == Context::ChatSlash => "complete command",
-                ChatAction::Choose if context == Context::ChatDropdown => "select agent",
-                ChatAction::Choose if context == Context::ChatAssignment => "assign coordinator",
-                ChatAction::Choose if context == Context::ChatInvite => "invite member",
-                ChatAction::Choose => "open channel",
+                ChatAction::Choose => match context {
+                    Context::ChatAttachment { action, .. } => action,
+                    Context::ChatMention => "select agent mention",
+                    Context::ChatSlash => "complete command",
+                    Context::ChatDropdown => "select agent",
+                    Context::ChatAssignment => "assign coordinator",
+                    Context::ChatInvite => "invite member",
+                    _ => "open channel",
+                },
                 ChatAction::Back => match context {
                     Context::ChatChannels => "return to composer",
                     Context::ChatMembers => "return to thread",
                     Context::ChatMention => "cancel mention",
                     Context::ChatSlash => "cancel completion",
                     Context::ChatDropdown => "close dropdown",
-                    Context::ChatAttachment => "return to composer",
+                    Context::ChatAttachment { .. } => "return to composer",
                     Context::ChatControls => "close settings",
                     _ => "return to native pane",
                 },
@@ -553,7 +554,7 @@ impl Context {
             Self::ChatDropdown => CHAT_DROPDOWN,
             Self::ChatAssignment => CHAT_ASSIGNMENT,
             Self::ChatInvite => CHAT | CHAT_INVITE,
-            Self::ChatAttachment => CHAT_ATTACHMENT,
+            Self::ChatAttachment { .. } => CHAT_ATTACHMENT,
             Self::ChatControls => CHAT_CONTROLS,
             Self::LocalPath => LOCAL_PATH,
             Self::ChatMembers => CHAT_MEMBERS,
@@ -589,7 +590,7 @@ impl Context {
             Self::ChatDropdown => "Choose an agent",
             Self::ChatAssignment => "Coordinator",
             Self::ChatInvite => "Channel",
-            Self::ChatAttachment => "Attachment",
+            Self::ChatAttachment { .. } => "Attachment",
             Self::ChatControls => "Channel settings",
             Self::LocalPath => "Local path",
             Self::ChatMembers => "Channel members",
@@ -784,24 +785,6 @@ static BINDINGS: &[Binding] = &[
         "Tab",
         A::Navigate(N::Previous),
         3,
-        true,
-    ),
-    physical(
-        CHAT_ATTACHMENT,
-        "PageUp",
-        0,
-        "PgUp",
-        A::Navigate(N::PagePrevious),
-        4,
-        true,
-    ),
-    physical(
-        CHAT_ATTACHMENT,
-        "PageDown",
-        0,
-        "PgDn",
-        A::Navigate(N::PageNext),
-        5,
         true,
     ),
     physical(
@@ -2152,6 +2135,10 @@ fn render_hints(
     let inner_columns = provisional.saturating_sub(overhead);
     // Reserve notice rows before laying out whole logical groups. A notice must
     // never force the caller to truncate a chord group or its explanation.
+    let notice = notice.or(match context {
+        Context::ChatAttachment { restriction, .. } => restriction,
+        _ => None,
+    });
     let notice: Vec<_> = notice
         .filter(|_| provisional >= 8)
         .map(|text| {

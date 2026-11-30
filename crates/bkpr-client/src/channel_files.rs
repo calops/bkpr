@@ -16,12 +16,16 @@ use std::{
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const MAX_SOURCE_TEXT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Guess an advisory MIME type from the display basename, never from file contents.
 /// Unknown extensions use `application/octet-stream`.
 pub fn mime_from_name(name: &str) -> &'static str {
-    mime_guess::from_path(name)
-        .first_raw()
-        .unwrap_or("application/octet-stream")
+    source_text_mime(name).unwrap_or_else(|| {
+        mime_guess::from_path(name)
+            .first_raw()
+            .unwrap_or("application/octet-stream")
+    })
 }
 
 /// Presentation metadata to snapshot with the selected file.
@@ -126,11 +130,13 @@ impl TransferClient<'_> {
         let cancel = self.cancellation(cancel);
         source.verify()?;
         source.file.rewind()?;
+        let restrict_original = source.executable()
+            && !is_source_text_label(metadata.display_name, metadata.media_type);
         let spec = AttachmentFileSpec {
             display_name: metadata.display_name.into(),
             mime_type: metadata.media_type.into(),
             byte_len: source.len(),
-            download_only: source.executable(),
+            download_only: restrict_original,
             alt_text: metadata.alt_text.map(str::to_owned),
         };
         spec.validate()?;
@@ -358,6 +364,10 @@ impl TransferClient<'_> {
         let attachment = self.resolve_with(channel, id, &cancel)?;
         let file = self.file(&attachment)?;
         ensure!(!file.download_only, "attachment is download-only");
+        ensure!(
+            !is_source_text_label(&file.display_name, &file.mime_type),
+            "source attachments may only be opened as text"
+        );
         let length = u64::from(attachment.byte_len);
         let digest = decode_digest(&file.sha256)?;
         if !self.remote() {
@@ -369,19 +379,68 @@ impl TransferClient<'_> {
             cancel.check()?;
             return Ok(file.host_path.clone());
         }
-        local::cached_open(
+        self.cache_verified(
+            &attachment,
+            channel,
             cache_root,
-            &file.display_name,
-            length,
-            digest,
+            local::CacheContent::Attachment(&file.display_name),
             &cancel,
-            |out| {
-                self.remote_file(channel, id, &cancel, |stream, current| {
-                    ensure!(current == attachment, "attachment changed before download");
+        )
+    }
+
+    /// Reauthorize source-text presentation and materialize an inert, verified `.txt` cache copy.
+    /// The original path is never returned, even for a same-host session.
+    pub(crate) fn open_source_text_path(
+        &self,
+        channel: &ChannelId,
+        expected: &AttachmentDescriptor,
+        cache_root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
+        let cancel = self.cancellation(cancel);
+        let attachment = self.resolve_with(channel, &expected.id, &cancel)?;
+        ensure!(&attachment == expected, "attachment changed before Open");
+        let file = self.file(&attachment)?;
+        ensure!(
+            !file.download_only && is_source_text_label(&file.display_name, &file.mime_type),
+            "attachment cannot be opened as source text; use Download instead"
+        );
+        ensure!(
+            u64::from(attachment.byte_len) <= MAX_SOURCE_TEXT_BYTES,
+            "attachment is too large to open as source text; use Download instead"
+        );
+        self.cache_verified(
+            &attachment,
+            channel,
+            cache_root,
+            local::CacheContent::SourceText,
+            &cancel,
+        )
+    }
+
+    fn cache_verified(
+        &self,
+        attachment: &AttachmentDescriptor,
+        channel: &ChannelId,
+        cache_root: &Path,
+        content: local::CacheContent<'_>,
+        cancel: &TransferCancellation<'_>,
+    ) -> Result<PathBuf> {
+        let file = self.file(attachment)?;
+        let length = u64::from(attachment.byte_len);
+        let digest = decode_digest(&file.sha256)?;
+        local::cache_verified(cache_root, content, length, digest, cancel, |out| {
+            if self.remote() {
+                self.remote_file(channel, &attachment.id, cancel, |stream, current| {
+                    ensure!(&current == attachment, "attachment changed before download");
                     receive_file(stream, out, length)
                 })
-            },
-        )
+            } else {
+                let mut source = Source::open(&file.host_path)?;
+                ensure!(source.len() == length, "attachment length mismatch");
+                source.copy_to(out, cancel)
+            }
+        })
     }
 }
 

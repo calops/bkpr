@@ -1,10 +1,16 @@
 //! Worker-only desktop dispatch policy for authorized channel attachments.
 
-use crate::{channel_files::TransferClient, transport::Endpoint};
+use crate::{
+    channel_files::{MAX_SOURCE_TEXT_BYTES, TransferClient},
+    transport::Endpoint,
+};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     Operation, Payload,
-    channels::{AttachmentDescriptor, ChannelId, ChannelRequest, ChannelResponse},
+    channels::{
+        AttachmentDescriptor, AttachmentFile, ChannelId, ChannelRequest, ChannelResponse,
+        is_source_text_label,
+    },
 };
 use pulldown_cmark::{Event, Parser, Tag};
 use std::{
@@ -20,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 const DOWNLOAD_ONLY: &str = "This attachment type cannot be opened safely; use Download instead";
 const UNSUPPORTED: &str = "Download only: unsupported type";
 const TOO_LARGE: &str = "Download only: file too large for safe Open";
+const RESTRICTED: &str = "Download only: restricted file";
 const FILE_LOST: &str =
     "The attachment changed or is no longer readable; reopen the attachment or use Download";
 const MAX_MARKDOWN_BYTES: u64 = 8 * 1024 * 1024;
@@ -51,12 +58,8 @@ pub(super) enum Receipt {
 }
 
 /// Explains a metadata-only Open restriction; the worker still checks current authority and bytes.
-pub(super) fn open_restriction(
-    name: &str,
-    media_type: &str,
-    byte_len: u32,
-) -> Option<&'static str> {
-    OpenFormat::eligible(name, media_type, u64::from(byte_len)).err()
+pub(super) fn open_restriction(file: &AttachmentFile, byte_len: u32) -> Option<&'static str> {
+    OpenFormat::eligible(file, u64::from(byte_len)).err()
 }
 
 /// Run one action on the original endpoint, only on a worker. Never retry either action.
@@ -82,7 +85,6 @@ pub(super) fn run(
             finish_download(result, path, overwrite)
         }
         Action::Open => {
-            let opener = desktop_opener()?;
             let resolved;
             let descriptor = if descriptor.file.is_some() {
                 descriptor
@@ -91,23 +93,32 @@ pub(super) fn run(
                 &resolved
             };
             let file = descriptor.file.as_ref().context(DOWNLOAD_ONLY)?;
-            ensure!(!file.download_only, "{DOWNLOAD_ONLY}");
             let length = u64::from(descriptor.byte_len);
-            let format = OpenFormat::eligible(&file.display_name, &file.mime_type, length)
-                .map_err(anyhow::Error::msg)?;
+            let format = OpenFormat::eligible(file, length).map_err(anyhow::Error::msg)?;
+            let source_text = matches!(format, OpenFormat::SourceText);
+            let opener = desktop_opener(format)?;
             let cache = cache_root();
-            if endpoint.is_remote() {
+            if endpoint.is_remote() || source_text {
                 ensure!(
                     cache.is_some(),
                     "Set an absolute XDG_CACHE_HOME or HOME for the desktop attachment cache, or use Download"
                 );
             }
-            let path = client.open_path(
-                channel,
-                &descriptor.id,
-                cache.as_deref().unwrap_or(Path::new("")),
-                cancel,
-            )?;
+            let path = if source_text {
+                client.open_source_text_path(
+                    channel,
+                    descriptor,
+                    cache.as_deref().expect("required for source Open"),
+                    cancel,
+                )
+            } else {
+                client.open_path(
+                    channel,
+                    &descriptor.id,
+                    cache.as_deref().unwrap_or(Path::new("")),
+                    cancel,
+                )
+            }?;
             let verified = VerifiedFile::open(path, format, length, cancel)?;
             dispatch(opener, &verified, endpoint, cancel)?;
             Ok(Receipt::OpenDispatched)
@@ -189,12 +200,21 @@ enum OpenFormat {
     Pdf,
     Text,
     Markdown,
+    SourceText,
 }
 
 impl OpenFormat {
-    fn eligible(name: &str, media_type: &str, length: u64) -> Result<Self, &'static str> {
-        let format = Self::from_label(name, media_type).ok_or(UNSUPPORTED)?;
-        if matches!(format, Self::Markdown) && length > MAX_MARKDOWN_BYTES {
+    fn eligible(file: &AttachmentFile, length: u64) -> Result<Self, &'static str> {
+        if file.download_only {
+            return Err(RESTRICTED);
+        }
+        let format = Self::from_label(&file.display_name, &file.mime_type).ok_or(UNSUPPORTED)?;
+        let max_bytes = match format {
+            Self::Markdown => MAX_MARKDOWN_BYTES,
+            Self::SourceText => MAX_SOURCE_TEXT_BYTES,
+            _ => u64::MAX,
+        };
+        if length > max_bytes {
             return Err(TOO_LARGE);
         }
         Ok(format)
@@ -205,6 +225,9 @@ impl OpenFormat {
             .split_once(';')
             .map_or(media_type, |(essence, _)| essence)
             .trim();
+        if is_source_text_label(name, essence) {
+            return Some(Self::SourceText);
+        }
         let (_, format) = [
             ("image/png", Self::Png),
             ("image/jpeg", Self::Jpeg),
@@ -241,6 +264,7 @@ impl OpenFormat {
             Self::Pdf => &["pdf"],
             Self::Text => &["txt", "log"],
             Self::Markdown => &["md", "markdown"],
+            Self::SourceText => &["txt"],
         };
         extensions
             .iter()
@@ -250,6 +274,8 @@ impl OpenFormat {
     fn verify(self, file: &mut File, length: u64, cancel: &CancellationToken) -> Result<()> {
         let header_len = match self {
             Self::Text => return sniff_plain_text(file, length),
+            // Only the verified private cache may supply the inert source-text copy.
+            Self::SourceText => return Ok(()),
             Self::Markdown => return verify_markdown(file, length, cancel),
             Self::Png => 16,
             Self::Jpeg => 4,
@@ -281,7 +307,7 @@ impl OpenFormat {
                     && matches!(&header[5..8], [b'1', b'.', b'0'..=b'7'] | b"2.0")
                     && matches!(header[8], b'\r' | b'\n')
             }
-            Self::Text | Self::Markdown => unreachable!(),
+            Self::Text | Self::Markdown | Self::SourceText => unreachable!(),
         };
         ensure!(valid, "{DOWNLOAD_ONLY}");
         Ok(())
@@ -461,7 +487,7 @@ fn starts_ascii_case_insensitive(text: &str, prefix: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn desktop_opener() -> Result<Command> {
+fn desktop_opener(format: OpenFormat) -> Result<Command> {
     ensure!(
         ["DISPLAY", "WAYLAND_DISPLAY"]
             .into_iter()
@@ -469,17 +495,25 @@ fn desktop_opener() -> Result<Command> {
         "No client desktop display is available; use Download or run Bkpr from a desktop terminal"
     );
     let mut command = Command::new("gio");
-    command.arg("open");
+    if matches!(format, OpenFormat::SourceText) {
+        command.arg("launch").arg(linux_text::default_editor()?);
+    } else {
+        command.arg("open");
+    }
     Ok(command)
 }
 
 #[cfg(target_os = "macos")]
-fn desktop_opener() -> Result<Command> {
-    Ok(Command::new("/usr/bin/open"))
+fn desktop_opener(format: OpenFormat) -> Result<Command> {
+    let mut command = Command::new("/usr/bin/open");
+    if matches!(format, OpenFormat::SourceText) {
+        command.arg("-t");
+    }
+    Ok(command)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn desktop_opener() -> Result<Command> {
+fn desktop_opener(_format: OpenFormat) -> Result<Command> {
     bail!("Desktop Open is unavailable on this client platform; use Download")
 }
 
@@ -512,6 +546,51 @@ fn dispatch(
         "The desktop did not accept Open; check the desktop session and default app for this file type, or use Download ({status})"
     );
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux_text {
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        ffi::{CStr, OsStr, c_char, c_int, c_void},
+        os::unix::ffi::OsStrExt,
+        path::PathBuf,
+        ptr::NonNull,
+    };
+
+    #[link(name = "gio-2.0")]
+    unsafe extern "C" {
+        fn g_app_info_get_default_for_type(content_type: *const c_char, uris: c_int)
+        -> *mut c_void;
+        fn g_desktop_app_info_get_filename(app: *mut c_void) -> *const c_char;
+    }
+
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        fn g_object_unref(object: *mut c_void);
+    }
+
+    pub(super) fn default_editor() -> Result<PathBuf> {
+        // Ask GIO for the user's text association, not the file's detected MIME
+        // type or a generic file URI handler. The filename is owned by the app info.
+        let editor = unsafe { g_app_info_get_default_for_type(c"text/plain".as_ptr(), 0) };
+        let editor = NonNull::new(editor)
+            .context("No client desktop handler is registered for plain text; use Download")?;
+        let path = unsafe {
+            let filename = g_desktop_app_info_get_filename(editor.as_ptr());
+            let path = (!filename.is_null())
+                .then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(filename).to_bytes())));
+            g_object_unref(editor.as_ptr());
+            path
+        };
+        let path =
+            path.context("The default plain-text handler has no desktop file; use Download")?;
+        ensure!(
+            path.is_absolute(),
+            "The default plain-text handler has no absolute desktop file"
+        );
+        Ok(path)
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +630,17 @@ mod tests {
         );
     }
 
+    fn source_fixture(name: &str, media: &str) -> AttachmentFile {
+        AttachmentFile {
+            session_id: "fixture".into(),
+            host_path: PathBuf::from("/private/snapshot"),
+            display_name: name.into(),
+            mime_type: media.into(),
+            sha256: "0".repeat(64),
+            download_only: false,
+        }
+    }
+
     #[test]
     fn only_matching_external_formats_offer_open() {
         for (name, media) in [
@@ -560,12 +650,20 @@ mod tests {
             ("document.pdf", "application/pdf"),
             ("spec.MD", "text/markdown; charset=utf-8"),
             ("long.Markdown", "text/x-markdown"),
+            ("report.PY", "text/plain"),
+            ("setup.py", "text/x-python"),
+            ("helper.sh", "application/x-sh"),
+            ("native.rs", "text/x-rust"),
             (
                 "README.md",
                 crate::channel_files::mime_from_name("README.md"),
             ),
         ] {
-            assert_eq!(open_restriction(name, media, 1), None, "{name}");
+            assert_eq!(
+                open_restriction(&source_fixture(name, media), 1),
+                None,
+                "{name}"
+            );
         }
         for (name, media) in [
             ("job.desktop", "text/plain"),
@@ -579,23 +677,48 @@ mod tests {
             ("page.md", "text/html"),
             ("unknown.md", "application/octet-stream"),
             ("notes.txt", "text/markdown"),
+            ("script.py.desktop", "text/x-python"),
+            ("script\u{202e}.py", "text/x-python"),
+            ("icon.py", "image/png"),
+            ("unknown.py", "application/octet-stream"),
+            ("run.sh", "text/x-python"),
             ("../other.png", "image/png"),
             ("misleading\u{202e}.png", "image/png"),
         ] {
             assert_eq!(
-                open_restriction(name, media, 1),
+                open_restriction(&source_fixture(name, media), 1),
                 Some(UNSUPPORTED),
                 "{name}"
             );
         }
         assert_eq!(
-            open_restriction("large.md", "text/markdown", MAX_MARKDOWN_BYTES as u32),
+            open_restriction(
+                &source_fixture("large.md", "text/markdown"),
+                MAX_MARKDOWN_BYTES as u32
+            ),
             None
         );
         assert_eq!(
-            open_restriction("large.md", "text/markdown", MAX_MARKDOWN_BYTES as u32 + 1),
+            open_restriction(
+                &source_fixture("large.md", "text/markdown"),
+                MAX_MARKDOWN_BYTES as u32 + 1
+            ),
             Some(TOO_LARGE)
         );
+    }
+
+    #[test]
+    fn source_text_does_not_override_explicit_restrictions_or_offer_originals() {
+        let mut file = source_fixture("tool.py", "text/x-python");
+        let format = OpenFormat::eligible(&file, 128).unwrap();
+        assert!(format.matches_name("digest.txt"));
+        assert!(!format.matches_name("script.py"));
+        assert_eq!(
+            open_restriction(&file, MAX_SOURCE_TEXT_BYTES as u32 + 1),
+            Some(TOO_LARGE)
+        );
+        file.download_only = true;
+        assert_eq!(open_restriction(&file, 128), Some(RESTRICTED));
     }
 
     #[test]

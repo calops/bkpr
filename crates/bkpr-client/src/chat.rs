@@ -449,7 +449,6 @@ pub(super) struct Chat {
     file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
-    pub(super) file_host: Option<String>,
     file_guard: Option<DropGuard>,
     existing_destination: Option<(u64, AttachmentId, std::path::PathBuf)>,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
@@ -1319,8 +1318,11 @@ impl Chat {
             Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
-        } else if self.file_focused() {
-            Context::ChatAttachment
+        } else if let Some((action, restriction)) = self.focused_file_action() {
+            Context::ChatAttachment {
+                action,
+                restriction,
+            }
         } else if self.completing() {
             Context::ChatMention
         } else {
@@ -1612,14 +1614,12 @@ impl Chat {
             }
             return Effect::None;
         }
-        if self.file_focused() && !self.editor_open() {
-            match keyguide::lookup(Context::ChatAttachment, event) {
+        if let context @ Context::ChatAttachment { .. } = self.context() {
+            match keyguide::lookup(context, event) {
                 Some(Action::Chat(ChatAction::Choose)) => return self.activate_focused_file(),
                 Some(Action::Chat(ChatAction::Back)) => self.blur_file(),
                 Some(Action::Navigate(Navigation::Next)) => self.focus_file(true),
                 Some(Action::Navigate(Navigation::Previous)) => self.focus_file(false),
-                Some(Action::Navigate(Navigation::PageNext)) => self.page_file_details(true),
-                Some(Action::Navigate(Navigation::PagePrevious)) => self.page_file_details(false),
                 _ => {}
             }
             return Effect::None;

@@ -9,7 +9,7 @@ use bkpr_tui_framework::{
     button::{Button, State as ButtonState},
     clear,
     dropdown::{Dropdown, Layout as DropdownLayout},
-    graphics_frame, markdown, safe_text, text, text_width, window,
+    graphics_frame, markdown, safe_text, text, text_width, tile, window,
 };
 use std::{
     borrow::Cow,
@@ -33,6 +33,7 @@ pub(in crate::app) struct Entry {
     width: u16,
     layout: markdown::Layout,
     files: Vec<cards::FileLabel>,
+    file_grid: Vec<Rect>,
 }
 
 impl Entry {
@@ -48,6 +49,7 @@ impl Entry {
             document,
             width: 0,
             files,
+            file_grid: Vec::new(),
             layout: markdown::Layout::default(),
         }
     }
@@ -56,13 +58,18 @@ impl Entry {
         self.message.message.sequence
     }
 
-    fn wrap(&mut self, width: u16) {
-        let width = width.max(1);
+    fn wrap(&mut self, width: u16, tile: tile::Dimensions) {
         if self.width == width {
             return;
         }
         self.width = width;
         self.document.layout(width.into(), &mut self.layout);
+        pack_files(
+            &mut self.file_grid,
+            width,
+            tile,
+            self.files.iter().map(cards::FileLabel::columns),
+        );
     }
 
     fn meta_rows(&self) -> usize {
@@ -73,11 +80,59 @@ impl Entry {
             + usize::from(meta.role.is_some())
     }
 
-    fn len(&self, compact: bool, attachment_rows: u16) -> usize {
+    fn text_rows(&self) -> usize {
+        self.layout.len().max(usize::from(self.files.is_empty()))
+    }
+
+    fn len(&self, compact: bool) -> usize {
         usize::from(compact)
             + self.meta_rows()
-            + self.layout.len().max(1)
-            + self.files.len() * usize::from(attachment_rows)
+            + self.text_rows()
+            + self
+                .file_grid
+                .last()
+                .map_or(0, |item| usize::from(item.y + item.height))
+    }
+}
+
+fn pack_files(
+    grid: &mut Vec<Rect>,
+    width: u16,
+    tile: tile::Dimensions,
+    labels: impl ExactSizeIterator<Item = u16>,
+) {
+    const GAP: u16 = 2;
+    const MIN_LABEL_COLUMNS: u16 = 12;
+    const PACK_LABEL_COLUMNS: u16 = 24;
+
+    grid.clear();
+    grid.reserve_exact(labels.len());
+    let overhead = tile.width + 1;
+    let (mut x, mut y, mut last_width) = (0u16, 0, 0);
+    for columns in labels {
+        let item_width =
+            (overhead + columns.clamp(MIN_LABEL_COLUMNS, PACK_LABEL_COLUMNS)).min(width);
+        if item_width > width - x {
+            // Width beyond the packing cap can only use spare columns on this row.
+            widen_last_file(grid, width, last_width);
+            x = 0;
+            y += tile.height;
+        }
+        grid.push(Rect {
+            x,
+            y,
+            width: item_width,
+            height: tile.height,
+        });
+        x = (x + item_width).saturating_add(GAP).min(width);
+        last_width = overhead.saturating_add(columns);
+    }
+    widen_last_file(grid, width, last_width);
+}
+
+fn widen_last_file(grid: &mut [Rect], width: u16, natural_width: u16) {
+    if let Some(item) = grid.last_mut() {
+        item.width = item.width.max(natural_width.min(width - item.x));
     }
 }
 
@@ -1914,7 +1969,6 @@ impl Chat {
         }
         paint.history = history_rect;
         paint.images.size = history_rect.size(screen);
-        let cards_host = self.file_host.as_deref().unwrap_or("local");
         paint.target(history_rect, Hit::History(None));
         paint_history(
             paint,
@@ -1925,7 +1979,6 @@ impl Chat {
             history.anchor,
             theme,
             graphics,
-            cards_host,
         );
         history.visible_through = paint.rendered.last().copied().unwrap_or(0);
         if history.entries.is_empty() && history.error.is_none() && history_rect.height != 0 {
@@ -2400,7 +2453,6 @@ fn paint_history(
     anchor: Option<Anchor>,
     theme: &Theme,
     graphics: bool,
-    host: &str,
 ) {
     let area = paint.history;
     if area.width == 0 || area.height == 0 {
@@ -2409,14 +2461,13 @@ fn paint_history(
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
-    let dimensions = bkpr_tui_framework::tile::Dimensions::COMPACT;
+    let dimensions = tile::Dimensions::compact(width);
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry.wrap(width);
-        let len = entry.len(compact, cards::rows(dimensions, width))
-            + usize::from(index + 1 < entry_count);
+        entry.wrap(width, dimensions);
+        let len = entry.len(compact) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
             start: total,
@@ -2636,7 +2687,7 @@ fn paint_history(
                 end: col,
             });
         }
-        line += entry.layout.len().max(1);
+        line += entry.text_rows();
         paint.target(
             Rect {
                 x: area.x,
@@ -2646,32 +2697,28 @@ fn paint_history(
             },
             Hit::History(Some(index)),
         );
-        for (slot, (attachment, label)) in entry
-            .message
-            .attachments
-            .iter()
-            .zip(&entry.files)
-            .enumerate()
-        {
-            if line < end && line + usize::from(cards::rows(dimensions, width)) > start {
+        for (slot, bounds) in entry.file_grid.iter().enumerate() {
+            let item_line = line + usize::from(bounds.y);
+            if item_line >= end {
+                break;
+            }
+            if item_line + usize::from(bounds.height) > start {
                 cards::paint_content(
                     paint,
                     images,
                     wanted,
                     channel,
-                    attachment,
-                    label,
+                    &entry.message.attachments[slot],
+                    &entry.files[slot],
                     CardKey { sequence, slot },
                     dimensions,
-                    x,
-                    i32::from(area.y) + line as i32 - start as i32,
-                    width,
+                    x + bounds.x,
+                    i32::from(area.y) + item_line as i32 - start as i32,
+                    bounds.width,
                     theme,
                     graphics,
-                    host,
                 );
             }
-            line += usize::from(cards::rows(dimensions, width));
         }
         if lower == message_end {
             paint.rendered.push(sequence);
@@ -2864,6 +2911,175 @@ mod tests {
             modifiers: 4,
             ..key(name)
         }
+    }
+
+    #[test]
+    fn file_grid_packs_whole_items_and_only_widens_row_end() {
+        let mut grid = Vec::new();
+        let width = 58;
+        pack_files(
+            &mut grid,
+            width,
+            tile::Dimensions::compact(width),
+            [15, 70, 10, 10, 10].into_iter(),
+        );
+        let bounds = |grid: &[Rect]| {
+            grid.iter()
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bounds(&grid),
+            [
+                (0, 0, 22, 3),
+                (24, 0, 34, 3),
+                (0, 3, 19, 3),
+                (21, 3, 19, 3),
+                (0, 6, 19, 3),
+            ]
+        );
+        pack_files(
+            &mut grid,
+            4,
+            tile::Dimensions::compact(4),
+            [15, 70].into_iter(),
+        );
+        assert_eq!(bounds(&grid), [(0, 0, 4, 3), (0, 3, 4, 3)]);
+    }
+
+    fn attachment_post(sequence: u64, names: &[&str]) -> Entry {
+        let attachments: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| AttachmentDescriptor {
+                id: AttachmentId(format!("file-{sequence}-{slot}")),
+                media_type: AttachmentMediaType::File,
+                alt_text: None,
+                byte_len: 113,
+                file: Some(AttachmentFile {
+                    session_id: "fixture-session".into(),
+                    host_path: format!("/fixture/{name}").into(),
+                    display_name: (*name).into(),
+                    mime_type: "application/pdf".into(),
+                    sha256: "0".repeat(64),
+                    download_only: false,
+                }),
+            })
+            .collect();
+        Entry::new(ChannelMessage {
+            message: MessageSummary {
+                id: MessageId(format!("post-{sequence}")),
+                sequence,
+                author: Participant {
+                    id: ParticipantId("user".into()),
+                    kind: ParticipantKind::User,
+                    display_name: "User".into(),
+                },
+                posted_at_ms: 0,
+                intent: PostIntent::Note,
+                mentions: Vec::new(),
+                mention_spans: Vec::new(),
+                reply_to: None,
+                attachments: attachments.iter().map(|file| file.id.clone()).collect(),
+                source: None,
+                role: None,
+            },
+            text: String::new(),
+            attachments,
+            current_delegation: None,
+        })
+    }
+
+    #[test]
+    fn posted_file_grid_keeps_message_rows_and_focus_through_resize_and_clip() {
+        let mut entries = VecDeque::from([
+            attachment_post(1, &["first.pdf", "second.pdf", "third.pdf"]),
+            attachment_post(2, &["fourth.pdf"]),
+        ]);
+        let mut history = Rect {
+            x: 2,
+            y: 1,
+            width: 84,
+            height: 12,
+        };
+        let mut anchor = None;
+        let paint = |entries: &mut VecDeque<Entry>, history: Rect, anchor, focus| {
+            let mut paint = Paint {
+                history,
+                surface: UiSurface::new(Size {
+                    cols: history.x + history.width,
+                    rows: history.y + history.height,
+                    ..size()
+                }),
+                ..Paint::default()
+            };
+            paint.cards.focus = focus;
+            paint_history(
+                &mut paint,
+                entries,
+                &mut chat_images::Cache::default(),
+                &mut Vec::new(),
+                &ChannelId("fixture-channel".into()),
+                anchor,
+                &Theme::default(),
+                false,
+            );
+            paint
+        };
+        let file_hit = |paint: &Paint, sequence, slot| {
+            let key = CardKey { sequence, slot };
+            paint
+                .hits
+                .iter()
+                .find_map(|&(rect, hit)| (hit == Hit::File(key)).then_some(rect))
+                .unwrap()
+        };
+        let target = CardKey {
+            sequence: 1,
+            slot: 1,
+        };
+        let focus = Some((target, 0));
+        let wide = paint(&mut entries, history, anchor, focus);
+        let x = history.x + history_columns(history.width).1;
+        let y = history.y;
+        let bounds = |x, y, height| Rect {
+            x,
+            y,
+            width: 6,
+            height,
+        };
+        assert_eq!(file_hit(&wide, 1, 0), bounds(x, y, 3));
+        assert_eq!(file_hit(&wide, 1, 1), bounds(x + 24, y, 3));
+        assert_eq!(file_hit(&wide, 1, 2), bounds(x, y + 3, 3));
+        assert_eq!(file_hit(&wide, 2, 0), bounds(x, y + 7, 3));
+        assert_eq!((wide.ranges[0].len, wide.ranges[1].start), (7, 7));
+        assert_eq!(wide.rendered, [1, 2]);
+        assert!(wide.has_hit(Hit::FileAction(target, 0)));
+
+        history.width = 46;
+        history.height = 6;
+        anchor = Some(Anchor {
+            sequence: 1,
+            line: 1,
+        });
+        let mut narrow = paint(&mut entries, history, anchor, wide.cards.focus);
+        let x = history.x + history_columns(history.width).1;
+        assert_eq!(narrow.start, 1);
+        assert_eq!(narrow.ranges[1].start, 10);
+        assert_eq!(file_hit(&narrow, 1, 0), bounds(x, y, 2));
+        assert_eq!(file_hit(&narrow, 1, 1), bounds(x, y + 2, 3));
+        assert_eq!(file_hit(&narrow, 1, 2), bounds(x, y + 5, 1));
+        assert!(narrow.rendered.is_empty());
+        assert!(!narrow.cards.discard_hidden_focus());
+        assert_eq!(narrow.cards.focus, focus);
+        assert!(narrow.has_hit(Hit::FileAction(target, 0)));
+        assert!(!narrow.has_hit(Hit::FileAction(
+            CardKey {
+                sequence: 1,
+                slot: 0
+            },
+            0
+        )));
     }
 
     #[test]

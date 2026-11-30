@@ -1645,6 +1645,79 @@ pub(crate) fn valid_alt_text(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Advisory media type for an allowlisted source basename; does not inspect its contents.
+pub fn source_text_mime(name: &str) -> Option<&'static str> {
+    Some(source_text_types(name)?[0])
+}
+
+/// Whether this name and media type are eligible for verified plain-text source presentation.
+/// The original source itself must never be dispatched.
+pub fn is_source_text_label(name: &str, media_type: &str) -> bool {
+    source_text_types(name).is_some_and(|types| {
+        media_type.eq_ignore_ascii_case("text/plain")
+            || types
+                .iter()
+                .any(|mime| media_type.eq_ignore_ascii_case(mime))
+    })
+}
+
+fn source_text_types(name: &str) -> Option<&'static [&'static str]> {
+    if name.trim() != name
+        || name.contains(['/', '\\'])
+        || name.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{206f}' | '\u{feff}'
+                )
+        })
+    {
+        return None;
+    }
+    let extension = Path::new(name).extension()?.to_str()?;
+    let known: &[(&[&str], &[&str])] = &[
+        (&["py"], &["text/x-python", "application/x-python"]),
+        (
+            &["sh", "bash", "zsh", "fish"],
+            &[
+                "text/x-shellscript",
+                "application/x-shellscript",
+                "application/x-sh",
+            ],
+        ),
+        (
+            &["js", "mjs", "cjs", "jsx"],
+            &["text/javascript", "application/javascript"],
+        ),
+        (
+            &["ts", "tsx"],
+            &["text/typescript", "application/typescript"],
+        ),
+        (&["rb"], &["text/x-ruby", "application/x-ruby"]),
+        (&["pl"], &["text/x-perl", "application/x-perl"]),
+        (&["lua"], &["text/x-lua"]),
+        (&["rs"], &["text/x-rust"]),
+        (&["go"], &["text/x-go"]),
+        (&["c", "h"], &["text/x-c", "text/x-csrc", "text/x-chdr"]),
+        (
+            &["cc", "cpp", "hpp"],
+            &["text/x-c++", "text/x-c++src", "text/x-c++hdr"],
+        ),
+        (&["java"], &["text/x-java", "text/x-java-source"]),
+        (&["kt"], &["text/x-kotlin"]),
+        (&["swift"], &["text/x-swift"]),
+    ];
+    known
+        .iter()
+        .find(|(extensions, _)| {
+            extensions
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+        })
+        .map(|&(_, types)| types)
+}
+
 /// Validate a display basename (up to 255 UTF-8 bytes) and a bare ASCII media type.
 /// Reject separators, control characters, dot components and MIME parameters.
 pub fn valid_file_metadata(display_name: &str, mime_type: &str) -> Result<()> {

@@ -1147,7 +1147,9 @@ mod tests {
 
     #[test]
     fn prepared_tile_clips_original_outline_and_keeps_plain_button_geometry() {
-        use crate::tile::{Action, Actions, Chrome, Fancy, Interaction, Layout, Materials};
+        use crate::tile::{
+            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials, face_inset,
+        };
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
             cols: 20,
@@ -1168,6 +1170,7 @@ mod tests {
 
         let icon = "󰇚";
         let layout = Layout::new(
+            Dimensions::compact(size.cols),
             (2, -1),
             crate::Rect {
                 x: 0,
@@ -1225,11 +1228,20 @@ mod tests {
             assert_eq!(placement.layer, bkpr_protocol::ImageLayer::BelowText);
             let x = placement.col as u32 * size.cell_width + placement.offset_x;
             let y = placement.row as u32 * size.cell_height + placement.offset_y;
-            let bounds = if placement.z == 0 { rect } else { outer };
-            assert!(x >= u32::from(bounds.x) * size.cell_width);
+            let (bounds, inset) = if placement.z == 0 {
+                (rect, 0)
+            } else {
+                (outer, face_inset(size.cell_width, size.cell_height))
+            };
+            assert!(x >= u32::from(bounds.x) * size.cell_width + inset);
             assert!(y >= u32::from(bounds.y) * size.cell_height);
-            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
-            assert!(y + placement.height <= u32::from(bounds.y + bounds.height) * size.cell_height);
+            assert!(
+                x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width - inset
+            );
+            assert!(
+                y + placement.height
+                    <= u32::from(bounds.y + bounds.height) * size.cell_height - inset
+            );
         }
     }
 

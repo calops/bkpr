@@ -284,21 +284,26 @@ fn open_download_destination(destination: &Path) -> Result<(Directory, CString)>
     Ok((directory, name))
 }
 
-/// Returns a verified, non-executable cache copy for a currently authorized remote Open.
-/// The caller supplies a client-local cache root and checks authorization before every call.
-/// On a miss the receiver must stop at the declared length and return the digest of what it wrote.
-pub(super) fn cached_open(
+pub(super) enum CacheContent<'a> {
+    Attachment(&'a str),
+    SourceText,
+}
+
+/// Return a verified, non-executable cache copy for a currently authorized Open.
+/// A source-text entry is validated before publication or reuse and always ends in `.txt`.
+/// On a miss `receive` returns the digest of the bytes it wrote.
+pub(super) fn cache_verified(
     cache_root: &Path,
-    display_name: &str,
+    content: CacheContent<'_>,
     length: u64,
     digest: [u8; 32],
     cancel: &TransferCancellation<'_>,
     receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
 ) -> Result<PathBuf> {
-    cached_open_with_budget(
+    cache_verified_with_budget(
         cache_root,
         CACHE_BUDGET,
-        display_name,
+        content,
         length,
         digest,
         cancel,
@@ -834,10 +839,94 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
     Ok(())
 }
 
-fn cached_open_with_budget(
+fn validate_source_text(
+    file: &mut File,
+    mut remaining: u64,
+    cancel: &TransferCancellation<'_>,
+) -> Result<()> {
+    const UNSAFE: &str = "This attachment is not safe source text; use Download instead";
+    ensure!(remaining <= super::MAX_SOURCE_TEXT_BYTES, "{UNSAFE}");
+    file.rewind()?;
+    let mut buffer = [0; 8192];
+    let mut tail = 0;
+    let mut leading = true;
+    let mut comment = false;
+    let mut prefix = [0; 32];
+    let mut used = 0;
+    let safe_prefix = |prefix: &[u8]| {
+        !prefix.starts_with(b"<")
+            && !prefix.starts_with(b"MZ")
+            && !prefix.starts_with(b"%!")
+            && [
+                b"{\\rtf".as_slice(),
+                b"[Desktop Entry]",
+                b"[KDE Desktop Entry]",
+                b"[InternetShortcut]",
+            ]
+            .into_iter()
+            .all(|kind| {
+                !prefix
+                    .get(..kind.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(kind))
+            })
+    };
+    while remaining > 0 {
+        check_cancel(cancel)?;
+        let count = remaining.min((buffer.len() - tail) as u64) as usize;
+        file.read_exact(&mut buffer[tail..tail + count])
+            .context(UNSAFE)?;
+        remaining -= count as u64;
+        let input = &buffer[..tail + count];
+        let text = match std::str::from_utf8(input) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && remaining > 0 => {
+                std::str::from_utf8(&input[..error.valid_up_to()]).context(UNSAFE)?
+            }
+            Err(error) => return Err(error).context(UNSAFE),
+        };
+        for ch in text.chars() {
+            ensure!(
+                !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'),
+                "{UNSAFE}"
+            );
+            if !leading {
+                continue;
+            }
+            if matches!(ch, '\r' | '\n') {
+                if used != 0 {
+                    ensure!(safe_prefix(&prefix[..used]), "{UNSAFE}");
+                    leading = false;
+                }
+                comment = false;
+            } else if !comment {
+                if used == 0 && (ch.is_whitespace() || ch == '\u{feff}') {
+                    continue;
+                }
+                if used == 0 && matches!(ch, '#' | ';') {
+                    comment = true;
+                    continue;
+                }
+                prefix[used] = if ch.is_ascii() { ch as u8 } else { 0x80 };
+                used += 1;
+                if used == prefix.len() {
+                    ensure!(safe_prefix(&prefix), "{UNSAFE}");
+                    leading = false;
+                }
+            }
+        }
+        let valid = text.len();
+        let total = input.len();
+        tail = total - valid;
+        buffer.copy_within(valid..total, 0);
+    }
+    ensure!(!leading || safe_prefix(&prefix[..used]), "{UNSAFE}");
+    Ok(())
+}
+
+fn cache_verified_with_budget(
     root: &Path,
     budget: CacheBudget,
-    display_name: &str,
+    content: CacheContent<'_>,
     length: u64,
     digest: [u8; 32],
     cancel: &TransferCancellation<'_>,
@@ -868,6 +957,10 @@ fn cached_open_with_budget(
         digits[1] = HEX[usize::from(byte & 0xf)];
     }
     let mut end = SHA256_HEX_LEN;
+    let display_name = match content {
+        CacheContent::Attachment(name) => name,
+        CacheContent::SourceText => "source.txt",
+    };
     if let Some(extension) = Path::new(display_name).extension().and_then(OsStr::to_str)
         && let Some(safe) = CACHE_EXTENSIONS
             .iter()
@@ -892,6 +985,10 @@ fn cached_open_with_budget(
             source.verify()?;
             directory.verify()?;
             if matches {
+                if matches!(content, CacheContent::SourceText) {
+                    validate_source_text(&mut source.file, length, cancel)?;
+                    source.verify()?;
+                }
                 make_room(&mut entries, budget, length)?;
                 source.file.set_modified(SystemTime::now())?;
                 check_cancel(cancel)?;
@@ -915,6 +1012,9 @@ fn cached_open_with_budget(
         cancel,
         |file| {
             let actual = receive(file)?;
+            if matches!(content, CacheContent::SourceText) {
+                validate_source_text(file, length, cancel)?;
+            }
             file.set_modified(SystemTime::now())?;
             Ok(actual)
         },
@@ -1380,6 +1480,24 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
+    fn cached_open(
+        root: &Path,
+        name: &str,
+        length: u64,
+        digest: [u8; 32],
+        cancel: &TransferCancellation<'_>,
+        receive: impl FnOnce(&mut File) -> Result<[u8; 32]>,
+    ) -> Result<PathBuf> {
+        cache_verified(
+            root,
+            CacheContent::Attachment(name),
+            length,
+            digest,
+            cancel,
+            receive,
+        )
+    }
+
     #[test]
     fn cache_revalidates_hits_and_repairs_corrupted_contents() {
         let (_temp, root) = scratch();
@@ -1472,6 +1590,54 @@ mod tests {
     }
 
     #[test]
+    fn source_open_publishes_only_verified_non_executable_txt() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let mut script = b"#!/usr/bin/env python3\n# ".to_vec();
+        script.resize(8191, b' ');
+        script.extend_from_slice("夜\nprint('source, not execution')\n".as_bytes());
+        let publish = |bytes: &[u8]| {
+            cache_verified(
+                &cache,
+                CacheContent::SourceText,
+                bytes.len() as u64,
+                digest(bytes),
+                &cancel,
+                |file| write_bytes(file, bytes),
+            )
+        };
+        let path = publish(&script).unwrap();
+        assert_eq!(
+            path,
+            cache.join(format!("{:x}.txt", Sha256::digest(&script)))
+        );
+        assert_eq!(fs::read(&path).unwrap(), script);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7177, 0);
+        let reused = cache_verified(
+            &cache,
+            CacheContent::SourceText,
+            script.len() as u64,
+            digest(&script),
+            &cancel,
+            |_| panic!("a verified source cache hit must not fetch again"),
+        )
+        .unwrap();
+        assert_eq!(reused, path);
+
+        script.push(0xc3);
+        assert!(publish(&script).is_err());
+        assert!(publish(b"\x7fELF").is_err());
+        assert!(publish(b"<!DOCTYPE html>\n<script>example()</script>").is_err());
+        let mut launcher = b"#!/usr/bin/env python3\n# ".to_vec();
+        launcher.resize(8193, b' ');
+        launcher.extend_from_slice(b"\n; launcher comment\n[Desktop Entry]\nType=Application\n");
+        assert!(publish(&launcher).is_err());
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+    }
+
+    #[test]
     fn cache_protects_delayed_reads_and_refreshes_the_grace_on_a_hit() {
         let (_temp, root) = scratch();
         let cache = root.join("cache");
@@ -1483,7 +1649,15 @@ mod tests {
         };
         let expected = digest(b"a");
         let open = |name, receive: fn(&mut File) -> Result<[u8; 32]>| {
-            cached_open_with_budget(&cache, budget, name, 1, expected, &cancel, receive)
+            cache_verified_with_budget(
+                &cache,
+                budget,
+                CacheContent::Attachment(name),
+                1,
+                expected,
+                &cancel,
+                receive,
+            )
         };
         let write = |output: &mut File| write_bytes(output, b"a");
         let abandon = |_: &mut File| -> Result<[u8; 32]> {
@@ -1563,10 +1737,10 @@ mod tests {
             entries: 2,
         };
         let add = |bytes: &[u8]| {
-            cached_open_with_budget(
+            cache_verified_with_budget(
                 &cache,
                 budget,
-                "content",
+                CacheContent::Attachment("content"),
                 bytes.len() as u64,
                 digest(bytes),
                 &cancel,

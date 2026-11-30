@@ -1,4 +1,4 @@
-//! Clipped 3×3 cell tiles with up to two shared buttons.
+//! Six-column, three-row tiles with shared buttons.
 use crate::button::{self, Button, State as ButtonState};
 use crate::decoration::{DecorationGeometry, DecorationKind, DecorationStyle};
 use crate::graphics::SvgGraphics;
@@ -6,6 +6,8 @@ use crate::{Rect, window};
 use bkpr_protocol::{Frame, Size, Style};
 
 const MATERIAL_IDS: u32 = 64;
+const WIDTH: u16 = 6;
+const HEIGHT: u16 = 3;
 
 /// Number of consecutive placement IDs reserved by one tile and its actions.
 pub const PLACEMENT_IDS: u32 = 3 * MATERIAL_IDS;
@@ -20,28 +22,22 @@ pub struct Dimensions {
 }
 
 impl Dimensions {
-    /// The fixed tile footprint, independent of host cell pixel dimensions.
-    pub const COMPACT: Self = Self {
-        width: 3,
-        height: 3,
-    };
+    /// Reserve six columns and three rows, reducing the width if fewer
+    /// columns are available.
+    pub fn compact(available_width: u16) -> Self {
+        Self {
+            width: available_width.min(WIDTH),
+            height: HEIGHT,
+        }
+    }
 }
-
-const ACTION_CELL: Dimensions = Dimensions {
-    width: 1,
-    height: 1,
-};
-const ICON_SLOT: Dimensions = Dimensions {
-    width: 2,
-    height: 1,
-};
 
 /// Trusted presentation for one action. The caller owns the action's behavior.
 #[derive(Clone, Copy, Debug)]
 pub struct Action {
     /// Readable, sanitized action name for text hints and keyboard interaction.
     pub name: &'static str,
-    /// Sanitized icon that fits in one terminal cell.
+    /// Sanitized icon with a Unicode width of one; a second cell is reserved if space permits.
     pub icon: &'static str,
 }
 
@@ -64,6 +60,7 @@ impl Actions {
 /// Unclipped content geometry and clipped paint/hit bounds for one positioned tile.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
+    dimensions: Dimensions,
     origin: (u16, i32),
     outer: Rect,
     buttons: [Option<Rect>; 2],
@@ -71,25 +68,40 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Position a 3×3 tile at frame-local `(column, row)`, clipping without
-    /// reflow. A scrolling tile may start above row zero; the clip must be
-    /// within the frame to use the returned hit bounds directly.
-    pub fn new(origin: (u16, i32), clip: Rect, actions: Actions) -> Option<Self> {
-        let outer = clipped(origin, Dimensions::COMPACT, clip)?;
+    /// Position a compact tile at frame-local `(column, row)`, clipping
+    /// without reflow. The row may start above zero. The clip must be within
+    /// the frame to use the returned hit bounds directly.
+    pub fn new(
+        dimensions: Dimensions,
+        origin: (u16, i32),
+        clip: Rect,
+        actions: Actions,
+    ) -> Option<Self> {
+        if dimensions.height != HEIGHT {
+            return None;
+        }
+        let outer = clipped(origin, dimensions, clip)?;
         let icons = actions.0.map(|action| action.map(|action| action.icon));
-        let columns = if icons[1].is_some() { [0, 2] } else { [1, 0] };
-        let buttons = std::array::from_fn(|index| {
-            icons[index]?;
-            clipped(
-                (
-                    origin.0.saturating_add(columns[index]),
-                    origin.1.saturating_add(1),
-                ),
-                ACTION_CELL,
-                outer,
-            )
-        });
+        let width = dimensions.width;
+        let paired = icons[1].is_some() && width >= 2;
+        let inset = u16::from(width >= if paired { 4 } else { 3 });
+        let available = width - 2 * inset;
+        let slot = if paired {
+            (available / 2).min(2)
+        } else {
+            available.min(2)
+        };
+        let gap = u16::from(paired && available > 2 * slot);
+        let group = if paired { 2 * slot + gap } else { slot };
+        let start = (width - group) / 2;
+        let buttons = [
+            middle_slot(origin, start, slot, outer),
+            paired
+                .then(|| middle_slot(origin, start + slot + gap, slot, outer))
+                .flatten(),
+        ];
         Some(Self {
+            dimensions,
             origin,
             outer,
             buttons,
@@ -110,19 +122,13 @@ impl Layout {
 
     /// Unclipped extent of the full tile box available to a graphical preview.
     pub fn body_dimensions(self) -> Dimensions {
-        Dimensions::COMPACT
+        self.dimensions
     }
 
     fn icon_slot(self) -> Option<Rect> {
-        clipped(
-            (
-                self.origin.0.saturating_add(1),
-                self.origin.1.saturating_add(1),
-            ),
-            ICON_SLOT,
-            self.outer,
-        )
-        .filter(|rect| rect.width == ICON_SLOT.width)
+        let width = self.dimensions.width;
+        let slot = width.min(2);
+        middle_slot(self.origin, (width - slot) / 2, slot, self.outer)
     }
 
     /// Whole visible hitbox for this action. Its position is independent of hover and focus.
@@ -151,6 +157,15 @@ impl Layout {
             }) && self.action(index).is_some()
         })
     }
+}
+
+fn middle_slot(origin: (u16, i32), column: u16, width: u16, clip: Rect) -> Option<Rect> {
+    clipped(
+        (origin.0.saturating_add(column), origin.1.saturating_add(1)),
+        Dimensions { width, height: 1 },
+        clip,
+    )
+    .filter(|rect| rect.width == width)
 }
 
 fn clipped((x, y): (u16, i32), dimensions: Dimensions, clip: Rect) -> Option<Rect> {
@@ -219,10 +234,17 @@ impl Interaction {
     }
 }
 
-/// Physical radius of a tile's rounded corners. A preview can fill the whole
-/// tile along one axis if it clears the corner bands on the other.
+/// Physical radius of a tile face's rounded corners.
 pub fn corner_radius(cell_width: u32, cell_height: u32) -> u32 {
     (u64::from(cell_width.min(cell_height)) * 3 / 4) as u32
+}
+
+/// Physical margin between each edge of the tile's cell box and its drawn face.
+/// Known cells at least two pixels wide and high leave a small visual gap
+/// between adjacent tiles without reserving a transcript row.
+pub fn face_inset(cell_width: u32, cell_height: u32) -> u32 {
+    let cell = cell_width.min(cell_height);
+    if cell < 2 { 0 } else { (cell / 5).max(1) }
 }
 
 /// A flat tile material for one palette and host cell geometry.
@@ -261,8 +283,9 @@ impl Materials {
         }
         let (x, y) = layout.origin;
         let [x, y, cw64, ch64] = [i64::from(x), i64::from(y), i64::from(cw), i64::from(ch)];
-        let dimensions = Dimensions::COMPACT;
+        let dimensions = layout.dimensions;
         let [width, height] = [dimensions.width, dimensions.height].map(i64::from);
+        let inset = i64::from(face_inset(cw, ch));
         let outer = layout.outer;
         graphics.decorate_window_with_geometry(
             frame,
@@ -271,7 +294,12 @@ impl Materials {
             base,
             &[],
             DecorationGeometry {
-                bounds_px: [x * cw64, y * ch64, (x + width) * cw64, (y + height) * ch64],
+                bounds_px: [
+                    x * cw64 + inset,
+                    y * ch64 + inset,
+                    (x + width) * cw64 - inset,
+                    (y + height) * ch64 - inset,
+                ],
                 clip_px: [
                     u32::from(outer.x) * cw,
                     u32::from(outer.y) * ch,
@@ -300,14 +328,13 @@ pub struct Fancy<'a> {
 /// Retained tile painter. Share one across tiles.
 #[derive(Default)]
 pub struct Chrome {
-    rim: Option<Vec<window::TextLine>>,
+    rim: Option<(Dimensions, Vec<window::TextLine>)>,
 }
 
 impl Chrome {
     /// Paint the tile and its revealed actions, or an optional sanitized idle
-    /// icon. The idle icon starts in the center cell and reserves the cell to
-    /// its right; it is omitted if either cell is clipped. A plain idle icon
-    /// replaces the right rail to keep that slot clear.
+    /// icon. Its two-cell slot is centered when space permits and omitted when
+    /// partially clipped. In a one-column tile the icon uses the only cell.
     ///
     /// A caller painting a scene preview supplies no idle icon. Reserve the
     /// whole tile footprint for this painter. It preserves backgrounds and
@@ -348,12 +375,12 @@ impl Chrome {
         self.paint_tile(cells, layout, border, graphical);
         if !interaction.revealed(layout) {
             if let Some((icon, slot)) = idle_icon.zip(layout.icon_slot()) {
-                let tail = usize::from(slot.x + 1);
+                let tail = usize::from(slot.x + slot.width - 1);
                 let row = usize::from(slot.y);
                 if let Some(cell) = cells.rows.get(row).and_then(|row| row.cells.get(tail)) {
                     let background = cell.style.background;
                     let source = cell.style.background_source;
-                    Button::wide_icon(icon).paint_with_ink(
+                    icon_button(icon, slot.width).paint_with_ink(
                         cells,
                         slot,
                         border,
@@ -382,30 +409,55 @@ impl Chrome {
                         fancy.base + MATERIAL_IDS * (index as u32 + 1),
                     )
                 });
-            Button::new(icon).paint(cells, rect, button_ink, state, graphical);
+            icon_button(icon, rect.width).paint(cells, rect, button_ink, state, graphical);
         }
     }
 
     fn paint_tile(&mut self, cells: &mut Frame, layout: Layout, border: &Style, graphical: bool) {
-        let rim = self.rim.get_or_insert_with(|| {
+        let start = usize::from(layout.outer.x);
+        let end = start + usize::from(layout.outer.width);
+        for y in layout.outer.y..layout.outer.y + layout.outer.height {
+            let Some(row) = cells
+                .rows
+                .get_mut(usize::from(y))
+                .and_then(|row| row.cells.get_mut(start..end))
+            else {
+                continue;
+            };
+            for cell in row {
+                let (background, source) = (cell.style.background, cell.style.background_source);
+                cell.text.clear();
+                cell.text.push(' ');
+                cell.width = 1;
+                cell.hyperlink = None;
+                cell.style.clone_from(border);
+                cell.style.background = background;
+                cell.style.background_source = source;
+            }
+        }
+        if graphical {
+            return;
+        }
+        let dimensions = layout.dimensions;
+        if self
+            .rim
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != dimensions)
+        {
             let size = Size {
-                cols: Dimensions::COMPACT.width,
-                rows: Dimensions::COMPACT.height,
+                cols: dimensions.width,
+                rows: dimensions.height,
                 ..cells.size
             };
-            window::border_rows(size, "", window::Border::Rounded)
-        });
-        let center = Rect {
-            x: 1,
-            y: 1,
-            width: 1,
-            height: 1,
+            self.rim = Some((
+                dimensions,
+                window::border_rows(size, "", window::Border::Rounded),
+            ));
+        }
+        let Some((_, rim)) = &self.rim else {
+            return;
         };
-        let strips = rim
-            .iter()
-            .map(|(rect, label, _)| (*rect, label.as_str()))
-            .chain(std::iter::once((center, " ")));
-        for (offset, label) in strips {
+        for (offset, label, _) in rim {
             let x = layout.origin.0.saturating_add(offset.x);
             let y = layout.origin.1.saturating_add(i32::from(offset.y));
             let Some(rect) = clipped(
@@ -432,16 +484,18 @@ impl Chrome {
                 .iter_mut()
                 .zip(label.chars().skip(usize::from(rect.x - x)))
             {
-                let (background, source) = (cell.style.background, cell.style.background_source);
                 cell.text.clear();
-                cell.text.push(if graphical { ' ' } else { glyph });
-                cell.width = 1;
-                cell.hyperlink = None;
-                cell.style.clone_from(border);
-                cell.style.background = background;
-                cell.style.background_source = source;
+                cell.text.push(glyph);
             }
         }
+    }
+}
+
+fn icon_button(icon: &str, width: u16) -> Button<'_> {
+    if width > 1 {
+        Button::wide_icon(icon)
+    } else {
+        Button::new(icon)
     }
 }
 
@@ -461,8 +515,8 @@ mod tests {
     const SIZE: Size = Size {
         cols: 30,
         rows: 12,
-        cell_width: 8,
-        cell_height: 16,
+        cell_width: 10,
+        cell_height: 22,
     };
     const FULL: Rect = Rect {
         x: 0,
@@ -471,46 +525,53 @@ mod tests {
         height: SIZE.rows,
     };
 
+    const DIM: Dimensions = Dimensions {
+        width: 6,
+        height: 3,
+    };
+
     #[test]
-    fn preview_fits_to_the_unclipped_three_by_three_tile() {
+    fn six_by_three_tiles_shrink_only_when_the_viewport_is_narrower() {
+        assert_eq!(Dimensions::compact(30), DIM);
+        for width in 0..DIM.width {
+            assert_eq!(Dimensions::compact(width), Dimensions { width, height: 3 });
+        }
+    }
+
+    #[test]
+    fn preview_fits_to_the_original_tile_before_clipping() {
         let actions = Actions::new(DOWNLOAD, None);
-        let layout = Layout::new((2, -1), FULL, actions).unwrap();
+        let layout = Layout::new(DIM, (2, -1), FULL, actions).unwrap();
         assert_eq!(
             layout.outer(),
             Rect {
                 x: 2,
                 y: 0,
-                width: 3,
+                width: 6,
                 height: 2,
             }
         );
         assert_eq!(layout.body_origin(), (2, -1));
-        assert_eq!(
-            layout.body_dimensions(),
-            Dimensions {
-                width: 3,
-                height: 3,
-            }
-        );
-        assert!(Layout::new((2, -3), FULL, actions).is_none());
+        assert_eq!(layout.body_dimensions(), DIM);
+        assert!(Layout::new(DIM, (2, -3), FULL, actions).is_none());
     }
 
     #[test]
     fn controls_have_stable_centered_geometry_and_stop_at_the_tile_boundary() {
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
-        let pair = Layout::new((2, 1), FULL, actions).unwrap();
+        let pair = Layout::new(DIM, (2, 1), FULL, actions).unwrap();
         let download = pair.action(0).unwrap();
         let open = pair.action(1).unwrap();
         let cell = |x| Rect {
             x,
             y: 2,
-            width: 1,
+            width: 2,
             height: 1,
         };
-        assert_eq!(download, cell(2));
-        assert_eq!(open, cell(4));
+        assert_eq!(download, cell(3));
+        assert_eq!(open, cell(5));
         assert_eq!(pair.navigate(Some(0), false), None);
-        assert_eq!(pair.action_at(3, 2), None);
+        assert_eq!(pair.action_at(2, 2), None);
         assert_eq!(pair.action_at(open.x, open.y), Some(1));
         assert_eq!(
             actions.name(pair.navigate(Some(0), true).unwrap()),
@@ -518,33 +579,53 @@ mod tests {
         );
         assert_eq!(pair.navigate(Some(1), true), None);
         assert_eq!(pair.navigate(None, false), Some(1));
-        let one = Layout::new((2, 1), FULL, Actions::new(DOWNLOAD, None)).unwrap();
-        assert_eq!(one.action(0), Some(cell(3)));
+        let one = Layout::new(DIM, (2, 1), FULL, Actions::new(DOWNLOAD, None)).unwrap();
+        assert_eq!(one.action(0), Some(cell(4)));
         assert_eq!(one.navigate(Some(0), true), None);
         assert_eq!(one.outer(), pair.outer());
+    }
+
+    #[test]
+    fn narrow_tiles_keep_actions_separate_without_reflow() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        for width in 1..DIM.width {
+            let dim = Dimensions::compact(width);
+            let layout = Layout::new(dim, (2, 1), FULL, actions).unwrap();
+            let primary = layout.action(0).unwrap();
+            assert_eq!(primary.y, 2);
+            assert_eq!(layout.action_at(primary.x, 2), Some(0));
+            if width == 1 {
+                assert_eq!(layout.action(1), None);
+            } else {
+                let secondary = layout.action(1).unwrap();
+                assert_eq!(secondary.y, 2);
+                assert!(primary.x + primary.width <= secondary.x);
+                assert_eq!(layout.action_at(secondary.x, 2), Some(1));
+            }
+        }
     }
 
     #[test]
     fn clipped_tiles_neither_recenter_controls_nor_hit_invisible_cells() {
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
         let clip = Rect {
-            x: 3,
-            width: FULL.width - 3,
+            x: 4,
+            width: FULL.width - 4,
             ..FULL
         };
-        let layout = Layout::new((2, -1), clip, actions).unwrap();
+        let layout = Layout::new(DIM, (2, -1), clip, actions).unwrap();
         assert_eq!(layout.action(0), None);
         assert_eq!(
             layout.action(1),
             Some(Rect {
-                x: 4,
+                x: 5,
                 y: 0,
-                width: 1,
+                width: 2,
                 height: 1,
             })
         );
         assert_eq!(layout.navigate(None, true), Some(1));
-        let bottom_only = Layout::new((2, -2), FULL, actions).unwrap();
+        let bottom_only = Layout::new(DIM, (2, -2), FULL, actions).unwrap();
         assert_eq!(bottom_only.navigate(None, true), None);
         let hover = Interaction {
             pointer: Some((2, 0)),
@@ -555,7 +636,7 @@ mod tests {
 
     #[test]
     fn moving_from_rim_to_control_keeps_buttons_visible_and_preserves_capture() {
-        let layout = Layout::new((2, 1), FULL, Actions::new(DOWNLOAD, Some(OPEN))).unwrap();
+        let layout = Layout::new(DIM, (2, 1), FULL, Actions::new(DOWNLOAD, Some(OPEN))).unwrap();
         let hover = |x, y| Interaction {
             pointer: Some((x, y)),
             pressed: Some(0),
@@ -577,14 +658,14 @@ mod tests {
     fn plain_paint_swaps_idle_icon_and_named_controls_without_leaking_cells() {
         let mut frame = crate::blank(SIZE);
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
-        let layout = Layout::new((2, 1), FULL, actions).unwrap();
+        let layout = Layout::new(DIM, (2, 1), FULL, actions).unwrap();
         let mut chrome = Chrome::default();
         let ink = crate::default_style();
         let cursor = frame.cursor.clone();
         let icon = "󰈔";
         let background = ColorSource::Rgb([13; 3]);
         frame.rows[1].cells[2].style.background_source = background;
-        frame.rows[2].cells[4].style.background_source = background;
+        frame.rows[2].cells[5].style.background_source = background;
         chrome.paint(
             &mut frame,
             layout,
@@ -595,14 +676,14 @@ mod tests {
             Some(icon),
         );
         assert_eq!(frame.rows[1].cells[2].text, "╭");
-        assert_eq!(frame.rows[1].cells[4].text, "╮");
+        assert_eq!(frame.rows[1].cells[7].text, "╮");
         assert_eq!(frame.rows[3].cells[2].text, "╰");
-        assert_eq!(frame.rows[3].cells[4].text, "╯");
+        assert_eq!(frame.rows[3].cells[7].text, "╯");
         assert_eq!(frame.rows[1].cells[2].style.background_source, background);
         assert_eq!(frame.rows[2].cells[2].text, "│");
-        assert_eq!(frame.rows[2].cells[3].text, icon);
-        assert_eq!(frame.rows[2].cells[4].text, " ");
-        assert_eq!(frame.rows[2].cells[4].style.background_source, background);
+        assert_eq!(frame.rows[2].cells[4].text, icon);
+        assert_eq!(frame.rows[2].cells[5].text, " ");
+        assert_eq!(frame.rows[2].cells[5].style.background_source, background);
 
         chrome.paint(
             &mut frame,
@@ -616,9 +697,9 @@ mod tests {
             None,
             Some(icon),
         );
-        assert_eq!(frame.rows[2].cells[2].text, DOWNLOAD.icon);
-        assert_eq!(frame.rows[2].cells[3].text, " ");
-        let cell = &frame.rows[2].cells[4];
+        assert_eq!(frame.rows[2].cells[3].text, DOWNLOAD.icon);
+        assert_eq!(frame.rows[2].cells[4].text, " ");
+        let cell = &frame.rows[2].cells[5];
         assert_eq!(cell.text, OPEN.icon);
         assert!(cell.style.inverse);
         assert_eq!(
@@ -636,8 +717,8 @@ mod tests {
             None,
         );
         assert_eq!(frame.rows[2].cells[2].text, "│");
-        assert_eq!(frame.rows[2].cells[3].text, " ");
-        assert_eq!(frame.rows[2].cells[4].text, "│");
+        assert_eq!(frame.rows[2].cells[4].text, " ");
+        assert_eq!(frame.rows[2].cells[7].text, "│");
         assert_eq!(frame.cursor, cursor);
     }
 
@@ -645,8 +726,8 @@ mod tests {
     fn plain_clip_omits_the_idle_icon_when_its_second_cell_is_not_visible() {
         let mut frame = crate::blank(SIZE);
         let origin = (2, -1);
-        let clip = Rect { width: 4, ..FULL };
-        let layout = Layout::new(origin, clip, Actions::new(DOWNLOAD, None)).unwrap();
+        let clip = Rect { width: 5, ..FULL };
+        let layout = Layout::new(DIM, origin, clip, Actions::new(DOWNLOAD, None)).unwrap();
         let ink = crate::default_style();
         Chrome::default().paint(
             &mut frame,
@@ -658,10 +739,10 @@ mod tests {
             Some("󰈔"),
         );
         assert_eq!(frame.rows[0].cells[2].text, "│");
-        assert_eq!(frame.rows[0].cells[3].text, " ");
+        assert_eq!(frame.rows[0].cells[4].text, " ");
         assert_eq!(frame.rows[1].cells[2].text, "╰");
         assert_eq!(frame.rows[1].cells[3].text, "─");
-        assert_eq!(frame.rows[1].cells[4].text, " ");
+        assert_eq!(frame.rows[1].cells[5].text, " ");
     }
 
     #[test]

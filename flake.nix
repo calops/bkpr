@@ -138,7 +138,10 @@
               pkgs.planus
               (pkgs.python3.withPackages (ps: [ ps.pyte ]))
             ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.xdotool ];
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.glib
+              pkgs.xdotool
+            ];
           };
           harnesses = pkgs.mkShell {
             name = "bkpr-harnesses";

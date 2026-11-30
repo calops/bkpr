@@ -299,25 +299,31 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         provider.stop("pi", "Verified the peer attachments locally by checksum.")
 
 
-def preview_samples(content: str, grid: dict, size: tuple[int, int]) -> list[tuple[int, int]]:
+def preview_samples(content: str, grid: dict, image: Image.Image) -> list[tuple[int, int]]:
     top, line = next((row, line) for row, line in enumerate(content.splitlines()) if "preview.png" in line)
-    left = wcswidth(line.partition("preview.png")[0]) - 4  # Three tile cells and the label gutter.
-    cw, x_margin = divmod(size[0], grid["columns"])
-    ch, y_margin = divmod(size[1], grid["lines"])
-    require(left >= 0 and cw > 0 and ch > 0 and x_margin <= 1 and y_margin <= 1,
-            f"Unexpected Kitty viewport for the checkerboard: {size}, {grid}")
-    box_width, box_height = 3 * cw, 3 * ch
-    width = min(box_width, box_height * PNG_WIDTH // PNG_HEIGHT)
-    height = min(box_height, box_width * PNG_HEIGHT // PNG_WIDTH)
-
-    def origin(space, extent, cell):
-        # Bkpr aligns the preview's trailing edge to a whole Kitty cell.
-        offset = -extent % cell
-        return (space - extent - offset) // (2 * cell) * cell + offset
-
-    x = left * cw + origin(box_width, width, cw)
-    y = top * ch + origin(box_height, height, ch)
-    return [(x + width * i // 4, y + height * j // 4) for j in (1, 3) for i in (1, 3)]
+    cw, x_margin = divmod(image.width, grid["columns"])
+    ch, y_margin = divmod(image.height, grid["lines"])
+    require(cw > 0 and ch > 0 and x_margin <= 1 and y_margin <= 1,
+            f"Unexpected Kitty viewport for the checkerboard: {image.size}, {grid}")
+    tile_columns = 6
+    left = wcswidth(line.partition("preview.png")[0]) - tile_columns - 1
+    require(left >= 0, "Checkerboard card has no room left of its label")
+    x, y = left * cw, top * ch
+    inset = max(1, min(cw, ch) // 5)
+    points = [
+        (col, row)
+        for row in range(y + inset, y + 3 * ch - inset)
+        for col in range(x + inset, x + tile_columns * cw - inset)
+        if image.getpixel((col, row)) in (BLUE, GOLD)
+    ]
+    if not points:
+        return []
+    cols, rows = zip(*points, strict=True)
+    left, top = min(cols), min(rows)
+    width, height = max(cols) - left + 1, max(rows) - top + 1
+    if width < 8 or height < 8 or abs(width * PNG_HEIGHT - height * PNG_WIDTH) > 2 * PNG_WIDTH:
+        return []
+    return [(left + width * i // 4, top + height * j // 4) for j in (1, 3) for i in (1, 3)]
 
 
 def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict:
@@ -364,6 +370,8 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
     expected = ["#desk", *POSTS.values(), *(item.name for actor in ACTORS for item in artifacts()[actor])]
     content = screen(lambda text: "Details" not in text and all(item in text for item in expected),
                      "Both posts and their named PDF and image cards on the actual #desk surface")
+    require("channel-artifacts/" not in content and "local:/" not in content,
+            "Managed attachment cards exposed a private snapshot path in history")
     text_path, image_path = evidence / "channel.txt", evidence / "channel.png"
     text_path.write_text(content, encoding="utf-8")
     # Kitty's text grid can be ready before its graphics are physically visible.
@@ -373,7 +381,7 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
         while (remaining := deadline - time.monotonic()) > 0:
             owned.command([tools["import"], "-window", window_id, candidate], timeout=remaining)
             with Image.open(candidate) as frame, frame.convert("RGB") as rgb:
-                points = preview_samples(content, grid, frame.size)
+                points = preview_samples(content, grid, rgb)
                 if ([rgb.getpixel(point) for point in points] == [BLUE, GOLD, GOLD, BLUE]
                         and time.monotonic() < deadline):
                     break

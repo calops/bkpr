@@ -597,7 +597,7 @@ impl ArtifactWriter {
         let mut published = PublishedArtifact {
             directory: self.directory,
             path: self.path,
-            executable: executable_content(prefix),
+            content: executable_content(prefix),
             stamp: [0; 40],
             rollback: true,
         };
@@ -674,7 +674,7 @@ impl Write for ArtifactWriter {
 pub(super) struct PublishedArtifact {
     directory: Arc<Directory>,
     path: PathBuf,
-    executable: bool,
+    content: ExecutableContent,
     stamp: [u8; 40],
     rollback: bool,
 }
@@ -690,9 +690,15 @@ impl PublishedArtifact {
         &self.stamp
     }
 
-    /// Flags recognized executable or launcher content, extensions and MIME labels.
+    /// Flags executable or launcher artifacts, except source labels that can be copied as text.
     pub(super) fn download_only(&self, display_name: &str, mime_type: &str) -> bool {
-        if self.executable
+        if matches!(self.content, ExecutableContent::Restricted) {
+            return true;
+        }
+        if bkpr_protocol::channels::is_source_text_label(display_name, mime_type) {
+            return false;
+        }
+        if matches!(self.content, ExecutableContent::Script)
             || display_extension(display_name).is_some_and(|extension| {
                 EXECUTABLE_EXTENSIONS
                     .iter()
@@ -795,7 +801,13 @@ const EXECUTABLE_MIME_TYPES: &[&str] = &[
     "text/x-shellscript",
 ];
 
-fn executable_content(prefix: &[u8]) -> bool {
+enum ExecutableContent {
+    Ordinary,
+    Script,
+    Restricted,
+}
+
+fn executable_content(prefix: &[u8]) -> ExecutableContent {
     if prefix.starts_with(b"MZ")
         || matches!(
             prefix.get(..4),
@@ -814,15 +826,29 @@ fn executable_content(prefix: &[u8]) -> bool {
         )
         || prefix.starts_with(b"L\0\0\0\x01\x14\x02\0\0\0\0\0\xc0\0\0\0\0\0\0F")
     {
-        return true;
+        return ExecutableContent::Restricted;
     }
     let text = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix);
-    text.starts_with(b"#!")
-        || text
-            .split(|&byte| byte == b'\n')
-            .map(<[u8]>::trim_ascii)
-            .find(|line| !line.is_empty() && !line.starts_with(b"#"))
-            .is_some_and(|line| line == b"[Desktop Entry]")
+    if text
+        .split(|&byte| byte == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .find(|line| !line.is_empty() && !line.starts_with(b"#") && !line.starts_with(b";"))
+        .is_some_and(|line| {
+            [
+                b"[Desktop Entry]".as_slice(),
+                b"[KDE Desktop Entry]",
+                b"[InternetShortcut]",
+            ]
+            .into_iter()
+            .any(|group| line.eq_ignore_ascii_case(group))
+        })
+    {
+        ExecutableContent::Restricted
+    } else if text.starts_with(b"#!") {
+        ExecutableContent::Script
+    } else {
+        ExecutableContent::Ordinary
+    }
 }
 
 #[cfg(test)]

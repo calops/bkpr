@@ -214,7 +214,7 @@ fn legacy_upload_can_reclaim_expired_files_in_the_last_request_slot() -> Result<
 }
 
 #[test]
-fn resolved_markdown_retains_a_safe_snapshot_suffix_and_executable_restriction() -> Result<()> {
+fn resolved_text_preserves_original_suffix_and_explicit_restrictions() -> Result<()> {
     let f = Fixture::new();
     let channel = f.wide(quiet());
     let access = FileAccess {
@@ -223,32 +223,54 @@ fn resolved_markdown_retains_a_safe_snapshot_suffix_and_executable_restriction()
         admit: &|ws| f.authority(&f.user, ws),
         cancelled: &|| false,
     };
-    for (key, name, suffix, bytes, download_only) in [
+    let markdown = "text/markdown";
+    let python = "text/x-python";
+    let script = b"#!/usr/bin/env python3\nprint('fixture')\n".as_slice();
+    for (key, name, suffix, mime, bytes, requested_only, download_only) in [
         (
             "notes",
             "Meeting Notes.MD",
             "md",
+            markdown,
             b"# Meeting notes\n".as_slice(),
+            false,
             false,
         ),
         (
             "plan",
             "Plan.Markdown",
             "markdown",
+            markdown,
             b"# Plan\n".as_slice(),
+            false,
             false,
         ),
         (
             "script",
             "Script.MD",
             "md",
+            markdown,
             b"#!/bin/sh\nexit\n".as_slice(),
+            false,
             true,
         ),
+        ("source", "Script.PY", "py", python, script, false, false),
+        ("restricted", "Private.py", "py", python, script, true, true),
+        (
+            "disguise",
+            "Launcher.py",
+            "py",
+            python,
+            b"[Desktop Entry]\nType=Application\n",
+            false,
+            true,
+        ),
+        ("binary", "Binary.py", "py", python, b"\x7fELF", false, true),
     ] {
         let mut upload_spec = spec(bytes.len() as u64);
         upload_spec.display_name = name.into();
-        upload_spec.mime_type = "text/markdown".into();
+        upload_spec.mime_type = mime.into();
+        upload_spec.download_only = requested_only;
         let FileUploadStart::Write(mut writer) =
             f.engine.begin_file(&access, &channel, key, upload_spec)?
         else {

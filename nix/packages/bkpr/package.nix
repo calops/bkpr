@@ -8,6 +8,7 @@
   ncurses,
   git,
   glib,
+  shared-mime-info,
   gh,
   openssh,
   openssl,
@@ -25,6 +26,17 @@ stdenvNoCC.mkDerivation (
       rustPlatform.rust.cargo
       libghostty-vt.zig
     ];
+    # GLib may have no MIME database in a minimal graphical session.
+    desktopOpenWrapperArgs = lib.escapeShellArgs (
+      lib.optionals stdenvNoCC.hostPlatform.isLinux [
+        "--run"
+        ''export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"''
+        "--suffix"
+        "XDG_DATA_DIRS"
+        ":"
+        "${shared-mime-info}/share"
+      ]
+    );
     terminfoGenerator = builtins.toFile "bkpr-terminfo.zig" ''
       const std = @import("std");
       const terminfo = @import("terminfo/main.zig");
@@ -83,7 +95,7 @@ stdenvNoCC.mkDerivation (
         cargoDeps
         ;
       nativeBuildInputs = [ installShellFiles pkg-config ];
-      buildInputs = [ openssl ];
+      buildInputs = [ openssl ] ++ lib.optionals stdenvNoCC.hostPlatform.isLinux [ glib ];
       BKPR_GHOSTTY_VT_DIR = libghostty-vt;
       GHOSTTY_INSTALL_DIR = libghostty-vt;
       # Precompiled std panic/source paths must not retain a Rust compiler in
@@ -153,11 +165,16 @@ stdenvNoCC.mkDerivation (
       # Keep both authenticated native executables adjacent under their real
       # names: current_exe() finds the matching daemon beside the actual CLI.
       for program in bkpr bkprd; do
+        desktopOpenArgs=()
+        if [ "$program" = bkpr ]; then
+          desktopOpenArgs=( ${desktopOpenWrapperArgs} )
+        fi
         makeWrapper ${binaries}/bin/"$program" "$out/bin/$program" \
           --suffix PATH : ${
             lib.makeBinPath ([ git gh openssh ] ++ lib.optionals stdenvNoCC.hostPlatform.isLinux [ glib ])
           } \
-          --set BKPR_TERMINFO_DIR "${terminfo}/share/terminfo"
+          --set BKPR_TERMINFO_DIR "${terminfo}/share/terminfo" \
+          "''${desktopOpenArgs[@]}"
       done
       mkdir -p "$out/share"
       cp -rs ${binaries}/share/. "$out/share/"

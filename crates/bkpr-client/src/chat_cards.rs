@@ -4,7 +4,7 @@ use super::{Chat, Hit, Paint, chat_images, style_cells};
 use crate::attachment_desktop;
 use bkpr_protocol::{Frame, channels::*};
 use bkpr_tui_framework::{Rect, Role, Theme, text, text_width, tile};
-use std::{cell::RefCell, io::Write as _, ops::Range};
+use std::cell::Cell;
 use unicode_segmentation::UnicodeSegmentation;
 
 const DOWNLOAD: tile::Action = tile::Action {
@@ -16,18 +16,14 @@ const OPEN: tile::Action = tile::Action {
     icon: "\u{f03cc}",
 };
 
-const STACKED_LABEL_ROWS: u16 = 4;
-const SIDE_LABEL_MIN_COLUMNS: u16 = 12;
-
 pub(super) struct FileLabel {
-    name: String,
-    path: Option<String>,
-    metadata: String,
+    lines: [String; 3],
+    columns: u16,
     icon: &'static str,
     restriction: Option<&'static str>,
     actions: tile::Actions,
     preview: bool,
-    layout: RefCell<Option<LabelLayout>>,
+    clipped: Cell<(u16, [LineEnd; 3])>,
 }
 
 impl FileLabel {
@@ -50,31 +46,74 @@ impl FileLabel {
                 (
                     file.display_name.as_str(),
                     file.mime_type.as_str(),
-                    if file.download_only {
-                        Some("Download only: restricted file")
-                    } else {
-                        attachment_desktop::open_restriction(
-                            &file.display_name,
-                            &file.mime_type,
-                            attachment.byte_len,
-                        )
-                    },
+                    attachment_desktop::open_restriction(file, attachment.byte_len),
                 )
             },
         );
+        let lines = [
+            display_label(name.as_bytes()),
+            display_label(mime.as_bytes()),
+            FileSize(attachment.byte_len).to_string(),
+        ];
+        let columns = lines.iter().map(|line| text_width(line)).max().unwrap_or(0);
         Self {
-            name: display_label(name.as_bytes()),
-            path: file.map(|f| display_label(f.host_path.as_os_str().as_encoded_bytes())),
-            metadata: format!(
-                "{} · {}",
-                display_label(mime.as_bytes()),
-                FileSize(attachment.byte_len)
-            ),
+            lines,
+            columns: u16::try_from(columns).unwrap_or(u16::MAX),
             icon: file_icon(name, mime),
             restriction,
             actions: tile::Actions::new(DOWNLOAD, restriction.is_none().then_some(OPEN)),
             preview: attachment.may_have_thumbnail(),
-            layout: RefCell::new(None),
+            clipped: Cell::default(),
+        }
+    }
+
+    pub(super) fn columns(&self) -> u16 {
+        self.columns
+    }
+
+    fn paint(&self, paint: &mut Paint, x: u16, y: i32, width: u16, theme: &Theme) {
+        if width == 0 {
+            return;
+        }
+        let (cached_width, mut ends) = self.clipped.get();
+        if cached_width != width {
+            ends = self.lines.each_ref().map(|line| {
+                let end = LineEnd::prefix(line, width);
+                if end.byte < line.len() && end.columns == width {
+                    LineEnd::prefix(line, width - 1)
+                } else {
+                    end
+                }
+            });
+            self.clipped.set((width, ends));
+        }
+        let frame = &mut paint.surface.frame;
+        for (i, ((line, end), role)) in self
+            .lines
+            .iter()
+            .zip(ends)
+            .zip([Role::Info, Role::Muted, Role::Secondary])
+            .enumerate()
+        {
+            let Ok(y) = u16::try_from(y + i as i32) else {
+                continue;
+            };
+            if !paint.history.contains(x, y) {
+                continue;
+            }
+            text(frame, x, y, &line[..end.byte], false);
+            let truncated = end.byte < line.len();
+            if truncated {
+                text(frame, x + end.columns, y, "…", false);
+            }
+            style_cells(
+                frame,
+                x,
+                y,
+                end.columns + u16::from(truncated),
+                theme.style(role),
+                None,
+            );
         }
     }
 }
@@ -99,7 +138,17 @@ impl std::fmt::Display for FileSize {
 }
 
 fn file_icon(name: &str, mime: &str) -> &'static str {
-    match mime {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    let family = essence.split('/').next().unwrap_or(essence);
+    if family.eq_ignore_ascii_case("image")
+        || (essence.eq_ignore_ascii_case("application/octet-stream")
+            && mime_guess::from_path(name)
+                .first_raw()
+                .is_some_and(|kind| kind.starts_with("image/")))
+    {
+        return "\u{f021f}"; // file-image
+    }
+    match essence {
         "application/pdf" => "\u{f0226}", // file-pdf-box
         "application/zip"
         | "application/gzip"
@@ -112,7 +161,6 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
         | "application/zstd" => "\u{f06eb}", // folder-zip
         "text/markdown" | "text/x-markdown" => "\u{f0354}", // language-markdown
         "application/json" | "application/xml" | "text/html" => "\u{f022e}", // file-code
-        _ if mime.starts_with("image/") => "\u{f021f}", // file-image
         _ if mime.starts_with("audio/") => "\u{f0223}", // file-music
         _ if mime.starts_with("video/") => "\u{f022b}", // file-video
         _ if mime.starts_with("text/") => "\u{f0219}", // file-document
@@ -154,158 +202,6 @@ impl LineEnd {
     }
 }
 
-struct Wrapped {
-    escaped: Option<String>,
-    ends: Vec<LineEnd>,
-}
-
-impl Wrapped {
-    fn new(value: &str, columns: u16) -> Self {
-        let mut ends = Vec::new();
-        let escaped = if Self::wrap(value, columns, &mut ends) {
-            None
-        } else {
-            // A grapheme that cannot be painted in this width still has a readable,
-            // lossless representation. Other graphemes are never split or trimmed.
-            let mut printable = String::with_capacity(value.len());
-            for glyph in value.graphemes(true) {
-                if (1..=usize::from(columns)).contains(&text_width(glyph)) {
-                    printable.push_str(glyph);
-                } else {
-                    printable.extend(glyph.chars().flat_map(char::escape_unicode));
-                }
-            }
-            ends.clear();
-            let wrapped = Self::wrap(&printable, columns, &mut ends);
-            debug_assert!(wrapped);
-            Some(printable)
-        };
-        Self { escaped, ends }
-    }
-
-    fn wrap(value: &str, columns: u16, ends: &mut Vec<LineEnd>) -> bool {
-        let mut used = 0;
-        for (byte, glyph) in value.grapheme_indices(true) {
-            let advance = text_width(glyph);
-            if advance == 0 || advance > usize::from(columns) {
-                return false;
-            }
-            let advance = advance as u16;
-            if advance > columns - used {
-                ends.push(LineEnd {
-                    byte,
-                    columns: used,
-                });
-                used = 0;
-            }
-            used += advance;
-        }
-        if used != 0 {
-            ends.push(LineEnd {
-                byte: value.len(),
-                columns: used,
-            });
-        }
-        true
-    }
-
-    fn line<'a>(&'a self, value: &'a str, index: usize) -> (&'a str, u16) {
-        let value = self.escaped.as_deref().unwrap_or(value);
-        let end = self.ends[index];
-        let start = if index == 0 {
-            0
-        } else {
-            self.ends[index - 1].byte
-        };
-        (&value[start..end.byte], end.columns)
-    }
-}
-
-struct DetailPage {
-    name: Range<usize>,
-    path: Range<usize>,
-}
-
-struct Details {
-    host: String,
-    path: String,
-    path_lines: Wrapped,
-    rows: usize,
-    pages: Vec<DetailPage>,
-}
-
-impl Details {
-    fn paginate(&mut self, name_lines: usize, rows: usize) {
-        self.pages.clear();
-        self.rows = rows;
-        let (mut name, mut path) = (0, 0);
-        let path_lines = self.path_lines.ends.len();
-        loop {
-            let (name_left, path_left) = (name_lines - name, path_lines - path);
-            let repeat_name = name == 1 && name_lines == 1 && rows > 1;
-            let start = if repeat_name { 0 } else { name };
-            let name_count = if repeat_name {
-                1
-            } else {
-                name_left.min(rows - usize::from(path_left > 0 && rows > 1))
-            };
-            let path_count = path_left.min(rows - name_count);
-            self.pages.push(DetailPage {
-                name: start..start + name_count,
-                path: path..path + path_count,
-            });
-            name = start + name_count;
-            path += path_count;
-            if (name, path) == (name_lines, path_lines) {
-                break;
-            }
-        }
-    }
-}
-
-struct LabelLayout {
-    columns: u16,
-    name: Wrapped,
-    metadata: LineEnd,
-    details: Option<Details>,
-}
-
-impl LabelLayout {
-    fn new(label: &FileLabel, columns: u16) -> Self {
-        Self {
-            columns,
-            name: Wrapped::new(&label.name, columns),
-            metadata: LineEnd::prefix(&label.metadata, columns),
-            details: None,
-        }
-    }
-
-    fn prepare_details(&mut self, path: Option<&str>, host: &str, rows: usize) {
-        if self
-            .details
-            .as_ref()
-            .is_none_or(|details| path.is_some() && details.host != host)
-        {
-            let qualified = path.map_or_else(String::new, |path| format!("{host}:{path}"));
-            self.details = Some(Details {
-                host: if path.is_some() {
-                    host.to_owned()
-                } else {
-                    String::new()
-                },
-                path_lines: Wrapped::new(&qualified, self.columns),
-                path: qualified,
-                rows: 0,
-                pages: Vec::new(),
-            });
-        }
-        let details = self.details.as_mut().expect("initialized above");
-        if details.rows != rows {
-            details.paginate(self.name.ends.len(), rows);
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat) struct CardKey {
     pub(super) sequence: u64,
@@ -316,14 +212,13 @@ pub(super) struct PaintedCard {
     key: CardKey,
     layout: tile::Layout,
     idle_icon: Option<&'static str>,
+    restriction: Option<&'static str>,
 }
 
 #[derive(Default)]
 pub(super) struct Cards {
     pub(super) visible: Vec<PaintedCard>,
     pub(super) focus: Option<(CardKey, usize)>,
-    detail_page: usize,
-    last_page: usize,
     chrome: tile::Chrome,
 }
 
@@ -348,21 +243,7 @@ impl Cards {
     }
 
     fn set_focus(&mut self, focus: Option<(CardKey, usize)>) {
-        if self.focus.map(|(key, _)| key) != focus.map(|(key, _)| key) {
-            self.detail_page = 0;
-            self.last_page = 0;
-        }
         self.focus = focus;
-    }
-
-    fn page_details(&mut self, forward: bool) -> bool {
-        let requested = self
-            .detail_page
-            .saturating_add_signed(if forward { 1 } else { -1 })
-            .min(self.last_page);
-        let changed = requested != self.detail_page;
-        self.detail_page = requested;
-        changed
     }
 
     pub(super) fn hovered(&self, pointer: Option<(u16, u16)>) -> Option<(CardKey, Option<usize>)> {
@@ -435,200 +316,6 @@ impl Cards {
     }
 }
 
-fn stacked(dim: tile::Dimensions, width: u16) -> bool {
-    width.saturating_sub(dim.width) <= SIDE_LABEL_MIN_COLUMNS
-}
-
-pub(super) fn rows(dim: tile::Dimensions, width: u16) -> u16 {
-    dim.height
-        + 1
-        + if stacked(dim, width) {
-            STACKED_LABEL_ROWS
-        } else {
-            0
-        }
-}
-
-struct LabelArea {
-    x: u16,
-    y: i32,
-    columns: u16,
-    rows: u16,
-}
-
-struct DetailView {
-    caption: &'static str,
-    focus_page: Option<usize>,
-}
-
-impl LabelArea {
-    fn new(dim: tile::Dimensions, x: u16, y: i32, width: u16) -> Self {
-        if stacked(dim, width) {
-            Self {
-                x,
-                y: y + i32::from(dim.height),
-                columns: width,
-                rows: STACKED_LABEL_ROWS,
-            }
-        } else {
-            Self {
-                x: x + dim.width + 1,
-                y,
-                columns: width - dim.width - 1,
-                rows: dim.height,
-            }
-        }
-    }
-
-    fn paint(
-        mut self,
-        paint: &mut Paint,
-        label: &FileLabel,
-        theme: &Theme,
-        host: &str,
-        view: Option<DetailView>,
-    ) -> (usize, usize) {
-        let history = paint.history;
-        let history_rows = i32::from(history.y)..i32::from(history.y) + i32::from(history.height);
-        if view.is_some() {
-            // Page through the rows that can actually be seen at a scroll edge.
-            let end = (self.y + i32::from(self.rows)).min(history_rows.end);
-            self.y = self.y.max(history_rows.start);
-            self.rows = end.saturating_sub(self.y).max(0) as u16;
-        }
-        if self.columns == 0 || self.rows == 0 {
-            return (0, 0);
-        }
-        let mut cache = label.layout.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|layout| layout.columns != self.columns)
-        {
-            *cache = Some(LabelLayout::new(label, self.columns));
-        }
-        let layout = cache.as_mut().expect("initialized above");
-        let mut draw = |offset: usize, indent: u16, role: Role, content: (&str, u16)| {
-            debug_assert!(offset < usize::from(self.rows));
-            let y = self.y + offset as i32;
-            if content.1 != 0 && history_rows.contains(&y) {
-                debug_assert!(indent + content.1 <= self.columns);
-                let frame = &mut paint.surface.frame;
-                let (x, y) = (self.x + indent, y as u16);
-                text(frame, x, y, content.0, false);
-                style_cells(frame, x, y, content.1, theme.style(role), None);
-            }
-        };
-        let metadata = (
-            &label.metadata[..layout.metadata.byte],
-            layout.metadata.columns,
-        );
-        let Some(view) = view else {
-            if !layout.name.ends.is_empty() {
-                draw(0, 0, Role::Info, layout.name.line(&label.name, 0));
-            }
-            if self.rows > 1 {
-                draw(1, 0, Role::Muted, metadata);
-            }
-            return (0, 0);
-        };
-        let controls = match self.rows {
-            1 => 0,
-            2 | 3 => 1,
-            _ => 2,
-        };
-        let data_rows = usize::from(self.rows - controls);
-        layout.prepare_details(label.path.as_deref(), host, data_rows);
-        let details = layout.details.as_ref().expect("prepared above");
-        let last_page = details.pages.len() - 1;
-        let page = view.focus_page.unwrap_or(0).min(last_page);
-        let lines = &details.pages[page];
-        let mut offset = 0;
-        for index in lines.name.clone() {
-            let part = layout.name.line(&label.name, index);
-            draw(offset, 0, Role::Info, part);
-            if controls == 1
-                && offset == 0
-                && part.1.saturating_add(metadata.1).saturating_add(2) <= self.columns
-            {
-                draw(offset, self.columns - metadata.1, Role::Muted, metadata);
-            }
-            offset += 1;
-        }
-        let caption = LineEnd::prefix(view.caption, self.columns);
-        let caption = (&view.caption[..caption.byte], caption.columns);
-        for (content, role) in [(metadata, Role::Muted), (caption, Role::Accent)]
-            .into_iter()
-            .skip(2 - usize::from(controls))
-        {
-            let with_hint = last_page != 0 && (role == Role::Muted || controls == 1);
-            let mut buffer = [0; 64];
-            let spare = self.columns.saturating_sub(content.1.saturating_add(1));
-            if with_hint && (role == Role::Muted || spare > 0) {
-                let width = if spare == 0 { self.columns } else { spare };
-                let hint = page_hint(
-                    &mut buffer,
-                    width,
-                    page,
-                    last_page,
-                    view.focus_page.is_some(),
-                );
-                let indent = self.columns - hint.1;
-                if content.1 < indent {
-                    draw(offset, 0, role, content);
-                }
-                draw(offset, indent, Role::Accent, hint);
-            } else {
-                draw(offset, 0, role, content);
-            }
-            offset += 1;
-        }
-        for index in lines.path.clone() {
-            draw(
-                offset,
-                0,
-                Role::Secondary,
-                details.path_lines.line(&details.path, index),
-            );
-            offset += 1;
-        }
-        (page, last_page)
-    }
-}
-
-fn page_hint(
-    buffer: &mut [u8; 64],
-    columns: u16,
-    page: usize,
-    last_page: usize,
-    focused: bool,
-) -> (&str, u16) {
-    let (key, arrow) = if page < last_page {
-        ("PgDn", "↓")
-    } else {
-        ("PgUp", "↑")
-    };
-    let instruction = if !focused {
-        "Click tile, PgDn"
-    } else if page != 0 && page < last_page {
-        "PgUp/PgDn"
-    } else {
-        key
-    };
-    for suffix in [instruction, key] {
-        let mut remaining = buffer.as_mut_slice();
-        write!(remaining, "{}/{} {suffix}", page + 1, last_page + 1)
-            .expect("page numbers and hint fit the buffer");
-        let len = 64 - remaining.len();
-        if len <= usize::from(columns) {
-            return (
-                std::str::from_utf8(&buffer[..len]).expect("ASCII hint"),
-                len as u16,
-            );
-        }
-    }
-    if columns >= 4 { (key, 4) } else { (arrow, 1) }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_content(
     paint: &mut Paint,
@@ -644,10 +331,9 @@ pub(super) fn paint_content(
     width: u16,
     theme: &Theme,
     graphics: bool,
-    host: &str,
 ) {
     let area = paint.history;
-    let layout = tile::Layout::new((x, y), area, label.actions);
+    let layout = tile::Layout::new(dim, (x, y), area, label.actions);
     let focused = paint
         .cards
         .focus
@@ -693,26 +379,12 @@ pub(super) fn paint_content(
             key,
             layout,
             idle_icon: (paint.images.placements.len() == prior).then_some(label.icon),
+            restriction: label.restriction,
         });
     }
-    let view = revealed.then(|| {
-        let selected = focused.or_else(|| {
-            let (px, py) = interaction.pointer?;
-            layout?.action_at(px, py)
-        });
-        let caption = label
-            .restriction
-            .or_else(|| selected.and_then(|index| label.actions.name(index)))
-            .unwrap_or("Download · Open");
-        DetailView {
-            caption,
-            focus_page: focused.map(|_| paint.cards.detail_page),
-        }
-    });
-    let (page, last_page) = LabelArea::new(dim, x, y, width).paint(paint, label, theme, host, view);
-    if focused.is_some() {
-        paint.cards.detail_page = page;
-        paint.cards.last_page = last_page;
+    let offset = dim.width.saturating_add(1);
+    if offset < width {
+        label.paint(paint, x + offset, y, width - offset, theme);
     }
 }
 
@@ -726,10 +398,16 @@ impl Chat {
         }
     }
 
-    pub(in crate::app::chat) fn page_file_details(&mut self, forward: bool) {
-        if self.paint.cards.page_details(forward) {
-            self.redraw();
-        }
+    pub(in crate::app::chat) fn focused_file_action(
+        &self,
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        let (key, index) = self.paint.cards.focus?;
+        let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
+        card.layout.action(index)?;
+        Some((
+            if index == 0 { DOWNLOAD.name } else { OPEN.name },
+            card.restriction,
+        ))
     }
 
     pub(in crate::app::chat) fn files_visible(&self) -> bool {
@@ -796,7 +474,6 @@ mod tests {
         sequence: 42,
         slot: 0,
     };
-    const HOST: &str = "ssh";
     const SIZE: Size = Size {
         cols: 80,
         rows: 28,
@@ -855,7 +532,7 @@ mod tests {
                     ..Paint::default()
                 },
                 theme: theme(),
-                dim: tile::Dimensions::COMPACT,
+                dim: tile::Dimensions::compact(width),
             }
         }
 
@@ -881,17 +558,16 @@ mod tests {
                 area.width,
                 &self.theme,
                 false,
-                HOST,
             );
         }
 
         fn labels(&self, y: i32) -> Vec<String> {
             let area = self.paint.history;
-            let label = LabelArea::new(self.dim, area.x, y, area.width);
-            (label.y..label.y + i32::from(label.rows))
+            let x = area.x + self.dim.width + 1;
+            (y..y + i32::from(self.dim.height))
                 .map(|y| {
                     self.paint.surface.frame.rows[y as usize].cells
-                        [usize::from(label.x)..usize::from(label.x + label.columns)]
+                        [usize::from(x)..usize::from(area.x + area.width)]
                         .iter()
                         .map(|cell| cell.text.as_str())
                         .collect::<String>()
@@ -900,40 +576,26 @@ mod tests {
                 })
                 .collect()
         }
-
-        fn role_text(&self, role: Role) -> String {
-            self.paint
-                .surface
-                .frame
-                .rows
-                .iter()
-                .flat_map(|row| &row.cells)
-                .filter(|cell| &cell.style == self.theme.style(role))
-                .map(|cell| cell.text.as_str())
-                .collect()
-        }
     }
 
     #[test]
-    fn narrow_hover_keeps_action_hits_and_reserved_label_rows() {
-        let mut fixture = Fixture::new(8);
+    fn hover_keeps_metadata_static_and_does_not_disclose_the_path() {
+        let mut fixture = Fixture::new(30);
         let top = 2;
-        let file = attachment(
-            "abcd e\u{301}👩‍🔬  unusually long name.pdf",
-            "/srv/snapshots/long.pdf",
-        );
+        let file = attachment("résumé.pdf", "/private/temp/snapshot");
         let label = FileLabel::new(&file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].layout;
-        assert_eq!(fixture.labels(top)[0], "abcd e\u{301}👩‍🔬");
+        let expected = ["résumé.pdf", "application/pdf", "113 B"];
+        assert_eq!(fixture.labels(top), expected);
         let download = idle.action(0).unwrap();
         let open = idle.action(1).unwrap();
         assert!(!fixture.paint.has_hit(Hit::FileAction(KEY, 0)));
 
         fixture.reset_frame();
         fixture.paint.button_pointer = Some((idle.outer().x, idle.outer().y));
-        let next = top as u16 + rows(fixture.dim, area.width);
+        let next = top as u16 + fixture.dim.height;
         text(
             &mut fixture.paint.surface.frame,
             area.x,
@@ -961,11 +623,7 @@ mod tests {
             fixture.paint.button_at((open.x, open.y)),
             Some((open, Hit::FileAction(KEY, 1)))
         );
-        let labels = fixture.labels(top);
-        assert_eq!(labels[0], "abcd e\u{301}👩‍🔬");
-        assert!(labels[1].contains("PgDn"));
-        assert_eq!(labels[2], "Download");
-        assert_eq!(labels[3], "ssh:/srv");
+        assert_eq!(fixture.labels(top), expected);
         let cells = &fixture.paint.surface.frame.rows;
         assert_eq!(
             cells[usize::from(next)].cells[usize::from(area.x)].text,
@@ -978,131 +636,62 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_detail_pages_preserve_graphemes_spaces_and_card_identity() {
-        let mut fixture = Fixture::new(12);
-        let top = 2;
-        let name = "abcd e\u{301}👩‍🔬  密集な名前 — end.pdf";
-        let path = "/srv/a long 👩‍🔬 path/é  終わり.pdf";
-        let file = attachment(name, path);
-        let label = FileLabel::new(&file);
-        fixture.draw(KEY, top, &file, &label);
-        let focus = fixture.paint.cards.next(true);
-        assert_eq!(focus, Some((KEY, 0)));
-        fixture.paint.cards.set_focus(focus);
-        assert!(!fixture.paint.cards.page_details(false));
-
-        let (mut painted_name, mut painted_path) = (String::new(), String::new());
-        loop {
-            fixture.reset_frame();
-            fixture.draw(KEY, top, &file, &label);
-            assert!(fixture.labels(top).iter().any(|line| line == DOWNLOAD.name));
-            assert!(fixture.paint.has_hit(Hit::FileAction(KEY, 0)));
-            painted_name.push_str(&fixture.role_text(Role::Info));
-            painted_path.push_str(&fixture.role_text(Role::Secondary));
-            if !fixture.paint.cards.page_details(true) {
-                break;
-            }
-        }
-        assert_eq!(painted_name, name);
-        assert_eq!(painted_path, format!("{HOST}:{path}"));
-        assert!(fixture.labels(top).iter().any(|line| line.contains("PgUp")));
-        assert!(fixture.paint.cards.page_details(false));
-        let page = fixture.paint.cards.detail_page;
-        let focus = fixture.paint.cards.next(true);
-        assert_eq!(focus, Some((KEY, 1)));
-        fixture.paint.cards.set_focus(focus);
-        assert_eq!(fixture.paint.cards.detail_page, page);
-        fixture.reset_frame();
-        fixture.draw(KEY, top, &file, &label);
-        assert!(fixture.labels(top).iter().any(|line| line == OPEN.name));
-
-        let other = CardKey { slot: 1, ..KEY };
-        fixture.draw(other, top + i32::from(rows(fixture.dim, 12)), &file, &label);
-        let focus = fixture.paint.cards.next(true);
-        assert_eq!(focus, Some((other, 0)));
-        fixture.paint.cards.set_focus(focus);
-        assert_eq!(fixture.paint.cards.detail_page, 0);
-        fixture.reset_frame();
-        fixture.draw(KEY, top, &file, &label);
-        assert!(fixture.paint.cards.discard_hidden_focus());
-        assert!(fixture.paint.cards.focus.is_none());
-    }
-
-    #[test]
-    fn fitting_labels_show_filename_path_metadata_and_verbatim_action_captions() {
-        let mut fixture = Fixture::new(64);
-        let top = 2;
-        let file = attachment("real name.pdf", "/srv/real name.pdf");
-        let label = FileLabel::new(&file);
-        fixture.paint.button_pointer = Some((fixture.paint.history.x, top as u16));
-        fixture.draw(KEY, top, &file, &label);
-        let lines = fixture.labels(top);
-        assert!(lines[0].starts_with("real name.pdf"));
-        assert!(lines[0].ends_with("application/pdf · 113 B"));
-        assert_eq!(lines[1], "Download · Open");
-        assert_eq!(lines[2], "ssh:/srv/real name.pdf");
-        assert!(!fixture.labels(top).iter().any(|line| line.contains("Pg")));
-        fixture.reset_frame();
-        fixture.paint.button_pointer = None;
-        fixture.paint.cards.set_focus(Some((KEY, 1)));
-        fixture.draw(KEY, top, &file, &label);
-        assert_eq!(fixture.labels(top)[1], OPEN.name);
-        assert!(!fixture.paint.cards.page_details(true));
-    }
-
-    #[test]
-    fn single_column_preserves_unpaintable_graphemes_as_visible_escapes() {
-        let file = attachment("🦀.pdf", "/a");
-        let label = FileLabel::new(&file);
-        let mut fixture = Fixture::new(1);
-        let area = fixture.paint.history;
-        let label_area = || LabelArea::new(fixture.dim, area.x, i32::from(area.y), area.width);
-        let mut name = String::new();
-        let mut page = 0;
-        loop {
-            fixture.paint.surface = UiSurface::new(SIZE);
-            let (painted, last) = label_area().paint(
+    fn adjacent_png_and_jpeg_only_request_the_png() {
+        let mut fixture = Fixture::new(72);
+        let mut wanted = Vec::new();
+        let mut cache = chat_images::Cache::default();
+        let channel = ChannelId("gallery".into());
+        for (slot, (name, mime)) in [("diagram.png", "image/png"), ("photo.jpg", "image/jpeg")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut file = attachment(name, "/private/snapshot");
+            file.id = AttachmentId(name.into());
+            file.file.as_mut().unwrap().mime_type = mime.into();
+            paint_content(
                 &mut fixture.paint,
-                &label,
+                &mut cache,
+                &mut wanted,
+                &channel,
+                &file,
+                &FileLabel::new(&file),
+                CardKey { slot, ..KEY },
+                fixture.dim,
+                2 + slot as u16 * 30,
+                2,
+                29,
                 &fixture.theme,
-                HOST,
-                Some(DetailView {
-                    caption: OPEN.name,
-                    focus_page: Some(page),
-                }),
+                true,
             );
-            assert_eq!(page, painted);
-            name.push_str(&fixture.role_text(Role::Info));
-            if page == last {
-                assert!(fixture.role_text(Role::Accent).contains('↑'));
-                break;
-            }
-            assert!(fixture.role_text(Role::Accent).contains('↓'));
-            page += 1;
         }
-        assert_eq!(name, r"\u{1f980}.pdf");
-        assert_eq!(display_label(b"/a\n/\xff"), r"/a\n/\xff");
+        assert_eq!(wanted, [AttachmentId("diagram.png".into())]);
+        assert_eq!(fixture.paint.cards.visible[1].idle_icon, Some("\u{f021f}"));
     }
 
     #[test]
-    fn clipped_focused_labels_page_through_only_visible_history_rows() {
-        let file = attachment("visible.pdf", "/long/path/to/visible.pdf");
+    fn keyboard_traversal_preserves_card_identity_in_a_shared_row() {
+        let mut fixture = Fixture::new(64);
+        let file = attachment("report.pdf", "/private/snapshot");
         let label = FileLabel::new(&file);
-        let mut fixture = Fixture::new(27);
-        fixture.paint.history.y = 3;
-        fixture.paint.history.height = 3;
-        fixture.paint.cards.set_focus(Some((KEY, 0)));
-        let (mut name, mut path) = (String::new(), String::new());
-        loop {
+        let other = CardKey { slot: 1, ..KEY };
+        let draw = |f: &mut Fixture| {
+            f.draw(KEY, 2, &file, &label);
+            f.paint.history.x += 30;
+            f.paint.history.width -= 30;
+            f.draw(other, 2, &file, &label);
+            f.paint.history.x -= 30;
+            f.paint.history.width += 30;
+        };
+        draw(&mut fixture);
+        for target in [(KEY, 0), (KEY, 1), (other, 0), (other, 1)] {
+            assert_eq!(fixture.paint.cards.next(true), Some(target));
+            fixture.paint.cards.set_focus(Some(target));
             fixture.reset_frame();
-            fixture.draw(KEY, 2, &file, &label);
-            name.push_str(&fixture.role_text(Role::Info));
-            path.push_str(&fixture.role_text(Role::Secondary));
-            if !fixture.paint.cards.page_details(true) {
-                break;
-            }
+            draw(&mut fixture);
+            assert!(fixture.paint.has_hit(Hit::FileAction(target.0, target.1)));
         }
-        assert_eq!(name, "visible.pdf");
-        assert_eq!(path, "ssh:/long/path/to/visible.pdf");
+        fixture.reset_frame();
+        fixture.draw(KEY, 2, &file, &label);
+        assert!(fixture.paint.cards.discard_hidden_focus());
     }
 }

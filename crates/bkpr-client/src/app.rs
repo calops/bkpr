@@ -1374,8 +1374,8 @@ impl App {
         if context == Context::Application && self.chat.visible() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
-            } else if self.chat.context() == Context::ChatAttachment {
-                Context::ChatAttachment
+            } else if let attachment @ Context::ChatAttachment { .. } = self.chat.context() {
+                attachment
             } else if self.chat.slash_completing() {
                 Context::ChatSlash
             } else if self.chat.picker_available(self.options.read_only) {

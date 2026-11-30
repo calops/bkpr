@@ -1509,17 +1509,14 @@ Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
-**Posted files.** User and agent attachments appear as 3×3-cell tiles separated
-by a blank row. The adjacent label shows the filename, media type and size in
-bytes, KiB, MiB or GiB. Hover or press Alt-j in the composer to reveal actions
-and the snapshot path. `local:/…` means the
-session runs on this machine; `ssh-alias:/…` names a path **on the session
-host**, not a local download destination. A legacy PNG may have no published
-path. Tab and Shift-Tab move between visible actions, Page Up and Page Down
-page through longer details, Enter activates, and Esc returns to the composer.
-Scrolling, hovering and focusing do not fetch the original. Static PNG and
-JPEG images can show a bounded thumbnail. Other files and unavailable previews
-show a filetype icon instead.
+**Posted files.** Files in one message sit side by side and wrap at the width
+of the conversation. Each tile is six columns by three rows. Its label always
+shows the original filename, media type and readable size, never a temporary
+snapshot path. Hover to reveal the buttons, or press Alt-j in the composer to
+focus them. Tab and Shift-Tab move between actions, Enter activates the action
+named in the key guide, and Esc returns to the composer. Static PNGs can show
+a bounded thumbnail; JPEG and other image types show an image icon. Browsing
+never fetches the original.
 
 * **Download** opens **Save attachment** with the filename already filled in.
   Press Enter or click **Download** to save in the displayed **client** Downloads
@@ -1530,8 +1527,8 @@ show a filetype icon instead.
   Download again and confirm replacement, or enter a different path. Saving
   never launches an application.
 * **Open** asks the client desktop to handle the verified file (`gio open` on
-  Linux, `/usr/bin/open` on macOS). It opens a local session snapshot in
-  place. For an SSH session it first verifies and caches the file under
+  Linux, `/usr/bin/open` on macOS). For passive types it opens a local snapshot
+  in place. For an SSH session it first verifies and caches the file under
   `$XDG_CACHE_HOME/bkpr/attachments` (default: `~/.cache/bkpr/attachments`).
   The cache is private, limited to 32 files and 2 GiB. Recently opened files
   are protected for at least five minutes; older files may be removed under
@@ -1540,8 +1537,10 @@ show a filetype icon instead.
 
 Open is offered for recognized raster images, PDFs, plain `.txt`/`.log` files
 and UTF-8 Markdown (`.md` or `.markdown`, up to 8 MiB). Markdown with active
-links or raw HTML is not dispatched. Executables, desktop launchers and
-unrecognized types are Download-only. A mismatch between the name, media type
+links or raw HTML is not dispatched. Supported text source, including Python,
+opens as a verified non-executable `.txt` copy, never through an interpreter.
+Download keeps the original filename and exact bytes. Binaries, desktop launchers
+and unrecognized types are Download-only. A mismatch between the name, media type
 and actual file can still prevent Open. A toast reports the result; a missing
 desktop session or handler does not prevent Download.
 
