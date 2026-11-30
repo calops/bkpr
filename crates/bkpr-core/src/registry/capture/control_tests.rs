@@ -807,6 +807,17 @@ fn authenticated_control_read_input_use_private_views_without_changing_human_aut
     let f = ControlFixture::new();
     let human = human_view(&f);
     let before = f.fixture.snapshot(&f.pane);
+    let input_log = f.fixture.home.join("control-input");
+    let await_input = |expected: &[u8]| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while fs::read(&input_log).ok().as_deref() != Some(expected) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "native input was not recorded: expected {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
     for operation in ["pane.read", "pane.inspect"] {
         let result = f
             .call(operation, json!({"pane_id":f.pane}), AgentScope::Workspace)
@@ -848,21 +859,14 @@ fn authenticated_control_read_input_use_private_views_without_changing_human_aut
         );
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        !f.fixture.home.join("control-input").exists(),
-        "input.text appended Enter"
-    );
+    assert!(!input_log.exists(), "input.text appended Enter");
     f.call(
         "input.bytes",
         json!({"pane_id":f.pane,"data":[10]}),
         AgentScope::Workspace,
     )
     .unwrap();
-    await_file(&f.fixture.home.join("control-input"));
-    assert_eq!(
-        fs::read(f.fixture.home.join("control-input")).unwrap(),
-        b"alpha"
-    );
+    await_input(b"alpha");
     f.call(
         "input.paste",
         json!({"pane_id":f.pane,"text":"beta"}),
@@ -877,14 +881,7 @@ fn authenticated_control_read_input_use_private_views_without_changing_human_aut
         AgentScope::Workspace,
     )
     .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while fs::read(f.fixture.home.join("control-input")).unwrap() != b"beta" {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "paste/key input did not reach native terminal"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    await_input(b"beta");
     assert!(
         f.raw(
             Operation::Pane {
