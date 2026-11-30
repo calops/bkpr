@@ -124,7 +124,8 @@ impl Registry {
         let process = self.admit_agent_callback(&mut launch, origin.peer)?;
         let lifetime = ProcessLifetime::observe(&process)?;
         let workspace = self.channel_caller_workspace(&launch)?;
-        let principal = format!("{}:{}", launch.grant.launch_id, launch.binding_generation);
+        let principal =
+            crate::channels::agent_mention_id(&launch.grant.launch_id, launch.binding_generation);
         let connected = || endpoint_live() && lifetime.is_alive() && launch.channel_launch_alive();
         self.with_file_channel(
             &principal,

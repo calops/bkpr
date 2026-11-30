@@ -77,7 +77,7 @@ fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
     await_file(&request);
     let (channel_id, attachment_id): (ChannelId, AttachmentId) =
         serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
-    let status: bkpr_protocol::Response = serde_json::from_value(wire(
+    let status = wire(
         socket,
         Operation::Agent {
             launch_id: grant.launch_id.clone(),
@@ -90,17 +90,13 @@ fn paused_file_download(home: &Path, socket: &Path, grant: CaptureGrant) {
                 }),
             },
         },
-    ))
-    .unwrap();
-    assert!(
-        matches!(
-            status.result,
-            Some(Payload::Channels(ChannelResponse::AttachmentResolved { attachment }))
-                if attachment.id == attachment_id
-        ),
-        "{:?}",
-        status.error
     );
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(matches!(
+        serde_json::from_value::<ChannelResponse>(status["result"].clone()).unwrap(),
+        ChannelResponse::AttachmentResolved { attachment }
+            if attachment.id == attachment_id
+    ));
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
