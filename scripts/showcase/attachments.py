@@ -328,8 +328,10 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
     x = int((line.index(WORKSPACE) + len(WORKSPACE) / 2) * int(geometry["WIDTH"]) / grid["columns"])
     y = int((row + 0.5) * int(geometry["HEIGHT"]) / grid["lines"])
     owned.command([tools["xdotool"], "mousemove", "--window", window_id, x, y, "click", "1"])
-    expected = ["#desk", *POSTS.values(), "report.pdf", "preview.png"]
-    content = screen(lambda text: all(item in text for item in expected),
+    owned.command([tools["xdotool"], "mousemove", "--window", window_id,
+                   int(geometry["WIDTH"]) * 3 // 4, int(geometry["HEIGHT"]) * 4 // 5])
+    expected = ["#desk", *POSTS.values(), *(item.name for actor in ACTORS for item in artifacts()[actor])]
+    content = screen(lambda text: "Details" not in text and all(item in text for item in expected),
                      "Both posts and their named PDF and image cards on the actual #desk surface")
     text_path, image_path = evidence / "channel.txt", evidence / "channel.png"
     text_path.write_text(content, encoding="utf-8")
