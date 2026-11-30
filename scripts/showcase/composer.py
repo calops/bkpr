@@ -2,7 +2,7 @@
 """Exercise a real Kitty paste into local and SSH channel drafts using a private Pi reader.
 
 nix develop .#showcase --command python3 scripts/showcase/composer.py \
-    --pair target/debug --xclip /absolute/path/to/xclip --evidence target/smoke/composer
+    --pair target/debug --evidence target/smoke/composer
 """
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pair', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--xclip', type=Path, required=True)
+    parser.add_argument('--xclip', type=Path, default=Path('xclip'), help='Native X11 clipboard owner (default: showcase xclip)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--bootstrap', action='store_true', help='Verify private sessions, devices and readers without staging')
     mode.add_argument('--png-preview', action='store_true', help='Verify the pasted PNG and its inline pixels on a card-enabled build')
@@ -293,7 +293,7 @@ def main():
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     evidence = args.evidence.resolve()
-    switches = ['--evidence', str(evidence), '--pair', str(evidence / 'pair'), '--xclip', str(args.xclip.resolve(strict=True))]
+    switches = ['--evidence', str(evidence), '--pair', str(evidence / 'pair'), '--xclip', str(native(args.xclip))]
     if args.bootstrap:
         switches.append('--bootstrap')
     elif args.png_preview:

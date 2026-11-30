@@ -157,6 +157,7 @@
               pkgs.kitty
               pkgs.xorg-server
               pkgs.xdotool
+              pkgs.xclip
               pkgs.openssh
               pkgs.openssl
               pkgs.util-linux
