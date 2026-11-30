@@ -50,6 +50,7 @@ ACTORS = ("sender", "receiver")
 POSTS = {"sender": "Review artifacts from the sender.", "receiver": "Review artifacts from the receiver."}
 BLUE, GOLD = (76, 177, 228), (243, 200, 101)
 PNG_WIDTH, PNG_HEIGHT = 48, 32
+PNG_TITLE = "\U000f021f preview.png"
 
 
 def require(condition: bool, message: str) -> None:
@@ -300,21 +301,19 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
 
 
 def preview_samples(content: str, grid: dict, image: Image.Image) -> list[tuple[int, int]]:
-    top, line = next((row, line) for row, line in enumerate(content.splitlines()) if "preview.png" in line)
+    row, line = next((row, line) for row, line in enumerate(content.splitlines()) if PNG_TITLE in line)
     cw, x_margin = divmod(image.width, grid["columns"])
     ch, y_margin = divmod(image.height, grid["lines"])
     require(cw > 0 and ch > 0 and x_margin <= 1 and y_margin <= 1,
             f"Unexpected Kitty viewport for the checkerboard: {image.size}, {grid}")
-    tile_columns = 6
-    left = wcswidth(line.partition("preview.png")[0]) - tile_columns - 1
-    require(left >= 0, "Checkerboard card has no room left of its label")
-    x, y = left * cw, top * ch
-    inset = max(1, min(cw, ch) // 5)
+    # The fixture colors, not the card's implementation width, locate the actual image.
+    title_x = wcswidth(line.partition(PNG_TITLE)[0]) * cw
+    require(title_x > 0, "Checkerboard card has no room left of its inline icon")
     points = [
-        (col, row)
-        for row in range(y + inset, y + 3 * ch - inset)
-        for col in range(x + inset, x + tile_columns * cw - inset)
-        if image.getpixel((col, row)) in (BLUE, GOLD)
+        (x, y)
+        for y in range(row * ch, (row + 3) * ch)
+        for x in range(title_x)
+        if image.getpixel((x, y)) in (BLUE, GOLD)
     ]
     if not points:
         return []
@@ -367,7 +366,7 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
     owned.command([tools["xdotool"], "mousemove", "--window", window_id, x, y, "click", "1"])
     owned.command([tools["xdotool"], "mousemove", "--window", window_id,
                    int(geometry["WIDTH"]) * 3 // 4, int(geometry["HEIGHT"]) * 4 // 5])
-    expected = ["#desk", *POSTS.values(), *(item.name for actor in ACTORS for item in artifacts()[actor])]
+    expected = ["#desk", PNG_TITLE, *POSTS.values(), *(item.name for actor in ACTORS for item in artifacts()[actor])]
     content = screen(lambda text: "Details" not in text and all(item in text for item in expected),
                      "Both posts and their named PDF and image cards on the actual #desk surface")
     require("channel-artifacts/" not in content and "local:/" not in content,
@@ -387,7 +386,7 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
                     break
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         else:
-            raise RuntimeError("PNG tile did not present all four checkerboard quadrants")
+            raise RuntimeError("PNG card did not present all four checkerboard quadrants")
         candidate.rename(image_path)
     kitty("send-text", "--", "\x02d")
     require(terminal.wait(timeout=30) == 0, "Native TUI did not detach cleanly")

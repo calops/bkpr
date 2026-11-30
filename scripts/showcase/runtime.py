@@ -245,17 +245,27 @@ def wait_path(path: Path, timeout: float = 30) -> None:
 def start_display(owned: OwnedProcesses, tools: dict[str, Path]) -> str:
     reader, writer = os.pipe()
     try:
-        owned.start("xvfb", [tools["Xvfb"], "-displayfd", writer, "-noreset", "-nolisten", "tcp",
-                             "-screen", "0", "2400x1500x24", "-ac"], pass_fds=(writer,))
-    finally:
-        os.close(writer)
-    try:
-        if not select.select([reader], [], [], 20)[0]:
-            raise TimeoutError("Owned Xvfb display readiness")
-        display = ":" + os.read(reader, 64).decode().strip()
-        if display == ":":
-            raise RuntimeError("Xvfb exited before reporting a display")
-        return display
+        try:
+            owned.start("xvfb", [tools["Xvfb"], "-displayfd", writer, "-noreset", "-nolisten", "tcp",
+                                 "-screen", "0", "2400x1500x24", "-ac"], pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        deadline = time.monotonic() + 20
+        display = b""
+        # A partial read can leave Xvfb writing the newline into a closed pipe.
+        while not display.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([reader], [], [], remaining)[0]:
+                raise TimeoutError("Owned Xvfb display readiness")
+            chunk = os.read(reader, 64 - len(display))
+            if not chunk:
+                raise RuntimeError("Xvfb exited before reporting a display")
+            display += chunk
+            if len(display) == 64 and not display.endswith(b"\n"):
+                raise RuntimeError(f"Invalid Xvfb display report: {display!r}")
+        if not display[:-1].isdigit():
+            raise RuntimeError(f"Invalid Xvfb display report: {display!r}")
+        return ":" + display[:-1].decode("ascii")
     finally:
         os.close(reader)
 
