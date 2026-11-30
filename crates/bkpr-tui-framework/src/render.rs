@@ -19,6 +19,7 @@ mod geometry;
 #[path = "render_style.rs"]
 mod style;
 pub use background::TerminalBackground;
+pub(crate) use geometry::{MAX_IMAGES, MAX_PLACEMENTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ColorState {

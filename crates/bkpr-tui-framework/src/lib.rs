@@ -32,6 +32,7 @@ pub mod search_list;
 mod spinner;
 pub use spinner::Spinner;
 mod surface;
+pub mod tile;
 pub mod toast;
 pub mod tree_guides;
 pub mod window;

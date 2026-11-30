@@ -27,7 +27,7 @@ const MAX_COLORS: usize = 32;
 const MAX_IMAGES: usize = 64;
 const MAX_ASSETS: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECORATIONS: usize = 23;
+const MAX_DECORATIONS: usize = 24;
 const MAX_DECORATION_CACHE: usize = MAX_DECORATIONS;
 const MAX_DECORATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RETAINED_DECORATION_BYTES: usize = 1024 * 1024;
@@ -1143,6 +1143,88 @@ mod tests {
         };
         assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
         assert!(graphics.drain().unwrap());
+    }
+
+    #[test]
+    fn prepared_tile_clips_original_outline_and_keeps_plain_button_geometry() {
+        use crate::tile::{Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials};
+        let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
+        let size = Size {
+            cols: 20,
+            rows: 6,
+            ..size(10)
+        };
+        let fill = Materials::new([35; 3], size.cell_width, size.cell_height);
+        let ink = crate::default_style();
+        let buttons = crate::button::Materials::new(ink.foreground, 4, 1200, 400, 400);
+        let [idle, hover, pressed] = *buttons.styles();
+        graphics.prepare_with_decorations(&host(), size, &[], &[fill.style(), idle, hover, pressed]);
+        prepared(&mut graphics);
+
+        let icon = "󰇚";
+        let layout = Layout::new(
+            Dimensions::new(size.cols, size),
+            (2, -2),
+            crate::Rect {
+                x: 0,
+                y: 0,
+                width: size.cols,
+                height: size.rows,
+            },
+            Actions::new(
+                Action {
+                    name: "Download",
+                    icon,
+                },
+                None,
+            ),
+        )
+        .unwrap();
+        let interaction = Interaction {
+            focused: Some(0),
+            ..Interaction::default()
+        };
+        let mut plain = crate::blank(size);
+        let mut fancy = crate::blank(size);
+        let mut effects = crate::graphics_frame(size);
+        let mut chrome = Chrome::default();
+        chrome.paint(&mut plain, layout, &ink, &ink, interaction, None);
+        chrome.paint(
+            &mut fancy,
+            layout,
+            &ink,
+            &ink,
+            interaction,
+            Some(Fancy {
+                graphics: &graphics,
+                effects: &mut effects,
+                tile: fill,
+                buttons,
+                base: 64,
+            }),
+        );
+        let rect = layout.action(0).unwrap();
+        let icon_offset = |frame: &Frame| {
+            frame.rows[usize::from(rect.y)].cells[usize::from(rect.x)..]
+                .iter()
+                .position(|cell| cell.text == icon)
+        };
+        assert!(icon_offset(&plain).is_some());
+        assert_eq!(icon_offset(&plain), icon_offset(&fancy));
+        assert_eq!(plain.rows[0].cells[2].text, "│");
+        assert_eq!(fancy.rows[0].cells[2].text, " ");
+        assert_eq!(plain.cursor, fancy.cursor);
+        let outer = layout.outer();
+        assert!(effects.placements.iter().any(|placement| placement.z == -2));
+        assert!(effects.placements.iter().any(|placement| placement.z == 0));
+        for placement in &effects.placements {
+            assert_eq!(placement.layer, bkpr_protocol::ImageLayer::BelowText);
+            let x = placement.col as u32 * size.cell_width + placement.offset_x;
+            let y = placement.row as u32 * size.cell_height + placement.offset_y;
+            assert!(x >= u32::from(outer.x) * size.cell_width);
+            assert!(x + placement.width <= u32::from(outer.x + outer.width) * size.cell_width);
+            assert!(y + placement.height <= u32::from(outer.height) * size.cell_height);
+        }
     }
 
     #[test]
