@@ -817,6 +817,7 @@ explicit passthrough invocations remain unchanged.
 | `channel_ack` | Explicitly acknowledge an exact delivered and read message after processing it |
 | `channel_upload`, `channel_fetch` | Upload a local PNG to a channel or save an exact readable channel attachment to a new local file; both return metadata only |
 | `channel_wake` | Look up a native wake batch for this launch and optionally read one post, without acknowledging it |
+| `role_request`, `role_status`, `role_release` | Ask for Coordinator, inspect your request and current grant, or release an exact tenure |
 | `control` | Discover help/schema; inspect and manage native workspaces, windows, panes, layouts and recovery |
 | `terminal_input` | Explicit literal text, bracketed paste, key events or raw bytes against an exact pane |
 | `read_result` | Temporary, authenticated pages for an explicitly oversized result |
@@ -847,7 +848,7 @@ verify `post.source.message.author.kind == "user"` and use
 `post.source.reply_target`, not the proposal's target. A successful
 `channel_post` is the output; don't echo it in the terminal.
 
-`source` is optional and uses exact IDs, not `#desk` or `#team`. It doesn't
+`source` is optional and uses exact IDs, not channel shorthand. It doesn't
 route wakes, grant access, or replace `reply_to`, which stays in one channel.
 Source-bearing native posts require a daemon that supports source links.
 Unsupported peers reject the write before dispatch instead of dropping the link.
@@ -862,8 +863,9 @@ Omitting both options keeps the wake lookup metadata-only.
 Check all unhandled IDs in `messages`, not just the selected post. Use
 `channel_read` with `offset: 0` for unhandled IDs without a body page.
 
-`channel_members`, `channel_history`, and `channel_read` also accept `#desk`
-and `#team` in the launch's own workspace. Page sizes are 1 to 10, default 10.
+`channel_members`, `channel_history`, and `channel_read` also accept `#desk`,
+`#team`, and the holder's current `#coordinator` in the launch's own workspace.
+Page sizes are 1 to 10, default 10.
 For history, take `next_before` or `next_after` from the post page.
 `cursor.sequence` belongs to a channel change stream, not post pagination.
 
@@ -1407,6 +1409,38 @@ dialog. Use **Settings** or Alt-e to edit wake policy, attention or membership.
 Tab moves between controls. Enter opens a floating dropdown; use the arrows
 and Enter to choose, or Esc to discard the choice. Close the dialog to return
 to the composer without losing your draft.
+The **Members** pane below Channels shows the selected channel's roster.
+Coordinator appears first when the current holder is a member, followed by
+other agents and users. Scroll each pane with the mouse wheel over it. Drag
+the divider beside the thread or between Channels and Members to resize.
+When the terminal is too small for the Members pane, use Alt-u and press Esc
+to return to the thread without changing the draft. Read-only attachments
+can browse members.
+In an ordinary explicit-membership channel, use **Invite member** (Alt-i)
+to open a dropdown of live workspace agents who aren't already members.
+Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
+and Esc closes. An invite adds only that agent without changing membership
+mode. Endpoints without live roster support don't offer this control.
+
+In a writable channel, type `/role coordinator @`, select an agent from the
+workspace candidate picker, then press Enter again to grant or replace
+Coordinator. Use `/role coordinator none` to clear it. Typing or pasting a name
+alone does not select that launch, and the `@coordinator` alias isn't a target.
+These commands are not chat posts and don't open a consent dialog.
+
+When an agent requests Coordinator, its owning session routes the consent
+dialog to an eligible attachment. The dialog shows the requester, workspace
+and the holder who would be replaced. Press `y` to approve or `n` to deny.
+Scroll a clipped question with the wheel, arrows, or Page Up/Down. Esc
+dismisses the dialog without deciding the request. A withdrawn request
+closes its dialog. Read-only attachments don't receive role prompts.
+
+The current `#coordinator` thread is private to the user and the holder.
+Previous tenures are read-only archives visible to the user. A historical
+**Posted as Coordinator** badge records the author's role at posting time;
+it does not show whether the author is still Coordinator. Older backends
+without role support cannot apply these commands or stream member changes.
+
 In the composer, Ctrl-a/e move to the start/end of the line. Ctrl-w deletes the
 previous word; Ctrl-u/k delete to the start/end of the line.
 Drag across history text to copy it using the configured clipboard policy.
@@ -2109,6 +2143,14 @@ sequence when catching up, and mark read independently. Saved explicit member
 IDs are separate from the current mention roster. Explicit membership restricts
 agent access, not the session user's access.
 
+Use `InviteUser` to add one current agent to an ordinary explicit channel. Pass
+the channel's exact ID and the exact binding from the owning workspace's
+`UserRoster`. A stale binding is rejected even if its participant was already
+saved. A current member returns the channel without another change. A new member
+produces a `Membership` change and invalidates the roster without replacing
+other members. Workspace-wide channels, direct threads and role tenure threads
+do not accept invites.
+
 Direct threads are read-only for the session user. Their agent participants
 post with the same channel tools as for ordinary channels.
 
@@ -2217,6 +2259,45 @@ dispatch. Pending work is tied to the original launch and binding. Replacing
 a receiver fences its old claims; revoking membership cancels pending delivery.
 Recovery and ambiguous dispatch never replay a claimed wake. A channel body
 read can record receipt of that post without acknowledging processing.
+
+### Workspace roles
+
+`role_request` returns a pending ID. Only the session user can grant a role.
+The prompt goes to the most recently active eligible input attachment and moves
+if that attachment disconnects or becomes ineligible. A request expires after
+120 seconds, even with no eligible attachment. Repeating an outstanding
+request doesn't extend its deadline. Denial and expiry aren't native wakes.
+
+The Coordinator can relay user intent in its own workspace. It can't act as the
+user, authorize another role or bypass native consent. The grant and any source
+link leave ordinary source read access unchanged.
+Posts retain their backend-stamped `message.role` after revocation. Only
+`current_delegation` on a fresh authenticated read or expanded wake verifies that
+the post's exact tenure still authorizes new work. Regranting doesn't reactivate
+old posts.
+
+Each tenure has a fresh `#coordinator` thread shared only with the session user.
+The user keeps old threads as read-only archives. A replacement or recovered
+launch doesn't inherit access. A `role_wake` tells a live holder that a grant
+changed; use `role_status` to check current authority and pass its exact grant
+ID to `role_release` to relinquish it.
+
+For a structured `@coordinator` mention, use `PostUserWithCoordinator` with the
+selected channel roster row's binding and `role.grant_id`. The backend checks the
+grant and normal channel mention eligibility together. If the grant changes
+before a new post commits, reselect the mention. Exact retries of committed posts
+return the original receipt. Literal `@coordinator` text doesn't resolve a mention
+or change the channel's normal wake policy.
+
+Registered role-capable clients opt into lifetime invalidations by sending
+`RoleRequest::Activity` in `Operation::Roles`. `Snapshot` exposes only that
+attachment's current prompts. `Decide` fences the request, prompt generation,
+requester binding, attachment and prior grant shown. The generation changes when
+the prior tenure or eligible recipient changes. The structured `Set` command
+skips the prompt, not target or user authentication. The native family and SSH
+handshake stay unchanged; old daemons reject unsupported per-request capabilities
+before dispatch. The raw remote operation console doesn't opt into approval
+events; use a role-capable attachment for approval.
 
 ## Notification records and subscriptions
 

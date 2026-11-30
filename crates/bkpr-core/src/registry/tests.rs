@@ -140,6 +140,25 @@ fn snapshot(registry: &Registry, pane: &str) -> Value {
         },
     )
 }
+fn poll(registry: &Registry, pane_id: &str, view_id: &str) -> PaneSnapshot {
+    serde_json::from_value(send(
+        registry,
+        Operation::Pane {
+            pane_id: pane_id.into(),
+            request: PaneRequest::Poll {
+                view_id: view_id.into(),
+                after: 0,
+                frame_after: 0,
+                resources: Vec::new(),
+                snapshot_after: 0,
+                wait_ms: 0,
+                row_deltas: false,
+                scene_encoding: None,
+            },
+        },
+    ))
+    .unwrap()
+}
 struct Fixture {
     registry: Registry,
     _root: tempfile::TempDir,

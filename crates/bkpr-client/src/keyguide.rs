@@ -32,6 +32,8 @@ pub enum Context {
     Menu,
     Details,
     ClipboardConsent,
+    /// A backend-assigned permission prompt for a workspace role.
+    RoleConsent,
     History,
     Search,
     Resize,
@@ -39,6 +41,16 @@ pub enum Context {
     ChatChannels,
     ChatMention,
     ChatControls,
+    /// Read-only member list for the selected channel.
+    ChatMembers,
+    /// Chat command completion, using the same bindings as mentions.
+    ChatSlash,
+    /// An anchored chat dropdown owns choice navigation.
+    ChatDropdown,
+    /// Vacant Coordinator thread with an assignment control.
+    ChatAssignment,
+    /// Channel composer with an available Invite member control.
+    ChatInvite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +70,8 @@ pub enum ModalContext {
     Menu,
     Details,
     ClipboardConsent,
+    /// The session user can decide the displayed role request.
+    RoleConsent,
 }
 
 /// Resolve overlapping frontend state before both dispatch and guide construction.
@@ -89,6 +103,7 @@ impl ContextState {
                 ModalContext::Menu => Context::Menu,
                 ModalContext::Details => Context::Details,
                 ModalContext::ClipboardConsent => Context::ClipboardConsent,
+                ModalContext::RoleConsent => Context::RoleConsent,
             };
         }
         if self.resizing {
@@ -149,6 +164,8 @@ pub enum HistoryAction {
 pub enum ChatAction {
     Create,
     Manage,
+    /// Switch between the selected channel's thread and member list.
+    Members,
     MarkRead,
     Retry,
     Send,
@@ -198,6 +215,10 @@ pub enum Action {
     Cancel,
     AllowClipboard,
     DenyClipboard,
+    /// Approve the exact workspace role request shown in the modal.
+    ApproveRole,
+    /// Deny the exact workspace role request shown in the modal.
+    DenyRole,
     Edit(EditAction),
     Detach,
     StartSearch,
@@ -238,17 +259,33 @@ impl Action {
             Self::RefreshCi => "refresh checks",
             Self::LeaveSidebar => "return to app",
             Self::Navigate(Navigation::Previous)
-                if matches!(context, Context::Details | Context::RecoveryDetails) =>
+                if matches!(
+                    context,
+                    Context::Details
+                        | Context::RecoveryDetails
+                        | Context::ChatMembers
+                        | Context::RoleConsent
+                ) =>
             {
                 "scroll up"
             }
             Self::Navigate(Navigation::Next)
-                if matches!(context, Context::Details | Context::RecoveryDetails) =>
+                if matches!(
+                    context,
+                    Context::Details
+                        | Context::RecoveryDetails
+                        | Context::ChatMembers
+                        | Context::RoleConsent
+                ) =>
             {
                 "scroll down"
             }
             Self::Navigate(Navigation::Previous) => "select previous",
             Self::Navigate(Navigation::Next) => "select next",
+            Self::Navigate(Navigation::First) if context == Context::ChatMembers => "scroll to top",
+            Self::Navigate(Navigation::Last) if context == Context::ChatMembers => {
+                "scroll to bottom"
+            }
             Self::Navigate(Navigation::First) => "first item",
             Self::Navigate(Navigation::Last) => "last item",
             Self::Navigate(Navigation::PagePrevious) if context == Context::Finder => {
@@ -295,10 +332,13 @@ impl Action {
                 Context::Search => "close search",
                 Context::Details => "close inspector",
                 Context::ImageViewer => "close image",
+                Context::RoleConsent => "dismiss without deciding",
                 _ => "cancel",
             },
             Self::AllowClipboard => "allow clipboard access",
             Self::DenyClipboard => "deny clipboard access",
+            Self::ApproveRole => "approve role",
+            Self::DenyRole => "deny role",
             Self::Edit(EditAction::Left) => "cursor left",
             Self::Edit(EditAction::Right) => "cursor right",
             Self::Edit(EditAction::WordLeft) => "previous word",
@@ -363,6 +403,8 @@ impl Action {
             Self::Chat(action) => match action {
                 ChatAction::Create => "new channel",
                 ChatAction::Manage => "channel settings",
+                ChatAction::Members if context == Context::ChatMembers => "return to thread",
+                ChatAction::Members => "channel members",
                 ChatAction::MarkRead => "mark channel read",
                 ChatAction::Retry => "retry identical post",
                 ChatAction::Send => "send message",
@@ -373,10 +415,17 @@ impl Action {
                 ChatAction::ChannelChooser if context == Context::ChatChannels => "close chooser",
                 ChatAction::ChannelChooser => "choose channel",
                 ChatAction::Choose if context == Context::ChatMention => "select agent mention",
+                ChatAction::Choose if context == Context::ChatSlash => "complete command",
+                ChatAction::Choose if context == Context::ChatDropdown => "select agent",
+                ChatAction::Choose if context == Context::ChatAssignment => "assign coordinator",
+                ChatAction::Choose if context == Context::ChatInvite => "invite member",
                 ChatAction::Choose => "open channel",
                 ChatAction::Back => match context {
                     Context::ChatChannels => "return to composer",
+                    Context::ChatMembers => "return to thread",
                     Context::ChatMention => "cancel mention",
+                    Context::ChatSlash => "cancel completion",
+                    Context::ChatDropdown => "close dropdown",
                     Context::ChatControls => "close settings",
                     _ => "return to native pane",
                 },
@@ -407,6 +456,11 @@ const CHAT: u32 = 1 << 18;
 const CHAT_CHANNELS: u32 = 1 << 19;
 const CHAT_MENTION: u32 = 1 << 20;
 const CHAT_CONTROLS: u32 = 1 << 21;
+const CHAT_MEMBERS: u32 = 1 << 22;
+const ROLE_CONSENT: u32 = 1 << 23;
+const CHAT_DROPDOWN: u32 = 1 << 24;
+const CHAT_ASSIGNMENT: u32 = 1 << 25;
+const CHAT_INVITE: u32 = 1 << 26;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
 const ALT: u16 = 4;
@@ -458,10 +512,16 @@ impl Context {
             Self::Menu => MENU,
             Self::Details => DETAILS,
             Self::ClipboardConsent => CLIPBOARD_CONSENT,
+            Self::RoleConsent => ROLE_CONSENT,
             Self::Chat => CHAT,
             Self::ChatChannels => CHAT_CHANNELS,
             Self::ChatMention => CHAT_MENTION,
+            Self::ChatSlash => CHAT_MENTION,
+            Self::ChatDropdown => CHAT_DROPDOWN,
+            Self::ChatAssignment => CHAT_ASSIGNMENT,
+            Self::ChatInvite => CHAT | CHAT_INVITE,
             Self::ChatControls => CHAT_CONTROLS,
+            Self::ChatMembers => CHAT_MEMBERS,
         }
     }
 
@@ -486,10 +546,16 @@ impl Context {
             Self::Menu => "Context menu",
             Self::Details => "Details",
             Self::ClipboardConsent => "Clipboard permission",
+            Self::RoleConsent => "Role permission",
             Self::Chat => "Channel",
             Self::ChatChannels => "Channels",
             Self::ChatMention => "Mention an agent",
+            Self::ChatSlash => "Complete a command",
+            Self::ChatDropdown => "Choose an agent",
+            Self::ChatAssignment => "Coordinator",
+            Self::ChatInvite => "Channel",
             Self::ChatControls => "Channel settings",
+            Self::ChatMembers => "Channel members",
         }
     }
 }
@@ -630,7 +696,15 @@ static BINDINGS: &[Binding] = &[
     text(SESSIONS, "s", A::StopSession, 6),
     selected(text(SIDEBAR, "R", A::RefreshCi, 6)),
     physical(
-        APPLICATION | SIDEBAR | SESSIONS | HISTORY | SEARCH | RESIZE | CHAT_VIEW | CHAT_CONTROLS,
+        APPLICATION
+            | SIDEBAR
+            | SESSIONS
+            | HISTORY
+            | SEARCH
+            | RESIZE
+            | CHAT_VIEW
+            | CHAT_CONTROLS
+            | CHAT_MEMBERS,
         "KeyB",
         CTRL,
         "b",
@@ -639,7 +713,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        APPLICATION | SIDEBAR | SESSIONS | HISTORY | CHAT_VIEW | CHAT_CONTROLS,
+        APPLICATION | SIDEBAR | SESSIONS | HISTORY | CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS,
         "Space",
         CTRL,
         "Space",
@@ -693,7 +767,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_CHANNELS | CHAT_MENTION,
+        CHAT_CHANNELS | CHAT_MENTION | CHAT_DROPDOWN,
         "Enter",
         0,
         "Enter",
@@ -711,7 +785,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_VIEW | CHAT_CONTROLS,
+        CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS | CHAT_DROPDOWN,
         "Escape",
         0,
         "Esc",
@@ -738,6 +812,15 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
+        CHAT_VIEW | CHAT_MEMBERS,
+        "KeyU",
+        ALT,
+        "u",
+        A::Chat(ChatAction::Members),
+        5,
+        false,
+    ),
+    physical(
         CHAT_VIEW,
         "KeyM",
         ALT,
@@ -756,7 +839,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_VIEW,
+        CHAT_VIEW | CHAT_MEMBERS,
         "PageUp",
         0,
         "PgUp",
@@ -765,7 +848,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CHAT_VIEW,
+        CHAT_VIEW | CHAT_MEMBERS,
         "PageDown",
         0,
         "PgDn",
@@ -775,7 +858,7 @@ static BINDINGS: &[Binding] = &[
     ),
     physical(CHAT_VIEW, "End", CTRL, "End", A::History(H::Live), 8, false),
     physical(
-        CHAT_CHANNELS | CHAT_MENTION,
+        CHAT_CHANNELS | CHAT_MENTION | CHAT_MEMBERS | CHAT_DROPDOWN,
         "ArrowUp",
         0,
         "↑",
@@ -784,7 +867,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CHAT_CHANNELS | CHAT_MENTION,
+        CHAT_CHANNELS | CHAT_MENTION | CHAT_MEMBERS | CHAT_DROPDOWN,
         "ArrowDown",
         0,
         "↓",
@@ -793,7 +876,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CHAT_CHANNELS,
+        CHAT_CHANNELS | CHAT_MEMBERS,
         "Home",
         0,
         "Home",
@@ -802,7 +885,7 @@ static BINDINGS: &[Binding] = &[
         false,
     ),
     physical(
-        CHAT_CHANNELS,
+        CHAT_CHANNELS | CHAT_MEMBERS,
         "End",
         0,
         "End",
@@ -1044,6 +1127,110 @@ static BINDINGS: &[Binding] = &[
     text(CLIPBOARD_CONSENT, "N", A::DenyClipboard, 0),
     text(CLIPBOARD_CONSENT, "y", A::AllowClipboard, 1),
     text(CLIPBOARD_CONSENT, "Y", A::AllowClipboard, 1),
+    text(ROLE_CONSENT, "n", A::DenyRole, 0),
+    text(ROLE_CONSENT, "N", A::DenyRole, 0),
+    text(ROLE_CONSENT, "y", A::ApproveRole, 1),
+    text(ROLE_CONSENT, "Y", A::ApproveRole, 1),
+    physical(ROLE_CONSENT, "Escape", 0, "Esc", A::Cancel, 2, false),
+    physical(
+        ROLE_CONSENT,
+        "ArrowUp",
+        0,
+        "↑",
+        A::Navigate(N::Previous),
+        3,
+        false,
+    ),
+    physical(
+        ROLE_CONSENT,
+        "ArrowDown",
+        0,
+        "↓",
+        A::Navigate(N::Next),
+        3,
+        false,
+    ),
+    physical(
+        ROLE_CONSENT,
+        "PageUp",
+        0,
+        "PgUp",
+        A::History(H::PageUp),
+        4,
+        false,
+    ),
+    physical(
+        ROLE_CONSENT,
+        "PageDown",
+        0,
+        "PgDn",
+        A::History(H::PageDown),
+        4,
+        false,
+    ),
+    physical(
+        CHAT_ASSIGNMENT,
+        "Enter",
+        0,
+        "Enter",
+        A::Chat(ChatAction::Choose),
+        0,
+        false,
+    ),
+    physical(
+        CHAT_ASSIGNMENT,
+        "Escape",
+        0,
+        "Esc",
+        A::Chat(ChatAction::Back),
+        1,
+        false,
+    ),
+    physical(
+        CHAT_INVITE,
+        "KeyI",
+        ALT,
+        "i",
+        A::Chat(ChatAction::Choose),
+        14,
+        false,
+    ),
+    physical(
+        CHAT_DROPDOWN,
+        "Home",
+        0,
+        "Home",
+        A::Navigate(N::First),
+        8,
+        true,
+    ),
+    physical(
+        CHAT_DROPDOWN,
+        "End",
+        0,
+        "End",
+        A::Navigate(N::Last),
+        8,
+        true,
+    ),
+    physical(
+        CHAT_DROPDOWN,
+        "PageUp",
+        0,
+        "PgUp",
+        A::Navigate(N::PagePrevious),
+        9,
+        true,
+    ),
+    physical(
+        CHAT_DROPDOWN,
+        "PageDown",
+        0,
+        "PgDn",
+        A::Navigate(N::PageNext),
+        9,
+        true,
+    ),
     physical(
         CREATE | EDIT | FINDER | SEARCH | THEME | RECOVERY,
         "Backspace",

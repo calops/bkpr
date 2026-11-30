@@ -1,9 +1,12 @@
 use super::{chat_controls, chat_draft::Draft, chat_images, transport};
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
+use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
+use bkpr_tui_framework::dropdown::Dropdown;
 use bkpr_tui_framework::{Role, UiSurface, safe_text};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 #[path = "chat_view.rs"]
 mod view;
@@ -48,10 +51,83 @@ pub(super) enum Load {
 struct Active {
     id: ChannelId,
     history: History,
-    roster: Vec<ChannelRosterEntry>,
-    roster_next: Option<Option<ParticipantId>>,
-    roster_error: Option<String>,
-    roster_ready: bool,
+    members: Roster,
+    invite_choices: Option<Vec<PickerChoice>>,
+}
+
+type PickerChoice = (usize, Arc<str>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RosterScope {
+    Members,
+    Workspace,
+}
+
+struct Roster {
+    entries: Vec<ChannelRosterEntry>,
+    next: Option<Option<ParticipantId>>,
+    error: Option<(String, Option<ParticipantId>)>,
+    ready: bool,
+    labels: Vec<PickerChoice>,
+    label_width: u16,
+}
+
+impl Default for Roster {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next: Some(None),
+            error: None,
+            ready: false,
+            labels: Vec::new(),
+            label_width: 0,
+        }
+    }
+}
+
+impl Roster {
+    fn retry(&mut self) {
+        if let Some((_, after)) = self.error.take() {
+            self.next = Some(after);
+        }
+    }
+
+    fn ready_entries(&self) -> &[ChannelRosterEntry] {
+        if self.ready { &self.entries } else { &[] }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Invite,
+    Assign,
+}
+
+impl Picker {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Invite => "Invite member",
+            Self::Assign => "Assign coordinator",
+        }
+    }
+
+    fn hit(self) -> Hit {
+        match self {
+            Self::Invite => Hit::Invite,
+            Self::Assign => Hit::Assign,
+        }
+    }
+
+    fn choices<'a>(self, active: &'a Active, candidates: &'a Roster) -> Option<&'a [PickerChoice]> {
+        match self {
+            Self::Invite => active.invite_choices.as_deref(),
+            Self::Assign => candidates.ready.then_some(candidates.labels.as_slice()),
+        }
+    }
+
+    fn failed(self, active: &Active, candidates: &Roster) -> bool {
+        candidates.error.is_some() || self == Self::Invite && active.members.error.is_some()
+    }
 }
 
 impl Active {
@@ -62,10 +138,39 @@ impl Active {
                 load: Some(Load::Latest),
                 ..History::default()
             },
-            roster: Vec::new(),
-            roster_next: None,
-            roster_error: None,
-            roster_ready: false,
+            members: Roster::default(),
+            invite_choices: None,
+        }
+    }
+
+    fn mention_roster<'a>(&'a self, candidates: &'a Roster, draft: &Draft) -> &'a Roster {
+        if draft.completing_role_target() {
+            candidates
+        } else {
+            &self.members
+        }
+    }
+
+    fn prepare_invite(&mut self, candidates: &Roster) {
+        if self.invite_choices.is_none() && self.members.ready && candidates.ready {
+            let members: HashSet<_> = self
+                .members
+                .entries
+                .iter()
+                .map(|entry| &entry.participant.id)
+                .collect();
+            self.invite_choices = Some(
+                candidates
+                    .labels
+                    .iter()
+                    .filter(|(index, _)| {
+                        let participant = &candidates.entries[*index].participant;
+                        participant.kind == ParticipantKind::Agent
+                            && !members.contains(&participant.id)
+                    })
+                    .cloned()
+                    .collect(),
+            );
         }
     }
 }
@@ -81,6 +186,7 @@ enum Send {
         retry: bool,
     },
     Unknown(ChannelRequest),
+    SettingRole,
 }
 
 #[derive(PartialEq, Eq)]
@@ -89,12 +195,20 @@ pub(super) enum JobKind {
         epoch: u64,
         load: Load,
     },
-    Roster(u64),
+    Roster {
+        epoch: u64,
+        revision: u64,
+        scope: RosterScope,
+        after: Option<ParticipantId>,
+    },
+    Invite(ChannelId),
     Mark {
         channel: ChannelId,
         through: u64,
     },
     Send(ChannelId),
+    RoleSet(ChannelId),
+    AssignRole(String),
     EditorRead(u64),
     EditorWrite(u64),
     Image {
@@ -105,15 +219,13 @@ pub(super) enum JobKind {
 
 pub(super) enum Job {
     Request(ChannelRequest),
+    Role(RoleRequest),
     Image(ChannelId, AttachmentId),
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "bounded job results move the decoded response without a second allocation"
-)]
 pub(super) enum Completion {
     Response(ChannelResponse),
+    Role(RoleResponse),
     Image(chat_images::Loaded),
     History {
         entries: Vec<view::Entry>,
@@ -142,6 +254,9 @@ impl Job {
                     response => Completion::Response(response),
                 })
             }
+            Self::Role(request) => {
+                super::roles_ui::request(endpoint, request).map(Completion::Role)
+            }
             Self::Image(channel, attachment) => {
                 chat_images::load(endpoint, channel, attachment).map(Completion::Image)
             }
@@ -168,6 +283,16 @@ pub(super) struct Chat {
     selected: HashMap<String, ChannelId>,
     ids: Vec<ChannelId>,
     channel_chooser: bool,
+    members_scroll: Option<usize>,
+    rail_members_scroll: usize,
+    rail_width: Option<u16>,
+    channels_height: Option<u16>,
+    divider_drag: Option<bkpr_protocol::Axis>,
+    picker: Option<(Picker, usize)>,
+    candidates: Roster,
+    workspace_epoch: u64,
+    roster_revision: u64,
+    roles_enabled: Option<bool>,
     list_cursor: usize,
     drafts: HashMap<ChannelId, Draft>,
     sends: HashMap<ChannelId, Send>,
@@ -197,7 +322,7 @@ impl Chat {
     }
 
     pub(super) fn is_attending(&self) -> bool {
-        self.visible() && !self.dialog_open()
+        self.visible() && !self.dialog_open() && self.members_scroll.is_none()
     }
 
     pub(super) fn channel(&self, workspace: &str, channel: &ChannelId) -> Option<&ChannelSummary> {
@@ -227,6 +352,7 @@ impl Chat {
     pub(super) fn open(&mut self, workspace: String) {
         if self.workspace.as_ref() == Some(&workspace) {
             self.set_channel_chooser(false);
+            self.set_members(false);
             self.redraw();
             return;
         }
@@ -240,8 +366,12 @@ impl Chat {
             return;
         }
         self.retain_active_history();
+        self.picker = None;
         self.workspace = None;
+        self.candidates = Roster::default();
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
         self.channel_chooser = false;
+        self.members_scroll = None;
         self.editor = None;
         self.images_wanted.clear();
         self.mark = None;
@@ -274,6 +404,8 @@ impl Chat {
                 }),
                 ..History::default()
             };
+            active.members = Roster::default();
+            active.invite_choices = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
         }
@@ -297,6 +429,7 @@ impl Chat {
     }
 
     pub(super) fn reset_catalog(&mut self) {
+        self.invalidate_roster();
         self.replace_catalog(HashMap::new());
         self.catalog_ready = false;
     }
@@ -343,6 +476,7 @@ impl Chat {
             old.name != summary.name
                 || old.workspace_id != summary.workspace_id
                 || old.direct != summary.direct
+                || old.role_thread != summary.role_thread
         });
         let before = old.is_some_and(|entry| entry.unread_attention);
         let mut badge_changed = false;
@@ -363,6 +497,17 @@ impl Chat {
             }
         }
         let projected = self.workspace() == Some(summary.workspace_id.as_str());
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == summary.id)
+            && old.is_some_and(|old| {
+                old.membership != summary.membership || old.role_thread != summary.role_thread
+            })
+        {
+            self.picker = None;
+            self.invalidate_roster();
+        }
         self.catalog.insert(summary.id.clone(), summary);
         (badge_changed, rebuild && projected, projected)
     }
@@ -400,6 +545,10 @@ impl Chat {
         self.attention.keys().map(String::as_str)
     }
 
+    fn vacant_id() -> ChannelId {
+        ChannelId(String::new())
+    }
+
     fn refresh_channels(&mut self) {
         let Some(workspace) = &self.workspace else {
             return;
@@ -416,32 +565,56 @@ impl Chat {
             let right = &self.catalog[right];
             channel_order(left).cmp(&channel_order(right))
         });
+        if !self.ids.iter().any(|id| self.live_coordinator(id)) {
+            self.ids.push(Self::vacant_id());
+        }
         let selection = self
             .selected
             .get(workspace)
-            .filter(|id| self.catalog.contains_key(*id))
-            .or_else(|| self.ids.first())
+            .filter(|id| id.0.is_empty() || self.catalog.contains_key(*id))
+            .or_else(|| self.ids.iter().find(|id| !id.0.is_empty()))
             .cloned();
         if let Some(id) = selection {
+            let id = if id.0.is_empty() {
+                self.ids
+                    .iter()
+                    .find(|candidate| self.live_coordinator(candidate))
+                    .cloned()
+                    .unwrap_or_else(Self::vacant_id)
+            } else {
+                id
+            };
             self.select(id);
         } else {
             self.active = None;
+            self.members_scroll = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
         }
+    }
+
+    fn live_coordinator(&self, id: &ChannelId) -> bool {
+        self.catalog
+            .get(id)
+            .is_some_and(|channel| channel.role_thread.is_some_and(|thread| !thread.archived))
     }
 
     fn select(&mut self, id: ChannelId) {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        if !self.contains_channel(workspace, &id) {
+        if !id.0.is_empty() && !self.contains_channel(workspace, &id) {
             return;
         }
         if self.active.as_ref().is_some_and(|active| active.id == id) {
             return;
         }
-        self.selected.insert(workspace.clone(), id.clone());
+        let selection = if self.live_coordinator(&id) {
+            Self::vacant_id()
+        } else {
+            id.clone()
+        };
+        self.selected.insert(workspace.clone(), selection);
         self.retain_active_history();
         self.list_cursor = self
             .ids
@@ -449,6 +622,7 @@ impl Chat {
             .position(|candidate| *candidate == id)
             .unwrap_or(0);
         let mut active = Active::new(id);
+        self.picker = None;
         if let Some(index) = self
             .recent_history
             .iter()
@@ -457,6 +631,8 @@ impl Chat {
             active.history = self.recent_history.remove(index).expect("cached history").1;
         }
         self.active = Some(active);
+        self.rail_members_scroll = 0;
+        self.members_scroll = None;
         self.editor = None;
         self.notice = None;
         self.images_wanted.clear();
@@ -488,6 +664,7 @@ impl Chat {
             return;
         }
         self.channel_chooser = open;
+        self.picker = None;
         self.hover_channel(None);
         if open {
             self.list_cursor = self
@@ -500,8 +677,112 @@ impl Chat {
         self.redraw();
     }
 
+    fn set_members(&mut self, open: bool) {
+        if self.members_scroll.is_some() == open {
+            return;
+        }
+        if open {
+            let Some(active) = &mut self.active else {
+                return;
+            };
+            if let Some(draft) = self.drafts.get_mut(&active.id) {
+                draft.completion = None;
+            }
+            self.set_channel_chooser(false);
+        }
+        self.picker = None;
+        self.members_scroll = open.then_some(0);
+        self.paint.invalidate_hits();
+        self.redraw();
+    }
+
+    pub(super) fn set_roles_enabled(&mut self, enabled: bool) {
+        if self.roles_enabled != Some(enabled) {
+            self.roles_enabled = Some(enabled);
+            self.invalidate_roster();
+        }
+    }
+
+    pub(super) fn begin_divider_drag(&mut self, point: (u16, u16)) -> bool {
+        self.divider_drag = self.divider(point).map(|(_, axis)| axis);
+        self.divider_drag.is_some()
+    }
+
+    pub(super) fn divider(
+        &self,
+        point: (u16, u16),
+    ) -> Option<(bkpr_tui_framework::Rect, bkpr_protocol::Axis)> {
+        if self.visible() {
+            self.paint.divider(point)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn update_divider_drag(&mut self, point: (u16, u16), release: bool) {
+        let Some(axis) = self.divider_drag else {
+            return;
+        };
+        if release {
+            self.divider_drag = None;
+        }
+        let rect = self.geometry();
+        let (slot, value) = match axis {
+            bkpr_protocol::Axis::Horizontal => {
+                (&mut self.rail_width, point.0.saturating_sub(rect.x))
+            }
+            bkpr_protocol::Axis::Vertical => {
+                (&mut self.channels_height, point.1.saturating_sub(rect.y))
+            }
+        };
+        if *slot != Some(value) {
+            *slot = Some(value);
+            self.redraw();
+        }
+    }
+
+    pub(super) fn invalidate_roster(&mut self) {
+        self.candidates = Roster::default();
+        self.roster_revision = self.roster_revision.wrapping_add(1);
+        if let Some(active) = &mut self.active {
+            if let Some(draft) = self.drafts.get_mut(&active.id) {
+                draft.invalidate_completion();
+            }
+            active.members = Roster::default();
+            active.invite_choices = None;
+            if let Some((_, cursor)) = &mut self.picker {
+                *cursor = 0;
+            }
+            self.invalidate_roster_hits();
+            self.redraw();
+        }
+    }
+
+    fn scroll_members(&mut self, delta: isize) {
+        if let Some(scroll) = &mut self.members_scroll {
+            *scroll = scroll
+                .saturating_add_signed(delta)
+                .min(self.paint.members_max_scroll());
+            self.redraw();
+        }
+    }
+
+    fn can_show_members(channel: &ChannelSummary, roles_enabled: Option<bool>) -> bool {
+        !channel.direct || roles_enabled == Some(true)
+    }
+
+    fn can_manage(channel: &ChannelSummary) -> bool {
+        !channel.direct && channel.role_thread.is_none()
+    }
+
+    fn can_write(channel: &ChannelSummary) -> bool {
+        channel
+            .role_thread
+            .map_or(!channel.direct, |thread| !thread.archived)
+    }
+
     fn writable(&self, read_only: bool) -> bool {
-        !read_only && self.summary().is_some_and(|channel| !channel.direct)
+        !read_only && self.summary().is_some_and(Self::can_write)
     }
 
     fn draft(&mut self) -> Option<&mut Draft> {
@@ -518,6 +799,7 @@ impl Chat {
                 editor.form.paste(text);
             }
         } else if !self.channel_chooser
+            && self.members_scroll.is_none()
             && self.writable(read_only)
             && let Some(active) = &self.active
             && !self.sends.contains_key(&active.id)
@@ -585,13 +867,20 @@ impl Chat {
         }
         match hit {
             Hit::Create if self.supports(ChatAction::Create, read_only) => self.start_editor(true),
-            Hit::Manage if self.writable(read_only) => self.start_editor(false),
+            Hit::Manage if self.supports(ChatAction::Manage, read_only) => self.start_editor(false),
+            Hit::Members if self.supports(ChatAction::Members, read_only) => {
+                self.set_members(self.members_scroll.is_none());
+            }
+            Hit::MemberBack => self.set_members(false),
+            Hit::Assign => self.toggle_picker(Picker::Assign, read_only),
+            Hit::Invite => self.toggle_picker(Picker::Invite, read_only),
             _ => {}
         }
     }
 
     fn start_editor(&mut self, create: bool) {
         self.cancel_button_press();
+        self.picker = None;
         self.redraw();
         self.set_channel_chooser(false);
         let form = if create {
@@ -625,6 +914,8 @@ impl Chat {
     pub(super) fn context(&self) -> Context {
         if self.editor.is_some() {
             Context::ChatControls
+        } else if self.members_scroll.is_some() {
+            Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
         } else if self.completing() {
@@ -641,7 +932,13 @@ impl Chat {
             .and_then(|active| self.sends.get(&active.id));
         match action {
             ChatAction::Create => !read_only && self.catalog_ready && self.catalog_error.is_none(),
-            ChatAction::Manage => self.writable(read_only),
+            ChatAction::Manage => !read_only && self.summary().is_some_and(Self::can_manage),
+            ChatAction::Members => {
+                !self.paint.has_member_rail()
+                    && self
+                        .summary()
+                        .is_some_and(|channel| Self::can_show_members(channel, self.roles_enabled))
+            }
             ChatAction::MarkRead => !read_only && self.active.is_some(),
             ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
             ChatAction::Send | ChatAction::Newline | ChatAction::Edit(_) => {
@@ -649,12 +946,16 @@ impl Chat {
             }
             ChatAction::Choose if !self.channel_chooser && self.completing() => {
                 self.active.as_ref().is_some_and(|active| {
-                    active.roster_ready
-                        && self.drafts.get(&active.id).is_some_and(|draft| {
-                            draft
-                                .choices(&active.roster, self.paint.completion_capacity())
-                                .any(|(_, _, chosen)| chosen)
-                        })
+                    self.drafts.get(&active.id).is_some_and(|draft| {
+                        draft
+                            .choices(
+                                active
+                                    .mention_roster(&self.candidates, draft)
+                                    .ready_entries(),
+                                self.paint.completion_capacity(),
+                            )
+                            .any(|(_, _, chosen)| chosen)
+                    })
                 })
             }
             ChatAction::Choose => !self.ids.is_empty(),
@@ -662,7 +963,188 @@ impl Chat {
         }
     }
 
+    fn assignment_pending(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|workspace| {
+            self.pending
+                .values()
+                .any(|kind| matches!(kind, JobKind::AssignRole(owner) if owner == workspace))
+        })
+    }
+
+    pub(super) fn assignment_selected(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.id.0.is_empty())
+    }
+
+    fn invite_pending(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            self.pending
+                .values()
+                .any(|kind| matches!(kind, JobKind::Invite(channel) if channel == &active.id))
+        })
+    }
+
+    fn can_picker(&self, picker: Picker, read_only: bool) -> bool {
+        !read_only
+            && self.roles_enabled == Some(true)
+            && self.editor.is_none()
+            && !self.channel_chooser
+            && self.catalog_ready
+            && self.catalog_error.is_none()
+            && match picker {
+                Picker::Assign => self.assignment_selected() && !self.assignment_pending(),
+                Picker::Invite => {
+                    self.summary().is_some_and(|channel| {
+                        !channel.direct
+                            && channel.role_thread.is_none()
+                            && channel.membership == MembershipMode::Explicit
+                    }) && !self.invite_pending()
+                }
+            }
+    }
+
+    pub(super) fn picker_available(&self, read_only: bool) -> bool {
+        let picker = if self.assignment_selected() {
+            Picker::Assign
+        } else {
+            Picker::Invite
+        };
+        self.can_picker(picker, read_only) && self.paint.has_hit(picker.hit())
+    }
+
+    pub(super) fn picker_open(&self) -> bool {
+        self.picker
+            .is_some_and(|(picker, _)| self.paint.has_hit(picker.hit()))
+    }
+
+    fn dismiss_picker(&mut self) {
+        self.picker = None;
+        self.invalidate_picker_hits();
+        self.redraw();
+    }
+
+    fn toggle_picker(&mut self, picker: Picker, read_only: bool) {
+        if !self.can_picker(picker, read_only) || !self.paint.has_hit(picker.hit()) {
+            return;
+        }
+        if self.picker.is_some_and(|(open, _)| open == picker) {
+            self.dismiss_picker();
+        } else {
+            self.picker = Some((picker, 0));
+            let active = self.active.as_mut().expect("picker owner");
+            self.candidates.retry();
+            if picker == Picker::Invite {
+                active.members.retry();
+                active.prepare_invite(&self.candidates);
+            }
+            self.redraw();
+        }
+    }
+
+    fn move_picker(&mut self, delta: isize) {
+        self.cancel_button_press();
+        if let Some((picker, cursor)) = &mut self.picker
+            && let Some(choices) = self
+                .active
+                .as_ref()
+                .and_then(|active| picker.choices(active, &self.candidates))
+        {
+            let next = Dropdown::new(choices).move_by(*cursor, delta);
+            if next != *cursor {
+                *cursor = next;
+                self.invalidate_picker_hits();
+                self.redraw();
+            }
+        }
+    }
+
+    pub(super) fn cancel_divider_drag(&mut self) {
+        self.divider_drag = None;
+    }
+
+    fn choose_picker(&mut self, index: usize, read_only: bool) -> Effect {
+        let Some((picker, _)) = self.picker else {
+            return Effect::None;
+        };
+        if !self.can_picker(picker, read_only) || !self.paint.has_hit(Hit::PickerOption(index)) {
+            return Effect::None;
+        }
+        let active = self.active.as_mut().expect("picker owner");
+        if picker.failed(active, &self.candidates) {
+            self.candidates.retry();
+            if picker == Picker::Invite {
+                active.members.retry();
+            }
+            self.invalidate_picker_hits();
+            self.redraw();
+            return Effect::None;
+        }
+        let Some(target) = picker
+            .choices(active, &self.candidates)
+            .and_then(|choices| Dropdown::new(choices).value(index))
+            .and_then(|index| self.candidates.entries[index].binding.clone())
+        else {
+            return Effect::None;
+        };
+        let effect = match picker {
+            Picker::Assign => {
+                let workspace_id = self.workspace.clone().expect("assignment owner");
+                Effect::Submit(
+                    JobKind::AssignRole(workspace_id.clone()),
+                    Job::Role(RoleRequest::Set {
+                        workspace_id,
+                        role: WorkspaceRole::Coordinator,
+                        target: Some(target),
+                    }),
+                )
+            }
+            Picker::Invite => {
+                let channel_id = active.id.clone();
+                Effect::Submit(
+                    JobKind::Invite(channel_id.clone()),
+                    Job::Request(ChannelRequest::InviteUser { channel_id, target }),
+                )
+            }
+        };
+        self.dismiss_picker();
+        effect
+    }
+
     pub(super) fn key(&mut self, event: &KeyEvent, read_only: bool) -> Effect {
+        if self.picker_open() {
+            match keyguide::lookup(Context::ChatDropdown, event) {
+                Some(Action::Chat(ChatAction::Choose)) => {
+                    let (_, cursor) = self.picker.expect("open picker");
+                    return self.choose_picker(cursor, read_only);
+                }
+                Some(Action::Chat(ChatAction::Back)) => self.dismiss_picker(),
+                Some(Action::Navigate(navigation)) => {
+                    let page = self.paint.picker_page().max(1);
+                    self.move_picker(match navigation {
+                        Navigation::Previous => -1,
+                        Navigation::Next => 1,
+                        Navigation::First => isize::MIN,
+                        Navigation::Last => isize::MAX,
+                        Navigation::PagePrevious => -page,
+                        Navigation::PageNext => page,
+                    });
+                }
+                _ => {}
+            }
+            return Effect::None;
+        }
+        if self.picker_available(read_only) {
+            let (picker, context) = if self.assignment_selected() {
+                (Picker::Assign, Context::ChatAssignment)
+            } else {
+                (Picker::Invite, Context::ChatInvite)
+            };
+            if keyguide::lookup(context, event) == Some(Action::Chat(ChatAction::Choose)) {
+                self.toggle_picker(picker, read_only);
+                return Effect::None;
+            }
+        }
         if let Some(editor) = &mut self.editor {
             let action = editor.form.key(event, !read_only);
             return self.editor_action(action);
@@ -677,6 +1159,10 @@ impl Chat {
                 self.set_channel_chooser(!self.channel_chooser);
             }
             Some(Action::Chat(ChatAction::Back)) => {
+                if self.members_scroll.is_some() {
+                    self.set_members(false);
+                    return Effect::None;
+                }
                 if self.channel_chooser {
                     self.set_channel_chooser(false);
                 } else if self.completing() {
@@ -688,6 +1174,9 @@ impl Chat {
             }
             Some(Action::Chat(ChatAction::Create)) => self.start_editor(true),
             Some(Action::Chat(ChatAction::Manage)) => self.start_editor(false),
+            Some(Action::Chat(ChatAction::Members)) => {
+                self.set_members(self.members_scroll.is_none())
+            }
             Some(Action::Chat(ChatAction::MarkRead)) => {
                 self.redraw();
                 self.explicit_read();
@@ -712,7 +1201,10 @@ impl Chat {
                 if let Some(active) = &self.active
                     && let Some(draft) = self.drafts.get_mut(&active.id)
                 {
-                    draft.select_mention(&active.roster, self.paint.completion_capacity(), None);
+                    let entries = active
+                        .mention_roster(&self.candidates, draft)
+                        .ready_entries();
+                    draft.select_mention(entries, self.paint.completion_capacity(), None);
                     self.redraw_composer();
                 }
             }
@@ -723,10 +1215,18 @@ impl Chat {
                 self.set_channel_chooser(false);
             }
             Some(Action::History(HistoryAction::PageUp)) => {
+                if self.members_scroll.is_some() {
+                    self.scroll_members(-(self.paint.member_page_rows() as isize));
+                    return Effect::None;
+                }
                 self.redraw();
                 self.scroll(-(self.paint.page_rows().max(1) as isize));
             }
             Some(Action::History(HistoryAction::PageDown)) => {
+                if self.members_scroll.is_some() {
+                    self.scroll_members(self.paint.member_page_rows() as isize);
+                    return Effect::None;
+                }
                 self.redraw();
                 self.scroll(self.paint.page_rows().max(1) as isize);
             }
@@ -735,16 +1235,30 @@ impl Chat {
                 self.live_tail();
             }
             Some(Action::Navigate(navigation)) => self.navigate(navigation),
-            _ if !self.channel_chooser && self.writable(read_only) => self.composer_key(event),
+            _ if !self.channel_chooser
+                && self.members_scroll.is_none()
+                && self.writable(read_only) =>
+            {
+                self.composer_key(event)
+            }
             _ => {}
         }
         Effect::None
     }
 
     fn navigate(&mut self, navigation: Navigation) {
+        if self.members_scroll.is_some() {
+            self.scroll_members(match navigation {
+                Navigation::Previous => -1,
+                Navigation::Next => 1,
+                Navigation::First => isize::MIN,
+                Navigation::Last => isize::MAX,
+                _ => 0,
+            });
+            return;
+        }
         if !self.channel_chooser {
             if let Some(active) = &self.active
-                && active.roster_ready
                 && self.paint.completion_capacity() > 0
                 && let Some(draft) = self.drafts.get_mut(&active.id)
             {
@@ -753,7 +1267,12 @@ impl Chat {
                 } else {
                     1
                 };
-                draft.move_completion(delta, &active.roster);
+                draft.move_completion(
+                    delta,
+                    active
+                        .mention_roster(&self.candidates, draft)
+                        .ready_entries(),
+                );
                 self.redraw_composer();
             }
         } else {
@@ -776,6 +1295,13 @@ impl Chat {
             .is_some_and(|draft| draft.completion.is_some())
     }
 
+    pub(super) fn slash_completing(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| self.drafts.get(&active.id))
+            .is_some_and(Draft::slash_completing)
+    }
+
     fn composer_key(&mut self, event: &KeyEvent) {
         let Some(active) = &mut self.active else {
             return;
@@ -790,12 +1316,7 @@ impl Chat {
             draft.move_vertical(usize::from(self.paint.composer_width()), delta);
             self.redraw_composer();
         } else if mods & !1 == 0 && event.text.chars().any(|ch| !ch.is_control()) {
-            if draft.insert(&event.text, event.action == KeyAction::Press) {
-                active.roster.clear();
-                active.roster_next = Some(None);
-                active.roster_error = None;
-                active.roster_ready = false;
-            }
+            draft.insert(&event.text, event.action == KeyAction::Press);
             self.redraw_composer();
         }
     }
@@ -808,13 +1329,40 @@ impl Chat {
             Some(Send::Unknown(request)) if retry => request.clone(),
             Some(_) => return Effect::None,
             None if retry => return Effect::None,
-            None => match self.drafts.entry(id.clone()).or_default().post(id.clone()) {
-                Ok(request) => request,
-                Err(error) => {
-                    self.drafts.get_mut(&id).unwrap().error = Some(error.into());
-                    return Effect::None;
+            None => {
+                let draft = self.drafts.entry(id.clone()).or_default();
+                if let Some(target) = draft.role_target() {
+                    let target = target.and_then(|target| match self.roles_enabled {
+                        Some(true) => Ok(target.cloned()),
+                        Some(false) => Err("Workspace roles unavailable on this session"),
+                        None => Err("Checking workspace role support; submit again when ready"),
+                    });
+                    let target = match target {
+                        Ok(target) => target,
+                        Err(error) => {
+                            draft.error = Some(error.into());
+                            return Effect::None;
+                        }
+                    };
+                    let workspace_id = self.catalog[&id].workspace_id.clone();
+                    self.sends.insert(id.clone(), Send::SettingRole);
+                    return Effect::Submit(
+                        JobKind::RoleSet(id),
+                        Job::Role(RoleRequest::Set {
+                            workspace_id,
+                            role: WorkspaceRole::Coordinator,
+                            target,
+                        }),
+                    );
                 }
-            },
+                match draft.post(id.clone()) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        draft.error = Some(error.into());
+                        return Effect::None;
+                    }
+                }
+            }
         };
         self.sends.insert(
             id.clone(),
@@ -919,7 +1467,32 @@ impl Chat {
         use bkpr_protocol::{MouseAction as A, MouseButton as B};
         let hit = self.paint.hit(mouse.x, mouse.y);
         let writable = self.writable(read_only);
+        if self.picker_open() {
+            match (button, action, hit) {
+                (
+                    B::WheelUp | B::WheelDown,
+                    _,
+                    Some(Hit::PickerOption(_) | Hit::PickerBody | Hit::Invite | Hit::Assign),
+                ) => {
+                    self.move_picker(if button == B::WheelUp { -3 } else { 3 });
+                    return Effect::None;
+                }
+                (_, _, Some(Hit::PickerOption(_) | Hit::PickerBody)) => return Effect::None,
+                (B::Left, A::Press, _) => self.dismiss_picker(),
+                _ => {}
+            }
+        }
         match (button, action, hit) {
+            (B::WheelUp | B::WheelDown, _, Some(Hit::MemberRail)) => {
+                self.rail_members_scroll = self
+                    .rail_members_scroll
+                    .saturating_add_signed(if button == B::WheelUp { -3 } else { 3 })
+                    .min(self.paint.members_max_scroll());
+                self.redraw();
+            }
+            (B::WheelUp | B::WheelDown, _, _) if self.members_scroll.is_some() => {
+                self.scroll_members(if button == B::WheelUp { -3 } else { 3 });
+            }
             (B::WheelUp | B::WheelDown, _, Some(Hit::Channel(_) | Hit::List)) => {
                 self.list_cursor = self
                     .list_cursor
@@ -942,14 +1515,12 @@ impl Chat {
             (B::Left, A::Press, Some(Hit::OpenChannels)) => self.set_channel_chooser(true),
             (B::Left, A::Press, Some(Hit::Mention(index))) if writable => {
                 if let Some(active) = &self.active
-                    && active.roster_ready
                     && let Some(draft) = self.drafts.get_mut(&active.id)
                 {
-                    draft.select_mention(
-                        &active.roster,
-                        self.paint.completion_capacity(),
-                        Some(index),
-                    );
+                    let entries = active
+                        .mention_roster(&self.candidates, draft)
+                        .ready_entries();
+                    draft.select_mention(entries, self.paint.completion_capacity(), Some(index));
                 }
             }
             (B::Left, A::Press, Some(Hit::Latest)) => self.live_tail(),
@@ -972,6 +1543,11 @@ impl Chat {
             && let Some(request) = editor.form.take_observation()
         {
             return Some((JobKind::EditorRead(editor.token), Job::Request(request)));
+        }
+        if self.editor.is_none()
+            && let Some(job) = self.next_roster_job(read_only)
+        {
+            return Some(job);
         }
         let active = self.active.as_mut()?;
         let channel = &active.id;
@@ -1010,26 +1586,6 @@ impl Chat {
                 ));
             }
         }
-        if self
-            .drafts
-            .get(channel)
-            .is_some_and(|draft| draft.completion.is_some())
-            && !self
-                .pending
-                .values()
-                .any(|kind| *kind == JobKind::Roster(epoch))
-            && let Some(after) = active.roster_next.take()
-        {
-            return Some((
-                JobKind::Roster(epoch),
-                Job::Request(ChannelRequest::UserRoster {
-                    workspace_id: summary.workspace_id.clone(),
-                    channel_id: Some(channel.clone()),
-                    after,
-                    limit: MAX_PAGE_LIMIT,
-                }),
-            ));
-        }
         if !read_only
             && !self.pending.values().any(
                 |kind| matches!(kind, JobKind::Mark { channel: pending, .. } if pending == channel),
@@ -1063,6 +1619,56 @@ impl Chat {
         None
     }
 
+    fn next_roster_job(&mut self, read_only: bool) -> Option<(JobKind, Job)> {
+        let picker = self.picker.and_then(|(picker, _)| {
+            (self.can_picker(picker, read_only) && self.paint.has_hit(picker.hit()))
+                .then_some(picker)
+        });
+        let active = self.active.as_mut()?;
+        let mention = (!read_only && self.paint.mention_visible())
+            .then(|| self.drafts.get(&active.id))
+            .flatten()
+            .filter(|draft| draft.completion.is_some() && !draft.slash_completing());
+        let role_target = mention.is_some_and(Draft::completing_role_target);
+        let members = self.paint.member_page_rows() != 0
+            || picker == Some(Picker::Invite)
+            || mention.is_some() && !role_target;
+        let candidates = picker.is_some() || role_target && self.roles_enabled == Some(true);
+        for (scope, needed) in [
+            (RosterScope::Members, members),
+            (RosterScope::Workspace, candidates),
+        ] {
+            let (epoch, roster) = match scope {
+                RosterScope::Members => (self.epoch, &mut active.members),
+                RosterScope::Workspace => (self.workspace_epoch, &mut self.candidates),
+            };
+            if !needed || self.pending.values().any(|kind| {
+                matches!(kind, JobKind::Roster { epoch: pending_epoch, scope: pending_scope, .. }
+                    if *pending_epoch == epoch && *pending_scope == scope)
+            }) {
+                continue;
+            }
+            let Some(after) = roster.next.take() else {
+                continue;
+            };
+            return Some((
+                JobKind::Roster {
+                    epoch,
+                    revision: self.roster_revision,
+                    scope,
+                    after: after.clone(),
+                },
+                Job::Request(ChannelRequest::UserRoster {
+                    workspace_id: self.workspace.clone().expect("roster owner"),
+                    channel_id: (scope == RosterScope::Members).then(|| active.id.clone()),
+                    after,
+                    limit: MAX_PAGE_LIMIT,
+                }),
+            ));
+        }
+        None
+    }
+
     pub(super) fn track(&mut self, kind: JobKind) -> String {
         self.next = self.next.wrapping_add(1);
         let key = format!("chat:{}", self.next);
@@ -1074,7 +1680,14 @@ impl Chat {
     pub(super) fn is_shutdown_write(&self, key: &str) -> bool {
         matches!(
             self.pending.get(key),
-            Some(JobKind::Send(_) | JobKind::EditorWrite(_) | JobKind::Mark { .. })
+            Some(
+                JobKind::Send(_)
+                    | JobKind::RoleSet(_)
+                    | JobKind::AssignRole(_)
+                    | JobKind::Invite(_)
+                    | JobKind::EditorWrite(_)
+                    | JobKind::Mark { .. }
+            )
         )
     }
 
@@ -1110,6 +1723,25 @@ impl Chat {
             }
             return None;
         }
+        if let JobKind::RoleSet(channel) = kind {
+            return self.complete_role_set(channel, result);
+        }
+        if let JobKind::AssignRole(workspace) = kind {
+            return match result {
+                Ok(Completion::Role(RoleResponse::Updated { .. })) => None,
+                result => {
+                    let error = result.err().unwrap_or_else(|| {
+                        transport::mark_outcome_unknown(anyhow::anyhow!(
+                            "unexpected assignment receipt"
+                        ))
+                    });
+                    if self.workspace.as_ref() == Some(&workspace) {
+                        self.redraw();
+                    }
+                    Some(("Couldn't confirm the Coordinator assignment.".into(), error))
+                }
+            };
+        }
         let result = match kind {
             JobKind::Image {
                 channel,
@@ -1134,37 +1766,101 @@ impl Chat {
             }),
         };
         match kind {
-            JobKind::Roster(epoch) if epoch == self.epoch => {
-                let active = self.active.as_mut().expect("current roster owner");
-                if active.roster_next == Some(None) {
-                    return None;
-                }
+            JobKind::Roster {
+                epoch,
+                revision,
+                scope,
+                after,
+            } if revision == self.roster_revision
+                && epoch
+                    == match scope {
+                        RosterScope::Members => self.epoch,
+                        RosterScope::Workspace => self.workspace_epoch,
+                    } =>
+            {
+                let roster = match scope {
+                    RosterScope::Members => {
+                        &mut self.active.as_mut().expect("member roster owner").members
+                    }
+                    RosterScope::Workspace => &mut self.candidates,
+                };
                 match result {
                     Ok(ChannelResponse::UserRoster {
                         participants,
                         next_after,
-                    }) => {
-                        active
-                            .roster
-                            .extend(participants.into_iter().filter(|entry| {
-                                entry.participant.kind == ParticipantKind::Agent
-                                    && entry.binding.is_some()
-                            }));
-                        active.roster_next = next_after.map(Some);
-                        if active.roster_next.is_none() {
-                            active.roster_ready = true;
-                            active.roster.sort_unstable_by(|a, b| {
-                                a.participant
-                                    .display_name
-                                    .cmp(&b.participant.display_name)
+                    }) if participants.len() <= usize::from(MAX_PAGE_LIMIT)
+                        && next_after
+                            .as_ref()
+                            .is_none_or(|next| after.as_ref().is_none_or(|after| next > after)) =>
+                    {
+                        roster.entries.extend(participants);
+                        roster.next = next_after.map(Some);
+                        if roster.next.is_none() {
+                            roster.ready = true;
+                            roster.entries.sort_unstable_by(|a, b| {
+                                view::member_group(a)
+                                    .cmp(&view::member_group(b))
+                                    .then_with(|| {
+                                        a.participant.display_name.cmp(&b.participant.display_name)
+                                    })
                                     .then_with(|| a.participant.id.cmp(&b.participant.id))
                             });
+                            if scope == RosterScope::Workspace {
+                                let mut width = 0;
+                                roster.labels = roster
+                                    .entries
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, entry)| entry.binding.is_some())
+                                    .map(|(index, entry)| {
+                                        let label = view::assignment_label(entry);
+                                        width = width.max(bkpr_tui_framework::text_width(&label));
+                                        (index, Arc::from(label))
+                                    })
+                                    .collect();
+                                roster.label_width =
+                                    u16::try_from(width.saturating_add(4)).unwrap_or(u16::MAX);
+                            }
+                            if self
+                                .picker
+                                .is_some_and(|(picker, _)| picker == Picker::Invite)
+                                && let Some(active) = &mut self.active
+                            {
+                                active.prepare_invite(&self.candidates);
+                            }
                         }
                     }
-                    Err(error) => active.roster_error = Some(error_text(&error)),
-                    _ => active.roster_error = Some("Unexpected roster response".into()),
+                    Err(error) => roster.error = Some((error_text(&error), after)),
+                    _ => roster.error = Some(("Unexpected roster response".into(), after)),
                 }
             }
+            JobKind::Invite(channel) => match result {
+                Ok(ChannelResponse::Channel { channel: updated }) if updated.id == channel => {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == channel)
+                    {
+                        self.invalidate_roster();
+                    }
+                }
+                result => {
+                    let error = result.err().unwrap_or_else(|| {
+                        transport::mark_outcome_unknown(anyhow::anyhow!(
+                            "unexpected invite receipt"
+                        ))
+                    });
+                    if transport::outcome_unknown(&error)
+                        && self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.id == channel)
+                    {
+                        self.invalidate_roster();
+                    }
+                    return Some(("Couldn't confirm the channel invitation.".into(), error));
+                }
+            },
             JobKind::Mark { channel, through } => match result {
                 Ok(ChannelResponse::ReadPosition { through: applied }) if applied >= through => {
                     if let Some(summary) = self.catalog.get_mut(&channel) {
@@ -1285,6 +1981,50 @@ impl Chat {
         None
     }
 
+    fn complete_role_set(
+        &mut self,
+        channel: ChannelId,
+        result: Result<Completion>,
+    ) -> Option<(String, anyhow::Error)> {
+        if !matches!(self.sends.remove(&channel), Some(Send::SettingRole)) {
+            return None;
+        }
+        let visible = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == channel);
+        let error = match result {
+            Ok(Completion::Role(RoleResponse::Updated { grant })) => {
+                self.drafts.remove(&channel);
+                if visible {
+                    let notice = grant.map_or_else(
+                        || "Coordinator cleared".into(),
+                        |grant| format!("Coordinator set to {}", safe_text(&grant.display_name)),
+                    );
+                    self.notice = Some((Role::Success, notice));
+                }
+                return None;
+            }
+            Err(error) => error,
+            _ => {
+                transport::mark_outcome_unknown(anyhow::anyhow!("unexpected role command receipt"))
+            }
+        };
+        if transport::outcome_unknown(&error) {
+            // Unlike chat posts, a role command has no idempotency key.
+            self.drafts.remove(&channel);
+            if visible {
+                self.notice = Some((
+                    Role::Warning,
+                    "Role command outcome unknown · check Members".into(),
+                ));
+            }
+        } else if let Some(draft) = self.drafts.get_mut(&channel) {
+            draft.error = Some(format!("Role command rejected: {}", error_text(&error)));
+        }
+        Some(("Couldn't confirm the workspace role command.".into(), error))
+    }
+
     pub(super) fn transports(&mut self) -> Vec<bkpr_tui_framework::PreparedTransport> {
         std::mem::take(&mut self.transports)
     }
@@ -1361,11 +2101,13 @@ impl History {
 }
 
 fn channel_order(channel: &ChannelSummary) -> (u8, &str, &ChannelId) {
-    let order = match (channel.direct, channel.name.as_str()) {
-        (false, "#desk") => 0,
-        (false, "#team") => 1,
-        (false, _) => 2,
-        (true, _) => 3,
+    let order = match (channel.role_thread, channel.direct, channel.name.as_str()) {
+        (_, false, "#desk") => 0,
+        (_, false, "#team") => 1,
+        (Some(thread), _, _) if !thread.archived => 2,
+        (None, false, _) => 3,
+        (None, true, _) => 4,
+        (Some(_), _, _) => 5,
     };
     (order, channel.name.as_str(), &channel.id)
 }
@@ -1389,6 +2131,7 @@ mod tests {
             read_through: 0,
             unread_attention: false,
             direct: false,
+            role_thread: None,
         }
     }
 
@@ -1399,6 +2142,34 @@ mod tests {
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
         chat.open("workspace".into());
         (chat, id)
+    }
+
+    #[test]
+    fn a_role_command_cannot_fall_back_to_a_post_or_retry_an_unknown_write() {
+        let (mut chat, id) = open_chat();
+        chat.drafts
+            .entry(id.clone())
+            .or_default()
+            .paste("/role coordinator none");
+        assert!(matches!(chat.send(false), Effect::None));
+        chat.set_roles_enabled(true);
+        let Effect::Submit(
+            kind,
+            Job::Role(RoleRequest::Set {
+                workspace_id,
+                role: WorkspaceRole::Coordinator,
+                target: None,
+            }),
+        ) = chat.send(false)
+        else {
+            panic!("the reserved command should be a role mutation");
+        };
+        assert_eq!(workspace_id, "workspace");
+        let key = chat.track(kind);
+        let error = transport::mark_outcome_unknown(anyhow::anyhow!("receipt lost"));
+        assert!(chat.complete(&key, Err(error), true).is_some());
+        assert!(matches!(chat.send(true), Effect::None));
+        assert!(matches!(chat.send(false), Effect::None));
     }
 
     fn posted(sequence: u64) -> MessageSummary {
@@ -1417,6 +2188,7 @@ mod tests {
             attachments: Vec::new(),
             mention_spans: Vec::new(),
             source: None,
+            role: None,
         }
     }
 
@@ -1537,6 +2309,7 @@ mod tests {
             message: posted(5),
             text: "older".into(),
             attachments: Vec::new(),
+            current_delegation: None,
         });
         let page = Completion::History {
             entries: vec![entry],
@@ -1577,7 +2350,7 @@ mod tests {
     #[test]
     fn mention_roster_follows_empty_and_over_membership_cap_pages() {
         let (mut chat, id) = open_chat();
-        let draft = chat.drafts.entry(id).or_default();
+        let draft = chat.drafts.entry(id.clone()).or_default();
         assert!(draft.insert("@", true));
         let active = chat.active.as_mut().unwrap();
         active.history.load = None;
@@ -1585,7 +2358,25 @@ mod tests {
             sequence: 12,
             line: 0,
         });
-        active.roster_next = Some(None);
+        let size = bkpr_protocol::Size {
+            cols: 40,
+            rows: 12,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        chat.paint(
+            bkpr_tui_framework::Rect {
+                width: size.cols,
+                height: size.rows,
+                ..Default::default()
+            },
+            size,
+            &bkpr_tui_framework::Theme::default(),
+            false,
+            false,
+            true,
+            [bkpr_protocol::ColorSource::Default; 3],
+        );
 
         let limit = usize::from(MAX_PAGE_LIMIT);
         let bound_pages = MAX_MEMBERS.div_ceil(limit);
@@ -1621,6 +2412,7 @@ mod tests {
                                 launch_id: "launch".into(),
                                 binding_generation: 1,
                             }),
+                            role: None,
                         }
                     })
                     .collect()
@@ -1634,12 +2426,22 @@ mod tests {
                 chat.complete(&key, Ok(Completion::Response(response)), true)
                     .is_none()
             );
-            assert_eq!(chat.active.as_ref().unwrap().roster_ready, cursor.is_none());
+            assert_eq!(
+                chat.active.as_ref().unwrap().members.ready,
+                cursor.is_none()
+            );
         }
-        let roster = &chat.active.as_ref().unwrap().roster;
-        assert_eq!(roster.len(), bound_pages * limit + 1);
+        let roster = &chat.active.as_ref().unwrap().members.entries;
+        let choices: Vec<_> = chat.drafts[&id]
+            .choices(roster, usize::MAX)
+            .filter_map(|(_, entry, _)| match entry {
+                crate::app::chat_draft::Choice::Agent(entry) => Some(entry),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices.len(), bound_pages * limit + 1);
         assert_eq!(
-            roster.last().unwrap().participant.id.0,
+            choices.last().unwrap().participant.id.0,
             format!("p-{:04}-0000", bound_pages + 1)
         );
         assert!(chat.next_job(false).is_none());
