@@ -183,6 +183,7 @@ struct ReplyTarget<'a> {
 #[derive(serde::Serialize)]
 struct MessagePage<'a> {
     message: MessageSummary,
+    attachments: Vec<AttachmentDescriptor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_delegation: Option<&'a RoleGrantId>,
     text: &'a str,
@@ -1976,13 +1977,10 @@ impl Store {
                     kind: &'static str,
                     #[serde(flatten)]
                     page: MessagePage<'a>,
-                    attachments: Vec<AttachmentDescriptor>,
                 }
-                let attachments = self.message_attachments(&channel_id, &page.message)?;
                 Ok(serde_json::to_value(Reply {
                     kind: "message_page",
                     page,
-                    attachments,
                 })?)
             },
         )
@@ -2025,6 +2023,7 @@ impl Store {
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         let current_delegation = role_threads::delegation(grant, &message);
         project(MessagePage {
+            attachments: self.message_attachments(channel_id, &message)?,
             message,
             current_delegation,
             text: &text[offset..end],

@@ -746,7 +746,10 @@ fn wake_source_rechecks_read_authority_and_omits_unavailable_links() {
     else {
         panic!("create reply")
     };
-    let original = posted(f.request(send(&source_channel, post("original"))).unwrap());
+    let attachment = uploaded(f.request(upload(&source_channel, png())).unwrap());
+    let mut original = post("original");
+    original.attachments.push(attachment.id.clone());
+    let original = posted(f.request(send(&source_channel, original)).unwrap());
     let recipient = ChannelRecipient {
         launch: "launch-a",
         binding: 1,
@@ -799,6 +802,10 @@ fn wake_source_rechecks_read_authority_and_omits_unavailable_links() {
     assert_eq!(
         expanded["post"]["source"]["message"]["id"],
         original.id.as_ref()
+    );
+    assert_eq!(
+        expanded["post"]["source"]["attachments"],
+        serde_json::json!([attachment])
     );
     assert_eq!(
         expanded["post"]["source"]["reply_target"],
