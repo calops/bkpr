@@ -266,19 +266,25 @@ fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> 
     if cell.contains(&0) {
         return None;
     }
-    let (width, height) = fit_pixels(image, max_width, max_height)?;
+    let inset = bkpr_tui_framework::tile::vertical_inset(cell[0], cell[1]);
+    let (width, height) = fit_pixels(image, max_width, max_height.checked_sub(2 * inset)?)?;
     // Kitty can scale the original raster directly when its trailing edges
     // land on cell boundaries. Choose the closest such fit to the slot center.
-    let centered = |extent: u32, available: u32, cell: u32| {
+    let centered = |extent: u32, available: u32, cell: u32, inset: u32| {
         let extent = u64::from(extent);
         let cell = u64::from(cell);
         let available = u64::from(available);
-        let end = ((available + extent + cell) / (2 * cell))
-            .clamp(extent.div_ceil(cell), available / cell);
+        let inset = u64::from(inset);
+        let first = (extent + inset).div_ceil(cell);
+        let last = (available - inset) / cell;
+        if first > last {
+            return ((available - extent) / 2) as u32;
+        }
+        let end = ((available + extent + cell) / (2 * cell)).clamp(first, last);
         (end * cell - extent) as u32
     };
-    let x = centered(width, max_width, cell[0]);
-    let y = centered(height, max_height, cell[1]);
+    let x = centered(width, max_width, cell[0], 0);
+    let y = centered(height, max_height, cell[1], inset);
     let col = i32::from(area.col) + (x / cell[0]) as i32;
     let row = area.row.checked_add((y / cell[1]) as i32)?;
     let [offset_x, offset_y] = [x % cell[0], y % cell[1]];
@@ -380,9 +386,9 @@ mod tests {
         let left = p.col as u32 * size.cell_width + p.offset_x;
         let top = p.row as u32 * size.cell_height + p.offset_y;
         assert!(left + p.width <= face_width);
-        assert!(top + p.height <= face_height);
+        let inset = bkpr_tui_framework::tile::vertical_inset(size.cell_width, size.cell_height);
+        assert!(top >= inset && top + p.height <= face_height - inset);
         assert_eq!((p.width + p.offset_x) % size.cell_width, 0);
-        assert_eq!((p.height + p.offset_y) % size.cell_height, 0);
         assert!(p.height.abs_diff(p.width * 2) <= 1);
         assert_eq!(
             (p.source_width, p.source_height),
@@ -391,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn one_column_preview_keeps_the_complete_image_and_native_alignment() {
+    fn one_column_preview_keeps_the_complete_image_and_horizontal_alignment() {
         let image = Image {
             id: 1,
             generation: 1,

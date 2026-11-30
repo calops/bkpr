@@ -1146,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_card_preserves_clip_and_caption_geometry_or_falls_back_whole() {
+    fn prepared_card_preserves_seams_and_caption_geometry_or_falls_back_whole() {
         use crate::tile::{
             Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials,
         };
@@ -1195,26 +1195,36 @@ mod tests {
                 enabled: false,
             }),
         );
-        let layout = Layout::new(
-            Dimensions::card(actions.width(), true),
-            (2, -1),
-            crate::Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: size.rows,
-            },
-            actions,
-            true,
-        )
-        .unwrap();
+        let layout_at = |row| {
+            Layout::new(
+                Dimensions::card(actions.width(), true),
+                (2, row),
+                crate::Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.cols,
+                    height: size.rows,
+                },
+                actions,
+                true,
+            )
+            .unwrap()
+        };
+        let layout = layout_at(1);
         let interaction = Interaction {
             focused: Some(0),
             ..Interaction::default()
         };
         let header = layout.text_row(0).unwrap();
+        let outer = layout.outer();
         let mut content = crate::blank(size);
         crate::text(&mut content, header.x, header.y, "report.png", false);
+        let underlay = [[11; 3], [21; 3], [31; 3]];
+        for (row, rgb) in underlay.into_iter().enumerate() {
+            let cap = &mut content.rows[usize::from(outer.y) + row].cells[usize::from(outer.x)];
+            cap.style.background = rgb;
+            cap.style.background_source = ColorSource::Rgb(rgb);
+        }
         let mut plain = content.clone();
         let mut effects = crate::graphics_frame(size);
         Chrome.paint(&mut plain, layout, &border, &ink, interaction, None);
@@ -1236,36 +1246,44 @@ mod tests {
         let primary = layout.action(0).unwrap();
         let secondary = layout.text_row(2).unwrap();
         assert!(layout.action(1).is_none());
+        let start = usize::from(primary.x + 1);
+        let end = usize::from(primary.x + primary.width - 1);
+        let plain_caption = &plain.rows[usize::from(primary.y)].cells[start..end];
+        let fancy_caption = &fancy.rows[usize::from(primary.y)].cells[start..end];
+        assert_eq!(plain_caption[0].text, icon);
+        assert!(plain_caption.iter().any(|cell| cell.text == "D"));
+        assert!(
+            plain_caption
+                .iter()
+                .zip(fancy_caption)
+                .all(|(plain, fancy)| plain.text == fancy.text)
+        );
         for frame in [&plain, &fancy] {
-            let cells = &frame.rows[usize::from(primary.y)].cells;
-            assert_eq!(cells[usize::from(primary.x + 1)].text, icon);
-            assert_eq!(cells[usize::from(primary.x + 4)].text, "D");
             assert_eq!(
                 frame.rows[usize::from(header.y)].cells[usize::from(header.x)].text,
                 "r",
             );
         }
-        assert_eq!(plain.rows[0].cells[2].text, "│");
-        assert_eq!(fancy.rows[0].cells[2].text, " ");
-        assert_eq!(
-            fancy.rows[0].cells[usize::from(header.x)]
-                .style
-                .background_source,
-            ColorSource::Rgb(fill_rgb)
-        );
-        assert_eq!(
-            fancy.rows[0].cells[2].style.background_source,
-            ink.background_source
-        );
-        let bottom = layout.outer().y + layout.outer().height;
-        assert_eq!(
-            fancy.rows[usize::from(bottom - 1)].cells[usize::from(header.x)]
-                .style
-                .background_source,
-            ink.background_source
-        );
+        let caps = usize::from(outer.x);
+        assert_eq!(plain.rows[usize::from(outer.y)].cells[caps].text, "╭");
+        assert_eq!(fancy.rows[usize::from(outer.y)].cells[caps].text, " ");
+        for (row, rgb) in underlay.into_iter().enumerate() {
+            let y = usize::from(outer.y) + row;
+            assert_eq!(
+                fancy.rows[y].cells[caps].style.background_source,
+                ColorSource::Rgb(rgb)
+            );
+            let x = usize::from(header.x);
+            assert_eq!(
+                plain.rows[y].cells[x].style.background_source,
+                ColorSource::Rgb(fallback_rgb)
+            );
+            assert_eq!(
+                fancy.rows[y].cells[x].style.background_source,
+                ColorSource::Rgb(rgb)
+            );
+        }
         assert_eq!(plain.cursor, fancy.cursor);
-        let outer = layout.outer();
         assert!(effects.placements.iter().any(|placement| placement.z == -2));
         assert!(effects.placements.iter().any(|placement| placement.z == 0));
         for placement in &effects.placements {
@@ -1280,9 +1298,9 @@ mod tests {
                 secondary
             };
             assert!(x >= u32::from(bounds.x) * size.cell_width);
-            assert!(y >= u32::from(bounds.y) * size.cell_height);
-            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
             let seam = if placement.z == -2 { 2 } else { 0 };
+            assert!(y >= u32::from(bounds.y) * size.cell_height + seam);
+            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
             assert!(
                 y + placement.height
                     <= u32::from(bounds.y + bounds.height) * size.cell_height - seam
@@ -1313,6 +1331,33 @@ mod tests {
         assert!(rejected.images.is_empty());
         assert!(rejected.placements.is_empty());
         assert_eq!(content.rows, plain.rows);
+
+        let clipped = layout_at(-1);
+        let mut cells = crate::blank(size);
+        let mut clipped_effects = crate::graphics_frame(size);
+        Chrome.paint(
+            &mut cells,
+            clipped,
+            &border,
+            &ink,
+            Interaction::default(),
+            Some(Fancy {
+                graphics: &graphics,
+                effects: &mut clipped_effects,
+                tile: fill,
+                buttons,
+                base: 64,
+            }),
+        );
+        assert!(clipped_effects.placements.iter().any(|placement| {
+            placement.row == 0 && placement.offset_y == 0 && placement.z == -2
+        }));
+        let bottom = u32::from(clipped.outer().height) * size.cell_height - 2;
+        assert!(clipped_effects.placements.iter().all(|placement| {
+            placement.row >= 0
+                && placement.row as u32 * size.cell_height + placement.offset_y + placement.height
+                    <= bottom
+        }));
     }
 
     #[test]

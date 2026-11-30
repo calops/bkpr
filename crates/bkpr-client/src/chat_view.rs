@@ -2921,15 +2921,15 @@ mod tests {
         assert_eq!(
             bounds(&grid),
             [
-                (0, 0, 22, 5),
-                (23, 0, 35, 5),
-                (0, 5, 19, 5),
-                (20, 5, 19, 5),
-                (0, 10, 19, 5),
+                (0, 0, 22, 3),
+                (23, 0, 35, 3),
+                (0, 3, 19, 3),
+                (20, 3, 19, 3),
+                (0, 6, 19, 3),
             ]
         );
         pack_files(&mut grid, 4, [(22, 22), (31, 77)].into_iter());
-        assert_eq!(bounds(&grid), [(0, 0, 4, 5), (0, 5, 4, 5)]);
+        assert_eq!(bounds(&grid), [(0, 0, 4, 3), (0, 3, 4, 3)]);
     }
 
     fn attachment_post(sequence: u64, names: &[&str]) -> Entry {
@@ -2984,7 +2984,7 @@ mod tests {
         let mut history = Rect {
             x: 2,
             y: 1,
-            width: 84,
+            width: 80,
             height: 20,
         };
         let mut anchor = None;
@@ -3039,7 +3039,7 @@ mod tests {
         assert!(wide.has_hit(Hit::FileAction(target, 0)));
 
         history.width = 46;
-        history.height = 10;
+        history.height = 6;
         anchor = Some(Anchor {
             sequence: 1,
             line: 1,

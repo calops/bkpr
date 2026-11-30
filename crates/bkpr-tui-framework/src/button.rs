@@ -43,7 +43,7 @@ enum Content<'a> {
     IconCaption { icon: &'a str, caption: &'a str },
 }
 
-const ICON_CAPTION_INSET: u16 = 3;
+const ICON_CAPTION_INSET: u16 = 2;
 
 impl<'a> Button<'a> {
     /// Create a button from a sanitized single-line text label or icon.
@@ -57,7 +57,7 @@ impl<'a> Button<'a> {
     }
 
     /// Create a button with a sanitized icon (at most two cells) and text caption.
-    /// The icon reserves two cells followed by one blank when the full pair fits.
+    /// The caption starts immediately after the two-cell icon slot.
     /// Narrow controls keep as much of the caption as fits without the icon.
     pub fn icon_caption(icon: &'a str, caption: &'a str) -> Self {
         Self(Content::IconCaption { icon, caption })
@@ -376,11 +376,10 @@ mod tests {
             let cells = &frame.rows[0].cells[usize::from(rect.x)..];
             assert_eq!(cells[1].text, icon);
             assert_eq!(cells[2].text, " ");
-            assert_eq!(cells[3].text, " ");
-            assert_eq!(cells[4].text, "A");
-            assert_eq!(cells[5].text, "界");
-            assert_eq!(cells[6].width, 0);
-            assert_eq!(cells[7].text, "B");
+            assert_eq!(cells[3].text, "A");
+            assert_eq!(cells[4].text, "界");
+            assert_eq!(cells[5].width, 0);
+            assert_eq!(cells[6].text, "B");
 
             let mut narrow = crate::blank(size);
             let bounds = Rect { width: 4, ..rect };

@@ -1510,8 +1510,8 @@ and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
 **Posted files.** Files in one message sit side by side and wrap at the width
-of the conversation. Each card shows a filetype icon, the original filename,
-media type and readable size, never a temporary snapshot path. Hover anywhere
+of the conversation. Each card uses three rows: the filetype icon and filename,
+the media type, and the readable size. It never shows a snapshot path. Hover anywhere
 on the card, or press Alt-j in the composer, to replace the type and size with
 **Download** and **Open**. The filename and any PNG thumbnail stay visible;
 the buttons don't move neighboring cards. An unavailable Open cannot be
