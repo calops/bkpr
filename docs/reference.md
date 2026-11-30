@@ -1509,16 +1509,17 @@ Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
-**Posted files.** User and agent attachments appear below their message with
-the filename, media type and byte count. Hover over a tile, or press Alt-j in
-the composer, to reveal its actions and snapshot path. `local:/…` means the
+**Posted files.** User and agent attachments appear as 3×3-cell tiles separated
+by a blank row. The adjacent label shows the filename, media type and size in
+bytes, KiB, MiB or GiB. Hover or press Alt-j in the composer to reveal actions
+and the snapshot path. `local:/…` means the
 session runs on this machine; `ssh-alias:/…` names a path **on the session
 host**, not a local download destination. A legacy PNG may have no published
 path. Tab and Shift-Tab move between visible actions, Page Up and Page Down
 page through longer details, Enter activates, and Esc returns to the composer.
-Scrolling, hovering and focusing do not fetch the original. A supported PNG
-can show a bounded thumbnail; missing, corrupt or unsupported previews leave
-the file available.
+Scrolling, hovering and focusing do not fetch the original. Static PNG and
+JPEG images can show a bounded thumbnail. Other files and unavailable previews
+show a filetype icon instead.
 
 * **Download** opens **Save attachment** with the filename already filled in.
   Press Enter or click **Download** to save in the displayed **client** Downloads
@@ -1537,10 +1538,12 @@ the file available.
   pressure. Use Download if the viewer needs a lasting pathname. A successful
   Open reports **dispatch**, not that a viewer displayed the file.
 
-Open is offered for recognized raster images, PDFs and plain `.txt`/`.log`
-files. Executables, desktop launchers and unrecognized types are
-Download-only. A mismatch between the name, type and actual file can still
-reject Open. A missing desktop session or handler does not prevent Download.
+Open is offered for recognized raster images, PDFs, plain `.txt`/`.log` files
+and UTF-8 Markdown (`.md` or `.markdown`, up to 8 MiB). Markdown with active
+links or raw HTML is not dispatched. Executables, desktop launchers and
+unrecognized types are Download-only. A mismatch between the name, media type
+and actual file can still prevent Open. A toast reports the result; a missing
+desktop session or handler does not prevent Download.
 
 In a writable channel, type `/role coordinator @`, select an agent from the
 workspace candidate picker, then press Enter again to grant or replace

@@ -3,10 +3,10 @@ use crate::attachment_desktop;
 use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
-use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
+use bkpr_protocol::roles::{RoleGrant, RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
-use bkpr_tui_framework::{EditAction, Role, UiSurface, safe_text};
+use bkpr_tui_framework::{EditAction, UiSurface, safe_text};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::{
@@ -383,7 +383,36 @@ impl Job {
 pub(super) enum Effect {
     None,
     Native,
+    Notify(&'static str),
     Submit(JobKind, Job),
+}
+
+/// A one-shot completion notification for the app that owns this chat.
+pub(super) enum Feedback {
+    Toast(String),
+    Failure {
+        summary: Cow<'static, str>,
+        error: anyhow::Error,
+        /// Operation-specific wording for a lost receipt, when the default advice doesn't fit.
+        unknown_summary: Option<&'static str>,
+    },
+}
+
+impl Feedback {
+    fn failure(summary: &'static str, error: anyhow::Error) -> Self {
+        Self::Failure {
+            summary: Cow::Borrowed(summary),
+            error,
+            unknown_summary: None,
+        }
+    }
+
+    fn coordinator_updated(grant: Option<RoleGrant>) -> Self {
+        Self::Toast(match grant {
+            Some(grant) => format!("Coordinator set to {}", safe_text(&grant.display_name)),
+            None => "Coordinator cleared".into(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -426,7 +455,6 @@ pub(super) struct Chat {
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
     images_wanted: Vec<AttachmentId>,
     mark: Option<(ChannelId, u64)>,
-    notice: Option<(Role, String)>,
 }
 
 impl Chat {
@@ -486,13 +514,10 @@ impl Chat {
         action: attachment_desktop::Action,
     ) -> Effect {
         if self.file_guard.is_some() {
-            self.notice = Some((Role::Warning, "Another file action is in progress".into()));
-            self.redraw();
-            return Effect::None;
+            return Effect::Notify("Another file action is in progress");
         }
         let cancel = CancellationToken::new();
         self.file_guard = Some(cancel.clone().drop_guard());
-        self.notice = Some((Role::Info, "Working on attachment…".into()));
         self.redraw();
         Effect::Submit(
             JobKind::File { epoch: self.epoch },
@@ -569,7 +594,6 @@ impl Chat {
         self.images_wanted.clear();
         self.file_guard.take();
         self.mark = None;
-        self.notice = None;
         self.hover_channel(None);
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
@@ -853,7 +877,6 @@ impl Chat {
         self.editor = None;
         self.path_prompt = None;
         self.file_cursor = None;
-        self.notice = None;
         self.images_wanted.clear();
         self.file_guard.take();
         self.mark = None;
@@ -2215,40 +2238,46 @@ impl Chat {
         key: &str,
         result: Result<Completion>,
         admitted: bool,
-    ) -> Option<(String, anyhow::Error)> {
+    ) -> Option<Feedback> {
         let kind = self.pending.remove(key)?;
         if let JobKind::File { epoch } = kind {
-            if self.epoch == epoch {
-                self.file_guard.take();
-                match result {
-                    Ok(Completion::File(id, receipt)) => {
-                        self.notice = Some(match receipt {
-                            attachment_desktop::Receipt::OpenDispatched => {
-                                (Role::Success, "Sent to the client desktop handler".into())
-                            }
-                            attachment_desktop::Receipt::DownloadedPath(path) => (
-                                Role::Success,
-                                format!(
-                                    "Downloaded to {}",
-                                    display_label(path.as_os_str().as_encoded_bytes())
-                                ),
-                            ),
-                            attachment_desktop::Receipt::DestinationExists(path) => {
-                                self.existing_destination = Some((epoch, id, path));
-                                (Role::Warning, "Destination exists. Choose Download again to replace it or enter another path.".into())
-                            }
-                        });
+            if self.epoch != epoch {
+                return None;
+            }
+            self.file_guard.take();
+            return Some(match result {
+                Ok(Completion::File(id, receipt)) => Feedback::Toast(match receipt {
+                    attachment_desktop::Receipt::OpenDispatched => {
+                        "Sent to the client desktop handler".into()
                     }
-                    result => {
-                        let err = result
-                            .err()
-                            .unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
-                        self.notice = Some((Role::Error, safe_text(&format!("{err:#}"))));
-                        return Some(("Attachment action failed".into(), err));
+                    attachment_desktop::Receipt::DownloadedPath(path) => {
+                        format!(
+                            "Downloaded to {}",
+                            display_label(path.as_os_str().as_encoded_bytes())
+                        )
+                    }
+                    attachment_desktop::Receipt::DestinationExists(path) => {
+                        self.existing_destination = Some((epoch, id, path));
+                        "Destination exists. Choose Download again to replace it or enter another path.".into()
+                    }
+                }),
+                result => {
+                    let error = result
+                        .err()
+                        .unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
+                    Feedback::Failure {
+                        summary: format!(
+                            "Attachment action failed: {}",
+                            safe_text(&error.to_string())
+                        )
+                        .into(),
+                        error,
+                        unknown_summary: Some(
+                            "Attachment action outcome unknown. Check the client before trying again.",
+                        ),
                     }
                 }
-            }
-            return None;
+            });
         }
         if let JobKind::SelectDraftFile(target) = kind {
             self.end_stage(&target);
@@ -2288,17 +2317,22 @@ impl Chat {
         }
         if let JobKind::AssignRole(workspace) = kind {
             return match result {
-                Ok(Completion::Role(RoleResponse::Updated { .. })) => None,
+                Ok(Completion::Role(RoleResponse::Updated { grant })) => (self.workspace.as_ref()
+                    == Some(&workspace))
+                .then(|| Feedback::coordinator_updated(grant)),
                 result => {
                     let error = result.err().unwrap_or_else(|| {
                         transport::mark_outcome_unknown(anyhow::anyhow!(
                             "unexpected assignment receipt"
                         ))
                     });
-                    if self.workspace.as_ref() == Some(&workspace) {
-                        self.redraw();
-                    }
-                    Some(("Couldn't confirm the Coordinator assignment.".into(), error))
+                    Some(Feedback::Failure {
+                        summary: "Couldn't confirm the Coordinator assignment.".into(),
+                        error,
+                        unknown_summary: (self.workspace.as_ref() == Some(&workspace)).then_some(
+                            "Coordinator assignment outcome unknown. Check #coordinator before trying again.",
+                        ),
+                    })
                 }
             };
         }
@@ -2418,7 +2452,10 @@ impl Chat {
                     {
                         self.invalidate_roster();
                     }
-                    return Some(("Couldn't confirm the channel invitation.".into(), error));
+                    return Some(Feedback::failure(
+                        "Couldn't confirm the channel invitation.",
+                        error,
+                    ));
                 }
             },
             JobKind::Mark { channel, through } => match result {
@@ -2428,19 +2465,34 @@ impl Chat {
                     }
                 }
                 result => {
-                    if let Some(active) = &mut self.active
-                        && active.id == channel
-                    {
+                    let visible = self.active.as_mut().filter(|active| active.id == channel);
+                    let retry_in_channel = visible.is_some()
+                        && self.catalog.get(&channel).is_some_and(|summary| {
+                            summary.read_through < through
+                                && summary.read_through < summary.last_sequence
+                        });
+                    if let Some(active) = visible {
                         active.history.read_failed = Some(through);
-                        self.notice =
-                            Some((Role::Warning, "Could not mark read; Alt-m retries".into()));
                     }
                     let error = result.err().unwrap_or_else(|| {
                         transport::mark_outcome_unknown(anyhow::anyhow!(
                             "unexpected mark-read response"
                         ))
                     });
-                    return Some(("Couldn't confirm a channel read position.".into(), error));
+                    return Some(Feedback::Failure {
+                        summary: if retry_in_channel {
+                            "Could not mark read. Alt-m marks the current channel read."
+                        } else {
+                            "Couldn't confirm a channel read position."
+                        }
+                        .into(),
+                        error,
+                        unknown_summary: Some(if retry_in_channel {
+                            "Read marker outcome unknown. To mark the current channel read, press Alt-m."
+                        } else {
+                            "A channel read marker outcome is unknown."
+                        }),
+                    });
                 }
             },
             JobKind::Send(channel) => {
@@ -2477,7 +2529,10 @@ impl Chat {
                                     },
                                 );
                             }
-                            return Some(("Attachment upload did not finish.".into(), error));
+                            return Some(Feedback::failure(
+                                "Attachment upload did not finish.",
+                                error,
+                            ));
                         }
                     },
                     _ => return None,
@@ -2521,7 +2576,7 @@ impl Chat {
                         if retry || unknown {
                             self.sends.insert(channel, Send::Unknown(request));
                         }
-                        return Some(("Couldn't confirm a channel post.".into(), error));
+                        return Some(Feedback::failure("Couldn't confirm a channel post.", error));
                     }
                 }
             }
@@ -2574,7 +2629,10 @@ impl Chat {
                                 EditorResult::Rejected(&description)
                             });
                         }
-                        return Some(("Couldn't confirm a channel change.".into(), error));
+                        return Some(Feedback::failure(
+                            "Couldn't confirm a channel change.",
+                            error,
+                        ));
                     }
                 }
             }
@@ -2587,7 +2645,7 @@ impl Chat {
         &mut self,
         channel: ChannelId,
         result: Result<Completion>,
-    ) -> Option<(String, anyhow::Error)> {
+    ) -> Option<Feedback> {
         if !matches!(self.sends.remove(&channel), Some(Send::SettingRole)) {
             return None;
         }
@@ -2598,14 +2656,7 @@ impl Chat {
         let error = match result {
             Ok(Completion::Role(RoleResponse::Updated { grant })) => {
                 self.drafts.remove(&channel);
-                if visible {
-                    let notice = grant.map_or_else(
-                        || "Coordinator cleared".into(),
-                        |grant| format!("Coordinator set to {}", safe_text(&grant.display_name)),
-                    );
-                    self.notice = Some((Role::Success, notice));
-                }
-                return None;
+                return visible.then(|| Feedback::coordinator_updated(grant));
             }
             Err(error) => error,
             _ => {
@@ -2615,16 +2666,20 @@ impl Chat {
         if transport::outcome_unknown(&error) {
             // Unlike chat posts, a role command has no idempotency key.
             self.drafts.remove(&channel);
-            if visible {
-                self.notice = Some((
-                    Role::Warning,
-                    "Role command outcome unknown · check Members".into(),
-                ));
-            }
+            return Some(Feedback::Failure {
+                summary: "Couldn't confirm the workspace role command.".into(),
+                error,
+                unknown_summary: visible.then_some(
+                    "Coordinator change outcome unknown. Check Members or #coordinator before trying again.",
+                ),
+            });
         } else if let Some(draft) = self.drafts.get_mut(&channel) {
             draft.error = Some(format!("Role command rejected: {}", error_text(&error)));
         }
-        Some(("Couldn't confirm the workspace role command.".into(), error))
+        Some(Feedback::failure(
+            "Couldn't confirm the workspace role command.",
+            error,
+        ))
     }
 
     pub(super) fn transports(&mut self) -> Vec<bkpr_tui_framework::PreparedTransport> {
@@ -2931,7 +2986,26 @@ mod tests {
             ),
         ] {
             let (mut chat, channel, file) = download_fixture();
-            chat.existing_destination = Some((chat.epoch, file.id.clone(), existing.clone()));
+            let Effect::Submit(kind, _) = chat.file_job(
+                channel.clone(),
+                file.clone(),
+                attachment_desktop::Action::Download {
+                    path: existing.clone(),
+                    overwrite: false,
+                    create_base: None,
+                },
+            ) else {
+                panic!("expected a non-replacing download");
+            };
+            let key = chat.track(kind);
+            let collision = Completion::File(
+                file.id.clone(),
+                attachment_desktop::Receipt::DestinationExists(existing.clone()),
+            );
+            assert!(matches!(
+                chat.complete(&key, Ok(collision), true),
+                Some(Feedback::Toast(message)) if message.starts_with("Destination exists.")
+            ));
             chat.choose_download_path(channel.clone(), file.clone());
             let (target, _) = chat.path_prompt.as_ref().expect("explicit Save form");
             assert!(target.editable(true));
@@ -2964,6 +3038,45 @@ mod tests {
         assert!(matches!(
             chat.path_action(path_form::Action::Submit(existing), true),
             Effect::None
+        ));
+    }
+
+    #[test]
+    fn retired_file_actions_do_not_report_or_clear_the_replacement_flight() {
+        let (mut chat, original, file) = download_fixture();
+        let other = channel("other");
+        let other_id = other.id.clone();
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: other }]);
+        let Effect::Submit(kind, Job::File(_, _, _, cancel)) =
+            chat.file_job(original, file.clone(), attachment_desktop::Action::Open)
+        else {
+            panic!("expected the first attachment action");
+        };
+        let old = chat.track(kind);
+        chat.select(other_id.clone());
+        assert!(cancel.is_cancelled());
+
+        let Effect::Submit(kind, Job::File(_, _, _, cancel)) = chat.file_job(
+            other_id.clone(),
+            file.clone(),
+            attachment_desktop::Action::Open,
+        ) else {
+            panic!("the new channel owns an independent attachment action");
+        };
+        let current = chat.track(kind);
+        assert!(
+            chat.complete(&old, Err(anyhow::anyhow!("cancelled")), true)
+                .is_none()
+        );
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            chat.file_job(other_id, file.clone(), attachment_desktop::Action::Open),
+            Effect::Notify(_)
+        ));
+        let receipt = Completion::File(file.id, attachment_desktop::Receipt::OpenDispatched);
+        assert!(matches!(
+            chat.complete(&current, Ok(receipt), true),
+            Some(Feedback::Toast(message)) if message == "Sent to the client desktop handler"
         ));
     }
 
@@ -3021,9 +3134,48 @@ mod tests {
         assert_eq!(workspace_id, "workspace");
         let key = chat.track(kind);
         let error = transport::mark_outcome_unknown(anyhow::anyhow!("receipt lost"));
-        assert!(chat.complete(&key, Err(error), true).is_some());
+        assert!(matches!(
+            chat.complete(&key, Err(error), true),
+            Some(Feedback::Failure { error, unknown_summary: Some(summary), .. })
+                if transport::outcome_unknown(&error)
+                    && summary.contains("outcome unknown")
+                    && summary.contains("Check Members")
+        ));
         assert!(matches!(chat.send(true), Effect::None));
         assert!(matches!(chat.send(false), Effect::None));
+    }
+
+    #[test]
+    fn coordinator_success_follows_the_command_channel_and_clears_its_draft() {
+        for channel_visible in [true, false] {
+            let (mut chat, id) = open_chat();
+            chat.drafts
+                .entry(id.clone())
+                .or_default()
+                .paste("/role coordinator none");
+            chat.set_roles_enabled(true);
+            let Effect::Submit(kind, Job::Role(_)) = chat.send(false) else {
+                panic!("expected a coordinator clear command");
+            };
+            let key = chat.track(kind);
+            if !channel_visible {
+                chat.close();
+            }
+            let result = chat.complete(
+                &key,
+                Ok(Completion::Role(RoleResponse::Updated { grant: None })),
+                true,
+            );
+            if channel_visible {
+                assert!(matches!(
+                    result,
+                    Some(Feedback::Toast(message)) if message == "Coordinator cleared"
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+            assert!(!chat.drafts.contains_key(&id));
+        }
     }
 
     fn posted(sequence: u64) -> MessageSummary {
@@ -3188,10 +3340,10 @@ mod tests {
         let key = chat.track(kind);
         chat.attend(true, false);
         chat.explicit_read();
-        assert!(
-            chat.complete(&key, Err(anyhow::anyhow!("rejected")), true)
-                .is_some()
-        );
+        assert!(matches!(
+            chat.complete(&key, Err(anyhow::anyhow!("rejected")), true),
+            Some(Feedback::Failure { summary, .. }) if summary.contains("Alt-m")
+        ));
         chat.attend(true, false);
         assert!(chat.next_job(false).is_none());
         chat.explicit_read();

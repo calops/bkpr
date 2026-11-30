@@ -268,7 +268,7 @@ pub(crate) fn place_row_face(
 ) -> bool {
     let [cw, ch] = [frame.size.cell_width, frame.size.cell_height].map(i64::from);
     if !graphics.is_enabled()
-        || rect.width < 3
+        || rect.width == 0
         || rect.height != 1
         || !(4..=512).contains(&cw)
         || !(6..=512).contains(&ch)
@@ -282,6 +282,9 @@ pub(crate) fn place_row_face(
         (i64::from(rect.y) + 1) * ch,
     ];
     let clip_px = [left, top, right, bottom].map(|edge| edge as u32);
+    // A one-cell face may need the full width to preserve the shared radius.
+    let minimum_width = 2 * (i64::from(style.inset_px[0]) + i64::from(style.radius_px));
+    let inset_x = (cw / 4).min((right - left - minimum_width).max(0) / 2);
     graphics.decorate_window_with_geometry(
         frame,
         rect,
@@ -289,7 +292,7 @@ pub(crate) fn place_row_face(
         base,
         &[],
         DecorationGeometry {
-            bounds_px: [left + cw / 4, top + 1, right - cw / 4, bottom - 1],
+            bounds_px: [left + inset_x, top + 1, right - inset_x, bottom - 1],
             clip_px,
         },
     )

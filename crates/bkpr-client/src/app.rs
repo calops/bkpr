@@ -647,6 +647,7 @@ impl App {
             summary,
             &diagnostics::technical(format_args!("{error:#}")),
             diagnostics::Outcome::from_error(error),
+            None,
         )
     }
 
@@ -655,7 +656,14 @@ impl App {
         summary: &str,
         details: &str,
         outcome: diagnostics::Outcome,
+        unknown_summary: Option<&str>,
     ) -> diagnostics::DiagnosticId {
+        let unknown = outcome == diagnostics::Outcome::Unknown;
+        let summary = if unknown {
+            unknown_summary.unwrap_or(summary)
+        } else {
+            summary
+        };
         let mut summary = match self
             .notification_source
             .as_deref()
@@ -664,7 +672,7 @@ impl App {
             Some(source) => format!("{source}: {summary}"),
             None => summary.to_owned(),
         };
-        if outcome == diagnostics::Outcome::Unknown {
+        if unknown && unknown_summary.is_none() {
             summary.push_str(" Its result couldn't be confirmed. Don't repeat it yet.");
         }
         let (id, message) = {
@@ -1713,8 +1721,21 @@ impl App {
 
     fn complete_chat(&mut self, key: &str, result: Result<chat::Completion>, admitted: bool) {
         self.chat.redraw();
-        if let Some((summary, error)) = self.chat.complete(key, result, admitted) {
-            self.report_failure(&summary, &error);
+        match self.chat.complete(key, result, admitted) {
+            Some(chat::Feedback::Toast(message)) => self.notify(message),
+            Some(chat::Feedback::Failure {
+                summary,
+                error,
+                unknown_summary,
+            }) => {
+                self.report_details(
+                    &summary,
+                    &diagnostics::technical(format_args!("{error:#}")),
+                    diagnostics::Outcome::from_error(&error),
+                    unknown_summary,
+                );
+            }
+            None => {}
         }
     }
 
@@ -1730,6 +1751,7 @@ impl App {
         match effect {
             chat::Effect::None => {}
             chat::Effect::Native => self.chat.close(),
+            chat::Effect::Notify(message) => self.notify(message.into()),
             chat::Effect::Submit(kind, job) => self.submit_chat(kind, job),
         }
     }
@@ -2037,6 +2059,7 @@ impl App {
             summary,
             &diagnostics::technical(format_args!("{failure}")),
             outcome,
+            None,
         );
         let slot = &mut self
             .input_failures
@@ -8290,10 +8313,12 @@ fn finish_chat_write(
         Background::Chat(result) => *result,
         _ => bail!("chat job returned an unrelated completion"),
     });
-    chat.complete(&completion.key, result, true)
-        .map_or(Ok(()), |(summary, error)| {
+    match chat.complete(&completion.key, result, true) {
+        Some(chat::Feedback::Failure { summary, error, .. }) => {
             Err(anyhow::anyhow!("{summary} {error:#}"))
-        })
+        }
+        Some(chat::Feedback::Toast(_)) | None => Ok(()),
+    }
 }
 
 fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
@@ -10532,7 +10557,7 @@ pub(super) mod tests {
             Ok(())
         }
     }
-    fn paint_test_toasts(app: &mut App, size: Size) {
+    pub(super) fn paint_test_toasts(app: &mut App, size: Size) {
         app.toasts.lock().unwrap().paint(
             size,
             toast::ToastLayout {

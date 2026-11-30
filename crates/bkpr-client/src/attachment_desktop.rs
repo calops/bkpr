@@ -6,6 +6,7 @@ use bkpr_protocol::{
     Operation, Payload,
     channels::{AttachmentDescriptor, ChannelId, ChannelRequest, ChannelResponse},
 };
+use pulldown_cmark::{Event, Parser, Tag};
 use std::{
     env,
     fs::{self, File, Metadata, OpenOptions},
@@ -17,8 +18,11 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const DOWNLOAD_ONLY: &str = "This attachment type cannot be opened safely; use Download instead";
+const UNSUPPORTED: &str = "Download only: unsupported type";
+const TOO_LARGE: &str = "Download only: file too large for safe Open";
 const FILE_LOST: &str =
     "The attachment changed or is no longer readable; reopen the attachment or use Download";
+const MAX_MARKDOWN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// An explicit local user action. Overwrite may only be set after destination confirmation.
 pub(super) enum Action {
@@ -46,9 +50,13 @@ pub(super) enum Receipt {
     DestinationExists(PathBuf),
 }
 
-/// Metadata-only Open affordance; the worker still checks current authority, mode and content.
-pub(super) fn offers_open(name: &str, media_type: &str) -> bool {
-    OpenFormat::from_label(name, media_type).is_some()
+/// Explains a metadata-only Open restriction; the worker still checks current authority and bytes.
+pub(super) fn open_restriction(
+    name: &str,
+    media_type: &str,
+    byte_len: u32,
+) -> Option<&'static str> {
+    OpenFormat::eligible(name, media_type, u64::from(byte_len)).err()
 }
 
 /// Run one action on the original endpoint, only on a worker. Never retry either action.
@@ -84,8 +92,9 @@ pub(super) fn run(
             };
             let file = descriptor.file.as_ref().context(DOWNLOAD_ONLY)?;
             ensure!(!file.download_only, "{DOWNLOAD_ONLY}");
-            let format = OpenFormat::from_label(&file.display_name, &file.mime_type)
-                .context(DOWNLOAD_ONLY)?;
+            let length = u64::from(descriptor.byte_len);
+            let format = OpenFormat::eligible(&file.display_name, &file.mime_type, length)
+                .map_err(anyhow::Error::msg)?;
             let cache = cache_root();
             if endpoint.is_remote() {
                 ensure!(
@@ -99,8 +108,7 @@ pub(super) fn run(
                 cache.as_deref().unwrap_or(Path::new("")),
                 cancel,
             )?;
-            let verified =
-                VerifiedFile::open(path, format, u64::from(descriptor.byte_len), cancel)?;
+            let verified = VerifiedFile::open(path, format, length, cancel)?;
             dispatch(opener, &verified, endpoint, cancel)?;
             Ok(Receipt::OpenDispatched)
         }
@@ -180,9 +188,18 @@ enum OpenFormat {
     Bmp,
     Pdf,
     Text,
+    Markdown,
 }
 
 impl OpenFormat {
+    fn eligible(name: &str, media_type: &str, length: u64) -> Result<Self, &'static str> {
+        let format = Self::from_label(name, media_type).ok_or(UNSUPPORTED)?;
+        if matches!(format, Self::Markdown) && length > MAX_MARKDOWN_BYTES {
+            return Err(TOO_LARGE);
+        }
+        Ok(format)
+    }
+
     fn from_label(name: &str, media_type: &str) -> Option<Self> {
         let essence = media_type
             .split_once(';')
@@ -196,6 +213,8 @@ impl OpenFormat {
             ("image/bmp", Self::Bmp),
             ("application/pdf", Self::Pdf),
             ("text/plain", Self::Text),
+            ("text/markdown", Self::Markdown),
+            ("text/x-markdown", Self::Markdown),
         ]
         .into_iter()
         .find(|(known, _)| essence.eq_ignore_ascii_case(known))?;
@@ -221,15 +240,17 @@ impl OpenFormat {
             Self::Bmp => &["bmp"],
             Self::Pdf => &["pdf"],
             Self::Text => &["txt", "log"],
+            Self::Markdown => &["md", "markdown"],
         };
         extensions
             .iter()
             .any(|known| ext.eq_ignore_ascii_case(known))
     }
 
-    fn verify(self, file: &mut File, length: u64) -> Result<()> {
+    fn verify(self, file: &mut File, length: u64, cancel: &CancellationToken) -> Result<()> {
         let header_len = match self {
             Self::Text => return sniff_plain_text(file, length),
+            Self::Markdown => return verify_markdown(file, length, cancel),
             Self::Png => 16,
             Self::Jpeg => 4,
             Self::Gif => 6,
@@ -260,7 +281,7 @@ impl OpenFormat {
                     && matches!(&header[5..8], [b'1', b'.', b'0'..=b'7'] | b"2.0")
                     && matches!(header[8], b'\r' | b'\n')
             }
-            Self::Text => unreachable!(),
+            Self::Text | Self::Markdown => unreachable!(),
         };
         ensure!(valid, "{DOWNLOAD_ONLY}");
         Ok(())
@@ -304,7 +325,7 @@ impl VerifiedFile {
             same_snapshot(&snapshot, &file.metadata().context(FILE_LOST)?),
             "{FILE_LOST}"
         );
-        format.verify(&mut file, length)?;
+        format.verify(&mut file, length, cancel)?;
         Ok(Self {
             path,
             file,
@@ -349,15 +370,62 @@ fn sniff_plain_text(mut reader: impl Read, length: u64) -> Result<()> {
         }
         Err(_) => bail!("{DOWNLOAD_ONLY}"),
     };
+    check_passive_text(text, partial)
+}
+
+fn verify_markdown(reader: impl Read, length: u64, cancel: &CancellationToken) -> Result<()> {
+    ensure!(length <= MAX_MARKDOWN_BYTES, "{TOO_LARGE}");
+    let mut bytes = Vec::with_capacity(length as usize);
+    reader
+        .take(length)
+        .read_to_end(&mut bytes)
+        .context(FILE_LOST)?;
+    ensure!(bytes.len() as u64 == length, "{FILE_LOST}");
+    check_cancel(cancel)?;
+    let text = std::str::from_utf8(&bytes).context(DOWNLOAD_ONLY)?;
+    check_passive_text(text, false)?;
+
+    // A Markdown viewer can interpret markup and links anywhere in the document.
+    for (index, event) in Parser::new(text.trim_start_matches('\u{feff}')).enumerate() {
+        if index.is_multiple_of(1024) {
+            check_cancel(cancel)?;
+        }
+        let passive = match event {
+            Event::Html(_) | Event::InlineHtml(_) => false,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                passive_markdown_destination(&dest_url)
+            }
+            _ => true,
+        };
+        ensure!(passive, "{DOWNLOAD_ONLY}");
+    }
+    Ok(())
+}
+
+fn passive_markdown_destination(destination: &str) -> bool {
+    let destination = destination.trim_ascii();
+    if destination.bytes().any(|byte| byte.is_ascii_control()) {
+        return false;
+    }
+    let prefix = destination
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    prefix.split_once(':').is_none_or(|(scheme, _)| {
+        ["https", "http", "mailto"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
+}
+
+fn check_passive_text(text: &str, partial: bool) -> Result<()> {
     ensure!(
         text.chars()
             .all(|ch| matches!(ch, '\r' | '\n' | '\t') || !ch.is_control()),
         "{DOWNLOAD_ONLY}"
     );
 
-    // Only the leading header is relevant: markup or example code later in notes
-    // is not evidence of an active document.
-    let lead = text.trim_start_matches('\u{feff}').trim_start();
+    let lead = text.trim_start_matches(|ch: char| ch == '\u{feff}' || ch.is_whitespace());
     ensure!(
         !lead.starts_with('<')
             && !lead.starts_with("#!")
@@ -490,8 +558,14 @@ mod tests {
             ("notes.txt", " Text/Plain ; charset=utf-8"),
             ("scan.JPEG", "image/jpeg"),
             ("document.pdf", "application/pdf"),
+            ("spec.MD", "text/markdown; charset=utf-8"),
+            ("long.Markdown", "text/x-markdown"),
+            (
+                "README.md",
+                crate::channel_files::mime_from_name("README.md"),
+            ),
         ] {
-            assert!(offers_open(name, media), "{name}");
+            assert_eq!(open_restriction(name, media, 1), None, "{name}");
         }
         for (name, media) in [
             ("job.desktop", "text/plain"),
@@ -501,11 +575,27 @@ mod tests {
             ("art.svg", "image/svg+xml"),
             ("book.pdf", "application/octet-stream"),
             ("book.txt", "application/pdf"),
+            ("double.md.html", "text/markdown"),
+            ("page.md", "text/html"),
+            ("unknown.md", "application/octet-stream"),
+            ("notes.txt", "text/markdown"),
             ("../other.png", "image/png"),
             ("misleading\u{202e}.png", "image/png"),
         ] {
-            assert!(!offers_open(name, media), "{name}");
+            assert_eq!(
+                open_restriction(name, media, 1),
+                Some(UNSUPPORTED),
+                "{name}"
+            );
         }
+        assert_eq!(
+            open_restriction("large.md", "text/markdown", MAX_MARKDOWN_BYTES as u32),
+            None
+        );
+        assert_eq!(
+            open_restriction("large.md", "text/markdown", MAX_MARKDOWN_BYTES as u32 + 1),
+            Some(TOO_LARGE)
+        );
     }
 
     #[test]
@@ -526,6 +616,53 @@ mod tests {
         ] {
             assert!(sniff_plain_text(header, header.len() as u64).is_err());
         }
+    }
+
+    #[test]
+    fn markdown_open_accepts_passive_content_and_checks_the_whole_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("report.md");
+        let cancel = CancellationToken::new();
+        let format = OpenFormat::from_label("Report.MD", "text/markdown").unwrap();
+        let verify = |contents: &[u8]| {
+            fs::write(&path, contents).unwrap();
+            VerifiedFile::open(path.clone(), format, contents.len() as u64, &cancel)
+        };
+
+        let notes = "\u{feff}# Meeting notes\n\n\
+            [Project](https://example.org) · [Plan](other.md#plan) · 東京\n\n\
+            ```html\n<script>example()</script>\n```\n";
+        verify(notes.as_bytes()).unwrap().recheck().unwrap();
+        for disguised in [
+            b"<!DOCTYPE html>\n<title>Not Markdown</title>".as_slice(),
+            b"#!/bin/sh\nexit\n",
+            b"\n# Launcher comment\n[Desktop Entry]\nType=Application\n",
+        ] {
+            assert!(verify(disguised).is_err());
+        }
+        let mut long = b"# Meeting notes\n\n".to_vec();
+        long.extend_from_slice(&[b'x'; 8192]);
+        let unmodified = long.len();
+        for tail in [
+            b"\n\n<script>example()</script>".as_slice(),
+            b"\n\nText with <button onclick=\"example()\">markup</button>.",
+            b"\n\n[Link](jav&#97;script&#58;example())",
+            b"\n\n[Link][ref]\n\n[ref]: javascript:example()",
+            b"\n\n![Image](data:image/example,bytes)",
+            b"\n\ntrailing NUL\0",
+            b"\n\ninvalid UTF-8\xc3",
+        ] {
+            long.extend_from_slice(tail);
+            assert!(verify(&long).is_err(), "{tail:?}");
+            long.truncate(unmodified);
+        }
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify(notes.as_bytes()).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let misleading_path = root.path().join("report.html");
+        fs::write(&misleading_path, notes).unwrap();
+        assert!(VerifiedFile::open(misleading_path, format, notes.len() as u64, &cancel).is_err());
     }
 
     #[test]

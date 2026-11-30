@@ -1,6 +1,6 @@
 //! Presentation of immutable posted files. Identity comes from the selected history, not a row index.
 use super::super::display_label;
-use super::{Chat, Hit, Paint, chat_images, row, style_cells};
+use super::{Chat, Hit, Paint, chat_images, style_cells};
 use crate::attachment_desktop;
 use bkpr_protocol::{Frame, channels::*};
 use bkpr_tui_framework::{Rect, Role, Theme, text, text_width, tile};
@@ -23,6 +23,8 @@ pub(super) struct FileLabel {
     name: String,
     path: Option<String>,
     metadata: String,
+    icon: &'static str,
+    restriction: Option<&'static str>,
     actions: tile::Actions,
     preview: bool,
     layout: RefCell<Option<LabelLayout>>,
@@ -31,7 +33,7 @@ pub(super) struct FileLabel {
 impl FileLabel {
     pub(super) fn new(attachment: &AttachmentDescriptor) -> Self {
         let file = attachment.file.as_ref();
-        let (name, mime, openable) = file.map_or_else(
+        let (name, mime, restriction) = file.map_or_else(
             || {
                 (
                     attachment
@@ -40,15 +42,23 @@ impl FileLabel {
                         .filter(|s| !s.is_empty())
                         .unwrap_or("image.png"),
                     "image/png",
-                    attachment.media_type == AttachmentMediaType::Png,
+                    (attachment.media_type != AttachmentMediaType::Png)
+                        .then_some("Download only: unknown format"),
                 )
             },
             |file| {
                 (
                     file.display_name.as_str(),
                     file.mime_type.as_str(),
-                    !file.download_only
-                        && attachment_desktop::offers_open(&file.display_name, &file.mime_type),
+                    if file.download_only {
+                        Some("Download only: restricted file")
+                    } else {
+                        attachment_desktop::open_restriction(
+                            &file.display_name,
+                            &file.mime_type,
+                            attachment.byte_len,
+                        )
+                    },
                 )
             },
         );
@@ -56,14 +66,68 @@ impl FileLabel {
             name: display_label(name.as_bytes()),
             path: file.map(|f| display_label(f.host_path.as_os_str().as_encoded_bytes())),
             metadata: format!(
-                "{} · {} B",
+                "{} · {}",
                 display_label(mime.as_bytes()),
-                attachment.byte_len
+                FileSize(attachment.byte_len)
             ),
-            actions: tile::Actions::new(DOWNLOAD, openable.then_some(OPEN)),
+            icon: file_icon(name, mime),
+            restriction,
+            actions: tile::Actions::new(DOWNLOAD, restriction.is_none().then_some(OPEN)),
             preview: attachment.may_have_thumbnail(),
             layout: RefCell::new(None),
         }
+    }
+}
+
+struct FileSize(u32);
+
+impl std::fmt::Display for FileSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        if bytes < 1024 {
+            return write!(f, "{bytes} B");
+        }
+        let (scale, unit) = if bytes >= 1 << 30 {
+            (1 << 30, "GiB")
+        } else if bytes >= 1 << 20 {
+            (1 << 20, "MiB")
+        } else {
+            (1024, "KiB")
+        };
+        write!(f, "{:.1} {unit}", f64::from(bytes) / f64::from(scale))
+    }
+}
+
+fn file_icon(name: &str, mime: &str) -> &'static str {
+    match mime {
+        "application/pdf" => "\u{f0226}", // file-pdf-box
+        "application/zip"
+        | "application/gzip"
+        | "application/x-tar"
+        | "application/x-bzip2"
+        | "application/x-xz"
+        | "application/x-7z-compressed"
+        | "application/vnd.rar"
+        | "application/x-rar-compressed"
+        | "application/zstd" => "\u{f06eb}", // folder-zip
+        "text/markdown" | "text/x-markdown" => "\u{f0354}", // language-markdown
+        "application/json" | "application/xml" | "text/html" => "\u{f022e}", // file-code
+        _ if mime.starts_with("image/") => "\u{f021f}", // file-image
+        _ if mime.starts_with("audio/") => "\u{f0223}", // file-music
+        _ if mime.starts_with("video/") => "\u{f022b}", // file-video
+        _ if mime.starts_with("text/") => "\u{f0219}", // file-document
+        _ if std::path::Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| {
+                ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"]
+                    .iter()
+                    .any(|ext| s.eq_ignore_ascii_case(ext))
+            }) =>
+        {
+            "\u{f06eb}"
+        }
+        _ => "\u{f0214}", // file
     }
 }
 
@@ -178,15 +242,19 @@ impl Details {
         let path_lines = self.path_lines.ends.len();
         loop {
             let (name_left, path_left) = (name_lines - name, path_lines - path);
-            // On the first page show both fields, even if the filename alone
-            // would fill it. Once either field ends, the other gets all the rows.
-            let name_count = name_left.min(rows - usize::from(path_left > 0 && rows > 1));
+            let repeat_name = name == 1 && name_lines == 1 && rows > 1;
+            let start = if repeat_name { 0 } else { name };
+            let name_count = if repeat_name {
+                1
+            } else {
+                name_left.min(rows - usize::from(path_left > 0 && rows > 1))
+            };
             let path_count = path_left.min(rows - name_count);
             self.pages.push(DetailPage {
-                name: name..name + name_count,
+                name: start..start + name_count,
                 path: path..path + path_count,
             });
-            name += name_count;
+            name = start + name_count;
             path += path_count;
             if (name, path) == (name_lines, path_lines) {
                 break;
@@ -247,6 +315,7 @@ pub(in crate::app::chat) struct CardKey {
 pub(super) struct PaintedCard {
     key: CardKey,
     layout: tile::Layout,
+    idle_icon: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -360,6 +429,7 @@ impl Cards {
                 theme.style(Role::Accent),
                 interaction,
                 fancy,
+                card.idle_icon,
             );
         }
     }
@@ -371,6 +441,7 @@ fn stacked(dim: tile::Dimensions, width: u16) -> bool {
 
 pub(super) fn rows(dim: tile::Dimensions, width: u16) -> u16 {
     dim.height
+        + 1
         + if stacked(dim, width) {
             STACKED_LABEL_ROWS
         } else {
@@ -473,42 +544,42 @@ impl LabelArea {
         let lines = &details.pages[page];
         let mut offset = 0;
         for index in lines.name.clone() {
-            draw(offset, 0, Role::Info, layout.name.line(&label.name, index));
-            offset += 1;
-        }
-        if controls > 0 && last_page != 0 {
-            let mut buffer = [0; 64];
-            let spare = self.columns.saturating_sub(metadata.1.saturating_add(2));
-            let hint_width = if controls == 2 && spare >= 4 {
-                spare
-            } else {
-                self.columns
-            };
-            let hint = page_hint(
-                &mut buffer,
-                hint_width,
-                page,
-                last_page,
-                view.focus_page.is_some(),
-            );
-            let indent = self.columns - hint.1;
-            if controls == 2 && metadata.1.saturating_add(2) <= indent {
-                draw(offset, 0, Role::Muted, metadata);
+            let part = layout.name.line(&label.name, index);
+            draw(offset, 0, Role::Info, part);
+            if controls == 1
+                && offset == 0
+                && part.1.saturating_add(metadata.1).saturating_add(2) <= self.columns
+            {
+                draw(offset, self.columns - metadata.1, Role::Muted, metadata);
             }
-            draw(offset, indent, Role::Accent, hint);
-            offset += 1;
-        } else if controls == 2 {
-            draw(offset, 0, Role::Muted, metadata);
             offset += 1;
         }
-        if controls == 2 || controls == 1 && last_page == 0 {
-            let caption = LineEnd::prefix(view.caption, self.columns);
-            draw(
-                offset,
-                0,
-                Role::Accent,
-                (&view.caption[..caption.byte], caption.columns),
-            );
+        let caption = LineEnd::prefix(view.caption, self.columns);
+        let caption = (&view.caption[..caption.byte], caption.columns);
+        for (content, role) in [(metadata, Role::Muted), (caption, Role::Accent)]
+            .into_iter()
+            .skip(2 - usize::from(controls))
+        {
+            let with_hint = last_page != 0 && (role == Role::Muted || controls == 1);
+            let mut buffer = [0; 64];
+            let spare = self.columns.saturating_sub(content.1.saturating_add(1));
+            if with_hint && (role == Role::Muted || spare > 0) {
+                let width = if spare == 0 { self.columns } else { spare };
+                let hint = page_hint(
+                    &mut buffer,
+                    width,
+                    page,
+                    last_page,
+                    view.focus_page.is_some(),
+                );
+                let indent = self.columns - hint.1;
+                if content.1 < indent {
+                    draw(offset, 0, role, content);
+                }
+                draw(offset, indent, Role::Accent, hint);
+            } else {
+                draw(offset, 0, role, content);
+            }
             offset += 1;
         }
         for index in lines.path.clone() {
@@ -576,7 +647,7 @@ pub(super) fn paint_content(
     host: &str,
 ) {
     let area = paint.history;
-    let layout = tile::Layout::new(dim, (x, y), area, label.actions);
+    let layout = tile::Layout::new((x, y), area, label.actions);
     let focused = paint
         .cards
         .focus
@@ -617,35 +688,22 @@ pub(super) fn paint_content(
                     paint.target(rect, Hit::FileAction(key, index));
                 }
             }
-        } else if paint.images.placements.len() == prior {
-            let glyph = if label.preview { "▧" } else { "≡" };
-            let mid = top + i32::from(body.height / 2);
-            if mid >= i32::from(area.y) && mid < i32::from(area.y + area.height) && body.width > 0 {
-                paint.line(
-                    theme,
-                    row(left + body.width / 2, mid as u16, 1),
-                    glyph,
-                    Role::Muted,
-                    false,
-                );
-            }
         }
-        paint.cards.visible.push(PaintedCard { key, layout });
+        paint.cards.visible.push(PaintedCard {
+            key,
+            layout,
+            idle_icon: (paint.images.placements.len() == prior).then_some(label.icon),
+        });
     }
     let view = revealed.then(|| {
         let selected = focused.or_else(|| {
             let (px, py) = interaction.pointer?;
             layout?.action_at(px, py)
         });
-        let caption = selected
-            .and_then(|i| label.actions.name(i))
-            .unwrap_or_else(|| {
-                if label.actions.name(1).is_some() {
-                    "Download · Open"
-                } else {
-                    DOWNLOAD.name
-                }
-            });
+        let caption = label
+            .restriction
+            .or_else(|| selected.and_then(|index| label.actions.name(index)))
+            .unwrap_or("Download · Open");
         DetailView {
             caption,
             focus_page: focused.map(|_| paint.cards.detail_page),
@@ -797,7 +855,7 @@ mod tests {
                     ..Paint::default()
                 },
                 theme: theme(),
-                dim: tile::Dimensions::new(width, SIZE),
+                dim: tile::Dimensions::COMPACT,
             }
         }
 
@@ -868,8 +926,6 @@ mod tests {
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].layout;
-        assert_eq!(fixture.dim.height, 4);
-        assert_eq!(rows(fixture.dim, area.width), 8);
         assert_eq!(fixture.labels(top)[0], "abcd e\u{301}👩‍🔬");
         let download = idle.action(0).unwrap();
         let open = idle.action(1).unwrap();
@@ -980,21 +1036,17 @@ mod tests {
         let label = FileLabel::new(&file);
         fixture.paint.button_pointer = Some((fixture.paint.history.x, top as u16));
         fixture.draw(KEY, top, &file, &label);
-        assert_eq!(
-            &fixture.labels(top)[..4],
-            [
-                "real name.pdf",
-                "application/pdf · 113 B",
-                "Download · Open",
-                "ssh:/srv/real name.pdf"
-            ],
-        );
+        let lines = fixture.labels(top);
+        assert!(lines[0].starts_with("real name.pdf"));
+        assert!(lines[0].ends_with("application/pdf · 113 B"));
+        assert_eq!(lines[1], "Download · Open");
+        assert_eq!(lines[2], "ssh:/srv/real name.pdf");
         assert!(!fixture.labels(top).iter().any(|line| line.contains("Pg")));
         fixture.reset_frame();
         fixture.paint.button_pointer = None;
         fixture.paint.cards.set_focus(Some((KEY, 1)));
         fixture.draw(KEY, top, &file, &label);
-        assert_eq!(fixture.labels(top)[2], OPEN.name);
+        assert_eq!(fixture.labels(top)[1], OPEN.name);
         assert!(!fixture.paint.cards.page_details(true));
     }
 
@@ -1043,7 +1095,7 @@ mod tests {
         let (mut name, mut path) = (String::new(), String::new());
         loop {
             fixture.reset_frame();
-            fixture.draw(KEY, 1, &file, &label);
+            fixture.draw(KEY, 2, &file, &label);
             name.push_str(&fixture.role_text(Role::Info));
             path.push_str(&fixture.role_text(Role::Secondary));
             if !fixture.paint.cards.page_details(true) {

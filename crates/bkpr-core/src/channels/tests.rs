@@ -1541,7 +1541,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
 }
 
 #[test]
-fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
+fn thumbnails_use_current_read_authority_for_legacy_png_and_bulk_rasters() {
     use sha2::{Digest, Sha256};
     use std::io::{Cursor, Write};
 
@@ -1561,6 +1561,7 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         quiet(),
     );
     let original = png();
+    let jpeg = super::thumbnail::jpeg_fixture();
     let legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
     let access = super::FileAccess {
         principal: f.user.id.as_ref(),
@@ -1568,7 +1569,7 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         admit: &|workspace| f.authority(&f.user, workspace),
         cancelled: &|| false,
     };
-    let publish = |name: &str, source: &[u8]| {
+    let publish = |name: &str, mime_type: &str, source: &[u8]| {
         let super::FileUploadStart::Write(mut file) = f
             .engine
             .begin_file(
@@ -1577,7 +1578,7 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
                 name,
                 AttachmentFileSpec {
                     display_name: name.into(),
-                    mime_type: "image/png".into(),
+                    mime_type: mime_type.into(),
                     byte_len: source.len() as u64,
                     download_only: false,
                     alt_text: None,
@@ -1592,8 +1593,11 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
             .finish_file(&access, file, &format!("{:x}", Sha256::digest(source)))
             .unwrap()
     };
-    let bulk = publish("valid.png", &original);
-    let corrupt = publish("broken.png", &original[..original.len() - 8]);
+    let bulk = publish("valid.png", "image/png", &original);
+    let photo = publish("photo.jpg", "image/jpeg", &jpeg);
+    let corrupt = publish("broken.png", "image/png", &original[..original.len() - 8]);
+    let mislabeled_png = publish("png-with-jpeg-label.jpg", "image/jpeg", &original);
+    let mislabeled_jpeg = publish("jpeg-with-png-label.png", "image/png", &jpeg);
     let preview = |channel: &ChannelId, attachment_id: &AttachmentId| {
         ChannelRequest::GetAttachmentThumbnail {
             channel_id: channel.clone(),
@@ -1625,8 +1629,9 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
     };
 
     assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
+    assert!(read_as(&f.a, preview(&channel, &photo.id)).is_err());
     let expired_legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
-    let expired_bulk = publish("expired.png", &original);
+    let expired_bulk = publish("expired.jpg", "image/jpeg", &jpeg);
     f.engine
         .with_store(|store| {
             let admit = |workspace: &str| f.authority(&f.user, workspace);
@@ -1655,12 +1660,23 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         })
         .unwrap();
     let mut note = post("thumbnail fixture");
-    note.attachments = [&legacy, &bulk, &corrupt]
-        .into_iter()
-        .map(|attachment| attachment.id.clone())
-        .collect();
+    note.attachments = [
+        &legacy,
+        &bulk,
+        &photo,
+        &corrupt,
+        &mislabeled_png,
+        &mislabeled_jpeg,
+    ]
+    .into_iter()
+    .map(|attachment| attachment.id.clone())
+    .collect();
     f.request(send(&channel, note)).unwrap();
-    for attachment in [&legacy, &bulk] {
+    for (attachment, source, dimensions) in [
+        (&legacy, original.as_slice(), (1, 1)),
+        (&bulk, original.as_slice(), (1, 1)),
+        (&photo, jpeg.as_slice(), (MAX_THUMBNAIL_DIMENSION, 1)),
+    ] {
         assert!(read_as(&f.b, preview(&channel, &attachment.id)).is_err());
         assert!(f.request(preview(&other, &attachment.id)).is_err());
         let ChannelResponse::AttachmentThumbnail {
@@ -1671,9 +1687,9 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
             panic!("the channel member must receive a thumbnail");
         };
         assert_eq!(attachment_id, attachment.id);
-        assert_ne!(&bytes[..], original.as_slice());
+        assert_ne!(&bytes[..], source);
         let reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
-        assert_eq!((reader.info().width, reader.info().height), (1, 1));
+        assert_eq!((reader.info().width, reader.info().height), dimensions);
     }
     f.engine
         .with_store(|store| {
@@ -1702,20 +1718,22 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         })
         .unwrap();
     assert!(!materialized);
-    assert_eq!(
-        read_as(&f.a, preview(&channel, &corrupt.id)).unwrap(),
-        ChannelResponse::AttachmentThumbnail {
-            attachment_id: corrupt.id,
-            bytes: None,
-        }
-    );
+    for unavailable in [corrupt, mislabeled_png, mislabeled_jpeg] {
+        assert_eq!(
+            read_as(&f.a, preview(&channel, &unavailable.id)).unwrap(),
+            ChannelResponse::AttachmentThumbnail {
+                attachment_id: unavailable.id,
+                bytes: None,
+            }
+        );
+    }
     f.request(ChannelRequest::SetMembership {
         channel_id: channel.clone(),
         membership: MembershipMode::Explicit,
         members: Vec::new(),
     })
     .unwrap();
-    assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
+    assert!(read_as(&f.a, preview(&channel, &photo.id)).is_err());
 }
 
 #[test]

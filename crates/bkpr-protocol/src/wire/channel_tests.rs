@@ -1732,6 +1732,34 @@ fn attachment_json_accepts_size_limit_and_rejects_malformed_or_oversized_input()
 }
 
 #[test]
+fn thumbnail_source_format_comes_from_the_declared_media_and_policy() {
+    assert!(descriptor().may_have_thumbnail());
+    assert_eq!(
+        descriptor().thumbnail_format(),
+        Some(AttachmentThumbnailFormat::Png)
+    );
+    let mut attachment = file_descriptor();
+    assert!(!attachment.may_have_thumbnail());
+    for (mime, expected) in [
+        ("image/PnG", Some(AttachmentThumbnailFormat::Png)),
+        ("IMAGE/jpeg", Some(AttachmentThumbnailFormat::Jpeg)),
+        ("image/webp", None),
+        ("image/svg+xml", None),
+        ("application/octet-stream", None),
+    ] {
+        let file = attachment.file.as_mut().unwrap();
+        file.mime_type = mime.into();
+        file.download_only = false;
+        assert_eq!(attachment.may_have_thumbnail(), expected.is_some());
+        assert_eq!(attachment.thumbnail_format(), expected);
+    }
+    let file = attachment.file.as_mut().unwrap();
+    file.mime_type = "image/jpeg".into();
+    file.download_only = true;
+    assert!(!attachment.may_have_thumbnail());
+}
+
+#[test]
 fn thumbnail_json_is_optional_and_canonically_bounded() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 

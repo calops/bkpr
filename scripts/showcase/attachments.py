@@ -34,6 +34,7 @@ import zlib
 sys.dont_write_bytecode = True
 
 from PIL import Image
+from wcwidth import wcswidth
 
 from capture import Host, Session, native_process, objects, spawn_spec
 from provider import ScriptedProvider, native_harness, prepare_pi_profile, sanitize
@@ -48,6 +49,7 @@ WORKSPACE = "Artifact exchange"
 ACTORS = ("sender", "receiver")
 POSTS = {"sender": "Review artifacts from the sender.", "receiver": "Review artifacts from the receiver."}
 BLUE, GOLD = (76, 177, 228), (243, 200, 101)
+PNG_WIDTH, PNG_HEIGHT = 48, 32
 
 
 def require(condition: bool, message: str) -> None:
@@ -93,12 +95,12 @@ def png(marker: str) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    first = b"\x00" + bytes(BLUE) * 24 + bytes(GOLD) * 24
-    second = b"\x00" + bytes(GOLD) * 24 + bytes(BLUE) * 24
+    first = b"\x00" + bytes(BLUE) * (PNG_WIDTH // 2) + bytes(GOLD) * (PNG_WIDTH // 2)
+    second = b"\x00" + bytes(GOLD) * (PNG_WIDTH // 2) + bytes(BLUE) * (PNG_WIDTH // 2)
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 48, 32, 8, 2, 0, 0, 0))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", PNG_WIDTH, PNG_HEIGHT, 8, 2, 0, 0, 0))
             + chunk(b"tEXt", b"Comment\x00" + marker.encode())
-            + chunk(b"IDAT", zlib.compress(first * 16 + second * 16))
+            + chunk(b"IDAT", zlib.compress(first * (PNG_HEIGHT // 2) + second * (PNG_HEIGHT // 2)))
             + chunk(b"IEND", b""))
 
 
@@ -298,15 +300,24 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
 
 
 def preview_samples(content: str, grid: dict, size: tuple[int, int]) -> list[tuple[int, int]]:
-    rows = content.splitlines()
-    top, line = next((i, row) for i, row in enumerate(rows) if "preview.png" in row)
-    before = line.split("preview.png", 1)[0]
-    left, right = before.rindex("╭"), before.rindex("╮")
-    bottom = next(i for i in range(top + 1, len(rows)) if rows[i][left:left + 1] == "╰")
-    cell_width, cell_height = size[0] / grid["columns"], size[1] / grid["lines"]
-    return [(int((left + 0.5 + (right - left) * x) * cell_width),
-             int((top + 0.5 + (bottom - top) * y) * cell_height))
-            for y in (1 / 3, 2 / 3) for x in (1 / 3, 2 / 3)]
+    top, line = next((row, line) for row, line in enumerate(content.splitlines()) if "preview.png" in line)
+    left = wcswidth(line.partition("preview.png")[0]) - 4  # Three tile cells and the label gutter.
+    cw, x_margin = divmod(size[0], grid["columns"])
+    ch, y_margin = divmod(size[1], grid["lines"])
+    require(left >= 0 and cw > 0 and ch > 0 and x_margin <= 1 and y_margin <= 1,
+            f"Unexpected Kitty viewport for the checkerboard: {size}, {grid}")
+    box_width, box_height = 3 * cw, 3 * ch
+    width = min(box_width, box_height * PNG_WIDTH // PNG_HEIGHT)
+    height = min(box_height, box_width * PNG_HEIGHT // PNG_WIDTH)
+
+    def origin(space, extent, cell):
+        # Bkpr aligns the preview's trailing edge to a whole Kitty cell.
+        offset = -extent % cell
+        return (space - extent - offset) // (2 * cell) * cell + offset
+
+    x = left * cw + origin(box_width, width, cw)
+    y = top * ch + origin(box_height, height, ch)
+    return [(x + width * i // 4, y + height * j // 4) for j in (1, 3) for i in (1, 3)]
 
 
 def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict:

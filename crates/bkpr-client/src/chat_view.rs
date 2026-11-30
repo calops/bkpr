@@ -1784,8 +1784,6 @@ impl Chat {
             Some((Role::Error, Cow::Borrowed(error), None))
         } else if let Some(error) = &history.error {
             Some((Role::Error, Cow::Borrowed(error.as_str()), None))
-        } else if let Some((role, notice)) = &self.notice {
-            Some((*role, Cow::Borrowed(notice.as_str()), None))
         } else if history.anchor.is_some() || new > 0 && history.loaded {
             Some((
                 Role::Info,
@@ -1796,6 +1794,8 @@ impl Chat {
                 },
                 Some(Hit::Latest),
             ))
+        } else if self.file_guard.is_some() {
+            Some((Role::Info, Cow::Borrowed("Working on attachment…"), None))
         } else {
             None
         };
@@ -2409,7 +2409,7 @@ fn paint_history(
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
-    let dimensions = bkpr_tui_framework::tile::Dimensions::new(width, paint.surface.frame.size);
+    let dimensions = bkpr_tui_framework::tile::Dimensions::COMPACT;
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
@@ -2809,8 +2809,8 @@ mod tests {
     use super::*;
     use crate::app::{
         App,
-        chat::{Completion, Effect, Job},
-        tests::{attach_fixture, fixture, key, size},
+        chat::{Completion, Effect, Job, JobKind},
+        tests::{attach_fixture, fixture, key, paint_test_toasts, size},
     };
     use bkpr_tui_framework::{
         ClientEvent, HitMap, ReplyDemux, Scene, Surface, SurfaceContent, decode_input,
@@ -2863,6 +2863,124 @@ mod tests {
         bkpr_protocol::KeyEvent {
             modifiers: 4,
             ..key(name)
+        }
+    }
+
+    #[test]
+    fn download_toasts_once_without_displacing_history_or_composer() {
+        use crate::attachment_desktop::{Action, Receipt};
+
+        for reading_history in [false, true] {
+            let (mut app, _) = fixture();
+            open_channel(&mut app.chat, 0);
+            let channel = app.chat.summary().unwrap().id.clone();
+            if reading_history {
+                app.chat.active.as_mut().unwrap().history.anchor = Some(Anchor {
+                    sequence: 1,
+                    line: 0,
+                });
+            }
+            let size = size();
+            let theme = Theme::default();
+            paint_thread(&mut app.chat, size, &theme);
+            let history = app.chat.paint.history;
+            let inlays = app.chat.inlays().to_vec();
+            let hit = (history.x, history.y + history.height);
+            assert_eq!(
+                app.chat.paint.hit(hit.0, hit.1) == Some(Hit::Latest),
+                reading_history
+            );
+
+            let file = AttachmentDescriptor {
+                id: AttachmentId("image".into()),
+                media_type: AttachmentMediaType::Png,
+                alt_text: None,
+                byte_len: 12,
+                file: None,
+            };
+            let path = std::path::PathBuf::from("/client/file.png");
+            let Effect::Submit(kind, _) = app.chat.file_job(
+                channel,
+                file.clone(),
+                Action::Download {
+                    path: path.clone(),
+                    overwrite: false,
+                    create_base: None,
+                },
+            ) else {
+                panic!("expected the download to start");
+            };
+            let key = app.chat.track(kind);
+            assert!(app.toasts.lock().unwrap().is_empty());
+            app.backgrounded = true;
+            app.complete_chat(
+                &key,
+                Ok(Completion::File(file.id, Receipt::DownloadedPath(path))),
+                true,
+            );
+            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")), true);
+
+            paint_thread(&mut app.chat, size, &theme);
+            assert_eq!(app.chat.paint.history, history);
+            assert_eq!(app.chat.inlays(), inlays.as_slice());
+            assert_eq!(
+                app.chat.paint.hit(hit.0, hit.1) == Some(Hit::Latest),
+                reading_history
+            );
+            paint_test_toasts(&mut app, size);
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            let card = toasts.cards().next().unwrap();
+            assert!(card.action.is_none());
+            let title: String = card
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect();
+            assert!(title.contains("session 0: Downloaded to /client/file.png"));
+        }
+    }
+
+    #[test]
+    fn read_marker_failure_keeps_typed_details_and_only_offers_a_scoped_mark() {
+        for channel_visible in [true, false] {
+            let (mut app, _) = fixture();
+            open_channel(&mut app.chat, 12);
+            let channel = app.chat.summary().unwrap().id.clone();
+            let key = app.chat.track(JobKind::Mark {
+                channel,
+                through: 12,
+            });
+            if !channel_visible {
+                app.chat.close();
+            }
+            app.complete_chat(
+                &key,
+                Err(crate::transport::mark_outcome_unknown(anyhow::anyhow!(
+                    "lost read-position receipt"
+                ))),
+                true,
+            );
+            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")), true);
+            paint_test_toasts(&mut app, size());
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            let card = toasts.cards().next().unwrap();
+            assert!(card.action.is_some());
+            let diagnostics = app.diagnostics.lock().unwrap();
+            let diagnostic = diagnostics
+                .get(diagnostics.for_toast(card.id).unwrap())
+                .unwrap();
+            assert_eq!(
+                diagnostic.outcome,
+                crate::app::diagnostics::Outcome::Unknown
+            );
+            assert!(diagnostic.details.contains("lost read-position receipt"));
+            assert_eq!(diagnostic.summary.contains("Alt-m"), channel_visible);
+            assert!(!diagnostic.summary.contains("Don't repeat"));
         }
     }
 

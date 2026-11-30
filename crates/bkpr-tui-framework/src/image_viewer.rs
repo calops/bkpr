@@ -194,28 +194,32 @@ fn close_rect(size: Size) -> Option<Rect> {
     })
 }
 
+/// Fit an image into a nonempty pixel box, preserving aspect to the nearest
+/// smaller whole-pixel extent. Returns `None` if either rectangle is empty.
+pub fn fit_pixels(image: &Image, width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let scaled_height = u64::from(width) * u64::from(image.height);
+    let scaled_width = u64::from(height) * u64::from(image.width);
+    Some(if scaled_height <= scaled_width {
+        (
+            width,
+            (scaled_height / u64::from(image.width)).max(1) as u32,
+        )
+    } else {
+        (
+            (scaled_width / u64::from(image.height)).max(1) as u32,
+            height,
+        )
+    })
+}
+
 fn aspect_fit(image: &Image, size: Size) -> Option<Placement> {
     let content = window::content(size);
     let available_width = u32::from(content.width).checked_mul(size.cell_width)?;
     let available_height = u32::from(content.height).checked_mul(size.cell_height)?;
-    if image.width == 0 || image.height == 0 || available_width == 0 || available_height == 0 {
-        return None;
-    }
-    let (width, height) = if u64::from(available_width) * u64::from(image.height)
-        <= u64::from(available_height) * u64::from(image.width)
-    {
-        (
-            available_width,
-            (u64::from(available_width) * u64::from(image.height) / u64::from(image.width)).max(1)
-                as u32,
-        )
-    } else {
-        (
-            (u64::from(available_height) * u64::from(image.width) / u64::from(image.height)).max(1)
-                as u32,
-            available_height,
-        )
-    };
+    let (width, height) = fit_pixels(image, available_width, available_height)?;
     let x = (available_width - width) / 2;
     let y = (available_height - height) / 2;
     Some(Placement {

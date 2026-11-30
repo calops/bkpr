@@ -1147,9 +1147,7 @@ mod tests {
 
     #[test]
     fn prepared_tile_clips_original_outline_and_keeps_plain_button_geometry() {
-        use crate::tile::{
-            Action, Actions, Chrome, Dimensions, Fancy, Interaction, Layout, Materials,
-        };
+        use crate::tile::{Action, Actions, Chrome, Fancy, Interaction, Layout, Materials};
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
             cols: 20,
@@ -1158,7 +1156,7 @@ mod tests {
         };
         let fill = Materials::new([35; 3], size.cell_width, size.cell_height);
         let ink = crate::default_style();
-        let buttons = crate::button::Materials::new(ink.foreground, 4, 1200, 400, 400);
+        let buttons = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);
         let [idle, hover, pressed] = *buttons.styles();
         graphics.prepare_with_decorations(
             &host(),
@@ -1170,8 +1168,7 @@ mod tests {
 
         let icon = "󰇚";
         let layout = Layout::new(
-            Dimensions::new(size.cols, size),
-            (2, -2),
+            (2, -1),
             crate::Rect {
                 x: 0,
                 y: 0,
@@ -1195,7 +1192,7 @@ mod tests {
         let mut fancy = crate::blank(size);
         let mut effects = crate::graphics_frame(size);
         let mut chrome = Chrome::default();
-        chrome.paint(&mut plain, layout, &ink, &ink, interaction, None);
+        chrome.paint(&mut plain, layout, &ink, &ink, interaction, None, None);
         chrome.paint(
             &mut fancy,
             layout,
@@ -1209,15 +1206,15 @@ mod tests {
                 buttons,
                 base: 64,
             }),
+            None,
         );
         let rect = layout.action(0).unwrap();
-        let icon_offset = |frame: &Frame| {
-            frame.rows[usize::from(rect.y)].cells[usize::from(rect.x)..]
-                .iter()
-                .position(|cell| cell.text == icon)
-        };
-        assert!(icon_offset(&plain).is_some());
-        assert_eq!(icon_offset(&plain), icon_offset(&fancy));
+        for frame in [&plain, &fancy] {
+            assert_eq!(
+                frame.rows[usize::from(rect.y)].cells[usize::from(rect.x)].text,
+                icon
+            );
+        }
         assert_eq!(plain.rows[0].cells[2].text, "│");
         assert_eq!(fancy.rows[0].cells[2].text, " ");
         assert_eq!(plain.cursor, fancy.cursor);
@@ -1228,9 +1225,11 @@ mod tests {
             assert_eq!(placement.layer, bkpr_protocol::ImageLayer::BelowText);
             let x = placement.col as u32 * size.cell_width + placement.offset_x;
             let y = placement.row as u32 * size.cell_height + placement.offset_y;
-            assert!(x >= u32::from(outer.x) * size.cell_width);
-            assert!(x + placement.width <= u32::from(outer.x + outer.width) * size.cell_width);
-            assert!(y + placement.height <= u32::from(outer.height) * size.cell_height);
+            let bounds = if placement.z == 0 { rect } else { outer };
+            assert!(x >= u32::from(bounds.x) * size.cell_width);
+            assert!(y >= u32::from(bounds.y) * size.cell_height);
+            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
+            assert!(y + placement.height <= u32::from(bounds.y + bounds.height) * size.cell_height);
         }
     }
 

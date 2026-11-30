@@ -27,8 +27,8 @@ const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::
 const SHA256_HEX_LEN: usize = 64;
 // Handler hints are separate from the caller's content checks before launching a viewer.
 const CACHE_EXTENSIONS: &[&str] = &[
-    "bmp", "flac", "gif", "jpeg", "jpg", "log", "mov", "mp3", "mp4", "pdf", "png", "tif", "tiff",
-    "txt", "wav", "webm", "webp",
+    "bmp", "flac", "gif", "jpeg", "jpg", "log", "markdown", "md", "mov", "mp3", "mp4", "pdf",
+    "png", "tif", "tiff", "txt", "wav", "webm", "webp",
 ];
 
 /// Metadata captured at file selection, used to reject a changed source at Send.
@@ -1436,6 +1436,39 @@ mod tests {
         }
         assert_eq!(open("document.PDF").extension(), Some(OsStr::new("pdf")));
         assert_eq!(open("run.LOG").extension(), Some(OsStr::new("log")));
+    }
+
+    #[test]
+    fn markdown_cache_publishes_and_reuses_verified_handler_paths() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let bytes = b"# Meeting notes\n";
+        let expected = digest(bytes);
+        let length = bytes.len() as u64;
+        for (name, suffix) in [("Meeting Notes.MD", "md"), ("Plan.Markdown", "markdown")] {
+            let leaf = format!("{:x}.{suffix}", Sha256::digest(bytes));
+            assert!(
+                cached_open(&cache, name, length, expected, &cancel, |output| {
+                    write_bytes(output, b"# Other content\n")
+                })
+                .is_err()
+            );
+            assert!(!cache.join(&leaf).exists());
+            let entry = cached_open(&cache, name, length, expected, &cancel, |output| {
+                write_bytes(output, bytes)
+            })
+            .unwrap();
+            assert_eq!(entry.parent(), Some(cache.as_path()));
+            assert_eq!(entry.file_name(), Some(OsStr::new(&leaf)));
+            assert_eq!(fs::read(&entry).unwrap(), bytes);
+            let reused = cached_open(&cache, name, length, expected, &cancel, |_| {
+                panic!("a verified Markdown cache hit must not invoke the receiver")
+            })
+            .unwrap();
+            assert_eq!(entry, reused);
+        }
     }
 
     #[test]

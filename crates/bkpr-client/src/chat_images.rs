@@ -260,29 +260,25 @@ impl Cache {
 }
 
 fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> {
-    let max_width = u32::from(area.columns.min(size.cols.saturating_sub(area.col)))
-        .checked_mul(size.cell_width)?;
+    let max_width = u32::from(area.columns).checked_mul(size.cell_width)?;
     let max_height = u32::from(area.rows).checked_mul(size.cell_height)?;
-    if max_width == 0 || max_height == 0 {
-        return None;
+    let fit = |width, height| bkpr_tui_framework::image_viewer::fit_pixels(image, width, height);
+    let (mut width, mut height) = fit(max_width, max_height)?;
+    let radius = bkpr_tui_framework::tile::corner_radius(size.cell_width, size.cell_height);
+    let rim = radius.saturating_mul(2);
+    if max_width - width < rim && max_height - height < rim {
+        let horizontal = fit(max_width.saturating_sub(rim).max(1), max_height)?;
+        let vertical = fit(max_width, max_height.saturating_sub(rim).max(1))?;
+        (width, height) = if horizontal.0 > vertical.0 {
+            horizontal
+        } else {
+            vertical
+        };
     }
-    let width_at_max_height = u64::from(max_height) * u64::from(image.width);
-    let height_at_max_width = u64::from(max_width) * u64::from(image.height);
-    let (width, height) = if height_at_max_width <= width_at_max_height {
-        (
-            max_width,
-            (height_at_max_width / u64::from(image.width)).max(1) as u32,
-        )
-    } else {
-        (
-            (width_at_max_height / u64::from(image.height)).max(1) as u32,
-            max_height,
-        )
-    };
-    // Center the image with a cell-aligned trailing edge, so Kitty can use
-    // the prepared PNG for a scaled draw rather than rasterizing a new copy.
-    let (x, offset_x) = centered_axis(max_width, width, size.cell_width);
-    let (y, offset_y) = centered_axis(max_height, height, size.cell_height);
+    // A cell-aligned trailing edge reuses the prepared PNG for native scaling.
+    // Where that would cover a rounded corner, center the smaller raster exactly.
+    let (x, offset_x) = centered_axis(max_width, width, size.cell_width, radius);
+    let (y, offset_y) = centered_axis(max_height, height, size.cell_height, radius);
     let col = i32::from(area.col) + x as i32;
     let row = area.row + y as i32;
     let top = i64::from(row) * i64::from(size.cell_height) + i64::from(offset_y);
@@ -309,9 +305,17 @@ fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> 
     })
 }
 
-fn centered_axis(space: u32, extent: u32, cell: u32) -> (u32, u32) {
+fn centered_axis(space: u32, extent: u32, cell: u32, radius: u32) -> (u32, u32) {
+    let spare = space - extent;
+    let center = spare / 2;
     let offset = (cell - extent % cell) % cell;
-    ((space - extent - offset) / 2 / cell, offset)
+    let aligned = ((spare - offset) / 2 / cell) * cell + offset;
+    let start = if center >= radius && (aligned < radius || spare - aligned < radius) {
+        center
+    } else {
+        aligned
+    };
+    (start / cell, start % cell)
 }
 
 #[cfg(test)]
@@ -348,6 +352,45 @@ mod tests {
         assert_eq!((preview.width + preview.offset_x) % size.cell_width, 0);
         assert_eq!((preview.height + preview.offset_y) % size.cell_height, 0);
         assert!(placement(&image, size, area(-5)).is_none());
+    }
+
+    #[test]
+    fn tall_preview_fits_inside_a_compact_tiles_rounded_corners() {
+        let image = Image {
+            id: 1,
+            generation: 1,
+            width: 40,
+            height: 80,
+            format: PixelFormat::Rgba,
+            pixels: vec![],
+            source: None,
+        };
+        let size = Size {
+            cols: 3,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let area = PreviewArea {
+            col: 0,
+            row: 0,
+            columns: 3,
+            rows: 3,
+        };
+        let p = placement(&image, size, area).unwrap();
+        let left = p.col as u32 * size.cell_width + p.offset_x;
+        let top = p.row as u32 * size.cell_height + p.offset_y;
+        let radius = bkpr_tui_framework::tile::corner_radius(size.cell_width, size.cell_height);
+        assert!(left + p.width <= 30 && top + p.height <= 60);
+        assert!(
+            (left >= radius && 30 - left - p.width >= radius)
+                || (top >= radius && 60 - top - p.height >= radius)
+        );
+        assert!(p.height.abs_diff(p.width * 2) <= 1);
+        assert_eq!(
+            (p.source_width, p.source_height),
+            (image.width, image.height)
+        );
     }
 
     #[test]
