@@ -185,6 +185,35 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
 }
 
 #[test]
+fn legacy_upload_can_reclaim_expired_files_in_the_last_request_slot() -> Result<()> {
+    use crate::channels::{MAX_REQUESTS, Permit};
+
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let expired = capture(&f, &f.user, &channel, "old", b"old snapshot")?;
+    let path = expired.file.unwrap().host_path;
+    f.sql("UPDATE channel_files SET expires_ms=0");
+    let _occupied = (1..MAX_REQUESTS)
+        .map(|_| Permit::acquire(&f.engine.requests, MAX_REQUESTS))
+        .collect::<Result<Vec<_>>>()?;
+
+    let bytes = png();
+    let attachment = uploaded(f.request(upload(&channel, bytes.clone()))?);
+    assert!(!path.try_exists()?);
+    assert_eq!(
+        f.request(ChannelRequest::GetAttachment {
+            channel_id: channel,
+            attachment_id: attachment.id.clone(),
+        })?,
+        ChannelResponse::Attachment {
+            attachment,
+            bytes: bytes.into()
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn incomplete_expired_and_uncommitted_uploads_do_not_escape_staging() {
     let f = Fixture::new();
     let channel = f.wide(quiet());
@@ -197,18 +226,18 @@ fn incomplete_expired_and_uncommitted_uploads_do_not_escape_staging() {
     };
     let begin = |key, size| f.engine.begin_file(&access, &channel, key, spec(size));
     assert!(begin("oversize", (1 << 30) + 1).is_err());
-    let FileUploadStart::Write(mut large) = begin("limit", 1 << 30).unwrap() else {
+    let FileUploadStart::Write(mut stream) = begin("partial", 16).unwrap() else {
         panic!()
     };
-    large.write_all(b"partial").unwrap();
+    stream.write_all(b"partial").unwrap();
     assert!(matches!(
-        f.engine.file_status(&access, &channel, "limit").unwrap(),
+        f.engine.file_status(&access, &channel, "partial").unwrap(),
         FileUploadStatus::Active
     ));
-    assert!(begin("limit", 1 << 30).is_err());
-    drop(large);
+    assert!(begin("partial", 16).is_err());
+    drop(stream);
     assert!(matches!(
-        f.engine.file_status(&access, &channel, "limit").unwrap(),
+        f.engine.file_status(&access, &channel, "partial").unwrap(),
         FileUploadStatus::Missing
     ));
     let FileUploadStart::Write(mut invalid) = begin("attempt", 1).unwrap() else {
@@ -395,6 +424,131 @@ fn retained_quota_protects_reservations_and_reclaims_expired_pngs() -> Result<()
     assert!(matches!(
         f.request(upload(&channel, sample))?,
         ChannelResponse::AttachmentUploaded { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn legacy_resolve_reuses_a_snapshot_committed_between_admissions() -> Result<()> {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let bytes = png();
+    let legacy = uploaded(f.request(upload(&channel, bytes.clone()))?);
+    let admit = |ws: &str| f.authority(&f.user, ws);
+    let access = FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        admit: &admit,
+        cancelled: &|| false,
+    };
+    let admitted = Cell::new(false);
+    let winner = std::cell::OnceCell::new();
+    let racing = FileAccess {
+        admit: &|ws| {
+            admitted.set(true);
+            admit(ws)
+        },
+        cancelled: &|| {
+            // Once the first lookup has released the store, let another resolve publish.
+            if admitted.get() && winner.get().is_none() {
+                let (descriptor, _) = f.engine.open_file(&access, &channel, &legacy.id).unwrap();
+                winner.set(descriptor).unwrap();
+            }
+            false
+        },
+        ..access
+    };
+    let (descriptor, mut reader) = f.engine.open_file(&racing, &channel, &legacy.id)?;
+    assert_eq!(winner.get(), Some(&descriptor));
+    let mut resolved = Vec::new();
+    reader.read_to_end(&mut resolved)?;
+    assert_eq!(resolved, bytes);
+    Ok(())
+}
+
+#[test]
+fn transfer_status_uses_current_read_access_and_the_exact_scope() -> Result<()> {
+    let f = Fixture::new();
+    let channel = f.create(
+        &f.user,
+        WORKSPACE,
+        MembershipMode::Explicit,
+        vec![f.a.id.clone()],
+        quiet(),
+    );
+    let ChannelResponse::Channel { channel: other } = f.request(ChannelRequest::Create {
+        workspace_id: WORKSPACE.into(),
+        name: "other".into(),
+        membership: MembershipMode::WorkspaceWide,
+        members: Vec::new(),
+        settings: quiet(),
+    })?
+    else {
+        panic!("expected channel");
+    };
+    let ready = capture(&f, &f.a, &channel, "ready", &[])?;
+    let writable = Cell::new(true);
+    let access = FileAccess {
+        principal: "launch-a:1",
+        workspace: Some(WORKSPACE),
+        admit: &|ws| {
+            let mut authority = f.authority(&f.a, ws)?;
+            authority.writable = writable.get();
+            Ok(authority)
+        },
+        cancelled: &|| false,
+    };
+    let FileUploadStart::Write(active) =
+        f.engine.begin_file(&access, &channel, "active", spec(0))?
+    else {
+        panic!("expected an active reservation");
+    };
+
+    writable.set(false);
+    assert!(matches!(
+        f.engine.file_status(&access, &channel, "ready")?,
+        FileUploadStatus::Ready(descriptor) if descriptor == ready
+    ));
+    assert!(matches!(
+        f.engine.file_status(&access, &channel, "active")?,
+        FileUploadStatus::Active
+    ));
+    let rebound = FileAccess {
+        principal: "launch-a:2",
+        ..access
+    };
+    for key in ["ready", "active"] {
+        assert!(matches!(
+            f.engine.file_status(&rebound, &channel, key)?,
+            FileUploadStatus::Missing
+        ));
+        assert!(matches!(
+            f.engine.file_status(&access, &other.id, key)?,
+            FileUploadStatus::Missing
+        ));
+    }
+
+    for key in ["ready", "new"] {
+        assert!(
+            f.engine
+                .begin_file(&access, &channel, key, spec(0))
+                .is_err()
+        );
+    }
+    let empty_hash = format!("{:x}", Sha256::digest([]));
+    assert!(f.engine.finish_file(&access, active, &empty_hash).is_err());
+    assert!(matches!(
+        f.engine.file_status(&access, &channel, "active")?,
+        FileUploadStatus::Missing
+    ));
+    f.request(ChannelRequest::SetMembership {
+        channel_id: channel.clone(),
+        membership: MembershipMode::Explicit,
+        members: Vec::new(),
+    })?;
+    assert!(matches!(
+        f.engine.file_status(&access, &channel, "ready"),
+        Err(error) if error.is::<ChannelAccessLost>()
     ));
     Ok(())
 }

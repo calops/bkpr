@@ -1,6 +1,7 @@
 use super::{
     ChannelAccessLost, ChannelAuthority, ChannelRoutes, STALE_USER_MENTION, WakeTarget,
     WorkspaceParticipant,
+    artifacts::{Artifacts, DiskVolume},
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::ChannelAttentionKind;
@@ -22,7 +23,7 @@ use std::{
     fs::{File, OpenOptions},
     io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +35,9 @@ pub(super) mod catalog;
 pub(super) mod files;
 #[path = "legacy.rs"]
 mod legacy;
+#[cfg(test)]
+#[path = "png_budget_tests.rs"]
+mod png_budget_tests;
 #[path = "recovery_index.rs"]
 mod recovery_index;
 #[path = "role_threads.rs"]
@@ -146,7 +150,9 @@ const WAKE_QUEUE_SCHEMA: &str = "
 
 pub(crate) struct Store {
     pub(super) connection: Connection,
-    artifacts: super::artifacts::Artifacts,
+    database_path: PathBuf,
+    database_volume: Arc<DiskVolume>,
+    artifacts: Artifacts,
     session_id: String,
     uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
     pub(super) retirement_epoch: u64,
@@ -337,10 +343,18 @@ impl Store {
         if version == 0 {
             directory.sync_all()?;
         }
-        let artifacts = super::artifacts::Artifacts::open(root)?;
+        let database_path = root.join(STORE_NAME);
+        // Use the SQLite file's device, not the directory's. Do not open a
+        // second raw descriptor for the database; its close can drop SQLite locks.
+        let database_device = private_storage_metadata(&database_path)?
+            .context("missing channel database")?
+            .dev();
+        let artifacts = Artifacts::open(root)?;
         recovery_index::recover(&mut connection, &artifacts)?;
         Ok(Self {
             connection,
+            database_path,
+            database_volume: DiskVolume::shared(database_device),
             artifacts,
             session_id: session_id.to_owned(),
             uploads,
@@ -756,7 +770,10 @@ impl Store {
             }
             ChannelRequest::UploadAttachment { channel_id, upload } => {
                 self.require_compose(&channel_id, &channel, &authority)?;
-                Ok((self.upload(&channel_id, upload)?, false))
+                let response = self.upload(&channel_id, upload, |path| {
+                    fs2::available_space(path).context("inspect channel database free disk space")
+                })?;
+                Ok((response, false))
             }
             ChannelRequest::GetAttachment {
                 channel_id,
@@ -2135,9 +2152,20 @@ impl Store {
         Ok((sequence, changes, more, open))
     }
 
-    fn upload(&mut self, id: &ChannelId, upload: AttachmentUpload) -> Result<ChannelResponse> {
+    fn upload(
+        &mut self,
+        id: &ChannelId,
+        upload: AttachmentUpload,
+        probe: impl FnOnce(&Path) -> Result<u64>,
+    ) -> Result<ChannelResponse> {
         let now = unix_time_ms()?;
-        self.admit_capacity(upload.bytes.len() as u64, upload.bytes.len() as u64 * 2)?;
+        let bytes = upload.bytes.len() as u64;
+        // Retained quota includes a possible host snapshot. Only the BLOB
+        // consumes space at this step, on the SQLite filesystem.
+        self.admit_capacity(bytes, bytes * 2)?;
+        let mut disk = self
+            .database_volume
+            .reserve(bytes, || probe(&self.database_path))?;
         let attachment = AttachmentDescriptor {
             id: AttachmentId(new_id()),
             media_type: upload.media_type,
@@ -2177,6 +2205,7 @@ impl Store {
         )?;
         set_staged_bytes(&tx, total)?;
         tx.commit()?;
+        disk.record_write(bytes);
         Ok(ChannelResponse::AttachmentUploaded { attachment })
     }
 

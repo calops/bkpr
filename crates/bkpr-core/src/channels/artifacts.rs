@@ -21,12 +21,14 @@ const STAGING_PREFIX: &str = ".pending-";
 const CONTENT_PREFIX_BYTES: usize = 256;
 const MAX_EXTENSION_BYTES: usize = 16;
 const LEAF_BUFFER_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1 + MAX_EXTENSION_BYTES + 1;
-const DISK_RESERVE: u64 = 256 << 20;
+/// Minimum available headroom used by the attachment admission budget.
+pub(super) const DISK_RESERVE: u64 = 256 << 20;
 
 static DISK_VOLUMES: LazyLock<Mutex<HashMap<u64, Weak<DiskVolume>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct DiskVolume {
+/// Shared attachment disk budget for one filesystem device.
+pub(super) struct DiskVolume {
     device: u64,
     budget: Mutex<DiskBudget>,
 }
@@ -57,7 +59,8 @@ impl DiskBudget {
 }
 
 impl DiskVolume {
-    fn shared(device: u64) -> Arc<Self> {
+    /// Gets the shared budget for the device containing the actual write target.
+    pub(super) fn shared(device: u64) -> Arc<Self> {
         let mut volumes = DISK_VOLUMES.lock().unwrap();
         if let Some(volume) = volumes.get(&device).and_then(Weak::upgrade) {
             return volume;
@@ -70,7 +73,8 @@ impl DiskVolume {
         volume
     }
 
-    fn reserve(
+    /// Admits unwritten payload bytes using a fresh free-space sample taken outside the lock.
+    pub(super) fn reserve(
         self: &Arc<Self>,
         bytes: u64,
         probe: impl FnOnce() -> Result<u64>,
@@ -100,13 +104,15 @@ impl Drop for DiskVolume {
     }
 }
 
-struct DiskReservation {
+/// Unwritten payload bytes that are released on drop if not recorded as written.
+pub(super) struct DiskReservation {
     volume: Arc<DiskVolume>,
     unwritten: u64,
 }
 
 impl DiskReservation {
-    fn record_write(&mut self, bytes: u64) {
+    /// Accounts for bytes written since admission so concurrent probes cannot miss them.
+    pub(super) fn record_write(&mut self, bytes: u64) {
         if bytes != 0 {
             self.volume.budget.lock().unwrap().record_write(bytes);
             self.unwritten -= bytes;
@@ -189,6 +195,17 @@ impl Artifacts {
         length: u64,
         display_name: &str,
     ) -> Result<ArtifactWriter> {
+        self.start_with_probe(id, length, display_name, available_bytes)
+    }
+
+    /// Starts a snapshot using the supplied free-space probe on its temporary file.
+    pub(super) fn start_with_probe(
+        &self,
+        id: &str,
+        length: u64,
+        display_name: &str,
+        probe: impl FnOnce(&File) -> Result<u64>,
+    ) -> Result<ArtifactWriter> {
         ensure!(
             length <= MAX_FILE_ATTACHMENT_BYTES,
             "channel artifact exceeds 1 GiB"
@@ -211,7 +228,7 @@ impl Artifacts {
             volume.device == device,
             "channel artifact filesystem changed"
         );
-        let reservation = volume.reserve(length, || available_bytes(temporary.as_file()))?;
+        let reservation = volume.reserve(length, || probe(temporary.as_file()))?;
         Ok(ArtifactWriter {
             temporary: Some(temporary),
             reservation,
@@ -625,7 +642,7 @@ impl PublishedArtifact {
     }
 
     /// Hands rollback to the durable intent before a potentially ambiguous SQLite commit.
-    pub(super) fn retain(mut self) {
+    pub(super) fn retain(&mut self) {
         self.rollback = false;
     }
 }
@@ -814,7 +831,7 @@ mod tests {
             path
         };
         assert!(!path.exists());
-        let published = publish(&artifacts, &id, bytes);
+        let mut published = publish(&artifacts, &id, bytes);
         published.retain();
         assert_eq!(artifacts.path(&id, DISPLAY_NAME).unwrap(), path);
         let mut reader = artifacts.open_reader(&id, DISPLAY_NAME).unwrap();
@@ -927,7 +944,7 @@ mod tests {
         let staged = directory.join(format!("{STAGING_PREFIX}{interrupted}"));
         let alias = directory.join(format!("{STAGING_PREFIX}{orphan}"));
 
-        let published = publish(&artifacts, &orphan, b"orphan");
+        let mut published = publish(&artifacts, &orphan, b"orphan");
         fs::hard_link(published.path(), &alias).unwrap();
         published.retain();
         let (_, path) = artifacts

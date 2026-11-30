@@ -133,52 +133,55 @@ impl ChannelEngine {
         cancelled: &dyn Fn() -> bool,
         principal: impl Fn(&ChannelAuthority) -> Result<String>,
     ) -> Result<(AttachmentDescriptor, std::fs::File)> {
+        use std::ops::ControlFlow;
+
         let authorize = |store: &Store| -> Result<(ParticipantId, String)> {
-            let (record, caller) = store.access(channel, &admit, workspace)?;
-            record.require_shared()?;
-            ensure!(
-                workspace.is_none_or(|w| w == record.workspace_id),
-                crate::channels::ChannelAccessLost
-            );
+            let (_, caller) = store.file_access(channel, admit, workspace)?;
             let principal = principal(&caller)?;
             Ok((caller.actor.id, principal))
         };
-        if let Some(ready) = self.with_channel_store(&cancelled, |store| {
+        let open_ready = |store: &Store| {
             let (actor, principal) = authorize(store)?;
             store.open_stored_file(channel, id, &actor, &principal)
-        })? {
+        };
+        if let Some(ready) = self.with_channel_store(&cancelled, |store| open_ready(store))? {
             return Ok(ready);
         }
 
         self.clean_files(cancelled)?;
-        let (mut attachment, bytes, artifacts, permit) =
-            self.with_channel_store(&cancelled, |store| {
-                let _ = authorize(store)?;
-                let ChannelResponse::Attachment { attachment, bytes } =
-                    store.attachment(channel, id)?
-                else {
-                    unreachable!()
-                };
-                let mut active = self.uploads.lock().unwrap();
-                ensure!(
-                    active.legacy.len() + active.bulk.len() < MAX_ACTIVE
-                        && !active.legacy.contains(id),
-                    "file materialization busy"
-                );
-                active.legacy.push(id.clone());
-                drop(active);
-                let permit = LegacyPermit(id.clone(), self.uploads.clone());
-                super::recovery_index::record(
-                    &store.connection,
-                    id.as_ref(),
-                    &format!("{}.png", id.as_ref()),
-                )?;
-                Ok((attachment, bytes, store.artifacts.clone(), permit))
-            })?;
         let display_name = format!("{}.png", id.as_ref());
+        let admission = self.with_channel_store(&cancelled, |store| {
+            if let Some(ready) = open_ready(store)? {
+                return Ok(ControlFlow::Break(ready));
+            }
+            let mut active = self.uploads.lock().unwrap();
+            ensure!(
+                active.legacy.len() + active.bulk.len() < MAX_ACTIVE && !active.legacy.contains(id),
+                "file materialization busy"
+            );
+            active.legacy.push(id.clone());
+            drop(active);
+            let permit = LegacyPermit(id.clone(), self.uploads.clone());
+            let ChannelResponse::Attachment { attachment, bytes } =
+                store.attachment(channel, id)?
+            else {
+                unreachable!()
+            };
+            super::recovery_index::record(&store.connection, id.as_ref(), &display_name)?;
+            Ok(ControlFlow::Continue((
+                attachment,
+                bytes,
+                store.artifacts.clone(),
+                permit,
+            )))
+        })?;
+        let (mut attachment, bytes, artifacts, permit) = match admission {
+            ControlFlow::Break(ready) => return Ok(ready),
+            ControlFlow::Continue(materialization) => materialization,
+        };
         let mut writer = artifacts.start(id.as_ref(), bytes.len() as u64, &display_name)?;
         writer.write_all(&bytes)?;
-        let (published, sha256) = writer.finish_computed()?;
+        let (mut published, sha256) = writer.finish_computed()?;
         let reader = artifacts.open_reader(id.as_ref(), &display_name)?;
         ensure!(
             &crate::channels::artifacts::file_stamp(&reader.metadata()?) == published.stamp(),
@@ -307,7 +310,7 @@ impl ChannelEngine {
     ) -> Result<FileUploadStatus> {
         valid_scope(access, key)?;
         self.with_channel_store(&access.cancelled, |store| {
-            store.file_sender(access, channel)?;
+            store.file_access(channel, access.admit, access.workspace)?;
             if let Some((descriptor, _)) = store.finalized(access, channel, key)? {
                 return Ok(FileUploadStatus::Ready(descriptor));
             }
@@ -341,15 +344,15 @@ impl ChannelEngine {
             spec,
             spec_hash,
         } = upload;
-        let r = &permit.reservation;
         ensure!(
             Arc::ptr_eq(&self.uploads, &permit.active)
-                && access.principal == r.principal
+                && access.principal == permit.reservation.principal
                 && !(access.cancelled)(),
             "transfer authority expired"
         );
-        let published = writer.finish(expected_sha256)?;
+        let mut published = writer.finish(expected_sha256)?;
         self.with_channel_store(&access.cancelled, |store| {
+            let r = &permit.reservation;
             ensure!(store.file_sender(access, &r.channel)? == actor, "transfer sender changed");
             let download_only = spec.download_only
                 || published.download_only(&spec.display_name, &spec.mime_type);
@@ -379,15 +382,27 @@ impl ChannelEngine {
             )?;
             published.retain();
             tx.commit()?;
+            drop(permit);
             Ok(attachment)
         })
     }
 
-    pub(in crate::channels) fn clean_files(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    fn clean_files(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let permit =
+            crate::channels::Permit::acquire(&self.requests, crate::channels::MAX_REQUESTS)?;
+        self.clean_files_admitted(cancelled, &permit)
+    }
+
+    pub(in crate::channels) fn clean_files_admitted(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        permit: &crate::channels::Permit<'_>,
+    ) -> Result<()> {
         let Ok(_lane) = self.file_cleanup.try_lock() else {
             return Ok(());
         };
-        let (artifacts, batch) = self.with_channel_store(&cancelled, |store| {
+        let (artifacts, batch) = self.with_admitted_store(permit, &cancelled, |writer| {
+            let store = writer.store.as_mut().unwrap();
             store.reclaim_files()?;
             let active_ids = {
                 let active = self.uploads.lock().unwrap();
@@ -409,8 +424,8 @@ impl ChannelEngine {
                 entry.unlink(&artifacts)?;
             }
             artifacts.sync_removals()?;
-            self.with_channel_store(&cancelled, |store| {
-                super::recovery_index::ack(&mut store.connection, &batch)
+            self.with_admitted_store(permit, &cancelled, |writer| {
+                super::recovery_index::ack(&mut writer.store.as_mut().unwrap().connection, &batch)
             })?;
         }
         Ok(())
@@ -430,13 +445,23 @@ fn valid_scope(access: &FileAccess<'_>, key: &str) -> Result<()> {
 }
 
 impl Store {
-    fn file_sender(&self, access: &FileAccess<'_>, channel: &ChannelId) -> Result<ParticipantId> {
-        let (record, authority) = self.access(channel, &access.admit, access.workspace)?;
+    fn file_access(
+        &self,
+        channel: &ChannelId,
+        admit: &dyn Fn(&str) -> Result<ChannelAuthority>,
+        workspace: Option<&str>,
+    ) -> Result<(super::StoredChannel, ChannelAuthority)> {
+        let (record, authority) = self.access(channel, &admit, workspace)?;
         record.require_shared()?;
         ensure!(
-            access.workspace.is_none_or(|w| w == record.workspace_id),
+            workspace.is_none_or(|w| w == record.workspace_id),
             crate::channels::ChannelAccessLost
         );
+        Ok((record, authority))
+    }
+
+    fn file_sender(&self, access: &FileAccess<'_>, channel: &ChannelId) -> Result<ParticipantId> {
+        let (record, authority) = self.file_access(channel, access.admit, access.workspace)?;
         self.require_compose(channel, &record, &authority)?;
         Ok(authority.actor.id)
     }

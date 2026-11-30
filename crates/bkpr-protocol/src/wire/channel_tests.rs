@@ -1107,6 +1107,22 @@ fn legacy_channel_byte_paths_reject_bulk_files() {
             .unwrap_err()
             .contains("only PNG")
     );
+
+    assert!(
+        serde_json::from_value::<ChannelResponse>(json!({
+            "kind": "attachment_uploaded", "attachment": attachment,
+        }))
+        .unwrap_err()
+        .to_string()
+        .contains("only PNG")
+    );
+    let response = ChannelResponse::AttachmentUploaded { attachment };
+    assert!(
+        serde_json::to_value(&response)
+            .unwrap_err()
+            .to_string()
+            .contains("only PNG")
+    );
 }
 
 #[test]
@@ -1269,6 +1285,15 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
         "byte_len": 3,
     });
     assert_eq!(serde_json::to_value(descriptor()).unwrap(), old_json);
+    let receipt = ChannelResponse::AttachmentUploaded {
+        attachment: descriptor(),
+    };
+    let receipt_json = json!({ "kind": "attachment_uploaded", "attachment": old_json });
+    assert_eq!(serde_json::to_value(&receipt).unwrap(), receipt_json);
+    assert_eq!(
+        serde_json::from_value::<ChannelResponse>(receipt_json).unwrap(),
+        receipt
+    );
     assert_eq!(
         serde_json::from_value::<AttachmentDescriptor>(old_json).unwrap(),
         descriptor()
@@ -1304,6 +1329,21 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn attachment_upload_receipt_json_rejects_invalid_png_descriptor() {
+    let attachment = AttachmentDescriptor {
+        byte_len: 0,
+        ..descriptor()
+    };
+    assert!(
+        serde_json::from_value::<ChannelResponse>(json!({
+            "kind": "attachment_uploaded", "attachment": attachment,
+        }))
+        .is_err()
+    );
+    assert!(serde_json::to_value(ChannelResponse::AttachmentUploaded { attachment }).is_err());
 }
 
 #[test]

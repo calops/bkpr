@@ -333,7 +333,7 @@ impl ChannelEngine {
             )?;
             return Ok((ChannelResponse::AttachmentResolved { attachment }, false));
         }
-        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        let permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
         let with_store = |deadline| {
             self.acquire_store(deadline, &cancelled)
                 .map_err(StoreAdmission::into_error)
@@ -349,7 +349,7 @@ impl ChannelEngine {
             })?;
             drop(writer);
             validate_image(upload)?;
-            self.clean_files(&cancelled)?;
+            self.clean_files_admitted(&cancelled, &permit)?;
         }
         let mut writer = with_store(Instant::now() + STORE_WAIT)?;
         writer.run(&workspace_open, |store| {
@@ -406,7 +406,16 @@ impl ChannelEngine {
         cancelled: &impl Fn() -> bool,
         work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
     ) -> Result<T> {
-        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        let permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        self.with_admitted_store(&permit, cancelled, work)
+    }
+
+    fn with_admitted_store<T>(
+        &self,
+        _permit: &Permit<'_>,
+        cancelled: &impl Fn() -> bool,
+        work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut writer = self
             .acquire_store(Instant::now() + STORE_WAIT, cancelled)
             .map_err(StoreAdmission::into_error)?;

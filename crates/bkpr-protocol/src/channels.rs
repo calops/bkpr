@@ -473,6 +473,19 @@ impl AttachmentDescriptor {
         Ok(())
     }
 
+    fn serialize_png<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        valid_png_attachment(self.media_type)
+            .and_then(|()| self.validate())
+            .map_err(serde::ser::Error::custom)?;
+        self.serialize(serializer)
+    }
+
+    fn deserialize_png<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let attachment = Self::deserialize(deserializer)?;
+        valid_png_attachment(attachment.media_type).map_err(serde::de::Error::custom)?;
+        Ok(attachment)
+    }
+
     pub(crate) fn require_resolved_file(&self) -> Result<()> {
         ensure!(
             self.file.is_some(),
@@ -1018,9 +1031,13 @@ pub enum ChannelResponse {
         /// Whether to continue polling after consuming this page; a closed page never has `more`.
         status: ChannelSubscriptionStatus,
     },
-    /// Durable acceptance of an upload.
+    /// Durable acceptance of a legacy PNG upload.
     AttachmentUploaded {
-        /// Reference and metadata of the stored resource.
+        /// Reference and metadata of the stored PNG.
+        #[serde(
+            serialize_with = "AttachmentDescriptor::serialize_png",
+            deserialize_with = "AttachmentDescriptor::deserialize_png"
+        )]
         attachment: AttachmentDescriptor,
     },
     /// Fetched immutable legacy PNG.

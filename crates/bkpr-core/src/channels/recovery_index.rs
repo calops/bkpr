@@ -224,7 +224,7 @@ mod tests {
     fn publish(artifacts: &Artifacts, id: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         let mut writer = artifacts.start(id, bytes.len() as u64, name)?;
         writer.write_all(bytes)?;
-        let published = writer.finish(&format!("{:x}", Sha256::digest(bytes)))?;
+        let mut published = writer.finish(&format!("{:x}", Sha256::digest(bytes)))?;
         let path = published.path().to_owned();
         published.retain();
         Ok(path)
@@ -268,6 +268,12 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
             STORE_VERSION
+        );
+        assert_eq!(
+            store
+                .connection
+                .pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))?,
+            3, // SQLite EXTRA: sync the directory after deleting the commit journal.
         );
         let id = legacy.id.as_ref();
         record(&store.connection, id, "abandoned.png")?;

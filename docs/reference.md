@@ -895,8 +895,18 @@ on demand; reading history does not.
 
 The file store accepts empty files and files through 1 GiB inclusive.
 Four streams may reserve space per session, with up to 4 GiB and 4096 unposted
-files, 32 GiB and 65536 retained files overall, and 256 MiB kept free at file
-admission. A legacy PNG reserves space for both its BLOB and its local copy.
+files, and 32 GiB and 65536 retained files overall. A legacy PNG counts twice
+toward the retained byte limit: once for its SQLite BLOB and once for a
+possible future host snapshot.
+
+Bulk file uploads and inline PNG BLOBs share a filesystem admission budget
+that checks for 256 MiB of headroom after accounting for unwritten attachment
+bytes on the same filesystem. Only the BLOB bytes are charged to the SQLite
+filesystem at PNG upload; a later resolve checks space on the artifact
+filesystem before materializing the snapshot. This is a payload admission
+check, not a guarantee of space for SQLite pages or journals, concurrent
+unrelated writes, or future snapshots.
+
 Posted originals stay with recoverable session history. Unposted
 files expire after 24 hours; admission reclaims expired files rather than
 evicting posted ones. A dropped partial transfer never yields an attachment ID.
