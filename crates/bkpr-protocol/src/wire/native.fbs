@@ -499,6 +499,26 @@ table ChannelRequestPostUserWithCoordinator {
   bindings:[ChannelMentionBinding] (required);
   coordinator_grant_id:string (required);
 }
+table AttachmentFileSpec {
+  display_name:string (required);
+  mime_type:string (required);
+  byte_len:ulong;
+  download_only:bool;
+  alt_text:string;
+}
+table ChannelRequestBeginFile {
+  channel_id:string (required);
+  key:string (required);
+  spec:AttachmentFileSpec (required);
+}
+table ChannelRequestFileStatus {
+  channel_id:string (required);
+  key:string (required);
+}
+table ChannelRequestReadFile {
+  channel_id:string (required);
+  attachment_id:string (required);
+}
 union ChannelRequest {
   ChannelRequestList,
   ChannelRequestListMembers,
@@ -520,7 +540,10 @@ union ChannelRequest {
   ChannelRequestPostUser,
   ChannelRequestInviteUser,
   ChannelRequestPostUserWithCoordinator,
-  ChannelRequestResolveAttachment
+  ChannelRequestResolveAttachment,
+  ChannelRequestBeginFile,
+  ChannelRequestFileStatus,
+  ChannelRequestReadFile
 }
 table OperationChannels { request:ChannelRequest (required); }
 enum WorkspaceRole:ubyte { Coordinator = 1 }

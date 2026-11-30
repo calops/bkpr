@@ -96,6 +96,7 @@ fn observational(operation: &Operation) -> bool {
 
 struct Lease {
     authority: Option<ClientAuthority>,
+    session_id: Option<String>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Mutex<LeaseState>,
 }
@@ -123,6 +124,7 @@ pub(crate) enum ConnectionPurpose {
     Lifetime,
     Control,
     Observation,
+    Bulk,
 }
 
 /// Opens worker-owned streams without retaining attachment lifetime ownership.
@@ -209,14 +211,19 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn new(socket: &Path, authority: Option<ClientAuthority>) -> Self {
-        Self::from_connector(Arc::new(LocalConnector(socket.to_owned())), authority)
+        Self::from_connector(Arc::new(LocalConnector(socket.to_owned())), authority, None)
     }
 
-    fn from_connector(connector: Arc<dyn Connector>, authority: Option<ClientAuthority>) -> Self {
+    fn from_connector(
+        connector: Arc<dyn Connector>,
+        authority: Option<ClientAuthority>,
+        session_id: Option<String>,
+    ) -> Self {
         Self {
             connector,
             lease: Arc::new(Lease {
                 authority,
+                session_id,
                 cancellation: tokio_util::sync::CancellationToken::new(),
                 state: Mutex::new(LeaseState {
                     revoked: false,
@@ -231,7 +238,7 @@ impl Endpoint {
     /// Explicit no-backend state for an unattached UI. Every clone is revoked
     /// before publication and can never dispatch a native request.
     pub fn unavailable() -> Self {
-        let endpoint = Self::from_connector(Arc::new(UnavailableConnector), None);
+        let endpoint = Self::from_connector(Arc::new(UnavailableConnector), None, None);
         endpoint.lease.revoke();
         endpoint
     }
@@ -264,6 +271,40 @@ impl Endpoint {
 
     pub(crate) fn is_remote(&self) -> bool {
         self.connector.remote()
+    }
+
+    pub(crate) fn attachment_session(&self) -> Option<&str> {
+        self.lease.session_id.as_deref()
+    }
+
+    pub(crate) fn with_file_stream<T>(
+        &self,
+        request: bkpr_protocol::channels::ChannelRequest,
+        cancel: &tokio_util::sync::CancellationToken,
+        run: impl FnOnce(&mut UnixStream, Payload) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_live()?;
+        let authority = self
+            .lease
+            .authority
+            .as_ref()
+            .context("file transfer requires registration")?;
+        let purpose = if matches!(
+            request,
+            bkpr_protocol::channels::ChannelRequest::BeginFile { .. }
+                | bkpr_protocol::channels::ChannelRequest::ReadFile { .. }
+        ) {
+            ConnectionPurpose::Bulk
+        } else {
+            ConnectionPurpose::Control
+        };
+        let mut stream = self.connector.connect_cancellable(purpose, cancel)?;
+        let _guard = self.track_request(&stream, true)?;
+        crate::channel_files::with_cancel(&mut stream, cancel, |stream| {
+            let op = Operation::Channels { request };
+            let payload = super::file_admission(stream, Some(authority), op)?;
+            run(stream, payload)
+        })
     }
 
     /// Reject locally revoked authority before dispatching a request.
@@ -690,7 +731,11 @@ impl RegisteredClient {
         lifetime.set_write_timeout(None)?;
         lifetime.set_nonblocking(true)?;
         Ok(Self {
-            endpoint: Endpoint::from_connector(connector, Some(registered.client)),
+            endpoint: Endpoint::from_connector(
+                connector,
+                Some(registered.client),
+                Some(expected.session_id),
+            ),
             session: registered.session,
             lifetime: Some(lifetime),
             lifecycle: Lifecycle::Active,
@@ -1355,7 +1400,7 @@ mod tests {
                 Box::pin(async move { self.connect(purpose) })
             }
         }
-        let endpoint = Endpoint::from_connector(Arc::new(NoAuthority), None);
+        let endpoint = Endpoint::from_connector(Arc::new(NoAuthority), None, None);
         for operation in [
             Operation::HarnessBegin {
                 kind: bkpr_protocol::HarnessKind::Omp,

@@ -2173,6 +2173,21 @@ sequence when catching up, and mark read independently. Saved explicit member
 IDs are separate from the current mention roster. Explicit membership restricts
 agent access, not the session user's access.
 
+Generic file transfers use a dedicated leased stream to the daemon that owns
+the channel. With SSH, selected source bytes travel over the existing bridge;
+neither side interprets the other host's path. History and subscriptions carry
+descriptors only. Upload completion and message acceptance are separate. If a
+connection is lost after finalization, query upload status with the original
+channel and key; do not repeat the upload or post on an ambiguous outcome.
+
+An explicit download verifies the length and SHA-256 before publishing a
+private file. It will not replace an existing destination without overwrite
+consent. Remote Open uses a private cache (32 files, 2 GiB). It protects a
+verified path for five minutes after each successful Open. At capacity it
+rejects new opens rather than evict a protected path; use Download for a
+persistent copy. Executable and download-only attachments cannot be opened
+through this API.
+
 Use `InviteUser` to add one current agent to an ordinary explicit channel. Pass
 the channel's exact ID and the exact binding from the owning workspace's
 `UserRoster`. A stale binding is rejected even if its participant was already

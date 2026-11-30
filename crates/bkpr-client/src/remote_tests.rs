@@ -26,11 +26,14 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
             lifetime: Arc::new(Semaphore::new(1)),
             control: Arc::new(Semaphore::new(1)),
             observations: Arc::new(Semaphore::new(1)),
+            bulk: Arc::new(Semaphore::new(1)),
         };
         let first = connector
             .reserve(ConnectionPurpose::Observation)
             .await
             .unwrap();
+        let bulk = connector.reserve(ConnectionPurpose::Bulk).await.unwrap();
+        assert!(connector.reserve(ConnectionPurpose::Bulk).await.is_err());
         let second = connector.reserve(ConnectionPurpose::Observation);
         let third = connector.reserve(ConnectionPurpose::Observation);
         tokio::pin!(second, third);
@@ -49,7 +52,7 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
         assert!(futures::poll!(third.as_mut()).is_pending());
         drop(second);
         let third = timeout(OPEN_TIMEOUT, third).await.unwrap().unwrap();
-        drop((control, lifetime, third));
+        drop((control, lifetime, third, bulk));
         connector.observations.close();
         assert!(
             connector
@@ -70,6 +73,7 @@ fn async_observation_cancel_releases_admission_without_opening_or_replay() {
             lifetime: Arc::new(Semaphore::new(1)),
             control: Arc::new(Semaphore::new(1)),
             observations: Arc::new(Semaphore::new(0)),
+            bulk: Arc::new(Semaphore::new(1)),
         };
         let cancellation = CancellationToken::new();
         let mut connection = connector.connect_async(ConnectionPurpose::Observation, &cancellation);
@@ -733,6 +737,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
         lifetime: Arc::new(Semaphore::new(1)),
         control: Arc::new(Semaphore::new(15)),
         observations: Arc::new(Semaphore::new(77)),
+        bulk: Arc::new(Semaphore::new(2)),
     });
     let (stop, stop_rx) = watch::channel(false);
     let cancellation = CancellationToken::new();

@@ -202,7 +202,43 @@ fn request_client_stream(
     request_encoded_stream(stream, payload)
 }
 
+const FILE_RECEIPT_LIMIT: usize = 16 * 1024;
+
+pub(crate) fn file_admission(
+    stream: &mut UnixStream,
+    authority: Option<&ClientAuthority>,
+    operation: Operation,
+) -> Result<Payload> {
+    let mut codec = Codec::new();
+    let payload = match authority {
+        Some(authority) => codec.encode_client_request(authority, &operation)?,
+        None => codec.encode_request(&Request::new(operation))?,
+    };
+    checked_payload_response(request_encoded_limited(
+        stream,
+        payload,
+        FILE_RECEIPT_LIMIT,
+    )?)
+}
+
+pub(crate) fn file_receipt(stream: &mut UnixStream) -> Result<Payload> {
+    checked_payload_response(read_response(stream, FILE_RECEIPT_LIMIT).context(OutcomeUnknown)?)
+}
+
+fn read_response(stream: &mut UnixStream, limit: usize) -> Result<Response> {
+    let bytes = wire::read_frame(stream, Kind::Response, limit)?;
+    validate_response(wire::decode_response_owned(bytes).context("decoding server response")?)
+}
+
 fn request_encoded_stream(stream: &mut UnixStream, payload: &[u8]) -> Result<Response> {
+    request_encoded_limited(stream, payload, wire::MAX_RESPONSE)
+}
+
+fn request_encoded_limited(
+    stream: &mut UnixStream,
+    payload: &[u8],
+    limit: usize,
+) -> Result<Response> {
     anyhow::ensure!(
         payload.len() <= wire::MAX_REQUEST,
         "native request exceeds frame limit"
@@ -215,8 +251,7 @@ fn request_encoded_stream(stream: &mut UnixStream, payload: &[u8]) -> Result<Res
             wire::write_frame(&mut writer, Kind::Request, payload)?;
             writer.flush()?;
         }
-        let bytes = wire::read_frame(stream, Kind::Response, wire::MAX_RESPONSE)?;
-        validate_response(wire::decode_response_owned(bytes).context("decoding server response")?)
+        read_response(stream, limit)
     })();
     response.context(OutcomeUnknown)
 }

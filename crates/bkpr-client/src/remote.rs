@@ -128,6 +128,7 @@ struct RemoteConnector {
     lifetime: Arc<Semaphore>,
     control: Arc<Semaphore>,
     observations: Arc<Semaphore>,
+    bulk: Arc<Semaphore>,
 }
 
 impl RemoteConnector {
@@ -136,6 +137,13 @@ impl RemoteConnector {
             ConnectionPurpose::Lifetime => &self.lifetime,
             ConnectionPurpose::Control => &self.control,
             ConnectionPurpose::Observation => &self.observations,
+            ConnectionPurpose::Bulk => {
+                return self
+                    .bulk
+                    .clone()
+                    .try_acquire_owned()
+                    .context("remote bulk streams busy");
+            }
         };
         pool.clone()
             .acquire_owned()
@@ -380,6 +388,7 @@ impl RemoteSession {
             lifetime: Arc::new(Semaphore::new(1)),
             control: Arc::new(Semaphore::new(15)),
             observations: Arc::new(Semaphore::new(77)),
+            bulk: Arc::new(Semaphore::new(2)),
         });
         let (stop, stop_rx) = watch::channel(false);
         let (ready, ready_rx) = sync::sync_channel(1);

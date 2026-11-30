@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 
 /// Largest admitted bulk transfer, inclusive, in bytes.
-pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_BYTES: u64 = crate::channels::MAX_FILE_ATTACHMENT_BYTES;
 const CHUNK_BYTES: usize = 64 * 1024;
 const HEADER_BYTES: usize = 12;
 const HASH_BYTES: usize = 32;
@@ -29,14 +29,14 @@ fn slab(length: u64) -> Result<Vec<u8>> {
 /// Send exactly `length` bytes and their SHA-256 digest, without flushing `wire`.
 ///
 /// Rejects lengths above [`MAX_BYTES`], premature source EOF, extra source bytes,
-/// and I/O errors. Calls `before_finish` after checking source EOF, immediately
-/// before sending FIN; an error from the callback prevents FIN. An error may
-/// leave an incomplete transfer on the wire.
+/// and I/O errors. After checking source EOF and immediately before sending FIN,
+/// calls `before_finish` with the computed digest. A callback error prevents FIN.
+/// An error may leave an incomplete transfer on the wire.
 pub fn send<R: Read, W: Write>(
     source: &mut R,
     wire: &mut W,
     length: u64,
-    before_finish: impl FnOnce() -> Result<()>,
+    before_finish: impl FnOnce(&[u8; 32]) -> Result<()>,
 ) -> Result<[u8; 32]> {
     let mut slab = slab(length)?;
     let mut hash = Sha256::new();
@@ -64,7 +64,7 @@ pub fn send<R: Read, W: Write>(
     let mut fin = [0; HEADER_BYTES + HASH_BYTES];
     fin[..HEADER_BYTES].copy_from_slice(&header(length, 0));
     fin[HEADER_BYTES..].copy_from_slice(&digest);
-    before_finish()?;
+    before_finish(&digest)?;
     wire.write_all(&fin).context("writing bulk FIN")?;
     Ok(digest)
 }
@@ -76,8 +76,34 @@ pub fn send<R: Read, W: Write>(
 /// beyond FIN. Does not flush `dest`; callers must discard any partial or
 /// unverified output on error.
 pub fn receive<R: Read, W: Write>(wire: &mut R, dest: &mut W, length: u64) -> Result<[u8; 32]> {
-    let mut slab = slab(length)?;
     let mut hash = Sha256::new();
+    let declared = receive_chunks(wire, length, |chunk| {
+        dest.write_all(chunk)?;
+        hash.update(chunk);
+        Ok(())
+    })?;
+    let digest: [u8; HASH_BYTES] = hash.finalize().into();
+    ensure!(declared == digest, "bulk digest mismatch");
+    Ok(digest)
+}
+
+/// Receive ordered chunks into storage which already hashes every byte it accepts.
+/// Returns the **unverified** digest declared by FIN. The storage writer must compare
+/// it with its independently computed digest before publishing any bytes.
+pub fn receive_for_storage<R: Read, W: Write>(
+    wire: &mut R,
+    dest: &mut W,
+    length: u64,
+) -> Result<[u8; 32]> {
+    receive_chunks(wire, length, |chunk| dest.write_all(chunk))
+}
+
+fn receive_chunks(
+    wire: &mut impl Read,
+    length: u64,
+    mut write: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<[u8; 32]> {
+    let mut slab = slab(length)?;
     let mut offset = 0;
     let mut header = [0; HEADER_BYTES];
     loop {
@@ -91,16 +117,13 @@ pub fn receive<R: Read, W: Write>(wire: &mut R, dest: &mut W, length: u64) -> Re
             let mut expected = [0; HASH_BYTES];
             wire.read_exact(&mut expected)
                 .context("reading bulk FIN digest")?;
-            let digest: [u8; HASH_BYTES] = hash.finalize().into();
-            ensure!(expected == digest, "bulk digest mismatch");
-            return Ok(digest);
+            return Ok(expected);
         }
         ensure!(count <= CHUNK_BYTES as u64, "oversized bulk chunk");
         ensure!(count <= length - offset, "bulk chunk overruns transfer");
         let chunk = &mut slab[..count as usize];
         wire.read_exact(chunk).context("reading bulk chunk")?;
-        hash.update(&*chunk);
-        dest.write_all(chunk).context("writing bulk destination")?;
+        write(chunk).context("writing bulk destination")?;
         offset += count;
     }
 }
@@ -115,13 +138,14 @@ mod tests {
         let content = vec![0x6b; CHUNK_BYTES + 17];
         let length = content.len() as u64;
         let mut wire = Vec::new();
-        let digest = send(&mut content.as_slice(), &mut wire, length, || Ok(())).unwrap();
         let expected: [u8; HASH_BYTES] = Sha256::digest(&content).into();
+        let digest = send(&mut content.as_slice(), &mut wire, length, |digest| {
+            assert_eq!(digest, &expected);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(digest, expected);
-        assert_eq!(
-            &wire[..HEADER_BYTES],
-            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
-        );
+        assert_eq!(&wire[..HEADER_BYTES], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
         let second_header = HEADER_BYTES + CHUNK_BYTES;
         assert_eq!(
             &wire[second_header..second_header + HEADER_BYTES],
@@ -145,7 +169,10 @@ mod tests {
     fn empty_source_requires_fin() {
         let mut wire = Vec::new();
         let expected: [u8; HASH_BYTES] = Sha256::digest([]).into();
-        assert_eq!(send(&mut &[][..], &mut wire, 0, || Ok(())).unwrap(), expected);
+        assert_eq!(
+            send(&mut &[][..], &mut wire, 0, |_| Ok(())).unwrap(),
+            expected
+        );
         assert_eq!(&wire[..HEADER_BYTES], &[0; HEADER_BYTES]);
         assert_eq!(&wire[HEADER_BYTES..], &expected);
         let mut received = Vec::new();
@@ -166,7 +193,7 @@ mod tests {
             }
         }
         assert!(
-            send(&mut Unreadable, &mut io::sink(), MAX_BYTES + 1, || {
+            send(&mut Unreadable, &mut io::sink(), MAX_BYTES + 1, |_| {
                 panic!("oversized transfer reached finish")
             })
             .is_err()
@@ -203,7 +230,7 @@ mod tests {
     #[test]
     fn rejects_truncation_and_bad_digests() {
         let mut wire = Vec::new();
-        send(&mut &b"abc"[..], &mut wire, 3, || Ok(())).unwrap();
+        send(&mut &b"abc"[..], &mut wire, 3, |_| Ok(())).unwrap();
         for end in 0..wire.len() {
             assert!(receive(&mut &wire[..end], &mut io::sink(), 3).is_err());
         }
@@ -218,7 +245,7 @@ mod tests {
         for mut source in [&b"ab"[..], &b"abcd"[..]] {
             let mut wire = Vec::new();
             assert!(
-                send(&mut source, &mut wire, 3, || {
+                send(&mut source, &mut wire, 3, |_| {
                     checked.set(true);
                     Ok(())
                 })
@@ -229,7 +256,7 @@ mod tests {
         }
 
         let mut wire = Vec::new();
-        let err = send(&mut &b"abc"[..], &mut wire, 3, || {
+        let err = send(&mut &b"abc"[..], &mut wire, 3, |_| {
             checked.set(true);
             bail!("source changed");
         })

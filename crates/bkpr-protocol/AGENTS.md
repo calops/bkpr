@@ -55,6 +55,8 @@ Shared domain types, pure validation, control schemas and bounded codecs. Every 
 
 Retain Planus's reusable builder caches and `extra-validation`, `bytes` shared response storage, `compact_str` cell strings, Serde/JSON metadata, `schemars` decoder-derived schemas, `base64` diagnostic pixels and `anyhow` validation. `serde/rc` supports shared images. The schema compiler is not a normal build dependency.
 
+Generic file openers are bounded native channel requests. Only after authenticated admission does the dedicated stream switch to `bulk`: contiguous 64-bit offsets, at most 64 KiB per data record, then a zero-length record with binary SHA-256. The upload FIN starts durable finalization; recovery after a lost receipt queries status, not a replay. Never put these bytes into Planus metadata, JSON or terminal input.
+
 The first review found no duplicate package versions in `cargo tree --locked -p bkpr-protocol -d`; workspace duplicates originate elsewhere. Reviewed non-yanked upstream releases: [Planus 1.3.0](https://crates.io/api/v1/crates/planus/1.3.0) (MIT OR Apache-2.0), [compact_str 0.10.0](https://crates.io/api/v1/crates/compact_str/0.10.0) and [schemars 1.2.3](https://crates.io/api/v1/crates/schemars/1.2.3) (MIT). No feature removal/library replacement is justified by dependency count alone; cold-build costs were not measured.
 
 ## Verification

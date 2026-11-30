@@ -7,6 +7,23 @@ use std::{collections::HashMap, sync::atomic::Ordering, thread};
 mod native_status;
 
 impl Registry {
+    /// Resolves a launch credential and attaches its request-local binding guard.
+    pub(super) fn lookup_agent_callback(
+        &self,
+        launch_id: &str,
+        token: &str,
+        guard: Option<AgentBindingGuard>,
+    ) -> Result<Launch> {
+        let mut launch = self
+            .inner
+            .captures
+            .lock()
+            .unwrap()
+            .lookup(launch_id, token)?;
+        launch.binding_guard = guard;
+        Ok(launch)
+    }
+
     /// Configure public shell context and private symlink wrappers before any pane starts.
     pub fn configure_harnesses(&self, socket: &Path, executable: &Path) -> Result<()> {
         {
@@ -56,13 +73,7 @@ impl Registry {
                 guard,
                 request,
             } => {
-                let mut launch = self
-                    .inner
-                    .captures
-                    .lock()
-                    .unwrap()
-                    .lookup(&launch_id, &token)?;
-                launch.binding_guard = guard;
+                let launch = self.lookup_agent_callback(&launch_id, &token, guard)?;
                 return self.agent_request(launch, peer, request, is_connected);
             }
             Operation::HarnessBegin { kind } => self.begin_capture(peer, kind, is_connected),

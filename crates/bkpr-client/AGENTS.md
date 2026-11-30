@@ -54,6 +54,8 @@
 
 Termwiz supplies maintained input parsing; Unicode crates, Nucleo and Textwrap supply grapheme handling, fuzzy matching and wrapping. Tokio/Tokio-util provide worker I/O, cancellation and compatibility with Yamux's futures I/O. The small futures executor is used by synchronous remote connection workers, not the terminal loop. Avoid replacing these with local parsers/executors to reduce dependency counts. Check enabled features and actual callers before trimming shared workspace features.
 
+`channel_files` is a blocking worker API, never an input/render callback. A registered endpoint pins its upload/download streams to the same session and SSH lease. Use `SourceStamp` when selection and Send are separate. The private content cache is not a download destination or authority. `mime_guess` (MIT, without reverse lookup) supplies advisory filename hints only.
+
 Public consumers see `Options`, attachment targets, remote helpers and typed transport/lifetime APIs. Keep their docs about immediate contracts, especially blocking behavior, revocation and unknown outcomes. Private module `pub` visibility is not a reason to export application internals.
 
 Run coordinated native workspace tests, strict all-target Clippy, formatting and changed-path smoke as specified by the root guidance. Permission/lifetime fixtures must execute as the host user with private HOME/XDG and owned sockets/processes. Preserve live public executable paths during product relinks. UI behavior needs actual isolated terminal-surface proof; a typed receipt is not presentation evidence.

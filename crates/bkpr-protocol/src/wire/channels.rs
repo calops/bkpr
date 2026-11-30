@@ -292,6 +292,43 @@ pub(super) fn write_request(
             let offset = g::ChannelRequestCatalogSubscribe::create(b, after, *limit, *wait_ms);
             G::create_channel_request_catalog_subscribe(b, offset)
         }
+        ChannelRequest::BeginFile {
+            channel_id,
+            key,
+            spec,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let key = write_text(b, key, budget)?;
+            budget.node(depth)?;
+            let display_name = write_text(b, &spec.display_name, budget)?;
+            let mime_type = write_text(b, &spec.mime_type, budget)?;
+            let alt = write_optional_text(b, spec.alt_text.as_deref(), budget)?;
+            let spec = g::AttachmentFileSpec::create(
+                b,
+                display_name,
+                mime_type,
+                spec.byte_len,
+                spec.download_only,
+                alt,
+            );
+            let offset = g::ChannelRequestBeginFile::create(b, channel, key, spec);
+            G::create_channel_request_begin_file(b, offset)
+        }
+        ChannelRequest::FileStatus { channel_id, key } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let key = write_text(b, key, budget)?;
+            let offset = g::ChannelRequestFileStatus::create(b, channel, key);
+            G::create_channel_request_file_status(b, offset)
+        }
+        ChannelRequest::ReadFile {
+            channel_id,
+            attachment_id,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let attachment = write_text(b, attachment_id.as_ref(), budget)?;
+            let offset = g::ChannelRequestReadFile::create(b, channel, attachment);
+            G::create_channel_request_read_file(b, offset)
+        }
     })
 }
 
@@ -432,6 +469,31 @@ pub(super) fn read_request(
             after: read_catalog_cursor(v.after()?, budget, depth)?,
             limit: v.limit()?,
             wait_ms: v.wait_ms()?,
+        },
+        R::ChannelRequestBeginFile(v) => {
+            let channel_id = ChannelId(read_id(v.channel_id()?, budget)?);
+            let key = read_id(v.key()?, budget)?;
+            budget.node(depth)?;
+            let spec = v.spec()?;
+            ChannelRequest::BeginFile {
+                channel_id,
+                key,
+                spec: AttachmentFileSpec {
+                    display_name: read_text(spec.display_name()?, budget)?,
+                    mime_type: read_text(spec.mime_type()?, budget)?,
+                    byte_len: spec.byte_len()?,
+                    download_only: spec.download_only()?,
+                    alt_text: read_alt(spec.alt_text()?, budget)?,
+                },
+            }
+        }
+        R::ChannelRequestFileStatus(v) => ChannelRequest::FileStatus {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            key: read_id(v.key()?, budget)?,
+        },
+        R::ChannelRequestReadFile(v) => ChannelRequest::ReadFile {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
         },
     };
     request.validate()?;
@@ -1683,4 +1745,106 @@ where
     ensure!(values.len() <= max, "channel vector exceeds limit");
     budget.vector(values.len(), size_of::<U>())?;
     values.iter().map(|value| read(value?, budget)).collect()
+}
+
+#[cfg(test)]
+mod file_request_tests {
+    use super::*;
+    use crate::wire::{Codec, Kind, SUPPORTED_CAPABILITIES, decode_request, encode_frame};
+    use crate::{Operation, PROTOCOL_VERSION, Request};
+
+    fn file_spec(byte_len: u64) -> AttachmentFileSpec {
+        AttachmentFileSpec {
+            display_name: "log.txt".into(),
+            mime_type: "text/plain".into(),
+            byte_len,
+            download_only: true,
+            alt_text: Some("Build log".into()),
+        }
+    }
+
+    #[test]
+    fn file_requests_round_trip_with_baseline_capabilities() {
+        let channel_id = ChannelId("channel".into());
+        let mut codec = Codec::new();
+        for request in [
+            ChannelRequest::BeginFile {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+                spec: file_spec(crate::bulk::MAX_BYTES),
+            },
+            ChannelRequest::FileStatus {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+            },
+            ChannelRequest::ReadFile {
+                channel_id,
+                attachment_id: AttachmentId("attachment".into()),
+            },
+        ] {
+            let request = Request::new(Operation::Channels { request });
+            let encoded = codec.encode_request(&request).unwrap();
+            let decoded = decode_request(encoded).unwrap();
+            let (
+                Operation::Channels { request: expected },
+                Operation::Channels { request: actual },
+            ) = (request.operation, decoded.operation)
+            else {
+                panic!("expected channel file request");
+            };
+            assert_eq!(actual, expected);
+            let frame = encode_frame(Kind::Request, encoded).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(frame[16..24].try_into().unwrap()),
+                SUPPORTED_CAPABILITIES
+            );
+        }
+    }
+
+    #[test]
+    fn file_request_encoder_rejects_invalid_metadata_and_references() {
+        let channel_id = ChannelId("channel".into());
+        let mut codec = Codec::new();
+        for request in [
+            ChannelRequest::BeginFile {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+                spec: file_spec(crate::bulk::MAX_BYTES + 1),
+            },
+            ChannelRequest::FileStatus {
+                channel_id: channel_id.clone(),
+                key: "x".repeat(MAX_ID_BYTES + 1),
+            },
+            ChannelRequest::ReadFile {
+                channel_id,
+                attachment_id: AttachmentId(String::new()),
+            },
+        ] {
+            let request = Request::new(Operation::Channels { request });
+            assert!(codec.encode_request(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn file_request_decoder_rejects_oversized_spec() {
+        let mut b = Builder::new();
+        let channel = b.create_string("channel");
+        let key = b.create_string("upload");
+        let display_name = b.create_string("log.txt");
+        let mime_type = b.create_string("text/plain");
+        let spec = g::AttachmentFileSpec::create(
+            &mut b,
+            display_name,
+            mime_type,
+            crate::bulk::MAX_BYTES + 1,
+            true,
+            None::<Offset<str>>,
+        );
+        let begin = g::ChannelRequestBeginFile::create(&mut b, channel, key, spec);
+        let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
+        let channels = g::OperationChannels::create(&mut b, request);
+        let operation = g::Operation::create_operation_channels(&mut b, channels);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        assert!(decode_request(b.finish(root, None)).is_err());
+    }
 }

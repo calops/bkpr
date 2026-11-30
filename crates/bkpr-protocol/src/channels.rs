@@ -927,6 +927,29 @@ pub enum ChannelRequest {
         /// Agent from the owning workspace's current roster; stale bindings are rejected.
         target: ChannelMentionBinding,
     },
+    /// Request admission for a file upload on the current connection.
+    BeginFile {
+        /// Owning channel.
+        channel_id: ChannelId,
+        /// Idempotency key for this upload, reusable to query its outcome.
+        key: String,
+        /// Declared file metadata and exact byte length.
+        spec: AttachmentFileSpec,
+    },
+    /// Look up the outcome of an upload without starting another transfer.
+    FileStatus {
+        /// Owning channel.
+        channel_id: ChannelId,
+        /// Idempotency key previously supplied to [`Self::BeginFile`].
+        key: String,
+    },
+    /// Request admission to stream one file under the channel's current access policy.
+    ReadFile {
+        /// Owning channel.
+        channel_id: ChannelId,
+        /// Exact immutable file attachment to stream.
+        attachment_id: AttachmentId,
+    },
     /// Commit a user post with a structured `@coordinator` mention. The exact
     /// selected tenure and holder must still be current and eligible in this channel.
     PostUserWithCoordinator {
@@ -1227,6 +1250,8 @@ impl ChannelRequest {
                 | Self::ResolveAttachment { .. }
                 | Self::CatalogSnapshot { .. }
                 | Self::CatalogSubscribe { .. }
+                | Self::FileStatus { .. }
+                | Self::ReadFile { .. }
         )
     }
 
@@ -1417,6 +1442,26 @@ impl ChannelRequest {
                 valid_id(&after.store_id)?;
                 ensure!(*wait_ms <= MAX_WAIT_MS, "channel wait exceeds limit");
                 valid_limit(*limit)
+            }
+            Self::BeginFile {
+                channel_id,
+                key,
+                spec,
+            } => {
+                valid_id(channel_id.as_ref())?;
+                valid_id(key)?;
+                spec.validate()
+            }
+            Self::FileStatus { channel_id, key } => {
+                valid_id(channel_id.as_ref())?;
+                valid_id(key)
+            }
+            Self::ReadFile {
+                channel_id,
+                attachment_id,
+            } => {
+                valid_id(channel_id.as_ref())?;
+                valid_id(attachment_id.as_ref())
             }
         }
     }

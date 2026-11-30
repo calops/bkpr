@@ -1008,12 +1008,13 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
     let clients = server.registry.inner.clients.lock().unwrap();
     assert_eq!(clients.len(), 1);
     let client = clients.values().next().unwrap();
-    assert!(client.channel_connected(&request));
+    let connected = || crate::transport::lifetime_connected(&request);
+    assert!(client.channel_connected(connected));
     child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(client.is_active());
     assert!(crate::transport::lifetime_connected(&client.lifetime));
-    assert!(!client.channel_connected(&request));
+    assert!(!client.channel_connected(connected));
     drop(clients);
     eventually(|| server.registry.inner.clients.lock().unwrap().is_empty());
     let mut poll = libc::pollfd {
