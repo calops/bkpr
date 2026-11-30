@@ -271,21 +271,25 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         destination.write_bytes(b"local changes")
         call(receiver, "channel_fetch", args, reject=True)
         require(destination.read_bytes() == b"local changes", "Explicit fetch overwrote an existing destination")
-        # Private fixture only: simulate an OS-unreadable received reference without changing its bytes.
-        mode = paths[0].stat().st_mode & 0o777
-        paths[0].chmod(0)
+        # Even restoring the mode changes the immutable snapshot's ctime.
+        # Use a non-preview reference for this intentional loss of read authority.
+        denied_path, denied_id = next((path, attachment_id)
+                                      for item, path, attachment_id in zip(items, paths, ids, strict=True)
+                                      if item.mime != "image/png")
+        mode = denied_path.stat().st_mode & 0o777
+        denied_path.chmod(0)
         try:
-            command = shlex.join([str(checksum), "--", str(paths[0])])
+            command = shlex.join([str(checksum), "--", str(denied_path)])
             providers[receiver].pi_bash(f"if LC_ALL=C {command} 2>&1; then exit 1; fi")
             denial_text = providers[receiver].wait_result("pi", "bash", occurrence=2, timeout=30)
             require("Permission denied" in denial_text, "Native peer could still read the protected file")
-            denied = call(receiver, "channel_fetch", {"channel_id": channel_id, "attachment_id": ids[0]},
+            denied = call(receiver, "channel_fetch", {"channel_id": channel_id, "attachment_id": denied_id},
                           reject=True)
             require(denied.get("error") and denied.get("outcome_unknown") is False
                     and denied.get("replayed") is False and "attachment" not in denied,
                     "Inaccessible local reference returned an attachment or was replayed")
         finally:
-            paths[0].chmod(mode)
+            denied_path.chmod(mode)
         results[receiver]["denied_reference"] = {"native_read": denial_text, "resolve": denied}
         results[sender].update(post=post, peer_read=page, peer_local_sha256=stdout.splitlines())
 
