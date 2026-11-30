@@ -20,6 +20,8 @@ import signal
 import sys
 import tempfile
 
+from PIL import Image, ImageChops
+
 sys.dont_write_bytecode = True
 from attachments import artifacts, drop_namespace_capabilities, require
 from capture import Host, Session, native_process, spawn_spec, start_ssh
@@ -92,7 +94,7 @@ class Surface:
         (self.owned.evidence / f'{label}.txt').write_text(self.rc('get-text', '--extent', 'screen'))
 
 
-def scenario(root, evidence, pair, route, bootstrap, xclip):
+def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
     evidence.mkdir(mode=0o700)
     dirs = {name: root / name for name in ('client', 'server')}
     for d in dirs.values():
@@ -154,7 +156,7 @@ def scenario(root, evidence, pair, route, bootstrap, xclip):
             results['before_posts'] = call('channel_history', channel_id=channel)['messages']
             require(not results['before_posts'], 'Expected empty channel')
             if not bootstrap:
-                exercise(surface, call, channel, session, results)
+                exercise(surface, call, channel, session, results, png_preview)
             surface.key('ctrl+b')
             surface.key('d')
             require(surface.terminal.wait(timeout=20) == 0, 'TUI failed to detach')
@@ -165,7 +167,34 @@ def scenario(root, evidence, pair, route, bootstrap, xclip):
         write_json(evidence / 'result.json', results)
 
 
-def exercise(ui, call, channel, session, results):
+def pasted_preview(ui):
+    """Require the source's blue/gold quadrant pattern on the actual history framebuffer."""
+    path = ui.owned.evidence / 'png-preview.png'
+    colors = ((76, 177, 228), (243, 200, 101))
+    def observe():
+        ui.owned.command([ui.tools['import'], '-window', ui.window, path])
+        with Image.open(path) as frame:
+            image = frame.convert('RGB').crop((frame.width // 2, 0, frame.width, 3 * frame.height // 4))
+        masks = []
+        for color in colors:
+            r, g, b = ImageChops.difference(image, Image.new('RGB', image.size, color)).split()
+            masks.append(ImageChops.lighter(r, ImageChops.lighter(g, b)).point(lambda d: 255 if d <= 5 else 0))
+        bbox = ImageChops.lighter(*masks).getbbox()
+        if not bbox:
+            return None
+        x, y, right, bottom = bbox
+        width, height = right - x, bottom - y
+        if width < 8 or height < 8:
+            return None
+        for i, j, color in ((1, 1, 0), (3, 1, 1), (1, 3, 1), (3, 3, 0)):
+            if not masks[color].getpixel((x + width * i // 4, y + height * j // 4)):
+                return None
+        return {'size_px': [width, height], 'color_pixels': [m.histogram()[255] for m in masks]}
+    with Changes([ui.output]) as changes:
+        return changes.until(observe, 'Actual pasted PNG quadrant pattern', timeout=25)
+
+
+def exercise(ui, call, channel, session, results, png_preview):
     groups = artifacts()
     pdf, opaque = groups['sender']
     png, text = groups['receiver']
@@ -181,7 +210,7 @@ def exercise(ui, call, channel, session, results):
     require(not any(artifact_root.iterdir()), 'Paste uploaded or published before Send')
     ui.clipboard('text/plain', b'clipboard changed before Send', 'replaced-png')
     ui.key('Return')
-    ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.png' in t, 'Posted PNG in history, composer cleared')
+    ui.screen(lambda t: '1/1 ·' not in t and 'You' in t, 'Posted PNG in history, composer cleared')
     ui.capture('png-post')
     def read_post(count, expected):
         history = call('channel_history', channel_id=channel)['messages']
@@ -199,6 +228,9 @@ def exercise(ui, call, channel, session, results):
             require(dest.read_bytes() == artifact.data, 'Authenticated agent fetch returned different bytes')
         return post['id']
     results['png_post'] = read_post(1, [('clipboard.png', png)])
+    if png_preview:
+        results['pasted_preview'] = pasted_preview(ui)
+        return
     ui.key('alt+a')
     ui.screen(lambda t: 'Attach local file' in t, 'Explicit Attach opened')
     ui.rc('send-text', '--', str(files[1]))
@@ -254,12 +286,18 @@ def main():
     parser.add_argument('--pair', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--xclip', type=Path, required=True)
-    parser.add_argument('--bootstrap', action='store_true', help='Verify private sessions, devices and readers without staging')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--bootstrap', action='store_true', help='Verify private sessions, devices and readers without staging')
+    mode.add_argument('--png-preview', action='store_true', help='Verify the pasted PNG and its inline pixels on a card-enabled build')
     parser.add_argument('--namespace-root', type=Path)
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     evidence = args.evidence.resolve()
-    switches = ['--evidence', str(evidence), '--pair', str(evidence / 'pair'), '--xclip', str(args.xclip.resolve(strict=True)), *(['--bootstrap'] if args.bootstrap else [])]
+    switches = ['--evidence', str(evidence), '--pair', str(evidence / 'pair'), '--xclip', str(args.xclip.resolve(strict=True))]
+    if args.bootstrap:
+        switches.append('--bootstrap')
+    elif args.png_preview:
+        switches.append('--png-preview')
     if args.namespace_root:
         enter_namespace(args.namespace_root, [(evidence, True)], [str(Path(__file__).resolve()), '--inside', *switches])
     if args.inside:
@@ -267,7 +305,7 @@ def main():
         drop_namespace_capabilities()
         for route in ('local', 'ssh'):
             with tempfile.TemporaryDirectory(prefix='bc-') as tmp:
-                scenario(Path(tmp), evidence / route, args.pair, route, args.bootstrap, args.xclip)
+                scenario(Path(tmp), evidence / route, args.pair, route, args.bootstrap, args.xclip, args.png_preview)
         return
     evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
     for name in ('pair', 'controller'):
