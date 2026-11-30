@@ -163,6 +163,12 @@ mod chat_controls;
 mod chat_draft;
 #[path = "chat_images.rs"]
 mod chat_images;
+#[path = "composer_drop.rs"]
+mod composer_drop;
+#[path = "composer_files.rs"]
+mod composer_files;
+#[path = "composer_paste.rs"]
+mod composer_paste;
 #[path = "diagnostics.rs"]
 mod diagnostics;
 #[path = "identity_copy.rs"]
@@ -201,6 +207,7 @@ enum Background {
     SessionStop(Result<()>),
     Recovery(Box<recovery_ui::Completion>),
     Chat(Box<Result<chat::Completion>>),
+    ComposerPaste(Vec<composer_files::DraftFile>),
     Role(bkpr_protocol::roles::RoleResponse),
     CiRefresh {
         owner: TreeOwner,
@@ -553,6 +560,8 @@ struct App {
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
+    // Drop the spool sender before the job scope can join its workers.
+    composer_paste: Option<composer_paste::Capture>,
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
     selection_epoch: u64,
@@ -1669,8 +1678,13 @@ impl App {
     fn submit_chat(&mut self, kind: chat::JobKind, job: chat::Job) {
         let key = self.chat.track(kind);
         let endpoint = self.socket.clone();
+        let wake = matches!(job, chat::Job::Upload(_)).then(|| self.jobs.progress_wake());
         if let Err(error) = self.jobs.submit(key.clone(), move || {
-            Ok(Background::Chat(Box::new(job.run(&endpoint))))
+            Ok(Background::Chat(Box::new(job.run(&endpoint, || {
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }))))
         }) {
             self.complete_chat(&key, Err(error), false);
         }
@@ -1866,6 +1880,10 @@ impl App {
                 self.complete_chat(&completion.key, result, true);
                 continue;
             }
+            if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                self.complete_composer_paste(completion);
+                continue;
+            }
             if completion.key.starts_with("roles:") {
                 self.complete_roles(completion);
                 continue;
@@ -1925,6 +1943,7 @@ impl App {
                 }
                 Ok(Background::Recovery(_)) => bail!("recovery receipt escaped its owner"),
                 Ok(Background::Chat(_)) => bail!("chat receipt escaped its owner"),
+                Ok(Background::ComposerPaste(_)) => bail!("clipboard receipt escaped its owner"),
                 Ok(Background::Role(_)) => bail!("role receipt escaped its owner"),
                 Ok(Background::Attached { pane, attached }) => {
                     if self.views.contains_key(&pane) || attached.retirement_requested {
@@ -3334,8 +3353,10 @@ impl App {
         }
         result
     }
-    fn clipboard(&mut self, out: &mut impl Write) -> Result<()> {
-        self.identity_clipboard(out)?;
+    fn clipboard(&mut self, out: &mut impl Write, composer_wire_active: bool) -> Result<()> {
+        if !composer_wire_active {
+            self.identity_clipboard(out)?;
+        }
         self.answered.retain(|pane, id| {
             self.views
                 .get(pane)
@@ -3406,7 +3427,8 @@ impl App {
             {
                 continue;
             }
-            if self.consent.is_some()
+            if composer_wire_active
+                || self.consent.is_some()
                 || self.paste_offer.is_some()
                 || self.state.form.is_some()
                 || self.chat.editor_open()
@@ -3468,10 +3490,11 @@ impl App {
         if let Some(consent) = self.consent.as_mut() {
             consent.state.enhanced_supported = self.enhanced_supported;
         }
-        if self
-            .consent
-            .as_ref()
-            .is_some_and(|consent| consent.state.allowed && !consent.state.sent)
+        if !composer_wire_active
+            && self
+                .consent
+                .as_ref()
+                .is_some_and(|consent| consent.state.allowed && !consent.state.sent)
         {
             self.begin_consent(out)?;
         }
@@ -4639,6 +4662,9 @@ impl App {
         }
         if self.chat.visible() {
             self.state.suppressed.insert(event.key.clone());
+            if self.composer_paste_key(&event) {
+                return Ok(false);
+            }
             if matches!(self.pointer_capture, Some(PointerCapture::ChatSelection)) {
                 self.chat.clear_history_selection();
             }
@@ -5679,7 +5705,7 @@ impl App {
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|n| *n <= 4)
             {
-                let supported = (1..=4).contains(&status);
+                let supported = (1..=3).contains(&status);
                 self.enhanced_supported = Some(supported);
                 if supported {
                     terminal.observe_enhanced_paste(matches!(status, 1 | 3));
@@ -5849,6 +5875,7 @@ impl App {
             deferred: RefCell::new(VecDeque::new()),
             paste_offer: None,
             paste_target: None,
+            composer_paste: None,
             enhanced_supported: None,
             colors: ColorProbe::default(),
             color_query_pending: false,
@@ -5894,6 +5921,12 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         matches!(options.clipboard_policy.as_str(), "ask" | "allow" | "deny"),
         "clipboard must be ask, allow or deny"
     );
+    let machine = if options.read_only {
+        None
+    } else {
+        bkpr_tui_framework::dnd::MachineId::local()
+    };
+    let mut composer_drop = composer_drop::ComposerDrop::new(machine);
     let terminal = TerminalGuard::enter()?;
     let initial_size = dimensions()?;
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
@@ -6029,6 +6062,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             title_animation.restore(&mut chrome_surface.frame);
             let size = dimensions()?;
             sessions.tick(size)?;
+            if let Some(owner) = composer_drop.owner()
+                && owner != sessions.current_owner()
+            {
+                composer_drop.retire(
+                    sessions.composer_drop_app(owner),
+                    terminal.drop_device(),
+                    &mut out,
+                )?;
+            }
             sessions.desktop_notifications(&mut terminal, &mut out)?;
             if sessions.should_exit() {
                 return Ok(());
@@ -6049,6 +6091,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     });
             let (attachment, generation) = sessions.namespace();
             let active_owner = sessions.current_owner();
+            let composer_wire_active = sessions.composer_paste_wire_active();
             let app = sessions.app_mut();
             app.role_activity(terminal.observed_focus(), false);
             app.sync_role_surface()?;
@@ -6107,9 +6150,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.scope_input_result(search)?;
             let tick = app.selection_tick();
             app.scope_input_result(tick)?;
-            app.selection_clipboard(&mut out)?;
+            if !composer_wire_active {
+                app.selection_clipboard(&mut out)?;
+            }
             app.sync_pane_colors()?;
-            let clipboard = app.clipboard(&mut out);
+            let clipboard = app.clipboard(&mut out, composer_wire_active);
             app.scope_input_result(clipboard)?;
             let transfer = app.paste_offer.is_some()
                 || app
@@ -6125,7 +6170,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     || (app.enhanced_supported == Some(true)
                         && !app.options.read_only
                         && app.options.clipboard_policy != "deny"
-                        && !local),
+                        && (!local || app.composer_paste_mode())),
             )?;
             app.validate_resize(size);
             app.flush_resize()?;
@@ -7026,6 +7071,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 && !app.state.prefix
                 && app.sidebar_menu.is_none();
             if let Some(chat_rect) = chat_rect {
+                app.chat.refresh_upload_progress();
                 let palette = (
                     ui_colors.truecolor,
                     ui_colors.foreground,
@@ -7112,7 +7158,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 resize_feedback_regions = feedback_regions;
                 resize_feedback_style = Some(feedback_style);
             }
-            app.history_clipboard(&mut out)?;
+            if !composer_wire_active {
+                app.history_clipboard(&mut out)?;
+            }
             fds.clear();
             fds.extend([
                 libc::pollfd {
@@ -7142,6 +7190,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 },
             ]);
             fds.extend_from_slice(&session_fds);
+            fds.extend(composer_drop.poll());
             for (pane, view) in &app.views {
                 if view.retirement_requested || app.view_failures.contains_key(pane) {
                     continue;
@@ -7160,6 +7209,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let timeout = app.selection_timeout(timeout);
             let timeout = app.pane_feedback_timeout(timeout, Instant::now());
+            let timeout = composer_drop.timeout(timeout, Instant::now());
             let timeout = if incoming.is_empty() {
                 app.toast_timeout(timeout.min(session_timeout), Instant::now())
             } else {
@@ -7892,6 +7942,16 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         );
                         app.schedule_chat();
                     }
+                    if composer_drop.present(
+                        app,
+                        active_owner,
+                        chat_rect.is_some() && tooltip.is_none(),
+                        terminal.drop_device(),
+                        &mut out,
+                        Instant::now(),
+                    )? {
+                        break hits.expect("composer drop changed the draft after rendering");
+                    }
                 }
                 if let Some(presentation) = role_presented {
                     app.roles.present(presentation);
@@ -7927,6 +7987,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 size
             };
             if geometry_changed {
+                composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
                 app.cancel_button_presses();
                 app.retire_resize();
@@ -7954,6 +8015,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             incoming.extend(decode_input(&mut parser, parts, available));
             while let Some(event) = incoming.pop_front() {
                 if let ClientEvent::Reply(response) = &event {
+                    if bkpr_tui_framework::dnd::Device::routed(response) {
+                        let device = terminal.drop_device();
+                        if let Some(event) = device.reply(response) {
+                            composer_drop.event(sessions.app_mut(), event, device, &mut out)?;
+                        }
+                        continue;
+                    }
                     if let Some(focused) = terminal.observe_focus_reply(response) {
                         sessions.app_mut().role_activity(Some(focused), false);
                     }
@@ -7973,7 +8041,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     continue;
                 }
                 if let ClientEvent::Reply(response) = &event
-                    && sessions.route_device_reply(response)?
+                    && sessions.route_device_reply(response, &mut out)?
                 {
                     continue;
                 }
@@ -7985,6 +8053,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             let key = kitty_key(key)?;
                             if key.action == KeyAction::Press {
                                 app.role_activity(terminal.observed_focus(), true);
+                                if key.key == "Escape" && composer_drop.has_gesture() {
+                                    composer_drop.retire(
+                                        Some(app),
+                                        terminal.drop_device(),
+                                        &mut out,
+                                    )?;
+                                }
                             }
                             if app.dispatch_key(key, &mut out, input_size, input_rects)? {
                                 return Ok(());
@@ -7999,6 +8074,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         let key = key_event(key);
                         if key.action == KeyAction::Press {
                             app.role_activity(terminal.observed_focus(), true);
+                            if key.key == "Escape" && composer_drop.has_gesture() {
+                                composer_drop.retire(
+                                    Some(app),
+                                    terminal.drop_device(),
+                                    &mut out,
+                                )?;
+                            }
                         }
                         if app.dispatch_key(key, &mut out, input_size, input_rects)? {
                             return Ok(());
@@ -8086,6 +8168,7 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
     app.cancel_recovery();
+    app.cancel_composer_paste(None);
     let endpoint = app.socket.clone();
     let socket = &endpoint;
     let result = Ok(());
@@ -8094,6 +8177,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
         match app.jobs.finish() {
             Ok(completions) => {
                 for completion in completions {
+                    if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                        continue;
+                    }
                     if completion.key.starts_with("chat:") {
                         accumulate_cleanup(
                             &mut finished,
@@ -8178,6 +8264,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
     match app.jobs.finish() {
         Ok(completions) => {
             for completion in completions {
+                if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                    continue;
+                }
                 if completion.key.starts_with("chat:") {
                     accumulate_cleanup(&mut cleanup, finish_chat_write(&mut app.chat, completion));
                     continue;
@@ -8203,6 +8292,7 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         accumulate_cleanup(&mut cleanup, result.context(completion.key));
                     }
                     Ok(Background::Management(_) | Background::Resize(_)) => {}
+                    Ok(Background::ComposerPaste(_)) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
                         Err(anyhow::anyhow!("chat receipt escaped its owner")),
@@ -8441,6 +8531,7 @@ pub(super) mod tests {
                 deferred: RefCell::new(VecDeque::new()),
                 paste_offer: None,
                 paste_target: None,
+                composer_paste: None,
                 enhanced_supported: None,
                 colors: ColorProbe::default(),
                 color_query_pending: false,
@@ -11454,7 +11545,7 @@ pub(super) mod tests {
         assert_eq!(consent.pane, "focused-pane");
         assert_eq!(consent.view, "focused-view");
         let mut host = Vec::new();
-        app.clipboard(&mut host).unwrap();
+        app.clipboard(&mut host, false).unwrap();
         assert!(std::str::from_utf8(&host).unwrap().contains(":pw=cHc=;"));
         assert!(capture.try_recv().is_err());
     }

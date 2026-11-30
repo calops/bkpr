@@ -28,6 +28,7 @@ pub(crate) struct Jobs<T: Send + 'static> {
     receiver: Option<mpsc::Receiver<Completion<T>>>,
     workers: Vec<JoinHandle<()>>,
     pub wake: UnixStream,
+    notify: Arc<UnixStream>,
 }
 
 impl<T: Send + 'static> Jobs<T> {
@@ -46,6 +47,7 @@ impl<T: Send + 'static> Jobs<T> {
         let (wake, notify) = UnixStream::pair().context("creating background job wake channel")?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
+        let notify = Arc::new(notify);
         let (sender, jobs) = mpsc::sync_channel::<Job<T>>(limit);
         let (completed, receiver) = mpsc::sync_channel(limit);
         let jobs = Arc::new(Mutex::new(jobs));
@@ -56,13 +58,12 @@ impl<T: Send + 'static> Jobs<T> {
             receiver: Some(receiver),
             workers: Vec::new(),
             wake,
+            notify: notify.clone(),
         };
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs);
             let completed = completed.clone();
-            let mut notify = notify
-                .try_clone()
-                .context("cloning background job wake channel")?;
+            let notify = notify.clone();
             let worker = thread::Builder::new()
                 .spawn(move || {
                     loop {
@@ -85,7 +86,7 @@ impl<T: Send + 'static> Jobs<T> {
                             // run accepted queued jobs, without blocking on results.
                             continue;
                         }
-                        if signal(&mut notify).is_err() {
+                        if signal(&notify).is_err() {
                             return;
                         }
                     }
@@ -295,6 +296,13 @@ impl<T: Send + 'static> Scope<T> {
         })
     }
 
+    /// Wake the existing poll loop after publishing intermediate job progress.
+    pub fn progress_wake(&self) -> impl Fn() + Send + 'static {
+        let notify = self.shared.lock().unwrap().jobs.notify.clone();
+        move || {
+            let _ = signal(&notify);
+        }
+    }
     fn key(&self, key: &str) -> String {
         format!("{}:{key}", self.id)
     }
@@ -409,7 +417,7 @@ fn panic_error(panic: Box<dyn Any + Send>) -> anyhow::Error {
     }
 }
 
-fn signal(notify: &mut UnixStream) -> io::Result<()> {
+fn signal(mut notify: &UnixStream) -> io::Result<()> {
     loop {
         match notify.write(&[1]) {
             Ok(1) => return Ok(()),

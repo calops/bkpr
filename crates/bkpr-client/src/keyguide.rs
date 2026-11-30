@@ -41,6 +41,8 @@ pub enum Context {
     ChatChannels,
     ChatMention,
     ChatControls,
+    /// A literal client-local path prompt owns editing and confirmation.
+    LocalPath,
     /// Read-only member list for the selected channel.
     ChatMembers,
     /// Chat command completion, using the same bindings as mentions.
@@ -167,6 +169,16 @@ pub enum ChatAction {
     /// Switch between the selected channel's thread and member list.
     Members,
     MarkRead,
+    /// Open the explicit client-local file selector.
+    Attach,
+    /// Select the previous or next row in the draft attachment list.
+    MoveFile(i8),
+    /// Remove the selected draft attachment.
+    RemoveFile,
+    /// Stop the active attachment transfer before posting.
+    CancelUpload,
+    /// Confirm the exact path entered in the local prompt.
+    ConfirmPath,
     Retry,
     Send,
     Newline,
@@ -406,6 +418,12 @@ impl Action {
                 ChatAction::Members if context == Context::ChatMembers => "return to thread",
                 ChatAction::Members => "channel members",
                 ChatAction::MarkRead => "mark channel read",
+                ChatAction::Attach => "attach local file",
+                ChatAction::MoveFile(delta) if delta < 0 => "previous attached file",
+                ChatAction::MoveFile(_) => "next attached file",
+                ChatAction::RemoveFile => "remove selected file",
+                ChatAction::CancelUpload => "cancel attachment upload",
+                ChatAction::ConfirmPath => "confirm path",
                 ChatAction::Retry => "retry identical post",
                 ChatAction::Send => "send message",
                 ChatAction::Newline => "add a line",
@@ -461,6 +479,7 @@ const ROLE_CONSENT: u32 = 1 << 23;
 const CHAT_DROPDOWN: u32 = 1 << 24;
 const CHAT_ASSIGNMENT: u32 = 1 << 25;
 const CHAT_INVITE: u32 = 1 << 26;
+const LOCAL_PATH: u32 = 1 << 27;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
 const ALT: u16 = 4;
@@ -521,6 +540,7 @@ impl Context {
             Self::ChatAssignment => CHAT_ASSIGNMENT,
             Self::ChatInvite => CHAT | CHAT_INVITE,
             Self::ChatControls => CHAT_CONTROLS,
+            Self::LocalPath => LOCAL_PATH,
             Self::ChatMembers => CHAT_MEMBERS,
         }
     }
@@ -555,6 +575,7 @@ impl Context {
             Self::ChatAssignment => "Coordinator",
             Self::ChatInvite => "Channel",
             Self::ChatControls => "Channel settings",
+            Self::LocalPath => "Local path",
             Self::ChatMembers => "Channel members",
         }
     }
@@ -704,7 +725,8 @@ static BINDINGS: &[Binding] = &[
             | RESIZE
             | CHAT_VIEW
             | CHAT_CONTROLS
-            | CHAT_MEMBERS,
+            | CHAT_MEMBERS
+            | LOCAL_PATH,
         "KeyB",
         CTRL,
         "b",
@@ -835,6 +857,51 @@ static BINDINGS: &[Binding] = &[
         CTRL,
         "r",
         A::Chat(ChatAction::Retry),
+        2,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER,
+        "KeyA",
+        ALT,
+        "a",
+        A::Chat(ChatAction::Attach),
+        4,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER,
+        "ArrowUp",
+        ALT,
+        "↑",
+        A::Chat(ChatAction::MoveFile(-1)),
+        21,
+        true,
+    ),
+    physical(
+        CHAT_COMPOSER,
+        "ArrowDown",
+        ALT,
+        "↓",
+        A::Chat(ChatAction::MoveFile(1)),
+        22,
+        true,
+    ),
+    physical(
+        CHAT_COMPOSER,
+        "Delete",
+        ALT,
+        "Del",
+        A::Chat(ChatAction::RemoveFile),
+        23,
+        false,
+    ),
+    physical(
+        CHAT_COMPOSER,
+        "KeyX",
+        ALT,
+        "x",
+        A::Chat(ChatAction::CancelUpload),
         2,
         false,
     ),
@@ -1101,7 +1168,8 @@ static BINDINGS: &[Binding] = &[
             | THEME
             | RECOVERY
             | IMAGE_VIEWER
-            | MENU,
+            | MENU
+            | LOCAL_PATH,
         "Escape",
         0,
         "Esc",
@@ -1119,6 +1187,15 @@ static BINDINGS: &[Binding] = &[
         0,
         "Enter",
         A::Submit,
+        1,
+        false,
+    ),
+    physical(
+        LOCAL_PATH,
+        "Enter",
+        0,
+        "Enter",
+        A::Chat(ChatAction::ConfirmPath),
         1,
         false,
     ),
@@ -1232,7 +1309,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | SEARCH | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | SEARCH | THEME | RECOVERY | LOCAL_PATH,
         "Backspace",
         0,
         "Backspace",
@@ -1241,7 +1318,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | SEARCH | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | SEARCH | THEME | RECOVERY | LOCAL_PATH,
         "KeyU",
         CTRL,
         "u",
@@ -1271,7 +1348,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | THEME | RECOVERY | LOCAL_PATH,
         "ArrowLeft",
         0,
         "←",
@@ -1280,7 +1357,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | THEME | RECOVERY | LOCAL_PATH,
         "ArrowRight",
         0,
         "→",
@@ -1289,7 +1366,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | THEME | RECOVERY | LOCAL_PATH,
         "Home",
         0,
         "Home",
@@ -1298,7 +1375,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | THEME | RECOVERY | LOCAL_PATH,
         "End",
         0,
         "End",
@@ -1307,7 +1384,7 @@ static BINDINGS: &[Binding] = &[
         true,
     ),
     physical(
-        CREATE | EDIT | FINDER | THEME | RECOVERY,
+        CREATE | EDIT | FINDER | THEME | RECOVERY | LOCAL_PATH,
         "Delete",
         0,
         "Del",

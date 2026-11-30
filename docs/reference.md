@@ -1453,6 +1453,21 @@ Multiline paste never sends by itself. Right-click a message to reply. Pending
 and rejected sends are not shown as committed messages. Ctrl-r after an uncertain send retries
 only the exact original post and key.
 
+Choose **Attach** (Alt-a), enter a literal client-local path and confirm. There
+is no shell expansion. Files stay in that channel's draft; selecting them does
+not upload them. Alt-Up/Down selects a staged file and Alt-Delete removes it.
+Enter sends the files together, with or without a caption. Alt-x cancels an
+upload before posting starts. Changed or replaced files must be reselected.
+Both local and SSH chats read files from the machine running the client.
+
+On terminals offering MIME paste, pasting a copied file list stages those paths;
+a copied PNG or binary item is captured privately at paste time. Ordinary text,
+including a filename or URL, remains text. With Kitty's structured drag-and-drop
+protocol, drop a local file selection on the composer to stage a **copy**.
+Without a structured offer Bkpr cannot distinguish dragged path text from
+typed text; use **Attach** instead. Up to eight regular files fit in a post,
+each at most 1 GiB. A failed upload retains the draft and does not post a subset.
+
 Type `@` in ordinary text and choose an agent from the channel's current roster.
 The roster shows separate entries for duplicate names. Code, quotes and pasted
 `@` text don't select a recipient. The user post includes the selected launch

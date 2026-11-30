@@ -11,6 +11,7 @@ pub mod chord;
 pub mod color;
 pub mod context_menu;
 pub mod decoration;
+pub mod dnd;
 pub mod dropdown;
 pub mod form;
 pub mod graphics;

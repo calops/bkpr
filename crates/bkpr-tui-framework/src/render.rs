@@ -181,8 +181,14 @@ pub struct TerminalGuard {
     notification_probe: crate::notification::Probe,
     notifications: VecDeque<OwnedNotification>,
     observed_focus: Option<bool>,
+    drop_device: crate::dnd::Device,
 }
 impl TerminalGuard {
+    /// Access the physical terminal's OSC 72 state through the existing writer.
+    pub fn drop_device(&mut self) -> &mut crate::dnd::Device {
+        &mut self.drop_device
+    }
+
     /// Retain bounded worker-verified PNG transports for exact source allocations.
     /// Expired sources are purged; registration performs no codec or disk work.
     pub fn register_prepared_transports<'a>(
@@ -380,6 +386,7 @@ impl TerminalGuard {
         // OSC restoration must precede alternate-screen reset, including when
         // unwinding after a partial write or render error.
         let _ = self.background.restore(out);
+        let _ = self.drop_device.unregister(out);
         while let Some(owned) = self.notifications.pop_front() {
             if let Some(capabilities) = self.notification_capabilities()
                 && capabilities.close
@@ -1226,6 +1233,15 @@ impl ReplyDemux {
                             cursor += end + 3;
                             continue;
                         }
+                        if tail[end] == b'c'
+                            && let Some(attributes) = tail[..end].strip_prefix(b"?")
+                            && attributes.first().is_some_and(u8::is_ascii_digit)
+                            && attributes.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                        {
+                            emit_reply(&mut parts, &mut keys, crate::dnd::DA_PREFIX.to_vec());
+                            cursor += end + 3;
+                            continue;
+                        }
                         if tail[end] == b'u' {
                             let mut reply = if tail.first() == Some(&b'?') {
                                 b"keyboard;".to_vec()
@@ -1259,6 +1275,7 @@ impl ReplyDemux {
                 }
                 if matches!(self.buffer[cursor + 1], b']' | b'P' | b'_' | b'^') {
                     let start = cursor;
+                    let drop = self.buffer[start + 1..].starts_with(b"]72;");
                     let mut end = None;
                     let mut i = cursor + 2;
                     while i < self.buffer.len() {
@@ -1274,6 +1291,14 @@ impl ReplyDemux {
                     }
                     if let Some((payload_end, next)) = end {
                         let payload = &self.buffer[start + 2..payload_end];
+                        if drop
+                            && (next != payload_end + 2
+                                || payload.len() > crate::dnd::MAX_FRAME
+                                || payload.get(3) == Some(&0))
+                        {
+                            cursor = next;
+                            continue;
+                        }
                         let prefix: &[u8] = if self.buffer[start + 1] == b'_'
                             && next == payload_end + 2
                             && payload.starts_with(b"G")
@@ -1281,8 +1306,11 @@ impl ReplyDemux {
                             b"graphics;"
                         } else if self.buffer[start + 1] == b']' && payload.starts_with(b"99;") {
                             crate::notification::REPLY_PREFIX
+                        } else if drop {
+                            crate::dnd::REPLY_PREFIX
                         } else if payload.starts_with(b"graphics;")
                             || payload.starts_with(crate::notification::REPLY_PREFIX)
+                            || crate::dnd::Device::routed(payload)
                             || payload.starts_with(b"focus;")
                         {
                             // Internal route tags cannot be forged by a literal
@@ -1298,9 +1326,19 @@ impl ReplyDemux {
                         cursor = next;
                         continue;
                     }
-                    if self.buffer.len() - start > 2 * 1024 * 1024 {
+                    let limit = if drop {
+                        crate::dnd::MAX_FRAME + 3
+                    } else {
+                        2 * 1024 * 1024
+                    };
+                    if self.buffer.len() - start > limit {
                         let trailing_escape = self.buffer.last() == Some(&0x1b);
-                        self.buffer.truncate(start + 2);
+                        self.buffer.truncate(start + if drop { 5 } else { 2 });
+                        if drop {
+                            // Retain an invalid OSC 72 header until its delimiter so
+                            // a truncated tail cannot be redispatched as another reply.
+                            self.buffer.push(0);
+                        }
                         if trailing_escape {
                             self.buffer.push(0x1b);
                         }
@@ -1376,40 +1414,141 @@ pub struct PasteOffer {
     pub started: Instant,
 }
 
-/// Routing identity only; payload validation and transfer state remain in
-/// `clipboard_packet` / `paste_offer_packet`. Borrowing avoids copying MIME data.
+/// Routing identity only; borrowing avoids copying MIME payloads.
 pub enum ClipboardReplyOrigin<'a> {
     /// Explicit transfer request ID.
     Request(&'a str),
-    /// Paste-offer password for a read without an explicit request ID.
-    Offer(&'a str),
+    /// A token-bound unsolicited offer. Only its opening OK may acquire an owner.
+    Offer {
+        /// Exact encoded paste-offer token.
+        password: &'a str,
+        /// Whether this packet opens an offer.
+        start: bool,
+    },
 }
 
-/// Read routing correlation only; does not validate payloads, grant consent or complete transfers.
-pub fn clipboard_reply_origin(packet: &[u8]) -> Option<ClipboardReplyOrigin<'_>> {
-    let packet = packet.strip_prefix(b"5522;")?;
-    let metadata = std::str::from_utf8(packet.split(|byte| *byte == b';').next()?).ok()?;
-    let mut id = None;
-    let mut password = None;
-    let mut read = false;
+#[derive(Default)]
+struct ClipboardFields<'a> {
+    kind: &'a str,
+    id: &'a str,
+    password: &'a str,
+    status: &'a str,
+    location: &'a str,
+    mime: &'a str,
+    payload: &'a [u8],
+}
+
+fn clipboard_fields(packet: &[u8]) -> Result<Option<ClipboardFields<'_>>> {
+    let Some(packet) = packet.strip_prefix(b"5522;") else {
+        return Ok(None);
+    };
+    let mut parts = packet.splitn(2, |b| *b == b';');
+    let metadata = std::str::from_utf8(parts.next().unwrap_or_default())?;
+    let mut fields = ClipboardFields::default();
     for (key, value) in metadata
         .split(':')
         .filter_map(|field| field.split_once('='))
     {
         match key {
-            "id" if !value.is_empty() => id = Some(value),
-            "pw" => password = Some(value),
-            "type" => read = value == "read",
+            "type" => fields.kind = value,
+            "id" => fields.id = value,
+            "pw" => fields.password = value,
+            "status" => fields.status = value,
+            "loc" => fields.location = value,
+            "mime" => fields.mime = value,
             _ => {}
         }
     }
-    if let Some(id) = id {
-        Some(ClipboardReplyOrigin::Request(id))
-    } else if read {
-        password.map(ClipboardReplyOrigin::Offer)
+    fields.payload = parts.next().unwrap_or_default();
+    Ok(Some(fields))
+}
+
+/// Read routing correlation only; does not validate payloads, grant consent or complete transfers.
+pub fn clipboard_reply_origin(packet: &[u8]) -> Option<ClipboardReplyOrigin<'_>> {
+    let fields = clipboard_fields(packet).ok()??;
+    if !fields.id.is_empty() {
+        Some(ClipboardReplyOrigin::Request(fields.id))
+    } else if fields.kind == "read" && !fields.password.is_empty() {
+        Some(ClipboardReplyOrigin::Offer {
+            password: fields.password,
+            start: fields.status == "OK",
+        })
     } else {
         None
     }
+}
+
+/// A correlated single-representation clipboard read response.
+pub enum ClipboardReadReply<'a> {
+    /// The terminal accepted the read.
+    Started,
+    /// A bounded encoded data packet.
+    Data(ClipboardReadData<'a>),
+    /// The terminal completed the read.
+    Done,
+    /// The terminal refused the read or reported an unknown status.
+    Rejected,
+}
+
+/// Borrowed MIME and data from one enhanced clipboard DATA packet.
+pub struct ClipboardReadData<'a> {
+    mime: &'a str,
+    payload: &'a [u8],
+}
+
+impl ClipboardReadData<'_> {
+    /// Decode the chunk into `bytes` if its MIME is `expected` and `limit`
+    /// permits the resulting total. The output is unmodified on rejection.
+    pub fn append(self, expected: &str, bytes: &mut Vec<u8>, limit: usize) -> Result<()> {
+        let mut mime = [0; 258];
+        let len = BASE64.decode_slice(self.mime, &mut mime)?;
+        anyhow::ensure!(
+            &mime[..len] == expected.as_bytes(),
+            "unexpected clipboard MIME"
+        );
+        const CHUNK_BYTES: usize = 4096;
+        let start = bytes.len();
+        let encoded_len = self.payload.len();
+        anyhow::ensure!(
+            encoded_len.is_multiple_of(4),
+            "invalid clipboard Base64 length"
+        );
+        let padding =
+            usize::from(self.payload.ends_with(b"=")) + usize::from(self.payload.ends_with(b"=="));
+        let len = encoded_len / 4 * 3 - padding;
+        anyhow::ensure!(
+            len <= CHUNK_BYTES && len <= limit.saturating_sub(start),
+            "clipboard data size limit"
+        );
+        if let Err(error) = BASE64.decode_vec(self.payload, bytes) {
+            bytes.truncate(start);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+/// Frame an explicit read reply for `id`; unrelated packets produce `None`.
+/// DATA encoding is checked by [`ClipboardReadData::append`], not by routing.
+pub fn clipboard_read_reply<'a>(
+    packet: &'a [u8],
+    id: &str,
+) -> Result<Option<ClipboardReadReply<'a>>> {
+    let Some(fields) = clipboard_fields(packet)? else {
+        return Ok(None);
+    };
+    if id.is_empty() || fields.id != id || fields.kind != "read" {
+        return Ok(None);
+    }
+    Ok(Some(match fields.status {
+        "OK" => ClipboardReadReply::Started,
+        "DATA" => ClipboardReadReply::Data(ClipboardReadData {
+            mime: fields.mime,
+            payload: fields.payload,
+        }),
+        "DONE" => ClipboardReadReply::Done,
+        _ => ClipboardReadReply::Rejected,
+    }))
 }
 
 /// Advance a correlated enhanced paste offer and return a pending consent on completion.
@@ -1418,47 +1557,38 @@ pub fn paste_offer_packet(
     offer: &mut Option<PasteOffer>,
     packet: &[u8],
 ) -> Result<Option<Consent>> {
-    let Some(packet) = packet.strip_prefix(b"5522;") else {
+    let Some(fields) = clipboard_fields(packet)? else {
         return Ok(None);
     };
-    let mut parts = packet.splitn(2, |b| *b == b';');
-    let meta = std::str::from_utf8(parts.next().unwrap_or_default())?;
-    let fields = meta
-        .split(':')
-        .filter_map(|field| field.split_once('='))
-        .collect::<HashMap<_, _>>();
-    if fields.get("type").copied() != Some("read")
-        || fields.get("id").is_some_and(|id| !id.is_empty())
-    {
+    if fields.kind != "read" || !fields.id.is_empty() || fields.password.is_empty() {
         return Ok(None);
     }
-    let Some(password) = fields.get("pw").copied() else {
-        return Ok(None);
-    };
-    if BASE64.decode(password)?.len() > 128 {
-        bail!("paste password size limit");
-    }
-    match fields.get("status").copied().unwrap_or("") {
+    let password = fields.password;
+    match fields.status {
         "OK" => {
             if offer.is_some() {
                 bail!("overlapping enhanced paste offer");
             }
+            anyhow::ensure!(
+                password.len() <= 172 && BASE64.decode(password)?.len() <= 128,
+                "paste password size limit"
+            );
             *offer = Some(PasteOffer {
                 password: password.into(),
                 mimes: Vec::new(),
-                primary: fields.get("loc").copied() == Some("primary"),
+                primary: fields.location == "primary",
                 started: Instant::now(),
             });
         }
         "DATA" => {
-            if let Some(offer) = offer.as_mut().filter(|o| o.password == password)
-                && fields.get("mime").copied() == Some("Lg==")
-            {
-                let data = BASE64.decode(parts.next().unwrap_or_default())?;
-                if data.len() > 4096 {
-                    bail!("paste targets size limit");
+            if let Some(offer) = offer.as_mut().filter(|o| o.password == password) {
+                let mut data = Vec::new();
+                ClipboardReadData {
+                    mime: fields.mime,
+                    payload: fields.payload,
                 }
-                for mime in std::str::from_utf8(&data)?.split_whitespace() {
+                .append(".", &mut data, 4096)?;
+                for mime in std::str::from_utf8(&data)?.split_ascii_whitespace() {
                     if mime.len() > 256
                         || offer.mimes.len() >= 16
                         || offer.mimes.iter().map(String::len).sum::<usize>() + mime.len() > 4096
@@ -1486,7 +1616,7 @@ pub fn paste_offer_packet(
                     } else {
                         ClipboardLocation::Standard
                     },
-                    name: "bkpr".into(),
+                    name: "Paste event".into(),
                     granted: false,
                     can_remember: false,
                     paste_offer_id: None,
@@ -1575,10 +1705,12 @@ pub fn begin_clipboard(
                     ..ClipboardResponse::denied()
                 }));
             }
-            let mut requested = mimes.clone();
-            if *list {
-                requested.push(".".into());
-            }
+            let requested = match (mimes.as_slice(), *list) {
+                ([], true) => Cow::Borrowed("."),
+                ([mime], false) => Cow::Borrowed(mime.as_str()),
+                (_, true) => Cow::Owned(format!("{} .", mimes.join(" "))),
+                (_, false) => Cow::Owned(mimes.join(" ")),
+            };
             write!(
                 out,
                 "\x1b]5522;type=read:id={}{}:name={}{};{}\x1b\\",
@@ -1594,7 +1726,7 @@ pub fn begin_clipboard(
                     .as_ref()
                     .map(|pw| format!(":pw={pw}"))
                     .unwrap_or_default(),
-                BASE64.encode(requested.join(" "))
+                BASE64.encode(requested.as_bytes())
             )?;
             out.flush()?;
             Ok(None)
@@ -1604,35 +1736,22 @@ pub fn begin_clipboard(
 /// Accumulate a matching enhanced clipboard response; unrelated packets leave state unchanged.
 /// Rejects invalid UTF-8/base64 and excessive response data or MIME counts.
 pub fn clipboard_packet(consent: &mut Consent, packet: &[u8]) -> Result<Option<ClipboardResponse>> {
-    let Some(packet) = packet.strip_prefix(b"5522;") else {
+    let Some(fields) = clipboard_fields(packet)? else {
         return Ok(None);
     };
-    let mut parts = packet.splitn(2, |b| *b == b';');
-    let metadata = std::str::from_utf8(parts.next().unwrap_or_default())?;
-    let fields = metadata
-        .split(':')
-        .filter_map(|field| field.split_once('='))
-        .collect::<HashMap<_, _>>();
-    if fields.get("type").copied()
-        != Some(
-            if matches!(&consent.request.operation, ClipboardOperation::Read { .. }) {
-                "read"
-            } else {
-                "write"
-            },
-        )
-    {
+    let kind = if matches!(&consent.request.operation, ClipboardOperation::Read { .. }) {
+        "read"
+    } else {
+        "write"
+    };
+    if fields.kind != kind || fields.id.is_empty() || fields.id != consent.id {
         return Ok(None);
     }
-    if fields.get("id").copied() != Some(consent.id.as_str()) {
-        return Ok(None);
-    }
-    match fields.get("status").copied().unwrap_or("") {
+    match fields.status {
         "OK" => Ok(None),
         "DATA" => {
-            let mime =
-                String::from_utf8(BASE64.decode(fields.get("mime").copied().unwrap_or(""))?)?;
-            let data = BASE64.decode(parts.next().unwrap_or_default())?;
+            let mime = String::from_utf8(BASE64.decode(fields.mime)?)?;
+            let data = BASE64.decode(fields.payload)?;
             if mime.len() > 256
                 || data.len() > 4096
                 || consent.contents.iter().map(|c| c.data.len()).sum::<usize>()
@@ -2347,6 +2466,7 @@ mod tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         });
         let mut out = Vec::new();
         for reply in [
@@ -2833,6 +2953,7 @@ mod material_cache_tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         });
 
         let cold = render(&mut renderer, &mut terminal, &first, None);
@@ -2903,6 +3024,7 @@ mod notification_host_tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 
@@ -3210,6 +3332,7 @@ mod prepared_png_tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 

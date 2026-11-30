@@ -185,6 +185,9 @@ Open a workspace by name to reach `#desk` or choose another channel with Tab.
 Type `@` and select an agent to address its current conversation. The mention
 picker shows wake scope when space permits. Enter sends; Shift-Enter adds a line
 on terminals that report it separately. Paste does not send.
+Choose **Attach** (Alt-a) to select a file from the client machine, including
+when chatting over SSH. A supported terminal can also paste files or a copied
+PNG into the draft. Review the staged items, then press Enter to send.
 Agent-to-agent threads are visible but read-only. Chat does not replace or stop
 the native panes.
 

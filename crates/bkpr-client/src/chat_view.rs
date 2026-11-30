@@ -146,6 +146,10 @@ pub(super) enum Hit {
     OpenChannels,
     History(Option<usize>),
     Composer,
+    Attach,
+    RemoveFile(usize),
+    CancelUpload,
+    RetryPost,
     Mention(usize),
     Latest,
     Create,
@@ -166,12 +170,8 @@ impl Paint {
     }
 }
 
-const CHANNEL_BUTTONS: [(Hit, &str); 4] = [
-    (Hit::Create, "\u{f0415} New channel"),
-    (Hit::Manage, "\u{f0493} Settings"),
-    (Hit::Members, "Members"),
-    (Hit::MemberBack, MEMBER_BACK),
-];
+const BUTTON_SLOTS: usize = 5 + MAX_ATTACHMENTS;
+const REMOVE_FILE: &str = "Remove";
 
 const MEMBER_BACK: &str = "Back";
 pub(super) fn assignment_label(entry: &ChannelRosterEntry) -> String {
@@ -184,18 +184,28 @@ pub(super) fn assignment_label(entry: &ChannelRosterEntry) -> String {
     )
 }
 
-fn is_channel_button(hit: Hit) -> bool {
-    matches!(
-        hit,
-        Hit::Create
-            | Hit::Manage
-            | Hit::Members
-            | Hit::MemberBack
-            | Hit::Invite
-            | Hit::Assign
-            | Hit::PickerBody
-            | Hit::PickerOption(_)
-    )
+impl Hit {
+    fn button(self) -> Option<(usize, &'static str)> {
+        match self {
+            Self::Create => Some((0, "\u{f0415} New channel")),
+            Self::Manage => Some((1, "\u{f0493} Settings")),
+            Self::Members => Some((2, "Members")),
+            Self::MemberBack => Some((3, MEMBER_BACK)),
+            Self::Attach => Some((4, "Attach")),
+            Self::CancelUpload => Some((4, "Cancel upload")),
+            Self::RetryPost => Some((4, "Retry post")),
+            Self::RemoveFile(index) => Some((5 + index, REMOVE_FILE)),
+            _ => None,
+        }
+    }
+}
+
+fn button_hit(hit: Hit) -> bool {
+    hit.button().is_some()
+        || matches!(
+            hit,
+            Hit::Invite | Hit::Assign | Hit::PickerBody | Hit::PickerOption(_)
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -280,7 +290,7 @@ pub(super) struct Paint {
     hits: Vec<(Rect, Hit)>,
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
-    painted_buttons: [Option<(ButtonState, bool)>; CHANNEL_BUTTONS.len()],
+    painted_buttons: [Option<(ButtonState, bool)>; BUTTON_SLOTS],
     picker_menu: Option<DropdownLayout>,
     picker_popup: UiSurface,
     picker_face: Option<(ButtonState, bool)>,
@@ -324,6 +334,7 @@ struct PaintKey {
 #[derive(Clone, Copy)]
 struct ComposerPaint {
     area: Rect,
+    input: Rect,
     rows: u16,
     max_rows: u16,
     focused: bool,
@@ -369,7 +380,7 @@ impl Default for Paint {
             hits: Vec::new(),
             button_pointer: None,
             button_press: None,
-            painted_buttons: [None; CHANNEL_BUTTONS.len()],
+            painted_buttons: [None; BUTTON_SLOTS],
             picker_menu: None,
             picker_popup: UiSurface::new(initial),
             picker_face: None,
@@ -404,7 +415,7 @@ impl Default for Paint {
 impl Paint {
     fn button_at(&self, (x, y): (u16, u16)) -> Option<(Rect, Hit)> {
         self.hits.iter().rev().find_map(|&(rect, hit)| {
-            (is_channel_button(hit) && rect.contains(x, y)).then_some((rect, hit))
+            (button_hit(hit) && rect.contains(x, y)).then_some((rect, hit))
         })
     }
 
@@ -418,6 +429,7 @@ impl Paint {
         self.completion_capacity = 0;
         self.member_page_rows = 0;
         self.mention_visible = false;
+        self.composer = None;
         self.picker_menu = None;
         self.clear_selection();
         self.key = None;
@@ -481,6 +493,13 @@ impl Paint {
         self.composer_width
     }
 
+    /// Whether the painted composer has space to inspect staged file rows.
+    pub(super) fn file_rows_visible(&self) -> bool {
+        self.composer.is_some_and(|composer| {
+            composer.area.width != 0 && composer.area.height > composer.input.height
+        })
+    }
+
     pub(super) fn completion_capacity(&self) -> usize {
         self.completion_capacity
     }
@@ -524,7 +543,7 @@ impl Paint {
         self.ranges.clear();
         self.rendered.clear();
         self.hits.clear();
-        self.painted_buttons = [None; CHANNEL_BUTTONS.len()];
+        self.painted_buttons.fill(None);
         self.picker_menu = None;
         self.picker_face = None;
         self.picker_feedback = None;
@@ -721,6 +740,19 @@ impl HistoryRow {
 }
 
 impl Chat {
+    /// Absolute bounds of the painted composer, with chat overlays excluded.
+    pub(in crate::app) fn composer_drop_rect(&self) -> Option<Rect> {
+        if !self.can_target_draft(false) {
+            return None;
+        }
+        let area = self.paint.composer?.area;
+        (area.width != 0).then_some(Rect {
+            x: self.paint.outer.x + area.x,
+            y: self.paint.outer.y + area.y,
+            ..area
+        })
+    }
+
     pub(in crate::app) fn captured_divider(&self) -> Option<Rect> {
         let axis = self.divider_drag?;
         self.paint.hits.iter().find_map(|&(rect, hit)| {
@@ -796,7 +828,7 @@ impl Chat {
         let hovered = pointer.and_then(|(x, y)| {
             let outer = self.paint.outer;
             if outer.contains(x, y)
-                && self.editor.is_none()
+                && !self.editor_open()
                 && let Some(Hit::Channel(index)) = self.paint.hit(x - outer.x, y - outer.y)
             {
                 self.ids.get(index)
@@ -815,6 +847,14 @@ impl Chat {
         self.paint.button_pointer = point
             .filter(|&(x, y)| outer.contains(x, y))
             .map(|(x, y)| (x - outer.x, y - outer.y));
+    }
+
+    /// Retire old index-based hits before a removal shifts file rows.
+    pub(super) fn invalidate_file_buttons(&mut self) {
+        self.paint
+            .hits
+            .retain(|(_, hit)| !matches!(hit, Hit::RemoveFile(_)));
+        self.cancel_button_press();
     }
 
     pub(in crate::app) fn press_button(&mut self) -> bool {
@@ -852,7 +892,19 @@ impl Chat {
             if let Hit::PickerOption(index) = hit {
                 return self.choose_picker(index, read_only);
             }
-            self.activate_button(hit, read_only);
+            use crate::keyguide::ChatAction;
+            match hit {
+                Hit::Attach => self.start_attach(read_only),
+                Hit::RemoveFile(index) => self.remove_draft_file(index, read_only),
+                Hit::CancelUpload if self.supports(ChatAction::CancelUpload, read_only) => {
+                    self.cancel_composer_upload();
+                }
+                Hit::RetryPost if self.supports(ChatAction::Retry, read_only) => {
+                    self.redraw();
+                    return self.send(true);
+                }
+                _ => self.activate_button(hit, read_only),
+            }
         }
         super::Effect::None
     }
@@ -874,9 +926,8 @@ impl Chat {
         effects.size = paint.surface.frame.size;
         effects.images.clear();
         effects.placements.clear();
-        for (index, (hit, label)) in CHANNEL_BUTTONS.into_iter().enumerate() {
-            let Some(&(rect, _)) = paint.hits.iter().find(|(_, candidate)| *candidate == hit)
-            else {
+        for &(rect, hit) in &paint.hits {
+            let Some((index, label)) = hit.button() else {
                 continue;
             };
             let state = ButtonState::at(
@@ -1213,8 +1264,8 @@ impl Chat {
                 let text = ComposerText::new(draft, self.paint.composer_width);
                 if text.rows(composer.max_rows) == composer.rows {
                     let paint = &mut self.paint;
-                    clear(&mut paint.surface.frame, composer.area);
-                    paint.fill_card(theme, composer.area, backgrounds[1]);
+                    clear(&mut paint.surface.frame, composer.input);
+                    paint.fill_card(theme, composer.input, backgrounds[1]);
                     paint_composer(paint, theme, backgrounds[1], composer, draft, &text);
                     paint.composer_dirty = false;
                     return;
@@ -1320,6 +1371,17 @@ impl Chat {
         let assignment_pending = self.assignment_pending();
         let invite_available = self.can_picker(Picker::Invite, read_only);
         let assign_available = self.can_picker(Picker::Assign, read_only);
+        use crate::keyguide::ChatAction;
+        let remove_files = self.can_target_draft(read_only);
+        let primary = if self.supports(ChatAction::CancelUpload, read_only) {
+            Some(Hit::CancelUpload)
+        } else if self.supports(ChatAction::Retry, read_only) {
+            Some(Hit::RetryPost)
+        } else if self.supports(ChatAction::Attach, read_only) {
+            Some(Hit::Attach)
+        } else {
+            None
+        };
         let paint = &mut self.paint;
         if let Some(active) = &mut self.active {
             active.history.visible_through = 0;
@@ -1624,14 +1686,29 @@ impl Chat {
             .saturating_sub(history.paused_at.unwrap_or_else(|| history.latest()));
         let status = if let Some(send) = self.sends.get(&active.id) {
             let (role, label) = match send {
-                Send::Pending { .. } => (Role::Info, "Sending…"),
-                Send::SettingRole => (Role::Info, "Updating Coordinator…"),
+                Send::Pending { .. } => (Role::Info, Cow::Borrowed("Sending…")),
+                Send::Uploading(upload) => {
+                    if upload.is_posting() {
+                        (Role::Info, Cow::Borrowed("Sending…"))
+                    } else if upload.cancel_requested() {
+                        (Role::Info, Cow::Borrowed("Canceling upload…"))
+                    } else {
+                        let (done, total) = upload.progress();
+                        (
+                            Role::Info,
+                            Cow::Owned(format!("Uploading files · {done}/{total} B")),
+                        )
+                    }
+                }
+                Send::SettingRole => (Role::Info, Cow::Borrowed("Updating Coordinator…")),
                 Send::Unknown(_) => (
                     Role::Error,
-                    "Send outcome unknown · Ctrl-r retries the same post",
+                    Cow::Borrowed("Send outcome unknown · Ctrl-r retries the same post"),
                 ),
             };
-            Some((role, Cow::Borrowed(label), None))
+            Some((role, label, None))
+        } else if draft.is_some_and(|draft| draft.staging) {
+            Some((Role::Info, Cow::Borrowed("Preparing attachments…"), None))
         } else if let Some(error) =
             draft.and_then(|draft| draft.error.as_deref().or(draft.input.error()))
         {
@@ -1677,19 +1754,27 @@ impl Chat {
             narrow_channels_button(thread_columns, 34)
         };
         let history_indent = if has_composer { 0 } else { button_width };
-        let max_composer_rows = if has_composer {
-            paint.composer_width = composer_columns
-                .saturating_sub(button_width + composer_padding + 3)
-                .max(1);
-            4.min(size.rows - 1 - status_rows - 2 * inset - history_inset)
+        let available_width = composer_columns.saturating_sub(button_width + composer_padding);
+        let primary = primary.and_then(|hit| {
+            let width = Button::new(hit.button()?.1).width();
+            (available_width >= width + 5).then_some((hit, width))
+        });
+        let control_width = primary.map_or(0, |(_, width)| width + 1);
+        let available_rows = if has_composer {
+            size.rows - 1 - status_rows - 2 * inset - history_inset
         } else {
             0
         };
+        let file_count = draft.map_or(0, |draft| draft.files.len());
+        let file_rows = (file_count as u16).min(available_rows.saturating_sub(1));
+        let max_composer_rows = 4.min(available_rows - file_rows);
+        paint.composer_width = available_width.saturating_sub(control_width + 3).max(1);
         let composer_text = composer_text.unwrap_or_else(|| {
             ComposerText::new(draft.filter(|_| has_composer), paint.composer_width)
         });
         let composer_rows = composer_text.rows(max_composer_rows);
-        let composer_at = size.rows - composer_rows - 2 * inset;
+        let composer_height = composer_rows + file_rows;
+        let composer_at = size.rows - composer_height - 2 * inset;
         let (thread_outer, composer_outer) = if inset != 0 {
             let (thread, _, composer) = crate::tiling::partition_at(
                 thread_column,
@@ -1706,7 +1791,7 @@ impl Chat {
                 },
                 Rect {
                     y: composer_at,
-                    height: composer_rows,
+                    height: composer_height,
                     ..thread_column
                 },
             )
@@ -1916,11 +2001,17 @@ impl Chat {
                 paint.fill_card(theme, outer, composer_background);
                 outer
             };
+            let area = Rect {
+                x: body.x + button_width + composer_padding,
+                width: body.width - button_width - composer_padding,
+                ..body
+            };
             let composer = ComposerPaint {
-                area: Rect {
-                    x: body.x + button_width + composer_padding,
-                    width: body.width - button_width - composer_padding,
-                    ..body
+                area,
+                input: Rect {
+                    width: area.width - control_width,
+                    height: composer_rows,
+                    ..area
                 },
                 rows: composer_rows,
                 max_rows: max_composer_rows,
@@ -1936,6 +2027,54 @@ impl Chat {
                     button,
                     Some(composer_background),
                 );
+            }
+            if let Some((hit, width)) = primary {
+                paint.target(row(area.x + area.width - width, area.y, width), hit);
+            }
+            if let Some(draft) = draft.filter(|_| file_rows > 0) {
+                let rows = usize::from(file_rows);
+                let first = first_file_row(file_count, rows, self.file_cursor);
+                let button_width = Button::new(REMOVE_FILE).width();
+                for (i, file) in draft.files.iter().skip(first).take(rows).enumerate() {
+                    let index = first + i;
+                    let bounds = row(area.x, area.y + composer_rows + i as u16, area.width);
+                    let label_area = if remove_files && bounds.width >= button_width + 5 {
+                        let width = bounds.width - button_width;
+                        paint.target(
+                            row(bounds.x + width, bounds.y, button_width),
+                            Hit::RemoveFile(index),
+                        );
+                        Rect {
+                            width: width - 1,
+                            ..bounds
+                        }
+                    } else {
+                        bounds
+                    };
+                    let meta = format!("{}/{} · {} B", index + 1, file_count, file.size());
+                    let meta_width = text_width(&meta) as u16;
+                    let selected = self.file_cursor == Some(index);
+                    let mut name_area = label_area;
+                    if label_area.width >= meta_width + 5 {
+                        name_area.width -= meta_width + 1;
+                        paint.card_line(
+                            theme,
+                            row(label_area.x + name_area.width + 1, label_area.y, meta_width),
+                            &meta,
+                            Role::Muted,
+                            selected,
+                            composer_background,
+                        );
+                    }
+                    paint.card_line(
+                        theme,
+                        name_area,
+                        &safe_text(file.name()),
+                        Role::Info,
+                        selected,
+                        composer_background,
+                    );
+                }
             }
             paint_composer(
                 paint,
@@ -2079,6 +2218,12 @@ fn paint_members(
     }
 }
 
+fn first_file_row(count: usize, rows: usize, selected: Option<usize>) -> usize {
+    selected
+        .map_or(0, |index| index.saturating_add(1).saturating_sub(rows))
+        .min(count.saturating_sub(rows))
+}
+
 fn paint_composer(
     paint: &mut Paint,
     theme: &Theme,
@@ -2092,7 +2237,7 @@ fn paint_composer(
         y: top,
         width: columns,
         ..
-    } = composer.area;
+    } = composer.input;
     let caret = draft_text.caret;
     let visible_from = caret.saturating_sub(usize::from(composer.rows - 1));
     let prompt = if draft.is_some_and(|draft| draft.reply_to.is_some()) {
@@ -2597,7 +2742,7 @@ mod tests {
     use super::*;
     use crate::app::{
         App,
-        chat::{Completion, Effect},
+        chat::{Completion, Effect, Job},
         tests::{attach_fixture, fixture, key, size},
     };
     use bkpr_tui_framework::{
@@ -2645,6 +2790,130 @@ mod tests {
             true,
             BACKGROUNDS,
         );
+    }
+
+    fn alt_key(name: &str) -> bkpr_protocol::KeyEvent {
+        bkpr_protocol::KeyEvent {
+            modifiers: 4,
+            ..key(name)
+        }
+    }
+
+    #[test]
+    fn attaching_requires_an_explicit_literal_path_confirmation() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let literal = "  ~/new dir/$HOME\\photo.png  ";
+        chat.paste(literal, false);
+        assert_eq!(chat.current_draft().unwrap().input.value, literal);
+        assert_eq!(chat.active_file_count(), 0);
+
+        let attach = alt_key("KeyA");
+        chat.key(&attach, true);
+        assert!(!chat.editor_open());
+        chat.key(&attach, false);
+        assert_eq!(chat.context(), crate::keyguide::Context::LocalPath);
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
+        chat.paste(literal, false);
+        let Effect::Submit(_, Job::SelectDraftFile(path)) = chat.key(&key("Enter"), false) else {
+            panic!("an explicit confirmation must request local file selection");
+        };
+        assert_eq!(path.as_os_str().as_encoded_bytes(), literal.as_bytes());
+        assert!(!chat.editor_open());
+        assert_eq!(chat.current_draft().unwrap().input.value, literal);
+    }
+
+    fn file_rows(chat: &mut Chat, names: &[&str]) {
+        let files = names
+            .iter()
+            .map(|name| {
+                let mut spool = crate::app::composer_files::Spool::new().unwrap();
+                spool.write_chunk(b"draft sample").unwrap();
+                spool.finish((*name).into(), "text/plain".into()).unwrap()
+            })
+            .collect();
+        let target = chat.draft_target(false).unwrap();
+        chat.stage_files(&target, files).unwrap();
+    }
+
+    #[test]
+    fn attachment_selection_scrolls_into_view_and_a_removed_row_retires_its_press() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        file_rows(&mut chat, &["one", "two", "three", "four"]);
+        let compact = Size { rows: 5, ..size() };
+        let theme = Theme::default();
+        paint_thread(&mut chat, compact, &theme);
+        assert!(!chat.paint.has_hit(Hit::RemoveFile(3)));
+        let previous = alt_key("ArrowUp");
+        chat.key(&previous, false);
+        paint_thread(&mut chat, compact, &theme);
+        assert!(chat.paint.has_hit(Hit::RemoveFile(3)));
+        chat.key(&previous, false);
+        paint_thread(&mut chat, compact, &theme);
+        let rect = chat
+            .paint
+            .hits
+            .iter()
+            .find_map(|&(rect, hit)| (hit == Hit::RemoveFile(2)).then_some(rect))
+            .expect("selected file must have a remove control");
+        assert!(chat.composer_drop_rect().unwrap().contains(rect.x, rect.y));
+        chat.update_button_pointer(Some((rect.x, rect.y)));
+        assert!(chat.press_button());
+
+        let remove = alt_key("Delete");
+        chat.key(&remove, true);
+        assert_eq!(chat.active_file_count(), 4);
+        chat.key(&remove, false);
+        chat.release_button(false);
+        let kept = &chat.current_draft().unwrap().files;
+        assert!(
+            kept.iter()
+                .map(|file| file.name())
+                .eq(["one", "two", "four"])
+        );
+    }
+
+    #[test]
+    fn cancel_upload_is_available_only_while_a_transfer_can_be_canceled() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        file_rows(&mut chat, &["one", "two"]);
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::Submit(..)));
+        let theme = Theme::default();
+        paint_thread(&mut chat, size(), &theme);
+        assert!(chat.paint.has_hit(Hit::CancelUpload));
+        assert!(!chat.paint.has_hit(Hit::RemoveFile(0)));
+        assert!(chat.composer_drop_rect().is_none());
+
+        chat.key(&alt_key("KeyX"), false);
+        paint_thread(&mut chat, size(), &theme);
+        assert!(!chat.paint.has_hit(Hit::CancelUpload));
+        assert_eq!(chat.active_file_count(), 2);
+    }
+
+    #[test]
+    fn retry_post_button_reuses_the_exact_unknown_request() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.paste("retry me", false);
+        let channel = chat.active.as_ref().unwrap().id.clone();
+        let request = chat.current_draft().unwrap().post(channel.clone()).unwrap();
+        chat.sends.insert(channel, Send::Unknown(request.clone()));
+        let theme = Theme::default();
+        paint_thread(&mut chat, size(), &theme);
+        let button = chat
+            .paint
+            .hits
+            .iter()
+            .find_map(|&(rect, hit)| (hit == Hit::RetryPost).then_some(rect))
+            .expect("unknown outcome offers a retry of the original post");
+        chat.update_button_pointer(Some((button.x, button.y)));
+        assert!(chat.press_button());
+        let Effect::Submit(_, Job::Request(retried)) = chat.release_button(false) else {
+            panic!("retry must dispatch the original request");
+        };
+        assert_eq!(retried, request);
     }
 
     fn agent(name: &str) -> ChannelRosterEntry {

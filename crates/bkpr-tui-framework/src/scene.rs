@@ -443,6 +443,7 @@ impl TerminalGuard {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         };
         let mut out = std::io::stdout();
         write!(
@@ -453,6 +454,7 @@ impl TerminalGuard {
         out.write_all(&ColorProbe::query())?;
         guard.notification_probe.begin(&mut out, Instant::now())?;
         out.flush()?;
+        guard.drop_device.probe(&mut out)?;
         Ok(guard)
     }
 }
@@ -2211,6 +2213,7 @@ mod scene_tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 

@@ -12,6 +12,13 @@ use std::sync::Arc;
 mod view;
 use view::{Hit, Paint};
 
+#[path = "path_form.rs"]
+pub(super) mod path_form;
+#[path = "chat_upload.rs"]
+mod upload;
+pub(super) use upload::DraftTarget;
+use upload::{UploadFlight, UploadJob};
+
 const PAGE: u16 = 32;
 const HISTORY_ROWS: usize = 160;
 const HISTORY_BYTES: usize = 1024 * 1024;
@@ -180,7 +187,20 @@ struct Editor {
     form: chat_controls::Editor,
 }
 
+enum PathTarget {
+    Select(DraftTarget),
+}
+
+impl PathTarget {
+    fn editable(&self, read_only: bool) -> bool {
+        match self {
+            Self::Select(_) => !read_only,
+        }
+    }
+}
+
 enum Send {
+    Uploading(UploadFlight),
     Pending {
         request: ChannelRequest,
         retry: bool,
@@ -211,6 +231,8 @@ pub(super) enum JobKind {
     AssignRole(String),
     EditorRead(u64),
     EditorWrite(u64),
+    /// Validate an explicitly selected client-side source for its original draft.
+    SelectDraftFile(DraftTarget),
     Image {
         channel: ChannelId,
         attachment: AttachmentId,
@@ -218,15 +240,20 @@ pub(super) enum JobKind {
 }
 
 pub(super) enum Job {
+    Upload(UploadJob),
     Request(ChannelRequest),
     Role(RoleRequest),
     Image(ChannelId, AttachmentId),
+    /// Select a literal local path without a backend request.
+    SelectDraftFile(std::path::PathBuf),
 }
 
 pub(super) enum Completion {
     Response(ChannelResponse),
     Role(RoleResponse),
     Image(chat_images::Loaded),
+    /// Result of validating an explicitly entered local path.
+    DraftFile(super::composer_files::DraftFile),
     History {
         entries: Vec<view::Entry>,
         older: bool,
@@ -234,33 +261,36 @@ pub(super) enum Completion {
 }
 
 impl Job {
-    pub(super) fn run(self, endpoint: &transport::Endpoint) -> Result<Completion> {
-        match self {
-            Self::Request(request) => {
-                let Payload::Channels(response) =
-                    endpoint.checked_payload(Operation::Channels { request })?
-                else {
-                    bail!("endpoint returned a non-channel response");
-                };
-                Ok(match response {
-                    ChannelResponse::History {
-                        messages,
-                        next_before,
-                        ..
-                    } => Completion::History {
-                        entries: messages.into_iter().map(view::Entry::new).collect(),
-                        older: next_before.is_some(),
-                    },
-                    response => Completion::Response(response),
-                })
-            }
+    pub(super) fn run(self, endpoint: &transport::Endpoint, wake: impl Fn()) -> Result<Completion> {
+        let request = match self {
+            Self::Upload(job) => job.prepare_post(endpoint, wake)?,
+            Self::Request(request) => request,
             Self::Role(request) => {
-                super::roles_ui::request(endpoint, request).map(Completion::Role)
+                return super::roles_ui::request(endpoint, request).map(Completion::Role);
             }
             Self::Image(channel, attachment) => {
-                chat_images::load(endpoint, channel, attachment).map(Completion::Image)
+                return chat_images::load(endpoint, channel, attachment).map(Completion::Image);
             }
-        }
+            Self::SelectDraftFile(path) => {
+                return super::composer_files::DraftFile::select(&path).map(Completion::DraftFile);
+            }
+        };
+        let Payload::Channels(response) =
+            endpoint.checked_payload(Operation::Channels { request })?
+        else {
+            bail!("endpoint returned a non-channel response");
+        };
+        Ok(match response {
+            ChannelResponse::History {
+                messages,
+                next_before,
+                ..
+            } => Completion::History {
+                entries: messages.into_iter().map(view::Entry::new).collect(),
+                older: next_before.is_some(),
+            },
+            response => Completion::Response(response),
+        })
     }
 }
 // Input dispatch is stack-only; a submitted request is moved directly into its worker.
@@ -300,6 +330,8 @@ pub(super) struct Chat {
     epoch: u64,
     next: u64,
     editor: Option<Editor>,
+    path_prompt: Option<(PathTarget, path_form::PathForm)>,
+    file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
@@ -318,7 +350,7 @@ impl Chat {
     }
 
     pub(super) fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.channel_chooser
+        self.editor_open() || self.channel_chooser
     }
 
     pub(super) fn is_attending(&self) -> bool {
@@ -373,6 +405,8 @@ impl Chat {
         self.channel_chooser = false;
         self.members_scroll = None;
         self.editor = None;
+        self.path_prompt = None;
+        self.file_cursor = None;
         self.images_wanted.clear();
         self.mark = None;
         self.notice = None;
@@ -634,6 +668,8 @@ impl Chat {
         self.rail_members_scroll = 0;
         self.members_scroll = None;
         self.editor = None;
+        self.path_prompt = None;
+        self.file_cursor = None;
         self.notice = None;
         self.images_wanted.clear();
         self.mark = None;
@@ -794,7 +830,11 @@ impl Chat {
     }
 
     pub(super) fn paste(&mut self, text: &str, read_only: bool) {
-        if let Some(editor) = &mut self.editor {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            if target.editable(read_only) {
+                prompt.paste(text);
+            }
+        } else if let Some(editor) = &mut self.editor {
             if !read_only {
                 editor.form.paste(text);
             }
@@ -810,10 +850,13 @@ impl Chat {
     }
 
     pub(super) fn editor_open(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.path_prompt.is_some()
     }
 
     pub(super) fn editor_height(&self, width: u16, read_only: bool) -> Option<u16> {
+        if self.path_prompt.is_some() {
+            return Some(path_form::PathForm::HEIGHT);
+        }
         Some(
             self.editor
                 .as_ref()?
@@ -823,7 +866,9 @@ impl Chat {
     }
 
     pub(super) fn close_editor(&mut self) {
-        if self.editor.take().is_some() {
+        if self.editor_open() {
+            self.editor = None;
+            self.path_prompt = None;
             self.redraw();
         }
     }
@@ -831,6 +876,9 @@ impl Chat {
     pub(super) fn cancel_editor_press(&mut self) {
         if let Some(editor) = &mut self.editor {
             editor.form.cancel_press();
+        }
+        if let Some((_, prompt)) = &mut self.path_prompt {
+            prompt.cancel_press();
         }
     }
 
@@ -841,6 +889,16 @@ impl Chat {
         read_only: bool,
         graphics: &crate::chrome_graphics::ChromeGraphics,
     ) -> Option<bkpr_tui_framework::Rect> {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            prompt.paint(
+                surfaces.surface,
+                surfaces.effects,
+                theme,
+                graphics,
+                target.editable(read_only),
+            );
+            return None;
+        }
         self.editor
             .as_mut()?
             .form
@@ -854,6 +912,10 @@ impl Chat {
         button: bkpr_protocol::MouseButton,
         read_only: bool,
     ) -> Effect {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            let action = prompt.mouse(mouse, action, button, target.editable(read_only));
+            return self.path_action(action, read_only);
+        }
         let Some(editor) = &mut self.editor else {
             return Effect::None;
         };
@@ -862,7 +924,7 @@ impl Chat {
     }
 
     fn activate_button(&mut self, hit: Hit, read_only: bool) {
-        if self.editor.is_some() {
+        if self.editor_open() {
             return;
         }
         match hit {
@@ -875,6 +937,88 @@ impl Chat {
             Hit::Assign => self.toggle_picker(Picker::Assign, read_only),
             Hit::Invite => self.toggle_picker(Picker::Invite, read_only),
             _ => {}
+        }
+    }
+
+    fn current_draft(&self) -> Option<&Draft> {
+        self.drafts.get(&self.active.as_ref()?.id)
+    }
+
+    fn active_file_count(&self) -> usize {
+        self.current_draft().map_or(0, |draft| draft.files.len())
+    }
+
+    fn move_file_cursor(&mut self, delta: isize) {
+        if let Some(last) = self.active_file_count().checked_sub(1) {
+            let next = Some(self.file_cursor.map_or_else(
+                || if delta < 0 { last } else { 0 },
+                |index| index.saturating_add_signed(delta).min(last),
+            ));
+            if next != self.file_cursor {
+                self.file_cursor = next;
+                self.cancel_button_press();
+                self.redraw();
+            }
+        }
+    }
+
+    fn remove_draft_file(&mut self, index: usize, read_only: bool) {
+        if !self.can_target_draft(read_only) {
+            return;
+        }
+        if let Some(draft) = self.draft()
+            && index < draft.files.len()
+        {
+            draft.files.remove(index);
+            draft.error = None;
+            self.file_cursor = draft.files.len().checked_sub(1).map(|last| index.min(last));
+            self.invalidate_file_buttons();
+            self.redraw();
+        }
+    }
+
+    fn cancel_composer_upload(&mut self) {
+        if self.cancel_upload() {
+            self.redraw();
+        }
+    }
+
+    fn start_attach(&mut self, read_only: bool) {
+        if self.supports(ChatAction::Attach, read_only)
+            && let Some(target) = self.draft_target(read_only)
+        {
+            self.cancel_button_press();
+            self.path_prompt = Some((
+                PathTarget::Select(target),
+                path_form::PathForm::new("Attach local file", "Select file", String::new()),
+            ));
+            self.redraw();
+        }
+    }
+
+    fn path_action(&mut self, action: path_form::Action, read_only: bool) -> Effect {
+        match action {
+            path_form::Action::None => Effect::None,
+            path_form::Action::Close => {
+                self.close_editor();
+                Effect::None
+            }
+            path_form::Action::Submit(path) => {
+                let Some((target, _)) = self.path_prompt.take() else {
+                    return Effect::None;
+                };
+                self.redraw();
+                match target {
+                    PathTarget::Select(target) => {
+                        if !self.is_current_draft_target(&target, read_only)
+                            || !self.begin_stage(&target)
+                        {
+                            return Effect::None;
+                        }
+                        Effect::Submit(JobKind::SelectDraftFile(target), Job::SelectDraftFile(path))
+                    }
+                }
+            }
         }
     }
 
@@ -912,7 +1056,9 @@ impl Chat {
     }
 
     pub(super) fn context(&self) -> Context {
-        if self.editor.is_some() {
+        if self.path_prompt.is_some() {
+            Context::LocalPath
+        } else if self.editor.is_some() {
             Context::ChatControls
         } else if self.members_scroll.is_some() {
             Context::ChatMembers
@@ -940,10 +1086,36 @@ impl Chat {
                         .is_some_and(|channel| Self::can_show_members(channel, self.roles_enabled))
             }
             ChatAction::MarkRead => !read_only && self.active.is_some(),
-            ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
-            ChatAction::Send | ChatAction::Newline | ChatAction::Edit(_) => {
-                self.writable(read_only) && send.is_none()
+            ChatAction::Attach => {
+                self.can_target_draft(read_only)
+                    && self
+                        .current_draft()
+                        .is_none_or(|draft| !draft.staging && draft.files.len() < MAX_ATTACHMENTS)
             }
+            ChatAction::MoveFile(_) | ChatAction::RemoveFile => {
+                self.can_target_draft(read_only)
+                    && self.paint.file_rows_visible()
+                    && match action {
+                        ChatAction::RemoveFile => self
+                            .file_cursor
+                            .is_some_and(|index| index < self.active_file_count()),
+                        _ => self.active_file_count() != 0,
+                    }
+            }
+            ChatAction::CancelUpload => {
+                !read_only && self.is_attending() && !self.picker_open() && self.can_cancel_upload()
+            }
+            ChatAction::ConfirmPath => self
+                .path_prompt
+                .as_ref()
+                .is_some_and(|(target, form)| form.can_submit(target.editable(read_only))),
+            ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
+            ChatAction::Send => {
+                self.writable(read_only)
+                    && send.is_none()
+                    && self.current_draft().is_none_or(|draft| !draft.staging)
+            }
+            ChatAction::Newline | ChatAction::Edit(_) => self.writable(read_only) && send.is_none(),
             ChatAction::Choose if !self.channel_chooser && self.completing() => {
                 self.active.as_ref().is_some_and(|active| {
                     self.drafts.get(&active.id).is_some_and(|draft| {
@@ -988,7 +1160,7 @@ impl Chat {
     fn can_picker(&self, picker: Picker, read_only: bool) -> bool {
         !read_only
             && self.roles_enabled == Some(true)
-            && self.editor.is_none()
+            && !self.editor_open()
             && !self.channel_chooser
             && self.catalog_ready
             && self.catalog_error.is_none()
@@ -1112,6 +1284,10 @@ impl Chat {
     }
 
     pub(super) fn key(&mut self, event: &KeyEvent, read_only: bool) -> Effect {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            let action = prompt.key(event, target.editable(read_only));
+            return self.path_action(action, read_only);
+        }
         if self.picker_open() {
             match keyguide::lookup(Context::ChatDropdown, event) {
                 Some(Action::Chat(ChatAction::Choose)) => {
@@ -1180,6 +1356,16 @@ impl Chat {
             Some(Action::Chat(ChatAction::MarkRead)) => {
                 self.redraw();
                 self.explicit_read();
+            }
+            Some(Action::Chat(ChatAction::Attach)) => self.start_attach(read_only),
+            Some(Action::Chat(ChatAction::MoveFile(delta))) => self.move_file_cursor(delta.into()),
+            Some(Action::Chat(ChatAction::RemoveFile)) => {
+                if let Some(index) = self.file_cursor {
+                    self.remove_draft_file(index, read_only);
+                }
+            }
+            Some(Action::Chat(ChatAction::CancelUpload)) => {
+                self.cancel_composer_upload();
             }
             Some(Action::Chat(action @ (ChatAction::Retry | ChatAction::Send))) => {
                 self.redraw();
@@ -1296,10 +1482,7 @@ impl Chat {
     }
 
     pub(super) fn slash_completing(&self) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|active| self.drafts.get(&active.id))
-            .is_some_and(Draft::slash_completing)
+        !self.editor_open() && self.current_draft().is_some_and(Draft::slash_completing)
     }
 
     fn composer_key(&mut self, event: &KeyEvent) {
@@ -1331,6 +1514,10 @@ impl Chat {
             None if retry => return Effect::None,
             None => {
                 let draft = self.drafts.entry(id.clone()).or_default();
+                if draft.staging {
+                    draft.error = Some("Wait for the attachment selection before sending".into());
+                    return Effect::None;
+                }
                 if let Some(target) = draft.role_target() {
                     let target = target.and_then(|target| match self.roles_enabled {
                         Some(true) => Ok(target.cloned()),
@@ -1364,6 +1551,11 @@ impl Chat {
                 }
             }
         };
+        if !retry && let Some(draft) = self.drafts.get(&id).filter(|d| !d.files.is_empty()) {
+            let (flight, job) = UploadFlight::start(id.clone(), &draft.files, request);
+            self.sends.insert(id.clone(), Send::Uploading(flight));
+            return Effect::Submit(JobKind::Send(id), Job::Upload(job));
+        }
         self.sends.insert(
             id.clone(),
             Send::Pending {
@@ -1706,6 +1898,21 @@ impl Chat {
         admitted: bool,
     ) -> Option<(String, anyhow::Error)> {
         let kind = self.pending.remove(key)?;
+        if let JobKind::SelectDraftFile(target) = kind {
+            self.end_stage(&target);
+            let failed = match result {
+                Ok(Completion::DraftFile(file)) => self
+                    .stage_files(&target, vec![file])
+                    .err()
+                    .map(str::to_owned),
+                Err(error) => Some(format!("Couldn't select file: {}", error_text(&error))),
+                Ok(_) => Some("Couldn't select file: unexpected worker response".into()),
+            };
+            if let Some(error) = failed {
+                self.draft_failure(&target, error);
+            }
+            return None;
+        }
         if let JobKind::History { epoch, load } = kind {
             if epoch == self.epoch
                 && let Some(active) = &mut self.active
@@ -1885,8 +2092,24 @@ impl Chat {
                 }
             },
             JobKind::Send(channel) => {
-                let Some(Send::Pending { request, retry }) = self.sends.remove(&channel) else {
-                    return None;
+                let (request, retry) = match self.sends.remove(&channel)? {
+                    Send::Pending { request, retry } => (request, retry),
+                    Send::Uploading(flight) => match flight.take_post() {
+                        Some(request) => (request, false),
+                        None => {
+                            let error = result
+                                .err()
+                                .unwrap_or_else(|| anyhow::anyhow!("missing upload result"));
+                            if let Some(draft) = self.drafts.get_mut(&channel) {
+                                draft.error = Some(format!(
+                                    "No post sent: {} · Enter to try again",
+                                    safe_text(&format!("{error:#}"))
+                                ));
+                            }
+                            return Some(("Attachment upload did not finish.".into(), error));
+                        }
+                    },
+                    _ => return None,
                 };
                 match result {
                     Ok(ChannelResponse::Posted {
@@ -1895,6 +2118,13 @@ impl Chat {
                         ..
                     }) if channel_id.as_ref().is_none_or(|id| id == &channel) => {
                         self.drafts.remove(&channel);
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.id == channel)
+                        {
+                            self.file_cursor = None;
+                        }
                         if let Some(summary) = self.catalog.get_mut(&channel) {
                             summary.last_sequence = summary.last_sequence.max(message.sequence);
                         }
@@ -2143,6 +2373,37 @@ mod tests {
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
         chat.open("workspace".into());
         (chat, id)
+    }
+
+    #[test]
+    fn a_pending_selection_gates_send_and_completes_in_its_original_draft() {
+        let (mut chat, id) = open_chat();
+        let other = channel("other");
+        let other_id = other.id.clone();
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: other }]);
+        let target = chat.draft_target(false).unwrap();
+        assert!(chat.begin_stage(&target));
+        chat.paste("with attachment", false);
+        assert!(matches!(chat.send(false), Effect::None));
+        chat.select(other_id.clone());
+        chat.paste("untouched", false);
+        let mut spool = super::super::composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"\0sample\xff").unwrap();
+        let file = spool
+            .finish("sample.bin".into(), "application/octet-stream".into())
+            .unwrap();
+        chat.end_stage(&target);
+        chat.stage_files(&target, vec![file]).unwrap();
+        assert_eq!(chat.drafts[&id].files[0].size(), 8);
+        assert!(chat.drafts[&other_id].files.is_empty());
+        assert_eq!(chat.drafts[&other_id].input.value, "untouched");
+        chat.select(id.clone());
+        assert!(matches!(
+            chat.send(false),
+            Effect::Submit(JobKind::Send(_), Job::Upload(_))
+        ));
+        assert!(!chat.paste_target_text(&target, "late"));
+        assert!(chat.cancel_upload());
     }
 
     #[test]

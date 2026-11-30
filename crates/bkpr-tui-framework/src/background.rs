@@ -149,6 +149,7 @@ mod tests {
             notification_probe: crate::notification::Probe::default(),
             notifications: std::collections::VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 
