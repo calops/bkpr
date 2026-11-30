@@ -349,16 +349,30 @@ impl ChannelEngine {
             let writer = || with_store(deadline.min(Instant::now() + STORE_WAIT));
             let admit = |workspace: &str| admit(workspace, RosterScope::Workspace);
             let input = writer()?.run(&workspace_open, |store| {
-                store.thumbnail_source(&channel_id, &attachment_id, &admit, routes.workspace)
+                store.thumbnail_source(
+                    &channel_id,
+                    &attachment_id,
+                    &admit,
+                    routes.workspace,
+                    routes.exact_mentions,
+                )
             })?;
+            let legacy = matches!(input, Some(thumbnail::Input::Legacy(_)));
             let mut bytes = input.and_then(|input| work.render(input));
             if bytes.is_some() {
-                // Worker scheduling cannot extend the original read grant.
-                writer()?.run(&workspace_open, |store| {
-                    store
-                        .attachment_reader(&channel_id, &admit, routes.workspace)
-                        .map(|_| ())
-                })?;
+                // Do not publish outside the deadline or after read or staging authority changes.
+                if Instant::now() < deadline {
+                    writer()?.run(&workspace_open, |store| {
+                        store.recheck_thumbnail(
+                            &channel_id,
+                            &attachment_id,
+                            &admit,
+                            routes.workspace,
+                            routes.exact_mentions,
+                            legacy,
+                        )
+                    })?;
+                }
                 if Instant::now() >= deadline {
                     bytes = None;
                 }

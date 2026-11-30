@@ -1600,8 +1600,60 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
             attachment_id: attachment_id.clone(),
         }
     };
+    let read_as = |actor: &Participant, request| {
+        let launch = if actor.id == f.a.id {
+            "launch-a"
+        } else {
+            "launch-b"
+        };
+        f.engine
+            .request_routed(
+                request,
+                |workspace, _| f.authority(actor, workspace),
+                |_| true,
+                || false,
+                super::ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: Some((launch, 1)),
+                    publish: &|_| {},
+                    binding_live: &|_, _| true,
+                    direct_peer: &|_| Ok(None),
+                    fence_user_mentions: &|_, _| unreachable!("thumbnail request cannot post"),
+                },
+            )
+            .map(|(response, _)| response)
+    };
 
-    assert!(f.as_actor(&f.a, preview(&channel, &bulk.id)).is_err());
+    assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
+    let expired_legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
+    let expired_bulk = publish("expired.png", &original);
+    f.engine
+        .with_store(|store| {
+            let admit = |workspace: &str| f.authority(&f.user, workspace);
+            store.recheck_thumbnail(&channel, &expired_legacy.id, &admit, None, None, true)?;
+            store.recheck_thumbnail(&channel, &expired_bulk.id, &admit, None, None, false)?;
+            for (expire, id, legacy) in [
+                (
+                    "UPDATE staged_attachments SET expires_ms=0 WHERE id=?1",
+                    &expired_legacy.id,
+                    true,
+                ),
+                (
+                    "UPDATE channel_files SET expires_ms=0 WHERE id=?1",
+                    &expired_bulk.id,
+                    false,
+                ),
+            ] {
+                store.connection.execute(expire, [id.as_ref()])?;
+                assert!(
+                    store
+                        .recheck_thumbnail(&channel, id, &admit, None, None, legacy)
+                        .is_err()
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
     let mut note = post("thumbnail fixture");
     note.attachments = [&legacy, &bulk, &corrupt]
         .into_iter()
@@ -1609,12 +1661,12 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         .collect();
     f.request(send(&channel, note)).unwrap();
     for attachment in [&legacy, &bulk] {
-        assert!(f.as_actor(&f.b, preview(&channel, &attachment.id)).is_err());
+        assert!(read_as(&f.b, preview(&channel, &attachment.id)).is_err());
         assert!(f.request(preview(&other, &attachment.id)).is_err());
         let ChannelResponse::AttachmentThumbnail {
             attachment_id,
             bytes: Some(bytes),
-        } = f.as_actor(&f.a, preview(&channel, &attachment.id)).unwrap()
+        } = read_as(&f.a, preview(&channel, &attachment.id)).unwrap()
         else {
             panic!("the channel member must receive a thumbnail");
         };
@@ -1623,6 +1675,22 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         let reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
         assert_eq!((reader.info().width, reader.info().height), (1, 1));
     }
+    f.engine
+        .with_store(|store| {
+            store.connection.execute(
+                "UPDATE channel_files SET stamp=zeroblob(40) WHERE id=?1",
+                [bulk.id.as_ref()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        read_as(&f.a, preview(&channel, &bulk.id)).unwrap(),
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id: bulk.id.clone(),
+            bytes: None,
+        }
+    );
     let materialized = f
         .engine
         .with_store(|store| {
@@ -1635,7 +1703,7 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         .unwrap();
     assert!(!materialized);
     assert_eq!(
-        f.as_actor(&f.a, preview(&channel, &corrupt.id)).unwrap(),
+        read_as(&f.a, preview(&channel, &corrupt.id)).unwrap(),
         ChannelResponse::AttachmentThumbnail {
             attachment_id: corrupt.id,
             bytes: None,
@@ -1647,7 +1715,7 @@ fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
         members: Vec::new(),
     })
     .unwrap();
-    assert!(f.as_actor(&f.a, preview(&channel, &bulk.id)).is_err());
+    assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
 }
 
 #[test]
