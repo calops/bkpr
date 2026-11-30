@@ -2070,7 +2070,11 @@ impl Chat {
                         theme,
                         name_area,
                         &safe_text(file.name()),
-                        Role::Info,
+                        if file.needs_reselection() {
+                            Role::Error
+                        } else {
+                            Role::Info
+                        },
                         selected,
                         composer_background,
                     );

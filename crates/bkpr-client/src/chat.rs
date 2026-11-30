@@ -278,7 +278,9 @@ impl Job {
         let Payload::Channels(response) =
             endpoint.checked_payload(Operation::Channels { request })?
         else {
-            bail!("endpoint returned a non-channel response");
+            return Err(transport::mark_outcome_unknown(anyhow::anyhow!(
+                "endpoint returned a non-channel response"
+            )));
         };
         Ok(match response {
             ChannelResponse::History {
@@ -2100,11 +2102,30 @@ impl Chat {
                             let error = result
                                 .err()
                                 .unwrap_or_else(|| anyhow::anyhow!("missing upload result"));
+                            if flight.cancel_requested() {
+                                if let Some(draft) = self.drafts.get_mut(&channel) {
+                                    draft.error = Some(
+                                        "Upload canceled · Draft kept · Enter to retry".into(),
+                                    );
+                                }
+                                return None;
+                            }
                             if let Some(draft) = self.drafts.get_mut(&channel) {
-                                draft.error = Some(format!(
-                                    "No post sent: {} · Enter to try again",
-                                    safe_text(&format!("{error:#}"))
-                                ));
+                                draft.error = Some(
+                                    if let Some(file) =
+                                        draft.files.iter().find(|file| file.needs_reselection())
+                                    {
+                                        format!(
+                                            "Reselect {} · source changed or unavailable",
+                                            safe_text(file.name())
+                                        )
+                                    } else {
+                                        format!(
+                                            "No post sent: {} · Enter to try again",
+                                            safe_text(&format!("{error:#}"))
+                                        )
+                                    },
+                                );
                             }
                             return Some(("Attachment upload did not finish.".into(), error));
                         }

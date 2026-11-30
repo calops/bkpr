@@ -26,6 +26,7 @@ struct Item {
     size: u64,
     key: String,
     attempted: AtomicBool,
+    reselect: AtomicBool,
 }
 
 enum Origin {
@@ -60,6 +61,7 @@ impl DraftFile {
             size,
             key: uuid::Uuid::new_v4().to_string(),
             attempted: AtomicBool::new(false),
+            reselect: AtomicBool::new(false),
         })))
     }
 
@@ -68,6 +70,9 @@ impl DraftFile {
     }
     pub(super) fn size(&self) -> u64 {
         self.0.size
+    }
+    pub(super) fn needs_reselection(&self) -> bool {
+        self.0.reselect.load(Ordering::Relaxed)
     }
 
     pub(super) fn upload(
@@ -78,33 +83,42 @@ impl DraftFile {
         progress: impl FnMut(u64),
     ) -> Result<AttachmentId> {
         let item = &self.0;
-        if item.attempted.load(Ordering::Relaxed)
-            && let Some(ready) = client.status(channel, &item.key)?
-        {
-            return Ok(ready.id);
-        }
         let mut source = match &item.source {
             Origin::Selection(path, stamp) => Source::open_selected(path, stamp)
-                .context("selected file is unavailable or changed; remove it and reselect")?,
+                .inspect_err(|_| item.reselect.store(true, Ordering::Relaxed))
+                .context("selected file is unavailable or changed")?,
             Origin::Clipboard(spool) => {
                 let mut reader = spool.file.try_clone()?;
                 reader.rewind()?;
                 Source::from_file(reader)?
             }
         };
+        if item.attempted.load(Ordering::Relaxed)
+            && let Some(ready) = client.status(channel, &item.key)?
+        {
+            return Ok(ready.id);
+        }
         item.attempted.store(true, Ordering::Relaxed);
-        let desc = client.upload(
-            channel,
-            &item.key,
-            &mut source,
-            UploadMetadata {
-                display_name: &item.name,
-                media_type: &item.mime,
-                alt_text: None,
-            },
-            cancel,
-            progress,
-        )?;
+        let desc = client
+            .upload(
+                channel,
+                &item.key,
+                &mut source,
+                UploadMetadata {
+                    display_name: &item.name,
+                    media_type: &item.mime,
+                    alt_text: None,
+                },
+                cancel,
+                progress,
+            )
+            .inspect_err(|_| {
+                if let Origin::Selection(path, stamp) = &item.source
+                    && SourceStamp::select(path).as_ref().ok() != Some(stamp)
+                {
+                    item.reselect.store(true, Ordering::Relaxed);
+                }
+            })?;
         Ok(desc.id)
     }
 }

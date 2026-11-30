@@ -9,12 +9,14 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import socket
+import signal
 import sys
 import tempfile
 
@@ -71,7 +73,7 @@ class Surface:
         y = int((row + .5) * int(bounds['HEIGHT']) / grid['lines'])
         self.owned.command([self.tools['xdotool'], 'mousemove', '--window', self.window, x, y, 'click', '1'])
 
-    def paste(self, mime, data, label):
+    def clipboard(self, mime, data, label):
         source = self.root / f'clipboard-{label}'
         source.write_bytes(data)
         clip = [self.tools['xclip'], '-selection', 'clipboard', '-target', mime]
@@ -80,6 +82,9 @@ class Surface:
         with Changes([log]) as changes:
             changes.until(lambda: 'Waiting for selection' in log.read_text(), 'private X clipboard owner')
         require(self.owned.command([*clip, '-out']).stdout == data, 'wrong X clipboard owner or data')
+
+    def paste(self, mime, data, label):
+        self.clipboard(mime, data, label)
         self.key('ctrl+shift+v')
 
     def capture(self, label):
@@ -167,12 +172,17 @@ def exercise(ui, call, channel, session, results):
     files = [ui.root / name for name in ('report with spaces.pdf', 'opaque.bin', '東京 café.txt')]
     for path, item in zip(files, (pdf, opaque, text), strict=True):
         path.write_bytes(item.data)
+    artifact_root = session.state / 'channel-artifacts'
+    require(artifact_root.is_dir() and not any(artifact_root.iterdir()), 'Expected empty artifact store')
     ui.paste('image/png', png.data, 'png')
     ui.screen(lambda t: 'clipboard.png' in t, 'PNG staged, not sent')
     ui.capture('png-draft')
     require(not call('channel_history', channel_id=channel)['messages'], 'Paste created a post')
+    require(not any(artifact_root.iterdir()), 'Paste uploaded or published before Send')
+    ui.clipboard('text/plain', b'clipboard changed before Send', 'replaced-png')
     ui.key('Return')
-    ui.screen(lambda t: 'clipboard.png' not in t or 'You' in t, 'PNG draft submitted')
+    ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.png' in t, 'Posted PNG in history, composer cleared')
+    ui.capture('png-post')
     def read_post(count, expected):
         history = call('channel_history', channel_id=channel)['messages']
         require(len(history) == count, 'Unexpected post count')
@@ -184,6 +194,7 @@ def exercise(ui, call, channel, session, results):
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
             require(desc['file']['display_name'] == name and desc['file']['sha256'] == artifact.sha256, 'Wrong descriptor')
             dest = ui.root / f"fetched-{desc['id']}"
+            require(not dest.exists(), 'Destination unexpectedly exists before fetch')
             call('channel_fetch', channel_id=channel, attachment_id=desc['id'], path=str(dest))
             require(dest.read_bytes() == artifact.data, 'Authenticated agent fetch returned different bytes')
         return post['id']
@@ -204,13 +215,34 @@ def exercise(ui, call, channel, session, results):
     ui.paste('text/uri-list', ('\r\n'.join(p.as_uri() for p in files) + '\r\n').encode(), 'uris')
     ui.screen(lambda t: all(p.name in t for p in files), 'All explicit file URIs staged')
     ui.capture('multi-draft')
+    # Hold only the verified fixture daemon, so Cancel reaches the client before
+    # the server can acknowledge a single byte. No throughput/timing assumption.
+    daemon = session.host.process
+    require(daemon.poll() is None and daemon.pid == session.host.identity['pid'], 'Wrong fixture daemon')
+    daemon.send_signal(signal.SIGSTOP)
+    try:
+        ui.key('Return')
+        ui.screen(lambda t: 'Uploading files' in t, 'Upload pending; client still responsive')
+        ui.key('alt+x')
+        ui.screen(lambda t: 'Canceling upload' in t or 'Upload canceled' in t, 'Cancel acknowledged by client')
+    finally:
+        daemon.send_signal(signal.SIGCONT)
+    ui.screen(lambda t: 'Upload canceled' in t and all(p.name in t for p in files), 'Canceled draft retained')
+    require(len(call('channel_history', channel_id=channel)['messages']) == 1, 'Canceled upload created a post')
+    ui.capture('canceled-draft')
     ui.key('Return')
-    ui.screen(lambda t: not all(p.name in t for p in files), 'Multiple draft attachments submitted')
+    ui.screen(lambda t: '1/3 ·' not in t and files[2].name in t, 'Posted multiple files, composer cleared')
     results['files_post'] = read_post(2, list(zip((p.name for p in files), (pdf, opaque, text), strict=True)))
+    binary = replace(opaque, data=opaque.data * 2048)
+    ui.paste('application/octet-stream', binary.data, 'binary')
+    ui.screen(lambda t: 'clipboard.bin' in t and '1/1 ·' in t, 'Opaque clipboard bytes staged')
+    ui.key('Return')
+    ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.bin' in t, 'Opaque file posted')
+    results['binary_post'] = read_post(3, [('clipboard.bin', binary)])
     ui.paste('text/plain', str(files[1]).encode(), 'literal')
     ui.screen(lambda t: str(files[1]) in t, 'Ordinary path remains literal composer text')
     ui.capture('literal-path')
-    require(len(call('channel_history', channel_id=channel)['messages']) == 2, 'Ordinary paste created a post')
+    require(len(call('channel_history', channel_id=channel)['messages']) == 3, 'Ordinary paste created a post')
     results['device'] = {'offer_packets': ui.input.read_bytes().count(b'5522;type=read'),
                          'read_requests': ui.output.read_bytes().count(b'5522;type=read')}
     require(all(results['device'].values()), 'No actual Kitty MIME offer/read on wire')

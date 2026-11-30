@@ -608,9 +608,8 @@ mod tests {
         ));
         device.finish(&mut out, false).unwrap();
         request(&mut device, &mut out);
-        let chunk = format!("t=r:x=2:i=41;m=invalid");
         assert!(matches!(
-            receive(&mut device, &chunk),
+            receive(&mut device, "t=r:x=2:i=41;m=invalid"),
             Some(Event::Failed(_))
         ));
         device.finish(&mut out, false).unwrap();
