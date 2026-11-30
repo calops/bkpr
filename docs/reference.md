@@ -895,8 +895,9 @@ on demand; reading history does not.
 
 The file store accepts empty files and files through 1 GiB inclusive.
 Four streams may reserve space per session, with up to 4 GiB and 4096 unposted
-files, 32 GiB and 65536 retained files overall, and 256 MiB kept free at bulk
-admission. Posted originals stay with recoverable session history. Unposted
+files, 32 GiB and 65536 retained files overall, and 256 MiB kept free at file
+admission. A legacy PNG reserves space for both its BLOB and its local copy.
+Posted originals stay with recoverable session history. Unposted
 files expire after 24 hours; admission reclaims expired files rather than
 evicting posted ones. A dropped partial transfer never yields an attachment ID.
 Only the uploader may post a newly staged bulk attachment. Posting its IDs is

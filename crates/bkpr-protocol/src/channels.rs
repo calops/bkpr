@@ -4,7 +4,7 @@
 //! access. Mention bindings identify selected recipients; they confer no authority.
 
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -350,8 +350,7 @@ impl fmt::Debug for AttachmentUpload {
 }
 
 /// Immutable attachment metadata. File contents are not included.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AttachmentDescriptor {
     /// Resource reference usable only in its owning channel.
     pub id: AttachmentId,
@@ -362,9 +361,35 @@ pub struct AttachmentDescriptor {
     /// Exact size of the stored contents in bytes.
     /// File attachments may be empty and are capped at [`MAX_FILE_ATTACHMENT_BYTES`].
     pub byte_len: u32,
-    /// Required for bulk files; older PNG attachments may not have host-local metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Required for bulk files and resolution replies; otherwise legacy PNG may omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<AttachmentFile>,
+}
+
+impl<'de> Deserialize<'de> for AttachmentDescriptor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "AttachmentDescriptor", deny_unknown_fields)]
+        struct Fields {
+            id: AttachmentId,
+            media_type: AttachmentMediaType,
+            alt_text: Option<String>,
+            byte_len: u32,
+            #[serde(default)]
+            file: Option<AttachmentFile>,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        let attachment = Self {
+            id: fields.id,
+            media_type: fields.media_type,
+            alt_text: fields.alt_text,
+            byte_len: fields.byte_len,
+            file: fields.file,
+        };
+        attachment.validate().map_err(serde::de::Error::custom)?;
+        Ok(attachment)
+    }
 }
 
 /// Host-local metadata for one immutable session-owned attachment artifact.
@@ -446,6 +471,29 @@ impl AttachmentDescriptor {
             file.validate()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn require_resolved_file(&self) -> Result<()> {
+        ensure!(
+            self.file.is_some(),
+            "resolved attachment is missing file metadata"
+        );
+        Ok(())
+    }
+
+    fn serialize_resolved<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.require_resolved_file()
+            .and_then(|()| self.validate())
+            .map_err(serde::ser::Error::custom)?;
+        self.serialize(serializer)
+    }
+
+    fn deserialize_resolved<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let attachment = Self::deserialize(deserializer)?;
+        attachment
+            .require_resolved_file()
+            .map_err(serde::de::Error::custom)?;
+        Ok(attachment)
     }
 }
 
@@ -880,7 +928,7 @@ pub enum ChannelRequest {
         coordinator_grant_id: crate::roles::RoleGrantId,
     },
     /// Resolve immutable metadata under the owning channel's current access policy.
-    /// Does not read or transfer file contents.
+    /// May read a legacy PNG to materialize its host-local artifact. Never returns contents.
     ResolveAttachment {
         /// Owning channel.
         channel_id: ChannelId,
@@ -1016,7 +1064,11 @@ pub enum ChannelResponse {
     },
     /// Resolved metadata for one immutable attachment, with no file contents.
     AttachmentResolved {
-        /// Immutable attachment metadata.
+        /// Immutable attachment metadata with a host-local file for either media type.
+        #[serde(
+            serialize_with = "AttachmentDescriptor::serialize_resolved",
+            deserialize_with = "AttachmentDescriptor::deserialize_resolved"
+        )]
         attachment: AttachmentDescriptor,
     },
 }
@@ -1101,7 +1153,6 @@ mod attachment_bytes {
 
         let Fields { attachment, bytes } = Fields::deserialize(deserializer)?;
         validate_png_attachment_bytes(&attachment, bytes.len()).map_err(de::Error::custom)?;
-        attachment.validate().map_err(de::Error::custom)?;
         Ok((attachment, bytes))
     }
 

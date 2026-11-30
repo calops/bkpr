@@ -569,6 +569,7 @@ pub(super) fn write_response(
             G::create_channel_response_attachment(b, offset)
         }
         ChannelResponse::AttachmentResolved { attachment } => {
+            attachment.require_resolved_file()?;
             let attachment = write_descriptor(b, attachment, budget, 1)?;
             let offset = g::ChannelResponseAttachmentResolved::create(b, attachment);
             G::create_channel_response_attachment_resolved(b, offset)
@@ -711,9 +712,11 @@ pub(super) fn read_response(
                 bytes: retain_binary(bytes, owner, budget)?,
             }
         }
-        R::ChannelResponseAttachmentResolved(v) => ChannelResponse::AttachmentResolved {
-            attachment: read_descriptor(v.attachment()?, budget, 1)?,
-        },
+        R::ChannelResponseAttachmentResolved(v) => {
+            let attachment = read_descriptor(v.attachment()?, budget, 1)?;
+            attachment.require_resolved_file()?;
+            ChannelResponse::AttachmentResolved { attachment }
+        }
         R::ChannelResponseCatalogSnapshot(v) => ChannelResponse::CatalogSnapshot {
             channels: read_vector(v.channels()?, MAX_PAGE_LIMIT.into(), budget, |v, b| {
                 read_summary(v, b, 1)

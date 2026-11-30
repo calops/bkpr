@@ -2,7 +2,7 @@ use super::{
     ChannelAccessLost, ChannelAuthority, ChannelRoutes, STALE_USER_MENTION, WakeTarget,
     WorkspaceParticipant,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use bkpr_protocol::ChannelAttentionKind;
 use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelChange, ChannelChangeKind,
@@ -34,6 +34,8 @@ pub(super) mod catalog;
 pub(super) mod files;
 #[path = "legacy.rs"]
 mod legacy;
+#[path = "recovery_index.rs"]
+mod recovery_index;
 #[path = "role_threads.rs"]
 mod role_threads;
 #[path = "wakes.rs"]
@@ -146,6 +148,7 @@ pub(crate) struct Store {
     pub(super) connection: Connection,
     artifacts: super::artifacts::Artifacts,
     session_id: String,
+    uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
     pub(super) retirement_epoch: u64,
     pub(super) catalog_epoch: Option<u64>,
     pub(super) launch_active: Option<Arc<OnceLock<Box<super::LaunchActive>>>>,
@@ -197,7 +200,16 @@ fn open_session_directory(root: &Path) -> Result<File> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(super) fn open(root: &Path) -> Result<Self> {
+        Self::open_for(root, "fixture-session", Arc::default())
+    }
+
+    pub(super) fn open_for(
+        root: &Path,
+        session_id: &str,
+        uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
+    ) -> Result<Self> {
         let (directory, mut connection, empty) =
             open_channel_database(root, true)?.context("missing channel store")?;
         store_version(&connection, empty)?;
@@ -326,21 +338,12 @@ impl Store {
             directory.sync_all()?;
         }
         let artifacts = super::artifacts::Artifacts::open(root)?;
-        {
-            let mut keep =
-                connection.prepare("SELECT EXISTS(SELECT 1 FROM channel_files WHERE id=?1)")?;
-            artifacts.recover(|id| Ok(keep.query_row([id], |row| row.get(0))?))?;
-        }
-        connection.execute("DELETE FROM channel_file_unlinks", [])?;
-        let session_id = connection.query_row(
-            "SELECT store_id FROM catalog_identity WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )?;
+        recovery_index::recover(&mut connection, &artifacts)?;
         Ok(Self {
             connection,
             artifacts,
-            session_id,
+            session_id: session_id.to_owned(),
+            uploads,
             retirement_epoch: 0,
             catalog_epoch: None,
             launch_active: None,
@@ -462,10 +465,6 @@ impl Store {
         let (channel, authority) = self.access(id, admit, caller_workspace)?;
         channel.require_shared()?;
         self.require_compose(id, &channel, &authority)
-    }
-
-    pub(super) fn set_session_id(&mut self, session_id: &str) {
-        self.session_id = session_id.to_owned();
     }
 
     pub(super) fn request(
@@ -606,7 +605,6 @@ impl Store {
             | ChannelRequest::Read { channel_id, .. }
             | ChannelRequest::MarkRead { channel_id, .. }
             | ChannelRequest::UploadAttachment { channel_id, .. }
-            | ChannelRequest::ResolveAttachment { channel_id, .. }
             | ChannelRequest::GetAttachment { channel_id, .. } => channel_id,
             _ => unreachable!("workspace and subscription routes are handled separately"),
         };
@@ -620,7 +618,6 @@ impl Store {
             | ChannelRequest::PostUser { .. }
             | ChannelRequest::PostUserWithCoordinator { .. }
             | ChannelRequest::UploadAttachment { .. }
-            | ChannelRequest::ResolveAttachment { .. }
             | ChannelRequest::GetAttachment { .. } => channel.require_shared()?,
             _ => {}
         }
@@ -765,19 +762,6 @@ impl Store {
                 channel_id,
                 attachment_id,
             } => Ok((self.attachment(&channel_id, &attachment_id)?, false)),
-            ChannelRequest::ResolveAttachment {
-                channel_id,
-                attachment_id,
-            } => Ok((
-                ChannelResponse::AttachmentResolved {
-                    attachment: self.resolve_file(
-                        &channel_id,
-                        &attachment_id,
-                        &authority.actor.id,
-                    )?,
-                },
-                false,
-            )),
             _ => unreachable!("workspace and subscription routes are handled separately"),
         }
     }
@@ -1458,6 +1442,37 @@ impl Store {
                 )
             })
             .map(role_threads::attribution);
+        let tx = self.connection.transaction()?;
+        if let Some((peer, true)) = &selected_direct {
+            insert_direct_channel(
+                &tx,
+                id,
+                &channel.workspace_id,
+                &authority.actor,
+                &peer.actor,
+            )?;
+        }
+        if let Some(reply) = &post.reply_to {
+            ensure!(
+                exists(
+                    &tx,
+                    "SELECT EXISTS(SELECT 1 FROM posts WHERE channel_id=?1 AND id=?2)",
+                    id,
+                    reply.as_ref()
+                )?,
+                "channel reply target unavailable"
+            );
+        }
+        if !post.attachments.is_empty() {
+            promote_attachments(
+                &tx,
+                id,
+                &post.attachments,
+                &authority,
+                routes.exact_mentions,
+                posted_at_ms,
+            )?;
+        }
         let message = MessageSummary {
             id: MessageId(new_id()),
             sequence,
@@ -1471,30 +1486,6 @@ impl Store {
             source: post.source,
             role,
         };
-        let tx = self.connection.transaction()?;
-        if let Some((peer, true)) = &selected_direct {
-            insert_direct_channel(&tx, id, &channel.workspace_id, &message.author, &peer.actor)?;
-        }
-        if let Some(reply) = &message.reply_to {
-            ensure!(
-                exists(
-                    &tx,
-                    "SELECT EXISTS(SELECT 1 FROM posts WHERE channel_id=?1 AND id=?2)",
-                    id,
-                    reply.as_ref()
-                )?,
-                "channel reply target unavailable"
-            );
-        }
-        if !message.attachments.is_empty() {
-            promote_attachments(
-                &tx,
-                id,
-                &message.attachments,
-                &message.author.id,
-                message.posted_at_ms,
-            )?;
-        }
         let wake_count = u32::try_from(wakes.len())?;
         insert_post(
             &tx,
@@ -2146,8 +2137,7 @@ impl Store {
 
     fn upload(&mut self, id: &ChannelId, upload: AttachmentUpload) -> Result<ChannelResponse> {
         let now = unix_time_ms()?;
-        self.reclaim_files()?;
-        self.check_capacity(upload.bytes.len() as u64, 1, false)?;
+        self.admit_capacity(upload.bytes.len() as u64, upload.bytes.len() as u64 * 2)?;
         let attachment = AttachmentDescriptor {
             id: AttachmentId(new_id()),
             media_type: upload.media_type,
@@ -2161,21 +2151,13 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let reclaimed = reclaim_staged_attachments(&tx, now, u64::MAX)?;
-        let remaining = staged
-            .checked_sub(reclaimed)
-            .context("inconsistent channel attachment budget")?;
-        let total = remaining
+        let total = staged
             .checked_add(u64::from(attachment.byte_len))
             .context("inconsistent channel attachment budget")?;
-        if total > MAX_STAGED_BYTES {
-            // Leave progress durable even if a bounded sweep could not free enough space.
-            if reclaimed != 0 {
-                set_staged_bytes(&tx, remaining)?;
-                tx.commit()?;
-            }
-            bail!("channel unattached upload capacity exceeded");
-        }
+        ensure!(
+            total <= MAX_STAGED_BYTES,
+            "channel unattached upload capacity exceeded"
+        );
         tx.execute(
             "INSERT INTO attachments VALUES(?1,?2,?3,?4)",
             params![
@@ -2267,7 +2249,8 @@ fn promote_attachments(
     tx: &Transaction<'_>,
     channel: &ChannelId,
     ids: &[AttachmentId],
-    actor: &ParticipantId,
+    authority: &ChannelAuthority,
+    exact_binding: Option<(&str, u64)>,
     now: u64,
 ) -> Result<()> {
     let mut lookup = tx.prepare(
@@ -2275,9 +2258,12 @@ fn promote_attachments(
          WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)",
     )?;
     let mut promote = tx.prepare("DELETE FROM staged_attachments WHERE id=?1")?;
+    let principal = std::cell::LazyCell::new(|| files::file_principal(authority, exact_binding));
     let mut credited = 0;
     for id in ids {
-        if files::promote_file(tx, channel, id, actor, now)? {
+        if files::promote_file(tx, channel, id, &authority.actor.id, now, || {
+            principal.as_deref().ok()
+        })? {
             continue;
         }
         let bytes: Option<u64> = lookup

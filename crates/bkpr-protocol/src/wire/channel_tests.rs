@@ -1153,6 +1153,8 @@ fn file_descriptor_requires_bounded_complete_metadata() {
     let mut codec = Codec::new();
     let mut b = Builder::new();
     for attachment in malformed {
+        let json = serde_json::to_string(&attachment).unwrap();
+        assert!(serde_json::from_str::<AttachmentDescriptor>(&json).is_err());
         b.clear();
         let raw = native_descriptor(&mut b, &attachment);
         let response = g::ChannelResponseAttachmentResolved::create(&mut b, raw);
@@ -1183,6 +1185,44 @@ fn file_descriptor_requires_bounded_complete_metadata() {
         assert_eq!(attachment.byte_len, byte_len);
         assert_eq!(attachment.file, valid.file);
     }
+}
+
+#[test]
+fn resolved_png_requires_host_local_metadata() {
+    let attachment = descriptor();
+    let mut b = Builder::new();
+    let raw = native_descriptor(&mut b, &attachment);
+    let raw = g::ChannelResponseAttachmentResolved::create(&mut b, raw);
+    let raw = g::ChannelResponse::create_channel_response_attachment_resolved(&mut b, raw);
+    assert!(decode_native_channel_response(&mut b, raw).is_err());
+    assert!(
+        serde_json::from_value::<ChannelResponse>(json!({
+            "kind": "attachment_resolved", "attachment": attachment,
+        }))
+        .is_err()
+    );
+
+    let mut codec = Codec::new();
+    let unresolved = ChannelResponse::AttachmentResolved {
+        attachment: attachment.clone(),
+    };
+    assert!(serde_json::to_value(&unresolved).is_err());
+    assert!(codec.encode_response(&reply(unresolved)).is_err());
+
+    let response = ChannelResponse::AttachmentResolved {
+        attachment: AttachmentDescriptor {
+            file: file_descriptor().file,
+            ..attachment
+        },
+    };
+    let json = serde_json::to_value(&response).unwrap();
+    let decoded = serde_json::from_value::<ChannelResponse>(json).unwrap();
+    assert_eq!(decoded, response);
+    let wire = codec.encode_response(&reply(response.clone())).unwrap();
+    let Some(Payload::Channels(decoded)) = decode_response(wire).unwrap().result else {
+        panic!("expected resolved PNG descriptor")
+    };
+    assert_eq!(decoded, response);
 }
 
 #[test]

@@ -21,7 +21,11 @@ fn capture(
     bytes: &[u8],
 ) -> Result<AttachmentDescriptor> {
     let access = FileAccess {
-        principal: actor.id.as_ref(),
+        principal: if actor.id == f.a.id {
+            "launch-a:1"
+        } else {
+            actor.id.as_ref()
+        },
         workspace: None,
         admit: &|ws| f.authority(actor, ws),
         cancelled: &|| false,
@@ -60,6 +64,7 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
     fs::write(&source, b"different bytes").unwrap();
     fs::remove_file(&source).unwrap();
     let empty = capture(&f, &f.a, &channel, "empty", b"").unwrap();
+    let f = f.reopen();
     let resolve = |channel: &ChannelId, id: &AttachmentId| ChannelRequest::ResolveAttachment {
         channel_id: channel.clone(),
         attachment_id: id.clone(),
@@ -75,16 +80,39 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
     let mut post = post("attach-only");
     post.text.clear();
     post.attachments = vec![descriptor.id.clone(), empty.id.clone()];
+    let agent_post = |post, generation| {
+        f.engine
+            .request_routed(
+                send(&channel, post),
+                |ws, _| f.authority(&f.a, ws),
+                |_| true,
+                || false,
+                crate::channels::ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: Some(("launch-a", generation)),
+                    publish: &|_| {},
+                    binding_live: &|_, _| true,
+                    direct_peer: &|_| Ok(None),
+                    fence_user_mentions: &|_, _| unreachable!(),
+                },
+            )
+            .map(|(response, _)| response)
+    };
+    assert!(agent_post(post.clone(), 2).is_err());
+    let mut partial = post.clone();
+    partial.attachments[1] = AttachmentId("missing".into());
+    assert!(agent_post(partial, 1).is_err());
+    assert!(f.request(resolve(&channel, &descriptor.id)).is_err());
     assert!(f.as_actor(&f.user, send(&channel, post.clone())).is_err());
     assert!(f.as_actor(&f.a, send(&other, post.clone())).is_err());
     assert_eq!(
-        posted(f.as_actor(&f.a, send(&channel, post)).unwrap()).attachments,
+        posted(agent_post(post, 1).unwrap()).attachments,
         [descriptor.id.clone(), empty.id.clone()]
     );
     let f = f.reopen();
     let admit = |ws: &str| f.authority(&f.a, ws);
     let access = FileAccess {
-        principal: f.a.id.as_ref(),
+        principal: "launch-a:1",
         workspace: None,
         admit: &admit,
         cancelled: &|| false,
@@ -111,6 +139,17 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
     assert_eq!(reader.metadata().unwrap().mode() & 0o777, 0o400);
     assert!(f.as_actor(&f.b, resolve(&channel, &descriptor.id)).is_err());
     assert!(f.request(resolve(&other, &descriptor.id)).is_err());
+    f.request(ChannelRequest::SetMembership {
+        channel_id: channel.clone(),
+        membership: MembershipMode::Explicit,
+        members: vec![],
+    })
+    .unwrap();
+    assert!(
+        f.engine
+            .open_file(&access, &channel, &descriptor.id)
+            .is_err()
+    );
     assert!(
         f.request(ChannelRequest::GetAttachment {
             channel_id: channel.clone(),
@@ -123,6 +162,11 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
     else {
         panic!("expected history")
     };
+    let path = &descriptor.file.as_ref().unwrap().host_path;
+    fs::remove_file(path).unwrap();
+    fs::write(path, [0; 12]).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(f.request(resolve(&channel, &descriptor.id)).is_err());
     assert_eq!(page[0].attachments, [descriptor, empty]);
     let mut legacy = messages(&channel, None, 10);
     if let ChannelRequest::History {
@@ -226,6 +270,18 @@ fn legacy_png_resolves_lazily_without_replacing_bounded_fetch() {
         f.request(resolve).unwrap(),
         ChannelResponse::AttachmentResolved { attachment }
     );
+    let mut history = messages(&channel, None, 1);
+    if let ChannelRequest::History {
+        supports_file_attachments,
+        ..
+    } = &mut history
+    {
+        *supports_file_attachments = false;
+    }
+    let ChannelResponse::History { messages, .. } = f.request(history).unwrap() else {
+        panic!()
+    };
+    assert_eq!(messages[0].attachments, std::slice::from_ref(&png));
     assert_eq!(
         f.request(ChannelRequest::GetAttachment {
             channel_id: channel,
@@ -237,4 +293,108 @@ fn legacy_png_resolves_lazily_without_replacing_bounded_fetch() {
             bytes: bytes.into()
         }
     );
+}
+
+#[test]
+#[ignore = "controlled disk workload: writes and verifies 1 GiB"]
+fn exact_gibibyte_snapshot_survives_post_and_reopen() -> Result<()> {
+    let length = MAX_FILE_ATTACHMENT_BYTES;
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let descriptor = {
+        let access = FileAccess {
+            principal: f.user.id.as_ref(),
+            workspace: None,
+            admit: &|ws| f.authority(&f.user, ws),
+            cancelled: &|| false,
+        };
+        let FileUploadStart::Write(mut sink) =
+            f.engine
+                .begin_file(&access, &channel, "gibibyte", spec(length))?
+        else {
+            panic!("expected new upload")
+        };
+        let mut source = fs::File::open("/dev/urandom")?;
+        let mut digest = Sha256::new();
+        let mut chunk = [0; 64 * 1024];
+        let start = std::time::Instant::now();
+        for _ in 0..length / chunk.len() as u64 {
+            source.read_exact(&mut chunk)?;
+            digest.update(chunk.as_slice());
+            sink.write_all(&chunk)?;
+        }
+        let sha256 = format!("{:x}", digest.finalize());
+        let descriptor = f.engine.finish_file(&access, sink, &sha256)?;
+        eprintln!(
+            "generated, hashed, written and synced {length} bytes in {:?}",
+            start.elapsed()
+        );
+        descriptor
+    };
+    let mut post = post("large");
+    post.attachments.push(descriptor.id.clone());
+    f.request(send(&channel, post))?;
+    let f = f.reopen();
+    let access = FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        admit: &|ws| f.authority(&f.user, ws),
+        cancelled: &|| false,
+    };
+    let (_, mut reader) = f.engine.open_file(&access, &channel, &descriptor.id)?;
+    let mut read_hash = Sha256::new();
+    assert_eq!(std::io::copy(&mut reader, &mut read_hash)?, length);
+    assert_eq!(
+        format!("{:x}", read_hash.finalize()),
+        descriptor.file.unwrap().sha256
+    );
+    eprintln!(
+        "retained disk: {} bytes; SQLite: {} bytes",
+        reader.metadata()?.blocks() * 512,
+        f.root.path().join("channels.sqlite3").metadata()?.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn retained_quota_protects_reservations_and_reclaims_expired_pngs() -> Result<()> {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let sample = png();
+    let existing = uploaded(f.request(upload(&channel, sample.clone()))?);
+    let enabled = Cell::new(true);
+    let access = FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        cancelled: &|| false,
+        admit: &|ws| {
+            let mut authority = f.authority(&f.user, ws)?;
+            authority.writable = enabled.get();
+            Ok(authority)
+        },
+    };
+    f.sql("UPDATE channel_file_budget SET total_files=65535");
+    let FileUploadStart::Write(writer) = f.engine.begin_file(&access, &channel, "slot", spec(0))?
+    else {
+        panic!("expected reservation")
+    };
+    assert!(f.request(upload(&channel, sample.clone())).is_err());
+    // The PNG already reserved its eventual host snapshot.
+    assert!(f.engine.open_file(&access, &channel, &existing.id).is_ok());
+    enabled.set(false);
+    let empty_hash = format!("{:x}", Sha256::digest([]));
+    assert!(f.engine.finish_file(&access, writer, &empty_hash).is_err());
+    enabled.set(true);
+    assert!(matches!(
+        f.engine.file_status(&access, &channel, "slot")?,
+        FileUploadStatus::Missing
+    ));
+    capture(&f, &f.user, &channel, "take-slot", &[])?;
+    assert!(f.request(upload(&channel, sample.clone())).is_err());
+    f.sql("UPDATE staged_attachments SET expires_ms=0");
+    assert!(matches!(
+        f.request(upload(&channel, sample))?,
+        ChannelResponse::AttachmentUploaded { .. }
+    ));
+    Ok(())
 }

@@ -66,11 +66,16 @@ impl Entry {
             + self.meta_rows()
             + self.layout.len().max(1)
             + self.message.attachments.len()
-                * (1 + if graphics {
-                    chat_images::PREVIEW_ROWS as usize
-                } else {
-                    0
-                })
+            + if graphics {
+                self.message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.media_type == AttachmentMediaType::Png)
+                    .count()
+                    * usize::from(chat_images::PREVIEW_ROWS)
+            } else {
+                0
+            }
     }
 }
 
@@ -2402,8 +2407,7 @@ fn paint_history(
         }
         line += entry.layout.len().max(1);
         for attachment in &entry.message.attachments {
-            let bulk_file =
-                attachment.media_type == bkpr_protocol::channels::AttachmentMediaType::File;
+            let bulk_file = attachment.media_type == AttachmentMediaType::File;
             if let Some(y) = relative(line) {
                 let alt = attachment
                     .alt_text
@@ -2432,9 +2436,9 @@ fn paint_history(
                 );
             }
             line += 1;
-            if graphics {
+            if graphics && !bulk_file {
                 let preview = usize::from(chat_images::PREVIEW_ROWS);
-                if !bulk_file && line < end && line + preview > start {
+                if line < end && line + preview > start {
                     wanted.push(attachment.id.clone());
                     images.append(
                         &mut paint.images,

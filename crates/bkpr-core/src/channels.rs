@@ -126,7 +126,8 @@ pub(crate) enum RosterScope<'a> {
 /// Channel storage and bounded subscription admission for one exclusively leased session.
 pub struct ChannelEngine {
     root: Arc<Path>,
-    session_id: Option<String>,
+    session_id: String,
+    file_cleanup: Mutex<()>,
     uploads: Arc<Mutex<store::files::ActiveUploads>>,
     store: Mutex<StoreSlot>,
     store_ready: Condvar,
@@ -183,11 +184,16 @@ struct Subscription {
 }
 
 impl ChannelEngine {
-    /// Construct a lazy engine beneath an existing private, exclusively leased session root.
-    pub fn new(root: PathBuf) -> Self {
+    #[cfg(test)]
+    fn new(root: PathBuf) -> Self {
+        Self::with_identity(root, "fixture-session".into())
+    }
+
+    fn with_identity(root: PathBuf, session_id: String) -> Self {
         Self {
             root: root.into(),
-            session_id: None,
+            session_id,
+            file_cleanup: Mutex::new(()),
             uploads: Arc::default(),
             store: Mutex::new(StoreSlot::Idle(None)),
             store_ready: Condvar::new(),
@@ -203,9 +209,9 @@ impl ChannelEngine {
         }
     }
 
-    pub(crate) fn for_session(root: PathBuf, session: &SessionInfo) -> Self {
-        let mut engine = Self::new(root);
-        engine.session_id = Some(session.session_id.clone());
+    /// Construct a lazy engine beneath the private, exclusively leased root of the identified session.
+    pub fn for_session(root: PathBuf, session: &SessionInfo) -> Self {
+        let mut engine = Self::with_identity(root, session.session_id.clone());
         engine.attention_origin = Some(
             serde_json::to_string(&attention_session(session))
                 .expect("typed attention origin serialization is infallible"),
@@ -307,6 +313,26 @@ impl ChannelEngine {
                 )
                 .map(|response| (response, false));
         }
+        if let ChannelRequest::ResolveAttachment {
+            channel_id,
+            attachment_id,
+        } = &request
+        {
+            let (attachment, _) = self.resolve_routed(
+                channel_id,
+                attachment_id,
+                routes.workspace,
+                &|ws| admit(ws, RosterScope::Workspace),
+                &cancelled,
+                |authority| {
+                    Ok(
+                        store::files::file_principal(authority, routes.exact_mentions)?
+                            .into_owned(),
+                    )
+                },
+            )?;
+            return Ok((ChannelResponse::AttachmentResolved { attachment }, false));
+        }
         let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
         let with_store = |deadline| {
             self.acquire_store(deadline, &cancelled)
@@ -323,6 +349,7 @@ impl ChannelEngine {
             })?;
             drop(writer);
             validate_image(upload)?;
+            self.clean_files(&cancelled)?;
         }
         let mut writer = with_store(Instant::now() + STORE_WAIT)?;
         writer.run(&workspace_open, |store| {
@@ -366,7 +393,7 @@ impl ChannelEngine {
 
     /// Share post/tenure serialization without making volatile revocation
     /// depend on unrelated durable wake reconciliation.
-    pub(crate) fn with_role_store<T>(
+    pub(crate) fn with_channel_store<T>(
         &self,
         cancelled: &impl Fn() -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
@@ -478,10 +505,8 @@ impl ChannelEngine {
                 drop(slot);
                 if writer.store.is_none() {
                     let mut store =
-                        store::Store::open(&self.root).map_err(StoreAdmission::Storage)?;
-                    if let Some(id) = &self.session_id {
-                        store.set_session_id(id);
-                    }
+                        store::Store::open_for(&self.root, &self.session_id, self.uploads.clone())
+                            .map_err(StoreAdmission::Storage)?;
                     store.launch_active = Some(self.launch_active.clone());
                     writer.store = Some(store);
                 }

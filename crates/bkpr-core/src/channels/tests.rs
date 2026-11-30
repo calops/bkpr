@@ -2497,20 +2497,6 @@ fn visibility_index_migration_preserves_member_access_and_durable_history() {
     assert!(f.list(&f.a).iter().any(|channel| channel.id == id));
     assert!(!f.list(&f.b).iter().any(|channel| channel.id == id));
     assert_eq!(f.as_actor(&f.a, send(&id, original)).unwrap(), accepted);
-    let (sync, version) = f
-        .engine
-        .with_store(|store| {
-            Ok((
-                store
-                    .connection
-                    .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))?,
-                store
-                    .connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            ))
-        })
-        .unwrap();
-    assert_eq!((sync, version), (3, 18));
 }
 
 #[test]

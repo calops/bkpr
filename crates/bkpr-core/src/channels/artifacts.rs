@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::{CStr, OsStr},
     fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Write},
@@ -6,23 +7,140 @@ use std::{
     os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
 };
 
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::MAX_FILE_ATTACHMENT_BYTES;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, digest::Output};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const DIRECTORY: &str = "channel-artifacts";
 const STAGING_PREFIX: &str = ".pending-";
-const STAGING_RANDOM_BYTES: usize = 16;
 const CONTENT_PREFIX_BYTES: usize = 256;
 const MAX_EXTENSION_BYTES: usize = 16;
 const LEAF_BUFFER_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1 + MAX_EXTENSION_BYTES + 1;
+const DISK_RESERVE: u64 = 256 << 20;
+
+static DISK_VOLUMES: LazyLock<Mutex<HashMap<u64, Weak<DiskVolume>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct DiskVolume {
+    device: u64,
+    budget: Mutex<DiskBudget>,
+}
+
+#[derive(Default)]
+struct DiskBudget {
+    unwritten: u64,
+    written: u128,
+}
+
+impl DiskBudget {
+    fn reserve(&mut self, available: u64, written_at_probe: u128, bytes: u64) -> Result<()> {
+        // A write credited during the probe might not be reflected in its free-space sample.
+        let concurrent_writes = self.written - written_at_probe;
+        let needed = u128::from(DISK_RESERVE) + u128::from(self.unwritten) + u128::from(bytes);
+        ensure!(
+            needed <= u128::from(available).saturating_sub(concurrent_writes),
+            "insufficient free disk for attachment"
+        );
+        self.unwritten += bytes;
+        Ok(())
+    }
+
+    fn record_write(&mut self, bytes: u64) {
+        self.unwritten -= bytes;
+        self.written += u128::from(bytes);
+    }
+}
+
+impl DiskVolume {
+    fn shared(device: u64) -> Arc<Self> {
+        let mut volumes = DISK_VOLUMES.lock().unwrap();
+        if let Some(volume) = volumes.get(&device).and_then(Weak::upgrade) {
+            return volume;
+        }
+        let volume = Arc::new(Self {
+            device,
+            budget: Mutex::default(),
+        });
+        volumes.insert(device, Arc::downgrade(&volume));
+        volume
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        bytes: u64,
+        probe: impl FnOnce() -> Result<u64>,
+    ) -> Result<DiskReservation> {
+        let written_at_probe = self.budget.lock().unwrap().written;
+        let available = probe()?;
+        self.budget
+            .lock()
+            .unwrap()
+            .reserve(available, written_at_probe, bytes)?;
+        Ok(DiskReservation {
+            volume: Arc::clone(self),
+            unwritten: bytes,
+        })
+    }
+}
+
+impl Drop for DiskVolume {
+    fn drop(&mut self) {
+        let mut volumes = DISK_VOLUMES.lock().unwrap();
+        if volumes
+            .get(&self.device)
+            .is_some_and(|volume| volume.strong_count() == 0)
+        {
+            volumes.remove(&self.device);
+        }
+    }
+}
+
+struct DiskReservation {
+    volume: Arc<DiskVolume>,
+    unwritten: u64,
+}
+
+impl DiskReservation {
+    fn record_write(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.volume.budget.lock().unwrap().record_write(bytes);
+            self.unwritten -= bytes;
+        }
+    }
+
+    fn release_remaining(&mut self) {
+        if self.unwritten != 0 {
+            let mut budget = self.volume.budget.lock().unwrap();
+            budget.unwritten -= std::mem::take(&mut self.unwritten);
+        }
+    }
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        self.release_remaining();
+    }
+}
+
+fn available_bytes(file: &File) -> Result<u64> {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor is live and stats points to writable storage for fstatvfs.
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("inspect channel artifact free disk space");
+    }
+    // SAFETY: fstatvfs succeeded and initialized stats.
+    let stats = unsafe { stats.assume_init() };
+    let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    Ok(u64::try_from(available).unwrap_or(u64::MAX))
+}
 
 /// Private on-disk snapshots for one session. The channel store owns their retention policy.
+#[derive(Clone)]
 pub(super) struct Artifacts(Arc<Directory>);
 
 struct Directory {
@@ -30,6 +148,7 @@ struct Directory {
     file: File,
     device: u64,
     inode: u64,
+    volume: OnceLock<Arc<DiskVolume>>,
 }
 
 impl Artifacts {
@@ -58,11 +177,12 @@ impl Artifacts {
             file,
             device: metadata.dev(),
             inode: metadata.ino(),
+            volume: OnceLock::new(),
         })))
     }
 
-    /// Starts a temporary snapshot for a unique canonical UUID and a length of at most 1 GiB.
-    /// Only a short ASCII alphanumeric extension from the display name is used on disk.
+    /// Starts a temporary snapshot for a canonical UUID and reserves shared disk headroom.
+    /// The length is at most 1 GiB; only a short ASCII alphanumeric extension is used on disk.
     pub(super) fn start(
         &self,
         id: &str,
@@ -76,12 +196,25 @@ impl Artifacts {
         let path = self.0.artifact_path(id, display_name)?;
         let temporary = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
-            .rand_bytes(STAGING_RANDOM_BYTES)
+            .suffix(id)
+            .rand_bytes(0)
             .permissions(Permissions::from_mode(0o600))
             .tempfile_in(&self.0.path)
             .context("create temporary channel artifact")?;
+        let device = temporary.as_file().metadata()?.dev();
+        if device != self.0.device {
+            // Overlay directories and their newly created files can report different devices.
+            self.0.check()?;
+        }
+        let volume = self.0.volume.get_or_init(|| DiskVolume::shared(device));
+        ensure!(
+            volume.device == device,
+            "channel artifact filesystem changed"
+        );
+        let reservation = volume.reserve(length, || available_bytes(temporary.as_file()))?;
         Ok(ArtifactWriter {
             temporary: Some(temporary),
+            reservation,
             directory: Arc::clone(&self.0),
             path,
             length,
@@ -122,69 +255,31 @@ impl Artifacts {
         Ok(file)
     }
 
-    /// Removes and syncs the snapshot for the original display name; absence is a no-op.
+    /// Unlinks the checked snapshot for the original display name; absence is a no-op.
     pub(super) fn remove(&self, id: &str, display_name: &str) -> Result<()> {
-        let path = self.0.artifact_path(id, display_name)?;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                check_snapshot(&metadata)?;
-                self.0.unlink(&path)?;
-                self.0.sync()
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("inspect channel artifact for removal"),
-        }
+        self.0
+            .remove(&self.0.artifact_path(id, display_name)?, check_snapshot)
     }
 
-    /// Deletes interrupted staging files and snapshots absent from committed metadata.
-    /// Call once before admitting writers. Unsafe entries and lookup failures abort recovery.
-    pub(super) fn recover(&self, mut keep: impl FnMut(&str) -> Result<bool>) -> Result<()> {
-        self.0.check()?;
-        let mut removed = false;
-        for entry in fs::read_dir(&self.0.path).context("scan channel artifacts")? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_str().context("invalid channel artifact filename")?;
-            let metadata = entry.metadata()?;
-            if let Some(random) = name.strip_prefix(STAGING_PREFIX) {
-                ensure!(
-                    random.len() == STAGING_RANDOM_BYTES
-                        && random.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-                    "invalid channel staging filename"
-                );
-                ensure!(
-                    metadata.is_file()
-                        && metadata.uid() == unsafe { libc::geteuid() }
-                        && metadata.mode() & 0o7777 & !0o600 == 0
-                        && (metadata.nlink() == 1 || metadata.mode() & 0o7777 == 0o400),
-                    "unsafe channel staging file"
-                );
-            } else {
-                let id = if let Some((id, extension)) = name.split_once('.') {
-                    ensure!(
-                        storage_extension(extension),
-                        "invalid channel artifact extension"
-                    );
-                    id
-                } else {
-                    name
-                };
-                check_id(id)?;
-                check_artifact(&metadata)?;
-                if keep(id)? {
-                    ensure!(metadata.nlink() == 1, "linked retained channel artifact");
-                    continue;
-                }
-                // A crash in tempfile's no-replace fallback can leave both names for an orphan.
-                // Neither name can have committed metadata until finish has checked the link count.
-            }
-            self.0.unlink(Path::new(name))?;
-            removed = true;
-        }
-        if removed {
-            self.0.sync()?;
-        }
-        Ok(())
+    /// Unlinks the exact staging name recorded for an interrupted publication.
+    pub(super) fn remove_pending(&self, id: &str) -> Result<()> {
+        check_id(id)?;
+        let mut leaf = [0; STAGING_PREFIX.len() + uuid::fmt::Hyphenated::LENGTH];
+        leaf[..STAGING_PREFIX.len()].copy_from_slice(STAGING_PREFIX.as_bytes());
+        leaf[STAGING_PREFIX.len()..].copy_from_slice(id.as_bytes());
+        self.0.remove(&self.0.checked_path(&leaf)?, check_pending)
+    }
+
+    /// Checks whether two display names map to the same snapshot name for this ID.
+    pub(super) fn same_leaf(&self, id: &str, a: &str, b: &str) -> Result<bool> {
+        let mut a_leaf = [0; LEAF_BUFFER_BYTES];
+        let mut b_leaf = [0; LEAF_BUFFER_BYTES];
+        Ok(artifact_name(id, a, &mut a_leaf)? == artifact_name(id, b, &mut b_leaf)?)
+    }
+
+    /// Makes a completed batch of snapshot removals durable.
+    pub(super) fn sync_removals(&self) -> Result<()> {
+        self.0.sync()
     }
 }
 
@@ -195,12 +290,26 @@ impl Directory {
 
     fn artifact_path(&self, id: &str, display_name: &str) -> Result<PathBuf> {
         let mut leaf = [0; LEAF_BUFFER_BYTES];
-        let leaf = artifact_name(id, display_name, &mut leaf)?.to_bytes();
+        self.checked_path(artifact_name(id, display_name, &mut leaf)?.to_bytes())
+    }
+
+    fn checked_path(&self, leaf: &[u8]) -> Result<PathBuf> {
         self.check()?;
         let mut path = PathBuf::with_capacity(self.path.as_os_str().len() + 1 + leaf.len());
         path.push(&self.path);
         path.push(OsStr::from_bytes(leaf));
         Ok(path)
+    }
+
+    fn remove(&self, path: &Path, check: impl FnOnce(&Metadata) -> Result<()>) -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                check(&metadata)?;
+                self.unlink(path)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("inspect channel artifact for removal"),
+        }
     }
 
     fn unlink(&self, path: &Path) -> Result<()> {
@@ -217,7 +326,10 @@ impl Directory {
         let name = CStr::from_bytes_with_nul(&leaf[..=bytes.len()])?;
         // SAFETY: the directory descriptor and NUL-terminated name remain live.
         if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error()).context("remove channel artifact file");
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error).context("remove channel artifact file");
+            }
         }
         Ok(())
     }
@@ -275,7 +387,33 @@ fn check_snapshot(metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
-fn check_id(id: &str) -> Result<()> {
+fn check_pending(metadata: &Metadata) -> Result<()> {
+    let mode = metadata.mode() & 0o7777;
+    // A crash in tempfile's no-replace fallback can leave both names for an orphan.
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.len() <= MAX_FILE_ATTACHMENT_BYTES
+            && mode & !0o600 == 0
+            && (metadata.nlink() == 1 || (metadata.nlink() == 2 && mode == 0o400)),
+        "unsafe channel staging file"
+    );
+    Ok(())
+}
+
+/// Identifies the checked inode and its exact length and change time.
+pub(super) fn file_stamp(metadata: &Metadata) -> [u8; 40] {
+    let mut stamp = [0; 40];
+    stamp[..8].copy_from_slice(&metadata.dev().to_le_bytes());
+    stamp[8..16].copy_from_slice(&metadata.ino().to_le_bytes());
+    stamp[16..24].copy_from_slice(&metadata.len().to_le_bytes());
+    stamp[24..32].copy_from_slice(&metadata.ctime().to_le_bytes());
+    stamp[32..].copy_from_slice(&metadata.ctime_nsec().to_le_bytes());
+    stamp
+}
+
+/// Rejects IDs that are not lowercase hyphenated UUIDs before recording an artifact intent.
+pub(super) fn check_id(id: &str) -> Result<()> {
     let uuid = Uuid::parse_str(id).context("invalid channel artifact UUID")?;
     ensure!(
         uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == id,
@@ -296,7 +434,9 @@ fn artifact_name<'a>(
         buffer[end] = b'.';
         let start = end + 1;
         end = start + extension.len();
-        buffer[start..end].copy_from_slice(extension.as_bytes());
+        for (slot, byte) in buffer[start..end].iter_mut().zip(extension.bytes()) {
+            *slot = byte.to_ascii_lowercase();
+        }
     }
     buffer[end] = 0;
     Ok(CStr::from_bytes_with_nul(&buffer[..=end])?)
@@ -316,6 +456,7 @@ fn storage_extension(extension: &str) -> bool {
 /// Bounded streaming snapshot writer. Dropping it before publication removes the temporary file.
 pub(super) struct ArtifactWriter {
     temporary: Option<NamedTempFile>,
+    reservation: DiskReservation,
     directory: Arc<Directory>,
     path: PathBuf,
     length: u64,
@@ -327,21 +468,36 @@ pub(super) struct ArtifactWriter {
 impl ArtifactWriter {
     /// Verifies the exact length and lowercase SHA-256, then durably publishes without replacing.
     pub(super) fn finish(self, expected_sha256: &str) -> Result<PublishedArtifact> {
+        Ok(self.finish_inner(Some(expected_sha256))?.0)
+    }
+
+    /// Durably publishes the exact-length snapshot and returns its computed lowercase SHA-256.
+    pub(super) fn finish_computed(self) -> Result<(PublishedArtifact, String)> {
+        let (artifact, digest) = self.finish_inner(None)?;
+        Ok((artifact, format!("{digest:x}")))
+    }
+
+    fn finish_inner(
+        self,
+        expected_sha256: Option<&str>,
+    ) -> Result<(PublishedArtifact, Output<Sha256>)> {
         let temporary = self.temporary.context("channel artifact writer failed")?;
         ensure!(self.written == self.length, "incomplete channel artifact");
         let digest = self.sha256.finalize();
-        let expected = expected_sha256.as_bytes();
-        let hex = b"0123456789abcdef";
-        ensure!(
-            expected.len() == digest.len() * 2
-                && digest
-                    .iter()
-                    .zip(expected.chunks_exact(2))
-                    .all(|(&byte, digits)| {
-                        digits == [hex[(byte >> 4) as usize], hex[(byte & 15) as usize]]
-                    }),
-            "channel artifact SHA-256 mismatch"
-        );
+        if let Some(expected) = expected_sha256 {
+            let expected = expected.as_bytes();
+            let hex = b"0123456789abcdef";
+            ensure!(
+                expected.len() == digest.len() * 2
+                    && digest
+                        .iter()
+                        .zip(expected.chunks_exact(2))
+                        .all(|(&byte, digits)| {
+                            digits == [hex[(byte >> 4) as usize], hex[(byte & 15) as usize]]
+                        }),
+                "channel artifact SHA-256 mismatch"
+            );
+        }
         temporary
             .as_file()
             .set_permissions(Permissions::from_mode(0o400))?;
@@ -355,20 +511,22 @@ impl ArtifactWriter {
             .map_err(|error| error.error)
             .context("publish channel artifact")?;
         let prefix = &self.prefix[..self.written.min(CONTENT_PREFIX_BYTES as u64) as usize];
-        let published = PublishedArtifact {
+        let mut published = PublishedArtifact {
             directory: self.directory,
             path: self.path,
             executable: executable_content(prefix),
+            stamp: [0; 40],
             rollback: true,
         };
+        published.directory.sync()?;
         let metadata = file.metadata()?;
         check_snapshot(&metadata)?;
         ensure!(
             metadata.len() == self.length,
             "channel artifact length changed"
         );
-        published.directory.sync()?;
-        Ok(published)
+        published.stamp = file_stamp(&metadata);
+        Ok((published, digest))
     }
 
     fn temporary(&mut self) -> io::Result<&mut NamedTempFile> {
@@ -377,11 +535,16 @@ impl ArtifactWriter {
             .ok_or_else(|| io::Error::other("channel artifact writer failed"))
     }
 
+    fn discard(&mut self) {
+        self.temporary = None;
+        self.reservation.release_remaining();
+    }
+
     fn record_result<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
         if let Err(error) = &result
             && error.kind() != io::ErrorKind::Interrupted
         {
-            self.temporary = None;
+            self.discard();
         }
         result
     }
@@ -390,7 +553,7 @@ impl ArtifactWriter {
 impl Write for ArtifactWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.length - self.written {
-            self.temporary = None;
+            self.discard();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "channel artifact exceeds declared length",
@@ -407,6 +570,7 @@ impl Write for ArtifactWriter {
             }
         });
         let count = self.record_result(result)?;
+        self.reservation.record_write(count as u64);
         self.sha256.update(&bytes[..count]);
         if self.written < CONTENT_PREFIX_BYTES as u64 {
             let start = self.written as usize;
@@ -428,6 +592,7 @@ pub(super) struct PublishedArtifact {
     directory: Arc<Directory>,
     path: PathBuf,
     executable: bool,
+    stamp: [u8; 40],
     rollback: bool,
 }
 
@@ -435,6 +600,11 @@ impl PublishedArtifact {
     /// Returns the absolute path to the immutable snapshot on the owning host.
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the checked inode stamp recorded after durable publication.
+    pub(super) fn stamp(&self) -> &[u8; 40] {
+        &self.stamp
     }
 
     /// Flags recognized executable or launcher content, extensions and MIME labels.
@@ -454,7 +624,7 @@ impl PublishedArtifact {
             .any(|candidate| mime.eq_ignore_ascii_case(candidate))
     }
 
-    /// Disarms rollback after durable metadata registration.
+    /// Hands rollback to the durable intent before a potentially ambiguous SQLite commit.
     pub(super) fn retain(mut self) {
         self.rollback = false;
     }
@@ -601,6 +771,28 @@ mod tests {
     }
 
     #[test]
+    fn disk_admission_shares_headroom_without_charging_completed_writes_twice() {
+        let volume = DiskVolume::shared(u64::MAX);
+        let another_session = DiskVolume::shared(u64::MAX);
+        let other_volume = DiskVolume::shared(u64::MAX - 1);
+        let free = DISK_RESERVE + 100;
+        let mut upload = volume.reserve(80, || Ok(free)).unwrap();
+        assert!(another_session.reserve(21, || Ok(free)).is_err());
+        assert!(other_volume.reserve(100, || Ok(free)).is_ok());
+
+        let stale = another_session.reserve(21, || {
+            upload.record_write(60);
+            Ok(free)
+        });
+        assert!(stale.is_err());
+        let fresh = || Ok(free - 60);
+        let _another_upload = another_session.reserve(20, fresh).unwrap();
+        assert!(volume.reserve(1, fresh).is_err());
+        drop(upload);
+        assert!(volume.reserve(20, fresh).is_ok());
+    }
+
+    #[test]
     fn snapshots_are_private_read_only_and_retained_only_on_commit() {
         let root = private_root();
         let artifacts = Artifacts::open(root.path()).unwrap();
@@ -611,8 +803,12 @@ mod tests {
             let path = artifacts.path(&id, DISPLAY_NAME).unwrap();
             assert_eq!(published.path(), path);
             assert!(path.is_absolute());
+            assert_eq!(
+                published.stamp(),
+                &file_stamp(&fs::metadata(&path).unwrap())
+            );
             assert_eq!(path.file_stem().unwrap(), id.as_str());
-            assert_eq!(path.extension().unwrap(), "TXT");
+            assert_eq!(path.extension().unwrap(), "txt");
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o400);
             path
@@ -624,6 +820,7 @@ mod tests {
         let mut reader = artifacts.open_reader(&id, DISPLAY_NAME).unwrap();
         artifacts.remove(&id, DISPLAY_NAME).unwrap();
         artifacts.remove(&id, DISPLAY_NAME).unwrap();
+        artifacts.sync_removals().unwrap();
         assert!(!path.exists());
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents).unwrap();
@@ -635,6 +832,16 @@ mod tests {
         let root = private_root();
         let artifacts = Artifacts::open(root.path()).unwrap();
         let one = Uuid::new_v4().to_string();
+        assert!(
+            artifacts
+                .same_leaf(&one, DISPLAY_NAME, "other.txt")
+                .unwrap()
+        );
+        assert!(
+            !artifacts
+                .same_leaf(&one, DISPLAY_NAME, "other.pdf")
+                .unwrap()
+        );
         let two = Uuid::new_v4().to_string();
         let first = publish(&artifacts, &one, b"first");
         let second = publish(&artifacts, &two, b"second");
@@ -645,7 +852,8 @@ mod tests {
         for name in ["bad.ext/target", "name.é", "name.verylongextension"] {
             let id = Uuid::new_v4().to_string();
             let writer = artifacts.start(&id, 0, name).unwrap();
-            let snapshot = writer.finish(&digest(b"")).unwrap();
+            let (snapshot, sha256) = writer.finish_computed().unwrap();
+            assert_eq!(sha256, digest(b""));
             assert_eq!(snapshot.path().file_name().unwrap(), id.as_str());
             assert_eq!(snapshot.path().parent(), first.path().parent());
         }
@@ -662,11 +870,7 @@ mod tests {
                 .start(&id, MAX_FILE_ATTACHMENT_BYTES + 1, DISPLAY_NAME)
                 .is_err()
         );
-        drop(
-            artifacts
-                .start(&id, MAX_FILE_ATTACHMENT_BYTES, DISPLAY_NAME)
-                .unwrap(),
-        );
+        drop(artifacts.start(&id, 3, DISPLAY_NAME).unwrap());
         assert!(artifacts.path(&id, DISPLAY_NAME).is_err());
 
         let mut writer = artifacts.start(&id, 3, DISPLAY_NAME).unwrap();
@@ -714,37 +918,34 @@ mod tests {
     }
 
     #[test]
-    fn recovery_cleans_interrupted_staging_and_unregistered_publication() {
+    fn targeted_removal_cleans_interrupted_staging_and_linked_publication() {
         let root = private_root();
         let artifacts = Artifacts::open(root.path()).unwrap();
-        let keep = Uuid::new_v4().to_string();
+        let directory = root.path().join(DIRECTORY);
         let orphan = Uuid::new_v4().to_string();
-        publish(&artifacts, &keep, b"committed").retain();
+        let interrupted = Uuid::new_v4().to_string();
+        let staged = directory.join(format!("{STAGING_PREFIX}{interrupted}"));
+        let alias = directory.join(format!("{STAGING_PREFIX}{orphan}"));
+
         let published = publish(&artifacts, &orphan, b"orphan");
-        let alias = root
-            .path()
-            .join(DIRECTORY)
-            .join(".pending-AAAAAAAAAAAAAAAA");
         fs::hard_link(published.path(), &alias).unwrap();
         published.retain();
-        let (_, interrupted) = tempfile::Builder::new()
-            .prefix(STAGING_PREFIX)
-            .rand_bytes(STAGING_RANDOM_BYTES)
-            .tempfile_in(root.path().join(DIRECTORY))
+        let (_, path) = artifacts
+            .start(&interrupted, 0, DISPLAY_NAME)
+            .unwrap()
+            .temporary
             .unwrap()
             .keep()
             .unwrap();
-        drop(artifacts);
+        assert_eq!(path, staged);
 
-        let artifacts = Artifacts::open(root.path()).unwrap();
-        artifacts.recover(|id| Ok(id == keep)).unwrap();
-        assert!(!interrupted.exists());
+        artifacts.remove_pending(&interrupted).unwrap();
+        artifacts.remove_pending(&orphan).unwrap();
+        artifacts.remove(&orphan, DISPLAY_NAME).unwrap();
+        artifacts.sync_removals().unwrap();
+        assert!(!staged.exists());
         assert!(!alias.exists());
         assert!(artifacts.path(&orphan, DISPLAY_NAME).is_err());
-        assert_eq!(
-            fs::read(artifacts.path(&keep, DISPLAY_NAME).unwrap()).unwrap(),
-            b"committed"
-        );
     }
 
     #[test]
@@ -767,11 +968,12 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         let target = other.path().join("untouched");
         fs::write(&target, b"untouched").unwrap();
-        symlink(&target, artifact_root.join(format!("{id}.TXT"))).unwrap();
+        symlink(&target, artifact_root.join(format!("{id}.txt"))).unwrap();
         assert!(artifacts.path(&id, DISPLAY_NAME).is_err());
         assert!(artifacts.open_reader(&id, DISPLAY_NAME).is_err());
         assert!(artifacts.remove(&id, DISPLAY_NAME).is_err());
-        assert!(artifacts.recover(|_| Ok(false)).is_err());
+        symlink(&target, artifact_root.join(format!("{STAGING_PREFIX}{id}"))).unwrap();
+        assert!(artifacts.remove_pending(&id).is_err());
         assert_eq!(fs::read(target).unwrap(), b"untouched");
     }
 
