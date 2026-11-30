@@ -333,15 +333,6 @@ pub enum AttachmentMediaType {
     File,
 }
 
-/// Declared source format eligible for a generated attachment thumbnail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttachmentThumbnailFormat {
-    /// A static PNG source.
-    Png,
-    /// A JPEG source.
-    Jpeg,
-}
-
 /// PNG bytes for the legacy bounded channel upload.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -528,26 +519,14 @@ impl AttachmentDescriptor {
         Ok(attachment)
     }
 
-    /// Whether this attachment's declared media type has a thumbnail decoder.
+    /// Whether this attachment is declared as an eligible PNG source for a thumbnail.
     /// This is a hint; source contents, size and caller authority are not verified.
     pub fn may_have_thumbnail(&self) -> bool {
-        self.thumbnail_format().is_some()
-    }
-
-    /// The only source format a thumbnail decoder should accept for this descriptor.
-    pub fn thumbnail_format(&self) -> Option<AttachmentThumbnailFormat> {
         match self.media_type {
-            AttachmentMediaType::Png => Some(AttachmentThumbnailFormat::Png),
-            AttachmentMediaType::File => {
-                let file = self.file.as_ref().filter(|file| !file.download_only)?;
-                if file.mime_type.eq_ignore_ascii_case("image/png") {
-                    Some(AttachmentThumbnailFormat::Png)
-                } else if file.mime_type.eq_ignore_ascii_case("image/jpeg") {
-                    Some(AttachmentThumbnailFormat::Jpeg)
-                } else {
-                    None
-                }
-            }
+            AttachmentMediaType::Png => true,
+            AttachmentMediaType::File => self.file.as_ref().is_some_and(|file| {
+                !file.download_only && file.mime_type.eq_ignore_ascii_case("image/png")
+            }),
         }
     }
 }

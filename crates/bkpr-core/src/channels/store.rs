@@ -500,10 +500,9 @@ impl Store {
         let (attachment, stamp) = self
             .stored_file(channel, attachment_id, &authority.actor.id, &principal)?
             .context("channel attachment unavailable")?;
-        let Some(format) = attachment.thumbnail_format() else {
-            return Ok(None);
-        };
-        if !(1..=thumbnail::MAX_SOURCE_BYTES).contains(&(attachment.byte_len as usize)) {
+        if !attachment.may_have_thumbnail()
+            || !(1..=thumbnail::MAX_SOURCE_BYTES).contains(&(attachment.byte_len as usize))
+        {
             return Ok(None);
         }
         Ok(Some(thumbnail::Input::Snapshot {
@@ -512,7 +511,6 @@ impl Store {
             file: attachment
                 .file
                 .context("missing attachment file metadata")?,
-            format,
             byte_len: attachment.byte_len,
             stamp,
         }))
