@@ -227,8 +227,10 @@ impl ChannelEngine {
         access: &FileAccess<'_>,
         channel: &ChannelId,
     ) -> Result<()> {
-        self.with_role_store(&access.cancelled, |store| {
-            store.file_reader(access, channel).map(|_| ())
+        self.with_channel_store(&access.cancelled, |store| {
+            store
+                .file_access(channel, access.admit, access.workspace)
+                .map(|_| ())
         })
     }
 
@@ -456,11 +458,6 @@ fn valid_scope(access: &FileAccess<'_>, key: &str) -> Result<()> {
 }
 
 impl Store {
-    fn file_reader(&self, access: &FileAccess<'_>, channel: &ChannelId) -> Result<ParticipantId> {
-        let (_, authority) = self.file_access(channel, access.admit, access.workspace)?;
-        Ok(authority.actor.id)
-    }
-
     fn file_access(
         &self,
         channel: &ChannelId,
