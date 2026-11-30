@@ -271,13 +271,18 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         mode = paths[0].stat().st_mode & 0o777
         paths[0].chmod(0)
         try:
+            command = shlex.join([str(checksum), "--", str(paths[0])])
+            providers[receiver].pi_bash(f"if LC_ALL=C {command} 2>&1; then exit 1; fi")
+            denial_text = providers[receiver].wait_result("pi", "bash", occurrence=2, timeout=30)
+            require("Permission denied" in denial_text, "Native peer could still read the protected file")
             denied = call(receiver, "channel_fetch", {"channel_id": channel_id, "attachment_id": ids[0]},
                           reject=True)
-            require("Permission denied" in denied.get("error", "") and denied.get("replayed") is False,
-                    "Inaccessible local reference reported success or triggered a replay")
+            require(denied.get("error") and denied.get("outcome_unknown") is False
+                    and denied.get("replayed") is False and "attachment" not in denied,
+                    "Inaccessible local reference returned an attachment or was replayed")
         finally:
             paths[0].chmod(mode)
-        results[receiver]["denied_reference"] = {"kind": "OS EACCES", "result": denied}
+        results[receiver]["denied_reference"] = {"native_read": denial_text, "resolve": denied}
         results[sender].update(post=post, peer_read=page, peer_local_sha256=stdout.splitlines())
 
     for provider in providers.values():
