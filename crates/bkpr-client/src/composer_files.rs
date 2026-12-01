@@ -94,7 +94,7 @@ impl DraftFile {
             }
         };
         if item.attempted.load(Ordering::Relaxed)
-            && let Some(ready) = client.status(channel, &item.key)?
+            && let Some(ready) = client.status(channel, &item.key, cancel)?
         {
             return Ok(ready.id);
         }
