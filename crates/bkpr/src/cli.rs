@@ -40,6 +40,30 @@ fn session_count(matches: &ArgMatches) -> usize {
             .map_or(0, |(_, child)| session_count(child))
 }
 
+fn parse_open_dimension(value: &str) -> Result<u16> {
+    anyhow::ensure!(
+        value.bytes().all(|byte| byte.is_ascii_digit()),
+        "expected a decimal terminal dimension"
+    );
+    Ok(value.parse()?)
+}
+
+/// Decode and validate the hidden helper's optional bootstrap geometry.
+pub fn helper_open_size(matches: &ArgMatches) -> Result<Option<bkpr_protocol::Size>> {
+    let Some(mut values) = matches.get_many::<u16>("open-session") else {
+        return Ok(None);
+    };
+    let mut next = || *values.next().expect("clap requires four dimensions");
+    let size = bkpr_protocol::Size {
+        cols: next(),
+        rows: next(),
+        cell_width: u32::from(next()),
+        cell_height: u32::from(next()),
+    };
+    bkpr_protocol::valid_size(size)?;
+    Ok(Some(size))
+}
+
 pub fn command() -> Command {
     let mut command = Command::new("bkpr")
         .version(env!("CARGO_PKG_VERSION"))
@@ -240,6 +264,14 @@ pub fn command() -> Command {
                         .long("stdio")
                         .required(true)
                         .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("open-session")
+                        .long("open-session")
+                        .hide(true)
+                        .num_args(4)
+                        .value_names(["COLS", "ROWS", "CELL_WIDTH", "CELL_HEIGHT"])
+                        .value_parser(parse_open_dimension),
                 ),
         )
         .subcommand(
@@ -468,7 +500,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
                 bail!("remote inspect does not forward an SSH agent");
             }
         } else if name == "__remote-helper" && matches.contains_id("session") {
-            bail!("the remote helper accepts only --stdio; the target is carried by its handshake");
+            bail!("the remote helper's target is carried by its handshake");
         }
     }
     if name == "resume"
@@ -911,8 +943,34 @@ mod tests {
     }
 
     #[test]
-    fn helper_has_only_the_fixed_stdio_invocation() {
-        assert!(parse(args(&["bkpr", "__remote-helper", "--stdio"])).is_ok());
+    fn helper_accepts_only_stdio_and_optional_open_session_geometry() {
+        let open_size = |values: &[&str]| {
+            let matches = parse(args(values))?;
+            helper_open_size(matches.subcommand_matches("__remote-helper").unwrap())
+        };
+        assert_eq!(
+            open_size(&["bkpr", "__remote-helper", "--stdio"]).unwrap(),
+            None
+        );
+        assert_eq!(
+            open_size(&[
+                "bkpr",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "123",
+                "45",
+                "8",
+                "17",
+            ])
+            .unwrap(),
+            Some(bkpr_protocol::Size {
+                cols: 123,
+                rows: 45,
+                cell_width: 8,
+                cell_height: 17,
+            }),
+        );
         for values in [
             vec!["bkpr", "__remote-helper"],
             vec!["bkpr", "__remote-helper", "--stdio", "--session", "name"],
@@ -924,8 +982,77 @@ mod tests {
                 "/tmp/socket",
             ],
             vec!["bkpr", "__remote-helper", "--stdio", "-d"],
+            vec![
+                "bkpr",
+                "__remote-helper",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+                "16",
+            ],
+            vec![
+                "bkpr",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+            ],
+            vec![
+                "bkpr",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+                "16",
+                "7",
+            ],
+            vec![
+                "bkpr",
+                "remote",
+                "-r",
+                "host",
+                "inspect",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+                "16",
+            ],
+            vec![
+                "bkpr",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+                "16",
+                "--open-session",
+                "80",
+                "24",
+                "8",
+                "16",
+            ],
         ] {
             assert!(parse(args(&values)).is_err(), "{values:?}");
+        }
+        for geometry in [
+            ["0", "24", "8", "16"],
+            ["501", "24", "8", "16"],
+            ["80", "301", "8", "16"],
+            ["80", "24", "257", "16"],
+            ["80", "24", "8", "65536"],
+            ["80", "24", "8", "+16"],
+            ["80", "24", "8", "0x10"],
+        ] {
+            let mut values = vec!["bkpr", "__remote-helper", "--stdio", "--open-session"];
+            values.extend(geometry);
+            assert!(open_size(&values).is_err(), "{values:?}");
         }
     }
 

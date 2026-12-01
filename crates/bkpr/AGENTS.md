@@ -4,6 +4,8 @@ Own user CLI/bootstrap, utility dispatch and native harness adapters; the defaul
 
 The launcher waits for one bounded readiness record on daemon stdout, then checks the private host socket and identity. Closing the readiness pipe cancels the wait, not the daemon. Do not infer readiness from the socket file alone.
 
+Only an initial interactive SSH attachment may invoke `__remote-helper --stdio --open-session COLS ROWS CELL_WIDTH CELL_HEIGHT`. Validate the compatible hello and any requested forwarded agent socket before resolving or starting the host. Open or recover through `session::ensure_server` with the helper host's own roots, working directory, HOME, shell and matching sibling `bkprd`. The plain `--stdio` invocation is existing-only, including headless access and reconnect. Keep daemon stdin null, readiness stdout private and stderr logged; never inherit the connection's SSH context into a long-lived daemon. Agent forwarding remains attachment-scoped and is not bootstrap state.
+
 `session/administration.rs` owns explicit stop routing independently of the native data-plane family. Inspect and fence the exact host/session incarnation over frozen BKPA v1; never escalate a session stop to a host signal. Pin the mutation connection before observation for known legacy native owners, validate private paths and named manifests, and never replay an uncertain shutdown.
 
 ## Harness authority

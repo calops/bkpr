@@ -126,7 +126,7 @@ fn helper_shell_invocation_preserves_literal_executable_and_fixed_arguments() {
     target.session_name = "'; touch injected; #".into();
     let output = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(helper_command(&target).unwrap())
+        .arg(helper_command(&target, None).unwrap())
         .current_dir(directory.path())
         .output()
         .unwrap();
@@ -150,12 +150,70 @@ fn destination_and_helper_injection_are_rejected_before_spawn() {
     ] {
         let mut target = target();
         target.destination = destination.into();
-        assert!(validate_target(&target).is_err());
+        assert!(ssh_command(&target, None).is_err());
     }
     let mut target = target();
     target.helper = Some("/helper\nbad".into());
-    assert!(validate_target(&target).is_err());
-    assert!(validate_target(&super::tests::target()).is_ok());
+    assert!(ssh_command(&target, None).is_err());
+    assert!(ssh_command(&super::tests::target(), None).is_ok());
+}
+
+#[test]
+fn loss_of_ssh_during_hello_cancels_the_blocking_resolver() {
+    runtime().block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(CHUNK * 2);
+        let (started, resolver_started) = oneshot::channel();
+        let (cancelled, resolver_cancelled) = oneshot::channel();
+        let server = tokio::spawn(helper_transport(server_io, move |hello, cancellation| {
+            assert_eq!(hello.session_name, "work");
+            runtime().block_on(async {
+                started.send(()).unwrap();
+                timeout(OPEN_TIMEOUT, cancellation.cancelled()).await?;
+                cancelled.send(()).unwrap();
+                bail!("remote startup cancelled");
+            })
+        }));
+        let (opens, open_rx) = mpsc::channel(1);
+        let (incoming, _incoming_rx) = mpsc::channel(1);
+        let client = tokio::spawn(drive_mux(
+            yamux::Connection::new(client_io.compat(), mux_config(), yamux::Mode::Client),
+            open_rx,
+            incoming,
+        ));
+        let mut control = timeout(OPEN_TIMEOUT, open_mux(&opens))
+            .await
+            .unwrap()
+            .unwrap()
+            .compat();
+        write_control(
+            &mut control,
+            &Control::Hello(Hello {
+                session_name: "work".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [7; 32],
+                forward_agent: false,
+            }),
+        )
+        .await
+        .unwrap();
+        timeout(OPEN_TIMEOUT, resolver_started)
+            .await
+            .unwrap()
+            .unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        let error = timeout(OPEN_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("during session resolution"));
+        timeout(OPEN_TIMEOUT, resolver_cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+    });
 }
 
 struct MuxFixture {

@@ -21,7 +21,7 @@ pub enum SessionTarget {
         /// One-shot bootstrap run off the terminal thread before registration.
         prepare: Option<PrepareLocal>,
     },
-    /// An existing session reached through its own SSH transport.
+    /// An SSH TUI attachment; only its first attempt may open the named session.
     Remote(crate::remote::RemoteTarget),
 }
 

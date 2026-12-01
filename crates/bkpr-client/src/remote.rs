@@ -1,9 +1,9 @@
-//! One owned OpenSSH transport to one existing native session. No reconnect or replay.
+//! One owned OpenSSH transport to one native session. No reconnect or replay.
 use crate::transport::client_lifetime::{ConnectionPurpose, Connector, Lifecycle};
 use crate::transport::{Endpoint, RegisteredClient};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    PROTOCOL_VERSION, SessionInfo, SpawnDefaults,
+    PROTOCOL_VERSION, SessionInfo, Size, SpawnDefaults,
     remote_wire::{self, Control, Hello, Welcome},
     wire,
 };
@@ -13,6 +13,7 @@ use futures::{
 };
 use std::{
     collections::VecDeque,
+    fmt::Write as _,
     io::Read,
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -74,7 +75,7 @@ impl std::fmt::Display for HandshakeInterrupted {
 pub struct RemoteTarget {
     /// OpenSSH destination, passed as one argument rather than shell syntax.
     pub destination: String,
-    /// Existing session name resolved by the remote helper.
+    /// Session name resolved by the remote helper.
     pub session_name: String,
     /// Optional remote helper path; defaults to the remote `bkpr` command.
     pub helper: Option<PathBuf>,
@@ -261,7 +262,7 @@ pub struct RemoteSession {
     supervisor: Supervisor,
 }
 impl RemoteSession {
-    /// Establish, register and activate one attachment; failures are never replayed.
+    /// Establish, register and activate one existing attachment; failures are never replayed.
     pub fn connect(target: RemoteTarget) -> Result<Self> {
         let detach_others = target.detach_others;
         let mut session = Self::register(target)?;
@@ -273,7 +274,7 @@ impl RemoteSession {
     /// and activate only after coordinator identity/alias approval.
     fn register(target: RemoteTarget) -> Result<Self> {
         let (welcome, connector, mut supervisor) =
-            Self::establish(target, CancellationToken::new())?;
+            Self::establish(target, None, CancellationToken::new())?;
         match RegisteredClient::register_connector(connector, welcome.session, welcome.agent_socket)
         {
             Ok(client) => Ok(Self { client, supervisor }),
@@ -284,14 +285,16 @@ impl RemoteSession {
         }
     }
 
-    /// Establish and register on an admission worker. The token remains bound
-    /// to this owned SSH transport through activation and the attachment's life.
-    /// Cancellation closes all relays, including a blocked registration read.
+    /// Establish and register on an admission worker. Only the initial TUI
+    /// attempt supplies bootstrap geometry; the token owns this SSH transport
+    /// through activation and cancels all relays, including blocked reads.
     pub(crate) fn register_cancellable(
         target: RemoteTarget,
+        open_session: Option<Size>,
         cancellation: CancellationToken,
     ) -> Result<(Self, SpawnDefaults)> {
-        let (welcome, connector, mut supervisor) = Self::establish(target, cancellation.clone())?;
+        let (welcome, connector, mut supervisor) =
+            Self::establish(target, open_session, cancellation.clone())?;
         let admission: Result<_> = (|| {
             ensure!(!cancellation.is_cancelled(), "remote admission cancelled");
             let client = RegisteredClient::register_connector(
@@ -349,18 +352,18 @@ impl RemoteSession {
             "remote inspection cannot forward an SSH agent"
         );
         let (welcome, _connector, mut supervisor) =
-            Self::establish(target, CancellationToken::new())?;
+            Self::establish(target, None, CancellationToken::new())?;
         supervisor.stop();
         Ok(welcome.session)
     }
 
     fn establish(
         target: RemoteTarget,
+        open_session: Option<Size>,
         cancellation: CancellationToken,
     ) -> Result<(Welcome, Arc<RemoteConnector>, Supervisor)> {
         ensure!(!cancellation.is_cancelled(), "remote admission cancelled");
-        validate_target(&target)?;
-        let command = ssh_command(&target)?;
+        let command = ssh_command(&target, open_session)?;
         Self::establish_command(target, cancellation, command)
     }
 
@@ -543,21 +546,7 @@ pub(crate) fn spawn_defaults(endpoint: &Endpoint, expected: &SessionInfo) -> Res
     Ok(defaults)
 }
 
-fn validate_target(target: &RemoteTarget) -> Result<()> {
-    ensure!(
-        !target.destination.is_empty()
-            && !target.destination.starts_with('-')
-            && !target
-                .destination
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace()),
-        "invalid SSH destination"
-    );
-    bkpr_protocol::valid_session_name(&target.session_name)?;
-    let _ = helper_command(target)?;
-    Ok(())
-}
-fn helper_command(target: &RemoteTarget) -> Result<String> {
+fn helper_command(target: &RemoteTarget, open_session: Option<Size>) -> Result<String> {
     let executable = target
         .helper
         .as_deref()
@@ -569,12 +558,46 @@ fn helper_command(target: &RemoteTarget) -> Result<String> {
         !executable.is_empty() && !executable.chars().any(char::is_control),
         "invalid remote helper executable"
     );
-    Ok(format!(
-        "'{}' __remote-helper --stdio",
-        executable.replace('\'', "'\\''")
-    ))
+    const INVOCATION: &str = "' __remote-helper --stdio";
+    const OPEN_SESSION: &str = " --open-session";
+    // Four spaces and decimal fields for two u16s and two u32s.
+    let extra = open_session.map_or(0, |_| OPEN_SESSION.len() + 34);
+    let mut command = String::with_capacity(executable.len() + 1 + INVOCATION.len() + extra);
+    command.push('\'');
+    let mut quoted = executable.split('\'');
+    command.push_str(quoted.next().unwrap_or_default());
+    for piece in quoted {
+        command.push_str("'\\''");
+        command.push_str(piece);
+    }
+    command.push_str(INVOCATION);
+    if let Some(Size {
+        cols,
+        rows,
+        cell_width,
+        cell_height,
+    }) = open_session
+    {
+        write!(
+            command,
+            "{OPEN_SESSION} {cols} {rows} {cell_width} {cell_height}"
+        )
+        .expect("writing to a String");
+    }
+    Ok(command)
 }
-fn ssh_command(target: &RemoteTarget) -> Result<Command> {
+fn ssh_command(target: &RemoteTarget, open_session: Option<Size>) -> Result<Command> {
+    ensure!(
+        !target.destination.is_empty()
+            && !target.destination.starts_with('-')
+            && !target
+                .destination
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "invalid SSH destination"
+    );
+    bkpr_protocol::valid_session_name(&target.session_name)?;
+    let helper = helper_command(target, open_session)?;
     let mut command = Command::new("ssh");
     // Launch authority and pane snapshots belong to the local process tree.
     // A user's SendEnv configuration must not carry them to another machine.
@@ -608,10 +631,7 @@ fn ssh_command(target: &RemoteTarget) -> Result<Command> {
     } else {
         command.args(["-o", "ForwardAgent=no"]);
     }
-    command
-        .arg("--")
-        .arg(&target.destination)
-        .arg(helper_command(target)?);
+    command.arg("--").arg(&target.destination).arg(helper);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -991,7 +1011,11 @@ async fn copy_chunks<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite +
 
 /// Run only in the dedicated helper process. All native UDS connections therefore
 /// have the same authenticated kernel peer PID; no local authority is synthesized.
-pub fn serve_helper(resolver: impl FnOnce(&Hello) -> Result<ResolvedSession>) -> Result<()> {
+/// Resolve one validated Hello on a blocking worker. The resolver must honor
+/// cancellation on transport loss; already dispatched changes are not undone.
+pub fn serve_helper(
+    resolver: impl FnOnce(&Hello, &CancellationToken) -> Result<ResolvedSession> + Send + 'static,
+) -> Result<()> {
     use std::io::IsTerminal;
     ensure!(
         !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal(),
@@ -1000,16 +1024,20 @@ pub fn serve_helper(resolver: impl FnOnce(&Hello) -> Result<ResolvedSession>) ->
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(helper_transport(resolver))
+    runtime.block_on(async {
+        use std::os::fd::AsFd;
+        let io = Duplex {
+            read: Pipe::new(std::io::stdin().as_fd().try_clone_to_owned()?.into())?,
+            write: Pipe::new(std::io::stdout().as_fd().try_clone_to_owned()?.into())?,
+        };
+        helper_transport(io, resolver).await
+    })
 }
-async fn helper_transport(resolver: impl FnOnce(&Hello) -> Result<ResolvedSession>) -> Result<()> {
-    use std::os::fd::AsFd;
-    let input = Pipe::new(std::io::stdin().as_fd().try_clone_to_owned()?.into())?;
-    let output = Pipe::new(std::io::stdout().as_fd().try_clone_to_owned()?.into())?;
-    let io = Duplex {
-        read: input,
-        write: output,
-    };
+
+async fn helper_transport(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    resolver: impl FnOnce(&Hello, &CancellationToken) -> Result<ResolvedSession> + Send + 'static,
+) -> Result<()> {
     let (opens, open_rx) = mpsc::channel(STREAMS);
     let (incoming, mut incoming_rx) = mpsc::channel(STREAMS);
     let mut workers = JoinSet::new();
@@ -1032,7 +1060,29 @@ async fn helper_transport(resolver: impl FnOnce(&Hello) -> Result<ResolvedSessio
         Control::Hello(hello) => hello,
         _ => bail!("first remote control must be Hello"),
     };
-    let resolved = match resolver(&hello) {
+    let (hello, resolved) = {
+        let cancellation = CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let _cancel_on_exit = cancellation.drop_guard();
+        let resolving = tokio::task::spawn_blocking(move || {
+            let result = resolver(&hello, &worker_token);
+            (hello, result)
+        });
+        tokio::select! {
+            biased;
+            worker = workers.join_next() => {
+                worker.context("remote multiplexer stopped during session resolution")??
+                    .context("remote transport failed during session resolution")?;
+                bail!("remote multiplexer stopped during session resolution");
+            }
+            early_control = control.read_u8() => {
+                early_control.context("remote control stream closed during session resolution")?;
+                bail!("remote control sent before Welcome");
+            }
+            result = resolving => result.context("remote session resolver worker failed")?,
+        }
+    };
+    let resolved = match resolved {
         Ok(resolved) => resolved,
         Err(error) => {
             let message: String = format!("{error:#}")

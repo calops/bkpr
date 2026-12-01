@@ -301,7 +301,7 @@ consume real OS resources; this is not an unlimited-memory guarantee.
 
 ### Remote sessions
 
-Open the normal TUI on one or more local and **already-running** remote sessions:
+Open the normal TUI on one or more local and remote sessions:
 
 ```sh
 bkpr -r devbox
@@ -347,10 +347,13 @@ and native harness callbacks. Theme, graphics preference, terminal capabilities
 and transient toasts belong to the physical client instance. An initially empty
 existing session stays empty until an explicit creation action.
 
-Both hosts need compatible native wire family 11 and remote control version 2 builds.
-Remote TUI attachment also requires authoritative session spawn defaults.
-Unavailable defaults or an incompatible/missing session fail before takeover,
-without local-path fallbacks, installation, bootstrap or automatic restart.
+Use matching builds on both hosts. On initial TUI startup, the SSH helper
+uses the remote user's session store and daemon: it attaches if the name is
+live, recovers its saved session if present, or starts a new session with
+remote defaults. A fresh name (including a typo) therefore creates a session.
+Reconnect, inspection and headless requests never bootstrap a session.
+Unavailable authoritative spawn defaults or incompatible endpoints fail before
+takeover; Bkpr does not install software or replace an incompatible daemon.
 Local launch overrides (`--cwd`, `--home`, `--bkprd` and shell arguments) apply only
 to local targets and are rejected for remote-only invocation. Explicit socket and
 state-root paths cannot be combined with named `-s` targets.
@@ -389,7 +392,7 @@ child's environment.
 
 `bkpr_client::run_sessions` accepts independently owned local and remote
 `SessionTarget`s through the same application, framework and native `Endpoint`.
-Local preparation runs once after terminal initialization, off the UI thread.
+Initial session preparation runs once after terminal initialization, off the UI thread.
 Registration and defaults discovery precede one-shot activation/takeover.
 The eager `RemoteSession::connect` remains available to headless callers.
 Scene, image, input and clipboard frames stay binary through bounded connections;
@@ -400,7 +403,7 @@ Use `Ctrl-b !` for the displayed session's diagnostic and `R` on its Sessions
 sidebar row to retry. A previously active attachment reconnects automatically
 after unintentional transport loss, with bounded backoff and fresh authority/snapshots.
 The logical session remains pinned; a replacement identity is rejected and aliases
-of the same live session are deduplicated. Reconnect never repeats local bootstrap,
+of the same live session are deduplicated. Reconnect never repeats session bootstrap,
 takeover, input or ambiguous mutations. A lost accepted reply remains an
 **unknown outcome**.
 

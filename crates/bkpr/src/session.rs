@@ -22,6 +22,28 @@ mod administration;
 
 pub const DEFAULT_SESSION: &str = "bkpr";
 
+/// Construct the owning process's pane defaults with optional local overrides.
+pub fn spawn_defaults(
+    argv: Option<Vec<String>>,
+    cwd: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<SpawnDefaults> {
+    let isolated_environment = home.is_some();
+    Ok(SpawnDefaults {
+        argv: argv.unwrap_or_else(|| {
+            vec![
+                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+                "-i".into(),
+            ]
+        }),
+        cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
+        home: home
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .context("HOME is required")?,
+        isolated_environment,
+    })
+}
+
 pub struct LocalPaths {
     pub socket: PathBuf,
     pub state_root: PathBuf,
@@ -323,7 +345,8 @@ fn inspect(paths: &LocalPaths) -> Result<SessionInfo> {
     inspect_cancellable(paths, None)
 }
 
-fn inspect_cancellable(
+/// Inspect the selected endpoint and named owner without launching anything.
+pub fn inspect_cancellable(
     paths: &LocalPaths,
     cancellation: Option<&CancellationToken>,
 ) -> Result<SessionInfo> {
@@ -551,6 +574,18 @@ impl Drop for LaunchLock {
     }
 }
 
+/// The launcher context selecting the daemon, defaults and inherited environment.
+#[derive(Clone, Copy)]
+pub enum SessionLaunch<'a> {
+    /// Local TUI preparation may use explicit executable and pane overrides.
+    Local {
+        binary: Option<&'a Path>,
+        defaults: &'a SpawnDefaults,
+    },
+    /// The SSH helper joins existing sessions or opens them using host defaults.
+    RemoteHelper,
+}
+
 /// Only known connection absence permits startup. Protocol/authentication errors
 /// on a live server are never hidden by restarting it. A launch lock makes
 /// concurrent launchers converge before either process can reset/bootstrap state.
@@ -559,11 +594,10 @@ impl Drop for LaunchLock {
 /// a daemon (and its restored panes) already started here continues independently.
 pub fn ensure_server(
     paths: &LocalPaths,
-    binary: Option<&Path>,
-    defaults: &SpawnDefaults,
+    launch: SessionLaunch<'_>,
     size: Size,
     cancellation: &CancellationToken,
-) -> Result<()> {
+) -> Result<SessionInfo> {
     ensure!(
         !cancellation.is_cancelled(),
         "local session preparation cancelled"
@@ -573,6 +607,7 @@ pub fn ensure_server(
         .as_ref()
         .context("TUI preparation requires a host namespace")?;
     match inspect_cancellable(paths, Some(cancellation)) {
+        Ok(info) if matches!(launch, SessionLaunch::RemoteHelper) => return Ok(info),
         Ok(_) => {}
         Err(error) if unavailable(&error) => {}
         Err(error) => return Err(error),
@@ -584,9 +619,17 @@ pub fn ensure_server(
             Ok(file) => match file.try_lock_exclusive() {
                 Ok(()) => FileExt::unlock(&file)?,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    bail!(
-                        "session storage is owned by a live daemon; explicitly stop it with its matching bkpr before retrying"
-                    );
+                    // A concurrent launcher may have brought up the host and
+                    // opened this session since our check for host absence.
+                    match inspect_host(host, Some(cancellation)) {
+                        Ok(_) => {}
+                        Err(error) if unavailable(&error) => {
+                            bail!(
+                                "session storage is owned by a live daemon; explicitly stop it with its matching bkpr before retrying"
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Err(error) => return Err(error).context("checking existing session owner"),
             },
@@ -594,20 +637,25 @@ pub fn ensure_server(
             Err(error) => return Err(error),
         }
     }
-    let owner = ensure_host(host, binary, cancellation)?;
+    let defaults = match launch {
+        SessionLaunch::Local { defaults, .. } => defaults.clone(),
+        SessionLaunch::RemoteHelper => spawn_defaults(None, None, None)?,
+    };
+    let initial = PaneSpawnSpec {
+        argv: defaults.argv.clone(),
+        cwd: defaults.cwd.clone(),
+        home: defaults.home.clone(),
+        isolated_environment: defaults.isolated_environment,
+        size,
+        title: None,
+    };
+    let owner = ensure_host(host, launch, cancellation)?;
     let value = transport::checked_cancellable(
         &host.socket,
         Operation::SessionOpen {
             name: paths.name.clone().context("host session needs a name")?,
-            defaults: Some(defaults.clone()),
-            initial: Some(PaneSpawnSpec {
-                argv: defaults.argv.clone(),
-                cwd: defaults.cwd.clone(),
-                home: defaults.home.clone(),
-                isolated_environment: defaults.isolated_environment,
-                size,
-                title: None,
-            }),
+            defaults: Some(defaults),
+            initial: Some(initial),
         },
         cancellation,
     )?;
@@ -621,12 +669,12 @@ pub fn ensure_server(
         observed == endpoint.session,
         "session changed during preparation"
     );
-    Ok(())
+    Ok(observed)
 }
 
 fn ensure_host(
     paths: &HostPaths,
-    binary: Option<&Path>,
+    launch: SessionLaunch<'_>,
     cancellation: &CancellationToken,
 ) -> Result<DaemonInfo> {
     let check_cancelled = || -> Result<()> {
@@ -674,9 +722,12 @@ fn ensure_host(
         Err(error) => return Err(error),
     }
     let bkpr = std::env::current_exe().context("locating bkpr for managed harness launches")?;
-    let server = match binary {
-        Some(binary) => binary.to_owned(),
-        None => {
+    let server = match launch {
+        SessionLaunch::Local {
+            binary: Some(binary),
+            ..
+        } => binary.to_owned(),
+        SessionLaunch::Local { binary: None, .. } | SessionLaunch::RemoteHelper => {
             let sibling = bkpr.with_file_name("bkprd");
             ensure!(
                 sibling.is_file(),
@@ -716,6 +767,19 @@ fn ensure_host(
     }
     if let Some(directory) = std::env::var_os("BKPR_TERMINFO_DIR") {
         command.env("BKPR_TERMINFO_DIR", directory);
+    }
+    if matches!(launch, SessionLaunch::RemoteHelper) {
+        // A host daemon outlives this SSH connection. Only the authenticated
+        // attachment may supply its forwarded agent socket to pane launches.
+        for key in [
+            "SSH_AUTH_SOCK",
+            "SSH_CLIENT",
+            "SSH_CONNECTION",
+            "SSH_TTY",
+            "SSH_ORIGINAL_COMMAND",
+        ] {
+            command.env_remove(key);
+        }
     }
     command
         .stdin(Stdio::null())
@@ -899,8 +963,10 @@ mod tests {
             };
             ensure_server(
                 &paths,
-                Some(Path::new("/must-not-launch-another-bkprd")),
-                &defaults,
+                SessionLaunch::Local {
+                    binary: Some(Path::new("/must-not-launch-another-bkprd")),
+                    defaults: &defaults,
+                },
                 Size {
                     cols: 80,
                     rows: 24,
@@ -909,8 +975,7 @@ mod tests {
                 },
                 &CancellationToken::new(),
             )
-            .unwrap();
-            validate_target(&paths).unwrap()
+            .unwrap()
         }
     }
 
@@ -957,6 +1022,31 @@ mod tests {
                 .find(|session| session.name == "beta")
                 .unwrap()
                 .running
+        );
+    }
+
+    #[test]
+    fn remote_preparation_joins_the_live_session_without_bootstrapping_another_workspace() {
+        let fixture = HostFixture::start();
+        let initial = fixture.prepare("remote / λ");
+        let paths = fixture.roots.named(&initial.name).unwrap();
+        let observed = ensure_server(
+            &paths,
+            SessionLaunch::RemoteHelper,
+            Size {
+                cols: 120,
+                rows: 35,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(observed, initial);
+        let snapshot = transport::checked(&paths.socket, Operation::Inspect).unwrap();
+        assert_eq!(
+            snapshot["registry"]["workspaces"].as_array().unwrap().len(),
+            1
         );
     }
 
@@ -1042,11 +1132,7 @@ mod tests {
         let worker_token = cancellation.clone();
         let worker_host = host.clone();
         let worker = std::thread::spawn(move || {
-            ensure_host(
-                &worker_host,
-                Some(Path::new("/must-not-start")),
-                &worker_token,
-            )
+            ensure_host(&worker_host, SessionLaunch::RemoteHelper, &worker_token)
         });
         cancellation.cancel();
         assert!(worker.join().unwrap().is_err());
@@ -1099,8 +1185,10 @@ mod tests {
         };
         let error = ensure_server(
             &paths,
-            Some(Path::new("/must-not-start")),
-            &defaults,
+            SessionLaunch::Local {
+                binary: Some(Path::new("/must-not-start")),
+                defaults: &defaults,
+            },
             Size {
                 cols: 80,
                 rows: 24,
@@ -1443,8 +1531,10 @@ mod tests {
         assert!(
             ensure_server(
                 &paths,
-                Some(Path::new("/nonexistent-bkprd")),
-                &defaults,
+                SessionLaunch::Local {
+                    binary: Some(Path::new("/nonexistent-bkprd")),
+                    defaults: &defaults,
+                },
                 size,
                 &CancellationToken::new(),
             )
