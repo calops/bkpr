@@ -282,8 +282,9 @@ cache; Bkpr rebuilds it as needed.
 
 ## Mobile UI design preview
 
-Tap a workspace to open its chat. `#desk` and `#team` have separate histories
-and drafts. Tapping a pane opens its terminal instead. **New shell** and
+Tap a workspace to open its chat. Switch between `#desk` and `#team` above
+the history. Each keeps its own draft. The composer stays visible while you
+scroll. Tapping a pane opens its terminal instead. **New shell** and
 **New agent** add sample panes to the selected workspace. All of this runs
 locally: no message delivery, process launches, agent discovery or Android SDK.
 

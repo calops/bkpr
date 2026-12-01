@@ -40,6 +40,7 @@ export component Panel inherits Rectangle {
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
+    in property <bool> selected: false;
     in property <bool> beveled: false;
     callback activated;
     callback focused;
@@ -49,7 +50,7 @@ export component ActionSurface inherits Rectangle {
     border-radius: Theme.tile-radius;
     border-width: 1px;
     border-color: keys.has-focus && root.enabled ? Theme.accent : transparent;
-    background: root.enabled && hit.pressed ? Theme.pressed : root.enabled && hit.has-hover ? Theme.hover : transparent;
+    background: !root.enabled || root.selected ? transparent : hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.feedback; easing: ease-out; }
 
     accessible-role: button;
