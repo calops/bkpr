@@ -358,8 +358,17 @@ Local launch overrides (`--cwd`, `--home`, `--bkprd` and shell arguments) apply 
 to local targets and are rejected for remote-only invocation. Explicit socket and
 state-root paths cannot be combined with named `-s` targets.
 
+On Linux with logind, a cold SSH launch uses a transient systemd user service
+so closing the last SSH login cannot kill the daemon or its panes. The account
+must have lingering enabled and use its logind runtime directory. Check with
+`loginctl show-user "$USER" -p Linger -p RuntimePath` on the remote host. If
+the prerequisites aren't met, start a persistent `bkprd` on that host first,
+or ask its administrator about enabling lingering. Bkpr never changes login
+policy. Attaching to a running daemon doesn't require a new service.
+
 System OpenSSH supplies host aliases, identities and ProxyJump. Authentication
-is noninteractive: establish host-key trust and credentials beforehand.
+is noninteractive: establish host-key trust and credentials beforehand. The
+helper disables X11 forwarding; the host daemon never needs the client's display.
 `--ssh-config PATH` selects a local per-invocation config;
 `--remote-bkpr-bin PATH` selects the remote executable (default: remote PATH
 `bkpr`). The remote login shell must accept POSIX-style executable quoting.

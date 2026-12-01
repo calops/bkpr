@@ -757,8 +757,8 @@ impl Coordinator {
                 let target = target.clone();
                 // Consume before dispatch; losing the reply does not authorize
                 // another session-open, even if registration never succeeded.
-                let open_session =
-                    std::mem::take(&mut session.remote_bootstrap_pending).then_some(size);
+                let open_session = std::mem::take(&mut session.remote_bootstrap_pending)
+                    .then(|| size.bounded_for_pane());
                 Box::new(move || {
                     let (session, defaults) = crate::remote::RemoteSession::register_cancellable(
                         target,
@@ -3705,15 +3705,17 @@ mod tests {
                 cell_width: 9,
                 cell_height: 23,
             };
-            let mut coordinator = Coordinator::new(
-                vec![SessionTarget::Remote(target.clone())],
-                Options {
-                    read_only: true,
-                    ..Options::default()
-                },
-                initial,
-            )
-            .unwrap();
+            let new_coordinator = |geometry| {
+                Coordinator::new(
+                    vec![SessionTarget::Remote(target.clone())],
+                    Options {
+                        read_only: true,
+                        ..Options::default()
+                    },
+                    geometry,
+                )
+                .unwrap()
+            };
             let await_failure = |coordinator: &mut Coordinator, geometry| {
                 let mut ready = libc::pollfd {
                     fd: coordinator.connections.as_ref().unwrap().wake.as_raw_fd(),
@@ -3723,11 +3725,12 @@ mod tests {
                 assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
                 coordinator.tick(geometry).unwrap();
                 assert!(coordinator.sessions[0].phase == Phase::Offline);
-                assert!(coordinator.sessions[0].next_attempt.is_none());
             };
+            let mut coordinator = new_coordinator(initial);
             coordinator.tick(initial).unwrap();
             coordinator.tick(initial).unwrap();
             await_failure(&mut coordinator, initial);
+            assert!(coordinator.sessions[0].next_attempt.is_none());
 
             coordinator
                 .dispatch_tree(
@@ -3742,6 +3745,32 @@ mod tests {
                 .unwrap();
             coordinator.tick(size()).unwrap();
             await_failure(&mut coordinator, size());
+            assert!(coordinator.sessions[0].next_attempt.is_none());
+            drop(coordinator);
+
+            let large = Size {
+                cols: 720,
+                rows: 400,
+                ..initial
+            };
+            let mut coordinator = new_coordinator(large);
+            coordinator.tick(large).unwrap();
+            coordinator.tick(large).unwrap();
+            await_failure(&mut coordinator, large);
+            assert!(coordinator.sessions[0].next_attempt.is_none());
+
+            // Model a lost established attachment with a due retry, without
+            // calling force reconnect (which also clears bootstrap permission).
+            let session = &mut coordinator.sessions[0];
+            session.ever_active = true;
+            let now = Instant::now();
+            let delay = retry_delay(session.failures + 1);
+            session.record_failure(&anyhow::anyhow!("transport lost"), now - delay);
+            assert_eq!(session.next_attempt, Some(now));
+            coordinator.tick(large).unwrap();
+            assert!(coordinator.sessions[0].phase == Phase::Connecting);
+            await_failure(&mut coordinator, large);
+            assert!(coordinator.sessions[0].next_attempt.is_some());
             assert!(
                 RemoteSession::inspect(target.clone())
                     .unwrap_err()
@@ -3797,9 +3826,8 @@ mod tests {
         );
         let recorded = fs::read_to_string(helper.with_extension("argv")).unwrap();
         let args: Vec<_> = recorded.split_terminator('\0').collect();
-        let (initial, existing) = args.split_at(7);
         assert_eq!(
-            initial,
+            args,
             [
                 "__remote-helper",
                 "--stdio",
@@ -3807,10 +3835,24 @@ mod tests {
                 "157",
                 "49",
                 "9",
-                "23"
+                "23",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "500",
+                "300",
+                "9",
+                "23",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
             ]
         );
-        assert_eq!(existing, ["__remote-helper", "--stdio"].repeat(3));
     }
 
     #[test]

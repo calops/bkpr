@@ -170,7 +170,7 @@ pub fn command() -> Command {
         )
         .subcommand(
             Command::new("tui")
-                .about("Open local or existing remote sessions")
+                .about("Open, recover, or create local and remote sessions")
                 .arg(shell()),
         )
         .subcommand(

@@ -20,7 +20,11 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex, mpsc as sync},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as sync,
+    },
     task::{Context as TaskContext, Poll},
     thread,
     time::Duration,
@@ -42,6 +46,8 @@ const RECEIVE_WINDOW: usize = 28 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOTSTRAP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+const HANDSHAKE_TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 const STDERR_LIMIT: usize = 16 * 1024;
 const HEARTBEAT_MS: u32 = 1000;
@@ -217,13 +223,79 @@ impl Connector for RemoteConnector {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandshakeMode {
+    Existing,
+    Bootstrap,
+}
+
+impl HandshakeMode {
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Existing => HANDSHAKE_TIMEOUT,
+            Self::Bootstrap => BOOTSTRAP_HANDSHAKE_TIMEOUT,
+        }
+    }
+
+    fn caller_timeout(self) -> Duration {
+        self.timeout() + HANDSHAKE_TEARDOWN_GRACE
+    }
+}
+
+struct TransportStatus {
+    mode: HandshakeMode,
+    awaiting_startup_receipt: AtomicBool,
+    failure: Mutex<Option<anyhow::Error>>,
+}
+
+impl TransportStatus {
+    fn new(mode: HandshakeMode) -> Self {
+        Self {
+            mode,
+            awaiting_startup_receipt: AtomicBool::new(false),
+            failure: Mutex::new(None),
+        }
+    }
+}
+
 struct Supervisor {
     stop: watch::Sender<bool>,
     thread: Option<thread::JoinHandle<()>>,
     cancellation: CancellationToken,
-    failure: Arc<Mutex<Option<anyhow::Error>>>,
+    status: Arc<TransportStatus>,
 }
 impl Supervisor {
+    fn await_welcome(
+        &mut self,
+        ready: sync::Receiver<Welcome>,
+        deadline: Duration,
+    ) -> Result<Welcome> {
+        let wait_error = match ready.recv_timeout(deadline) {
+            Ok(welcome) => return Ok(welcome),
+            Err(error) => error,
+        };
+        // Join before sampling: Hello may have entered the mux while this
+        // caller was timing out, and teardown may have preserved a receipt.
+        self.cancel_and_join();
+        let failure = self.status.failure.lock().unwrap().take();
+        let error = match (wait_error, failure) {
+            (sync::RecvTimeoutError::Timeout, Some(error)) => {
+                error.context("waiting for remote session handshake deadline")
+            }
+            (_, Some(error)) => error,
+            (wait_error, None) => {
+                anyhow::Error::new(wait_error).context("waiting for remote session handshake")
+            }
+        };
+        Err(
+            if self.status.awaiting_startup_receipt.load(Ordering::Relaxed) {
+                crate::transport::mark_outcome_unknown(error)
+            } else {
+                error
+            },
+        )
+    }
+
     fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -364,13 +436,19 @@ impl RemoteSession {
     ) -> Result<(Welcome, Arc<RemoteConnector>, Supervisor)> {
         ensure!(!cancellation.is_cancelled(), "remote admission cancelled");
         let command = ssh_command(&target, open_session)?;
-        Self::establish_command(target, cancellation, command)
+        let mode = if open_session.is_some() {
+            HandshakeMode::Bootstrap
+        } else {
+            HandshakeMode::Existing
+        };
+        Self::establish_command(target, cancellation, command, mode)
     }
 
     fn establish_command(
         target: RemoteTarget,
         cancellation: CancellationToken,
         command: Command,
+        mode: HandshakeMode,
     ) -> Result<(Welcome, Arc<RemoteConnector>, Supervisor)> {
         // Parent cancellation retires this attempt, but transport cleanup must
         // never cancel its caller's generation token. Otherwise a real error
@@ -395,8 +473,8 @@ impl RemoteSession {
         });
         let (stop, stop_rx) = watch::channel(false);
         let (ready, ready_rx) = sync::sync_channel(1);
-        let failure = Arc::new(Mutex::new(None));
-        let failure_task = failure.clone();
+        let status = Arc::new(TransportStatus::new(mode));
+        let transport_status = status.clone();
         let transport_cancellation = cancellation.clone();
         let thread = thread::Builder::new()
             .name("bkpr-remote-ssh".into())
@@ -415,29 +493,20 @@ impl RemoteSession {
                             stop_rx,
                             ready.clone(),
                             transport_cancellation,
+                            &transport_status,
                         ))
                     });
                 if let Err(error) = result {
-                    *failure_task.lock().unwrap() = Some(error);
+                    *transport_status.failure.lock().unwrap() = Some(error);
                 }
             })?;
         let mut supervisor = Supervisor {
             stop,
             thread: Some(thread),
             cancellation,
-            failure,
+            status,
         };
-        let handshake = ready_rx
-            .recv_timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(2))
-            .context("waiting for remote session handshake")
-            .and_then(|reply| reply);
-        let welcome = match handshake {
-            Ok(welcome) => welcome,
-            Err(error) => {
-                supervisor.cancel_and_join();
-                return Err(supervisor.failure.lock().unwrap().take().unwrap_or(error));
-            }
-        };
+        let welcome = supervisor.await_welcome(ready_rx, mode.caller_timeout())?;
         Ok((welcome, connector, supervisor))
     }
     /// Authoritative session identity captured during registration.
@@ -472,7 +541,7 @@ impl RemoteSession {
                 self.supervisor.cancel();
             }
             if matches!(result, Ok(Lifecycle::TransportClosed))
-                && let Some(error) = self.supervisor.failure.lock().unwrap().as_ref()
+                && let Some(error) = self.supervisor.status.failure.lock().unwrap().as_ref()
             {
                 bail!("remote transport disconnected: {error:#}");
             }
@@ -611,6 +680,7 @@ fn ssh_command(target: &RemoteTarget, open_session: Option<Size>) -> Result<Comm
     }
     command.args([
         "-T",
+        "-x",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -739,13 +809,17 @@ async fn read_control(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Resul
         .context("reading remote control payload")?;
     remote_wire::decode(&bytes)
 }
+
+fn control_frame(control: &Control) -> Result<Vec<u8>> {
+    let mut codec = remote_wire::Codec::new();
+    remote_wire::encode_frame(codec.encode(control)?)
+}
+
 async fn write_control(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     control: &Control,
 ) -> Result<()> {
-    let mut codec = remote_wire::Codec::new();
-    let frame = remote_wire::encode_frame(codec.encode(control)?)?;
-    stream.write_all(&frame).await?;
+    stream.write_all(&control_frame(control)?).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -777,8 +851,9 @@ async fn run_ssh(
     hello: Hello,
     receiver: mpsc::Receiver<OpenPair>,
     stop: watch::Receiver<bool>,
-    ready: sync::SyncSender<Result<Welcome>>,
+    ready: sync::SyncSender<Welcome>,
     cancellation: CancellationToken,
+    status: &TransportStatus,
 ) -> Result<()> {
     ensure!(!cancellation.is_cancelled(), "remote admission cancelled");
     let mut owned = OwnedSsh {
@@ -812,7 +887,7 @@ async fn run_ssh(
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(anyhow::anyhow!("owned SSH transport cancelled")),
-        result = client_transport(io, hello, receiver, stop, ready) => result,
+        result = client_transport(io, hello, receiver, stop, ready, status) => result,
     };
     owned.terminate();
     let _ = owned.child.wait().await;
@@ -832,7 +907,8 @@ async fn run_ssh(
         if !*starts_at_line {
             lines.next();
         }
-        let missing = error.is::<HandshakeInterrupted>()
+        let missing = status.mode == HandshakeMode::Existing
+            && error.is::<HandshakeInterrupted>()
             && lines.any(|line| {
                 line.strip_suffix('\n')
                     .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -877,7 +953,8 @@ async fn client_transport<R, W>(
     hello: Hello,
     mut receiver: mpsc::Receiver<OpenPair>,
     mut stop: watch::Receiver<bool>,
-    ready: sync::SyncSender<Result<Welcome>>,
+    ready: sync::SyncSender<Welcome>,
+    status: &TransportStatus,
 ) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -897,15 +974,37 @@ where
             .await
             .context(HandshakeInterrupted)?
             .compat();
-        write_control(&mut control, &Control::Hello(hello.clone()))
+        let frame = control_frame(&Control::Hello(hello.clone()))?;
+        let written = if status.mode == HandshakeMode::Bootstrap {
+            let written = control
+                .write(&frame)
+                .await
+                .map_err(|error| classify_handshake_io(error.into()))?;
+            ensure!(written != 0, "writing remote Hello returned zero bytes");
+            status
+                .awaiting_startup_receipt
+                .store(true, Ordering::Relaxed);
+            written
+        } else {
+            0
+        };
+        control
+            .write_all(&frame[written..])
             .await
-            .map_err(classify_handshake_io)?;
+            .map_err(|error| classify_handshake_io(error.into()))?;
+        control
+            .flush()
+            .await
+            .map_err(|error| classify_handshake_io(error.into()))?;
         let welcome = match read_control(&mut control)
             .await
             .map_err(classify_handshake_io)?
         {
             Control::Welcome(welcome) => welcome,
             Control::Failure(error) => {
+                status
+                    .awaiting_startup_receipt
+                    .store(false, Ordering::Relaxed);
                 let missing = error.message == ABSENT_SESSION_REASON;
                 let error = anyhow::anyhow!("remote helper rejected connection: {}", error.message);
                 return Err(if missing {
@@ -917,16 +1016,19 @@ where
             _ => bail!("remote helper omitted Welcome"),
         };
         welcome.validate_for(&hello)?;
+        status
+            .awaiting_startup_receipt
+            .store(false, Ordering::Relaxed);
         Ok::<_, anyhow::Error>((control, welcome))
     };
     let (control, welcome) = tokio::select! {
-        result = timeout(HANDSHAKE_TIMEOUT, handshake) => result.context("remote handshake deadline")??,
+        result = timeout(status.mode.timeout(), handshake) => result.context("remote handshake deadline")??,
         _ = stop.changed() => bail!("remote connection abandoned during handshake"),
     };
     let heartbeat = Duration::from_millis(welcome.heartbeat_interval_ms.into());
     let lease = Duration::from_millis(welcome.lease_timeout_ms.into());
     ready
-        .send(Ok(welcome))
+        .send(welcome)
         .map_err(|_| anyhow::anyhow!("remote caller abandoned connection"))?;
     workers.spawn(client_lease(control, heartbeat, lease));
     loop {
@@ -1084,19 +1186,18 @@ async fn helper_transport(
     };
     let resolved = match resolved {
         Ok(resolved) => resolved,
+        // Failure is a known receipt. An ambiguous native open must instead
+        // end the transport without one; the client already tracks dispatch.
+        Err(error) if crate::transport::outcome_unknown(&error) => return Err(error),
         Err(error) => {
-            let message: String = format!("{error:#}")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(1024)
-                .collect();
-            let _ = timeout(
-                OPEN_TIMEOUT,
-                write_control(
-                    &mut control,
-                    &Control::Failure(remote_wire::Failure { message }),
-                ),
-            )
+            let failure = Control::Failure(remote_wire::Failure::new(format!("{error:#}")));
+            let _ = timeout(OPEN_TIMEOUT, async {
+                write_control(&mut control, &failure).await?;
+                // Yamux flush only queues the frame. Let the mux deliver it
+                // before dropping its worker and closing the SSH transport.
+                let _ = control.read_u8().await;
+                Ok::<_, anyhow::Error>(())
+            })
             .await;
             return Err(error);
         }
@@ -1339,6 +1440,94 @@ mod tests;
 mod handshake_tests {
     use super::*;
 
+    fn target() -> RemoteTarget {
+        RemoteTarget {
+            destination: "fixture".into(),
+            session_name: "existing".into(),
+            helper: None,
+            ssh_config: None,
+            forward_agent: false,
+            detach_others: false,
+        }
+    }
+
+    fn start_handshake(
+        mode: HandshakeMode,
+        family: u32,
+    ) -> (Supervisor, sync::Receiver<Welcome>, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(CHUNK * 2);
+        let (read, write) = tokio::io::split(client_io);
+        let (sender, receiver) = mpsc::channel(1);
+        let (stop, stop_rx) = watch::channel(false);
+        let (ready, ready_rx) = sync::sync_channel(1);
+        let status = Arc::new(TransportStatus::new(mode));
+        let transport_status = status.clone();
+        let cancellation = CancellationToken::new();
+        let transport_cancellation = cancellation.clone();
+        let thread = thread::spawn(move || {
+            let _sender = sender;
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = transport_cancellation.cancelled() => bail!("transport cancelled"),
+                        result = client_transport(
+                            Duplex { read, write },
+                            Hello {
+                                session_name: "existing".into(),
+                                native_family: family,
+                                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                                connection_nonce: [7; 32],
+                                forward_agent: false,
+                            },
+                            receiver, stop_rx, ready.clone(), &transport_status,
+                        ) => result,
+                    }
+                });
+            *transport_status.failure.lock().unwrap() = result.err();
+        });
+        (
+            Supervisor {
+                stop,
+                thread: Some(thread),
+                cancellation,
+                status,
+            },
+            ready_rx,
+            server_io,
+        )
+    }
+
+    #[test]
+    fn existing_only_does_not_inherit_bootstrap_budget() {
+        let existing = HandshakeMode::Existing;
+        let bootstrap = HandshakeMode::Bootstrap;
+        assert!(existing.timeout() < existing.caller_timeout());
+        assert!(existing.caller_timeout() < bootstrap.timeout());
+        assert!(bootstrap.timeout() < bootstrap.caller_timeout());
+    }
+
+    #[test]
+    fn ssh_helper_disables_x11_even_with_agent_forwarding() {
+        let mut target = target();
+        target.forward_agent = true;
+        let command = ssh_command(&target, None).unwrap();
+        let mut options = command.as_std().get_args().take_while(|arg| *arg != "--");
+        assert!(options.any(|arg| arg == "-x"));
+    }
+
+    #[test]
+    fn hello_encoding_failure_is_known_even_with_bootstrap_permission() {
+        let (mut client, ready, _io) =
+            start_handshake(HandshakeMode::Bootstrap, PROTOCOL_VERSION.wrapping_add(1));
+        let error = client.await_welcome(ready, OPEN_TIMEOUT).unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported remote native wire family"));
+        assert!(!crate::transport::outcome_unknown(&error));
+    }
+
     #[tokio::test]
     async fn helper_failure_requires_the_exact_absent_session_reason() {
         for (reason, missing) in [
@@ -1348,56 +1537,71 @@ mod handshake_tests {
                 false,
             ),
         ] {
-            let (client_io, server_io) = tokio::io::duplex(CHUNK * 2);
-            let (read, write) = tokio::io::split(client_io);
-            let (_sender, receiver) = mpsc::channel(1);
-            let (_stop, stop_rx) = watch::channel(false);
-            let (ready, _ready_rx) = sync::sync_channel(1);
-            let client = tokio::spawn(client_transport(
-                Duplex { read, write },
-                Hello {
-                    session_name: "existing".into(),
-                    native_family: PROTOCOL_VERSION,
-                    required_capabilities: wire::SUPPORTED_CAPABILITIES,
-                    connection_nonce: [7; 32],
-                    forward_agent: false,
-                },
-                receiver,
-                stop_rx,
-                ready,
-            ));
-            let (_opens, open_rx) = mpsc::channel(1);
-            let (incoming, mut incoming_rx) = mpsc::channel(1);
-            let mut workers = JoinSet::new();
-            workers.spawn(drive_mux(
-                yamux::Connection::new(server_io.compat(), mux_config(), yamux::Mode::Server),
-                open_rx,
-                incoming,
-            ));
-            let mut control = timeout(OPEN_TIMEOUT, incoming_rx.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .compat();
-            assert!(matches!(
-                read_control(&mut control).await.unwrap(),
-                Control::Hello(_)
-            ));
-            write_control(
-                &mut control,
-                &Control::Failure(remote_wire::Failure {
-                    message: reason.into(),
-                }),
-            )
-            .await
-            .unwrap();
-            let error = client
-                .await
-                .unwrap()
-                .unwrap_err()
-                .context("remote admission");
+            let (mut client, ready, server_io) =
+                start_handshake(HandshakeMode::Bootstrap, PROTOCOL_VERSION);
+            let helper = tokio::spawn(helper_transport(server_io, move |_, _| {
+                Err(anyhow::anyhow!(reason))
+            }));
+            let error =
+                tokio::task::spawn_blocking(move || client.await_welcome(ready, OPEN_TIMEOUT))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
             assert_eq!(error.is::<RemoteSessionMissing>(), missing);
             assert!(format!("{error:#}").contains(reason));
+            assert!(!crate::transport::outcome_unknown(&error));
+            helper.await.unwrap().unwrap_err();
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_native_open_does_not_send_a_known_failure_receipt() {
+        let (mut client, ready, io) = start_handshake(HandshakeMode::Bootstrap, PROTOCOL_VERSION);
+        let helper = tokio::spawn(helper_transport(io, |_, _| {
+            Err(crate::transport::mark_outcome_unknown(anyhow::anyhow!(
+                "lost native receipt"
+            )))
+        }));
+        let error = tokio::task::spawn_blocking(move || client.await_welcome(ready, OPEN_TIMEOUT))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is::<HandshakeInterrupted>());
+        assert!(crate::transport::outcome_unknown(&error));
+        assert!(crate::transport::outcome_unknown(
+            &helper.await.unwrap().unwrap_err()
+        ));
+    }
+
+    #[tokio::test]
+    async fn outer_wait_timeout_is_unknown_only_for_a_dispatched_bootstrap() {
+        for mode in [HandshakeMode::Existing, HandshakeMode::Bootstrap] {
+            let (mut client, ready, io) = start_handshake(mode, PROTOCOL_VERSION);
+            let (started, resolver_started) = oneshot::channel();
+            let helper = tokio::spawn(helper_transport(io, move |_, cancellation| {
+                started.send(()).unwrap();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(cancellation.cancelled());
+                bail!("helper resolution cancelled");
+            }));
+            timeout(OPEN_TIMEOUT, resolver_started)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = client.await_welcome(ready, Duration::ZERO).unwrap_err();
+            assert!(format!("{error:#}").contains("remote session handshake deadline"));
+            assert_eq!(
+                crate::transport::outcome_unknown(&error),
+                mode == HandshakeMode::Bootstrap
+            );
+            timeout(OPEN_TIMEOUT, helper)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
         }
     }
 
@@ -1421,16 +1625,10 @@ mod handshake_tests {
                 .kill_on_drop(true);
             let cancellation = CancellationToken::new();
             let error = RemoteSession::establish_command(
-                RemoteTarget {
-                    destination: "fixture".into(),
-                    session_name: "existing".into(),
-                    helper: None,
-                    ssh_config: None,
-                    forward_agent: false,
-                    detach_others: false,
-                },
+                target(),
                 cancellation.clone(),
                 command,
+                HandshakeMode::Existing,
             )
             .err()
             .expect("SSH closed without a Welcome");

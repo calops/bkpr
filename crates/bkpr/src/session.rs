@@ -19,6 +19,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 mod administration;
+#[cfg(target_os = "linux")]
+mod systemd;
 
 pub const DEFAULT_SESSION: &str = "bkpr";
 
@@ -729,13 +731,32 @@ fn ensure_host(
         } => binary.to_owned(),
         SessionLaunch::Local { binary: None, .. } | SessionLaunch::RemoteHelper => {
             let sibling = bkpr.with_file_name("bkprd");
-            ensure!(
-                sibling.is_file(),
-                "matching sibling bkprd is absent; use --bkprd PATH"
-            );
+            if !sibling.is_file() {
+                match launch {
+                    SessionLaunch::Local { .. } => {
+                        bail!("matching sibling bkprd is absent; use --bkprd PATH")
+                    }
+                    SessionLaunch::RemoteHelper => bail!(
+                        "matching sibling bkprd is absent on the SSH host at {}; install matching bkpr and bkprd together there and select the remote bkpr with --remote-bkpr-bin PATH",
+                        sibling.display()
+                    ),
+                }
+            }
             sibling
         }
     };
+    let remote = matches!(launch, SessionLaunch::RemoteHelper);
+    #[cfg(target_os = "linux")]
+    let systemd = match launch {
+        SessionLaunch::RemoteHelper => {
+            runtime.block_on(systemd::Launch::resolve(paths, cancellation))?
+        }
+        SessionLaunch::Local { .. } => None,
+    };
+    #[cfg(target_os = "linux")]
+    let managed = systemd.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let managed = false;
     let log_path = paths.state_root.join("bkprd.log");
     let mut log = private_file(&log_path, true)?;
     let mut command = Command::new(server);
@@ -746,60 +767,64 @@ fn ensure_host(
         .arg(&paths.state_root)
         .arg("--bkpr")
         .arg(&bkpr);
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("BKPR_")
-            || name.starts_with("ZELLIJ")
-            || matches!(
-                name.as_ref(),
-                "TMUX"
-                    | "TMUX_PANE"
-                    | "STY"
-                    | "WINDOW"
-                    | "KITTY_WINDOW_ID"
-                    | "WEZTERM_PANE"
-                    | "TERM_SESSION_ID"
-                    | "ITERM_SESSION_ID"
-            )
-        {
-            command.env_remove(key);
+    if !managed {
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("BKPR_")
+                || name.starts_with("ZELLIJ")
+                || (remote && (name.starts_with("SSH_") || name.starts_with("XDG_SESSION_")))
+                || matches!(
+                    name.as_ref(),
+                    "TMUX"
+                        | "TMUX_PANE"
+                        | "STY"
+                        | "WINDOW"
+                        | "KITTY_WINDOW_ID"
+                        | "WEZTERM_PANE"
+                        | "TERM_SESSION_ID"
+                        | "ITERM_SESSION_ID"
+                )
+            {
+                command.env_remove(key);
+            }
+        }
+        if let Some(directory) = std::env::var_os("BKPR_TERMINFO_DIR") {
+            command.env("BKPR_TERMINFO_DIR", directory);
         }
     }
-    if let Some(directory) = std::env::var_os("BKPR_TERMINFO_DIR") {
-        command.env("BKPR_TERMINFO_DIR", directory);
-    }
-    if matches!(launch, SessionLaunch::RemoteHelper) {
-        // A host daemon outlives this SSH connection. Only the authenticated
-        // attachment may supply its forwarded agent socket to pane launches.
-        for key in [
-            "SSH_AUTH_SOCK",
-            "SSH_CLIENT",
-            "SSH_CONNECTION",
-            "SSH_TTY",
-            "SSH_ORIGINAL_COMMAND",
-        ] {
-            command.env_remove(key);
-        }
+    #[cfg(target_os = "linux")]
+    if let Some(service) = &systemd {
+        command = service.command(&command)?;
     }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log.try_clone()?));
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if !managed {
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     check_cancelled()?;
     let mut child = {
         let _entered = runtime.enter();
         tokio::process::Command::from(command)
-            .kill_on_drop(false)
+            // In service mode this process is only the activation client. Killing
+            // it closes the private readiness pipe, not the daemon or its unit.
+            .kill_on_drop(managed)
             .spawn()
-            .context("starting bkprd")?
+            .with_context(|| {
+                if managed {
+                    "starting remote bkprd through the SSH host's systemd user manager"
+                } else {
+                    "starting bkprd"
+                }
+            })?
     };
     const MAX_READY_BYTES: usize = 8192;
     let stdout = child.stdout.take().context("opening bkprd stdout")?;
@@ -821,6 +846,14 @@ fn ensure_host(
             }
         }
     })?;
+    if let Some(status) = exited
+        && managed
+    {
+        bail!(
+            "systemd did not start a logout-safe bkprd on the SSH host ({status}); check the user manager and see {}",
+            log_path.display()
+        );
+    }
     if !record.is_empty() {
         log.write_all(&record)?;
         ensure!(
@@ -848,7 +881,13 @@ fn ensure_host(
     // where another launcher may have won the daemon lease). Never reconnect by
     // replaying bootstrap and never kill a started daemon on wait cancellation.
     match inspect_host(paths, Some(cancellation)) {
-        Ok(info) => Ok(info),
+        Ok(info) => {
+            #[cfg(target_os = "linux")]
+            if let Some(service) = &systemd {
+                service.verify_pid(info.pid)?;
+            }
+            Ok(info)
+        }
         Err(error) => match exited {
             Some(status) => Err(error)
                 .with_context(|| format!("bkprd exited ({status}); see {}", log_path.display())),

@@ -110,7 +110,9 @@ bkpr -s local:work -s devbox:review
 
 Use matching Bkpr builds on both hosts and check that SSH works. The remote
 host attaches to the running session, recovers its saved state, or creates it
-if it is new, starting its user daemon if needed. Bkpr doesn't install anything.
+if it is new. On Linux hosts managed by logind, starting the daemon over SSH
+requires a persistent systemd user manager (lingering); connecting to a running
+daemon does not. Bkpr doesn't install software or change login settings.
 OpenSSH aliases and `ProxyJump` work as usual. Agent forwarding is off unless
 you pass `--forward-agent`.
 

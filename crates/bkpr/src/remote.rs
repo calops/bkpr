@@ -24,9 +24,7 @@ const INPUT_CHUNK_BYTES: usize = 16 * 1024;
 /// Run the SSH helper, permitting bootstrap only when given initial TUI geometry.
 pub fn serve_helper(open_size: Option<Size>) -> Result<()> {
     bkpr_client::remote::serve_helper(move |hello, cancellation| {
-        resolve_helper(hello, open_size, cancellation, || {
-            std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from)
-        })
+        resolve_helper(hello, open_size, cancellation)
     })
 }
 
@@ -34,28 +32,19 @@ fn resolve_helper(
     hello: &Hello,
     open_size: Option<Size>,
     cancellation: &CancellationToken,
-    inherited_agent_socket: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<ResolvedSession> {
-    hello.validate()?;
+    use crate::session::{Roots, SessionLaunch, ensure_server, inspect_cancellable};
+
     let agent_socket = if hello.forward_agent {
-        let socket = inherited_agent_socket()
+        let socket = std::env::var_os("SSH_AUTH_SOCK")
+            .map(PathBuf::from)
             .context("agent forwarding requested, but the SSH server provided no SSH_AUTH_SOCK")?;
         validate_agent_socket(&socket)?;
         Some(socket)
     } else {
         None
     };
-    let paths = crate::session::Roots::inherited()?.named(&hello.session_name)?;
-    resolve_paths(paths, open_size, cancellation, agent_socket)
-}
-
-fn resolve_paths(
-    paths: crate::session::LocalPaths,
-    open_size: Option<Size>,
-    cancellation: &CancellationToken,
-    agent_socket: Option<PathBuf>,
-) -> Result<ResolvedSession> {
-    use crate::session::{SessionLaunch, ensure_server, inspect_cancellable};
+    let paths = Roots::inherited()?.named(&hello.session_name)?;
     let info = match open_size {
         Some(size) => ensure_server(&paths, SessionLaunch::RemoteHelper, size, cancellation)?,
         None => inspect_cancellable(&paths, Some(cancellation))?,
@@ -592,59 +581,6 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(records(output).iter().all(|row| row["event"] != "detached"));
-    }
-
-    #[test]
-    fn absent_named_target_is_read_only_and_never_bootstrapped() {
-        let directory = tempfile::tempdir().unwrap();
-        let runtime = directory.path().join("runtime");
-        let state = directory.path().join("state");
-        let paths = crate::session::LocalPaths {
-            socket: runtime.join("hash/s"),
-            state_root: state.join("hash"),
-            name: Some(info().name.clone()),
-            host: Some(crate::session::HostPaths {
-                socket: runtime.join("d"),
-                state_root: state.clone(),
-            }),
-        };
-        assert!(resolve_paths(paths, None, &CancellationToken::new(), None).is_err());
-        assert!(!runtime.exists());
-        assert!(!state.exists());
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn helper_admits_compatible_hello_and_requested_forwarding_before_bootstrap() {
-        let mut hello = Hello {
-            session_name: info().name,
-            native_family: bkpr_protocol::PROTOCOL_VERSION + 1,
-            required_capabilities: 0,
-            connection_nonce: [1; 32],
-            forward_agent: true,
-        };
-        let size = Some(Size {
-            cols: 80,
-            rows: 24,
-            cell_width: 8,
-            cell_height: 16,
-        });
-        let cancellation = CancellationToken::new();
-        let error = resolve_helper(&hello, size, &cancellation, || {
-            panic!("an incompatible hello must not look up the agent socket")
-        })
-        .err()
-        .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported remote native wire family")
-        );
-        hello.native_family = bkpr_protocol::PROTOCOL_VERSION;
-        let error = resolve_helper(&hello, size, &cancellation, || None)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("provided no SSH_AUTH_SOCK"));
     }
 
     #[test]

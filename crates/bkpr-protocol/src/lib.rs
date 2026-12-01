@@ -67,15 +67,7 @@ pub struct ViewSpec {
 }
 /// Reject zero or excessive grid and cell-pixel dimensions.
 pub fn valid_size(size: Size) -> Result<()> {
-    if size.cols == 0
-        || size.rows == 0
-        || size.cols > 500
-        || size.rows > 300
-        || size.cell_width == 0
-        || size.cell_height == 0
-        || size.cell_width > 256
-        || size.cell_height > 256
-    {
+    if size != size.bounded_for_pane() {
         bail!("invalid or excessive terminal dimensions");
     }
     Ok(())
