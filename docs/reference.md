@@ -2151,6 +2151,13 @@ open draft PRs the issue is **In progress**. All linked PRs must merge for
 **Done**; a PR closed without merging does not count. The workflow does not
 close issues or add them to the board.
 
+For parents, sub-issue cards take precedence over PR links. Any started child
+puts the parent **In progress**. Once every child is **In review** or **Done**,
+the parent moves to **In review**; all **Done** moves it to **Done**. Untracked
+or archived children prevent promotion to review or done. If no child has
+started, the workflow leaves the parent alone. Nested parents update bottom-up
+in the same run. Manual board edits are picked up by the ten-minute schedule.
+
 Put `Tracks #123` on its own line in a maintainer's PR description to link it
 without closing the issue on merge. Opening or editing an already-ready PR
 with that line goes straight to **In review**. Use this for multi-PR issues:
