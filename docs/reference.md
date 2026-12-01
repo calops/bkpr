@@ -1515,8 +1515,12 @@ of the conversation. Each card shows the filename, media type and readable size,
 never a snapshot path. A file without a PNG thumbnail shows its filetype icon
 in the preview slot. Terminals that demonstrate text scaling use a three-row
 icon, or a two-row icon when only that fits. Other terminals show the ordinary
-glyph in the same slot. A loaded PNG keeps its thumbnail. Hover over the card
-or press Alt-j in the composer to replace the type and size with **Save**
+glyph in the same slot. Known filenames and extensions use devicons glyphs
+and colors; unknown names fall back to their media type. On a confirmed
+truecolor terminal, icon colors adapt to the card for contrast. Otherwise
+they use the theme's text ink. A loaded PNG keeps its thumbnail and puts its
+icon beside the filename. Hover over the card or press Alt-j in the composer
+to replace the type and size with **Save**
 (local) or **Download** (SSH), and **Open**.
 The filename and preview stay visible; the buttons don't move neighboring cards.
 Open is available for every file.

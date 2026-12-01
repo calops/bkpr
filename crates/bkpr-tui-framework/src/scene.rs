@@ -1244,7 +1244,12 @@ fn scaled_intersects_span(surface: &Surface<'_>, glyph: ScaledGlyph) -> bool {
     })
 }
 
-fn scaled_graphics_cover(p: &geometry::Projection, rect: Rect, size: Size) -> bool {
+fn scaled_graphics_cover(
+    p: &geometry::Projection,
+    rect: Rect,
+    size: Size,
+    images: &HashMap<ImageKey, &Image>,
+) -> bool {
     if p.z < 0 {
         return false;
     }
@@ -1257,10 +1262,42 @@ fn scaled_graphics_cover(p: &geometry::Projection, rect: Rect, size: Size) -> bo
     } else {
         (x + u64::from(p.source.width), y + u64::from(p.source.height))
     };
-    x < u64::from(rect.x + rect.width) * cw
-        && y < u64::from(rect.y + rect.height) * ch
-        && u64::from(rect.x) * cw < right
-        && u64::from(rect.y) * ch < bottom
+    let left = x.max(u64::from(rect.x) * cw);
+    let top = y.max(u64::from(rect.y) * ch);
+    let r = right.min(u64::from(rect.x + rect.width) * cw);
+    let b = bottom.min(u64::from(rect.y + rect.height) * ch);
+    if left >= r || top >= b {
+        return false;
+    }
+
+    // A straight border can stretch one atlas texel across a whole row of
+    // cards. Its transparent padding is not a foreground obstruction. Read
+    // only the intersecting strip, never decode or rasterize an image here.
+    let (src, width, height, dx, dy) = if let Some(key) = p.derived {
+        (key.source, u64::from(key.width), u64::from(key.height),
+         u64::from(key.visible.x), u64::from(key.visible.y))
+    } else {
+        (p.source, right - x, bottom - y, 0, 0)
+    };
+    if src.width != 1 && src.height != 1 {
+        return true;
+    }
+    let image = images[&p.image];
+    if !matches!(image.format, PixelFormat::Rgba | PixelFormat::GrayAlpha) {
+        return true;
+    }
+    let texels = |n: u32, dest: u64, from: u64, to: u64| match n {
+        1 => Some(0..1),
+        n if u64::from(n) == dest => Some(from as u32..to as u32),
+        _ => None,
+    };
+    let Some(xs) = texels(src.width, width, dx + left - x, dx + r - x) else { return true };
+    let Some(mut ys) = texels(src.height, height, dy + top - y, dy + b - y) else { return true };
+    let channels = image.format.bytes_per_pixel();
+    ys.any(|row| xs.clone().any(|col| {
+        let pixel = ((src.y + row) as usize * image.width as usize) + (src.x + col) as usize;
+        image.pixels[(pixel + 1) * channels - 1] != 0
+    }))
 }
 
 fn scaled_overlaps(earlier: &[ScaledGlyph], glyph: ScaledGlyph) -> bool {
@@ -1280,7 +1317,7 @@ fn compose_scaled_glyphs(
     offer: (&str, &[ScaledGlyph]),
     scene: &Scene<'_>,
     canvas: &Frame,
-    placements: &[geometry::Projection],
+    prepared: &geometry::Prepared<'_>,
 ) {
     let (id, glyphs) = offer;
     let Some(index) = scene.surfaces.iter().rposition(|surface| surface.id == id) else {
@@ -1315,7 +1352,7 @@ fn compose_scaled_glyphs(
                     .filter_map(Surface::cell_rect)
                     .any(|cover| intersects(rect, cover))
                 && scaled_underlay_matches(canvas, glyph)
-                && !placements.iter().any(|p| scaled_graphics_cover(p, rect, scene.size))
+                && !prepared.placements.iter().any(|p| scaled_graphics_cover(p, rect, scene.size, &prepared.images))
             {
                 output.push(glyph);
                 break;
@@ -1633,7 +1670,7 @@ impl Renderer {
         if let Some(offer) = scaled.filter(|(_, glyphs)| !glyphs.is_empty())
             && terminal.supports_scaled_text()
         {
-            compose_scaled_glyphs(&mut self.scaled, offer, scene, canvas, &prepared.placements);
+            compose_scaled_glyphs(&mut self.scaled, offer, scene, canvas, &prepared);
         }
         draw_prepared(
             out,
@@ -2600,8 +2637,27 @@ mod scene_tests {
         scene.surfaces[1].frame = &overlay;
         let out = draw(&mut renderer, &mut terminal, &scene);
         assert!(out.contains("\x1b[2;4H\x1b[X") && !out.contains("\x1b]66;"));
-        scene.surfaces.pop();
+        let mut strip = graphics_frame(size);
+        let mut pixels = vec![255; 4 * 18];
+        pixels[4 * 16..].fill(0);
+        strip.images.push(Arc::new(Image {
+            id: 2, generation: 1, width: 1, height: 18,
+            format: PixelFormat::Rgba, pixels, source: None,
+        }));
+        strip.placements.push(Placement {
+            image_id: 2, generation: 1, placement_id: 1, col: 0, row: 0,
+            offset_x: 0, offset_y: 0, width: 72, height: 18, source_x: 0,
+            source_y: 0, source_width: 1, source_height: 18,
+            layer: ImageLayer::AboveText, z: 0,
+        });
+        scene.surfaces[1].rect = Rect { x: 0, y: 0, width: size.cols, height: size.rows };
+        scene.surfaces[1].frame = &strip;
         assert!(draw(&mut renderer, &mut terminal, &scene).contains(scaled));
+        let mut shifted = strip.clone();
+        shifted.placements[0].offset_y = 1;
+        scene.surfaces[1].frame = &shifted;
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        assert!(out.contains("\x1b[2;4H\x1b[X") && !out.contains("\x1b]66;"));
     }
 
     #[test]

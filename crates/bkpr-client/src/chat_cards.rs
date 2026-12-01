@@ -4,6 +4,8 @@ use super::{Chat, CopyAction, Hit, Paint, chat_images};
 use crate::attachment_desktop;
 use bkpr_protocol::channels::*;
 use bkpr_tui_framework::{Rect, Theme, tile};
+use devicons::{File, FileIcon, icon_for_file};
+use std::{path::Path, sync::LazyLock};
 
 impl CopyAction {
     pub(in crate::app::chat) const fn button(self) -> tile::Action {
@@ -19,7 +21,6 @@ impl CopyAction {
     }
 
     fn actions(self) -> &'static tile::Actions {
-        use std::sync::LazyLock;
         static LOCAL: LazyLock<tile::Actions> =
             LazyLock::new(|| tile::Actions::new(CopyAction::Save.button(), Some(OPEN)));
         static REMOTE: LazyLock<tile::Actions> =
@@ -83,17 +84,61 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-fn file_icon(name: &str, mime: &str) -> char {
-    let essence = mime.split(';').next().unwrap_or(mime).trim();
-    let family = essence.split('/').next().unwrap_or(essence);
-    if family.eq_ignore_ascii_case("image")
-        || (essence.eq_ignore_ascii_case("application/octet-stream")
-            && mime_guess::from_path(name)
-                .first_raw()
-                .is_some_and(|kind| kind.starts_with("image/")))
-    {
-        return '\u{f021f}'; // file-image
+fn file_icon(name: &str, mime: &str) -> tile::Icon {
+    if let Some(icon) = catalog_icon(name) {
+        let color = icon
+            .color
+            .strip_prefix('#')
+            .filter(|hex| hex.len() == 6)
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(|rgb| {
+                let [_, r, g, b] = rgb.to_be_bytes();
+                [r, g, b]
+            });
+        return tile::Icon {
+            glyph: icon.icon,
+            color,
+        };
     }
+    tile::Icon {
+        glyph: mime_icon(mime),
+        color: None,
+    }
+}
+
+fn catalog_icon(name: &str) -> Option<FileIcon> {
+    fn lookup(key: &str) -> Option<FileIcon> {
+        static MISS: LazyLock<FileIcon> = LazyLock::new(|| icon_for_file(File::new("/"), &None));
+        // devicons 0.6.13 looks up the public name first. On a miss, the fixed
+        // trailing slash short-circuits its directory check before any I/O.
+        let mut file = File::new("/");
+        file.name = key;
+        let icon = icon_for_file(file, &None);
+        (icon != *MISS).then_some(icon)
+    }
+
+    let basename = Path::new(name).file_name()?.to_str()?;
+    lookup(basename).or_else(|| {
+        let (_, ext) = basename.rsplit_once('.')?;
+        if ext.is_empty() {
+            return None;
+        }
+        lookup(ext).or_else(|| {
+            if !ext.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                return None;
+            }
+            let mut lowercase = [0; MAX_ALT_TEXT_BYTES];
+            let lowercase = lowercase.get_mut(..ext.len())?;
+            lowercase.copy_from_slice(ext.as_bytes());
+            lowercase.make_ascii_lowercase();
+            lookup(std::str::from_utf8(lowercase).ok()?)
+        })
+    })
+}
+
+fn mime_icon(mime: &str) -> char {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    let family = essence.split_once('/').map_or("", |(family, _)| family);
     match essence {
         "application/pdf" => '\u{f0226}', // file-pdf-box
         "application/zip"
@@ -107,21 +152,11 @@ fn file_icon(name: &str, mime: &str) -> char {
         | "application/zstd" => '\u{f06eb}', // folder-zip
         "text/markdown" | "text/x-markdown" => '\u{f0354}', // language-markdown
         "application/json" | "application/xml" | "text/html" => '\u{f022e}', // file-code
-        _ if mime.starts_with("audio/") => '\u{f0223}', // file-music
-        _ if mime.starts_with("video/") => '\u{f022b}', // file-video
-        _ if mime.starts_with("text/") => '\u{f0219}', // file-document
-        _ if std::path::Path::new(name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| {
-                ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst"]
-                    .iter()
-                    .any(|ext| s.eq_ignore_ascii_case(ext))
-            }) =>
-        {
-            '\u{f06eb}'
-        }
-        _ => '\u{f0214}', // file
+        _ if family.eq_ignore_ascii_case("image") => '\u{f021f}', // file-image
+        _ if family.eq_ignore_ascii_case("audio") => '\u{f0223}', // file-music
+        _ if family.eq_ignore_ascii_case("video") => '\u{f022b}', // file-video
+        _ if family.eq_ignore_ascii_case("text") => '\u{f0219}', // file-document
+        _ => '\u{f0214}',                 // file
     }
 }
 
@@ -489,6 +524,40 @@ mod tests {
                         .into()
                 })
                 .collect()
+        }
+    }
+
+    #[test]
+    fn catalog_prefers_named_files_and_extensions_to_mime() {
+        for (name, key) in [("tmux.conf", "tmux.conf"), ("notes.TXT", "txt")] {
+            let expected = icon_for_file(Path::new(key), &None);
+            let icon = file_icon(name, "audio/mpeg");
+            let [r, g, b] = icon.color.expect("catalog match");
+            assert_eq!(format!("#{r:02x}{g:02x}{b:02x}"), expected.color);
+            assert_eq!(icon.glyph, expected.icon);
+        }
+    }
+
+    #[test]
+    fn catalog_does_not_consult_the_local_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("report.PDF");
+        std::fs::create_dir(&path).unwrap();
+        let icon = file_icon(path.to_str().unwrap(), "application/octet-stream");
+        assert_eq!(icon.glyph, '\u{eaeb}');
+        assert_eq!(icon.color, Some([179, 11, 0]));
+    }
+
+    #[test]
+    fn uncataloged_names_use_uncolored_mime_glyphs() {
+        for (mime, glyph) in [
+            ("image/png", '\u{f021f}'),
+            ("application/pdf", '\u{f0226}'),
+            ("application/octet-stream", '\u{f0214}'),
+        ] {
+            let icon = file_icon("payload.bkprdoc", mime);
+            assert_eq!(icon.glyph, glyph, "{mime}");
+            assert_eq!(icon.color, None, "{mime}");
         }
     }
 

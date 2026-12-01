@@ -1,4 +1,4 @@
-use super::{Actions, Card, Dimensions, Interaction, Layout};
+use super::{Actions, Card, Dimensions, Icon, Interaction, Layout, MountedIcon};
 use crate::{Rect, Role, ScaledGlyph, Theme, caption_prefix, text, text_width};
 use bkpr_protocol::Frame;
 use std::cell::Cell;
@@ -8,6 +8,7 @@ pub struct Content<'a> {
     lines: [String; 3],
     actions: &'a Actions,
     scaled_icon: Option<ScaledGlyph>,
+    icon_color: Option<[u8; 3]>,
     widths: (u16, u16),
     clipped: Cell<Clipped>,
 }
@@ -22,8 +23,8 @@ struct Clipped {
 impl<'a> Content<'a> {
     /// Reserve a stable preview slot for the icon or image. When an image is
     /// present, the icon prefixes the header instead. Measure the labels once.
-    pub fn new(lines: [String; 3], actions: &'a Actions, icon: char) -> Self {
-        let scaled_icon = ScaledGlyph::new(0, 0, icon);
+    pub fn new(lines: [String; 3], actions: &'a Actions, icon: Icon) -> Self {
+        let scaled_icon = ScaledGlyph::new(0, 0, icon.glyph);
         let icon_width = scaled_icon.map_or(0, ScaledGlyph::native_width);
         let columns = lines
             .iter()
@@ -44,6 +45,7 @@ impl<'a> Content<'a> {
             lines,
             actions,
             scaled_icon,
+            icon_color: icon.color,
             widths: (width(columns.min(24)), width(columns)),
             clipped: Cell::default(),
         }
@@ -61,6 +63,7 @@ impl<'a> Content<'a> {
 
     /// Mount visible labels and the ordinary preview icon when no image is mounted.
     /// Its optional scaled replacement belongs to the same clipped cell surface.
+    /// Finish the card with [`super::RenderContext::paint`] to apply its face and icon ink.
     pub fn mount(
         &self,
         cells: &mut Frame,
@@ -70,9 +73,12 @@ impl<'a> Content<'a> {
         image_mounted: bool,
         scaled: &mut Vec<ScaledGlyph>,
     ) -> Card {
-        let card = Card::new(layout, cells);
+        let mut card = Card::new(layout, cells);
         if !image_mounted && let Some(glyph) = self.scaled_icon {
-            layout.mount_icon(cells, glyph, theme, scaled);
+            card.icon = layout
+                .mount_icon(cells, glyph, theme, scaled)
+                .zip(self.icon_color)
+                .map(|(bounds, color)| MountedIcon { bounds, color });
         }
         let rows = [0, 1, 2].map(|i| layout.text_row(i));
         let Some(width) = rows.iter().flatten().map(|rect| rect.width).next() else {
@@ -135,6 +141,13 @@ impl<'a> Content<'a> {
                     glyph.glyph().encode_utf8(&mut [0; 4]),
                     false,
                 );
+                card.icon = self.icon_color.map(|color| MountedIcon {
+                    bounds: Rect {
+                        width: icon_width,
+                        ..rect
+                    },
+                    color,
+                });
             }
             text(
                 cells,

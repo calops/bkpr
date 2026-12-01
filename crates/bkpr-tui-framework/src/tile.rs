@@ -5,7 +5,7 @@ use crate::graphics::SvgGraphics;
 use crate::image_viewer::{Alignment, fit_placement};
 use crate::theme::{Role, Theme};
 use crate::{Rect, default_style};
-use bkpr_protocol::{ColorSource, Frame, Image, Style};
+use bkpr_protocol::{ColorSource, Frame, Image};
 use std::sync::Arc;
 
 mod content;
@@ -18,6 +18,15 @@ const CONTENT_ROWS: u16 = 3;
 
 /// Number of consecutive placement IDs reserved by one tile and its actions.
 pub const PLACEMENT_IDS: u32 = 3 * MATERIAL_IDS;
+
+/// One trusted tile glyph with an optional sRGB color hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icon {
+    /// Printable scalar used in the ordinary, scaled or header placement. Invalid glyphs are omitted.
+    pub glyph: char,
+    /// Catalog hue; unknown host colors or capabilities use semantic ink.
+    pub color: Option<[u8; 3]>,
+}
 
 /// Cell extent of a tile or its content area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +225,7 @@ impl Layout {
         glyph: crate::ScaledGlyph,
         theme: &Theme,
         scaled: &mut Vec<crate::ScaledGlyph>,
-    ) {
+    ) -> Option<Rect> {
         let native_width = glyph.native_width();
         let frame = Rect {
             x: 0,
@@ -224,18 +233,18 @@ impl Layout {
             width: cells.size.cols,
             height: cells.size.rows,
         };
-        let Some(slot) = clipped(
-            self.preview_origin(),
-            self.preview_width,
-            CONTENT_ROWS,
-            self.outer,
-        )
-        .and_then(|slot| intersection(slot, frame)) else {
-            return;
-        };
+        let slot = intersection(
+            clipped(
+                self.preview_origin(),
+                self.preview_width,
+                CONTENT_ROWS,
+                self.outer,
+            )?,
+            frame,
+        )?;
         let scale = slot.height.min(slot.width / native_width);
         if scale == 0 {
-            return;
+            return None;
         }
         let x = slot.x + (slot.width - native_width * scale) / 2;
         let y = slot.y + (slot.height - scale).div_ceil(2);
@@ -255,6 +264,12 @@ impl Layout {
         {
             scaled.push(glyph);
         }
+        Some(Rect {
+            x,
+            y,
+            width: native_width,
+            height: 1,
+        })
     }
 
     fn button(self, index: usize) -> Option<(Action, Rect)> {
@@ -459,11 +474,17 @@ impl Materials {
 
 type Background = ([u8; 3], ColorSource);
 
+struct MountedIcon {
+    bounds: Rect,
+    color: [u8; 3],
+}
+
 /// One positioned card with its original row backgrounds for the rich seams.
 pub struct Card {
     /// Shared geometry for caller content, preview and action hits.
     pub layout: Layout,
     underlay: [Option<Background>; CONTENT_ROWS as usize],
+    icon: Option<MountedIcon>,
 }
 
 impl Card {
@@ -488,7 +509,11 @@ impl Card {
             let style = &cells.rows.get(usize::from(y))?.cells.get(side)?.style;
             Some((style.background, style.background_source))
         });
-        Self { layout, underlay }
+        Self {
+            layout,
+            underlay,
+            icon: None,
+        }
     }
 }
 
@@ -497,7 +522,7 @@ pub struct RenderContext<'a> {
     cells: &'a mut Frame,
     effects: &'a mut Frame,
     graphics: &'a SvgGraphics,
-    button_ink: &'a Style,
+    theme: &'a Theme,
     buttons: Option<button::Materials>,
     material: Option<Materials>,
     fill: Background,
@@ -531,7 +556,7 @@ impl<'a> RenderContext<'a> {
             cells,
             effects,
             graphics,
-            button_ink: theme.style(Role::Accent),
+            theme,
             buttons,
             material,
             fill: (theme.resolve_background(source), source),
@@ -566,10 +591,15 @@ impl<'a> RenderContext<'a> {
         };
         let graphical = base.is_some_and(|base| self.place(layout, &buttons, base));
         self.paint_face(card, layout, graphical);
+        self.paint_icon(card, outer);
         for (action, rect, state) in buttons.into_iter().flatten() {
-            action
-                .button()
-                .paint(self.cells, rect, self.button_ink, state, graphical);
+            action.button().paint(
+                self.cells,
+                rect,
+                self.theme.style(Role::Accent),
+                state,
+                graphical,
+            );
         }
     }
 
@@ -609,6 +639,35 @@ impl<'a> RenderContext<'a> {
                 cell.style.background = background;
                 cell.style.background_source = source;
             }
+        }
+    }
+
+    fn paint_icon(&mut self, card: &Card, outer: Rect) {
+        let Some(icon) = &card.icon else { return };
+        let bounds = icon.bounds;
+        if !outer.contains(bounds.x, bounds.y)
+            || !outer.contains(bounds.x + bounds.width - 1, bounds.y)
+        {
+            return;
+        }
+        let start = usize::from(bounds.x);
+        let Some(span) = self
+            .cells
+            .rows
+            .get_mut(usize::from(bounds.y))
+            .and_then(|row| row.cells.get_mut(start..start + usize::from(bounds.width)))
+        else {
+            return;
+        };
+        let ink = self.theme.style(Role::Info);
+        // The graphical face uses the same fill below the glyph; the cell
+        // backgrounds in that mode show the underlay through the rounded seams.
+        let rgb = self.theme.icon_ink(icon.color, self.fill.1);
+        for cell in span {
+            cell.style.foreground = rgb.unwrap_or(ink.foreground);
+            cell.style.foreground_source = rgb.map_or(ink.foreground_source, ColorSource::Rgb);
+            cell.style.inverse = rgb.is_none() && ink.inverse;
+            cell.style.faint = rgb.is_none() && ink.faint;
         }
     }
 
@@ -656,7 +715,8 @@ mod tests {
     use super::*;
     use crate::graphics::SvgAsset;
     use crate::theme::ThemeStyles;
-    use bkpr_protocol::Size;
+    use bkpr_protocol::{Size, Style};
+    use palette::color_difference::Wcag21RelativeContrast;
 
     fn graphics() -> SvgGraphics {
         static ASSETS: &[SvgAsset] = &[SvgAsset {
@@ -678,6 +738,31 @@ mod tests {
             panel: std::array::from_fn(|_| default_style()),
         });
         theme
+    }
+
+    fn icon_styles(base_ink: Option<[u8; 3]>) -> ThemeStyles {
+        let mut base = std::array::from_fn(|_| default_style());
+        if let Some(rgb) = base_ink {
+            base[Role::Base as usize].foreground = rgb;
+            base[Role::Base as usize].foreground_source = ColorSource::Rgb(rgb);
+        }
+        for (role, index) in [(Role::Info, 6), (Role::Muted, 8), (Role::Accent, 4)] {
+            base[role as usize].foreground_source = ColorSource::Palette(index);
+        }
+        ThemeStyles {
+            base,
+            selected: std::array::from_fn(|_| default_style()),
+            panel: std::array::from_fn(|_| default_style()),
+        }
+    }
+
+    fn contrast(foreground: [u8; 3], background: [u8; 3]) -> f64 {
+        use crate::color::luminance;
+        luminance(foreground).relative_contrast(luminance(background))
+    }
+
+    fn at(frame: &Frame, x: u16, y: u16) -> &bkpr_protocol::Cell {
+        &frame.rows[usize::from(y)].cells[usize::from(x)]
     }
 
     const DOWNLOAD: Action = Action {
@@ -781,7 +866,10 @@ mod tests {
         let content = Content::new(
             ["report".into(), "type".into(), "size".into()],
             &actions,
-            '紙',
+            Icon {
+                glyph: '紙',
+                color: None,
+            },
         );
         let theme = Theme::default();
         let mount = |layout, frame: &mut Frame, scaled: &mut Vec<_>| {
@@ -833,6 +921,238 @@ mod tests {
             pixels: vec![255; (width * height * 4) as usize],
             source: None,
         })
+    }
+
+    #[test]
+    fn the_same_catalog_ink_reaches_scaled_slot_and_both_headers_only() {
+        let raw = [242, 190, 92];
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let content = Content::new(
+            ["report".into(), "image/png".into(), "1 KiB".into()],
+            &actions,
+            Icon {
+                glyph: '紙',
+                color: Some(raw),
+            },
+        );
+        let mut theme = Theme::default();
+        let host = crate::ColorProbe {
+            truecolor: true,
+            ..crate::ColorProbe::default()
+        };
+        theme.update(&host, 0, |_| icon_styles(Some([235; 3])));
+        let graphics = graphics();
+        let image = preview_image(160, 107);
+        let wide = card(actions, (2, 1), FULL, true);
+        let narrow = content
+            .layout(Dimensions::card(actions.width(), false), (2, 1), FULL)
+            .unwrap();
+        assert!(narrow.preview(FULL).is_none());
+        let one_row = card(actions, (2, 1), Rect { height: 2, ..FULL }, true);
+        for (layout, with_image) in [
+            (wide, false),
+            (one_row, false),
+            (narrow, false),
+            (wide, true),
+        ] {
+            let mut cells = crate::blank(SIZE);
+            let mut effects = crate::graphics_frame(SIZE);
+            let mut scaled = Vec::new();
+            let interaction = Interaction::default();
+            let head = layout.text_row(0).unwrap();
+            let image_mounted =
+                with_image && layout.preview(FULL).unwrap().mount(&mut effects, &image);
+            assert_eq!(image_mounted, with_image);
+            let mounted = content.mount(
+                &mut cells,
+                layout,
+                interaction,
+                &theme,
+                image_mounted,
+                &mut scaled,
+            );
+            let backdrop = ColorSource::Rgb([18; 3]);
+            RenderContext::new(
+                &mut cells,
+                &mut effects,
+                &theme,
+                &graphics,
+                backdrop,
+                None,
+                100,
+            )
+            .paint(&mounted, interaction);
+
+            let header_icon = with_image || layout.preview(FULL).is_none();
+            let icon_x = if header_icon {
+                assert!(scaled.is_empty());
+                head.x
+            } else if layout.outer().height == 1 {
+                assert!(scaled.is_empty());
+                (layout.outer().x..head.x)
+                    .find(|&x| at(&cells, x, head.y).text == "紙")
+                    .unwrap()
+            } else {
+                let [glyph] = scaled.as_slice() else {
+                    panic!("expected one scaled glyph, got {scaled:?}");
+                };
+                let block = glyph.bounds();
+                assert_eq!((block.width, block.height, block.y), (6, 3, head.y));
+                assert_eq!(glyph.glyph(), '紙');
+                block.x
+            };
+            let icon = at(&cells, icon_x, head.y);
+            assert_eq!(icon.text, "紙");
+            assert_eq!(icon.style.foreground_source, ColorSource::Rgb(raw));
+            assert_eq!(icon.style.foreground, raw);
+            assert_eq!(at(&cells, icon_x + 1, head.y).style, icon.style);
+            assert_eq!(effects.placements.len(), usize::from(with_image));
+
+            let label_x = head.x + if header_icon { 3 } else { 0 };
+            let title = at(&cells, label_x, head.y);
+            assert_eq!(title.text, "r");
+            assert_eq!(title.style.foreground_source, ColorSource::Palette(6));
+            if let Some(details) = layout.text_row(1) {
+                let mime = at(&cells, details.x, details.y);
+                assert_eq!(mime.text, "i");
+                assert_eq!(mime.style.foreground_source, ColorSource::Palette(8));
+
+                let hover = Interaction {
+                    pointer: Some((layout.outer().x, head.y)),
+                    ..interaction
+                };
+                RenderContext::new(
+                    &mut cells,
+                    &mut effects,
+                    &theme,
+                    &graphics,
+                    backdrop,
+                    None,
+                    100,
+                )
+                .paint(&mounted, hover);
+                let button_icon = at(&cells, details.x + 1, details.y);
+                assert_eq!(button_icon.text, DOWNLOAD.icon);
+                assert_eq!(button_icon.style.foreground_source, ColorSource::Palette(4));
+                assert_eq!(
+                    at(&cells, icon_x, head.y).style.foreground_source,
+                    ColorSource::Rgb(raw)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn low_contrast_ink_is_adapted_to_the_tinted_light_and_dark_faces() {
+        let raw = [120, 91, 118];
+        let actions = Actions::new(DOWNLOAD, None);
+        let content = Content::new(
+            ["report".into(), "type".into(), "size".into()],
+            &actions,
+            Icon {
+                glyph: '@',
+                color: Some(raw),
+            },
+        );
+        let mut theme = Theme::default();
+        let host = crate::ColorProbe {
+            truecolor: true,
+            ..crate::ColorProbe::default()
+        };
+        theme.update(&host, 0, |_| icon_styles(Some([0; 3])));
+        let graphics = graphics();
+        let layout = card(actions, (2, 1), FULL, false);
+        let interaction = Interaction::default();
+        let mut cells = crate::blank(SIZE);
+        let mut effects = crate::graphics_frame(SIZE);
+        let mounted = content.mount(
+            &mut cells,
+            layout,
+            interaction,
+            &theme,
+            false,
+            &mut Vec::new(),
+        );
+        let header = layout.text_row(0).unwrap();
+        assert!(contrast(raw, [250; 3]) >= 4.5);
+        for (backdrop, face) in [([250; 3], [215; 3]), ([0; 3], [0; 3]), ([250; 3], [215; 3])] {
+            RenderContext::new(
+                &mut cells,
+                &mut effects,
+                &theme,
+                &graphics,
+                ColorSource::Rgb(backdrop),
+                None,
+                100,
+            )
+            .paint(&mounted, interaction);
+            let style = &at(&cells, header.x, header.y).style;
+            assert_eq!(style.background_source, ColorSource::Rgb(face));
+            assert_eq!(style.foreground_source, ColorSource::Rgb(style.foreground));
+            assert!(contrast(raw, face) < 4.5);
+            assert!(contrast(style.foreground, face) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn retained_icon_falls_back_when_truecolor_or_native_face_is_unknown() {
+        let raw = [242, 190, 92];
+        let actions = Actions::new(DOWNLOAD, None);
+        let content = Content::new(
+            ["report".into(), "type".into(), "size".into()],
+            &actions,
+            Icon {
+                glyph: '@',
+                color: Some(raw),
+            },
+        );
+        let mut theme = Theme::default();
+        let graphics = graphics();
+        let layout = card(actions, (2, 1), FULL, false);
+        let interaction = Interaction::default();
+        let mut cells = crate::blank(SIZE);
+        let mut effects = crate::graphics_frame(SIZE);
+        let header = layout.text_row(0).unwrap();
+        let mounted = content.mount(
+            &mut cells,
+            layout,
+            interaction,
+            &theme,
+            false,
+            &mut Vec::new(),
+        );
+        let mut host = crate::ColorProbe::default();
+        host.palette.insert(5, [8; 3]);
+        for (truecolor, background, backdrop, colored) in [
+            (false, Some([8; 3]), ColorSource::Default, false),
+            (true, None, ColorSource::Default, false),
+            (true, Some([8; 3]), ColorSource::Default, true),
+            (true, None, ColorSource::Default, false),
+            (true, None, ColorSource::Palette(4), false),
+            (true, None, ColorSource::Palette(5), true),
+            (true, None, ColorSource::Rgb([8; 3]), true),
+        ] {
+            host.truecolor = truecolor;
+            host.background = background;
+            theme.update(&host, 0, |_| icon_styles(None));
+            RenderContext::new(
+                &mut cells,
+                &mut effects,
+                &theme,
+                &graphics,
+                backdrop,
+                None,
+                100,
+            )
+            .paint(&mounted, interaction);
+            let style = &at(&cells, header.x, header.y).style;
+            let expected = if colored {
+                ColorSource::Rgb(raw)
+            } else {
+                ColorSource::Palette(6)
+            };
+            assert_eq!(style.foreground_source, expected);
+        }
     }
 
     #[test]

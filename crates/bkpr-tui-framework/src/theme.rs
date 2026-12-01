@@ -2,10 +2,15 @@
 //! Palette recipes and visual policy belong to the caller, not the framework.
 use crate::{ColorProbe, default_style};
 use bkpr_protocol::{ColorSource, Style};
+use hashlink::LinkedHashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // A retained surface can switch between independently updated theme instances.
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+const ICON_INK_LIMIT: usize = 256;
+type IconInks = LinkedHashMap<([u8; 3], [u8; 3]), [u8; 3]>;
 
 /// Semantic style-table index; colors and attributes are supplied by application policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +75,7 @@ pub struct Theme {
     selected: [Style; 15],
     panels: [Style; 15],
     revision: u64,
+    icon_inks: Mutex<IconInks>,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -80,6 +86,7 @@ impl Default for Theme {
             selected: std::array::from_fn(|_| default_style()),
             panels: std::array::from_fn(|_| default_style()),
             revision: 0,
+            icon_inks: Mutex::default(),
         }
     }
 }
@@ -108,6 +115,7 @@ impl Theme {
         self.styles = styles.base;
         self.selected = styles.selected;
         self.panels = styles.panel;
+        self.icon_inks.get_mut().unwrap().clear();
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -190,6 +198,25 @@ impl Theme {
             self.style(role)
         }
     }
+    /// Resolve a catalog ink only with positive truecolor and a known face.
+    pub(crate) fn icon_ink(&self, source: [u8; 3], face: ColorSource) -> Option<[u8; 3]> {
+        if !self.evidence.truecolor {
+            return None;
+        }
+        let background = self.known_color(face, self.evidence.background)?;
+        let mut inks = self.icon_inks.lock().unwrap();
+        let key = (source, background);
+        if let Some(rgb) = inks.to_back(&key) {
+            return Some(*rgb);
+        }
+        let rgb = crate::color::readable_ink(source, background);
+        if inks.len() == ICON_INK_LIMIT {
+            inks.pop_front();
+        }
+        inks.insert(key, rgb);
+        Some(rgb)
+    }
+
     /// Resolve a foreground source using observed defaults and ANSI entries.
     pub(crate) fn resolve_foreground(&self, source: ColorSource) -> [u8; 3] {
         self.resolve_color(source, self.defaults().0)
@@ -199,6 +226,9 @@ impl Theme {
         self.resolve_color(source, self.defaults().1)
     }
     fn resolve_color(&self, source: ColorSource, default: [u8; 3]) -> [u8; 3] {
+        self.known_color(source, Some(default)).unwrap_or(default)
+    }
+    fn known_color(&self, source: ColorSource, default: Option<[u8; 3]>) -> Option<[u8; 3]> {
         match source {
             ColorSource::Default => default,
             ColorSource::Palette(index) => self
@@ -206,9 +236,8 @@ impl Theme {
                 .ansi
                 .get(usize::from(index))
                 .copied()
-                .flatten()
-                .unwrap_or(default),
-            ColorSource::Rgb(color) => color,
+                .flatten(),
+            ColorSource::Rgb(color) => Some(color),
         }
     }
     /// Observed default RGB colors, or scene fallback RGB for unresolved channels.
