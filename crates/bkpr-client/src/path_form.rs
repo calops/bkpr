@@ -341,8 +341,11 @@ mod tests {
                 cell_height: 18,
             };
             let mut form = PathForm::new("Attach local file", "Select file", path.into());
-            let placement =
-                bkpr_tui_framework::overlay::Placement::centered(screen, 38, form.preferred_height(36));
+            let placement = bkpr_tui_framework::overlay::Placement::centered(
+                screen,
+                38,
+                form.preferred_height(36),
+            );
             let content = placement.content.size(screen);
             let mut surface = UiSurface::new(content);
             form.paint(

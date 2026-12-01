@@ -276,8 +276,8 @@ mod tests {
         let Origin::Snapshot(spool) = &selected.0.source else {
             panic!("a promise must not retain the terminal's pathname");
         };
-        assert_ne!(
-            spool.file.metadata().unwrap().permissions().mode() & 0o100,
+        assert_eq!(
+            spool.file.metadata().unwrap().permissions().mode() & 0o111,
             0
         );
         let mut sent = Vec::new();

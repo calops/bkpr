@@ -3,8 +3,6 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-#[cfg(any(target_os = "macos", test))]
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -170,7 +168,7 @@ impl Source {
         self.checked_copy(cancel, |file, len| copy_and_hash(file, len, output, cancel))
     }
 
-    /// Copies the exact checked source into a new private spool, preserving its executable flag.
+    /// Copies the exact checked source into a private spool without copying permissions.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn snapshot_to(
         &mut self,
@@ -180,11 +178,7 @@ impl Source {
         let cancel = TransferCancellation::new(cancel);
         self.checked_copy(&cancel, |file, len| {
             copy_bytes(file, len, &mut *output, &cancel, |_| {})
-        })?;
-        if self.executable() {
-            output.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
+        })
     }
 
     fn checked_copy<T>(
@@ -717,6 +711,15 @@ fn private_directory(metadata: &Metadata) -> bool {
         && metadata.mode() & 0o077 == 0
 }
 
+struct CacheLock<'a>(&'a File);
+
+impl Drop for CacheLock<'_> {
+    fn drop(&mut self) {
+        // A fork can retain this open file description after our own fd closes.
+        let _ = self.0.unlock();
+    }
+}
+
 fn open_cache_root(root: &Path) -> Result<Directory> {
     ensure!(
         root.is_absolute() && root.file_name().is_some(),
@@ -865,6 +868,7 @@ fn cache_verified_with_budget(
         Err(TryLockError::WouldBlock) => anyhow::bail!("attachment cache is busy"),
         Err(TryLockError::Error(error)) => return Err(error).context("lock attachment cache"),
     }
+    let _lock = CacheLock(&directory.file);
     directory.verify()?;
     remove_abandoned_stage(&directory)?;
     let mut entries = cache_entries(&directory, budget.entries)?;
