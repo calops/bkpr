@@ -12,20 +12,14 @@ component Post inherits VerticalLayout {
 }
 
 component ChannelTab inherits ActionSurface {
-    in property <bool> selected;
-    height: 44px;
+    border-radius: self.height / 2;
     Text {
         text: root.label;
         color: root.selected ? Theme.ink : Theme.muted;
-        font-family: Theme.mono;
         font-size: 14px;
-        font-weight: root.selected ? 700 : 400;
+        font-weight: root.selected ? 700 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
-    }
-    if root.selected: Rectangle {
-        height: 2px; width: 34px; y: parent.height - self.height;
-        background: Theme.ink;
     }
 }
 
@@ -59,16 +53,32 @@ export component WorkspaceChat inherits Rectangle {
             VerticalLayout {
                 alignment: center; horizontal-stretch: 1;
                 Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
-                Text { text: "Workspace chat"; color: Theme.muted; font-size: 12px; }
+                Text { text: "Workspace chat · local preview"; color: Theme.muted; font-size: 12px; }
             }
             Text { text: root.workspace.host; font-family: Theme.mono; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
         }
-        HorizontalLayout {
-            padding-left: 16px; alignment: start;
-            ChannelTab { width: 76px; label: "#desk"; selected: root.channel == 0; enabled: root.active; activated => { root.select-channel(0); } }
-            ChannelTab { width: 76px; label: "#team"; selected: root.channel == 1; enabled: root.active; activated => { root.select-channel(1); } }
+        Rectangle {
+            height: 50px;
+            rail := Rectangle {
+                x: (parent.width - self.width) / 2; y: 1px; width: 168px; height: 42px;
+                border-radius: self.height / 2;
+                background: Theme.ink.with-alpha(Theme.dark ? 0.075 : 0.06);
+                Rectangle {
+                    x: 3px + root.channel * self.width; y: 3px;
+                    width: (rail.width - 6px) / 2; height: rail.height - 6px;
+                    border-radius: self.height / 2;
+                    background: Theme.dark ? Theme.ink.mix(Theme.canvas, 0.32) : Theme.canvas;
+                    drop-shadow-offset-y: 1px; drop-shadow-blur: 3px;
+                    drop-shadow-color: black.with-alpha(Theme.dark ? 0.48 : 0.18);
+                    animate x { duration: Theme.navigation; easing: ease-out; }
+                }
+                HorizontalLayout {
+                    padding-left: 3px; padding-right: 3px;
+                    ChannelTab { label: "#desk"; selected: root.channel == 0; enabled: root.active; activated => { root.select-channel(0); } }
+                    ChannelTab { label: "#team"; selected: root.channel == 1; enabled: root.active; activated => { root.select-channel(1); } }
+                }
+            }
         }
-        Rectangle { height: 1px; background: Theme.rule; }
         thread := Flickable {
             vertical-stretch: 1; min-height: 0px;
             interactive: root.active;
@@ -78,35 +88,53 @@ export component WorkspaceChat inherits Rectangle {
             changed extent => { self.content-y = -self.extent; }
             messages := VerticalLayout {
                 y: 0px; width: thread.width; height: self.preferred-height;
-                padding: 18px; spacing: 19px;
+                padding: 18px; padding-bottom: composer.height + 28px; spacing: 19px;
                 for item in root.history: Post { author: item.author; body: item.body; own: item.own; }
                 for text in root.posted: Post { author: "You"; body: text; own: true; }
             }
         }
-        Rectangle { height: 1px; background: Theme.rule; }
-        VerticalLayout {
-            padding-left: 14px; padding-right: 14px; padding-top: 6px; padding-bottom: 8px;
-            HorizontalLayout {
-                height: 46px; spacing: 8px;
-                Rectangle {
-                    horizontal-stretch: 1; min-width: 0px;
-                    if entry.text == "": Text { width: parent.width; text: "Message " + root.channel-name; color: Theme.muted; font-size: 15px; vertical-alignment: center; }
-                    entry := TextInput {
-                        width: parent.width; height: parent.height;
-                        enabled: root.active; single-line: true; color: Theme.ink;
-                        font-size: 15px; vertical-alignment: center;
-                        accessible-label: "Message " + root.channel-name;
-                        edited => { root.edit-draft(self.text); }
-                        accepted => { if (self.text != "") { root.post(self.text); } }
-                    }
-                }
-                ActionSurface {
-                    width: 54px; label: "Send preview message"; enabled: root.active && entry.text != "";
-                    activated => { root.post(entry.text); }
-                    Text { text: "Send"; font-size: 14px; font-weight: 700; color: parent.enabled ? Theme.ink : Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+    }
+
+    composer := Rectangle {
+        x: 12px; y: root.height - self.height - 12px;
+        width: root.width - 2 * self.x; height: 56px;
+        border-radius: self.height / 2;
+        backdrop-blur: 8px;
+        background: Theme.canvas.with-alpha(Theme.dark ? 0.68 : 0.73);
+        border-width: 1px;
+        border-color: entry.has-focus ? Theme.accent.with-alpha(0.65) : Theme.ink.with-alpha(0.20);
+        drop-shadow-color: black.with-alpha(Theme.dark ? 0.44 : 0.15);
+        drop-shadow-offset-y: 3px; drop-shadow-blur: 9px;
+        HorizontalLayout {
+            padding-left: 20px; padding-right: 6px; spacing: 6px;
+            Rectangle {
+                horizontal-stretch: 1; min-width: 0px;
+                if entry.text == "": Text { width: parent.width; text: "Message " + root.channel-name; color: Theme.muted; font-size: 15px; vertical-alignment: center; }
+                entry := TextInput {
+                    width: parent.width; height: parent.height;
+                    enabled: root.active; single-line: true; color: Theme.ink;
+                    font-size: 15px; vertical-alignment: center;
+                    accessible-label: "Message " + root.channel-name;
+                    edited => { root.edit-draft(self.text); }
+                    accepted => { if (self.text != "") { root.post(self.text); } }
                 }
             }
-            Text { text: "Local preview · no messages are delivered"; color: Theme.muted; font-size: 11px; }
+            send := ActionSurface {
+                width: 44px; label: "Send preview message"; enabled: root.active && entry.text != "";
+                border-radius: self.width / 2;
+                activated => { root.post(entry.text); }
+                Rectangle {
+                    width: 38px; height: 38px; border-radius: 19px;
+                    background: send.enabled ? Theme.ink : Theme.ink.with-alpha(0.08);
+                    animate background { duration: Theme.feedback; }
+                    Path {
+                        width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+                        commands: "M12 20 V4 M5 11 L12 4 L19 11";
+                        stroke: send.enabled ? Theme.canvas : Theme.muted;
+                        stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
+                    }
+                }
+            }
         }
     }
 }
