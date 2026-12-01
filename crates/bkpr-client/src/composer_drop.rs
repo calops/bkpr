@@ -1,20 +1,26 @@
 use super::{
     App,
     chat::DraftTarget,
-    composer_files::{DraftFile, select_uris},
+    composer_files::{DraftFile, select_dropped_uris},
     jobs::Jobs,
 };
 use crate::tree::Owner;
 use anyhow::Result;
-use bkpr_tui_framework::Rect;
 use bkpr_tui_framework::dnd::{Device, Event, MachineId};
+use bkpr_tui_framework::{HitMap, Rect};
 use std::{
     io::Write,
     os::fd::AsRawFd,
     time::{Duration, Instant},
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+// On macOS, the source may have to materialize file promises before the client copies them.
+const TIMEOUT: Duration = if cfg!(target_os = "macos") {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(5)
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Destination {
@@ -23,25 +29,20 @@ struct Destination {
 }
 
 impl Destination {
-    fn contains(self, cell: Option<(u16, u16)>) -> bool {
-        cell.is_some_and(|(x, y)| {
-            x >= self.rect.x
-                && x - self.rect.x < self.rect.width
-                && y >= self.rect.y
-                && y - self.rect.y < self.rect.height
-        })
+    fn hits(self, hits: &HitMap, (x, y): (u16, u16)) -> bool {
+        self.rect.contains(x, y) && hits.hit_test(x, y) == Some("ui:chat")
     }
 }
 
 struct Hover {
     target: DraftTarget,
-    accepted: bool,
+    cell: (u16, u16),
 }
 
 struct Transfer {
     target: DraftTarget,
     deadline: Instant,
-    selecting: bool,
+    selecting: Option<DropGuard>,
 }
 
 #[derive(Default)]
@@ -97,15 +98,15 @@ impl ComposerDrop {
         &mut self,
         app: &mut App,
         owner: Owner,
-        visible: bool,
+        hits: Option<&HitMap>,
         device: &mut Device,
         out: &mut impl Write,
         now: Instant,
     ) -> Result<bool> {
-        let eligible = visible
+        let eligible = hits.is_some()
             && device.supported()
             && !matches!(self.machine, Machine::Unavailable)
-            && app.composer_drop_eligible();
+            && app.composer_paste_mode();
         let destination = eligible
             .then(|| app.chat.composer_drop_rect())
             .flatten()
@@ -119,12 +120,20 @@ impl ComposerDrop {
             self.retire(Some(app), device, out)?;
             self.destination = destination;
         }
+        if self.hover.as_ref().is_some_and(|hover| {
+            !destination
+                .zip(hits)
+                .is_some_and(|(destination, hits)| destination.hits(hits, hover.cell))
+        }) {
+            self.hover = None;
+            device.status(out, false)?;
+        }
         if self
             .transfer
             .as_ref()
             .is_some_and(|transfer| now >= transfer.deadline)
         {
-            self.fail(app, device, out, "Timed out reading the dropped file list.")?;
+            self.fail(app, device, out, "Timed out staging the dropped files.")?;
             self.destination = destination;
             changed = true;
         }
@@ -210,7 +219,7 @@ impl ComposerDrop {
             app.chat.end_stage(&transfer.target);
             app.chat.redraw();
         }
-        if self.hover.take().is_some_and(|hover| hover.accepted) && device.registered() {
+        if self.hover.take().is_some() && device.registered() {
             device.status(out, false)?;
         }
         self.destination = None;
@@ -235,13 +244,14 @@ impl ComposerDrop {
         &mut self,
         app: &mut App,
         event: Event,
+        hits: &HitMap,
         device: &mut Device,
         out: &mut impl Write,
     ) -> Result<()> {
         let Some(destination) = self.destination else {
             return Ok(());
         };
-        if !app.composer_drop_eligible()
+        if !app.composer_paste_mode()
             || !self.target_current(app)
             || (self.transfer.is_none() && app.chat.composer_drop_rect() != Some(destination.rect))
         {
@@ -255,21 +265,24 @@ impl ComposerDrop {
                 if self.transfer.is_some() {
                     return self.retire(Some(app), device, out);
                 }
-                let accept = copy_uri_list
-                    && destination.contains(cell)
-                    && !self.worker.as_ref().is_some_and(Jobs::is_full);
-                if let Some(hover) = &mut self.hover {
-                    hover.accepted = accept;
-                } else if accept {
-                    self.hover = app
-                        .chat
-                        .draft_target(app.options.read_only)
-                        .map(|target| Hover {
-                            target,
-                            accepted: true,
-                        });
+                let cell = cell.filter(|&cell| {
+                    copy_uri_list
+                        && destination.hits(hits, cell)
+                        && !self.worker.as_ref().is_some_and(Jobs::is_full)
+                });
+                if let Some(cell) = cell {
+                    if let Some(hover) = &mut self.hover {
+                        hover.cell = cell;
+                    } else {
+                        self.hover = app
+                            .chat
+                            .draft_target(app.options.read_only)
+                            .map(|target| Hover { target, cell });
+                    }
+                } else {
+                    self.hover = None;
                 }
-                device.status(out, self.hover.as_ref().is_some_and(|hover| hover.accepted))?;
+                device.status(out, self.hover.is_some())?;
             }
             Event::Leave => {
                 if self.transfer.is_some() {
@@ -284,18 +297,15 @@ impl ComposerDrop {
                 if self.transfer.is_some() {
                     return self.retire(Some(app), device, out);
                 }
-                if let Some(Hover {
-                    target,
-                    accepted: true,
-                }) = self.hover.take()
+                if let Some(Hover { target, .. }) = self.hover.take()
                     && let Some(index) = uri_list_index
-                    && destination.contains(cell)
+                    && cell.is_some_and(|cell| destination.hits(hits, cell))
                     && app.chat.begin_stage(&target)
                 {
                     self.transfer = Some(Transfer {
                         target,
                         deadline: Instant::now() + TIMEOUT,
-                        selecting: false,
+                        selecting: None,
                     });
                     app.chat.redraw();
                     device.request(out, index)?;
@@ -307,12 +317,14 @@ impl ComposerDrop {
                 if self
                     .transfer
                     .as_ref()
-                    .is_some_and(|transfer| !transfer.selecting)
+                    .is_some_and(|transfer| transfer.selecting.is_none())
                 {
+                    let cancel = CancellationToken::new();
+                    let abandoned = cancel.clone().drop_guard();
                     match self.submit("composer-drop-files", move || {
-                        select_uris(&bytes).map(Work::Select)
+                        select_dropped_uris(&bytes, &cancel).map(Work::Select)
                     }) {
-                        Ok(()) => self.transfer.as_mut().unwrap().selecting = true,
+                        Ok(()) => self.transfer.as_mut().unwrap().selecting = Some(abandoned),
                         Err(error) => self.fail(
                             app,
                             device,
@@ -339,52 +351,147 @@ impl ComposerDrop {
     }
 }
 
-impl App {
-    fn composer_drop_eligible(&self) -> bool {
-        !self.backgrounded
-            && !self.state.sidebar.active
-            && !self.state.prefix
-            && self.state.form.is_none()
-            && !self.resize_capturing()
-            && self.sidebar_menu.is_none()
-            && !self.picker_open()
-            && !self.clipboard_prompt_open()
-            && self.role_prompt().is_none()
-            && self.image_viewer.is_none()
-            && !self.diagnostic_active()
-            && self.chat.can_target_draft(self.options.read_only)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::{fixture, size};
+    use bkpr_protocol::channels::{ChannelId, ChannelSummary, MembershipMode};
+    use bkpr_tui_framework::{Scene, Surface, SurfaceContent, Theme};
+    use std::{collections::HashMap, num::NonZeroU32};
 
     #[test]
-    fn only_zero_based_cells_in_the_painted_body_hit() {
-        let target = Destination {
+    fn hover_and_release_require_the_topmost_painted_composer() {
+        let (mut app, _) = fixture();
+        app.state.sidebar.active = false;
+        app.chat.open("fixture-workspace".into());
+        let channel = ChannelId("fixture-channel".into());
+        app.chat.replace_catalog(HashMap::from([(
+            channel.clone(),
+            ChannelSummary {
+                id: channel,
+                workspace_id: "fixture-workspace".into(),
+                name: "#fixture".into(),
+                membership: MembershipMode::WorkspaceWide,
+                settings: Default::default(),
+                last_sequence: 0,
+                read_through: 0,
+                unread_attention: false,
+                direct: false,
+                role_thread: None,
+            },
+        )]));
+        let size = size();
+        let area = Rect {
+            x: 2,
+            y: 1,
+            width: size.cols - 4,
+            height: size.rows - 2,
+        };
+        let theme = Theme::default();
+        let backgrounds = [bkpr_protocol::ColorSource::Default; 3];
+        app.chat
+            .paint(area, size, &theme, false, false, true, backgrounds);
+        let rect = app.chat.composer_drop_rect().unwrap();
+        let destination = Destination {
             owner: Owner {
                 slot: 0,
                 generation: 1,
             },
-            rect: Rect {
-                x: 12,
-                y: 19,
-                width: 3,
-                height: 2,
-            },
+            rect,
         };
-        for inside in [(12, 19), (14, 20)] {
-            assert!(target.contains(Some(inside)));
-        }
-        for outside in [
-            None,
-            Some((11, 19)),
-            Some((15, 20)),
-            Some((12, 18)),
-            Some((14, 21)),
-        ] {
-            assert!(!target.contains(outside));
-        }
+        let cell = (rect.x, rect.y);
+        let (clear, covered) = {
+            let frame = &app.chat.surface().frame;
+            let surface = |id, rect| Surface {
+                id,
+                rect,
+                frame,
+                palette: None,
+                content: SurfaceContent::Cells,
+                selection: &[],
+                search: &[],
+                focused: false,
+                faint: false,
+            };
+            let clear = Scene {
+                size,
+                surfaces: vec![surface("ui:chat", area)],
+            }
+            .hit_map();
+            let covered = Scene {
+                size,
+                surfaces: vec![
+                    surface("ui:chat", area),
+                    surface(
+                        "ui:toast",
+                        Rect {
+                            x: cell.0,
+                            y: cell.1,
+                            width: 1,
+                            height: 1,
+                        },
+                    ),
+                ],
+            }
+            .hit_map();
+            (clear, covered)
+        };
+        assert!(destination.hits(&clear, (rect.x + rect.width - 1, rect.y + rect.height - 1)));
+        assert!(!destination.hits(&clear, (rect.x + rect.width, rect.y)));
+        assert!(!destination.hits(&clear, (rect.x, rect.y + rect.height)));
+
+        let mut drop = ComposerDrop {
+            destination: Some(destination),
+            ..ComposerDrop::default()
+        };
+        let mut device = Device::default();
+        let mut out = Vec::new();
+        let moved = || Event::Move {
+            cell: Some(cell),
+            copy_uri_list: true,
+        };
+        let released = || Event::Drop {
+            cell: Some(cell),
+            uri_list_index: Some(NonZeroU32::MIN),
+        };
+
+        drop.event(&mut app, moved(), &clear, &mut device, &mut out)
+            .unwrap();
+        drop.event(&mut app, released(), &clear, &mut device, &mut out)
+            .unwrap();
+        assert!(drop.transfer.is_some());
+        drop.retire(Some(&mut app), &mut device, &mut out).unwrap();
+        app.chat
+            .paint(area, size, &theme, false, false, true, backgrounds);
+        drop.destination = Some(destination);
+
+        drop.event(&mut app, moved(), &covered, &mut device, &mut out)
+            .unwrap();
+        assert!(!drop.has_gesture(), "an overlay must block hover");
+        drop.event(&mut app, moved(), &clear, &mut device, &mut out)
+            .unwrap();
+        assert!(drop.has_gesture());
+        drop.event(&mut app, released(), &covered, &mut device, &mut out)
+            .unwrap();
+        assert!(
+            drop.transfer.is_none(),
+            "prior hover cannot authorize a covered release"
+        );
+
+        drop.event(&mut app, moved(), &clear, &mut device, &mut out)
+            .unwrap();
+        assert!(drop.has_gesture());
+        let shifted = Rect {
+            x: area.x + 1,
+            ..area
+        };
+        app.chat
+            .paint(shifted, size, &theme, false, false, true, backgrounds);
+        drop.event(&mut app, released(), &clear, &mut device, &mut out)
+            .unwrap();
+        assert!(
+            drop.owner().is_none(),
+            "a stale presented destination cannot authorize a release"
+        );
     }
 }

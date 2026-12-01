@@ -611,6 +611,12 @@ impl ChannelEngine {
                 waiting = true;
             }
             self.wait_for_change(observed, deadline, &cancelled);
+            ensure!(!cancelled(), "channel catalog request disconnected");
+            if Instant::now() >= deadline {
+                // This empty page keeps the caller's cursor; a concurrent commit
+                // will be read on renewal. No second store admission is needed.
+                return Ok(page);
+            }
         }
     }
 

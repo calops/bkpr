@@ -1291,6 +1291,12 @@ impl ReplyDemux {
                     }
                     if let Some((payload_end, next)) = end {
                         let payload = &self.buffer[start + 2..payload_end];
+                        if self.buffer[start + 1] != b']' && payload.starts_with(b"5522;") {
+                            // Clipboard authority cannot be acquired through another
+                            // control string, nor may its contents become keys.
+                            cursor = next;
+                            continue;
+                        }
                         if drop
                             && (next != payload_end + 2
                                 || payload.len() > crate::dnd::MAX_FRAME
@@ -2329,6 +2335,58 @@ mod tests {
         assert_eq!(keys, b"b");
         assert_eq!(replies, vec![b"52;c;c2VjcmV0".to_vec()]);
         assert_eq!(split(p.feed(b"\x1b_Gi=1;OK\x1b\\")).0, b"");
+    }
+    #[test]
+    fn enhanced_clipboard_requires_osc_without_swallowing_keyboard_or_paste() {
+        let payload = b"5522;type=read:id=own:status=DATA:mime=dGV4dC9wbGFpbg==;eA==";
+        for introducer in [b']', b'P', b'_', b'^'] {
+            for terminator in [b"\x1b\\".as_slice(), b"\x07"] {
+                let mut wire = vec![b'a', 0x1b, introducer];
+                wire.extend_from_slice(payload);
+                wire.extend_from_slice(terminator);
+                wire.extend_from_slice(b"b5522;");
+                for boundary in 0..=wire.len() {
+                    let mut demux = ReplyDemux::default();
+                    let mut parser = InputParser::new();
+                    let mut keys = String::new();
+                    let mut replies = Vec::new();
+                    for chunk in [&wire[..boundary], &wire[boundary..]] {
+                        for event in decode_input(&mut parser, demux.feed(chunk), true) {
+                            match event {
+                                ClientEvent::Reply(reply) => replies.push(reply),
+                                ClientEvent::Legacy(InputEvent::Key(key)) => {
+                                    let KeyCode::Char(ch) = key.key else {
+                                        panic!("control string leaked a key: {key:?}");
+                                    };
+                                    keys.push(ch);
+                                }
+                                _ => panic!("unexpected physical input event"),
+                            }
+                        }
+                    }
+                    assert_eq!(keys, "ab5522;");
+                    if introducer == b']' {
+                        assert_eq!(replies, [payload.to_vec()]);
+                    } else {
+                        assert!(replies.is_empty());
+                    }
+                }
+            }
+        }
+
+        let mut wire = b"\x1b[200~\x1b]".to_vec();
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\x1b\\\x1b[201~");
+        let events = decode_input(
+            &mut InputParser::new(),
+            ReplyDemux::default().feed(&wire),
+            false,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [ClientEvent::Legacy(InputEvent::Paste(text))]
+                if text.as_bytes() == &wire[6..wire.len() - 6]
+        ));
     }
     #[test]
     fn scene_text_cannot_inject_terminal_programs() {

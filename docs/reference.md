@@ -1457,18 +1457,25 @@ Choose **Attach** (Alt-a), enter a literal client-local path and confirm. There
 is no shell expansion. Files stay in that channel's draft; selecting them does
 not upload them. Alt-Up/Down selects a staged file and Alt-Delete removes it.
 Enter sends the files together, with or without a caption. Alt-x cancels an
-upload before posting starts. Changed or replaced files must be reselected.
+upload before posting starts. If a selected file changes, remove it from the
+draft (Alt-Up/Down, then Alt-Delete) and attach it again.
 Both local and SSH chats read files from the machine running the client.
 
-On terminals offering MIME paste, pasting a copied file list stages those paths;
-a copied PNG or binary item is captured privately at paste time. Ordinary text,
-including a filename or URL, remains text. Drop a local file selection onto the
-composer to stage a **copy** when the terminal supports Kitty's OSC 72 protocol.
+When a clipboard offers several representations, the composer chooses one:
+a file list first, then PNG, then plain text, then another supported binary
+format. A file-manager Cut is not a copy. If the client cannot verify that
+the terminal is local, it asks before interpreting clipboard file paths on
+the client's machine. Binary data is captured privately at paste time; plain
+text, including a filename or URL, stays text.
+Drop a local file selection onto the composer to stage a **copy** when the
+terminal supports Kitty's OSC 72 protocol.
 Nautilus 51.1 and Kitty 0.51.0 completed multi-file drops on Wayland; on X11
 the same pair reported drag motion but did not deliver the drop. On X11 use
 file-manager Copy then Kitty Paste, or **Attach**. If a terminal pastes path
-text instead, Bkpr leaves it as text. Up to eight regular files fit in a post,
-each at most 1 GiB. A failed upload retains the draft and does not post a subset.
+text instead, Bkpr leaves it as text. A post accepts up to eight regular files,
+at most 1 GiB each. Unposted files share a 4 GiB session budget across senders;
+clipboard snapshots share a separate 2 GiB budget across drafts in the client.
+A failed upload retains the draft and does not post a subset.
 
 Type `@` in ordinary text and choose an agent from the channel's current roster.
 The roster shows separate entries for duplicate names. Code, quotes and pasted

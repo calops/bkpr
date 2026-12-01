@@ -30,6 +30,8 @@ pub const MAX_DIRECT_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum bytes in one immutable file attachment, inclusive.
 pub const MAX_FILE_ATTACHMENT_BYTES: u64 = 1 << 30;
+/// Maximum combined bytes of unposted attachments in one session, inclusive.
+pub const MAX_UNPOSTED_ATTACHMENT_BYTES: u64 = 4 << 30;
 pub(crate) const MAX_FILE_PATH_BYTES: usize = 4096;
 
 /// Reserved empty, owner-read-only file identifying a daemon-managed artifact directory.

@@ -3,7 +3,8 @@ use crate::channels::{ChannelAuthority, ChannelEngine, STORE_WAIT, artifacts::Ar
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentFile, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-    ChannelId, ChannelMessage, ChannelResponse, MAX_ID_BYTES, ParticipantId,
+    ChannelId, ChannelMessage, ChannelResponse, MAX_ID_BYTES, MAX_UNPOSTED_ATTACHMENT_BYTES,
+    ParticipantId,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -15,7 +16,6 @@ use std::{
 
 const GIB: u64 = 1 << 30;
 const MAX_ACTIVE: usize = 4;
-const MAX_STAGED: u64 = 4 * GIB;
 const MAX_RETAINED: u64 = 32 * GIB;
 
 /// Verified caller context for one channel file operation. A request's fields are not authority.
@@ -524,7 +524,7 @@ impl Store {
             "retained attachment capacity exhausted"
         );
         ensure!(
-            staged.saturating_add(staged_bytes) <= MAX_STAGED
+            staged.saturating_add(staged_bytes) <= MAX_UNPOSTED_ATTACHMENT_BYTES
                 && unposted.saturating_add(files) <= 4096,
             "staged attachment capacity exhausted"
         );

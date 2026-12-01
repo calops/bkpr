@@ -46,8 +46,8 @@ pub(in crate::app) struct PathForm {
 }
 
 impl PathForm {
-    /// Preferred height of the title, input, hint, and action rows.
-    pub(in crate::app) const HEIGHT: u16 = 4;
+    /// Preferred outer height, including the border, title, input, hint, and buttons.
+    pub(in crate::app) const HEIGHT: u16 = 6;
 
     /// Open a prompt with a literal path suggestion; invalid text is rejected.
     pub(in crate::app) fn new(title: &'static str, submit: &'static str, value: String) -> Self {
@@ -175,7 +175,7 @@ impl PathForm {
             spans.push(RoleSpan { rect: line.0, role });
             lines.push(line);
         };
-        let field_row = u16::from(size.rows >= 2);
+        let field_row = u16::from(size.rows >= 3);
         if field_row != 0 {
             add((row(0), self.title.into(), false), Role::Title);
         }
@@ -196,7 +196,7 @@ impl PathForm {
         } else {
             self.input.error()
         };
-        if size.rows >= Self::HEIGHT || (size.rows == 3 && hint.is_some()) {
+        if size.rows >= 4 {
             add(
                 (
                     row(2),
@@ -224,7 +224,7 @@ impl PathForm {
         let confirm = Button::new(self.submit);
         let cancel = Button::new("Cancel");
         let mut bounds = [None; CONTROLS.len()];
-        if size.rows >= 3 && !(size.rows == 3 && hint.is_some()) {
+        if size.rows >= 2 {
             let rect = row(size.rows - 1);
             let width = rect.width.min(confirm.width());
             bounds[0] = Some(Rect {
@@ -270,6 +270,48 @@ impl PathForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bordered_attach_dialog_paints_and_accepts_its_confirm_button() {
+        let path = "résumé final.txt";
+        for rows in [16, 5] {
+            let screen = bkpr_protocol::Size {
+                cols: 44,
+                rows,
+                cell_width: 9,
+                cell_height: 18,
+            };
+            let placement =
+                bkpr_tui_framework::overlay::Placement::centered(screen, 38, PathForm::HEIGHT);
+            let content = placement.content.size(screen);
+            let mut surface = UiSurface::new(content);
+            let mut form = PathForm::new("Attach local file", "Select file", path.into());
+            form.paint(
+                &mut surface,
+                &mut bkpr_tui_framework::graphics_frame(content),
+                &Theme::default(),
+                &ChromeGraphics::new(None).unwrap(),
+                true,
+            );
+            let row = surface.frame.rows.last().unwrap();
+            let label: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+            let x = label.find("Select file").expect("visible confirm label") as u16;
+            let mouse = MouseEvent {
+                x,
+                y: content.rows - 1,
+                mouse_buttons: termwiz::input::MouseButtons::LEFT,
+                modifiers: termwiz::input::Modifiers::empty(),
+            };
+            assert_eq!(
+                form.mouse(mouse.clone(), MouseAction::Press, MouseButton::Left, true),
+                Action::None
+            );
+            assert_eq!(
+                form.mouse(mouse, MouseAction::Release, MouseButton::Left, true),
+                Action::Submit(path.into())
+            );
+        }
+    }
 
     #[test]
     fn confirm_preserves_spaces_unicode_and_shell_metacharacters() {

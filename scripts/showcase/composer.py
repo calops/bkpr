@@ -19,15 +19,20 @@ import socket
 import signal
 import sys
 import tempfile
+import time
+import uuid
 
 from PIL import Image, ImageChops
 
 sys.dont_write_bytecode = True
-from attachments import artifacts, drop_namespace_capabilities, require
+from attachments import BLUE, GOLD, artifacts, drop_namespace_capabilities, require
 from capture import Host, Session, native_process, spawn_spec, start_ssh
 from provider import ScriptedProvider, native_harness, prepare_pi_profile
 from runtime import (Changes, OwnedProcesses, digest, enter_namespace, native, private_environment,
                      start_display, supervise_namespace, wait_path, write_json)
+
+
+MANAGED_MARKER = '.bkpr-managed-artifacts-v1'
 
 
 class Surface:
@@ -89,9 +94,44 @@ class Surface:
         self.clipboard(mime, data, label)
         self.key('ctrl+shift+v')
 
-    def capture(self, label):
+    def capture(self, label, text=None):
         self.owned.command([self.tools['import'], '-window', self.window, self.owned.evidence / f'{label}.png'])
-        (self.owned.evidence / f'{label}.txt').write_text(self.rc('get-text', '--extent', 'screen'))
+        (self.owned.evidence / f'{label}.txt').write_text(
+            self.rc('get-text', '--extent', 'screen') if text is None else text, encoding='utf-8')
+
+
+def ssh_file_view(root, pair):
+    allowed = [Path(p) for p in ('/nix', '/etc', '/proc', '/dev', '/bin', '/usr', '/lib', '/lib64',
+                                '/run/current-system')]
+    allowed = [p for p in allowed if p.exists()]
+    allowed += [root / 'server', root / 'ssh', root / 'bin', pair]
+    return [native('setpriv'), '--no-new-privs', '--landlock-access', 'fs:read-file,refer',
+            *(f'--landlock-rule=path-beneath:read-file:{p}' for p in allowed),
+            f'--landlock-rule=path-beneath:refer:{root / "server"}', '--']
+
+
+def check_source_views(ui, provider, files, items):
+    checksum = ui.tools['sha256sum']
+    client = ui.owned.command([checksum, '--', *files]).stdout.decode().splitlines()
+    require(client == [f'{item.sha256}  {path}' for path, item in zip(files, items, strict=True)],
+            'Client cannot read the exact attachment source bytes')
+    denial_probe = """import errno
+import sys
+
+for path in sys.argv[1:]:
+    try:
+        with open(path, 'rb'):
+            raise SystemExit(f'SSH-side process can open client source: {path}')
+    except PermissionError as error:
+        if error.errno != errno.EACCES:
+            raise
+    print(path)
+"""
+    provider.pi_bash(shlex.join([sys.executable, '-c', denial_probe, *map(str, files)]))
+    denied = provider.wait_result('pi', 'bash', timeout=30)
+    require(isinstance(denied, str) and denied.splitlines() == list(map(str, files)),
+            f'SSH-side Pi did not report EACCES for every client source: {denied}')
+    return {'client_sha256': client, 'server_open_eacces': denied.splitlines()}
 
 
 def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
@@ -113,24 +153,32 @@ def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
         e.update(PATH=f"{bin_dir}:{e['PATH']}", SHELL=str(tools['bash']), PI_OFFLINE='1', PI_TELEMETRY='0', PI_SKIP_VERSION_CHECK='1')
     owned = OwnedProcesses(env, evidence)
     results = {'route': route, 'pair': {name: digest(pair / name) for name in ('bkpr', 'bkprd')}, 'passed': False}
+    completed = False
     try:
         with ExitStack() as exits:
             provider = ScriptedProvider(root / 'fake-model')
             exits.callback(provider.close)
             prepare_pi_profile(Path(host_env['HOME']), {'reader': provider.base_url}, default='reader')
-            host = Host('files', host_env, pair, owned, root)
-            session = Session('composer', host, root)
+            client = [pair / 'bkpr']
+            prefix = ()
+            host_root = root
+            if route == 'ssh':
+                work = dirs['server'] / 'tmp'
+                work.mkdir(mode=0o700)
+                host_env['TMPDIR'] = str(work)
+                prefix = ssh_file_view(root, pair)
+                config, helper, facts = start_ssh(owned, tools, root, host_env, pair, launch_prefix=prefix)
+                results['ssh'] = facts
+                client += ['-s', 'forgebox:composer', '--ssh-config', config, '--remote-bkpr-bin', helper]
+                host_root = dirs['server']
+            host = Host('files', host_env, pair, owned, host_root, launch_prefix=prefix)
+            session = Session('composer', host, host_root)
             session.start()
             exits.callback(host.stop)
             exits.callback(session.stop)
-            client = [pair / 'bkpr']
-            if route == 'ssh':
-                config, helper, facts = start_ssh(owned, tools, root, host_env, pair)
-                results['ssh'] = facts
-                client += ['-s', 'forgebox:composer', '--ssh-config', config, '--remote-bkpr-bin', helper]
-            else:
+            if route == 'local':
                 client += ['-s', 'composer', '--bkprd', pair / 'bkprd']
-            spec = spawn_spec([pair / 'bkpr', 'run', 'pi', '--model', 'reader/pi', '--thinking', 'off', '--', 'Inspect the fixture channel.'], root, host_env, 'Fixture reader')
+            spec = spawn_spec([pair / 'bkpr', 'run', 'pi', '--model', 'reader/pi', '--thinking', 'off', '--', 'Inspect the fixture channel.'], host_root, host_env, 'Fixture reader')
             session.request('workspace_create', name='Artifacts', initial=spec)
             def binding(snapshot):
                 for pane in snapshot['panes']:
@@ -156,100 +204,150 @@ def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
             results['before_posts'] = call('channel_history', channel_id=channel)['messages']
             require(not results['before_posts'], 'Expected empty channel')
             if not bootstrap:
-                exercise(surface, call, channel, session, results, png_preview)
+                exercise(surface, call, channel, session, provider, results, png_preview)
             surface.key('ctrl+b')
             surface.key('d')
             require(surface.terminal.wait(timeout=20) == 0, 'TUI failed to detach')
             provider.stop('pi', 'Verified fixture attachments.')
-        results['passed'] = True
+        completed = True
     finally:
         results['cleanup'] = owned.close()['survivors']
+        results['passed'] = completed
         write_json(evidence / 'result.json', results)
 
 
-def pasted_preview(ui):
-    """Require the source's blue/gold quadrant pattern on the actual history framebuffer."""
-    path = ui.owned.evidence / 'png-preview.png'
-    colors = ((76, 177, 228), (243, 200, 101))
-    def observe():
-        ui.owned.command([ui.tools['import'], '-window', ui.window, path])
-        with Image.open(path) as frame:
-            image = frame.convert('RGB').crop((frame.width // 2, 0, frame.width, 3 * frame.height // 4))
-        masks = []
-        for color in colors:
-            r, g, b = ImageChops.difference(image, Image.new('RGB', image.size, color)).split()
-            masks.append(ImageChops.lighter(r, ImageChops.lighter(g, b)).point(lambda d: 255 if d <= 5 else 0))
-        bbox = ImageChops.lighter(*masks).getbbox()
-        if not bbox:
+def png_quadrants(path):
+    with Image.open(path) as frame, frame.convert('RGB') as rgb:
+        image = rgb.crop((frame.width // 2, 0, frame.width, 3 * frame.height // 4))
+    masks = []
+    for color in (BLUE, GOLD):
+        r, g, b = ImageChops.difference(image, Image.new('RGB', image.size, color)).split()
+        masks.append(ImageChops.lighter(r, ImageChops.lighter(g, b)).point(lambda d: 255 if d == 0 else 0))
+    if not (bbox := ImageChops.lighter(*masks).getbbox()):
+        return None
+    x, y, right, bottom = bbox
+    width, height = right - x, bottom - y
+    if width < 8 or height < 8:
+        return None
+    for i, j, color in ((1, 1, 0), (3, 1, 1), (1, 3, 1), (3, 3, 0)):
+        if not masks[color].getpixel((x + width * i // 4, y + height * j // 4)):
             return None
-        x, y, right, bottom = bbox
-        width, height = right - x, bottom - y
-        if width < 8 or height < 8:
-            return None
-        for i, j, color in ((1, 1, 0), (3, 1, 1), (1, 3, 1), (3, 3, 0)):
-            if not masks[color].getpixel((x + width * i // 4, y + height * j // 4)):
-                return None
-        return {'size_px': [width, height], 'color_pixels': [m.histogram()[255] for m in masks]}
-    with Changes([ui.output]) as changes:
-        return changes.until(observe, 'Actual pasted PNG quadrant pattern', timeout=25)
+    return {'size_px': [width, height], 'color_pixels': [m.histogram()[255] for m in masks]}
 
 
-def exercise(ui, call, channel, session, results, png_preview):
+def pasted_preview(ui, content):
+    target = ui.owned.evidence / 'png-preview.png'
+    # The physical compositor may finish after the final VT write.
+    with tempfile.TemporaryDirectory(dir=target.parent) as samples:
+        candidate = Path(samples) / target.name
+        deadline = time.monotonic() + 15
+        while (remaining := deadline - time.monotonic()) > 0:
+            require(ui.terminal.poll() is None, 'Kitty exited before the PNG preview was visible')
+            ui.owned.command([ui.tools['import'], '-window', ui.window, candidate], timeout=remaining)
+            if (proof := png_quadrants(candidate)) and time.monotonic() < deadline:
+                candidate.rename(target)
+                break
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        else:
+            raise RuntimeError('Actual pasted PNG did not present all four checkerboard quadrants')
+    (target.parent / 'png-preview.txt').write_text(content, encoding='utf-8')
+    return {**proof, 'frame_sha256': digest(target)}
+
+
+def artifact_stamp(path):
+    stat = path.stat()
+    return {'device': stat.st_dev, 'inode': stat.st_ino, 'size': stat.st_size,
+            'mtime_ns': stat.st_mtime_ns, 'ctime_ns': stat.st_ctime_ns, 'sha256': digest(path)}
+
+
+def artifact_inventory(root):
+    return {path.name: artifact_stamp(path) for path in sorted(root.iterdir())}
+
+
+def exercise(ui, call, channel, session, provider, results, png_preview):
     groups = artifacts()
     pdf, opaque = groups['sender']
     png, text = groups['receiver']
-    files = [ui.root / name for name in ('report with spaces.pdf', 'opaque.bin', '東京 café.txt')]
-    for path, item in zip(files, (pdf, opaque, text), strict=True):
-        path.write_bytes(item.data)
     artifact_root = session.state / 'channel-artifacts'
-    require(artifact_root.is_dir() and not any(artifact_root.iterdir()), 'Expected empty artifact store')
-    ui.paste('image/png', png.data, 'png')
-    ui.screen(lambda t: 'clipboard.png' in t, 'PNG staged, not sent')
-    ui.capture('png-draft')
-    require(not call('channel_history', channel_id=channel)['messages'], 'Paste created a post')
-    require(not any(artifact_root.iterdir()), 'Paste uploaded or published before Send')
-    ui.clipboard('text/plain', b'clipboard changed before Send', 'replaced-png')
-    ui.key('Return')
-    ui.screen(lambda t: '1/1 ·' not in t and 'You' in t, 'Posted PNG in history, composer cleared')
-    ui.capture('png-post')
+    inventory = artifact_inventory(artifact_root)
+    require(set(inventory) == {MANAGED_MARKER}, 'Expected a fresh managed store with only its marker')
+
+    def history():
+        return call('channel_history', channel_id=channel)['messages']
+
     def read_post(count, expected):
-        history = call('channel_history', channel_id=channel)['messages']
-        require(len(history) == count, 'Unexpected post count')
-        rows = [x.get('message', x) for x in history]
-        post = max(rows, key=lambda x: x['sequence'])
+        rows = history()
+        require(len(rows) == count, 'Unexpected post count')
+        post = max(rows, key=lambda row: row['sequence'])
         page = call('channel_read', channel_id=channel, message_id=post['id'])
         require(page['text'] == '' and page['message']['author']['kind'] == 'user', 'Expected file-only user post')
         require(len(page['attachments']) == len(expected), 'Unexpected file count')
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
-            require(desc['file']['display_name'] == name and desc['file']['sha256'] == artifact.sha256, 'Wrong descriptor')
-            dest = ui.root / f"fetched-{desc['id']}"
+            file = desc['file']
+            require(file['display_name'] == name and file['sha256'] == artifact.sha256, 'Wrong descriptor')
+            stored = Path(file['host_path'])
+            require(stored.parent == artifact_root and digest(stored) == artifact.sha256, 'Wrong managed bytes')
+            dest = session.root / f"fetched-{desc['id']}"
             require(not dest.exists(), 'Destination unexpectedly exists before fetch')
             call('channel_fetch', channel_id=channel, attachment_id=desc['id'], path=str(dest))
             require(dest.read_bytes() == artifact.data, 'Authenticated agent fetch returned different bytes')
-        return post['id']
-    results['png_post'] = read_post(1, [('clipboard.png', png)])
+        return page
+
+    ui.paste('image/png', png.data, 'png')
+    ui.screen(lambda t: 'clipboard.png' in t and '1/1 ·' in t, 'PNG staged, not sent')
+    ui.capture('png-draft')
+    require(not history(), 'Paste created a post')
+    pasted_inventory = artifact_inventory(artifact_root)
+    require(pasted_inventory == inventory, 'Paste changed the managed artifact inventory before Send')
+    results['before_send_inventory'] = {'before_paste': inventory, 'after_paste': pasted_inventory}
+    ui.clipboard('text/plain', b'clipboard changed before Send', 'replaced-png')
+    ui.key('Return')
+    content = ui.screen(lambda t: '1/1 ·' not in t and 'You' in t and 'clipboard.png' in t,
+                        'Posted PNG in history, composer cleared')
+    results['png_post'] = read_post(1, [('clipboard.png', png)])['message']['id']
     if png_preview:
-        results['pasted_preview'] = pasted_preview(ui)
+        results['pasted_preview'] = pasted_preview(ui, content)
         return
-    ui.key('alt+a')
-    ui.screen(lambda t: 'Attach local file' in t, 'Explicit Attach opened')
-    ui.rc('send-text', '--', str(files[1]))
-    ui.screen(lambda t: str(files[1]) in t, 'Literal client path painted before confirmation')
-    ui.key('Return')
-    ui.screen(lambda t: files[1].name in t and 'Attach local file' not in t, 'Client path staged')
-    files[1].write_bytes(b'changed-source')
-    ui.key('Return')
-    ui.screen(lambda t: 'reselect' in t.lower(), 'Source change blocked Send')
-    require(len(call('channel_history', channel_id=channel)['messages']) == 1, 'Changed source created a post')
-    ui.key('alt+Down')
-    ui.key('alt+Delete')
-    ui.screen(lambda t: files[1].name not in t, 'Changed selection removed')
-    files[1].write_bytes(opaque.data)
-    ui.paste('text/uri-list', ('\r\n'.join(p.as_uri() for p in files) + '\r\n').encode(), 'uris')
-    ui.screen(lambda t: all(p.name in t for p in files), 'All explicit file URIs staged')
+    ui.capture('png-post', content)
+    after_png = history()
+    persisted_before_files = artifact_inventory(artifact_root)
+
+    sources = ui.root / 'client' / 'files'
+    sources.mkdir(mode=0o700)
+    items = (pdf, opaque, text)
+    files = [sources / name for name in ('report with spaces.pdf', 'opaque.bin', '東京 café.txt')]
+    for path, item in zip(files, items, strict=True):
+        path.write_bytes(item.data)
+    if results['route'] == 'ssh':
+        results['source_views'] = check_source_views(ui, provider, files, items)
+
+    first, blocked, last = files[0], files[2], files[1]
+
+    def all_staged(t):
+        return all(any(f'{index}/3 ·' in line and path.name in line for line in t.splitlines())
+                   for index, path in enumerate((first, blocked, last), 1))
+
+    confirmation = 'Attach these paths from this computer?'
+    uris = '\r\n'.join(path.as_uri() for path in (first, blocked, last))
+    ui.paste('text/uri-list', f'{uris}\r\n'.encode(), 'uris')
+    results['uri_confirmation_required'] = False
+    found = ui.screen(lambda t: confirmation in t or all_staged(t), 'Client file-list confirmation or staged files')
+    if confirmation in found:
+        ui.capture('file-list-confirmation', found)
+        expected = [confirmation, '3 offered files', *map(str, (first, blocked, last))]
+        rows = [line for line in found.splitlines() if any(part in line for part in expected)]
+        require(len(rows) == len(expected) and all(part in row for part, row in zip(expected, rows)),
+                f'File-list confirmation did not list the exact fixture paths in order: {rows}')
+        results['uri_confirmation_required'] = True
+        require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
+                'Unconfirmed URI list created a post or changed managed files')
+        ui.key('Return')
+    ui.screen(all_staged, 'All explicit file URIs staged in paste order')
+    require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
+            'URI paste created a post or changed managed files before Send')
     ui.capture('multi-draft')
-    # Hold only the verified fixture daemon, so Cancel reaches the client before
-    # the server can acknowledge a single byte. No throughput/timing assumption.
+
+    # Hold the verified fixture daemon until the client accepts Cancel.
     daemon = session.host.process
     require(daemon.poll() is None and daemon.pid == session.host.identity['pid'], 'Wrong fixture daemon')
     daemon.send_signal(signal.SIGSTOP)
@@ -260,22 +358,104 @@ def exercise(ui, call, channel, session, results, png_preview):
         ui.screen(lambda t: 'Canceling upload' in t or 'Upload canceled' in t, 'Cancel acknowledged by client')
     finally:
         daemon.send_signal(signal.SIGCONT)
-    ui.screen(lambda t: 'Upload canceled' in t and all(p.name in t for p in files), 'Canceled draft retained')
-    require(len(call('channel_history', channel_id=channel)['messages']) == 1, 'Canceled upload created a post')
+    ui.screen(lambda t: 'Upload canceled' in t and all_staged(t), 'Canceled draft retained')
+    require(history() == after_png, 'Canceled upload created a post')
     ui.capture('canceled-draft')
+
+    # Only the first item can finalize; the invalid second item must block the whole post.
+    blocked.write_bytes(b'changed-source')
     ui.key('Return')
-    ui.screen(lambda t: '1/3 ·' not in t and files[2].name in t, 'Posted multiple files, composer cleared')
-    results['files_post'] = read_post(2, list(zip((p.name for p in files), (pdf, opaque, text), strict=True)))
+    ui.screen(lambda t: all_staged(t) and any(
+        blocked.name in line and any(hint in line.lower() for hint in ('reselect', 'source changed', 'attach again'))
+        for line in t.splitlines()), 'Later changed selection rejected, entire draft retained')
+    require(history() == after_png, 'A partial upload created a subset post')
+    persisted_partial = artifact_inventory(artifact_root)
+    extra = persisted_partial.keys() - persisted_before_files.keys()
+    require(len(extra) == 1 and all(persisted_partial.get(name) == stamp
+                                    for name, stamp in persisted_before_files.items()),
+            'Partial upload did not persist just the first file')
+    completed = artifact_root / extra.pop()
+    require(completed.suffix == '.pdf' and persisted_partial[completed.name]['sha256'] == pdf.sha256,
+            'Partial upload did not finalize the expected PDF')
+    ui.capture('partial-failure')
+
+    ui.key('alt+Down')
+    ui.key('alt+Down')
+    ui.key('alt+Delete')
+    ui.screen(lambda t: '1/2 ·' in t and blocked.name not in t, 'Changed selection removed, other files kept')
+    blocked.write_bytes(text.data)
+    ui.key('alt+a')
+    ui.screen(lambda t: 'Attach local file' in t, 'Explicit Attach opened')
+    ui.rc('send-text', '--', str(blocked))
+    ui.screen(lambda t: str(blocked) in t and 'Attach local file' in t, 'Client path painted before confirmation')
+    ui.key('Return')
+    ui.screen(lambda t: any('3/3 ·' in line and blocked.name in line for line in t.splitlines())
+              and 'Attach local file' not in t, 'Fresh client selection staged after retained files')
+    ui.key('Return')
+    ui.screen(lambda t: '1/3 ·' not in t and blocked.name in t, 'Posted all files, composer cleared')
+    files_post = read_post(2, list(zip((p.name for p in files), items, strict=True)))
+    first_desc = files_post['attachments'][0]
+    final_inventory = artifact_inventory(artifact_root)
+    remaining = {Path(desc['file']['host_path']).name for desc in files_post['attachments'][1:]}
+    require(first_desc['id'] == completed.stem and Path(first_desc['file']['host_path']) == completed
+            and final_inventory.get(completed.name) == persisted_partial[completed.name]
+            and final_inventory.keys() == persisted_partial.keys() | remaining,
+            'Retry did not reuse the already finalized artifact unchanged')
+    results['files_post'] = files_post['message']['id']
+    results['files_verified'] = [{'id': desc['id'], 'name': desc['file']['display_name'],
+                                  'sha256': desc['file']['sha256']} for desc in files_post['attachments']]
+    results['partial_upload_recovery'] = {
+        'history_before_retry': [row['id'] for row in after_png],
+        'first_finalized_id': completed.stem, 'first_posted_id': first_desc['id'],
+        'unchanged_first_artifact': persisted_partial[completed.name],
+    }
+
     binary = replace(opaque, data=opaque.data * 2048)
-    ui.paste('application/octet-stream', binary.data, 'binary')
+    ui.clipboard('application/octet-stream', binary.data, 'binary')
+    signaled = time.monotonic_ns()
+    ui.key('ctrl+shift+v')
     ui.screen(lambda t: 'clipboard.bin' in t and '1/1 ·' in t, 'Opaque clipboard bytes staged')
+    staged = time.monotonic_ns()
+    before_send_bytes = ui.output.stat().st_size
+    send = time.monotonic_ns()
     ui.key('Return')
     ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.bin' in t, 'Opaque file posted')
-    results['binary_post'] = read_post(3, [('clipboard.bin', binary)])
-    ui.paste('text/plain', str(files[1]).encode(), 'literal')
-    ui.screen(lambda t: str(files[1]) in t, 'Ordinary path remains literal composer text')
-    ui.capture('literal-path')
-    require(len(call('channel_history', channel_id=channel)['messages']) == 3, 'Ordinary paste created a post')
+    visible = time.monotonic_ns()
+    visible_bytes = ui.output.stat().st_size
+    binary_post = read_post(3, [('clipboard.bin', binary)])['message']
+    results['binary_post'] = binary_post['id']
+    results['binary_workload'] = {
+        'clipboard_bytes': len(binary.data), 'paste_signal_to_staging_ms': (staged - signaled) / 1e6,
+        'send_to_history_visible_ms': (visible - send) / 1e6, 'committed_unix_ms': binary_post['posted_at_ms'],
+        'terminal_output_bytes_during_send': visible_bytes - before_send_bytes,
+    }
+
+    literal = str(files[1])
+
+    def literal_draft(t):
+        return any(line.partition('› ')[2].rstrip().removesuffix('Attach').rstrip() == literal
+                   for line in t.splitlines())
+
+    marker = f'peer-live-{uuid.uuid4().hex[:12]}'
+    literal_inventory = artifact_inventory(artifact_root)
+    ui.paste('text/plain', literal.encode(), 'literal')
+    ui.screen(lambda t: literal_draft(t) and marker not in t, 'Ordinary path remains exact literal composer text')
+    after_binary = history()
+    require(len(after_binary) == 3, 'Ordinary paste created a post')
+    peer = call('channel_post', channel_id=channel, text=marker, idempotency_key=marker)['message']
+    require(peer['author']['kind'] == 'agent' and not peer['attachments'], 'Expected native peer text post')
+    final = ui.screen(lambda t: any(line.rstrip().endswith(marker) for line in t.splitlines())
+                      and literal_draft(t) and 'Channel catalog stopped' not in t,
+                      'Fresh native peer post visible in Kitty with the exact literal draft preserved')
+    ui.capture('literal-path', final)
+    after_peer = history()
+    expected_ids = {row['id'] for row in after_binary} | {peer['id']}
+    require(len(after_peer) == 4 and {row['id'] for row in after_peer} == expected_ids,
+            'History did not gain exactly the authenticated peer post')
+    peer_page = call('channel_read', channel_id=channel, message_id=peer['id'])
+    require(peer_page['message'] == peer and peer_page['text'] == marker, 'Peer did not post the exact marker')
+    require(artifact_inventory(artifact_root) == literal_inventory, 'Literal draft changed stored artifacts')
+    results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id']}
     results['device'] = {'offer_packets': ui.input.read_bytes().count(b'5522;type=read'),
                          'read_requests': ui.output.read_bytes().count(b'5522;type=read')}
     require(all(results['device'].values()), 'No actual Kitty MIME offer/read on wire')

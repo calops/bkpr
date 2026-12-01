@@ -1,4 +1,9 @@
-use super::{App, Background, chat::DraftTarget, composer_files, jobs};
+use super::{
+    App, Background,
+    chat::{ComposerEdit, DraftTarget},
+    composer_files, jobs,
+};
+use crate::keyguide::{self, Action, ChatAction, Context as KeyContext};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     ClipboardOperation, KeyAction, KeyEvent, MAX_INPUT_BYTES, channels::MAX_FILE_ATTACHMENT_BYTES,
@@ -8,7 +13,11 @@ use bkpr_tui_framework::{
 };
 use std::{
     io::Write,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, LazyLock,
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -18,6 +27,8 @@ const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_READ_TIME: Duration = Duration::from_secs(60 * 60);
 const SPOOL_QUEUE_CHUNKS: usize = 128;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SUFFIX_EDITS: usize = 1024;
 const REQUEST_PREFIX: &str = "composer_paste_";
 pub(super) const JOB_PREFIX: &str = "composer-paste:";
 
@@ -44,12 +55,12 @@ impl Format {
             .enumerate()
             .filter_map(|(index, mime)| {
                 let preference = if mime == "text/uri-list" {
-                    (Self::FileUris, 0)
+                    (Self::FileUris, 1)
                 } else if matches!(
                     mime.as_str(),
                     "x-special/gnome-copied-files" | "application/x-gnome-copied-files"
                 ) {
-                    (Self::GnomeFileUris, 1)
+                    (Self::GnomeFileUris, 0)
                 } else if mime == "image/png" {
                     (Self::Binary, 2)
                 } else if mime == "text/plain" {
@@ -106,12 +117,15 @@ pub(super) struct Capture {
     deadline: Instant,
     phase: Phase,
     cancel: CancellationToken,
+    suffix: Vec<ComposerEdit<'static>>,
+    suffix_bytes: usize,
 }
 
 enum Phase {
     Listing(Option<PasteOffer>),
     Reading(Read),
     Staging(String),
+    Confirming { painted: bool },
 }
 
 struct Read {
@@ -190,12 +204,32 @@ impl Capture {
     }
 
     pub(super) fn wire_active(&self) -> bool {
-        !matches!(self.phase, Phase::Staging(_))
+        matches!(self.phase, Phase::Listing(_) | Phase::Reading(_))
+    }
+
+    fn awaits_text(&self) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Listing(_)
+                | Phase::Reading(Read {
+                    format: Format::Text,
+                    ..
+                })
+        )
+    }
+
+    fn can_defer(&self, bytes: usize) -> bool {
+        self.suffix.len() < MAX_SUFFIX_EDITS && bytes <= MAX_INPUT_BYTES - self.suffix_bytes
+    }
+
+    fn defer(&mut self, edit: ComposerEdit<'_>) {
+        self.suffix_bytes += edit.byte_len();
+        self.suffix.push(edit.into_owned());
     }
 
     fn owns_job(&self, key: &str) -> bool {
         match &self.phase {
-            Phase::Listing(_) => false,
+            Phase::Listing(_) | Phase::Confirming { .. } => false,
             Phase::Reading(read) => read.spool.as_ref().is_some_and(|spool| spool.key == key),
             Phase::Staging(pending) => pending == key,
         }
@@ -257,6 +291,8 @@ impl App {
             deadline: Instant::now() + LIST_TIMEOUT,
             phase: Phase::Listing(offer),
             cancel: CancellationToken::new(),
+            suffix: Vec::new(),
+            suffix_bytes: 0,
         });
     }
 
@@ -298,6 +334,22 @@ impl App {
             self.cancel_composer_paste(Some("Clipboard format unsupported; use Attach files"));
             return;
         };
+        if format != Format::Text {
+            if !self.chat.draft_has_file_slot(&capture.target) {
+                self.cancel_composer_paste(Some(
+                    "This draft is full; remove an attachment before pasting files",
+                ));
+                return;
+            }
+            if !self
+                .chat
+                .apply_composer_edits(&capture.target, std::mem::take(&mut capture.suffix))
+            {
+                self.cancel_composer_paste(Some("Draft is no longer writable"));
+                return;
+            }
+            capture.suffix_bytes = 0;
+        }
         mimes.clear();
         mimes.push(mime.clone());
         consent.id = format!(
@@ -382,9 +434,19 @@ impl App {
             return;
         }
         if read.format == Format::Text {
-            self.chat
-                .paste_target_text(&capture.target, &String::from_utf8_lossy(&read.bytes));
-            self.cancel_composer_paste(None);
+            let result = clipboard_text(&read.bytes)
+                .map(|text| self.chat.paste_target_text(&capture.target, text));
+            let reason = match result {
+                Ok(true) => None,
+                Ok(false) => {
+                    self.notify(
+                        "The original draft is no longer writable; text was not pasted".into(),
+                    );
+                    None
+                }
+                Err(reason) => Some(reason),
+            };
+            self.cancel_composer_paste(reason);
             return;
         }
         if read.bytes.is_empty() {
@@ -397,7 +459,7 @@ impl App {
         let cancel = capture.cancel.clone();
         match self.jobs.submit(key.clone(), move || {
             ensure!(!cancel.is_cancelled(), "clipboard paste canceled");
-            composer_files::select_uris(file_uris(format, &bytes)?).map(Background::ComposerPaste)
+            prepare_file_paths(file_uris(format, &bytes)?, physical_terminal_local, &cancel)
         }) {
             Ok(()) => {
                 capture.deadline = now + STAGE_TIMEOUT;
@@ -418,6 +480,26 @@ impl App {
             .as_ref()
             .is_some_and(|capture| capture.owns_job(&completion.key))
         {
+            return;
+        }
+        if let Ok(Background::ComposerPastePaths(paths)) = completion.result {
+            if !self.composer_paste_mode()
+                || !self.composer_paste.as_ref().is_some_and(|capture| {
+                    self.chat
+                        .is_current_draft_target(&capture.target, self.options.read_only)
+                })
+            {
+                self.cancel_composer_paste(Some(
+                    "Terminal locality was not verified; paste files again in this draft to confirm",
+                ));
+                return;
+            }
+            self.begin_modal();
+            self.state
+                .open(super::FormKind::ConfirmClipboardPaths(paths), String::new());
+            let capture = self.composer_paste.as_mut().unwrap();
+            capture.phase = Phase::Confirming { painted: false };
+            capture.deadline = Instant::now() + CONFIRM_TIMEOUT;
             return;
         }
         let capture = self.composer_paste.take().unwrap();
@@ -441,6 +523,62 @@ impl App {
         }
     }
 
+    pub(super) fn composer_paths_presented(&mut self, painted: bool) {
+        if let Some(capture) = &mut self.composer_paste
+            && let Phase::Confirming { painted: visible } = &mut capture.phase
+        {
+            *visible = painted;
+        }
+    }
+
+    pub(super) fn confirm_composer_paths(&mut self, paths: Arc<[(PathBuf, String)]>) {
+        self.expire_composer_paste(Instant::now());
+        let Some(capture) = &mut self.composer_paste else {
+            return;
+        };
+        if !matches!(capture.phase, Phase::Confirming { painted: true }) {
+            return;
+        }
+        if self.backgrounded
+            || self.options.clipboard_policy == "deny"
+            || !self
+                .chat
+                .is_current_draft_target(&capture.target, self.options.read_only)
+            || !self.chat.draft_has_file_slot(&capture.target)
+        {
+            self.cancel_composer_paste(Some(
+                "The original draft is no longer available for these files",
+            ));
+            return;
+        }
+        let key = format!("{JOB_PREFIX}{}", uuid::Uuid::new_v4());
+        let cancel = capture.cancel.clone();
+        match self.jobs.submit(key.clone(), move || {
+            select_paths(paths.iter().map(|(path, _)| path.as_path()), &cancel)
+        }) {
+            Ok(()) => {
+                capture.phase = Phase::Staging(key);
+                capture.deadline = Instant::now() + STAGE_TIMEOUT;
+                self.cancel_modal();
+            }
+            Err(error) => {
+                self.cancel_composer_paste(Some(&format!(
+                    "Couldn't queue clipboard files: {error}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn cancel_composer_path_confirmation(&mut self) {
+        if self
+            .composer_paste
+            .as_ref()
+            .is_some_and(|capture| matches!(capture.phase, Phase::Confirming { .. }))
+        {
+            self.cancel_composer_paste(None);
+        }
+    }
+
     pub(super) fn expire_composer_paste(&mut self, now: Instant) {
         if self
             .composer_paste
@@ -453,6 +591,27 @@ impl App {
 
     pub(super) fn cancel_composer_paste(&mut self, reason: Option<&str>) {
         if let Some(capture) = self.composer_paste.take() {
+            if matches!(capture.phase, Phase::Confirming { .. })
+                && matches!(
+                    self.state.form.as_ref().map(|form| &form.kind),
+                    Some(super::FormKind::ConfirmClipboardPaths(_))
+                )
+            {
+                if self.backgrounded {
+                    self.state.cancel();
+                    self.overlays.remove("ui:modal");
+                } else {
+                    self.cancel_modal();
+                }
+            }
+            if !self
+                .chat
+                .apply_composer_edits(&capture.target, capture.suffix)
+            {
+                self.notify(
+                    "Draft changed; input queued after clipboard paste was not applied".into(),
+                );
+            }
             capture.cancel.cancel();
             self.chat.end_stage(&capture.target);
             if let Some(reason) = reason {
@@ -462,10 +621,11 @@ impl App {
     }
 
     pub(super) fn composer_paste_key(&mut self, event: &KeyEvent) -> bool {
-        if event.action != KeyAction::Press || !self.composer_paste_focused() {
+        if event.action == KeyAction::Release || !self.composer_paste_focused() {
             return false;
         }
-        if event.key == "Escape"
+        if event.action == KeyAction::Press
+            && event.key == "Escape"
             && event.modifiers == 0
             && let Some(capture) = &self.composer_paste
             && self
@@ -475,7 +635,7 @@ impl App {
             self.cancel_composer_paste(None);
             return true;
         }
-        if event.key == "KeyV" && event.modifiers == 3 {
+        if event.action == KeyAction::Press && event.key == "KeyV" && event.modifiers == 3 {
             if self.options.clipboard_policy == "deny" {
                 self.notify("Clipboard access is disabled; use Attach files".into());
             } else if self.enhanced_supported == Some(false) {
@@ -487,8 +647,58 @@ impl App {
             }
             return true;
         }
+        if self.composer_edits_waiting() {
+            if self.chat.context() == KeyContext::Chat
+                && keyguide::lookup(KeyContext::Chat, event) == Some(Action::Chat(ChatAction::Send))
+            {
+                self.notify("Finish or cancel the pending paste before sending".into());
+                return true;
+            }
+            let Some(edit) = self.chat.composer_input_edit(event, self.options.read_only) else {
+                return false;
+            };
+            let capture = self.composer_paste.as_mut().unwrap();
+            if capture.can_defer(edit.byte_len()) {
+                capture.defer(edit);
+                return true;
+            }
+            self.release_full_composer_suffix();
+        }
         false
     }
+
+    fn composer_edits_waiting(&self) -> bool {
+        self.composer_paste.as_ref().is_some_and(|capture| {
+            capture.awaits_text()
+                && self
+                    .chat
+                    .is_current_draft_target(&capture.target, self.options.read_only)
+        })
+    }
+
+    pub(super) fn defer_composer_text(&mut self, text: String) -> Option<String> {
+        if !self.composer_paste_focused() || !self.composer_edits_waiting() {
+            return Some(text);
+        }
+        let capture = self.composer_paste.as_mut().unwrap();
+        if capture.can_defer(text.len()) {
+            capture.defer(ComposerEdit::Paste(text.into()));
+            None
+        } else {
+            self.release_full_composer_suffix();
+            Some(text)
+        }
+    }
+
+    fn release_full_composer_suffix(&mut self) {
+        self.cancel_composer_paste(None);
+        self.notify("Clipboard paste canceled to keep typing responsive".into());
+    }
+}
+
+fn clipboard_text(bytes: &[u8]) -> Result<&str, &'static str> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| "Clipboard text is not valid UTF-8; copy it again as UTF-8 text")
 }
 
 fn file_uris(format: Format, bytes: &[u8]) -> Result<&[u8]> {
@@ -500,6 +710,88 @@ fn file_uris(format: Format, bytes: &[u8]) -> Result<&[u8]> {
         .strip_prefix(b"copy\n")
         .or_else(|| bytes.strip_prefix(b"copy\r\n"))
         .context("Clipboard file list was not copied; use Copy or Attach files")
+}
+
+fn prepare_file_paths(
+    bytes: &[u8],
+    terminal_local: impl FnOnce() -> bool,
+    cancel: &CancellationToken,
+) -> Result<Background> {
+    let paths = composer_files::parse_uri_paths(bytes)?;
+    if terminal_local() {
+        return select_paths(paths.iter().map(PathBuf::as_path), cancel);
+    }
+    let paths = paths
+        .into_iter()
+        .map(|path| {
+            let label = format!(
+                "{:?}",
+                path.to_str()
+                    .context("Clipboard path is not UTF-8; use Attach files")?
+            );
+            Ok((path, label))
+        })
+        .collect::<Result<Arc<[_]>>>()?;
+    Ok(Background::ComposerPastePaths(paths))
+}
+
+fn select_paths<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    cancel: &CancellationToken,
+) -> Result<Background> {
+    paths
+        .map(|path| {
+            ensure!(!cancel.is_cancelled(), "clipboard paste canceled");
+            composer_files::DraftFile::select(path)
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Background::ComposerPaste)
+}
+
+fn physical_terminal_local() -> bool {
+    // The physical tty is fixed for this frontend process, independent of
+    // which local or remote daemon attachment is selected.
+    static LOCAL: LazyLock<bool> = LazyLock::new(|| {
+        #[cfg(target_os = "linux")]
+        {
+            direct_local_kitty().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    });
+    *LOCAL
+}
+
+#[cfg(target_os = "linux")]
+fn direct_local_kitty() -> Option<()> {
+    let advertised: libc::pid_t = std::env::var("KITTY_PID").ok()?.parse().ok()?;
+    // SAFETY: These native queries take only a file descriptor or a PID.
+    let (input, output, session) = unsafe {
+        (
+            libc::tcgetsid(libc::STDIN_FILENO),
+            libc::tcgetsid(libc::STDOUT_FILENO),
+            libc::getsid(0),
+        )
+    };
+    if advertised <= 0 || session <= 0 || input != session || output != session {
+        return None;
+    }
+    let leader = std::fs::read_to_string(format!("/proc/{session}/stat")).ok()?;
+    let (_, stat) = leader.rsplit_once(") ")?;
+    let mut fields = stat.split_ascii_whitespace();
+    let parent: libc::pid_t = fields.nth(1)?.parse().ok()?;
+    if parent != advertised {
+        return None;
+    }
+    let executable = std::fs::read_link(format!("/proc/{parent}/exe")).ok()?;
+    if executable.file_name()? != "kitty" {
+        return None;
+    }
+    let terminal_mounts = std::fs::read_link(format!("/proc/{parent}/ns/mnt")).ok()?;
+    let client_mounts = std::fs::read_link("/proc/self/ns/mnt").ok()?;
+    (terminal_mounts == client_mounts).then_some(())
 }
 
 fn spool_file(
@@ -531,7 +823,252 @@ fn spool_file(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        chat,
+        tests::{fixture, key, size},
+    };
     use super::*;
+    use bkpr_protocol::channels::{
+        ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS,
+        MembershipMode, MessageId,
+    };
+
+    const OFFER_TOKEN: &str = "cHc=";
+    const TEXT: &str = "dGV4dC9wbGFpbg==";
+
+    fn composer() -> (App, ChannelId, ChannelId) {
+        let (mut app, _input) = fixture();
+        let first = ChannelId("first".into());
+        let second = ChannelId("second".into());
+        app.state.sidebar.active = false;
+        app.chat.replace_catalog(
+            [&first, &second]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        ChannelSummary {
+                            id: id.clone(),
+                            workspace_id: "workspace".into(),
+                            name: format!("#{}", id.0),
+                            membership: MembershipMode::WorkspaceWide,
+                            settings: ChannelSettings::default(),
+                            last_sequence: 0,
+                            read_through: 0,
+                            unread_attention: false,
+                            direct: false,
+                            role_thread: None,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        select(&mut app, &first);
+        (app, first, second)
+    }
+
+    fn select(app: &mut App, channel: &ChannelId) {
+        app.chat.jump(
+            "workspace".into(),
+            channel.clone(),
+            MessageId("unused".into()),
+            0,
+        );
+    }
+
+    fn start_offer(app: &mut App) {
+        app.composer_paste_start(b"5522;type=read:status=OK:pw=cHc=;", false);
+        assert!(app.composer_paste.is_some());
+    }
+
+    fn finish_offer(app: &mut App, listing: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let data = format!("5522;type=read:status=DATA:pw={OFFER_TOKEN}:mime=Lg==;{listing}");
+        app.composer_paste_offer(OFFER_TOKEN, data.as_bytes(), &mut out);
+        app.composer_paste_offer(
+            OFFER_TOKEN,
+            b"5522;type=read:status=DONE:pw=cHc=;",
+            &mut out,
+        );
+        out
+    }
+
+    fn finish_read(app: &mut App, mime: &str, data: &str) {
+        let Phase::Reading(read) = &app.composer_paste.as_ref().unwrap().phase else {
+            panic!("expected an admitted read");
+        };
+        let id = read.id.clone();
+        for packet in [
+            format!("5522;type=read:status=OK:id={id};"),
+            format!("5522;type=read:status=DATA:id={id}:mime={mime};{data}"),
+            format!("5522;type=read:status=DONE:id={id};"),
+        ] {
+            app.composer_paste_read(packet.as_bytes());
+        }
+    }
+
+    fn posted_text(app: &mut App, expected_channel: &ChannelId) -> String {
+        let chat::Effect::Submit(
+            _,
+            chat::Job::Request(ChannelRequest::PostUser {
+                channel_id, post, ..
+            }),
+        ) = app.chat.key(&key("Enter"), false)
+        else {
+            panic!("expected a text post");
+        };
+        assert_eq!(&channel_id, expected_channel);
+        post.text
+    }
+
+    #[test]
+    fn composer_paste_orders_typing_cursor_edits_and_legacy_paste_in_the_original_draft() {
+        let (mut app, first, second) = composer();
+        app.chat.paste("start:", false);
+        start_offer(&mut app);
+        let mut typed = key("KeyX");
+        typed.text = "X".into();
+        assert!(app.composer_paste_key(&typed));
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        assert!(app.composer_paste_key(&key("ArrowLeft")));
+        assert!(app.defer_composer_text("+".into()).is_none());
+        typed.text = "Y".into();
+        typed.action = KeyAction::Repeat;
+        assert!(app.composer_paste_key(&typed));
+        assert!(app.composer_paste_key(&key("Backspace")));
+        assert!(!app.composer_paste_key(&key("Tab")));
+
+        select(&mut app, &second);
+        app.chat.paste("untouched", false);
+        finish_read(&mut app, TEXT, "d29yZA==");
+        assert_eq!(posted_text(&mut app, &second), "untouched");
+        select(&mut app, &first);
+        assert_eq!(posted_text(&mut app, &first), "start:word+X");
+    }
+
+    #[test]
+    fn invalid_utf8_and_escape_do_not_discard_queued_text() {
+        let (mut app, channel, _) = composer();
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        assert!(app.defer_composer_text("after invalid".into()).is_none());
+        finish_read(&mut app, TEXT, "/w==");
+        assert!(app.composer_paste.is_none());
+        assert_eq!(
+            clipboard_text(&[0xff]),
+            Err("Clipboard text is not valid UTF-8; copy it again as UTF-8 text"),
+        );
+        start_offer(&mut app);
+        assert!(app.defer_composer_text("; after cancel".into()).is_none());
+        assert!(app.composer_paste_key(&key("Escape")));
+        assert_eq!(
+            posted_text(&mut app, &channel),
+            "after invalid; after cancel"
+        );
+    }
+
+    #[test]
+    fn a_full_paste_suffix_releases_all_edits_instead_of_dropping_the_new_key() {
+        let (mut app, channel, _) = composer();
+        start_offer(&mut app);
+        let mut typed = key("KeyA");
+        typed.text = "a".into();
+        for _ in 0..MAX_SUFFIX_EDITS {
+            assert!(app.composer_paste_key(&typed));
+        }
+        typed.text = "!".into();
+        assert!(!app.composer_paste_key(&typed));
+        assert!(app.composer_paste.is_none());
+        app.chat.key(&typed, false);
+        assert_eq!(
+            posted_text(&mut app, &channel),
+            format!("{}!", "a".repeat(MAX_SUFFIX_EDITS))
+        );
+    }
+
+    #[test]
+    fn full_draft_rejects_file_and_binary_offers_before_requesting_data_but_reads_text() {
+        let (mut app, _, _) = composer();
+        let target = app.chat.draft_target(false).unwrap();
+        let mut spool = composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"file").unwrap();
+        let file = spool
+            .finish("file.txt".into(), "text/plain".into())
+            .unwrap();
+        app.chat
+            .stage_files(&target, vec![file; MAX_ATTACHMENTS])
+            .unwrap();
+        for listing in ["aW1hZ2UvcG5n", "dGV4dC91cmktbGlzdA=="] {
+            start_offer(&mut app);
+            assert!(finish_offer(&mut app, listing).is_empty());
+            assert!(app.composer_paste.is_none());
+        }
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        finish_read(&mut app, TEXT, "d29yZA==");
+        assert!(app.composer_paste.is_none());
+    }
+
+    #[test]
+    fn unknown_terminal_paths_wait_for_a_painted_exact_confirmation_before_selection() {
+        let (mut app, _, _) = composer();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("confirmed file.txt");
+        let uri = url::Url::from_file_path(&path).unwrap();
+        let cancel = CancellationToken::new();
+        let result = prepare_file_paths(uri.as_str().as_bytes(), || false, &cancel).unwrap();
+        let Background::ComposerPastePaths(paths) = &result else {
+            panic!("unverified source must not select client-local paths");
+        };
+        assert_eq!(paths[0].0, path);
+        assert!(!path.exists());
+        start_offer(&mut app);
+        let key = format!("{JOB_PREFIX}path-review");
+        app.composer_paste.as_mut().unwrap().phase = Phase::Staging(key.clone());
+        app.complete_composer_paste(jobs::Completion {
+            key,
+            result: Ok(result),
+        });
+        app.state.form.as_mut().unwrap().confirmed = true;
+        app.apply_form(size()).unwrap();
+        assert!(matches!(
+            app.composer_paste.as_ref().unwrap().phase,
+            Phase::Confirming { painted: false }
+        ));
+        std::fs::write(&path, "selected").unwrap();
+        app.composer_paths_presented(true);
+        app.apply_form(size()).unwrap();
+        assert!(app.state.form.is_none());
+        let scope = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        let receipt = scope.finish().unwrap().into_iter().next().unwrap();
+        assert!(
+            matches!(&receipt.result, Ok(Background::ComposerPaste(files))
+            if files.len() == 1 && files[0].name() == "confirmed file.txt" && files[0].size() == 8)
+        );
+        app.complete_composer_paste(receipt);
+        assert!(app.composer_paste.is_none());
+        assert!(matches!(
+            prepare_file_paths(uri.as_str().as_bytes(), || true, &cancel).unwrap(),
+            Background::ComposerPaste(files) if files.len() == 1,
+        ));
+    }
+
+    #[test]
+    fn unknown_terminal_paths_do_not_prompt_over_a_newly_selected_draft() {
+        let (mut app, _, second) = composer();
+        start_offer(&mut app);
+        let key = format!("{JOB_PREFIX}retired-review");
+        app.composer_paste.as_mut().unwrap().phase = Phase::Staging(key.clone());
+        select(&mut app, &second);
+        let result = prepare_file_paths(
+            b"file:///tmp/other-host.txt",
+            || false,
+            &CancellationToken::new(),
+        );
+        app.complete_composer_paste(jobs::Completion { key, result });
+        assert!(app.state.form.is_none());
+        assert!(app.composer_paste.is_none());
+    }
 
     #[test]
     fn one_format_is_selected_without_reinterpreting_plain_text() {
@@ -563,7 +1100,10 @@ mod tests {
         );
         assert_eq!(
             selected(&["application/x-gnome-copied-files", "text/uri-list"]),
-            Some((Format::FileUris, "text/uri-list".into()))
+            Some((
+                Format::GnomeFileUris,
+                "application/x-gnome-copied-files".into()
+            ))
         );
         assert_eq!(
             selected(&[

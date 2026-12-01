@@ -1,7 +1,9 @@
 use super::{Chat, Draft, Send};
 use crate::{app::composer_files::DraftFile, channel_files::TransferClient, transport::Endpoint};
 use anyhow::{Context, Result, ensure};
-use bkpr_protocol::channels::{ChannelId, ChannelRequest, MAX_ATTACHMENTS};
+use bkpr_protocol::channels::{
+    AttachmentId, ChannelId, ChannelRequest, MAX_ATTACHMENTS, MAX_UNPOSTED_ATTACHMENT_BYTES,
+};
 use std::{
     sync::{
         Arc, Mutex,
@@ -27,9 +29,15 @@ struct Flight {
     post: Mutex<Option<ChannelRequest>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadProgress {
+    Transferring { done: u64, total: u64 },
+    Canceling,
+    Posting,
+}
+
 pub(super) struct UploadFlight {
     flight: Arc<Flight>,
-    last_painted: (u64, bool),
 }
 
 impl Drop for UploadFlight {
@@ -61,7 +69,6 @@ impl UploadFlight {
         (
             Self {
                 flight: flight.clone(),
-                last_painted: (0, false),
             },
             UploadJob {
                 channel,
@@ -72,12 +79,17 @@ impl UploadFlight {
         )
     }
 
-    pub(super) fn progress(&self) -> (u64, u64) {
-        (self.flight.done.load(Ordering::Relaxed), self.flight.total)
-    }
-
-    pub(super) fn is_posting(&self) -> bool {
-        self.flight.posting.load(Ordering::Relaxed)
+    fn progress(&self) -> UploadProgress {
+        if self.flight.posting.load(Ordering::Relaxed) {
+            UploadProgress::Posting
+        } else if self.cancel_requested() {
+            UploadProgress::Canceling
+        } else {
+            UploadProgress::Transferring {
+                done: self.flight.done.load(Ordering::Relaxed),
+                total: self.flight.total,
+            }
+        }
     }
     pub(super) fn cancel_requested(&self) -> bool {
         self.flight.cancel.is_cancelled()
@@ -90,32 +102,46 @@ impl UploadFlight {
 
 impl UploadJob {
     pub(super) fn prepare_post(
-        mut self,
+        self,
         endpoint: &Endpoint,
         wake: impl Fn(),
+    ) -> Result<ChannelRequest> {
+        let client = TransferClient::User(endpoint);
+        self.prepare_post_with(wake, |file, channel, cancel, progress| {
+            file.upload(&client, channel, cancel, progress)
+        })
+    }
+
+    pub(super) fn prepare_post_with(
+        mut self,
+        wake: impl Fn(),
+        mut upload: impl FnMut(
+            &DraftFile,
+            &ChannelId,
+            &CancellationToken,
+            &mut dyn FnMut(u64),
+        ) -> Result<AttachmentId>,
     ) -> Result<ChannelRequest> {
         let post = match &mut self.request {
             ChannelRequest::PostUser { post, .. }
             | ChannelRequest::PostUserWithCoordinator { post, .. } => post,
             _ => anyhow::bail!("attachments require a user post"),
         };
-        let client = TransferClient::User(endpoint);
         post.attachments.reserve(self.files.len());
         let mut completed = 0;
         let mut published = Instant::now();
         for file in self.files {
             ensure!(!self.flight.cancel.is_cancelled(), "upload canceled");
-            let id = file
-                .upload(&client, &self.channel, &self.flight.cancel, |bytes| {
-                    if published.elapsed() >= Duration::from_millis(100) {
-                        self.flight
-                            .done
-                            .store(completed + bytes.min(file.size()), Ordering::Relaxed);
-                        wake();
-                        published = Instant::now();
-                    }
-                })
-                .with_context(|| format!("{}: upload failed", file.name()))?;
+            let id = upload(&file, &self.channel, &self.flight.cancel, &mut |bytes| {
+                if published.elapsed() >= Duration::from_millis(100) {
+                    self.flight
+                        .done
+                        .store(completed + bytes.min(file.size()), Ordering::Relaxed);
+                    wake();
+                    published = Instant::now();
+                }
+            })
+            .with_context(|| format!("{}: upload failed", file.name()))?;
             completed += file.size();
             self.flight.done.store(completed, Ordering::Relaxed);
             post.attachments.push(id);
@@ -172,7 +198,7 @@ impl Chat {
         })
     }
 
-    fn matching_draft(&mut self, target: &DraftTarget) -> Option<&mut Draft> {
+    pub(super) fn matching_draft(&mut self, target: &DraftTarget) -> Option<&mut Draft> {
         if self.sends.contains_key(&target.channel)
             || !self
                 .catalog
@@ -184,6 +210,12 @@ impl Chat {
         self.drafts
             .get_mut(&target.channel)
             .filter(|draft| draft.id == target.id)
+    }
+
+    /// Whether this exact writable draft has another attachment slot.
+    pub(in crate::app) fn draft_has_file_slot(&mut self, target: &DraftTarget) -> bool {
+        self.matching_draft(target)
+            .is_some_and(|draft| draft.files.len() < MAX_ATTACHMENTS)
     }
 
     pub(in crate::app) fn begin_stage(&mut self, target: &DraftTarget) -> bool {
@@ -228,6 +260,16 @@ impl Chat {
         if files.len() > MAX_ATTACHMENTS - draft.files.len() {
             return Err("Too many attachments in this draft");
         }
+        if draft
+            .files
+            .iter()
+            .chain(&files)
+            .map(DraftFile::size)
+            .sum::<u64>()
+            > MAX_UNPOSTED_ATTACHMENT_BYTES
+        {
+            return Err("Choose attachments totaling at most 4 GiB per draft");
+        }
         draft.files.extend(files);
         draft.completion = None;
         draft.error = None;
@@ -251,22 +293,26 @@ impl Chat {
         true
     }
 
-    pub(in crate::app) fn refresh_upload_progress(&mut self) {
-        if let Some(Send::Uploading(upload)) = self
+    pub(super) fn upload_progress(&self) -> Option<UploadProgress> {
+        match self
             .active
             .as_ref()
-            .and_then(|active| self.sends.get_mut(&active.id))
+            .and_then(|active| self.sends.get(&active.id))
         {
-            let current = (upload.progress().0, upload.is_posting());
-            if std::mem::replace(&mut upload.last_painted, current) != current {
-                self.redraw();
-            }
+            Some(Send::Uploading(upload)) => Some(upload.progress()),
+            _ => None,
         }
     }
 
-    pub(super) fn can_cancel_upload(&self) -> bool {
-        self.active.as_ref().and_then(|active| self.sends.get(&active.id))
-            .is_some_and(|send| matches!(send, Send::Uploading(upload) if !upload.is_posting() && !upload.cancel_requested()))
+    pub(super) fn can_cancel_upload(
+        &self,
+        read_only: bool,
+        progress: Option<UploadProgress>,
+    ) -> bool {
+        !read_only
+            && self.is_attending()
+            && !self.picker_open()
+            && matches!(progress, Some(UploadProgress::Transferring { .. }))
     }
 
     pub(super) fn cancel_upload(&mut self) -> bool {

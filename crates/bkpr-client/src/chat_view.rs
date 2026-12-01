@@ -1,4 +1,5 @@
 use super::super::roles_ui;
+use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, Draft, Picker, Roster, Send, chat_images};
 use bkpr_protocol::{
     ColorSource, Cursor, CursorShape, Frame, SelectionSpan, Size, Style, channels::*,
@@ -309,6 +310,8 @@ pub(super) struct Paint {
     composer_width: u16,
     composer: Option<ComposerPaint>,
     composer_dirty: bool,
+    upload_progress: Option<UploadProgress>,
+    upload_status: Option<Rect>,
     ranges: Vec<Range>,
     start: usize,
     tail: usize,
@@ -339,6 +342,18 @@ struct ComposerPaint {
     max_rows: u16,
     focused: bool,
     stable_thread: bool,
+}
+
+impl UploadProgress {
+    fn label(self) -> Cow<'static, str> {
+        match self {
+            Self::Transferring { done, total } => {
+                Cow::Owned(format!("Uploading files · {done}/{total} B"))
+            }
+            Self::Canceling => Cow::Borrowed("Canceling upload…"),
+            Self::Posting => Cow::Borrowed("Sending…"),
+        }
+    }
 }
 
 struct ComposerText {
@@ -399,6 +414,8 @@ impl Default for Paint {
             composer_width: 1,
             composer: None,
             composer_dirty: false,
+            upload_progress: None,
+            upload_status: None,
             ranges: Vec::new(),
             start: 0,
             tail: 0,
@@ -540,6 +557,7 @@ impl Paint {
         self.composer_width = 1;
         self.composer = None;
         self.composer_dirty = false;
+        self.upload_status = None;
         self.ranges.clear();
         self.rendered.clear();
         self.hits.clear();
@@ -607,6 +625,21 @@ impl Paint {
                 text_width(&value) as u16,
                 style,
                 None,
+            );
+        }
+    }
+
+    fn repaint_upload_status(&mut self, theme: &Theme, background: ColorSource) {
+        if let (Some(bounds), Some(progress)) = (self.upload_status, self.upload_progress) {
+            clear(&mut self.surface.frame, bounds);
+            self.fill_card(theme, bounds, background);
+            self.card_line(
+                theme,
+                bounds,
+                &progress.label(),
+                Role::Info,
+                false,
+                background,
             );
         }
     }
@@ -1247,7 +1280,21 @@ impl Chat {
             backgrounds,
         };
         let mut composer_text = None;
-        if self.paint.key == Some(key) {
+        let progress = self.upload_progress();
+        if self.paint.key == Some(key)
+            && (self.paint.upload_progress == progress
+                || matches!(
+                    (self.paint.upload_progress, progress),
+                    (
+                        Some(UploadProgress::Transferring { .. }),
+                        Some(UploadProgress::Transferring { .. })
+                    )
+                ))
+        {
+            if self.paint.upload_progress != progress {
+                self.paint.upload_progress = progress;
+                self.paint.repaint_upload_status(theme, backgrounds[0]);
+            }
             if !self.paint.composer_dirty {
                 return;
             }
@@ -1280,6 +1327,7 @@ impl Chat {
         }
         let old_history = self.paint.history;
         self.paint.begin(key, theme);
+        self.paint.upload_progress = progress;
         self.paint_contents(screen, key, theme, composer_text);
         self.mount_picker(theme, backgrounds[0]);
         if geometry_changed
@@ -1373,7 +1421,7 @@ impl Chat {
         let assign_available = self.can_picker(Picker::Assign, read_only);
         use crate::keyguide::ChatAction;
         let remove_files = self.can_target_draft(read_only);
-        let primary = if self.supports(ChatAction::CancelUpload, read_only) {
+        let primary = if self.can_cancel_upload(read_only, self.paint.upload_progress) {
             Some(Hit::CancelUpload)
         } else if self.supports(ChatAction::Retry, read_only) {
             Some(Hit::RetryPost)
@@ -1687,19 +1735,13 @@ impl Chat {
         let status = if let Some(send) = self.sends.get(&active.id) {
             let (role, label) = match send {
                 Send::Pending { .. } => (Role::Info, Cow::Borrowed("Sending…")),
-                Send::Uploading(upload) => {
-                    if upload.is_posting() {
-                        (Role::Info, Cow::Borrowed("Sending…"))
-                    } else if upload.cancel_requested() {
-                        (Role::Info, Cow::Borrowed("Canceling upload…"))
-                    } else {
-                        let (done, total) = upload.progress();
-                        (
-                            Role::Info,
-                            Cow::Owned(format!("Uploading files · {done}/{total} B")),
-                        )
-                    }
-                }
+                Send::Uploading(_) => (
+                    Role::Info,
+                    paint
+                        .upload_progress
+                        .expect("active upload sampled")
+                        .label(),
+                ),
                 Send::SettingRole => (Role::Info, Cow::Borrowed("Updating Coordinator…")),
                 Send::Unknown(_) => (
                     Role::Error,
@@ -1894,6 +1936,12 @@ impl Chat {
             && let Some((role, label, hit)) = status
         {
             let bounds = row(history_rect.x, status_at + catalog_rows, history_rect.width);
+            if matches!(
+                paint.upload_progress,
+                Some(UploadProgress::Transferring { .. })
+            ) {
+                paint.upload_status = Some(bounds);
+            }
             paint.card_line(theme, bounds, &label, role, false, list_background);
             if let Some(hit) = hit {
                 paint.target(bounds, hit);
@@ -2897,27 +2945,139 @@ mod tests {
     }
 
     #[test]
-    fn retry_post_button_reuses_the_exact_unknown_request() {
+    fn byte_progress_repaints_only_the_upload_row_until_posting() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);
-        chat.paste("retry me", false);
-        let channel = chat.active.as_ref().unwrap().id.clone();
-        let request = chat.current_draft().unwrap().post(channel.clone()).unwrap();
-        chat.sends.insert(channel, Send::Unknown(request.clone()));
+        file_rows(&mut chat, &["one", "two"]);
+        let bytes = chat.current_draft().unwrap().files[0].size();
+        let Effect::Submit(_, Job::Upload(job)) = chat.key(&key("Enter"), false) else {
+            panic!("send should prepare the attachments before posting");
+        };
         let theme = Theme::default();
         paint_thread(&mut chat, size(), &theme);
+        chat.set_graphical_inlays(0, &theme);
+        let bounds = chat.paint.upload_status.expect("visible transfer status");
+        let rows = chat.surface().frame.rows.clone();
+        job.prepare_post_with(
+            || {},
+            |file, _, _, _| {
+                if file.name() == "two" {
+                    paint_thread(&mut chat, size(), &theme);
+                    assert_eq!(chat.paint.inlay_mask, Some(0));
+                    assert!(chat.paint.has_hit(Hit::CancelUpload));
+                    let y = usize::from(bounds.y);
+                    let row = &chat.surface().frame.rows[y];
+                    let label: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                    assert!(label.contains(&format!("Uploading files · {bytes}/{} B", 2 * bytes)));
+                    assert_ne!(row, &rows[y]);
+                    assert_eq!(chat.surface().frame.rows[..y], rows[..y]);
+                    assert_eq!(chat.surface().frame.rows[y + 1..], rows[y + 1..]);
+                }
+                Ok(AttachmentId(file.name().into()))
+            },
+        )
+        .unwrap();
+        paint_thread(&mut chat, size(), &theme);
+        assert!(!chat.paint.has_hit(Hit::CancelUpload));
+        assert!(chat.paint.upload_status.is_none());
+        let status: String = chat.surface().frame.rows[usize::from(bounds.y)]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(status.contains("Sending…") && !status.contains("Uploading"));
+    }
+
+    #[test]
+    fn attachment_post_receipt_loss_retries_the_exact_finalized_post_without_uploading() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let caption = "caption for two files · café\nsecond line";
+        chat.paste(caption, false);
+        file_rows(
+            &mut chat,
+            &["second alphabetically", "first alphabetically"],
+        );
+        let Effect::Submit(kind, Job::Upload(job)) = chat.key(&key("Enter"), false) else {
+            panic!("send should prepare the attachments before posting");
+        };
+        let send = chat.track(kind);
+        let channel = chat.active.as_ref().unwrap().id.clone();
+        let ids = [
+            AttachmentId("upload-z".into()),
+            AttachmentId("upload-a".into()),
+        ];
+        let mut uploaded = Vec::new();
+        let request = job
+            .prepare_post_with(
+                || {},
+                |file, target, _, _| {
+                    assert_eq!(target, &channel);
+                    let id = ids[uploaded.len()].clone();
+                    uploaded.push(file.name().to_owned());
+                    Ok(id)
+                },
+            )
+            .unwrap();
+        assert_eq!(uploaded, ["second alphabetically", "first alphabetically"]);
+        let ChannelRequest::PostUser { post, .. } = &request else {
+            panic!("expected the finalized user post");
+        };
+        assert!(!post.idempotency_key.is_empty());
+        assert_eq!(post.text, caption);
+        assert_eq!(post.attachments, ids);
+        let lost = crate::transport::mark_outcome_unknown(anyhow::anyhow!("post receipt lost"));
+        assert!(chat.complete(&send, Err(lost), true).is_some());
+        assert!(chat.has_unknown_send());
+        assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
+        assert_eq!(chat.current_draft().unwrap().input.value, caption);
+        assert_eq!(chat.active_file_count(), 2);
+
+        paint_thread(&mut chat, size(), &Theme::default());
         let button = chat
             .paint
             .hits
             .iter()
             .find_map(|&(rect, hit)| (hit == Hit::RetryPost).then_some(rect))
-            .expect("unknown outcome offers a retry of the original post");
+            .expect("unknown outcome offers an exact retry");
         chat.update_button_pointer(Some((button.x, button.y)));
         assert!(chat.press_button());
-        let Effect::Submit(_, Job::Request(retried)) = chat.release_button(false) else {
-            panic!("retry must dispatch the original request");
+        let Effect::Submit(kind, Job::Request(retried)) = chat.release_button(false) else {
+            panic!("retry must dispatch the post directly without any uploads");
         };
         assert_eq!(retried, request);
+        let retry = chat.track(kind);
+        assert!(
+            chat.complete(
+                &retry,
+                Ok(Completion::Response(ChannelResponse::Posted {
+                    channel_id: Some(channel),
+                    message: MessageSummary {
+                        id: MessageId("accepted-post".into()),
+                        sequence: 1,
+                        author: Participant {
+                            id: ParticipantId("user".into()),
+                            display_name: "User".into(),
+                            kind: ParticipantKind::User,
+                        },
+                        posted_at_ms: 0,
+                        intent: PostIntent::Note,
+                        mentions: Vec::new(),
+                        mention_spans: Vec::new(),
+                        reply_to: None,
+                        attachments: ids.into(),
+                        source: None,
+                        role: None,
+                    },
+                    wake_count: 0,
+                    attention: false,
+                })),
+                true,
+            )
+            .is_none()
+        );
+        assert!(!chat.has_unknown_send());
+        assert!(chat.current_draft().is_none());
     }
 
     fn agent(name: &str) -> ChannelRosterEntry {

@@ -3,6 +3,8 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "macos", test))]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -155,11 +157,36 @@ impl Source {
         output: &mut impl Write,
         cancel: &TransferCancellation<'_>,
     ) -> Result<[u8; 32]> {
+        self.checked_copy(cancel, |file, len| copy_and_hash(file, len, output, cancel))
+    }
+
+    /// Copies the exact checked source into a new private spool, preserving its executable flag.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn snapshot_to(
+        &mut self,
+        output: &mut File,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let cancel = TransferCancellation::new(cancel);
+        self.checked_copy(&cancel, |file, len| {
+            copy_bytes(file, len, &mut *output, &cancel, |_| {})
+        })?;
+        if self.executable() {
+            output.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
+    fn checked_copy<T>(
+        &mut self,
+        cancel: &TransferCancellation<'_>,
+        copy: impl FnOnce(&mut File, u64) -> Result<T>,
+    ) -> Result<T> {
         self.verify()?;
-        let digest = copy_and_hash(&mut self.file, self.stamp.len(), output, cancel)?;
+        let copied = copy(&mut self.file, self.stamp.len())?;
         self.verify()?;
         check_cancel(cancel)?;
-        Ok(digest)
+        Ok(copied)
     }
 }
 
@@ -284,13 +311,26 @@ fn check_cancel(cancel: &TransferCancellation<'_>) -> Result<()> {
 
 fn copy_and_hash(
     file: &mut File,
+    remaining: u64,
+    output: impl Write,
+    cancel: &TransferCancellation<'_>,
+) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    copy_bytes(file, remaining, output, cancel, |chunk| {
+        hasher.update(chunk)
+    })?;
+    Ok(hasher.finalize().into())
+}
+
+fn copy_bytes(
+    file: &mut File,
     mut remaining: u64,
     mut output: impl Write,
     cancel: &TransferCancellation<'_>,
-) -> Result<[u8; 32]> {
+    mut consume: impl FnMut(&[u8]),
+) -> Result<()> {
     check_cancel(cancel)?;
     let mut buffer = [0; 64 * 1024];
-    let mut hasher = Sha256::new();
     file.rewind()?;
     while remaining != 0 {
         check_cancel(cancel)?;
@@ -298,7 +338,7 @@ fn copy_and_hash(
         let chunk = &mut buffer[..count];
         file.read_exact(chunk).context("read attachment bytes")?;
         output.write_all(chunk).context("write attachment bytes")?;
-        hasher.update(chunk);
+        consume(chunk);
         remaining -= count as u64;
     }
     check_cancel(cancel)?;
@@ -311,7 +351,7 @@ fn copy_and_hash(
         }
     }
     check_cancel(cancel)?;
-    Ok(hasher.finalize().into())
+    Ok(())
 }
 
 fn identity(metadata: &Metadata) -> (u64, u64) {

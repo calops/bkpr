@@ -4,9 +4,12 @@ use anyhow::{Result, bail};
 use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
-use bkpr_tui_framework::{Role, UiSurface, safe_text};
-use std::collections::{HashMap, HashSet, VecDeque};
+use bkpr_tui_framework::{EditAction, Role, UiSurface, safe_text};
 use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+};
 
 #[path = "chat_view.rs"]
 mod view;
@@ -22,6 +25,42 @@ use upload::{UploadFlight, UploadJob};
 const PAGE: u16 = 32;
 const HISTORY_ROWS: usize = 160;
 const HISTORY_BYTES: usize = 1024 * 1024;
+
+pub(super) enum ComposerEdit<'a> {
+    Insert(Cow<'a, str>, bool),
+    Paste(Cow<'a, str>),
+    Edit(EditAction),
+    Vertical(usize, isize),
+}
+
+impl ComposerEdit<'_> {
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::Insert(text, _) | Self::Paste(text) => text.len(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn into_owned(self) -> ComposerEdit<'static> {
+        match self {
+            Self::Insert(text, typed) => ComposerEdit::Insert(text.into_owned().into(), typed),
+            Self::Paste(text) => ComposerEdit::Paste(text.into_owned().into()),
+            Self::Edit(edit) => ComposerEdit::Edit(edit),
+            Self::Vertical(width, delta) => ComposerEdit::Vertical(width, delta),
+        }
+    }
+
+    fn apply(self, draft: &mut Draft) {
+        match self {
+            Self::Insert(text, typed) => {
+                draft.insert(&text, typed);
+            }
+            Self::Paste(text) => draft.paste(&text),
+            Self::Edit(edit) => draft.edit(edit),
+            Self::Vertical(width, delta) => draft.move_vertical(width, delta),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Anchor {
@@ -449,11 +488,14 @@ impl Chat {
 
     pub(super) fn replace_catalog(&mut self, catalog: HashMap<ChannelId, ChannelSummary>) {
         self.attention.clear();
-        for entry in catalog.values().filter(|entry| entry.unread_attention) {
-            *self
-                .attention
-                .entry(entry.workspace_id.clone())
-                .or_default() += 1;
+        for entry in catalog.values() {
+            self.release_archived_draft_files(entry);
+            if entry.unread_attention {
+                *self
+                    .attention
+                    .entry(entry.workspace_id.clone())
+                    .or_default() += 1;
+            }
         }
         self.recent_history
             .retain(|(id, _)| catalog.contains_key(id));
@@ -544,8 +586,26 @@ impl Chat {
             self.picker = None;
             self.invalidate_roster();
         }
+        self.release_archived_draft_files(&summary);
         self.catalog.insert(summary.id.clone(), summary);
         (badge_changed, rebuild && projected, projected)
+    }
+
+    fn release_archived_draft_files(&mut self, summary: &ChannelSummary) {
+        if summary.role_thread.is_some_and(|thread| thread.archived)
+            && let Some(draft) = self.drafts.get_mut(&summary.id)
+            && !draft.files.is_empty()
+        {
+            draft.files.clear();
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == summary.id)
+            {
+                self.file_cursor = None;
+                self.invalidate_file_buttons();
+            }
+        }
     }
 
     fn refresh_catalog_projection(&mut self, rebuild: bool, projected: bool) {
@@ -1104,9 +1164,7 @@ impl Chat {
                         _ => self.active_file_count() != 0,
                     }
             }
-            ChatAction::CancelUpload => {
-                !read_only && self.is_attending() && !self.picker_open() && self.can_cancel_upload()
-            }
+            ChatAction::CancelUpload => self.can_cancel_upload(read_only, self.upload_progress()),
             ChatAction::ConfirmPath => self
                 .path_prompt
                 .as_ref()
@@ -1283,6 +1341,51 @@ impl Chat {
         };
         self.dismiss_picker();
         effect
+    }
+
+    pub(super) fn composer_input_edit<'a>(
+        &self,
+        event: &'a KeyEvent,
+        read_only: bool,
+    ) -> Option<ComposerEdit<'a>> {
+        let context = self.context();
+        if !matches!(context, Context::Chat | Context::ChatMention)
+            || !self.can_target_draft(read_only)
+        {
+            return None;
+        }
+        match keyguide::lookup(context, event) {
+            Some(Action::Chat(ChatAction::Newline)) => {
+                Some(ComposerEdit::Insert("\n".into(), false))
+            }
+            Some(Action::Chat(ChatAction::Edit(edit))) => Some(ComposerEdit::Edit(edit)),
+            None => self.composer_key_edit(event),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_composer_edits(
+        &mut self,
+        target: &DraftTarget,
+        edits: Vec<ComposerEdit<'static>>,
+    ) -> bool {
+        if edits.is_empty() {
+            return true;
+        }
+        let Some(draft) = self.matching_draft(target) else {
+            return false;
+        };
+        for edit in edits {
+            edit.apply(draft);
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == target.channel)
+        {
+            self.redraw_composer();
+        }
+        true
     }
 
     pub(super) fn key(&mut self, event: &KeyEvent, read_only: bool) -> Effect {
@@ -1494,15 +1597,29 @@ impl Chat {
         if self.sends.contains_key(&active.id) {
             return;
         }
-        let draft = self.drafts.entry(active.id.clone()).or_default();
+        if let Some(edit) = self.composer_key_edit(event)
+            && let Some(draft) = self.draft()
+        {
+            edit.apply(draft);
+            self.redraw_composer();
+        }
+    }
+
+    fn composer_key_edit<'a>(&self, event: &'a KeyEvent) -> Option<ComposerEdit<'a>> {
         let mods = event.modifiers & 15;
         if mods == 0 && matches!(event.key.as_str(), "ArrowUp" | "ArrowDown") {
             let delta = if event.key == "ArrowUp" { -1 } else { 1 };
-            draft.move_vertical(usize::from(self.paint.composer_width()), delta);
-            self.redraw_composer();
+            Some(ComposerEdit::Vertical(
+                usize::from(self.paint.composer_width()),
+                delta,
+            ))
         } else if mods & !1 == 0 && event.text.chars().any(|ch| !ch.is_control()) {
-            draft.insert(&event.text, event.action == KeyAction::Press);
-            self.redraw_composer();
+            Some(ComposerEdit::Insert(
+                event.text.as_str().into(),
+                event.action == KeyAction::Press,
+            ))
+        } else {
+            None
         }
     }
 
@@ -2116,7 +2233,7 @@ impl Chat {
                                         draft.files.iter().find(|file| file.needs_reselection())
                                     {
                                         format!(
-                                            "Reselect {} · source changed or unavailable",
+                                            "Remove the file, then use Attach again · {} changed or is unavailable",
                                             safe_text(file.name())
                                         )
                                     } else {
@@ -2394,6 +2511,98 @@ mod tests {
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
         chat.open("workspace".into());
         (chat, id)
+    }
+
+    #[test]
+    fn a_draft_rejects_an_attachment_batch_over_the_session_staging_cap() {
+        let (mut chat, id) = open_chat();
+        chat.paste("keep the draft caption", false);
+        let target = chat.draft_target(false).unwrap();
+        let large = tempfile::NamedTempFile::new().unwrap();
+        large.as_file().set_len(MAX_FILE_ATTACHMENT_BYTES).unwrap();
+        let count = (MAX_UNPOSTED_ATTACHMENT_BYTES / MAX_FILE_ATTACHMENT_BYTES) as usize;
+        let files = (0..count)
+            .map(|_| super::super::composer_files::DraftFile::select(large.path()).unwrap())
+            .collect();
+        chat.stage_files(&target, files).unwrap();
+
+        let mut spool = super::super::composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"x").unwrap();
+        let extra = spool
+            .finish("extra.txt".into(), "text/plain".into())
+            .unwrap();
+        assert!(chat.stage_files(&target, vec![extra]).is_err());
+        assert_eq!(chat.drafts[&id].files.len(), count);
+        assert_eq!(chat.drafts[&id].input.value, "keep the draft caption");
+    }
+
+    #[test]
+    fn only_a_confirmed_coordinator_archive_releases_its_draft_files() {
+        for baseline in [false, true] {
+            let (mut chat, other_id) = open_chat();
+            let mut coordinator = channel("coordinator-tenure");
+            let coordinator_id = coordinator.id.clone();
+            coordinator.role_thread = Some(bkpr_protocol::roles::RoleThread {
+                role: WorkspaceRole::Coordinator,
+                archived: false,
+            });
+            let other = chat.catalog[&other_id].clone();
+            chat.upsert(coordinator.clone());
+            for (id, caption) in [
+                (&other_id, "other draft"),
+                (&coordinator_id, "coordinator caption"),
+            ] {
+                chat.select(id.clone());
+                chat.paste(caption, false);
+                let target = chat.draft_target(false).unwrap();
+                let mut spool = super::super::composer_files::Spool::new().unwrap();
+                spool.write_chunk(b"staged").unwrap();
+                let file = spool
+                    .finish("staged.txt".into(), "text/plain".into())
+                    .unwrap();
+                chat.stage_files(&target, vec![file]).unwrap();
+            }
+            let Effect::Submit(kind, Job::Upload(job)) = chat.send(false) else {
+                panic!("expected an upload before posting the Coordinator draft");
+            };
+            let key = chat.track(kind);
+            let request = job
+                .prepare_post_with(|| {}, |_, _, _, _| Ok(AttachmentId("staged-id".into())))
+                .unwrap();
+            chat.complete(
+                &key,
+                Err(transport::mark_outcome_unknown(anyhow::anyhow!(
+                    "post receipt lost"
+                ))),
+                true,
+            );
+            chat.reset_catalog();
+            assert_eq!(chat.drafts[&coordinator_id].files.len(), 1);
+            assert_eq!(chat.drafts[&other_id].files.len(), 1);
+
+            coordinator.role_thread.as_mut().unwrap().archived = true;
+            if baseline {
+                chat.replace_catalog(HashMap::from([
+                    (coordinator_id.clone(), coordinator),
+                    (other_id.clone(), other),
+                ]));
+            } else {
+                chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert {
+                    channel: coordinator,
+                }]);
+            }
+            assert!(chat.drafts[&coordinator_id].files.is_empty());
+            assert_eq!(
+                chat.drafts[&coordinator_id].input.value,
+                "coordinator caption"
+            );
+            assert_eq!(chat.drafts[&other_id].files.len(), 1);
+            assert_eq!(chat.drafts[&other_id].input.value, "other draft");
+            assert!(matches!(
+                &chat.sends[&coordinator_id],
+                Send::Unknown(original) if original == &request
+            ));
+        }
     }
 
     #[test]

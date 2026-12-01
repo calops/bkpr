@@ -208,6 +208,7 @@ enum Background {
     Recovery(Box<recovery_ui::Completion>),
     Chat(Box<Result<chat::Completion>>),
     ComposerPaste(Vec<composer_files::DraftFile>),
+    ComposerPastePaths(Arc<[(PathBuf, String)]>),
     Role(bkpr_protocol::roles::RoleResponse),
     CiRefresh {
         owner: TreeOwner,
@@ -850,7 +851,14 @@ impl App {
         }
         self.chat.close_editor();
         self.cancel_recovery();
+        let clipboard_paths = matches!(
+            self.state.form.as_ref().map(|form| &form.kind),
+            Some(FormKind::ConfirmClipboardPaths(_))
+        );
         self.state.cancel();
+        if clipboard_paths {
+            self.cancel_composer_path_confirmation();
+        }
         self.restore_theme_preview();
         self.finder = None;
         if let Some(focus) = self.overlays.remove("ui:modal") {
@@ -1313,7 +1321,8 @@ impl App {
                 FormKind::TerminatePane
                 | FormKind::CloseWorkspace
                 | FormKind::CloseWindow
-                | FormKind::StopSession(_) => ModalContext::Confirmation,
+                | FormKind::StopSession(_)
+                | FormKind::ConfirmClipboardPaths(_) => ModalContext::Confirmation,
                 FormKind::ProjectDetails => ModalContext::Details,
                 FormKind::ReopenPane { .. } => ModalContext::Chooser,
             })
@@ -1552,6 +1561,9 @@ impl App {
                 ) => (88, 9),
                 Some(FormKind::ReopenPane { .. }) => (100, 12),
                 Some(FormKind::StopSession(_)) => (112, 20),
+                Some(FormKind::ConfirmClipboardPaths(_)) => {
+                    (screen.cols, screen.rows.saturating_sub(4))
+                }
                 _ => (112, screen.rows.saturating_sub(4)),
             }
         };
@@ -1678,14 +1690,21 @@ impl App {
     fn submit_chat(&mut self, kind: chat::JobKind, job: chat::Job) {
         let key = self.chat.track(kind);
         let endpoint = self.socket.clone();
-        let wake = matches!(job, chat::Job::Upload(_)).then(|| self.jobs.progress_wake());
-        if let Err(error) = self.jobs.submit(key.clone(), move || {
+        let upload = matches!(job, chat::Job::Upload(_));
+        let wake = upload.then(|| self.jobs.progress_wake());
+        let run = move || {
             Ok(Background::Chat(Box::new(job.run(&endpoint, || {
                 if let Some(wake) = &wake {
                     wake();
                 }
             }))))
-        }) {
+        };
+        let admitted = if upload {
+            self.jobs.submit_upload(key.clone(), run)
+        } else {
+            self.jobs.submit(key.clone(), run)
+        };
+        if let Err(error) = admitted {
             self.complete_chat(&key, Err(error), false);
         }
     }
@@ -1943,7 +1962,9 @@ impl App {
                 }
                 Ok(Background::Recovery(_)) => bail!("recovery receipt escaped its owner"),
                 Ok(Background::Chat(_)) => bail!("chat receipt escaped its owner"),
-                Ok(Background::ComposerPaste(_)) => bail!("clipboard receipt escaped its owner"),
+                Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {
+                    bail!("clipboard receipt escaped its owner")
+                }
                 Ok(Background::Role(_)) => bail!("role receipt escaped its owner"),
                 Ok(Background::Attached { pane, attached }) => {
                     if self.views.contains_key(&pane) || attached.retirement_requested {
@@ -3577,6 +3598,16 @@ impl App {
             );
         }
         match form.kind {
+            FormKind::ConfirmClipboardPaths(paths) => {
+                if form.confirmed
+                    && crate::controller::clipboard_paths_visible(
+                        self.modal_geometry(size).1.size(size),
+                        &paths,
+                    )
+                {
+                    self.confirm_composer_paths(paths);
+                }
+            }
             FormKind::StopSession(target) => {
                 anyhow::ensure!(
                     !self.options.read_only,
@@ -5913,6 +5944,77 @@ impl App {
     }
 }
 
+const INPUT_CHUNK_BYTES: usize = 8192;
+const INPUT_TURN_BYTES: usize = 256 * 1024;
+const INPUT_TURN_TIME: Duration = Duration::from_millis(4);
+
+struct PhysicalInputTurn<'a> {
+    buffer: &'a mut [u8; INPUT_CHUNK_BYTES],
+    bytes_read: usize,
+    deadline: Instant,
+    clipboard_only: bool,
+}
+
+impl<'a> PhysicalInputTurn<'a> {
+    fn new(buffer: &'a mut [u8; INPUT_CHUNK_BYTES], deadline: Instant) -> Self {
+        Self {
+            buffer,
+            bytes_read: 0,
+            deadline,
+            clipboard_only: true,
+        }
+    }
+
+    fn ready(input: &libc::pollfd) -> bool {
+        input.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+
+    fn limit_to_clipboard(&mut self, parts: &[InputPart]) {
+        self.clipboard_only = parts
+            .iter()
+            .all(|part| matches!(part, InputPart::Reply(reply) if reply.starts_with(b"5522;")));
+    }
+
+    /// Descriptor zero is the sole terminal reader. Recheck readiness without
+    /// waiting before extending a turn; never buffer further device bytes ahead
+    /// of dispatch or a ready lifecycle, resize, or completion descriptor.
+    fn read(&mut self, fds: &mut [libc::pollfd]) -> std::io::Result<Option<&[u8]>> {
+        let len = (INPUT_TURN_BYTES - self.bytes_read).min(self.buffer.len());
+        if len == 0 || !Self::ready(&fds[0]) {
+            return Ok(None);
+        }
+        if self.bytes_read != 0 {
+            if !self.clipboard_only || Instant::now() >= self.deadline {
+                return Ok(None);
+            }
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                return if error.kind() == std::io::ErrorKind::Interrupted {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            if ready != 1 || !Self::ready(&fds[0]) || Instant::now() >= self.deadline {
+                return Ok(None);
+            }
+        }
+        // Use the same descriptor as poll, with no stdio read-ahead outside the budget.
+        let n = unsafe { libc::read(fds[0].fd, self.buffer.as_mut_ptr().cast(), len) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            return match error.kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Ok(None),
+                _ => Err(error),
+            };
+        }
+        let n = n as usize;
+        self.bytes_read += n;
+        Ok(Some(&self.buffer[..n]))
+    }
+}
+
 /// Run the physical terminal until detach, terminal closure or a fatal client error.
 ///
 /// Rejects unsupported clipboard policies before entering terminal mode.
@@ -5971,6 +6073,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut parser = InputParser::new();
         let mut demux = ReplyDemux::default();
         let mut incoming = VecDeque::new();
+        let mut input_buffer = [0; INPUT_CHUNK_BYTES];
         let mut scoped_panes = Vec::<String>::new();
         let mut resource_namespace = None;
         let mut last_input = Instant::now();
@@ -6051,7 +6154,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut session_notice = pane_feedback::NoticeCard::new(initial_size);
         let mut session_fds = Vec::new();
         let mut fds = Vec::new();
-        loop {
+        'ui: loop {
             // UiSurface may retain identical text/theme inputs. Remove the last
             // transient effect before any ordinary styling/layout update.
             title_animation.restore(&mut chrome_surface.frame);
@@ -7066,7 +7169,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 && !app.state.prefix
                 && app.sidebar_menu.is_none();
             if let Some(chat_rect) = chat_rect {
-                app.chat.refresh_upload_progress();
                 let palette = (
                     ui_colors.truecolor,
                     ui_colors.foreground,
@@ -7170,11 +7272,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 },
                 libc::pollfd {
                     fd: app.input.wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: app.jobs.wake.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -7939,7 +8036,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     if composer_drop.present(
                         app,
                         active_owner,
-                        chat_rect.is_some() && tooltip.is_none(),
+                        hits.as_ref()
+                            .filter(|_| chat_rect.is_some() && tooltip.is_none()),
                         terminal.drop_device(),
                         &mut out,
                         Instant::now(),
@@ -7948,6 +8046,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     fds.extend(composer_drop.poll());
                 }
+                app.composer_paths_presented(
+                    !consent_open
+                        && app.image_viewer.is_none()
+                        && !app.diagnostic_active()
+                        && matches!(
+                            app.state.form.as_ref().map(|form| &form.kind),
+                            Some(FormKind::ConfirmClipboardPaths(_))
+                        ),
+                );
                 if let Some(presentation) = role_presented {
                     app.roles.present(presentation);
                 } else {
@@ -7984,6 +8091,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             if geometry_changed {
                 composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
+                app.composer_paths_presented(false);
                 app.cancel_button_presses();
                 app.retire_resize();
                 app.chat.clear_history_selection();
@@ -7993,27 +8101,53 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             }
             let resized_rects = (input_size != size).then(|| app.rects(input_size));
             let input_rects = resized_rects.as_deref().unwrap_or(&rects);
-            let available = fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0;
-            let mut bytes = [0u8; 8192];
-            let parts = if available {
-                let n = std::io::stdin().read(&mut bytes)?;
-                if n == 0 {
-                    break;
-                }
-                last_input = Instant::now();
-                demux.feed(&bytes[..n])
-            } else if last_input.elapsed() > Duration::from_millis(50) {
-                vec![InputPart::Keys(demux.flush_escape())]
-            } else {
-                Vec::new()
-            };
-            incoming.extend(decode_input(&mut parser, parts, available));
-            while let Some(event) = incoming.pop_front() {
+            if !PhysicalInputTurn::ready(&fds[0]) {
+                let parts = if last_input.elapsed() > Duration::from_millis(50) {
+                    vec![InputPart::Keys(demux.flush_escape())]
+                } else {
+                    Vec::new()
+                };
+                incoming.extend(decode_input(&mut parser, parts, false));
+            }
+            let mut input_turn = PhysicalInputTurn::new(
+                &mut input_buffer,
+                presentation_deadline.min(Instant::now() + INPUT_TURN_TIME),
+            );
+            loop {
+                let Some(event) = incoming.pop_front() else {
+                    let Some(bytes) = input_turn.read(&mut fds)? else {
+                        break;
+                    };
+                    if bytes.is_empty() {
+                        break 'ui;
+                    }
+                    last_input = Instant::now();
+                    let parts = demux.feed(bytes);
+                    input_turn.limit_to_clipboard(&parts);
+                    incoming.extend(decode_input(&mut parser, parts, true));
+                    continue;
+                };
                 if let ClientEvent::Reply(response) = &event {
                     if bkpr_tui_framework::dnd::Device::routed(response) {
                         let device = terminal.drop_device();
                         if let Some(event) = device.reply(response) {
-                            composer_drop.event(sessions.app_mut(), event, device, &mut out)?;
+                            if let Some(owner) = composer_drop.owner()
+                                && owner != sessions.current_owner()
+                            {
+                                composer_drop.retire(
+                                    sessions.composer_drop_app(owner),
+                                    device,
+                                    &mut out,
+                                )?;
+                            } else {
+                                composer_drop.event(
+                                    sessions.app_mut(),
+                                    event,
+                                    &hits,
+                                    device,
+                                    &mut out,
+                                )?;
+                            }
                         }
                         continue;
                     }
@@ -8085,8 +8219,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         if !app.resize_capturing() && app.sidebar_menu.is_none() =>
                     {
                         app.role_activity(terminal.observed_focus(), true);
-                        let result = app.paste(text);
-                        app.scope_input_result(result)?;
+                        if let Some(text) = app.defer_composer_text(text) {
+                            let result = app.paste(text);
+                            app.scope_input_result(result)?;
+                        }
                     }
                     event @ (ClientEvent::Legacy(InputEvent::Mouse(_))
                     | ClientEvent::Mouse { .. }) => {
@@ -8287,7 +8423,7 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         accumulate_cleanup(&mut cleanup, result.context(completion.key));
                     }
                     Ok(Background::Management(_) | Background::Resize(_)) => {}
-                    Ok(Background::ComposerPaste(_)) => {}
+                    Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
                         Err(anyhow::anyhow!("chat receipt escaped its owner")),
@@ -8434,6 +8570,103 @@ pub(super) mod tests {
     use super::*;
     use crate::tree;
     use std::{io, path::Path};
+
+    fn input_poll_fd(file: &impl AsRawFd) -> libc::pollfd {
+        libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }
+    }
+
+    #[test]
+    fn physical_clipboard_drain_batches_actual_reads_and_yields_after_cancel_input() {
+        use io::Seek;
+
+        const FRAME_BYTES: usize = 4096;
+        let mut frame =
+            b"\x1b]5522;type=read:id=own:status=DATA:mime=YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFt;"
+                .to_vec();
+        frame.resize(FRAME_BYTES - 2, b'A');
+        frame.extend_from_slice(b"\x1b\\");
+        let mut data = frame.repeat(INPUT_TURN_BYTES / FRAME_BYTES + 1);
+        data.extend_from_slice(b"\x1b[27u");
+        data.extend_from_slice(&frame.repeat(4));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        file.rewind().unwrap();
+        let mut fds = [input_poll_fd(&file)];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut demux = ReplyDemux::default();
+        let mut parser = InputParser::new();
+        let mut buffer = [0; INPUT_CHUNK_BYTES];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let (mut reads, mut bytes_read, mut replies) = (0, 0, 0);
+        while let Some(bytes) = turn.read(&mut fds).unwrap() {
+            reads += 1;
+            bytes_read += bytes.len();
+            let parts = demux.feed(bytes);
+            turn.limit_to_clipboard(&parts);
+            for event in decode_input(&mut parser, parts, true) {
+                assert!(matches!(
+                    event,
+                    ClientEvent::Reply(reply) if reply.as_slice() == &frame[2..FRAME_BYTES - 2]
+                ));
+                replies += 1;
+            }
+        }
+        assert!(reads > 1, "the turn processed only one physical read");
+        assert_eq!(bytes_read, INPUT_TURN_BYTES);
+        assert_eq!(replies * FRAME_BYTES, bytes_read);
+
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        turn.limit_to_clipboard(&parts);
+        let events = decode_input(&mut parser, parts, true);
+        assert!(matches!(
+            events.as_slice(),
+            [ClientEvent::Reply(reply), ClientEvent::Reply(key)]
+                if reply.as_slice() == &frame[2..FRAME_BYTES - 2] && key == b"key;27"
+        ));
+        assert!(turn.read(&mut fds).unwrap().is_none());
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        assert!(matches!(
+            decode_input(&mut parser, parts, true).first(),
+            Some(ClientEvent::Reply(reply)) if reply.as_slice() == &frame[2..FRAME_BYTES - 2]
+        ));
+    }
+
+    #[test]
+    fn physical_clipboard_drain_yields_to_expired_deadlines_and_new_wakes() {
+        use io::Seek;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![b'a'; INPUT_CHUNK_BYTES * 3]).unwrap();
+        file.rewind().unwrap();
+        let (wake, mut notify) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut fds = [input_poll_fd(&file), input_poll_fd(&wake)];
+        let mut buffer = [0; INPUT_CHUNK_BYTES];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) }, 1);
+        let mut expired = PhysicalInputTurn::new(&mut buffer, Instant::now());
+        assert!(!expired.read(&mut fds).unwrap().unwrap().is_empty());
+        assert!(expired.read(&mut fds).unwrap().is_none());
+
+        let mut turn =
+            PhysicalInputTurn::new(&mut buffer, Instant::now() + Duration::from_secs(30));
+        assert!(!turn.read(&mut fds).unwrap().unwrap().is_empty());
+        notify.write_all(b"1").unwrap();
+        assert!(turn.read(&mut fds).unwrap().is_none());
+        assert_ne!(fds[1].revents & libc::POLLIN, 0);
+        assert_eq!(
+            file.stream_position().unwrap(),
+            (INPUT_CHUNK_BYTES * 2) as u64
+        );
+    }
+
     #[test]
     fn rich_material_clears_frame_labels_without_touching_application_cells() {
         let size = Size {
