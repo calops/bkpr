@@ -62,7 +62,7 @@ export component WorkspaceChat inherits Rectangle {
             rail := Rectangle {
                 x: (parent.width - self.width) / 2; y: 1px; width: 168px; height: 42px;
                 border-radius: self.height / 2;
-                background: Theme.ink.with-alpha(Theme.dark ? 0.075 : 0.06);
+                background: Theme.pill-tint;
                 Rectangle {
                     x: 3px + root.channel * self.width; y: 3px;
                     width: (rail.width - 6px) / 2; height: rail.height - 6px;

@@ -110,7 +110,6 @@ component StatusBadge inherits Rectangle {
 component PaneRow inherits ActionSurface {
     in property <PaneFixture> pane;
     in property <bool> compact;
-    in property <bool> last;
     in property <bool> restore-focus;
 
     private property <bool> has-branch: root.pane.branch != "";
@@ -124,22 +123,24 @@ component PaneRow inherits ActionSurface {
         + ", " + root.pane.project.name
         + (root.has-branch ? ", branch " + root.pane.branch : "");
     height: root.compact ? 49px : 53px;
-    border-radius: 0px;
+    border-radius: Theme.card-radius;
 
     changed restore-focus => {
         if (root.restore-focus) { root.focus-action(); }
     }
 
-    PaneMark {
-        x: 10px;
-        y: root.content-y;
-        height: root.title-line-height;
-        harness: root.pane.harness;
-        tint: PaneStyle.project-tint(root.pane.project);
+    Rectangle {
+        x: 9px; width: 30px; height: 30px; border-radius: 10px;
+        background: PaneStyle.project-tint(root.pane.project).with-alpha(Theme.dark ? 0.13 : 0.07);
+        PaneMark {
+            height: self.size;
+            harness: root.pane.harness;
+            tint: PaneStyle.project-tint(root.pane.project);
+        }
     }
 
     VerticalLayout {
-        x: 34px;
+        x: 48px;
         y: root.content-y;
         width: parent.width - self.x - 11px;
         height: root.content-height;
@@ -197,27 +198,24 @@ component PaneRow inherits ActionSurface {
         }
     }
 
-    if !root.last: Rectangle {
-        x: 34px;
-        y: root.height - 1px;
-        width: parent.width - self.x - 11px;
-        height: 1px;
-        background: Theme.rule;
-    }
 }
 
 component WorkspaceAction inherits ActionSurface {
     in property <string> caption;
     height: 44px;
     min-width: 44px;
-    horizontal-stretch: 1;
+    border-radius: self.height / 2;
+    Rectangle {
+        width: parent.width; height: parent.height - 6px;
+        border-radius: self.height / 2;
+        background: Theme.pill-tint;
+    }
 
     Text {
         text: root.caption;
         color: Theme.secondary;
-        font-family: Theme.mono;
-        font-size: 13px;
-        font-weight: 650;
+        font-size: 14px;
+        font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
         accessible-role: none;
@@ -361,25 +359,24 @@ export component WorkspaceCard inherits Panel {
             }
         }
 
-        Rectangle { height: 1px; background: Theme.rule; }
+        Rectangle { height: 4px; }
         for index in root.pane-count: PaneRow {
             pane: index < root.workspace.panes.length ? root.workspace.panes[index]
                 : root.added-panes[index - root.workspace.panes.length];
             compact: root.compact;
-            last: index + 1 == root.pane-count;
             enabled: root.enabled;
             restore-focus: root.restore-pane == index;
             activated => { root.open-pane(index); }
             focused => { root.reveal(self.absolute-position.y, self.height); }
         }
 
-        if root.pane-count > 0: Rectangle { height: 1px; background: Theme.rule; }
         HorizontalLayout {
-            padding-left: 4px;
-            padding-right: 4px;
-            spacing: 2px;
+            alignment: center;
+            padding-top: 4px; padding-bottom: 5px;
+            spacing: 8px;
 
             WorkspaceAction {
+                width: 100px;
                 caption: "New shell";
                 label: self.caption + " in " + root.workspace.name;
                 enabled: root.enabled;
@@ -388,6 +385,7 @@ export component WorkspaceCard inherits Panel {
             }
 
             new-agent-action := WorkspaceAction {
+                width: 100px;
                 caption: "New agent";
                 label: self.caption + " in " + root.workspace.name;
                 enabled: root.enabled;
