@@ -100,18 +100,21 @@ bkpr list
 bkpr -s work -s review
 ```
 
-Attach to an **already-running** session on an SSH host, or combine local and
-remote sessions in one sidebar:
+Open a named session on an SSH host, or combine local and remote sessions in
+one sidebar:
 
 ```sh
 bkpr --remote devbox --session work
 bkpr -s local:work -s devbox:review
 ```
 
-Use matching Bkpr builds on both hosts. Start the remote session and check that
-SSH works before attaching. Bkpr doesn't install anything or start a daemon on
-the remote host. OpenSSH aliases and `ProxyJump` work as usual. Agent forwarding
-is off unless you pass `--forward-agent`.
+Use matching Bkpr builds on both hosts and check that SSH works. The remote
+host attaches to the running session, recovers its saved state, or creates it
+if it is new. On Linux hosts managed by logind, starting the daemon over SSH
+requires a persistent systemd user manager (lingering); connecting to a running
+daemon does not. Bkpr doesn't install software or change login settings.
+OpenSSH aliases and `ProxyJump` work as usual. Agent forwarding is off unless
+you pass `--forward-agent`.
 
 `bkpr -s work -d` detaches other clients without stopping their programs.
 `bkpr stop -s work` stops that session and its programs. Closing a window or

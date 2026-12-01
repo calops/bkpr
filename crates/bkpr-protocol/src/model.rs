@@ -1,22 +1,39 @@
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
+const MAX_PANE_COLS: u16 = 500;
+const MAX_PANE_ROWS: u16 = 300;
+const MAX_CELL_PIXELS: u32 = 256;
+
 /// Terminal grid dimensions and the pixel size of each cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Size {
     /// Number of terminal columns.
-    #[schemars(range(min = 1, max = 500))]
+    #[schemars(range(min = 1, max = MAX_PANE_COLS))]
     pub cols: u16,
     /// Number of terminal rows.
-    #[schemars(range(min = 1, max = 300))]
+    #[schemars(range(min = 1, max = MAX_PANE_ROWS))]
     pub rows: u16,
     /// Cell width in pixels.
-    #[schemars(range(min = 1, max = 256))]
+    #[schemars(range(min = 1, max = MAX_CELL_PIXELS))]
     pub cell_width: u32,
     /// Cell height in pixels.
-    #[schemars(range(min = 1, max = 256))]
+    #[schemars(range(min = 1, max = MAX_CELL_PIXELS))]
     pub cell_height: u32,
 }
+
+impl Size {
+    /// Fit a measured terminal to the grid and pixel limits of a single pane.
+    pub fn bounded_for_pane(self) -> Self {
+        Self {
+            cols: self.cols.clamp(1, MAX_PANE_COLS),
+            rows: self.rows.clamp(1, MAX_PANE_ROWS),
+            cell_width: self.cell_width.clamp(1, MAX_CELL_PIXELS),
+            cell_height: self.cell_height.clamp(1, MAX_CELL_PIXELS),
+        }
+    }
+}
+
 /// Canonical visible terminal scene, including resources and viewport state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frame {

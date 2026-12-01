@@ -29,8 +29,8 @@ fn main() -> Result<()> {
         }
     };
     let command = matches.subcommand_name().unwrap_or("tui");
-    if command == "__remote-helper" {
-        return remote::serve_helper();
+    if let Some(helper) = matches.subcommand_matches("__remote-helper") {
+        return remote::serve_helper(cli::helper_open_size(helper)?);
     }
     if command == "remote" {
         return remote::execute(&matches);
@@ -263,11 +263,14 @@ fn run_tui(matches: &clap::ArgMatches) -> Result<()> {
                     prepare: Some(Box::new(move |size, cancellation| {
                         session::ensure_server(
                             &paths,
-                            binary.as_deref(),
-                            &bootstrap_defaults,
+                            session::SessionLaunch::Local {
+                                binary: binary.as_deref(),
+                                defaults: &bootstrap_defaults,
+                            },
                             size,
                             &cancellation,
                         )
+                        .map(|_| ())
                     })),
                 });
             }
@@ -277,27 +280,14 @@ fn run_tui(matches: &clap::ArgMatches) -> Result<()> {
 }
 
 fn local_defaults(matches: &clap::ArgMatches) -> Result<SpawnDefaults> {
-    Ok(SpawnDefaults {
-        argv: cli::shell_arguments(matches)?.unwrap_or_else(|| {
-            vec![
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                "-i".into(),
-            ]
-        }),
-        cwd: matches
-            .get_one::<PathBuf>("cwd")
+    let path = |option| {
+        matches
+            .get_one::<PathBuf>(option)
             .cloned()
             .map(cli::absolute)
-            .transpose()?
-            .unwrap_or(std::env::current_dir()?),
-        home: match matches.get_one::<PathBuf>("home") {
-            Some(home) => cli::absolute(home.clone())?,
-            None => std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .context("HOME is required")?,
-        },
-        isolated_environment: matches.contains_id("home"),
-    })
+            .transpose()
+    };
+    session::spawn_defaults(cli::shell_arguments(matches)?, path("cwd")?, path("home")?)
 }
 
 #[cfg(test)]

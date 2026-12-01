@@ -185,6 +185,7 @@ struct Session {
     status: String,
     failures: u32,
     next_attempt: Option<Instant>,
+    remote_bootstrap_pending: bool,
     initial_activation: bool,
     retiring: usize,
     present: bool,
@@ -198,6 +199,7 @@ struct Session {
 impl Session {
     fn new(target: SessionTarget, now: Instant) -> Self {
         Self {
+            remote_bootstrap_pending: matches!(&target, SessionTarget::Remote(_)),
             target,
             generation: 0,
             cancellation: CancellationToken::new(),
@@ -274,6 +276,7 @@ impl Session {
             .checked_add(1)
             .context("session attempt generation exhausted")?;
         self.cancellation = CancellationToken::new();
+        self.remote_bootstrap_pending = false;
         self.stop = StopState::None;
         self.phase = Phase::Queued;
         self.status.clear();
@@ -752,9 +755,14 @@ impl Coordinator {
             }
             SessionTarget::Remote(target) => {
                 let target = target.clone();
+                // Consume before dispatch; losing the reply does not authorize
+                // another session-open, even if registration never succeeded.
+                let open_session = std::mem::take(&mut session.remote_bootstrap_pending)
+                    .then(|| size.bounded_for_pane());
                 Box::new(move || {
                     let (session, defaults) = crate::remote::RemoteSession::register_cancellable(
                         target,
+                        open_session,
                         cancellation.clone(),
                     )?;
                     let mut owner = Attachment::Remote(session);
@@ -3673,6 +3681,178 @@ mod tests {
             }),
             now,
         )
+    }
+
+    #[test]
+    fn only_initial_tui_admission_sends_remote_bootstrap_geometry() {
+        use crate::remote::{RemoteSession, RemoteSessionMissing, RemoteTarget};
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        const PROBE: &str = "BKPR_REMOTE_BOOTSTRAP_PROBE";
+        const HELP: &str = "remote helper";
+        if let Some(directory) = std::env::var_os(PROBE).map(PathBuf::from) {
+            let target = RemoteTarget {
+                destination: "fixture".into(),
+                session_name: "test session".into(),
+                helper: Some(directory.join(HELP)),
+                ssh_config: None,
+                forward_agent: false,
+                detach_others: false,
+            };
+            let initial = Size {
+                cols: 157,
+                rows: 49,
+                cell_width: 9,
+                cell_height: 23,
+            };
+            let new_coordinator = |geometry| {
+                Coordinator::new(
+                    vec![SessionTarget::Remote(target.clone())],
+                    Options {
+                        read_only: true,
+                        ..Options::default()
+                    },
+                    geometry,
+                )
+                .unwrap()
+            };
+            let await_failure = |coordinator: &mut Coordinator, geometry| {
+                let mut ready = libc::pollfd {
+                    fd: coordinator.connections.as_ref().unwrap().wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
+                coordinator.tick(geometry).unwrap();
+                assert!(coordinator.sessions[0].phase == Phase::Offline);
+            };
+            let mut coordinator = new_coordinator(initial);
+            coordinator.tick(initial).unwrap();
+            coordinator.tick(initial).unwrap();
+            await_failure(&mut coordinator, initial);
+            assert!(coordinator.sessions[0].next_attempt.is_none());
+
+            coordinator
+                .dispatch_tree(
+                    crate::tree::Target {
+                        owner: coordinator.current_owner(),
+                        node: crate::tree::Node::Session,
+                    },
+                    crate::keyguide::Action::ReconnectSession,
+                    size(),
+                    false,
+                )
+                .unwrap();
+            coordinator.tick(size()).unwrap();
+            await_failure(&mut coordinator, size());
+            assert!(coordinator.sessions[0].next_attempt.is_none());
+            drop(coordinator);
+
+            let large = Size {
+                cols: 720,
+                rows: 400,
+                ..initial
+            };
+            let mut coordinator = new_coordinator(large);
+            coordinator.tick(large).unwrap();
+            coordinator.tick(large).unwrap();
+            await_failure(&mut coordinator, large);
+            assert!(coordinator.sessions[0].next_attempt.is_none());
+
+            // Model a lost established attachment with a due retry, without
+            // calling force reconnect (which also clears bootstrap permission).
+            let session = &mut coordinator.sessions[0];
+            session.ever_active = true;
+            let now = Instant::now();
+            let delay = retry_delay(session.failures + 1);
+            session.record_failure(&anyhow::anyhow!("transport lost"), now - delay);
+            assert_eq!(session.next_attempt, Some(now));
+            coordinator.tick(large).unwrap();
+            assert!(coordinator.sessions[0].phase == Phase::Connecting);
+            await_failure(&mut coordinator, large);
+            assert!(coordinator.sessions[0].next_attempt.is_some());
+            assert!(
+                RemoteSession::inspect(target.clone())
+                    .unwrap_err()
+                    .is::<RemoteSessionMissing>()
+            );
+            assert!(
+                RemoteSession::connect(target)
+                    .err()
+                    .unwrap()
+                    .is::<RemoteSessionMissing>()
+            );
+            println!("{PROBE}");
+            return;
+        }
+
+        // Only the child test sees the fixture's PATH. Run the exact helper
+        // command through a shell, like SSH, and record its actual argv.
+        let directory = tempfile::tempdir().unwrap();
+        let ssh = directory.path().join("ssh");
+        fs::write(
+            &ssh,
+            b"#!/bin/sh\nfor command do :; done\nexec /bin/sh -c \"$command\"\n",
+        )
+        .unwrap();
+        let helper = directory.path().join(HELP);
+        fs::write(
+            &helper,
+            b"#!/bin/sh\n\
+              [ -z \"${BKPR_REMOTE_BOOTSTRAP_PROBE+x}\" ] || exit 99\n\
+              printf '%s\\0' \"$@\" >> \"$0.argv\"\n\
+              printf 'Error: session runtime directory is absent\\n' >&2\n\
+              exit 1\n",
+        )
+        .unwrap();
+        for executable in [&ssh, &helper] {
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::sessions::tests::only_initial_tui_admission_sends_remote_bootstrap_geometry",
+                "--nocapture",
+            ])
+            .env("PATH", directory.path())
+            .env(PROBE, directory.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(PROBE),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = fs::read_to_string(helper.with_extension("argv")).unwrap();
+        let args: Vec<_> = recorded.split_terminator('\0').collect();
+        assert_eq!(
+            args,
+            [
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "157",
+                "49",
+                "9",
+                "23",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
+                "--open-session",
+                "500",
+                "300",
+                "9",
+                "23",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
+                "__remote-helper",
+                "--stdio",
+            ]
+        );
     }
 
     #[test]

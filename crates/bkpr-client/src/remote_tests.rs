@@ -126,7 +126,7 @@ fn helper_shell_invocation_preserves_literal_executable_and_fixed_arguments() {
     target.session_name = "'; touch injected; #".into();
     let output = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(helper_command(&target).unwrap())
+        .arg(helper_command(&target, None).unwrap())
         .current_dir(directory.path())
         .output()
         .unwrap();
@@ -150,12 +150,70 @@ fn destination_and_helper_injection_are_rejected_before_spawn() {
     ] {
         let mut target = target();
         target.destination = destination.into();
-        assert!(validate_target(&target).is_err());
+        assert!(ssh_command(&target, None).is_err());
     }
     let mut target = target();
     target.helper = Some("/helper\nbad".into());
-    assert!(validate_target(&target).is_err());
-    assert!(validate_target(&super::tests::target()).is_ok());
+    assert!(ssh_command(&target, None).is_err());
+    assert!(ssh_command(&super::tests::target(), None).is_ok());
+}
+
+#[test]
+fn loss_of_ssh_during_hello_cancels_the_blocking_resolver() {
+    runtime().block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(CHUNK * 2);
+        let (started, resolver_started) = oneshot::channel();
+        let (cancelled, resolver_cancelled) = oneshot::channel();
+        let server = tokio::spawn(helper_transport(server_io, move |hello, cancellation| {
+            assert_eq!(hello.session_name, "work");
+            runtime().block_on(async {
+                started.send(()).unwrap();
+                timeout(OPEN_TIMEOUT, cancellation.cancelled()).await?;
+                cancelled.send(()).unwrap();
+                bail!("remote startup cancelled");
+            })
+        }));
+        let (opens, open_rx) = mpsc::channel(1);
+        let (incoming, _incoming_rx) = mpsc::channel(1);
+        let client = tokio::spawn(drive_mux(
+            yamux::Connection::new(client_io.compat(), mux_config(), yamux::Mode::Client),
+            open_rx,
+            incoming,
+        ));
+        let mut control = timeout(OPEN_TIMEOUT, open_mux(&opens))
+            .await
+            .unwrap()
+            .unwrap()
+            .compat();
+        write_control(
+            &mut control,
+            &Control::Hello(Hello {
+                session_name: "work".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [7; 32],
+                forward_agent: false,
+            }),
+        )
+        .await
+        .unwrap();
+        timeout(OPEN_TIMEOUT, resolver_started)
+            .await
+            .unwrap()
+            .unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        let error = timeout(OPEN_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("during session resolution"));
+        timeout(OPEN_TIMEOUT, resolver_cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+    });
 }
 
 struct MuxFixture {
@@ -469,9 +527,10 @@ fn transport_failure_retires_every_endpoint_without_reconnect_or_empty_inspectio
             stop,
             thread: None,
             cancellation: CancellationToken::new(),
-            failure: Arc::new(Mutex::new(Some(anyhow::anyhow!(
-                "SSH connection lost: fixture"
-            )))),
+            status: Arc::new(TransportStatus {
+                failure: Mutex::new(Some(anyhow::anyhow!("SSH connection lost: fixture"))),
+                ..TransportStatus::new(HandshakeMode::Existing)
+            }),
         },
     };
     let endpoint = remote.endpoint();
@@ -515,20 +574,25 @@ fn cancellation_kills_and_reaps_stopped_owned_ssh_before_welcome() {
         let (_stop, stop_rx) = watch::channel(false);
         let (ready, ready_rx) = sync::sync_channel(1);
         let cancellation = CancellationToken::new();
-        let task = tokio::spawn(run_ssh(
-            command,
-            Hello {
-                session_name: "existing".into(),
-                native_family: PROTOCOL_VERSION,
-                required_capabilities: wire::SUPPORTED_CAPABILITIES,
-                connection_nonce: [7; 32],
-                forward_agent: false,
-            },
-            receiver,
-            stop_rx,
-            ready,
-            cancellation.clone(),
-        ));
+        let transport_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            run_ssh(
+                command,
+                Hello {
+                    session_name: "existing".into(),
+                    native_family: PROTOCOL_VERSION,
+                    required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                    connection_nonce: [7; 32],
+                    forward_agent: false,
+                },
+                receiver,
+                stop_rx,
+                ready,
+                transport_cancellation,
+                &TransportStatus::new(HandshakeMode::Existing),
+            )
+            .await
+        });
         let pid = timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(text) = std::fs::read_to_string(&pid_file)
@@ -590,7 +654,7 @@ fn abandoned_transport_completion_cancels_without_joining_ssh_cleanup() {
         stop,
         thread: Some(worker),
         cancellation: cancellation.clone(),
-        failure: Arc::new(Mutex::new(None)),
+        status: Arc::new(TransportStatus::new(HandshakeMode::Existing)),
     };
     let dropper = thread::spawn(move || {
         drop(supervisor);
@@ -635,20 +699,25 @@ fn cancellation_kills_stopped_proxy_descendant_without_touching_unrelated_child(
         let (_stop, stop_rx) = watch::channel(false);
         let (ready, _ready_rx) = sync::sync_channel(1);
         let cancellation = CancellationToken::new();
-        let task = tokio::spawn(run_ssh(
-            command,
-            Hello {
-                session_name: "existing".into(),
-                native_family: PROTOCOL_VERSION,
-                required_capabilities: wire::SUPPORTED_CAPABILITIES,
-                connection_nonce: [9; 32],
-                forward_agent: false,
-            },
-            receiver,
-            stop_rx,
-            ready,
-            cancellation.clone(),
-        ));
+        let transport_cancellation = cancellation.clone();
+        let task = tokio::spawn(async move {
+            run_ssh(
+                command,
+                Hello {
+                    session_name: "existing".into(),
+                    native_family: PROTOCOL_VERSION,
+                    required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                    connection_nonce: [9; 32],
+                    forward_agent: false,
+                },
+                receiver,
+                stop_rx,
+                ready,
+                transport_cancellation,
+                &TransportStatus::new(HandshakeMode::Existing),
+            )
+            .await
+        });
         let (leader, nested) = timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(text) = std::fs::read_to_string(&pid_file) {
@@ -751,6 +820,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
             let (client_io, server_io) = tokio::io::duplex(CHUNK * 2);
             let (read, write) = tokio::io::split(client_io);
             let client = tokio::spawn(async move {
+                let status = TransportStatus::new(HandshakeMode::Existing);
                 tokio::select! {
                     biased;
                     _ = actor_cancellation.cancelled() => bail!("premature transport cancellation"),
@@ -763,7 +833,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
                             connection_nonce: [3; 32],
                             forward_agent: false,
                         },
-                        receiver, stop_rx, ready,
+                        receiver, stop_rx, ready, &status,
                     ) => result,
                 }
             });
@@ -826,10 +896,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
         });
         finished.send(result).unwrap();
     });
-    ready_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap()
-        .unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let client = RegisteredClient::register_connector(connector, identity, None).unwrap();
     let mut remote = RemoteSession {
         client,
@@ -837,7 +904,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
             stop,
             thread: Some(thread),
             cancellation: cancellation.clone(),
-            failure: Arc::new(Mutex::new(None)),
+            status: Arc::new(TransportStatus::new(HandshakeMode::Existing)),
         },
     };
     let endpoint = remote.endpoint();
@@ -911,7 +978,15 @@ fn failed_ssh_admission_preserves_callers_generation_token_and_failure_detail() 
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         completed
-            .send(RemoteSession::establish_command(target(), attempt, command).map(|_| ()))
+            .send(
+                RemoteSession::establish_command(
+                    target(),
+                    attempt,
+                    command,
+                    HandshakeMode::Existing,
+                )
+                .map(|_| ()),
+            )
             .unwrap();
     });
     let error = completion
