@@ -145,6 +145,7 @@
           };
           mobile = pkgs.mkShell {
             name = "bkpr-mobile-design";
+            BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
             packages = [
               ((toolchainFor pkgs).override { targets = [ "wasm32-unknown-unknown" ]; })
               pkgs.trunk

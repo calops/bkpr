@@ -1,41 +1,14 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, Caps, Glyph, Icon, SceneScroll } from "components/controls.slint";
-import { Harness, PaneState, WorkspaceCard, WorkspaceFixture, WorkspaceHero } from "components/workspaces.slint";
+import { ActionSurface, Glyph, Icon, SceneScroll } from "components/controls.slint";
+import { Harness, PaneState, WorkspaceCard, WorkspaceFixture } from "components/workspaces.slint";
 import { PaneDetail } from "components/pane-detail.slint";
 
-component Wordmark inherits HorizontalLayout {
-    spacing: 9px;
-
-    Rectangle {
-        width: 31px;
-        height: 31px;
-        border-radius: 9px;
-        background: @linear-gradient(145deg, #ddceff 0%, #aa8cf5 100%);
-        Icon { glyph: Glyph.mark; size: 23px; tint: #211a35; }
-    }
-    Text {
-        text: "bkpr";
-        color: Theme.ink;
-        font-size: 21px;
-        font-weight: 780;
-        letter-spacing: -0.5px;
-        vertical-alignment: center;
-    }
-}
-
-component PreviewTag inherits Rectangle {
-    width: tag.preferred-width + 16px;
-    height: 24px;
-    border-radius: 6px;
-    border-width: 1px;
-    border-color: #44375c;
-    background: #282136;
-    tag := Caps {
-        text: "DESIGN PREVIEW";
-        color: Theme.violet;
-        font-size: 10px;
-        horizontal-alignment: center;
-    }
+component Wordmark inherits Image {
+    source: Theme.dark ? @image-url("../../assets/logo/bkpr-banner-dark.svg")
+                       : @image-url("../../assets/logo/bkpr-banner-light.svg");
+    image-fit: contain;
+    accessible-role: text;
+    accessible-label: "bkpr";
 }
 
 export component AppWindow inherits Window {
@@ -45,7 +18,7 @@ export component AppWindow inherits Window {
     min-width: 260px;
     min-height: 200px;
     default-font-size: 14px;
-    background: @linear-gradient(150deg, #272137 0%, #14151f 54%, #182226 100%);
+    background: Theme.inset;
     forward-focus: navigation-keys;
 
     private property <bool> compact: root.height < 630px;
@@ -130,15 +103,12 @@ export component AppWindow inherits Window {
                         padding-bottom: 16px;
                         spacing: root.compact ? 9px : 13px;
 
-                        WorkspaceHero { compact: root.compact; }
-
-                        HorizontalLayout {
-                            height: 23px;
-                            padding-left: 1px;
-                            padding-right: 1px;
-
-                            Caps { text: "WORKSPACE INDEX"; horizontal-stretch: 1; }
-                            Caps { text: root.workspaces.length + " workspaces"; letter-spacing: 0px; font-weight: 500; }
+                        Text {
+                            text: "Workspaces";
+                            font-family: Theme.mono;
+                            font-size: root.compact ? 21px : 24px;
+                            font-weight: 650;
+                            color: Theme.ink;
                         }
 
                         for workspace[index] in root.workspaces: WorkspaceCard {
@@ -155,7 +125,7 @@ export component AppWindow inherits Window {
                             text: "Sample data · No daemon connected";
                             font-size: 11px;
                             color: Theme.muted;
-                            horizontal-alignment: center;
+                            font-family: Theme.mono;
                             vertical-alignment: center;
                         }
                     }
@@ -191,9 +161,9 @@ export component AppWindow inherits Window {
                 Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
 
                 Wordmark {
-                    height: 31px;
-                    x: root.gutter;
-                    width: self.preferred-width;
+                    height: parent.height;
+                    x: root.gutter - 6px;
+                    width: self.height * 1.49;
                     visible: !root.showing-pane;
                 }
 
@@ -201,6 +171,7 @@ export component AppWindow inherits Window {
                     visible: root.showing-pane;
                     enabled: root.showing-pane;
                     label: "Back to Workspaces";
+                    beveled: true;
                     x: root.gutter - 4px;
                     width: 134px;
                     height: 44px;
@@ -208,10 +179,10 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 7px;
-                        padding-left: 5px;
+                        padding-left: 12px;
                         alignment: start;
 
-                        Icon { glyph: Glyph.back; tint: Theme.violet; size: 20px; }
+                        Icon { glyph: Glyph.back; tint: Theme.secondary; size: 18px; }
                         Text {
                             text: "Workspaces";
                             font-size: 14px;
@@ -223,7 +194,15 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                PreviewTag { x: parent.width - self.width - root.gutter; }
+                Text {
+                    x: parent.width - self.width - root.gutter;
+                    width: self.preferred-width;
+                    text: "design preview";
+                    color: Theme.muted;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
             }
         }
     }

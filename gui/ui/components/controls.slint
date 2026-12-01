@@ -1,48 +1,27 @@
 import { Theme } from "theme.slint";
 
-export enum Glyph { mark, layers, remote, back, chevron, codex, claude, shell, terminal }
+export enum Glyph { back, chevron, terminal }
 
-export component Icon inherits Path {
+export component Icon inherits Rectangle {
     in property <Glyph> glyph;
     in property <length> size: 20px;
     in property <color> tint: Theme.secondary;
 
     width: root.size;
-    height: root.size;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: root.tint;
-    stroke-width: 1.65px;
-    stroke-line-join: round;
-    stroke-line-cap: round;
-
-    commands: root.glyph == Glyph.mark ? "M 19 8 V 5 H 8 M 4 8 H 16 V 20 H 4 Z M 8 12 L 10 14 L 8 16 M 12 16 H 13"
-        : root.glyph == Glyph.layers ? "M 12 3 L 21 8 L 12 13 L 3 8 Z M 3 12 L 12 17 L 21 12 M 3 16 L 12 21 L 21 16"
-        : root.glyph == Glyph.remote ? "M 3 5 H 21 V 16 H 3 Z M 8 20 H 16 M 12 16 V 20 M 7 9 L 9 11 L 7 13 M 12 13 H 16"
-        : root.glyph == Glyph.back ? "M 19 12 H 5 M 11 6 L 5 12 L 11 18"
-        : root.glyph == Glyph.chevron ? "M 9 6 L 15 12 L 9 18"
-        : root.glyph == Glyph.codex ? "M 9 6 L 4 12 L 9 18 M 15 6 L 20 12 L 15 18 M 13 8 L 11 16"
-        : root.glyph == Glyph.claude ? "M 12 3 V 21 M 3 12 H 21 M 6 6 L 18 18 M 6 18 L 18 6"
-        : root.glyph == Glyph.terminal ? "M 4 5 H 20 Q 21 5 21 6 V 18 Q 21 19 20 19 H 4 Q 3 19 3 18 V 6 Q 3 5 4 5 Z M 7 9 L 10 12 L 7 15 M 13 15 H 17"
-        : "M 4 6 L 10 12 L 4 18 M 12 18 H 20";
-}
-
-export component IconTile inherits Rectangle {
-    in property <Glyph> glyph;
-    in property <color> tint: Theme.violet;
-    in property <length> size: 36px;
-
-    width: root.size;
-    height: root.size;
-    border-radius: Theme.tile-radius;
-    border-width: 1px;
-    border-color: root.tint.with-alpha(0.25);
-    background: root.tint.with-alpha(0.10);
-
-    Icon {
-        glyph: root.glyph;
-        tint: root.tint;
-        size: root.size * 0.53;
+    min-height: root.size;
+    Path {
+        y: (parent.height - self.height) / 2;
+        width: root.size;
+        height: root.size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.65px;
+        stroke-line-join: round;
+        stroke-line-cap: round;
+        commands: root.glyph == Glyph.back ? "M 19 12 H 5 M 11 6 L 5 12 L 11 18"
+            : root.glyph == Glyph.chevron ? "M 9 6 L 15 12 L 9 18"
+            : "M 4 5 H 20 Q 21 5 21 6 V 18 Q 21 19 20 19 H 4 Q 3 19 3 18 V 6 Q 3 5 4 5 Z M 7 9 L 10 12 L 7 15 M 13 15 H 17";
     }
 }
 
@@ -57,21 +36,34 @@ export component Caps inherits Text {
 }
 
 export component Panel inherits Rectangle {
-    background: Theme.panel;
+    in property <bool> raised: false;
     border-radius: Theme.card-radius;
-    border-width: 1px;
-    border-color: Theme.border;
+    background: @linear-gradient(145deg, root.raised ? Theme.glint : Theme.shade 0%, root.raised ? Theme.shade : Theme.glint 100%);
+
+    Rectangle {
+        x: 1.5px; y: 1.5px;
+        width: parent.width - 3px; height: parent.height - 3px;
+        border-radius: max(0px, parent.border-radius - 1.5px);
+        background: root.raised ? Theme.canvas : Theme.inset;
+        clip: true;
+        if !root.raised: Rectangle {
+            y: 0px; height: 4px;
+            background: @linear-gradient(180deg, black.with-alpha(0.16), transparent);
+        }
+        if !root.raised: Rectangle {
+            x: 0px; width: 3px;
+            background: @linear-gradient(90deg, black.with-alpha(0.12), transparent);
+        }
+    }
+
+    @children
 }
 
-export component HeroPanel inherits Panel {
-    background: @linear-gradient(115deg, #332751 0%, #27203d 47%, #211d30 100%);
-    border-color: #4a3c62;
-}
 
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
-    in property <color> resting-fill: transparent;
+    in property <bool> beveled: false;
     callback activated;
     callback focused;
 
@@ -79,8 +71,8 @@ export component ActionSurface inherits Rectangle {
 
     border-radius: Theme.tile-radius;
     border-width: 1px;
-    border-color: keys.has-focus && root.enabled ? Theme.violet : transparent;
-    background: root.enabled && hit.pressed ? Theme.pressed : root.enabled && hit.has-hover ? Theme.hover : root.resting-fill;
+    border-color: keys.has-focus && root.enabled ? Theme.accent : transparent;
+    background: root.enabled && hit.pressed ? Theme.pressed : root.enabled && hit.has-hover ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.feedback; easing: ease-out; }
 
     accessible-role: button;
@@ -88,6 +80,18 @@ export component ActionSurface inherits Rectangle {
     accessible-label: root.label;
     accessible-action-default => { if (root.enabled) { root.activated(); } }
     forward-focus: keys;
+
+    if root.beveled: Panel {
+        x: 2px; y: 4px; width: root.width - 4px; height: root.height - 8px;
+        raised: !hit.pressed;
+        border-radius: Theme.tile-radius;
+        Rectangle {
+            x: 1.5px; y: 1.5px; width: parent.width - 3px; height: parent.height - 3px;
+            border-radius: 2.5px;
+            background: hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : transparent;
+            animate background { duration: Theme.feedback; }
+        }
+    }
 
     @children
 

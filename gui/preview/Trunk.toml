@@ -3,7 +3,7 @@ dist = "../../target/mobile-preview/dist"
 locked = true
 
 [watch]
-watch = [".", "../ui"]
+watch = [".", "../ui", "../../assets/logo", "../../crates/bkpr-client/assets"]
 
 [serve]
 addresses = ["127.0.0.1"]

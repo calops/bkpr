@@ -1,22 +1,31 @@
+import { Palette } from "std-widgets.slint";
+import "@fonts/DejaVuSansMono.ttf";
+import "@fonts/DejaVuSansMono-Bold.ttf";
+
+// PaperColor swatches and MIT notice: crates/bkpr-client/src/themes.rs.
 export global Theme {
-    out property <color> canvas: #11121a;
-    out property <color> masthead: #161720;
-    out property <color> panel: #1b1b27;
-    out property <color> inset: #14151e;
-    out property <color> border: #343345;
-    out property <color> rule: #2b2b3a;
-    out property <color> hover: #272638;
-    out property <color> pressed: #33304b;
-    out property <color> ink: #f3efff;
-    out property <color> secondary: #c6c0d8;
-    out property <color> muted: #9c97b0;
-    out property <color> violet: #c5b4ff;
-    out property <color> peach: #f0ad9d;
-    out property <color> green: #99e2be;
-    out property <color> amber: #ffce8d;
-    out property <string> mono: "monospace";
-    out property <length> card-radius: 17px;
-    out property <length> tile-radius: 10px;
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> ink: dark ? #d0d0d0 : #444444;
+    out property <color> inset: dark ? #1c1c1c : #eeeeee;
+    // The matte sits a signed six-percent luminance shift away from the ink,
+    // as in bkpr-client's appearance::surface. Openings retain Normal's paper.
+    out property <color> canvas: dark ? #131313 : #fafafa;
+    out property <color> masthead: canvas;
+    out property <color> secondary: ink.mix(canvas, 0.88);
+    out property <color> muted: ink.mix(canvas, 0.74);
+    out property <color> rule: ink.mix(canvas, 0.16);
+    out property <color> border: ink.mix(canvas, 0.30);
+    out property <color> shade: black.mix(inset, dark ? 0.78 : 0.38);
+    out property <color> glint: white.mix(inset, dark ? 0.24 : 0.90);
+    out property <color> hover: ink.mix(inset, 0.06);
+    out property <color> pressed: ink.mix(inset, 0.12);
+    out property <color> accent: dark ? #5fafd7 : #0087af;
+    out property <color> info: dark ? #d7875f : #005f87;
+    out property <color> green: dark ? #5faf00 : #008700;
+    out property <color> amber: dark ? #d7af5f : #5f8700;
+    out property <string> mono: "DejaVu Sans Mono";
+    out property <length> card-radius: 9px;
+    out property <length> tile-radius: 4px;
     out property <duration> feedback: 120ms;
     out property <duration> navigation: 220ms;
 }
