@@ -1604,7 +1604,7 @@ mod tests {
             entries: 3,
         };
         let open = |bytes: &[u8], receive: fn(&mut File, &[u8]) -> Result<[u8; 32]>| {
-            cached_open_with_budget(
+            cache_verified_with_budget(
                 &cache,
                 budget,
                 "content",
@@ -1613,6 +1613,7 @@ mod tests {
                 &cancel,
                 |output| receive(output, bytes),
             )
+            .and_then(|source| source.verified_path().map(Path::to_path_buf))
         };
         let eligible = open(b"aa", write_bytes).unwrap();
         let protected = open(b"bb", write_bytes).unwrap();
