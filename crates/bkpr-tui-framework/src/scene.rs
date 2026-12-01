@@ -38,6 +38,95 @@ impl Rect {
         }
     }
 }
+
+/// A trusted, single-glyph candidate for two- or three-times text size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledGlyph {
+    x: u16,
+    y: u16,
+    glyph: char,
+    width: u16,
+    scale: u16,
+}
+
+impl ScaledGlyph {
+    const MIN_SCALE: u16 = 2;
+    const MAX_SCALE: u16 = 3;
+
+    /// Measure a printable scalar for double-size text at source-local `(x, y)`.
+    /// Rejects invalid or zero-width glyphs and positions whose extent overflows.
+    pub fn new(x: u16, y: u16, glyph: char) -> Option<Self> {
+        use unicode_width::UnicodeWidthChar;
+
+        // A Nerd Font scalar is printable in the host symbol font even though
+        // Rust's Unicode debug escaping treats private use as unprintable.
+        let private_use = matches!(
+            glyph,
+            '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}'
+        );
+        if is_scene_protocol_char(glyph)
+            || glyph.is_whitespace()
+            || (!private_use && !glyph.is_ascii_graphic() && glyph.escape_debug().next() != Some(glyph))
+        {
+            return None;
+        }
+        let width = match glyph.width()? {
+            1 => 1,
+            2 => 2,
+            _ => return None,
+        };
+        Self { x, y, glyph, width, scale: Self::MIN_SCALE }.at_scale(x, y, Self::MIN_SCALE)
+    }
+
+    /// Set a new source-local anchor and scale (2 or 3) without remeasuring the
+    /// glyph. Returns `None` if the factor is unsupported or the extent overflows.
+    pub fn at_scale(self, x: u16, y: u16, scale: u16) -> Option<Self> {
+        if !(Self::MIN_SCALE..=Self::MAX_SCALE).contains(&scale) {
+            return None;
+        }
+        x.checked_add(scale * self.width)?;
+        y.checked_add(scale)?;
+        Some(Self { x, y, scale, ..self })
+    }
+
+    /// The ordinary scalar to place at the source-local fallback anchor.
+    pub fn glyph(self) -> char {
+        self.glyph
+    }
+
+    /// The ordinary glyph's measured width at native size, in cells.
+    pub fn native_width(self) -> u16 {
+        self.width
+    }
+
+    /// The full source-local block at the requested scale.
+    pub fn bounds(self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width * self.scale,
+            height: self.scale,
+        }
+    }
+
+    fn position(self) -> (u16, u16) {
+        (self.y, self.x)
+    }
+
+    fn columns(self) -> (u16, u16) {
+        (self.x, self.x + self.scale * self.width)
+    }
+
+    fn rows(self) -> std::ops::Range<u16> {
+        self.y..self.y + self.scale
+    }
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    a.x.max(b.x) < (a.x + a.width).min(b.x + b.width)
+        && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
+}
+
 /// Cell opacity and image participation for a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceContent {
@@ -430,11 +519,12 @@ impl TerminalGuard {
     ///
     /// Dropping the guard restores terminal modes. Returns an error if setup or output fails.
     pub fn enter() -> Result<Self> {
+        use std::io::IsTerminal;
+
         crossterm::terminal::enable_raw_mode()?;
+        let seed = uuid::Uuid::new_v4().as_u128();
         let mut guard = Self {
-            graphics: GraphicsState::new(
-                ((uuid::Uuid::new_v4().as_u128() as u32) & 0x3ffff800) | 0x80000000,
-            ),
+            graphics: GraphicsState::new((seed as u32 & 0x3ffff800) | 0x80000000),
             kitty_keyboard: false,
             clipboard_mode: None,
             requested_clipboard_mode: None,
@@ -444,12 +534,23 @@ impl TerminalGuard {
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
+            scaled_text: scaled_text::Probe::default(),
         };
         let mut out = std::io::stdout();
-        write!(
-            out,
-            "\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1bP+q5463\x1b\\\x1bP+q524742\x1b\\\x1b[?u\x1b[?5522$p\x1b[?2031$p"
-        )?;
+        out.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+        if out.is_terminal()
+            && std::io::stdin().is_terminal()
+            && let Ok(size) = crossterm::terminal::window_size()
+        {
+            guard.scaled_text = scaled_text::Probe::begin(
+                &mut out,
+                size.columns,
+                size.rows,
+                (seed >> 96) as u32,
+                Instant::now(),
+            )?;
+        }
+        out.write_all(b"\x1b[?1004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1bP+q5463\x1b\\\x1bP+q524742\x1b\\\x1b[?u\x1b[?5522$p\x1b[?2031$p")?;
         guard.prepare_background_query();
         out.write_all(&ColorProbe::query())?;
         guard.notification_probe.begin(&mut out, Instant::now())?;
@@ -1089,6 +1190,159 @@ fn compose_cell_artwork<'a>(
     Ok(())
 }
 
+// The terminal paints a multicell with one style. Only replace the matching
+// fallback and unadorned spaces whose visible background it can preserve.
+fn scaled_underlay_matches(canvas: &Frame, glyph: ScaledGlyph) -> bool {
+    let (left, right) = glyph.columns();
+    let left = usize::from(left);
+    let right = usize::from(right);
+    let top = usize::from(glyph.y);
+    let anchor = &canvas.rows[top].cells[left];
+    let mut encoded = [0; 4];
+    let encoded: &str = glyph.glyph.encode_utf8(&mut encoded);
+    if u16::from(anchor.width) != glyph.width
+        || anchor.text != encoded
+        || anchor.hyperlink.is_some()
+    {
+        return false;
+    }
+    let background = |style: &Style| {
+        if style.inverse {
+            (style.foreground_source, style.foreground, true)
+        } else {
+            (style.background_source, style.background, false)
+        }
+    };
+    let space = |cell: &Cell| {
+        cell.width == 1
+            && (cell.text.is_empty() || cell.text == " ")
+            && cell.hyperlink.is_none()
+            && cell.style.underline == 0
+            && !cell.style.overline
+            && !cell.style.strikethrough
+            && background(&cell.style) == background(&anchor.style)
+    };
+    canvas.rows[top].cells[left + usize::from(glyph.width)..right]
+        .iter()
+        .all(space)
+        && canvas.rows[top + 1..top + usize::from(glyph.scale)]
+            .iter()
+            .all(|row| row.cells[left..right].iter().all(space))
+}
+
+fn scaled_intersects_span(surface: &Surface<'_>, glyph: ScaledGlyph) -> bool {
+    let (left, right) = glyph.columns();
+    glyph.rows().any(|row| {
+        let selection = surface.selection.binary_search_by_key(&row, |span| span.row);
+        selection.is_ok_and(|index| {
+            let span = &surface.selection[index];
+            span.start < right && span.end > left
+        }) || surface.search[surface.search.partition_point(|span| span.row < row)..]
+            .iter()
+            .take_while(|span| span.row == row && span.start < right)
+            .any(|span| span.end > left)
+    })
+}
+
+fn scaled_graphics_cover(p: &geometry::Projection, rect: Rect, size: Size) -> bool {
+    if p.z < 0 {
+        return false;
+    }
+    let cw = u64::from(size.cell_width);
+    let ch = u64::from(size.cell_height);
+    let x = u64::from(p.col) * cw + u64::from(p.offset_x);
+    let y = u64::from(p.row) * ch + u64::from(p.offset_y);
+    let (right, bottom) = if let Some((cols, rows)) = p.cells {
+        ((u64::from(p.col) + u64::from(cols)) * cw, (u64::from(p.row) + u64::from(rows)) * ch)
+    } else {
+        (x + u64::from(p.source.width), y + u64::from(p.source.height))
+    };
+    x < u64::from(rect.x + rect.width) * cw
+        && y < u64::from(rect.y + rect.height) * ch
+        && u64::from(rect.x) * cw < right
+        && u64::from(rect.y) * ch < bottom
+}
+
+fn scaled_overlaps(earlier: &[ScaledGlyph], glyph: ScaledGlyph) -> bool {
+    let (_, right) = glyph.columns();
+    (glyph.y.saturating_sub(ScaledGlyph::MAX_SCALE - 1)..=glyph.y).any(|row| {
+        let end = earlier.partition_point(|old| old.position() < (row, right));
+        earlier[..end]
+            .iter()
+            .rev()
+            .take_while(|old| old.y == row && old.columns().1 > glyph.x)
+            .any(|old| old.rows().contains(&glyph.y))
+    })
+}
+
+fn compose_scaled_glyphs(
+    output: &mut Vec<ScaledGlyph>,
+    offer: (&str, &[ScaledGlyph]),
+    scene: &Scene<'_>,
+    canvas: &Frame,
+    placements: &[geometry::Projection],
+) {
+    let (id, glyphs) = offer;
+    let Some(index) = scene.surfaces.iter().rposition(|surface| surface.id == id) else {
+        return;
+    };
+    let surface = &scene.surfaces[index];
+    let Some(clip) = surface.interaction_rect() else {
+        return;
+    };
+    let width = surface.rect.width.min(surface.frame.size.cols);
+    let height = surface.rect.height.min(surface.frame.size.rows);
+    for &source in glyphs {
+        for scale in (ScaledGlyph::MIN_SCALE..=source.scale).rev() {
+            let source = ScaledGlyph { scale, ..source };
+            let bounds = source.bounds();
+            if bounds.x + bounds.width > width
+                || bounds.y + bounds.height > height
+                || scaled_intersects_span(surface, source)
+            {
+                continue;
+            }
+            let glyph = ScaledGlyph {
+                x: source.x + surface.rect.x,
+                y: source.y + surface.rect.y,
+                ..source
+            };
+            let rect = glyph.bounds();
+            if clip.contains(rect.x, rect.y)
+                && clip.contains(rect.x + rect.width - 1, rect.y + rect.height - 1)
+                && !scene.surfaces[index + 1..]
+                    .iter()
+                    .filter_map(Surface::cell_rect)
+                    .any(|cover| intersects(rect, cover))
+                && scaled_underlay_matches(canvas, glyph)
+                && !placements.iter().any(|p| scaled_graphics_cover(p, rect, scene.size))
+            {
+                output.push(glyph);
+                break;
+            }
+        }
+    }
+    // Both admission and physical damage use nonoverlapping blocks in row order.
+    output.sort_unstable_by_key(|glyph| (glyph.position(), std::cmp::Reverse(glyph.scale), glyph.glyph));
+    let mut accepted = 0;
+    for i in 0..output.len() {
+        let mut glyph = output[i];
+        let earlier = &output[..accepted];
+        if scaled_overlaps(earlier, glyph) {
+            if glyph.scale == ScaledGlyph::MIN_SCALE {
+                continue;
+            }
+            glyph.scale = ScaledGlyph::MIN_SCALE;
+            if scaled_overlaps(earlier, glyph) {
+                continue;
+            }
+        }
+        output[accepted] = glyph;
+        accepted += 1;
+    }
+    output.truncate(accepted);
+}
+
 /// Retained scene compositor for one physical terminal and its generation-scoped image resources.
 #[derive(Default)]
 pub struct Renderer {
@@ -1099,6 +1353,7 @@ pub struct Renderer {
     canvas: Option<Frame>,
     layout: Vec<(String, Rect, SurfaceContent, Option<Rect>)>,
     visible: Vec<Vec<Rect>>,
+    scaled: Vec<ScaledGlyph>,
 }
 impl Renderer {
     /// Scope the named surfaces' images by attachment and generation, preserving hit identities.
@@ -1128,13 +1383,17 @@ impl Renderer {
         host: &ColorProbe,
         terminal: &mut TerminalGuard,
     ) -> Result<()> {
-        self.render_with_cell_artwork(out, scene, host, terminal, None)
+        self.render_with_cell_artwork(out, scene, host, terminal, None, None)
     }
 
-    /// Render a scene with optional artwork over retained fallback cells.
+    /// Render a scene with optional artwork and enlarged glyphs over retained fallback cells.
     ///
     /// If an optional group is clipped or exceeds the composed image or
     /// placement budget, its text survives. Ordinary scene validation is unchanged.
+    /// Scaled glyphs are local to the named cell surface. The caller must put
+    /// the ordinary glyph at the same anchor. On verified hosts a three-times
+    /// offer falls back to double-size, then ordinary, when cells in the block
+    /// are clipped, covered, selected, or have incompatible content or colors.
     pub fn render_with_cell_artwork(
         &mut self,
         out: &mut impl Write,
@@ -1142,6 +1401,7 @@ impl Renderer {
         host: &ColorProbe,
         terminal: &mut TerminalGuard,
         artwork: Option<&CellArtwork>,
+        scaled: Option<(&str, &[ScaledGlyph])>,
     ) -> Result<()> {
         let artwork = artwork.filter(|art| {
             !art.groups.is_empty() && art.frame.size == scene.size && host.graphics.supported()
@@ -1369,6 +1629,12 @@ impl Renderer {
         {
             bail!("composed scene resource limit");
         }
+        self.scaled.clear();
+        if let Some(offer) = scaled.filter(|(_, glyphs)| !glyphs.is_empty())
+            && terminal.supports_scaled_text()
+        {
+            compose_scaled_glyphs(&mut self.scaled, offer, scene, canvas, &prepared.placements);
+        }
         draw_prepared(
             out,
             canvas,
@@ -1378,6 +1644,7 @@ impl Renderer {
             PhysicalTarget {
                 background: terminal.background.surface(),
                 graphics: &mut terminal.graphics,
+                scaled: &self.scaled,
             },
             prepared,
         )
@@ -2214,7 +2481,249 @@ mod scene_tests {
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
+            scaled_text: scaled_text::Probe::default(),
         })
+    }
+
+    #[test]
+    fn scaled_glyph_measurement_accepts_nerd_font_scalars_but_not_unsafe_text() {
+        for glyph in ['\u{f15c}', '\u{f0214}', 'A', '\\'] {
+            let marker = ScaledGlyph::new(1, 2, glyph).unwrap();
+            assert_eq!(marker.bounds(), Rect { x: 1, y: 2, width: 2, height: 2 });
+            assert_eq!(marker.at_scale(3, 5, 3).unwrap().bounds(), Rect { x: 3, y: 5, width: 3, height: 3 });
+            assert!(marker.at_scale(u16::MAX - 1, 0, 2).is_none());
+            assert!(marker.at_scale(0, u16::MAX, 2).is_none());
+            assert!(marker.at_scale(0, 0, 4).is_none());
+        }
+        let wide = ScaledGlyph::new(0, 0, '界').unwrap();
+        assert_eq!(wide.native_width(), 2);
+        assert_eq!(wide.bounds().width, 4);
+        assert_eq!(wide.at_scale(0, 0, 3).unwrap().bounds().width, 6);
+        for glyph in ['\x07', '\x1b', '\u{009c}', '\u{0301}', '\u{200d}', '\u{00ad}', '\u{fdd0}', '\u{10eeee}', ' '] {
+            assert!(ScaledGlyph::new(0, 0, glyph).is_none(), "{glyph:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_glyph_uses_named_surface_and_requires_the_entire_two_row_slot() {
+        let size = Size { cols: 9, rows: 5, cell_width: 8, cell_height: 16 };
+        let local = Size { cols: 5, rows: 3, ..size };
+        let mut fallback = blank(local);
+        text(&mut fallback, 1, 0, "\u{f15c}", false);
+        fallback.rows[0].cells[1].style.bold = true;
+        fallback.cursor.x = 4;
+        fallback.cursor.y = 2;
+        fallback.cursor.visible = true;
+        let base = Rect { x: 2, y: 1, width: 5, height: 3 };
+        let marker = [ScaledGlyph::new(1, 0, '\u{f15c}').unwrap()];
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let annotation_size = Size { cols: 1, rows: 1, ..size };
+        let mut annotation = blank(annotation_size);
+        text(&mut annotation, 0, 0, "!", false);
+        let overlay_rect = Rect { x: 4, y: 2, width: 1, height: 1 };
+        let graphic = |layer| {
+            let mut frame = graphics_frame(annotation_size);
+            frame.images.push(Arc::new(Image {
+                id: 1, generation: 1, width: 1, height: 1,
+                format: PixelFormat::Rgba, pixels: vec![255; 4], source: None,
+            }));
+            frame.placements.push(Placement {
+                image_id: 1, generation: 1, placement_id: 1, col: 0, row: 0,
+                offset_x: 0, offset_y: 1, width: 1, height: 1, source_x: 0, source_y: 0,
+                source_width: 1, source_height: 1, layer, z: 0,
+            });
+            frame
+        };
+        let underlay = graphic(ImageLayer::BelowText);
+        let overlay = graphic(ImageLayer::AboveText);
+        let mut scene = Scene {
+            size,
+            surfaces: vec![Surface {
+                id: "card", rect: base, frame: &fallback, palette: None,
+                content: SurfaceContent::Cells, selection: &[], search: &[],
+                focused: true, faint: false,
+            }],
+        };
+        let draw = |renderer: &mut Renderer, terminal: &mut TerminalGuard, scene: &Scene<'_>| {
+            let mut out = Vec::new();
+            renderer.render_with_cell_artwork(&mut out, scene, &host, terminal, None, Some(("card", &marker))).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        assert!(out.contains('\u{f15c}'));
+        assert!(!out.contains("\x1b]66;"));
+        terminal.scaled_text = scaled_text::Probe::confirmed();
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        let scaled = "\x1b[2;4H\x1b]66;s=2:w=1;\u{f15c}\x1b\\";
+        let start = out.find(scaled).unwrap();
+        assert!(out[..start].contains("\x1b[1m"), "{out:?}");
+        assert!(start < out.rfind("\x1b[4;7H").unwrap());
+        assert!(draw(&mut renderer, &mut terminal, &scene).is_empty());
+
+        scene.surfaces.push(Surface {
+            id: "feedback",
+            rect: overlay_rect,
+            frame: &annotation,
+            palette: None,
+            content: SurfaceContent::Annotation(Rect { x: 0, y: 0, width: 1, height: 1 }),
+            selection: &[], search: &[], focused: false, faint: false,
+        });
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        assert!(!out.contains("\x1b]66;"));
+        let retired = out.find("\x1b[2;4H\x1b[X").unwrap();
+        assert!(retired < out.find('!').unwrap() && out.contains('\u{f15c}'));
+        scene.surfaces.pop();
+
+        let selected = [SelectionSpan { row: 1, start: 2, end: 3 }];
+        scene.surfaces[0].selection = &selected;
+        assert!(!draw(&mut renderer, &mut terminal, &scene).contains("\x1b]66;"));
+        scene.surfaces[0].selection = &[];
+        let searched = [SearchSpan { row: 1, start: 2, end: 3, selected: false }];
+        scene.surfaces[0].search = &searched;
+        assert!(!draw(&mut renderer, &mut terminal, &scene).contains("\x1b]66;"));
+        scene.surfaces[0].search = &[];
+        scene.surfaces[0].content =
+            SurfaceContent::CellsClipped(Rect { x: 0, y: 0, width: 5, height: 1 });
+        assert!(!draw(&mut renderer, &mut terminal, &scene).contains("\x1b]66;"));
+        scene.surfaces[0].content = SurfaceContent::Cells;
+        assert!(draw(&mut renderer, &mut terminal, &scene).contains(scaled));
+
+        scene.surfaces.push(Surface {
+            id: "graphic", rect: overlay_rect, frame: &underlay, palette: None,
+            content: SurfaceContent::Graphics, selection: &[], search: &[],
+            focused: false, faint: false,
+        });
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        assert!(out.contains("\x1b_Ga=p") && !out.contains("\x1b[2;4H"));
+        scene.surfaces[1].frame = &overlay;
+        let out = draw(&mut renderer, &mut terminal, &scene);
+        assert!(out.contains("\x1b[2;4H\x1b[X") && !out.contains("\x1b]66;"));
+        scene.surfaces.pop();
+        assert!(draw(&mut renderer, &mut terminal, &scene).contains(scaled));
+    }
+
+    #[test]
+    fn three_row_scaled_glyph_restores_the_full_footprint_before_smaller_fallbacks() {
+        let size = Size {
+            cols: 10,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut frame = blank(size);
+        text(&mut frame, 2, 0, "界", false);
+        let markers = [ScaledGlyph::new(0, 0, '界').unwrap().at_scale(2, 0, 3).unwrap()];
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        terminal.scaled_text = scaled_text::Probe::confirmed();
+        let draw = |renderer: &mut Renderer, terminal: &mut TerminalGuard, selection: &[SelectionSpan]| {
+            let scene = Scene {
+                size,
+                surfaces: vec![Surface {
+                    id: "card",
+                    rect: Rect { x: 0, y: 0, width: size.cols, height: size.rows },
+                    frame: &frame,
+                    palette: None,
+                    content: SurfaceContent::Cells,
+                    selection,
+                    search: &[],
+                    focused: false,
+                    faint: false,
+                }],
+            };
+            let mut out = Vec::new();
+            renderer.render_with_cell_artwork(&mut out, &scene, &host, terminal, None, Some(("card", &markers))).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let three = "\x1b[1;3H\x1b]66;s=3:w=2;界\x1b\\";
+        let two = "\x1b[1;3H\x1b]66;s=2:w=2;界\x1b\\";
+        let clear = "\x1b[1;3H\x1b[X";
+        let out = draw(&mut renderer, &mut terminal, &[]);
+        assert!(out.contains(three) && !out.contains(two));
+
+        // The highlight only overlaps the bottom row of the large footprint.
+        let third_row = [SelectionSpan { row: 2, start: 7, end: 8 }];
+        let out = draw(&mut renderer, &mut terminal, &third_row);
+        let retired = out.find(clear).unwrap();
+        let middle = out.find("\x1b[2;3H      ").unwrap();
+        let bottom = out.find("\x1b[3;3H     ").unwrap();
+        assert!(retired < middle && middle < bottom && bottom < out.find(two).unwrap());
+        assert!(!out.contains(three));
+        assert!(draw(&mut renderer, &mut terminal, &third_row).is_empty());
+
+        let second_row = [SelectionSpan { row: 1, start: 5, end: 6 }];
+        let out = draw(&mut renderer, &mut terminal, &second_row);
+        assert!(out.find(clear).unwrap() < out.find("\x1b[2;3H").unwrap());
+        assert!(out.contains("界") && !out.contains("\x1b]66;"));
+        assert!(draw(&mut renderer, &mut terminal, &second_row).is_empty());
+        assert!(draw(&mut renderer, &mut terminal, &[]).contains(three));
+    }
+
+    #[test]
+    fn retiring_scaled_text_restores_underlay_before_lower_row_diffs_and_resize() {
+        let size = Size { cols: 12, rows: 4, cell_width: 8, cell_height: 16 };
+        let mut fallback = blank(size);
+        text(&mut fallback, 3, 0, "界", false);
+        text(&mut fallback, 9, 0, "A", false);
+        text(&mut fallback, 0, 1, "好", false);
+        text(&mut fallback, 7, 1, "字", false);
+        let markers = [
+            ScaledGlyph::new(9, 0, 'A').unwrap(),
+            ScaledGlyph::new(3, 0, '界').unwrap(),
+        ];
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        terminal.scaled_text = scaled_text::Probe::confirmed();
+        let draw = |renderer: &mut Renderer, terminal: &mut TerminalGuard, viewport, frame: &Frame, markers: &[ScaledGlyph]| {
+            let scene = Scene {
+                size: viewport,
+                surfaces: vec![Surface {
+                    id: "card", rect: Rect { x: 0, y: 0, width: size.cols, height: size.rows },
+                    frame, palette: None, content: SurfaceContent::Cells,
+                    selection: &[], search: &[], focused: false, faint: false,
+                }],
+            };
+            let mut out = Vec::new();
+            renderer.render_with_cell_artwork(&mut out, &scene, &host, terminal, None, Some(("card", markers))).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let scaled_wide = "\x1b[1;4H\x1b]66;s=2:w=2;界\x1b\\";
+        let scaled_narrow = "\x1b[1;10H\x1b]66;s=2:w=1;A\x1b\\";
+        let retire_wide = "\x1b[1;4H\x1b[X";
+        let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
+        assert!(out.contains(scaled_wide) && out.contains(scaled_narrow));
+
+        // Different glyphs on each side make ordinary row damage span the
+        // retained lower half, even though its own canonical cells did not change.
+        text(&mut fallback, 0, 1, "北", false);
+        text(&mut fallback, 7, 1, "南", false);
+        let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
+        assert!(out.find(retire_wide).unwrap() < out.find("北").unwrap());
+        assert!(out.find("南").unwrap() < out.find(scaled_wide).unwrap());
+        assert!(!out.contains("\x1b[1;10H"));
+
+        let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers[..1]);
+        assert!(out.find(retire_wide).unwrap() < out.find("界").unwrap());
+        assert!(out.contains("\x1b[2;4H    "), "{out:?}");
+        assert!(!out.contains("北") && !out.contains("南") && !out.contains("\x1b]66;"));
+        assert!(draw(&mut renderer, &mut terminal, size, &fallback, &markers[..1]).is_empty());
+
+        // A new wide glyph crosses the retired footprint's left edge.
+        draw(&mut renderer, &mut terminal, size, &fallback, &markers);
+        text(&mut fallback, 2, 1, "中", false);
+        let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
+        assert!(out.find(retire_wide).unwrap() < out.find("中").unwrap());
+        assert!(out.contains("\x1b[2;3H中"), "{out:?}");
+        assert!(!out.contains("\x1b]66;"));
+
+        let resized = Size { cols: 13, ..size };
+        let out = draw(&mut renderer, &mut terminal, resized, &fallback, &markers);
+        assert!(out.find("\x1b[4;1H\x1b[13X").unwrap() < out.find("中").unwrap());
+        assert!(out.contains(scaled_narrow));
     }
 
     #[test]
@@ -2262,7 +2771,7 @@ mod scene_tests {
                 surface("text", &fallback, SurfaceContent::Cells),
                 surface("artwork", ordinary, SurfaceContent::Graphics),
             ] };
-            renderer.render_with_cell_artwork(&mut Vec::new(), &scene, &host, &mut terminal, offer).unwrap();
+            renderer.render_with_cell_artwork(&mut Vec::new(), &scene, &host, &mut terminal, offer, None).unwrap();
             let cells = &renderer.canvas.as_ref().unwrap().rows[0].cells;
             assert_eq!([cells[0].text.as_str(), cells[1].text.as_str()], expected);
             assert_eq!(cells[2].text, "A");

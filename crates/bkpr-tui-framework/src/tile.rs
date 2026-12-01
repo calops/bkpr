@@ -185,9 +185,7 @@ impl Layout {
         if self.preview_width == 0 {
             return None;
         }
-        let preview_offset = self.content_offset - self.preview_width - PREVIEW_GAP;
-        let x = self.origin.0.saturating_add(preview_offset);
-        let y = self.origin.1;
+        let (x, y) = self.preview_origin();
         clipped(
             (x, y),
             self.preview_width,
@@ -201,6 +199,62 @@ impl Layout {
             ),
             width: self.preview_width,
         })
+    }
+
+    fn preview_origin(self) -> (u16, i32) {
+        (
+            self.origin
+                .0
+                .saturating_add(u16::from(self.dimensions.width >= 3)),
+            self.origin.1,
+        )
+    }
+
+    fn mount_icon(
+        self,
+        cells: &mut Frame,
+        glyph: crate::ScaledGlyph,
+        theme: &Theme,
+        scaled: &mut Vec<crate::ScaledGlyph>,
+    ) {
+        let native_width = glyph.native_width();
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: cells.size.cols,
+            height: cells.size.rows,
+        };
+        let Some(slot) = clipped(
+            self.preview_origin(),
+            self.preview_width,
+            CONTENT_ROWS,
+            self.outer,
+        )
+        .and_then(|slot| intersection(slot, frame)) else {
+            return;
+        };
+        let scale = slot.height.min(slot.width / native_width);
+        if scale == 0 {
+            return;
+        }
+        let x = slot.x + (slot.width - native_width * scale) / 2;
+        let y = slot.y + (slot.height - scale).div_ceil(2);
+        let last = x + (native_width - 1);
+        crate::text(cells, x, y, glyph.glyph().encode_utf8(&mut [0; 4]), false);
+        if let Some(span) = cells
+            .rows
+            .get_mut(usize::from(y))
+            .and_then(|row| row.cells.get_mut(usize::from(x)..=usize::from(last)))
+        {
+            for cell in span {
+                cell.style.clone_from(theme.style(Role::Info));
+            }
+        }
+        if scale >= 2
+            && let Some(glyph) = glyph.at_scale(x, y, scale)
+        {
+            scaled.push(glyph);
+        }
     }
 
     fn button(self, index: usize) -> Option<(Action, Rect)> {
@@ -242,8 +296,8 @@ pub struct Preview {
 impl Preview {
     /// Mount immutable preview pixels in the viewport's graphics frame.
     /// The compositor clips the placement without changing its aspect or scale.
-    /// This does not depend on whether the card's face uses graphical chrome.
-    pub fn mount(self, frame: &mut Frame, image: &Arc<Image>) {
+    /// Returns whether any pixels were mounted, independent of graphical chrome.
+    pub fn mount(self, frame: &mut Frame, image: &Arc<Image>) -> bool {
         let size = frame.size;
         let Some(placement) = fit_placement(
             image,
@@ -255,12 +309,13 @@ impl Preview {
             },
             0,
         ) else {
-            return;
+            return false;
         };
         if !frame.images.iter().any(|entry| Arc::ptr_eq(entry, image)) {
             frame.images.push(Arc::clone(image));
         }
         frame.placements.push(placement);
+        true
     }
 }
 
@@ -716,6 +771,56 @@ mod tests {
             ..Interaction::default()
         };
         assert!(!hover.revealed(right));
+    }
+
+    #[test]
+    fn clipped_wide_icon_keeps_its_fallback_without_scaling_into_the_next_row() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let mut frame = crate::blank(SIZE);
+        let mut scaled = Vec::new();
+        let content = Content::new(
+            ["report".into(), "type".into(), "size".into()],
+            &actions,
+            '紙',
+        );
+        let theme = Theme::default();
+        let mount = |layout, frame: &mut Frame, scaled: &mut Vec<_>| {
+            content.mount(frame, layout, Interaction::default(), &theme, false, scaled);
+        };
+        mount(card(actions, (2, 1), FULL, true), &mut frame, &mut scaled);
+        let block = scaled[0].bounds();
+        assert_eq!((block.width, block.height), (6, 3));
+        let mut partial = crate::blank(SIZE);
+        scaled.clear();
+        mount(
+            card(
+                actions,
+                (2, 1),
+                Rect {
+                    height: block.y + 2,
+                    ..FULL
+                },
+                true,
+            ),
+            &mut partial,
+            &mut scaled,
+        );
+        let smaller = scaled[0].bounds();
+        assert_eq!((smaller.width, smaller.height), (4, 2));
+        let clip = Rect {
+            height: block.y + 1,
+            ..FULL
+        };
+        let mut clipped = crate::blank(SIZE);
+        scaled.clear();
+        mount(card(actions, (2, 1), clip, true), &mut clipped, &mut scaled);
+        assert!(scaled.is_empty());
+        let row = &clipped.rows[usize::from(block.y)];
+        assert!(
+            row.cells[usize::from(block.x)..usize::from(block.x + block.width)]
+                .iter()
+                .any(|cell| cell.text == "紙" && cell.width == 2)
+        );
     }
 
     fn preview_image(width: u32, height: u32) -> Arc<Image> {

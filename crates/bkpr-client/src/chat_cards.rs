@@ -56,16 +56,12 @@ pub(super) fn file_label(
         |file| (file.display_name.as_str(), file.mime_type.as_str()),
     );
     let icon = file_icon(name, mime);
-    let mut header = String::with_capacity(icon.len() + 1 + name.len());
-    header.push_str(icon);
-    header.push(' ');
-    super::super::push_display_label(&mut header, name.as_bytes());
     let lines = [
-        header,
+        display_label(name.as_bytes()),
         display_label(mime.as_bytes()),
         FileSize(attachment.byte_len).to_string(),
     ];
-    tile::Content::new(lines, copy.actions(), attachment.may_have_thumbnail())
+    tile::Content::new(lines, copy.actions(), icon)
 }
 
 struct FileSize(u32);
@@ -87,7 +83,7 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-fn file_icon(name: &str, mime: &str) -> &'static str {
+fn file_icon(name: &str, mime: &str) -> char {
     let essence = mime.split(';').next().unwrap_or(mime).trim();
     let family = essence.split('/').next().unwrap_or(essence);
     if family.eq_ignore_ascii_case("image")
@@ -96,10 +92,10 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
                 .first_raw()
                 .is_some_and(|kind| kind.starts_with("image/")))
     {
-        return "\u{f021f}"; // file-image
+        return '\u{f021f}'; // file-image
     }
     match essence {
-        "application/pdf" => "\u{f0226}", // file-pdf-box
+        "application/pdf" => '\u{f0226}', // file-pdf-box
         "application/zip"
         | "application/gzip"
         | "application/x-tar"
@@ -108,12 +104,12 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
         | "application/x-7z-compressed"
         | "application/vnd.rar"
         | "application/x-rar-compressed"
-        | "application/zstd" => "\u{f06eb}", // folder-zip
-        "text/markdown" | "text/x-markdown" => "\u{f0354}", // language-markdown
-        "application/json" | "application/xml" | "text/html" => "\u{f022e}", // file-code
-        _ if mime.starts_with("audio/") => "\u{f0223}", // file-music
-        _ if mime.starts_with("video/") => "\u{f022b}", // file-video
-        _ if mime.starts_with("text/") => "\u{f0219}", // file-document
+        | "application/zstd" => '\u{f06eb}', // folder-zip
+        "text/markdown" | "text/x-markdown" => '\u{f0354}', // language-markdown
+        "application/json" | "application/xml" | "text/html" => '\u{f022e}', // file-code
+        _ if mime.starts_with("audio/") => '\u{f0223}', // file-music
+        _ if mime.starts_with("video/") => '\u{f022b}', // file-video
+        _ if mime.starts_with("text/") => '\u{f0219}', // file-document
         _ if std::path::Path::new(name)
             .extension()
             .and_then(|s| s.to_str())
@@ -123,9 +119,9 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
                     .any(|ext| s.eq_ignore_ascii_case(ext))
             }) =>
         {
-            "\u{f06eb}"
+            '\u{f06eb}'
         }
-        _ => "\u{f0214}", // file
+        _ => '\u{f0214}', // file
     }
 }
 
@@ -143,12 +139,18 @@ pub(super) struct PaintedCard {
 #[derive(Default)]
 pub(super) struct Cards {
     pub(super) visible: Vec<PaintedCard>,
+    scaled: Vec<bkpr_tui_framework::ScaledGlyph>,
     pub(super) focus: Option<(CardKey, usize)>,
 }
 
 impl Cards {
     pub(super) fn clear(&mut self) {
         self.set_focus(None);
+        self.clear_visible();
+    }
+
+    pub(super) fn clear_visible(&mut self) {
+        self.scaled.clear();
         self.visible.clear();
     }
 
@@ -259,12 +261,17 @@ pub(super) fn paint_content(
         .cards
         .interaction(key, paint.button_pointer, paint.button_press);
     paint.target(layout.outer(), Hit::File(key));
-    if kitty_images && let Some(preview) = layout.preview(area) {
+    let image_mounted = if kitty_images
+        && file.may_have_thumbnail()
+        && let Some(preview) = layout.preview(area)
+    {
         wanted.push(file.id.clone());
-        if let Some(image) = images.visible(channel, &file.id) {
-            preview.mount(&mut paint.images, image);
-        }
-    }
+        images
+            .visible(channel, &file.id)
+            .is_some_and(|image| preview.mount(&mut paint.images, image))
+    } else {
+        false
+    };
     if interaction.revealed(layout) {
         for index in 0..2 {
             if let Some(rect) = layout.action(index) {
@@ -274,11 +281,23 @@ pub(super) fn paint_content(
     }
     paint.cards.visible.push(PaintedCard {
         key,
-        tile: label.mount(&mut paint.surface.frame, layout, interaction, theme),
+        tile: label.mount(
+            &mut paint.surface.frame,
+            layout,
+            interaction,
+            theme,
+            image_mounted,
+            &mut paint.cards.scaled,
+        ),
     });
 }
 
 impl Chat {
+    /// Optional physical glyphs for the last painted chat cell surface.
+    pub(in crate::app) fn scaled_file_icons(&self) -> &[bkpr_tui_framework::ScaledGlyph] {
+        &self.paint.cards.scaled
+    }
+
     pub(in crate::app::chat) fn focus_card(&mut self, key: CardKey) {
         if let Some(card) = self.paint.cards.visible.iter().find(|c| c.key == key)
             && let Some(index) = card.tile.layout.navigate(None, true)
@@ -425,7 +444,7 @@ mod tests {
 
         fn reset_frame(&mut self) {
             self.paint.surface = UiSurface::new(SIZE);
-            self.paint.cards.visible.clear();
+            self.paint.cards.clear_visible();
             self.paint.hits.clear();
         }
 
@@ -482,7 +501,7 @@ mod tests {
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].tile.layout;
-        let expected = ["\u{f0226} résumé.pdf", "application/pdf", "113 B"];
+        let expected = ["résumé.pdf", "application/pdf", "113 B"];
         assert_eq!(fixture.labels(), expected);
         let download = idle.action(0).unwrap();
         let open = idle.action(1).unwrap();
@@ -568,7 +587,7 @@ mod tests {
         let png = fixture.paint.cards.visible[0].tile.layout;
         let jpeg = fixture.paint.cards.visible[1].tile.layout;
         assert!(png.preview(area).is_some());
-        assert!(jpeg.preview(area).is_none());
+        assert!(jpeg.preview(area).is_some());
         let open = png.action(1).unwrap();
         assert_eq!(fixture.paint.button_at((3, open.y)), None);
         assert_eq!(

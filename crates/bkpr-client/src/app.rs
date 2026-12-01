@@ -149,6 +149,7 @@ fn button_graphics<'a>(id: &'static str, rect: Rect, frame: &'a Frame, faint: bo
 }
 
 const SIDEBAR_MENU: &str = "ui:sidebar-menu";
+const CHAT_CELLS: &str = "ui:chat";
 
 struct SidebarMenu {
     target: TreeTarget,
@@ -4860,7 +4861,7 @@ impl App {
         let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
             && match scene_target {
-                Some("ui:chat" | "ui:chat-picker") => true,
+                Some(CHAT_CELLS | "ui:chat-picker") => true,
                 Some("ui:resize:edges") => self.chat.divider(point).is_some(),
                 _ => false,
             };
@@ -7400,7 +7401,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 if let Some((chat_rect, outer)) = chat_rect.zip(chat_frame) {
                     let surface = Surface {
                         palette: None,
-                        id: "ui:chat",
+                        id: CHAT_CELLS,
                         content: SurfaceContent::Cells,
                         rect: chat_rect,
                         frame: &app.chat.surface().frame,
@@ -8054,6 +8055,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     &app.colors,
                     &mut terminal,
                     Some(&tree_artwork),
+                    chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
                 if hits.is_none() {
                     hits = Some(scene.hit_map());
@@ -8161,6 +8163,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     continue;
                 };
                 if let ClientEvent::Reply(response) = &event {
+                    if terminal.observe_scaled_text_reply(response, Instant::now()) {
+                        continue;
+                    }
                     if bkpr_tui_framework::dnd::Device::routed(response) {
                         let device = terminal.drop_device();
                         if let Some(event) = device.reply(response) {

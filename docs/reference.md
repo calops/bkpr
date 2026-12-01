@@ -1511,11 +1511,15 @@ and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
 **Posted files.** Files in one message sit side by side and wrap at the width
-of the conversation. Each card uses three rows: the filetype icon and filename,
-the media type, and the readable size. It never shows a snapshot path. Hover anywhere
-on the card, or press Alt-j in the composer, to replace the type and size with
-**Save** (local session) or **Download** (SSH session), and **Open**. The filename and any PNG thumbnail stay visible;
-the buttons don't move neighboring cards. Open is available for every file.
+of the conversation. Each card shows the filename, media type and readable size,
+never a snapshot path. A file without a PNG thumbnail shows its filetype icon
+in the preview slot. Terminals that demonstrate text scaling use a three-row
+icon, or a two-row icon when only that fits. Other terminals show the ordinary
+glyph in the same slot. A loaded PNG keeps its thumbnail. Hover over the card
+or press Alt-j in the composer to replace the type and size with **Save**
+(local) or **Download** (SSH), and **Open**.
+The filename and preview stay visible; the buttons don't move neighboring cards.
+Open is available for every file.
 Tab and Shift-Tab move between actions, Enter activates the action
 named in the key guide, and Esc returns to the composer. Only PNGs request a
 bounded thumbnail. Browsing never fetches the original.

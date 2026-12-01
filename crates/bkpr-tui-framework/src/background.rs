@@ -150,6 +150,7 @@ mod tests {
             notifications: std::collections::VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
+            scaled_text: Default::default(),
         })
     }
 

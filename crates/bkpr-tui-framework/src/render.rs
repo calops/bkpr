@@ -16,6 +16,8 @@ use termwiz::input::{InputEvent, InputParser, KeyCode, Modifiers};
 mod background;
 #[path = "render_geometry.rs"]
 mod geometry;
+#[path = "scaled_text.rs"]
+mod scaled_text;
 #[path = "render_style.rs"]
 mod style;
 pub use background::TerminalBackground;
@@ -39,6 +41,9 @@ struct TextState {
     chrome: String,
     cursor: Option<Cursor>,
     physical_cursor_color: Option<Option<[u8; 3]>>,
+    scaled: Vec<ScaledGlyph>,
+    scaled_damage: ScaledDamage,
+    scaled_uncertain: bool,
 }
 
 const MAX_CACHED_PROJECTIONS: usize = 512;
@@ -183,8 +188,20 @@ pub struct TerminalGuard {
     notifications: VecDeque<OwnedNotification>,
     observed_focus: Option<bool>,
     drop_device: crate::dnd::Device,
+    scaled_text: scaled_text::Probe,
 }
 impl TerminalGuard {
+    /// Whether this physical terminal demonstrated OSC 66 text scaling.
+    pub fn supports_scaled_text(&self) -> bool {
+        self.scaled_text.supported()
+    }
+
+    /// Consume private cursor-position replies framed by [`ReplyDemux`].
+    /// Only the current startup probe can establish scaling support.
+    pub fn observe_scaled_text_reply(&mut self, packet: &[u8], now: Instant) -> bool {
+        self.scaled_text.consume(packet, now)
+    }
+
     /// Access the physical terminal's OSC 72 state through the existing writer.
     pub fn drop_device(&mut self) -> &mut crate::dnd::Device {
         &mut self.drop_device
@@ -583,6 +600,7 @@ fn transmit_image_payload(
 struct PhysicalTarget<'a> {
     graphics: &'a mut GraphicsState,
     background: Option<[u8; 3]>,
+    scaled: &'a [ScaledGlyph],
 }
 
 #[cfg(test)]
@@ -604,6 +622,7 @@ fn draw(
         PhysicalTarget {
             graphics,
             background: None,
+            scaled: &[],
         },
         prepared,
     )
@@ -654,6 +673,68 @@ fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u
     (start < end).then_some((start, end))
 }
 
+type DamageSpan = (u16, u16);
+
+#[derive(Default)]
+struct ScaledDamage {
+    rows: Vec<(bool, Option<DamageSpan>)>,
+    retired: Vec<ScaledGlyph>,
+    spans: Vec<DamageSpan>,
+}
+
+impl ScaledDamage {
+    fn needs_paint(&self, glyph: ScaledGlyph, other: &[ScaledGlyph]) -> bool {
+        let (left, right) = glyph.columns();
+        glyph.rows().any(|y| {
+            self.rows
+                .get(usize::from(y))
+                .and_then(|&(_, span)| span)
+                .is_some_and(|(start, end)| left < end && right > start)
+        }) || other
+            .binary_search_by_key(&glyph.position(), |other| other.position())
+            .map(|index| other[index])
+            != Ok(glyph)
+    }
+
+    fn spans(
+        &mut self,
+        y: u16,
+        mut normal: Option<DamageSpan>,
+    ) -> impl Iterator<Item = DamageSpan> + '_ {
+        self.spans.clear();
+        if !self.retired.is_empty() {
+            let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
+            let start = self.retired.partition_point(|glyph| glyph.y < first);
+            self.spans.extend(
+                self.retired[start..]
+                    .iter()
+                    .copied()
+                    .take_while(|glyph| glyph.y <= y)
+                    .filter(|glyph| glyph.rows().contains(&y))
+                    .map(ScaledGlyph::columns),
+            );
+        }
+        if !self.spans.is_empty() {
+            // A wide glyph newly crossing a retired edge is already part of
+            // normal damage: the previous complete fallback had no such glyph.
+            self.spans.extend(normal.take());
+            self.spans.sort_unstable();
+        }
+        let mut spans = self.spans.iter().copied().peekable();
+        normal.into_iter().chain(std::iter::from_fn(move || {
+            let (left, mut right) = spans.next()?;
+            while let Some(&(start, end)) = spans.peek() {
+                if start > right {
+                    break;
+                }
+                right = right.max(end);
+                spans.next();
+            }
+            Some((left, right))
+        }))
+    }
+}
+
 fn draw_prepared(
     out: &mut impl Write,
     frame: &Frame,
@@ -666,6 +747,7 @@ fn draw_prepared(
     let PhysicalTarget {
         graphics,
         background: physical_background,
+        scaled,
     } = target;
     graphics.purge_expired_transports();
     // Scene strings are never interpreted as terminal programs. Only renderer-owned
@@ -697,11 +779,16 @@ fn draw_prepared(
         truecolor: host.truecolor,
         physical_background,
     };
-    let full = graphics.text.viewport != Some(viewport)
+    let resized = graphics.text.viewport != Some(viewport);
+    let clear_uncertain =
+        graphics.text.scaled_uncertain || (resized && !graphics.text.scaled.is_empty());
+    let full = resized
+        || clear_uncertain
         || graphics.text.colors != Some(colors)
         || graphics.text.palette != frame.palette;
     let text_changed =
         full || (0..viewport.rows as usize).any(|y| frame.rows.get(y) != graphics.text.rows.get(y));
+    let scaled_changed = graphics.text.scaled.as_slice() != scaled;
     let chrome_changed = full || graphics.text.chrome != chrome;
     let placements_changed = graphics.projections != prepared.placements;
     let resources_changed = graphics
@@ -721,6 +808,7 @@ fn draw_prepared(
             .iter()
             .any(|key| !graphics.derived_ids.contains_key(key));
     if !text_changed
+        && !scaled_changed
         && !chrome_changed
         && !placements_changed
         && !resources_changed
@@ -728,6 +816,9 @@ fn draw_prepared(
     {
         out.flush()?;
         return Ok(());
+    }
+    if !graphics.text.scaled.is_empty() || !scaled.is_empty() {
+        graphics.text.scaled_uncertain = true;
     }
     // Placement/source retirement belongs to the same physical update as its
     // replacement. Deleting before this boundary exposes an empty-image frame
@@ -755,27 +846,73 @@ fn draw_prepared(
             resource.placed = false;
         }
     }
+    let retained = &graphics.text.scaled;
+    let scale_damage = &mut graphics.text.scaled_damage;
+    scale_damage.rows.clear();
+    scale_damage.retired.clear();
+    if !full && text_changed && (!retained.is_empty() || !scaled.is_empty()) {
+        scale_damage
+            .rows
+            .extend((0..usize::from(viewport.rows)).map(|y| {
+                let row = frame.rows.get(y);
+                let old = graphics.text.rows.get(y);
+                let changed = row != old;
+                (
+                    changed,
+                    changed
+                        .then(|| row_damage(row, old, viewport.cols))
+                        .flatten(),
+                )
+            }));
+    }
+    if clear_uncertain {
+        // A resize can reflow the old anchors. Erase the current grid before
+        // restoring any row. Unlike ED, ECH does not erase Kitty images.
+        for y in 1..=viewport.rows {
+            write!(out, "\x1b[{y};1H\x1b[{}X", viewport.cols)?;
+        }
+    } else {
+        for &glyph in retained {
+            if full || scale_damage.needs_paint(glyph, scaled) {
+                // Lower-row text would skip a live multicell. Retire from the
+                // top left before painting any of the restored underlay.
+                write!(out, "\x1b[{};{}H\x1b[X", glyph.y + 1, glyph.x + 1)?;
+                if !full {
+                    scale_damage.retired.push(glyph);
+                }
+            }
+        }
+    }
     let visible_rows = frame.rows.len().min(viewport.rows as usize);
     let mut previous_style: Option<&Style> = None;
     for y in 0..viewport.rows as usize {
         let row = frame.rows.get(y);
-        if !full && row == graphics.text.rows.get(y) {
+        let old = graphics.text.rows.get(y);
+        let cached = scale_damage.rows.get(y).copied();
+        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| changed);
+        if !full && !row_changed && scale_damage.retired.is_empty() {
             continue;
         }
         let damage = if full {
             Some((0, viewport.cols))
+        } else if let Some((_, span)) = cached {
+            span
+        } else if row_changed {
+            row_damage(row, old, viewport.cols)
         } else {
-            row_damage(row, graphics.text.rows.get(y), viewport.cols)
+            None
         };
-        if let Some((start, end)) = damage {
+        let mut glyphs = row_glyphs(row, viewport.cols).peekable();
+        for (start, end) in scale_damage.spans(y as u16, damage) {
             write!(out, "\x1b[{};{}H", y + 1, start + 1)?;
             let mut x = start;
-            for (left, right, cell) in row_glyphs(row, viewport.cols) {
-                if left < start {
-                    continue;
-                }
+            while let Some(&(left, right, cell)) = glyphs.peek() {
                 if left >= end {
                     break;
+                }
+                glyphs.next();
+                if left < start {
+                    continue;
                 }
                 let s = &cell.style;
                 if previous_style != Some(s) {
@@ -809,12 +946,30 @@ fn draw_prepared(
                 previous_style = None;
             }
         }
-        if let Some(row) = row {
+        if row_changed && let Some(row) = row {
             if let Some(previous) = graphics.text.rows.get_mut(y) {
                 previous.clone_from(row);
             } else {
                 graphics.text.rows.push(row.clone());
             }
+        }
+    }
+    for &glyph in scaled {
+        if full || scale_damage.needs_paint(glyph, retained) {
+            let s = &frame.rows[usize::from(glyph.y)].cells[usize::from(glyph.x)].style;
+            if previous_style != Some(s) {
+                style::transition(out, previous_style, s, frame, host, physical_background)?;
+                previous_style = Some(s);
+            }
+            write!(
+                out,
+                "\x1b[{};{}H\x1b]66;s={}:w={};{}\x1b\\",
+                glyph.y + 1,
+                glyph.x + 1,
+                glyph.scale,
+                glyph.width,
+                glyph.glyph,
+            )?;
         }
     }
     for (key, image) in &prepared.images {
@@ -950,6 +1105,11 @@ fn draw_prepared(
     graphics.text.cursor = Some(frame.cursor.clone());
     write!(out, "\x1b[?2026l")?;
     out.flush()?;
+    graphics.text.scaled_uncertain = false;
+    if scaled_changed {
+        graphics.text.scaled.clear();
+        graphics.text.scaled.extend_from_slice(scaled);
+    }
     Ok(())
 }
 
@@ -1202,6 +1362,22 @@ impl ReplyDemux {
                             cursor += end + 3;
                             continue;
                         }
+                        // Private CPR is a device report even if the probe
+                        // has timed out. Ordinary CSI ... R can be F3.
+                        if tail[end] == b'R'
+                            && let Some(params) = tail[..end].strip_prefix(b"?")
+                            && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                        {
+                            if params.len() <= 17 {
+                                let prefix = scaled_text::REPLY_PREFIX;
+                                let mut reply = Vec::with_capacity(prefix.len() + params.len());
+                                reply.extend_from_slice(prefix);
+                                reply.extend_from_slice(params);
+                                emit_reply(&mut parts, &mut keys, reply);
+                            }
+                            cursor += end + 3;
+                            continue;
+                        }
                         // Theme notifications are private DSR reports: the '?'
                         // is part of the wire grammar, not an optional marker.
                         if tail[end] == b'n' && tail.starts_with(b"?997;") {
@@ -1319,6 +1495,7 @@ impl ReplyDemux {
                             || payload.starts_with(crate::notification::REPLY_PREFIX)
                             || crate::dnd::Device::routed(payload)
                             || payload.starts_with(b"focus;")
+                            || payload.starts_with(scaled_text::REPLY_PREFIX)
                         {
                             // Internal route tags cannot be forged by a literal
                             // OSC/DCS payload carrying their spelling.
@@ -2521,6 +2698,7 @@ mod tests {
             clipboard_mode: None,
             requested_clipboard_mode: None,
             theme_mode: None,
+            scaled_text: scaled_text::Probe::default(),
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
@@ -3010,6 +3188,7 @@ mod material_cache_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
@@ -3081,6 +3260,7 @@ mod notification_host_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
@@ -3389,6 +3569,7 @@ mod prepared_png_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),

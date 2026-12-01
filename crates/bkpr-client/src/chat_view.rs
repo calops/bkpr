@@ -585,7 +585,7 @@ impl Paint {
         std::mem::swap(&mut self.rows, &mut self.previous_rows);
         self.rows.clear();
         self.key = Some(key);
-        self.cards.visible.clear();
+        self.cards.clear_visible();
         self.outer = key.outer;
         self.history = Rect::default();
         self.completion_capacity = 0;

@@ -1,5 +1,5 @@
 use super::{Actions, Card, Dimensions, Interaction, Layout};
-use crate::{Rect, Role, Theme, caption_prefix, text, text_width};
+use crate::{Rect, Role, ScaledGlyph, Theme, caption_prefix, text, text_width};
 use bkpr_protocol::Frame;
 use std::cell::Cell;
 
@@ -7,21 +7,43 @@ use std::cell::Cell;
 pub struct Content<'a> {
     lines: [String; 3],
     actions: &'a Actions,
-    preview: bool,
+    scaled_icon: Option<ScaledGlyph>,
     widths: (u16, u16),
-    clipped: Cell<(u16, [(usize, u16); 3])>,
+    clipped: Cell<Clipped>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Clipped {
+    width: u16,
+    indent: u16,
+    ends: [(usize, u16); 3],
 }
 
 impl<'a> Content<'a> {
-    /// Measure static labels once. Reserve preview space even before its image is ready.
-    pub fn new(lines: [String; 3], actions: &'a Actions, preview: bool) -> Self {
-        let columns = lines.iter().map(|line| text_width(line)).max().unwrap_or(0);
+    /// Reserve a stable preview slot for the icon or image. When an image is
+    /// present, the icon prefixes the header instead. Measure the labels once.
+    pub fn new(lines: [String; 3], actions: &'a Actions, icon: char) -> Self {
+        let scaled_icon = ScaledGlyph::new(0, 0, icon);
+        let icon_width = scaled_icon.map_or(0, ScaledGlyph::native_width);
+        let columns = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                text_width(line)
+                    + if i == 0 {
+                        usize::from(icon_width + 1)
+                    } else {
+                        0
+                    }
+            })
+            .max()
+            .unwrap_or(0);
         let columns = u16::try_from(columns).unwrap_or(u16::MAX);
-        let width = |n: u16| Dimensions::card(n.max(actions.width()), preview).width;
+        let width = |n: u16| Dimensions::card(n.max(actions.width()), true).width;
         Self {
             lines,
             actions,
-            preview,
+            scaled_icon,
             widths: (width(columns.min(24)), width(columns)),
             clipped: Cell::default(),
         }
@@ -34,25 +56,42 @@ impl<'a> Content<'a> {
 
     /// Lay out this card inside the supplied viewport; return `None` when fully clipped.
     pub fn layout(&self, size: Dimensions, origin: (u16, i32), clip: Rect) -> Option<Layout> {
-        Layout::new(size, origin, clip, *self.actions, self.preview)
+        Layout::new(size, origin, clip, *self.actions, true)
     }
 
-    /// Mount visible content and retain the original backdrop for subsequent face and action painting.
+    /// Mount visible labels and the ordinary preview icon when no image is mounted.
+    /// Its optional scaled replacement belongs to the same clipped cell surface.
     pub fn mount(
         &self,
         cells: &mut Frame,
         layout: Layout,
         interaction: Interaction,
         theme: &Theme,
+        image_mounted: bool,
+        scaled: &mut Vec<ScaledGlyph>,
     ) -> Card {
         let card = Card::new(layout, cells);
+        if !image_mounted && let Some(glyph) = self.scaled_icon {
+            layout.mount_icon(cells, glyph, theme, scaled);
+        }
         let rows = [0, 1, 2].map(|i| layout.text_row(i));
         let Some(width) = rows.iter().flatten().map(|rect| rect.width).next() else {
             return card;
         };
-        let (cached_width, mut ends) = self.clipped.get();
-        if cached_width != width {
-            ends = self.lines.each_ref().map(|line| {
+        let icon_width = self.scaled_icon.map_or(0, ScaledGlyph::native_width);
+        let indent = if (image_mounted || layout.preview_width == 0)
+            && icon_width > 0
+            && width > icon_width + 1
+        {
+            icon_width + 1
+        } else {
+            0
+        };
+        let mut clipped = self.clipped.get();
+        if (clipped.width, clipped.indent) != (width, indent) {
+            let ends = std::array::from_fn(|i| {
+                let line = &self.lines[i];
+                let width = width - if i == 0 { indent } else { 0 };
                 let (prefix, used) = caption_prefix(line, width);
                 let (prefix, used) = if prefix.len() < line.len() && used == width {
                     caption_prefix(prefix, width.saturating_sub(1))
@@ -61,7 +100,12 @@ impl<'a> Content<'a> {
                 };
                 (prefix.len(), used)
             });
-            self.clipped.set((width, ends));
+            clipped = Clipped {
+                width,
+                indent,
+                ends,
+            };
+            self.clipped.set(clipped);
         }
         let visible = if interaction.revealed(layout) { 1 } else { 3 };
         for (i, role) in [Role::Info, Role::Muted, Role::Secondary]
@@ -73,16 +117,34 @@ impl<'a> Content<'a> {
             let Some(row) = cells.rows.get(usize::from(rect.y)) else {
                 continue;
             };
-            let (byte, columns) = ends[i];
+            let (byte, columns) = clipped.ends[i];
+            let indent = if i == 0 { indent } else { 0 };
             let truncated = byte != self.lines[i].len();
             let start = usize::from(rect.x);
-            let end = start + usize::from(columns) + usize::from(truncated);
+            let end = start + usize::from(indent + columns) + usize::from(truncated);
             if end > row.cells.len() {
                 continue;
             }
-            text(cells, rect.x, rect.y, &self.lines[i][..byte], false);
+            if indent > 0
+                && let Some(glyph) = self.scaled_icon
+            {
+                text(
+                    cells,
+                    rect.x,
+                    rect.y,
+                    glyph.glyph().encode_utf8(&mut [0; 4]),
+                    false,
+                );
+            }
+            text(
+                cells,
+                rect.x + indent,
+                rect.y,
+                &self.lines[i][..byte],
+                false,
+            );
             if truncated {
-                text(cells, rect.x + columns, rect.y, "…", false);
+                text(cells, rect.x + indent + columns, rect.y, "…", false);
             }
             for cell in &mut cells.rows[usize::from(rect.y)].cells[start..end] {
                 cell.style.clone_from(theme.style(role));
