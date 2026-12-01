@@ -52,6 +52,13 @@ export function statusFor(prs) {
   return null;
 }
 
+function parentStatus(states, total) {
+  if (states.length === total && states.every(s => s === 'Done')) return 'Done';
+  if (states.length === total && states.every(s => s === 'In review' || s === 'Done')) return 'In review';
+  if (states.some(s => ['In progress', 'In review', 'Done'].includes(s))) return 'In progress';
+  return null;
+}
+
 function reconcile(dryRun) {
   const board = graphql(`query($project: ID!) {
     node(id: $project) { ... on ProjectV2 {
@@ -65,16 +72,43 @@ function reconcile(dryRun) {
     if (!optionIds.has(name)) throw new Error(`Missing project status: ${name}`);
   }
   const tracked = trackedIssues();
-  for (const { id: item, isArchived, fieldValue, content } of pages(after => graphql(`query($project: ID!, $after: String) {
+  const items = new Map();
+  const children = new Map();
+  for (const card of pages(after => graphql(`query($project: ID!, $after: String) {
     node(id: $project) { ... on ProjectV2 {
       items(first: 50, after: $after) { ${page} nodes {
         id isArchived
-        fieldValue: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
-        content { ... on Issue { id number state repository { nameWithOwner } ${links} } }
+        fieldValue: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+        content { ... on Issue { id number state parent { id } subIssuesSummary { total } repository { nameWithOwner } ${links} } }
       } }
     } }
   }`, { project, after }).node.items)) {
-    if (isArchived || content?.state !== 'OPEN' || content.repository.nameWithOwner !== repository) continue;
+    const { content, isArchived } = card;
+    if (isArchived || content?.repository?.nameWithOwner !== repository) continue;
+    items.set(content.id, card);
+    if (content.parent) {
+      const siblings = children.get(content.parent.id) ?? [];
+      siblings.push(content.id);
+      children.set(content.parent.id, siblings);
+    }
+  }
+  const resolved = new Map();
+  function resolve(id) {
+    if (resolved.has(id)) return resolved.get(id);
+    const { content, fieldValue, id: item } = items.get(id);
+    let status;
+    if (content.state !== 'OPEN') status = null;
+    else if (content.subIssuesSummary.total) {
+      status = parentStatus((children.get(id) ?? []).map(resolve), content.subIssuesSummary.total);
+    } else status = linkedStatus(content);
+    const effective = status ?? fieldValue?.name;
+    resolved.set(id, effective);
+    if (status && status !== fieldValue?.name) update(item, content.number, status);
+    return effective;
+  }
+  for (const id of items.keys()) resolve(id);
+
+  function linkedStatus(content) {
     const prs = new Map((tracked.get(String(content.number)) ?? []).map(pr => [pr.id, pr]));
     for (const pr of pages(after => graphql(`query($issue: ID!, $after: String) {
       node(id: $issue) { ... on Issue {
@@ -85,15 +119,16 @@ function reconcile(dryRun) {
     }`, { issue: content.id, after }).node.closedByPullRequestsReferences, content.closedByPullRequestsReferences)) {
       prs.set(pr.id, pr);
     }
-    const status = statusFor([...prs.values()]);
-    if (!status) continue;
+    return statusFor([...prs.values()]);
+  }
+
+  function update(item, number, status) {
     const option = optionIds.get(status);
-    if (fieldValue?.optionId === option) continue;
     if (!dryRun) graphql(`mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
       updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field,
         value: {singleSelectOptionId: $option}}) { projectV2Item { id } }
     }`, { project, item, field, option });
-    console.log(`${dryRun ? 'Would set' : 'Set'} #${content.number} → ${status}`);
+    console.log(`${dryRun ? 'Would set' : 'Set'} #${number} → ${status}`);
   }
 }
 
