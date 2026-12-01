@@ -1,6 +1,6 @@
 import { ActionSurface, Panel, SceneScroll } from "controls.slint";
 import { Theme } from "theme.slint";
-import { Harness, PaneStyle } from "workspaces.slint";
+import { Harness, HarnessMark, PaneStyle } from "workspaces.slint";
 
 component AgentChoice inherits ActionSurface {
     in property <Harness> harness;
@@ -16,9 +16,10 @@ component AgentChoice inherits ActionSurface {
         background: Theme.rule;
     }
 
+    HarnessMark { x: 11px; width: 17px; height: 17px; harness: root.harness; }
     Text {
-        x: 11px;
-        width: parent.width - 22px;
+        x: 36px;
+        width: parent.width - self.x - 11px;
         text: root.label;
         color: Theme.ink;
         font-family: Theme.mono;
