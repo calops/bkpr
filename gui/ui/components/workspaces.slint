@@ -55,21 +55,21 @@ export global PaneStyle {
     }
 }
 
+export component HarnessMark inherits Image {
+    in property <Harness> harness;
+    source: root.harness == Harness.shell ? @image-url("../icons/terminal.svg")
+        : root.harness == Harness.claude ? @image-url("../icons/claude.svg") : @image-url("../icons/openai.svg");
+    colorize: Theme.secondary;
+    accessible-role: none;
+}
+
 component PaneMark inherits Rectangle {
     in property <bool> shell;
     in property <color> tint;
     in property <length> size: 15px;
     width: root.size;
     min-height: root.size;
-    if root.shell: Text {
-        text: ">_";
-        font-family: Theme.mono;
-        font-size: root.size * 0.78;
-        font-weight: 650;
-        color: root.tint;
-        vertical-alignment: center;
-        accessible-role: none;
-    }
+    if root.shell: HarnessMark { harness: Harness.shell; width: root.size; height: root.size; colorize: root.tint; }
     if !root.shell: Image {
         y: (parent.height - self.height) / 2;
         width: root.size; height: root.size;
@@ -186,14 +186,17 @@ component PaneRow inherits ActionSurface {
                 accessible-role: none;
             }
 
-            Text {
-                width: root.state-width;
-                text: PaneStyle.harness-name(root.pane.harness);
-                color: Theme.secondary;
-                font-family: Theme.mono;
-                font-size: 12px;
-                vertical-alignment: center;
-                accessible-role: none;
+            HorizontalLayout {
+                width: root.state-width; spacing: 4px; alignment: start;
+                HarnessMark { harness: root.pane.harness; width: 14px; height: root.metadata-line-height; }
+                Text {
+                    text: PaneStyle.harness-name(root.pane.harness);
+                    color: Theme.secondary;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
             }
         }
     }
