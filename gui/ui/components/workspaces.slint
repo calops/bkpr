@@ -56,12 +56,12 @@ export global PaneStyle {
 }
 
 component PaneMark inherits Rectangle {
-    in property <Harness> harness;
+    in property <bool> shell;
     in property <color> tint;
     in property <length> size: 15px;
     width: root.size;
     min-height: root.size;
-    if root.harness == Harness.shell: Text {
+    if root.shell: Text {
         text: ">_";
         font-family: Theme.mono;
         font-size: root.size * 0.78;
@@ -70,7 +70,7 @@ component PaneMark inherits Rectangle {
         vertical-alignment: center;
         accessible-role: none;
     }
-    if root.harness != Harness.shell: Image {
+    if !root.shell: Image {
         y: (parent.height - self.height) / 2;
         width: root.size; height: root.size;
         source: @image-url("../../../crates/bkpr-client/assets/bee.svg");
@@ -134,7 +134,7 @@ component PaneRow inherits ActionSurface {
         background: PaneStyle.project-tint(root.pane.project).with-alpha(Theme.dark ? 0.13 : 0.07);
         PaneMark {
             height: self.size;
-            harness: root.pane.harness;
+            shell: root.pane.harness == Harness.shell;
             tint: PaneStyle.project-tint(root.pane.project);
         }
     }
@@ -202,6 +202,7 @@ component PaneRow inherits ActionSurface {
 
 component WorkspaceAction inherits ActionSurface {
     in property <string> caption;
+    in property <bool> shell;
     height: 44px;
     min-width: 44px;
     border-radius: self.height / 2;
@@ -211,14 +212,17 @@ component WorkspaceAction inherits ActionSurface {
         background: Theme.pill-tint;
     }
 
-    Text {
-        text: root.caption;
-        color: Theme.secondary;
-        font-size: 14px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
+    HorizontalLayout {
+        alignment: center; spacing: 6px;
+        PaneMark { shell: root.shell; tint: Theme.secondary; }
+        Text {
+            text: root.caption;
+            color: Theme.secondary;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
     }
 }
 
@@ -377,6 +381,7 @@ export component WorkspaceCard inherits Panel {
 
             WorkspaceAction {
                 width: 100px;
+                shell: true;
                 caption: "New shell";
                 label: self.caption + " in " + root.workspace.name;
                 enabled: root.enabled;
