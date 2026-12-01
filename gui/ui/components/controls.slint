@@ -1,0 +1,155 @@
+import { Theme } from "theme.slint";
+
+export enum Glyph { mark, layers, remote, back, chevron, codex, claude, shell, terminal }
+
+export component Icon inherits Path {
+    in property <Glyph> glyph;
+    in property <length> size: 20px;
+    in property <color> tint: Theme.secondary;
+
+    width: root.size;
+    height: root.size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: 1.65px;
+    stroke-line-join: round;
+    stroke-line-cap: round;
+
+    commands: root.glyph == Glyph.mark ? "M 19 8 V 5 H 8 M 4 8 H 16 V 20 H 4 Z M 8 12 L 10 14 L 8 16 M 12 16 H 13"
+        : root.glyph == Glyph.layers ? "M 12 3 L 21 8 L 12 13 L 3 8 Z M 3 12 L 12 17 L 21 12 M 3 16 L 12 21 L 21 16"
+        : root.glyph == Glyph.remote ? "M 3 5 H 21 V 16 H 3 Z M 8 20 H 16 M 12 16 V 20 M 7 9 L 9 11 L 7 13 M 12 13 H 16"
+        : root.glyph == Glyph.back ? "M 19 12 H 5 M 11 6 L 5 12 L 11 18"
+        : root.glyph == Glyph.chevron ? "M 9 6 L 15 12 L 9 18"
+        : root.glyph == Glyph.codex ? "M 9 6 L 4 12 L 9 18 M 15 6 L 20 12 L 15 18 M 13 8 L 11 16"
+        : root.glyph == Glyph.claude ? "M 12 3 V 21 M 3 12 H 21 M 6 6 L 18 18 M 6 18 L 18 6"
+        : root.glyph == Glyph.terminal ? "M 4 5 H 20 Q 21 5 21 6 V 18 Q 21 19 20 19 H 4 Q 3 19 3 18 V 6 Q 3 5 4 5 Z M 7 9 L 10 12 L 7 15 M 13 15 H 17"
+        : "M 4 6 L 10 12 L 4 18 M 12 18 H 20";
+}
+
+export component IconTile inherits Rectangle {
+    in property <Glyph> glyph;
+    in property <color> tint: Theme.violet;
+    in property <length> size: 36px;
+
+    width: root.size;
+    height: root.size;
+    border-radius: Theme.tile-radius;
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.25);
+    background: root.tint.with-alpha(0.10);
+
+    Icon {
+        glyph: root.glyph;
+        tint: root.tint;
+        size: root.size * 0.53;
+    }
+}
+
+export component Caps inherits Text {
+    font-family: Theme.mono;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.8px;
+    color: Theme.muted;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.panel;
+    border-radius: Theme.card-radius;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+export component HeroPanel inherits Panel {
+    background: @linear-gradient(115deg, #332751 0%, #27203d 47%, #211d30 100%);
+    border-color: #4a3c62;
+}
+
+export component ActionSurface inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <color> resting-fill: transparent;
+    callback activated;
+    callback focused;
+
+    public function focus-action() { keys.focus(); }
+
+    border-radius: Theme.tile-radius;
+    border-width: 1px;
+    border-color: keys.has-focus && root.enabled ? Theme.violet : transparent;
+    background: root.enabled && hit.pressed ? Theme.pressed : root.enabled && hit.has-hover ? Theme.hover : root.resting-fill;
+    animate background, border-color { duration: Theme.feedback; easing: ease-out; }
+
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.activated(); } }
+    forward-focus: keys;
+
+    @children
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+
+    keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained => { root.focused(); }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component SceneScroll inherits Rectangle {
+    in property <length> body-height;
+    in property <bool> enabled: true;
+
+    public function reset-scroll() { viewport.content-y = 0px; }
+
+    public function scroll-by(delta: length) {
+        viewport.content-y = clamp(viewport.content-y - delta, -root.overflow-height, 0px);
+    }
+
+    public function reveal(window-y: length, item-height: length) {
+        let top = window-y - root.absolute-position.y;
+        let bottom = top + item-height;
+        if (top < 0px) {
+            root.scroll-by(top);
+        } else if (bottom > root.height) {
+            root.scroll-by(bottom - root.height);
+        }
+    }
+
+    private property <length> overflow-height: max(0px, root.body-height - root.height);
+
+    viewport := Flickable {
+        content-width: root.width;
+        content-height: max(root.height, root.body-height);
+        interactive: root.enabled;
+        @children
+    }
+
+    thumb := Rectangle {
+        visible: root.overflow-height > 0px;
+        x: root.width - 6px;
+        y: 3px + max(0px, root.height - 6px - self.height)
+            * clamp(-viewport.content-y / max(1px, root.overflow-height), 0, 1);
+        width: 3px;
+        height: min(max(0px, root.height - 6px), max(24px, (root.height - 6px) * (root.height / max(1px, root.body-height))));
+        border-radius: 2px;
+        background: Theme.muted.with-alpha(0.52);
+    }
+}

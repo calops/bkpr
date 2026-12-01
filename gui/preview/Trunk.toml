@@ -1,0 +1,10 @@
+[build]
+dist = "../../target/mobile-preview/dist"
+locked = true
+
+[watch]
+watch = [".", "../ui"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8417

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bkpr mobile design preview</title>
+  <link data-trunk rel="rust" href="Cargo.toml">
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #101114;
+    }
+
+    canvas {
+      display: block;
+      /* Keep the browser viewport in charge of sizing over Winit's inline requests. */
+      width: 100% !important;
+      height: 100% !important;
+    }
+  </style>
+</head>
+<body>
+  <noscript>Enable JavaScript to run the Bkpr mobile design preview.</noscript>
+  <canvas id="canvas" aria-label="Bkpr mobile design preview"></canvas>
+</body>
+</html>
