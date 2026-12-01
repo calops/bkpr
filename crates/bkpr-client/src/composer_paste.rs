@@ -252,10 +252,19 @@ impl App {
             && self.role_prompt().is_none()
             && !self.clipboard_prompt_open()
             && self.chat.visible()
+            && !self.chat.card_focused()
     }
 
     pub(super) fn composer_paste_mode(&self) -> bool {
         self.composer_paste_focused() && self.chat.can_target_draft(self.options.read_only)
+    }
+
+    pub(super) fn cancel_paste_for_card_input(&mut self) {
+        if self.composer_paste.is_some() && self.chat.card_focused() {
+            // Settle already accepted typing in this input turn; no subsequent
+            // clipboard reply or spool result may change the draft.
+            self.cancel_composer_paste(None);
+        }
     }
 
     pub(super) fn composer_paste_start(&mut self, response: &[u8], wire_busy: bool) {
@@ -824,7 +833,10 @@ fn spool_file(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        chat,
+        chat::{
+            self,
+            tests::{card_point, posted_file},
+        },
         tests::{fixture, key, size},
     };
     use super::*;
@@ -832,6 +844,10 @@ mod tests {
         ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS,
         MembershipMode, MessageId,
     };
+    use bkpr_protocol::{ColorSource, MouseAction, MouseButton};
+    use bkpr_tui_framework::{Rect, Scene, Surface, SurfaceContent, Theme};
+    use std::io;
+    use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
 
     const OFFER_TOKEN: &str = "cHc=";
     const TEXT: &str = "dGV4dC9wbGFpbg==";
@@ -893,11 +909,19 @@ mod tests {
         out
     }
 
-    fn finish_read(app: &mut App, mime: &str, data: &str) {
+    fn read_id(app: &App) -> String {
         let Phase::Reading(read) = &app.composer_paste.as_ref().unwrap().phase else {
             panic!("expected an admitted read");
         };
-        let id = read.id.clone();
+        read.id.clone()
+    }
+
+    fn finish_read(app: &mut App, mime: &str, data: &str) {
+        let id = read_id(app);
+        reply_read(app, &id, mime, data);
+    }
+
+    fn reply_read(app: &mut App, id: &str, mime: &str, data: &str) {
         for packet in [
             format!("5522;type=read:status=OK:id={id};"),
             format!("5522;type=read:status=DATA:id={id}:mime={mime};{data}"),
@@ -918,6 +942,7 @@ mod tests {
             panic!("expected a text post");
         };
         assert_eq!(&channel_id, expected_channel);
+        assert!(post.attachments.is_empty());
         post.text
     }
 
@@ -944,6 +969,100 @@ mod tests {
         assert_eq!(posted_text(&mut app, &second), "untouched");
         select(&mut app, &first);
         assert_eq!(posted_text(&mut app, &first), "start:word+X");
+    }
+
+    fn paint_posted_file(app: &mut App) -> Rect {
+        posted_file(&mut app.chat);
+        let outer = app.chat_content(app.screen_geometry(size()).1);
+        app.chat.paint(
+            outer,
+            size(),
+            &Theme::default(),
+            false,
+            false,
+            true,
+            [ColorSource::Default; 3],
+        );
+        outer
+    }
+
+    #[test]
+    fn keyboard_card_focus_rejects_enhanced_offers_and_fences_delayed_text() {
+        let (mut app, channel, _) = composer();
+        paint_posted_file(&mut app);
+        app.chat.paste("start:", false);
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        let id = read_id(&app);
+        assert!(app.defer_composer_text("after".into()).is_none());
+        let mut focus = key("KeyJ");
+        focus.modifiers = 4;
+        app.key(focus, &mut io::sink(), size(), &[]).unwrap();
+        assert!(app.chat.card_focused());
+        assert!(!app.composer_paste_mode());
+
+        app.composer_paste_start(b"5522;type=read:status=OK:pw=cHc=;", false);
+        assert!(finish_offer(&mut app, TEXT).is_empty());
+        reply_read(&mut app, &id, TEXT, "d29yZA==");
+
+        app.key(key("Escape"), &mut io::sink(), size(), &[])
+            .unwrap();
+        assert_eq!(posted_text(&mut app, &channel), "start:after");
+    }
+
+    #[test]
+    fn mouse_card_focus_fences_a_completed_clipboard_file() {
+        let (mut app, channel, _) = composer();
+        let area = paint_posted_file(&mut app);
+        app.chat.paste("no attachment", false);
+        start_offer(&mut app);
+        let png = "aW1hZ2UvcG5n";
+        assert!(!finish_offer(&mut app, png).is_empty());
+        finish_read(&mut app, png, "AAECAw==");
+        let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        let receipt = jobs.finish().unwrap().into_iter().next().unwrap();
+        assert!(
+            matches!(&receipt.result, Ok(Background::ComposerPaste(files)) if files.len() == 1)
+        );
+
+        let (x, y) = card_point(&app.chat, area, None);
+        let hits = Scene {
+            size: size(),
+            surfaces: vec![Surface {
+                palette: None,
+                id: "ui:chat",
+                content: SurfaceContent::Cells,
+                rect: area,
+                frame: &app.chat.surface().frame,
+                selection: &[],
+                search: &[],
+                focused: true,
+                faint: false,
+            }],
+        }
+        .hit_map();
+        assert_eq!(hits.hit_test(x, y), Some("ui:chat"));
+        let press = MouseEvent {
+            x,
+            y,
+            mouse_buttons: MouseButtons::LEFT,
+            modifiers: Modifiers::empty(),
+        };
+        app.mouse(
+            press,
+            Some((MouseButton::Left, MouseAction::Press)),
+            size(),
+            &[],
+            &[],
+            &hits,
+        )
+        .unwrap();
+        assert!(app.chat.card_focused());
+        app.complete_composer_paste(receipt);
+
+        app.key(key("Escape"), &mut io::sink(), size(), &[])
+            .unwrap();
+        assert_eq!(posted_text(&mut app, &channel), "no attachment");
     }
 
     #[test]

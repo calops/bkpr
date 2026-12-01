@@ -2,7 +2,7 @@
 
 use crate::{
     channel_files::{OpenTarget, TransferClient},
-    transport::Endpoint,
+    transport::{self, Endpoint},
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::{AttachmentDescriptor, ChannelId};
@@ -10,8 +10,12 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+const REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An explicit local user action. Overwrite may only be set after destination confirmation.
 pub(super) enum Action {
@@ -148,6 +152,11 @@ fn dispatch(
     endpoint: &Endpoint,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    check_cancel(cancel)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("creating the desktop opener runtime")?;
     command
         .arg(target.path().context(
             "The attachment changed or is no longer readable; reopen the attachment or use Download",
@@ -155,11 +164,17 @@ fn dispatch(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    check_cancel(cancel)?;
     endpoint
         .ensure_live()
         .context("Attachment access was lost before opening; refresh the channel")?;
-    let status = command.status().map_err(|error| {
+    runtime.block_on(launch(command, cancel))
+}
+
+async fn launch(command: Command, cancel: &CancellationToken) -> Result<()> {
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    check_cancel(cancel)?;
+    let mut child = command.spawn().map_err(|error| {
         let advice = if cfg!(target_os = "linux") && error.kind() == io::ErrorKind::NotFound {
             "gio is missing; install the GLib CLI on the client or use Download"
         } else {
@@ -167,11 +182,42 @@ fn dispatch(
         };
         anyhow::Error::new(error).context(advice)
     })?;
+    let status = wait_for_dispatch(
+        &mut child,
+        cancel,
+        tokio::time::Instant::now() + DISPATCH_TIMEOUT,
+    )
+    .await?;
     ensure!(
         status.success(),
         "The desktop did not accept Open; check the desktop session and default app for this file type, or use Download ({status})"
     );
     Ok(())
+}
+
+async fn wait_for_dispatch(
+    child: &mut tokio::process::Child,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<std::process::ExitStatus> {
+    let reason = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => "Open was cancelled after the desktop launcher started",
+        status = child.wait() => {
+            return status
+                .context("Could not confirm the desktop launcher's result")
+                .map_err(transport::mark_outcome_unknown);
+        }
+        _ = tokio::time::sleep_until(deadline) => "The desktop launcher did not confirm Open before the deadline",
+    };
+    let error = anyhow::anyhow!("{reason}; it may already have handed off the file");
+    // Kill and reap only our child, not its process group or any viewer.
+    let error = match tokio::time::timeout(REAP_TIMEOUT, child.kill()).await {
+        Ok(Ok(())) => error,
+        Ok(Err(kill)) => error.context(format!("Could not reap the desktop launcher: {kill}")),
+        Err(_) => error.context("Timed out reaping the desktop launcher"),
+    };
+    Err(transport::mark_outcome_unknown(error))
 }
 
 #[cfg(target_os = "linux")]
@@ -222,6 +268,93 @@ mod linux_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_before_spawn_does_not_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("dispatched");
+        let mut command = Command::new("touch");
+        command.arg(&marker);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let error = launch(command, &cancel).await.unwrap_err();
+        assert_eq!(error.to_string(), "Attachment action cancelled");
+        assert!(!transport::outcome_unknown(&error));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_or_expiry_reaps_the_launcher_and_leaves_dispatch_unknown() {
+        use std::{future::Future, os::fd::OwnedFd, os::unix::process::ExitStatusExt, task::Poll};
+
+        for expired in [false, true] {
+            // The open writer keeps our launcher blocked, without a sleep or a process group.
+            let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut child = tokio::process::Command::new("cat")
+                .stdin(Stdio::from(OwnedFd::from(reader)))
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let now = tokio::time::Instant::now();
+            let deadline = if expired { now } else { now + DISPATCH_TIMEOUT };
+            let error = {
+                let dispatch = wait_for_dispatch(&mut child, &cancel, deadline);
+                tokio::pin!(dispatch);
+                if !expired {
+                    std::future::poll_fn(|cx| {
+                        assert!(dispatch.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    cancel.cancel();
+                }
+                dispatch.await.unwrap_err()
+            };
+            assert!(transport::outcome_unknown(&error));
+            let status = child.try_wait().unwrap().expect("launcher was reaped");
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_launcher_does_not_cancel_its_viewer() {
+        use std::{io::Write, os::fd::OwnedFd, os::unix::process::CommandExt};
+        use tokio::io::AsyncReadExt;
+
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launcher = Command::new("/bin/sh");
+        launcher
+            .args(["-c", "exec 3<&0; cat <&3 & wait"])
+            .process_group(0)
+            .stdin(Stdio::from(OwnedFd::from(reader)))
+            .stdout(Stdio::piped());
+        let mut child = tokio::process::Command::from(launcher)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut viewer = child.stdout.take().unwrap();
+        let mut echo = [0];
+        writer.write_all(b"1").unwrap();
+        viewer.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"1");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let deadline = tokio::time::Instant::now() + DISPATCH_TIMEOUT;
+        let error = wait_for_dispatch(&mut child, &cancel, deadline)
+            .await
+            .unwrap_err();
+        assert!(transport::outcome_unknown(&error));
+
+        writer.write_all(b"2").unwrap();
+        viewer.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"2");
+        drop(writer);
+        assert_eq!(viewer.read(&mut echo).await.unwrap(), 0);
+    }
 
     #[test]
     fn only_unconfirmed_destination_collision_requests_replacement() {

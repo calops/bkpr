@@ -1,6 +1,6 @@
 //! Bkpr's embedded decorative artwork. Generic preparation and scene resources
 //! belong to the terminal UI framework; this wrapper owns only marker policy.
-use bkpr_protocol::{ColorSource, Frame, Size};
+use bkpr_protocol::{ColorSource, Frame, ImageKey, Size};
 use bkpr_tui_framework::{
     ColorProbe, Rect,
     decoration::{DecorationGeometry, DecorationStyle},
@@ -126,6 +126,7 @@ const NATIVE_PANE: usize = 0;
 const SIDEBAR_EDGE_PANE: usize = 11;
 const CHAT_PANE: usize = 12;
 const CYAN_PANE: usize = 13;
+const CHAT_CARD: usize = 23;
 
 pub(crate) enum FormControlFace {
     Action,
@@ -292,6 +293,26 @@ impl ChromeGraphics {
             self.4.map(|controls| controls[0]),
             placement_base,
         )
+    }
+
+    /// Ready sources that can affect the dedicated chat control graphics layer.
+    pub(crate) fn chat_control_sources(&self) -> [Option<ImageKey>; 8] {
+        let Some([actions, fields]) = self.4.as_ref() else {
+            return [None; 8];
+        };
+        let ready = |style| self.0.decoration_key(style);
+        let [idle, hover, pressed] = actions.styles().map(ready);
+        let [field, field_hover, field_pressed] = fields.styles().map(ready);
+        [
+            self.1.as_ref().and_then(|styles| ready(styles[CHAT_CARD])),
+            idle,
+            hover,
+            pressed,
+            actions.disabled_style().and_then(ready),
+            field,
+            field_hover,
+            field_pressed,
+        ]
     }
 
     pub(crate) fn button_keys(&self) -> [Option<bkpr_protocol::ImageKey>; 3] {

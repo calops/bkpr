@@ -240,8 +240,7 @@ impl TransferClient<'_> {
                 && decode_digest(&file.sha256)? == *digest
                 && file.display_name == metadata.display_name
                 && file.mime_type == metadata.media_type
-                && attachment.alt_text.as_deref() == metadata.alt_text
-                && !file.download_only,
+                && attachment.alt_text.as_deref() == metadata.alt_text,
             "finalized upload does not match the selected source"
         );
         Ok(attachment)

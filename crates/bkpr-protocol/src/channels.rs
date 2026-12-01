@@ -1143,7 +1143,8 @@ pub enum ChannelResponse {
     AttachmentThumbnail {
         /// Exact resource this preview describes.
         attachment_id: AttachmentId,
-        /// A bounded, generated PNG; absent when no preview is available.
+        /// A bounded, generated PNG; absent when the source has no usable preview.
+        /// Request admission and temporary processing failures return an error instead.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

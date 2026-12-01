@@ -869,7 +869,7 @@ fn verify_open(
         .insert("open_mode", json!("distinct_client_cache_reused"));
     report.checks.insert("open_cache_sha256", json!(digest));
     let denied = report.timed("open_cached_wrong_channel", || {
-        client.open_path(&channels.team, &attachment.id, cache, cancel)
+        client.open_path(&channels.team, attachment, Some(cache), cancel)
     });
     match denied {
         Err(error) if known_rejection(&error, "channel attachment unavailable") => {}
@@ -879,7 +879,7 @@ fn verify_open(
         Ok(_) => bail!("wrong-channel Open reused an authorized cache file"),
     }
     ensure!(
-        inode(&opened)? == cache_inode && hash_file(&opened)? == (len, digest),
+        inode(opened)? == cache_inode && hash_file(opened)? == (len, digest),
         "wrong-channel Open changed the original cache file"
     );
     report.checks.insert(

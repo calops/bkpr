@@ -2,9 +2,11 @@
 use crate::button::{self, Button, State as ButtonState};
 use crate::decoration::{DecorationGeometry, DecorationKind, DecorationStyle};
 use crate::graphics::SvgGraphics;
+use crate::image_viewer::{Alignment, fit_placement};
 use crate::theme::{Role, Theme};
 use crate::{Rect, default_style};
-use bkpr_protocol::{ColorSource, Frame, Style};
+use bkpr_protocol::{ColorSource, Frame, Image, Style};
+use std::sync::Arc;
 
 mod content;
 pub use content::{Content, pack};
@@ -177,23 +179,28 @@ impl Layout {
         .filter(|row| row.x == x)
     }
 
-    /// Unclipped preview fitting box, if requested and space permits.
-    /// Align it to this origin even while scrolling; clip the resulting image to the viewport.
-    pub fn preview(self) -> Option<((u16, i32), Dimensions)> {
+    /// Preview slot visible in `viewport`, keeping its full unclipped fitting box.
+    /// `viewport` is the graphics surface's bounds in the layout's coordinates.
+    pub fn preview(self, viewport: Rect) -> Option<Preview> {
         if self.preview_width == 0 {
             return None;
         }
         let preview_offset = self.content_offset - self.preview_width - PREVIEW_GAP;
-        Some((
-            (
-                self.origin.0.saturating_add(preview_offset),
-                self.text_origin().1,
+        let x = self.origin.0.saturating_add(preview_offset);
+        let y = self.origin.1;
+        clipped(
+            (x, y),
+            self.preview_width,
+            CONTENT_ROWS,
+            intersection(self.outer, viewport)?,
+        )?;
+        Some(Preview {
+            origin: (
+                i32::from(x) - i32::from(viewport.x),
+                y - i32::from(viewport.y),
             ),
-            Dimensions {
-                width: self.preview_width,
-                height: CONTENT_ROWS,
-            },
-        ))
+            width: self.preview_width,
+        })
     }
 
     fn button(self, index: usize) -> Option<(Action, Rect)> {
@@ -210,12 +217,6 @@ impl Layout {
         action.enabled.then_some(rect)
     }
 
-    /// Enabled action index under this point, regardless of hover state.
-    pub fn action_at(self, x: u16, y: u16) -> Option<usize> {
-        (0..self.actions.items.len())
-            .find(|&index| self.action(index).is_some_and(|rect| rect.contains(x, y)))
-    }
-
     /// Move to the next or previous visible, enabled action without wrapping.
     /// With no current action, start at the first or last, respectively.
     pub fn navigate(self, current: Option<usize>, forward: bool) -> Option<usize> {
@@ -229,6 +230,37 @@ impl Layout {
                 }
             }) && self.action(index).is_some()
         })
+    }
+}
+
+/// A tile's preview slot, local to the graphics viewport.
+pub struct Preview {
+    origin: (i32, i32),
+    width: u16,
+}
+
+impl Preview {
+    /// Mount immutable preview pixels in the viewport's graphics frame.
+    /// The compositor clips the placement without changing its aspect or scale.
+    /// This does not depend on whether the card's face uses graphical chrome.
+    pub fn mount(self, frame: &mut Frame, image: &Arc<Image>) {
+        let size = frame.size;
+        let Some(placement) = fit_placement(
+            image,
+            size,
+            self.origin,
+            (self.width, CONTENT_ROWS),
+            Alignment::CellEnd {
+                vertical_inset: vertical_inset(size.cell_width, size.cell_height),
+            },
+            0,
+        ) else {
+            return;
+        };
+        if !frame.images.iter().any(|entry| Arc::ptr_eq(entry, image)) {
+            frame.images.push(Arc::clone(image));
+        }
+        frame.placements.push(placement);
     }
 }
 
@@ -299,9 +331,7 @@ impl Interaction {
     }
 }
 
-/// The physical inset at each vertical edge of a fancy card.
-/// A graphical preview can use this margin without changing its cell layout.
-pub fn vertical_inset(cell_width: u32, cell_height: u32) -> u32 {
+fn vertical_inset(cell_width: u32, cell_height: u32) -> u32 {
     cell_width.min(cell_height) / 5
 }
 
@@ -634,13 +664,14 @@ mod tests {
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
         let card = card(actions, (2, 1), FULL, true);
         let outer = card.outer();
-        let ((px, py), preview) = card.preview().unwrap();
+        let preview = card.preview(FULL).unwrap();
+        let (px, py) = preview.origin;
         let head = card.text_row(0).unwrap();
         let download = card.action(0).unwrap();
         let open = card.action(1).unwrap();
         assert_eq!(outer.height, 3);
-        assert_eq!((px, py, preview.width, preview.height), (3, 1, 6, 3));
-        assert_eq!(head.x, px + preview.width + 1);
+        assert_eq!((px, py, preview.width), (3, 1, 6));
+        assert_eq!(head.x, px as u16 + preview.width + 1);
         assert_eq!(head.y, py as u16);
         assert_eq!(head.width, actions.width());
         assert_eq!(
@@ -658,8 +689,7 @@ mod tests {
             }
         );
         assert_eq!(open.x + open.width + 1, outer.x + outer.width);
-        assert_eq!(card.action_at(px, open.y), None);
-        assert_eq!(card.action_at(open.x, open.y), Some(1));
+        assert!(!open.contains(px as u16, open.y));
         assert_eq!(card.navigate(None, false), Some(1));
         assert_eq!(card.navigate(Some(1), true), None);
     }
@@ -668,7 +698,7 @@ mod tests {
     fn clipping_keeps_fitting_box_and_only_admits_complete_buttons() {
         let actions = Actions::new(DOWNLOAD, Some(OPEN));
         let top = card(actions, (2, -2), FULL, true);
-        assert_eq!(top.preview().unwrap().0, (3, -2));
+        assert_eq!(top.preview(FULL).unwrap().origin, (3, -2));
         assert_eq!(top.outer().height, 1);
         assert!(top.text_row(0).is_none());
         assert!(top.action(0).is_none());
@@ -686,6 +716,80 @@ mod tests {
             ..Interaction::default()
         };
         assert!(!hover.revealed(right));
+    }
+
+    fn preview_image(width: u32, height: u32) -> Arc<Image> {
+        Arc::new(Image {
+            id: 1,
+            generation: 2,
+            width,
+            height,
+            format: bkpr_protocol::PixelFormat::Rgba,
+            pixels: vec![255; (width * height * 4) as usize],
+            source: None,
+        })
+    }
+
+    #[test]
+    fn a_scrolled_preview_uses_viewport_local_coordinates_without_rescaling() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let viewport = Rect {
+            x: 5,
+            y: 4,
+            width: 24,
+            height: 6,
+        };
+        let mut frame = crate::graphics_frame(viewport.size(Size {
+            cell_height: 20,
+            ..SIZE
+        }));
+        let image = preview_image(160, 90);
+        for row in [4, 3, 2] {
+            card(actions, (7, row), viewport, true)
+                .preview(viewport)
+                .unwrap()
+                .mount(&mut frame, &image);
+        }
+        // The third slot is partly visible but its fitted pixels are above it.
+        let [full, partial] = frame.placements.as_slice() else {
+            panic!("expected two visible preview placements");
+        };
+        assert_eq!(
+            (full.col, full.row, full.offset_x, full.offset_y),
+            (3, 0, 0, 7)
+        );
+        assert_eq!((full.width, full.height), (60, 33));
+        assert_eq!(partial, &bkpr_protocol::Placement { row: -1, ..*full });
+        assert_eq!((partial.source_width, partial.source_height), (160, 90));
+        assert_eq!(frame.images.len(), 1);
+        assert!(Arc::ptr_eq(&frame.images[0], &image));
+    }
+
+    #[test]
+    fn a_tall_preview_preserves_the_card_gap_and_aligns_to_the_cell_end() {
+        let actions = Actions::new(DOWNLOAD, Some(OPEN));
+        let mut frame = crate::graphics_frame(SIZE);
+        card(actions, (2, 1), FULL, true)
+            .preview(FULL)
+            .unwrap()
+            .mount(&mut frame, &preview_image(40, 80));
+        let p = &frame.placements[0];
+        assert_eq!((p.col, p.row, p.offset_x, p.offset_y), (4, 1, 9, 2));
+        assert_eq!((p.width, p.height), (31, 62));
+        assert_eq!((p.source_width, p.source_height), (40, 80));
+    }
+
+    #[test]
+    fn a_one_column_fitting_box_keeps_the_complete_image() {
+        let mut frame = crate::graphics_frame(Size { cols: 1, ..SIZE });
+        Preview {
+            origin: (0, 0),
+            width: 1,
+        }
+        .mount(&mut frame, &preview_image(6, 30));
+        let p = &frame.placements[0];
+        assert_eq!((p.width, p.height), (10, 50));
+        assert_eq!(p.offset_x + p.width, SIZE.cell_width);
     }
 
     #[test]
@@ -724,7 +828,7 @@ mod tests {
             let layout = Layout::new(dimensions, (2, 1), FULL, actions, true).unwrap();
             assert_eq!(layout.outer().width, width);
             assert_eq!(layout.outer().height, Dimensions::HEIGHT);
-            assert!(layout.preview().is_none());
+            assert!(layout.preview(FULL).is_none());
             let first = layout.action(0).unwrap();
             let second = layout.action(1).unwrap();
             assert_eq!(
@@ -799,7 +903,7 @@ mod tests {
         let header = layout.text_row(0).unwrap();
         let details = layout.text_row(1).unwrap();
         let disabled = layout.text_row(2).unwrap();
-        let (preview, _) = layout.preview().unwrap();
+        let preview = layout.preview(FULL).unwrap().origin;
         let fg = [100, 150, 200];
         let fill = ColorSource::Rgb([23, 38, 54]);
         let backdrop = ColorSource::Rgb([10, 20, 30]);
@@ -845,7 +949,7 @@ mod tests {
         assert_eq!(frame.rows[1].cells[1].text, "X");
 
         let hover = Interaction {
-            pointer: Some((preview.0, preview.1 as u16)),
+            pointer: Some((preview.0 as u16, preview.1 as u16)),
             ..Interaction::default()
         };
         assert!(hover.revealed(layout));
@@ -879,7 +983,7 @@ mod tests {
                 .iter()
                 .any(|cell| cell.text == "O" && cell.style.faint)
         );
-        assert!(layout.action_at(disabled.x, disabled.y).is_none());
+        assert!(layout.action(1).is_none());
         assert_eq!(layout.navigate(None, false), Some(0));
         assert_eq!(layout.navigate(Some(0), true), None);
         assert_eq!(frame.cursor, cursor);

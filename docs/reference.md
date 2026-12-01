@@ -1531,20 +1531,22 @@ corners of the same theme-colored surface; both modes use the same action target
   Download again and confirm replacement, or enter a different path. Saving
   never launches an application.
 * **Open** asks the client desktop to handle the verified file (`gio open` on
-  Linux, `/usr/bin/open` on macOS). A verified, non-executable local snapshot
-  can be opened in place. For SSH, the client verifies and caches the file under
-  `$XDG_CACHE_HOME/bkpr/attachments` (default: `~/.cache/bkpr/attachments`).
-  The cache is private, limited to 32 files and 2 GiB. Recently opened files
-  are protected for at least five minutes; older files may be removed under
-  pressure. Use Download if the viewer needs a lasting pathname. A successful
-  Open reports **dispatch**, not that a viewer displayed the file.
+  Linux, `/usr/bin/open` on macOS). For local sessions, Bkpr can open a private,
+  read-only, non-executable snapshot in place if its extension matches the
+  displayed name. Otherwise it prepares a verified copy in the client cache,
+  as it does for SSH. The cache lives under `$XDG_CACHE_HOME/bkpr/attachments`
+  (default `~/.cache/bkpr/attachments`) and holds up to 32 files and 2 GiB.
+  Each verified preparation protects that copy from eviction for five minutes.
+  Use Download for a lasting pathname. Open reports **dispatch**, not that a
+  viewer displayed the file. If the launcher starts but does not confirm within
+  30 seconds, Bkpr reports that the file may already have opened; it does not retry.
 
 Open uses the desktop's registered application, including for unfamiliar and
-extensionless files. Bkpr does not run the attachment as a command or determine
-its Open eligibility from its name, MIME type or contents. Python files are
-handed to the desktop text editor as non-executable `.txt` copies, not to an
-interpreter. Download retains the original name and bytes. If the desktop has
-no handler, Open reports the failure and Download remains available.
+extensionless files. Bkpr never runs the attachment as a command. A Python
+filename suffix or declared Python MIME type routes the file to the desktop
+text editor through a non-executable `.txt` copy; Bkpr does not inspect the
+contents to recognize Python. Download retains the original name and bytes.
+If the desktop has no handler, Open reports the failure and Download remains available.
 
 In a writable channel, type `/role coordinator @`, select an agent from the
 workspace candidate picker, then press Enter again to grant or replace

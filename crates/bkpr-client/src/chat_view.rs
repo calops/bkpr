@@ -2,7 +2,7 @@ use super::super::roles_ui;
 use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, Draft, Picker, Roster, Send, chat_images};
 use bkpr_protocol::{
-    ColorSource, Cursor, CursorShape, Frame, SelectionSpan, Size, Style, channels::*,
+    ColorSource, Cursor, CursorShape, Frame, ImageKey, SelectionSpan, Size, Style, channels::*,
 };
 use bkpr_tui_framework::{
     Rect, Role, Theme, UiSurface,
@@ -304,6 +304,7 @@ pub(super) struct Paint {
     hits: Vec<(Rect, Hit)>,
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
+    controls_key: Option<ControlsPaintKey>,
     painted_buttons: [Option<(ButtonState, bool)>; BUTTON_SLOTS],
     picker_menu: Option<DropdownLayout>,
     picker_popup: UiSurface,
@@ -345,6 +346,14 @@ struct PaintKey {
     graphics: bool,
     focused: bool,
     backgrounds: [ColorSource; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ControlsPaintKey {
+    pointer: Option<(u16, u16)>,
+    press: Option<(Rect, Hit)>,
+    picker: Option<Picker>,
+    sources: [Option<ImageKey>; 8],
 }
 
 #[derive(Clone, Copy)]
@@ -409,6 +418,7 @@ impl Default for Paint {
             hits: Vec::new(),
             button_pointer: None,
             button_press: None,
+            controls_key: None,
             painted_buttons: [None; BUTTON_SLOTS],
             picker_menu: None,
             picker_popup: UiSurface::new(initial),
@@ -454,6 +464,7 @@ impl Paint {
     pub(super) fn invalidate_hits(&mut self) {
         self.hits.clear();
         self.cards.clear();
+        self.controls_key = None;
         self.button_press = None;
         self.button_pointer = None;
         self.rendered.clear();
@@ -560,6 +571,12 @@ impl Paint {
         Some((anchor, boundary))
     }
 
+    fn invalidate_control_faces(&mut self) {
+        self.controls_key = None;
+        self.painted_buttons.fill(None);
+        self.picker_face = None;
+    }
+
     fn begin(&mut self, key: PaintKey, theme: &Theme) {
         std::mem::swap(&mut self.rows, &mut self.previous_rows);
         self.rows.clear();
@@ -578,9 +595,8 @@ impl Paint {
         self.ranges.clear();
         self.rendered.clear();
         self.hits.clear();
-        self.painted_buttons.fill(None);
+        self.invalidate_control_faces();
         self.picker_menu = None;
-        self.picker_face = None;
         self.picker_feedback = None;
         self.row_highlights = [None; 2];
         self.inlays.clear();
@@ -836,6 +852,7 @@ impl Chat {
             return;
         }
         paint.inlay_mask = Some(mask);
+        paint.invalidate_control_faces();
         let parent = paint.key.expect("painted chat").backgrounds[2];
         let mut border_rows = Vec::new();
         let mut plain = [Rect::default(); 4];
@@ -972,15 +989,27 @@ impl Chat {
         self.update_button_pointer(None);
     }
 
-    pub(in crate::app) fn paint_buttons(
+    fn paint_control_faces(
         &mut self,
         effects: &mut Frame,
         theme: &Theme,
         graphics: &crate::chrome_graphics::ChromeGraphics,
     ) {
         use crate::chrome_graphics::FormControlFace;
-        let mut place = graphics.form_control_painter();
         let paint = &mut self.paint;
+        let key = ControlsPaintKey {
+            pointer: paint.button_pointer,
+            press: paint.button_press,
+            picker: self.picker.map(|(picker, _)| picker),
+            sources: graphics.chat_control_sources(),
+        };
+        // This layer owns its whole placement budget. A full cells/layout
+        // paint invalidates it; otherwise replaying the same inputs is a no-op.
+        if paint.controls_key == Some(key) && effects.size == paint.surface.frame.size {
+            return;
+        }
+        paint.controls_key = Some(key);
+        let mut place = graphics.form_control_painter();
         effects.size = paint.surface.frame.size;
         effects.images.clear();
         effects.placements.clear();
@@ -1044,6 +1073,17 @@ impl Chat {
                 paint.picker_face = Some((state, graphical));
             }
         }
+    }
+
+    /// Finish the painted chat using its dedicated, retained effects frame.
+    pub(in crate::app) fn paint_buttons(
+        &mut self,
+        effects: &mut Frame,
+        theme: &Theme,
+        graphics: &crate::chrome_graphics::ChromeGraphics,
+    ) {
+        self.paint_control_faces(effects, theme, graphics);
+        let paint = &mut self.paint;
         if let Some(layout) = paint.picker_menu
             && let Some((picker, cursor)) = self.picker
         {
@@ -1366,11 +1406,20 @@ impl Chat {
         let old_history = self.paint.history;
         self.paint.begin(key, theme);
         self.paint.upload_progress = progress;
-        self.paint_contents(screen, key, theme, composer_text);
-        self.mount_picker(theme, backgrounds[0]);
-        if self.paint.cards.discard_hidden_focus() {
-            self.paint.key = None;
+        let composer_text = self.paint_contents(screen, key, theme, composer_text);
+        self.paint.cards.discard_hidden_focus();
+        if let Some(text) = composer_text {
+            let draft = self
+                .active
+                .as_ref()
+                .and_then(|active| self.drafts.get(&active.id));
+            let paint = &mut self.paint;
+            let mut composer = paint.composer.expect("painted composer");
+            composer.focused &= paint.cards.focus.is_none();
+            paint.composer = Some(composer);
+            paint_composer(paint, theme, backgrounds[1], composer, draft, &text);
         }
+        self.mount_picker(theme, backgrounds[0]);
         if geometry_changed
             || self.paint.history != old_history
             || self.paint.rows != self.paint.previous_rows
@@ -1445,7 +1494,7 @@ impl Chat {
         key: PaintKey,
         theme: &Theme,
         composer_text: Option<ComposerText>,
-    ) {
+    ) -> Option<ComposerText> {
         let PaintKey {
             outer,
             size,
@@ -1476,7 +1525,7 @@ impl Chat {
             active.history.visible_through = 0;
         }
         if outer.width == 0 || outer.height == 0 {
-            return;
+            return None;
         }
         let full = Rect {
             x: 0,
@@ -1502,7 +1551,7 @@ impl Chat {
                 active,
                 offset,
             );
-            return;
+            return None;
         }
         let split = (!list_only && size.cols >= LIST_MIN_WIDTH)
             .then(|| {
@@ -1685,7 +1734,7 @@ impl Chat {
             );
         }
         if list_only {
-            return;
+            return None;
         }
         let left = thread_column.x;
         let columns = thread_column.width;
@@ -1742,7 +1791,7 @@ impl Chat {
                     let trigger = row(thread.x + (thread.width - width) / 2, y + 1, width);
                     paint.target(trigger, Hit::Assign);
                 }
-                return;
+                return None;
             }
             let (label, role) = if let Some(error) = &self.catalog_error {
                 (error.as_str(), Role::Error)
@@ -1759,7 +1808,7 @@ impl Chat {
                 false,
                 list_background,
             );
-            return;
+            return None;
         };
         let draft = self.drafts.get(&active.id);
         let completion_roster = draft.map(|draft| {
@@ -2104,9 +2153,7 @@ impl Chat {
                 },
                 rows: composer_rows,
                 max_rows: max_composer_rows,
-                focused: focused
-                    && !self.sends.contains_key(&active.id)
-                    && paint.cards.focus.is_none(),
+                focused: focused && !self.sends.contains_key(&active.id),
                 stable_thread: !draft_affects_thread(draft),
             };
             paint.composer = Some(composer);
@@ -2171,14 +2218,9 @@ impl Chat {
                     );
                 }
             }
-            paint_composer(
-                paint,
-                theme,
-                composer_background,
-                composer,
-                draft,
-                &composer_text,
-            );
+            Some(composer_text)
+        } else {
+            None
         }
     }
 }
@@ -2916,6 +2958,216 @@ mod tests {
         })
     }
 
+    struct AttachmentPaint {
+        size: Size,
+        host: bkpr_tui_framework::ColorProbe,
+        theme: Theme,
+        backgrounds: [ColorSource; 3],
+        graphics: crate::chrome_graphics::ChromeGraphics,
+        inlays: Frame,
+        effects: Frame,
+    }
+
+    impl AttachmentPaint {
+        fn new(size: Size) -> Self {
+            let mut host = bkpr_tui_framework::ColorProbe::default();
+            let query = host.graphics.begin();
+            let query = std::str::from_utf8(&query).unwrap();
+            let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+            host.feed(format!("graphics;Gi={id};OK").as_bytes());
+            host.feed(b"10;rgb:ffff/ffff/ffff");
+            host.feed(b"11;rgb:2222/2222/2222");
+            host.feed(b"4;6;rgb:0000/ffff/ffff");
+            host.truecolor = true;
+            let mut theme = Theme::default();
+            crate::appearance::update_theme(&mut theme, &host);
+            Self {
+                size,
+                backgrounds: crate::appearance::chat_backgrounds(&host)
+                    .unwrap()
+                    .map(ColorSource::Rgb),
+                host,
+                theme,
+                graphics: crate::chrome_graphics::ChromeGraphics::new(None).unwrap(),
+                inlays: graphics_frame(size),
+                effects: graphics_frame(size),
+            }
+        }
+
+        fn load_materials(&mut self) {
+            self.graphics.prepare(&self.host, self.size, &[]);
+            let mut fd = libc::pollfd {
+                fd: self.graphics.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Fixture readiness deadline, not a latency expectation.
+            unsafe { libc::poll(&mut fd, 1, 5000) };
+            assert!(self.graphics.drain().unwrap(), "no material publication");
+        }
+
+        fn paint(&mut self, chat: &mut Chat) {
+            let rect = Rect {
+                width: self.size.cols,
+                height: self.size.rows,
+                ..Rect::default()
+            };
+            chat.paint(
+                rect,
+                self.size,
+                &self.theme,
+                false,
+                self.host.graphics.supported(),
+                true,
+                self.backgrounds,
+            );
+            self.inlays.images.clear();
+            self.inlays.placements.clear();
+            let ready = self.graphics.decorate_chat_panes(
+                &mut self.inlays,
+                rect,
+                chat.inlays(),
+                1,
+                chat.history_selection_spans(),
+                chat.row_highlights(),
+            );
+            chat.set_graphical_inlays(ready, &self.theme);
+            chat.paint_buttons(&mut self.effects, &self.theme, &self.graphics);
+        }
+    }
+
+    fn thread_with_posts(entries: VecDeque<Entry>) -> Chat {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, entries.back().unwrap().sequence());
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history.entries = entries;
+        history.loaded = true;
+        chat
+    }
+
+    fn type_x() -> bkpr_protocol::KeyEvent {
+        let mut event = key("KeyX");
+        event.text = "x".into();
+        event
+    }
+
+    #[test]
+    fn scrolling_a_focused_card_out_of_view_finishes_the_frame_and_returns_the_caret() {
+        let target = CardKey {
+            sequence: 1,
+            slot: 0,
+        };
+        let mut entries = VecDeque::from([attachment_post(1, &["first.pdf"])]);
+        entries.extend((2..40).map(|sequence| attachment_post(sequence, &[])));
+        entries.push_back(attachment_post(40, &["last.pdf"]));
+        let mut chat = thread_with_posts(entries);
+        chat.active.as_mut().unwrap().history.anchor = Some(Anchor {
+            sequence: 1,
+            line: 0,
+        });
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.paint(&mut chat);
+        chat.focus_card(target);
+        renderer.paint(&mut chat);
+        assert!(chat.paint.has_hit(Hit::FileAction(target, 0)));
+        assert!(!chat.surface().frame.cursor.visible);
+
+        chat.scroll(isize::MAX);
+        chat.redraw();
+        renderer.paint(&mut chat);
+        assert!(!chat.paint.has_hit(Hit::File(target)));
+        assert!(!chat.paint.has_hit(Hit::FileAction(target, 0)));
+        assert!(!chat.file_focused());
+        assert!(!chat.paint.cards.visible.is_empty());
+        let cursor = &chat.surface().frame.cursor;
+        assert!(cursor.visible);
+        let (x, y) = (cursor.x, cursor.y);
+
+        chat.key(&type_x(), false);
+        renderer.paint(&mut chat);
+        let cells = &chat.surface().frame.rows[usize::from(y)].cells;
+        assert_eq!(cells[usize::from(x)].text, "x");
+        assert_eq!(chat.surface().frame.cursor.x, x + 1);
+    }
+
+    #[test]
+    fn retained_card_cells_and_placements_follow_material_readiness() {
+        let target = CardKey {
+            sequence: 1,
+            slot: 0,
+        };
+        let mut chat = thread_with_posts(VecDeque::from([attachment_post(1, &["a-file.pdf"])]));
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.paint(&mut chat);
+        let card = chat
+            .paint
+            .hits
+            .iter()
+            .find_map(|&(rect, hit)| (hit == Hit::File(target)).then_some(rect))
+            .unwrap();
+        chat.update_button_pointer(Some((card.x, card.y)));
+        renderer.paint(&mut chat);
+        let action = Hit::FileAction(target, 0);
+        assert!(chat.paint.has_hit(action));
+        let card_cells = |chat: &Chat| {
+            let rows = &chat.surface().frame.rows;
+            let start = usize::from(card.x);
+            let end = start + usize::from(card.width);
+            rows[usize::from(card.y)..usize::from(card.y + card.height)]
+                .iter()
+                .map(|r| r.cells[start..end].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let plain_card = card_cells(&chat);
+        assert!(renderer.effects.placements.is_empty());
+
+        renderer.load_materials();
+        renderer.paint(&mut chat);
+        let rich_card = card_cells(&chat);
+        let rich_effects = renderer.effects.clone();
+        assert!(rich_effects.placements.iter().any(|p| {
+            u16::try_from(p.col)
+                .ok()
+                .zip(u16::try_from(p.row).ok())
+                .is_some_and(|(x, y)| card.contains(x, y))
+        }));
+        assert_ne!(rich_card, plain_card);
+        assert!(chat.paint.has_hit(action));
+
+        chat.key(&type_x(), false);
+        renderer.paint(&mut chat);
+        assert_eq!(card_cells(&chat), rich_card);
+        assert_eq!(renderer.effects, rich_effects);
+        chat.redraw();
+        renderer.paint(&mut chat);
+        assert_eq!(card_cells(&chat), rich_card);
+        assert_eq!(renderer.effects, rich_effects);
+
+        let button = chat
+            .paint
+            .hits
+            .iter()
+            .find_map(|&(rect, hit)| (hit == action).then_some(rect))
+            .unwrap();
+        chat.update_button_pointer(Some((button.x, button.y)));
+        renderer.paint(&mut chat);
+        let hovered = renderer.effects.placements.clone();
+        assert_ne!(hovered, rich_effects.placements);
+        assert!(chat.press_button());
+        renderer.paint(&mut chat);
+        assert_ne!(renderer.effects.placements, hovered);
+        chat.cancel_button_press();
+        chat.update_button_pointer(Some((card.x, card.y)));
+        renderer.paint(&mut chat);
+        assert_eq!(renderer.effects, rich_effects);
+
+        renderer.graphics.set_enabled(false);
+        renderer.paint(&mut chat);
+        assert_eq!(card_cells(&chat), plain_card);
+        assert!(renderer.effects.placements.is_empty());
+        assert!(chat.paint.has_hit(action));
+    }
+
     #[test]
     fn posted_file_grid_keeps_message_rows_and_focus_through_resize_and_clip() {
         let mut entries = VecDeque::from([
@@ -3063,9 +3315,8 @@ mod tests {
             app.complete_chat(
                 &key,
                 Ok(Completion::File(file.id, Receipt::DownloadedPath(path))),
-                true,
             );
-            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")), true);
+            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")));
 
             paint_thread(&mut app.chat, size, &theme);
             assert_eq!(app.chat.paint.history, history);
@@ -3109,9 +3360,8 @@ mod tests {
                 Err(crate::transport::mark_outcome_unknown(anyhow::anyhow!(
                     "lost read-position receipt"
                 ))),
-                true,
             );
-            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")), true);
+            app.complete_chat(&key, Err(anyhow::anyhow!("duplicate completion")));
             paint_test_toasts(&mut app, size());
             let toasts = app.toasts.lock().unwrap();
             assert_eq!(toasts.cards().count(), 1);
@@ -3307,7 +3557,7 @@ mod tests {
         assert_eq!(post.text, caption);
         assert_eq!(post.attachments, ids);
         let lost = crate::transport::mark_outcome_unknown(anyhow::anyhow!("post receipt lost"));
-        assert!(chat.complete(&send, Err(lost), true).is_some());
+        assert!(chat.complete(&send, Err(lost)).is_some());
         assert!(chat.has_unknown_send());
         assert!(matches!(chat.key(&key("Enter"), false), Effect::None));
         assert_eq!(chat.current_draft().unwrap().input.value, caption);
@@ -3352,7 +3602,6 @@ mod tests {
                     wake_count: 0,
                     attention: false,
                 })),
-                true,
             )
             .is_none()
         );
@@ -3410,7 +3659,6 @@ mod tests {
                 participants,
                 next_after,
             })),
-            true,
         );
         chat.redraw();
     }
@@ -3460,11 +3708,7 @@ mod tests {
         );
         finish_roster(&mut chat, &member_key, vec![member], None);
         let failed = roster_job(&mut chat, None, Some(&cursor));
-        chat.complete(
-            &failed,
-            Err(anyhow::anyhow!("temporary roster error")),
-            true,
-        );
+        chat.complete(&failed, Err(anyhow::anyhow!("temporary roster error")));
         chat.redraw();
         paint_thread(&mut chat, wide, &theme);
         assert!(
@@ -4034,7 +4278,6 @@ mod tests {
                         entries,
                         older: false
                     }),
-                    true,
                 )
                 .is_none()
         );

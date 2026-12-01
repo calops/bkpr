@@ -920,6 +920,7 @@ impl Coordinator {
         session.notifications_attempted = false;
         let mut app = session.app.take();
         if let Some(app) = &mut app {
+            app.chat.cancel_file_action();
             app.backgrounded = true;
             app.cancel_composer_paste(None);
         }
@@ -1294,6 +1295,7 @@ impl Coordinator {
         self.remember_origins();
         if let Some(app) = self.sessions[old].app.as_mut() {
             app.backgrounded = true;
+            app.chat.hide_previews();
             app.role_activity(Some(false), false);
             let host_focused = app.host_focused;
             app.host_focused = false;
@@ -2453,6 +2455,13 @@ impl Coordinator {
 
     pub fn finish(mut self) -> Result<()> {
         self.channel_activation = None;
+        for app in self
+            .sessions
+            .iter_mut()
+            .filter_map(|session| session.app.as_mut())
+        {
+            app.chat.cancel_file_action();
+        }
         let replacement = self.jobs.scope()?;
         let jobs = std::mem::replace(&mut self.jobs, replacement);
         let mut stop_result = self.stop_error.take().map_or(Ok(()), Err);

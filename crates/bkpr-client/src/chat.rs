@@ -333,7 +333,7 @@ pub(super) enum Job {
 pub(super) enum Completion {
     Response(ChannelResponse),
     Role(RoleResponse),
-    Image(chat_images::Loaded),
+    Image(Option<chat_images::Loaded>),
     File(AttachmentId, attachment_desktop::Receipt),
     /// Result of validating an explicitly entered local path.
     DraftFile(super::composer_files::DraftFile),
@@ -528,6 +528,21 @@ impl Chat {
         )
     }
 
+    /// Cancel any posted-file operation for this attachment before draining its worker.
+    pub(super) fn cancel_file_action(&mut self) {
+        self.file_guard.take();
+    }
+
+    /// Whether this receipt belongs to a posted-file action rather than a channel write.
+    pub(super) fn is_file_action(&self, key: &str) -> bool {
+        matches!(self.pending.get(key), Some(JobKind::File { .. }))
+    }
+
+    /// Whether a posted card, rather than the composer, owns chat keyboard input.
+    pub(super) fn card_focused(&self) -> bool {
+        self.file_focused()
+    }
+
     pub(super) fn workspace(&self) -> Option<&str> {
         self.workspace.as_deref()
     }
@@ -594,12 +609,19 @@ impl Chat {
         self.editor = None;
         self.path_prompt = None;
         self.file_cursor = None;
-        self.images_wanted.clear();
-        self.file_guard.take();
+        self.hide_previews();
+        self.cancel_file_action();
         self.mark = None;
         self.hover_channel(None);
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// End the current preview visit without discarding immutable cached results.
+    pub(super) fn hide_previews(&mut self) {
+        self.images.start_frame();
+        self.images_wanted.clear();
+        self.redraw();
     }
 
     pub(super) fn jump(
@@ -627,7 +649,7 @@ impl Chat {
             };
             active.members = Roster::default();
             active.invite_choices = None;
-            self.file_guard.take();
+            self.cancel_file_action();
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
         }
@@ -830,7 +852,7 @@ impl Chat {
             self.select(id);
         } else {
             self.active = None;
-            self.file_guard.take();
+            self.cancel_file_action();
             self.members_scroll = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
@@ -880,8 +902,8 @@ impl Chat {
         self.editor = None;
         self.path_prompt = None;
         self.file_cursor = None;
-        self.images_wanted.clear();
-        self.file_guard.take();
+        self.hide_previews();
+        self.cancel_file_action();
         self.mark = None;
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
@@ -2052,18 +2074,35 @@ impl Chat {
                 }
             }
             (B::Left, A::Press, Some(Hit::Latest)) => self.live_tail(),
-            (B::Right, A::Press, Some(Hit::History(Some(index)))) if writable => {
-                if let Some(active) = &self.active
-                    && !self.sends.contains_key(&active.id)
-                    && let Some(entry) = active.history.entries.get(index)
-                {
-                    self.drafts.entry(active.id.clone()).or_default().reply_to =
-                        Some(entry.message.message.id.clone());
-                }
+            (B::Right, A::Press, Some(hit)) if writable => {
+                self.reply_to_hit(hit);
             }
             _ => {}
         }
         Effect::None
+    }
+
+    fn reply_to_hit(&mut self, hit: Hit) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        if self.sends.contains_key(&active.id) {
+            return;
+        }
+        let entry = match hit {
+            Hit::History(Some(index)) => active.history.entries.get(index),
+            Hit::File(key) | Hit::FileAction(key, _) => active
+                .history
+                .entries
+                .iter()
+                .find(|entry| entry.sequence() == key.sequence),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            self.drafts.entry(active.id.clone()).or_default().reply_to =
+                Some(entry.message.message.id.clone());
+            self.redraw();
+        }
     }
 
     pub(super) fn next_job(&mut self, read_only: bool) -> Option<(JobKind, Job)> {
@@ -2234,18 +2273,14 @@ impl Chat {
             .any(|send| matches!(send, Send::Unknown(_) | Send::Pending { retry: true, .. }))
     }
 
-    pub(super) fn complete(
-        &mut self,
-        key: &str,
-        result: Result<Completion>,
-        admitted: bool,
-    ) -> Option<Feedback> {
+    pub(super) fn complete(&mut self, key: &str, result: Result<Completion>) -> Option<Feedback> {
         let kind = self.pending.remove(key)?;
         if let JobKind::File { epoch } = kind {
-            if self.epoch != epoch {
+            if self.epoch == epoch {
+                self.cancel_file_action();
+            } else if !result.as_ref().is_err_and(transport::outcome_unknown) {
                 return None;
             }
-            self.file_guard.take();
             return Some(match result {
                 Ok(Completion::File(id, receipt)) => Feedback::Toast(match receipt {
                     attachment_desktop::Receipt::OpenDispatched => {
@@ -2342,10 +2377,6 @@ impl Chat {
                 channel,
                 attachment,
             } => {
-                if !admitted {
-                    self.images.cancel(&channel, &attachment);
-                    return None;
-                }
                 let image = result.and_then(|result| match result {
                     Completion::Image(image) => Ok(image),
                     _ => bail!("invalid channel image response"),
@@ -2775,7 +2806,7 @@ fn error_text(error: &anyhow::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn channel(id: &str) -> ChannelSummary {
@@ -2863,7 +2894,6 @@ mod tests {
                 Err(transport::mark_outcome_unknown(anyhow::anyhow!(
                     "post receipt lost"
                 ))),
-                true,
             );
             chat.reset_catalog();
             assert_eq!(chat.drafts[&coordinator_id].files.len(), 1);
@@ -3004,7 +3034,7 @@ mod tests {
                 attachment_desktop::Receipt::DestinationExists(existing.clone()),
             );
             assert!(matches!(
-                chat.complete(&key, Ok(collision), true),
+                chat.complete(&key, Ok(collision)),
                 Some(Feedback::Toast(message)) if message.starts_with("Destination exists.")
             ));
             chat.choose_download_path(channel.clone(), file.clone());
@@ -3066,7 +3096,7 @@ mod tests {
         };
         let current = chat.track(kind);
         assert!(
-            chat.complete(&old, Err(anyhow::anyhow!("cancelled")), true)
+            chat.complete(&old, Err(anyhow::anyhow!("cancelled")))
                 .is_none()
         );
         assert!(!cancel.is_cancelled());
@@ -3076,9 +3106,62 @@ mod tests {
         ));
         let receipt = Completion::File(file.id, attachment_desktop::Receipt::OpenDispatched);
         assert!(matches!(
-            chat.complete(&current, Ok(receipt), true),
+            chat.complete(&current, Ok(receipt)),
             Some(Feedback::Toast(message)) if message == "Sent to the client desktop handler"
         ));
+    }
+
+    #[test]
+    fn shutdown_cancels_a_queued_open_but_keeps_an_unknown_dispatch_receipt() {
+        use super::super::{Background, finish_chat_write, jobs};
+
+        let (mut chat, channel, file) = download_fixture();
+        let Effect::Submit(kind, queued) = chat.file_job(
+            channel.clone(),
+            file.clone(),
+            attachment_desktop::Action::Open,
+        ) else {
+            panic!("expected an Open action");
+        };
+        let key = chat.track(kind);
+        chat.cancel_file_action();
+        let endpoint = transport::Endpoint::unmanaged(std::path::Path::new("/unused-file-test"));
+        let Err(error) = queued.run(&endpoint, || {}) else {
+            panic!("cancelled Open must not dispatch");
+        };
+        assert_eq!(error.to_string(), "Attachment action cancelled");
+        assert!(
+            finish_chat_write(
+                &mut chat,
+                jobs::Completion {
+                    key,
+                    result: Ok(Background::Chat(Box::new(Err(error)))),
+                },
+            )
+            .is_ok()
+        );
+
+        let Effect::Submit(kind, _) =
+            chat.file_job(channel, file, attachment_desktop::Action::Open)
+        else {
+            panic!("expected an independent Open action");
+        };
+        let key = chat.track(kind);
+        chat.cancel_file_action();
+        let error = transport::mark_outcome_unknown(anyhow::anyhow!("cancelled after spawn"));
+        let reported = finish_chat_write(
+            &mut chat,
+            jobs::Completion {
+                key,
+                result: Ok(Background::Chat(Box::new(Err(error)))),
+            },
+        )
+        .unwrap_err();
+        assert!(transport::outcome_unknown(&reported));
+        assert_eq!(
+            reported.to_string(),
+            "Attachment action outcome unknown. Check the client before trying again."
+        );
     }
 
     #[test]
@@ -3136,7 +3219,7 @@ mod tests {
         let key = chat.track(kind);
         let error = transport::mark_outcome_unknown(anyhow::anyhow!("receipt lost"));
         assert!(matches!(
-            chat.complete(&key, Err(error), true),
+            chat.complete(&key, Err(error)),
             Some(Feedback::Failure { error, unknown_summary: Some(summary), .. })
                 if transport::outcome_unknown(&error)
                     && summary.contains("outcome unknown")
@@ -3165,7 +3248,6 @@ mod tests {
             let result = chat.complete(
                 &key,
                 Ok(Completion::Role(RoleResponse::Updated { grant: None })),
-                true,
             );
             if channel_visible {
                 assert!(matches!(
@@ -3199,6 +3281,217 @@ mod tests {
         }
     }
 
+    pub(in crate::app) fn posted_file(chat: &mut Chat) -> MessageId {
+        let file = AttachmentDescriptor {
+            id: AttachmentId("posted-file".into()),
+            media_type: AttachmentMediaType::Png,
+            alt_text: Some("example".into()),
+            byte_len: 64,
+            file: None,
+        };
+        let mut message = posted(42);
+        let id = message.id.clone();
+        message.attachments.push(file.id.clone());
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history.entries.push_back(view::Entry::new(ChannelMessage {
+            message,
+            text: "original message".into(),
+            attachments: vec![file],
+            current_delegation: None,
+        }));
+        id
+    }
+
+    pub(in crate::app) fn card_point(
+        chat: &Chat,
+        area: bkpr_tui_framework::Rect,
+        action: Option<usize>,
+    ) -> (u16, u16) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                match (action, chat.paint.hit(x, y)) {
+                    (None, Some(Hit::File(_))) => return (area.x + x, area.y + y),
+                    (Some(index), Some(Hit::FileAction(_, hit))) if index == hit => {
+                        return (area.x + x, area.y + y);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("posted card target was not painted");
+    }
+
+    #[test]
+    fn right_click_on_card_body_or_button_replies_to_the_original_message_without_dispatch() {
+        use bkpr_protocol::{ColorSource, MouseAction, MouseButton};
+        use bkpr_tui_framework::{Rect, Theme};
+        use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
+
+        let size = super::super::tests::size();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        for read_only in [false, true] {
+            for action in [None, Some(0), Some(1)] {
+                let (mut chat, _) = open_chat();
+                let original = posted_file(&mut chat);
+                let paint = |chat: &mut Chat| {
+                    chat.paint(
+                        area,
+                        size,
+                        &Theme::default(),
+                        read_only,
+                        false,
+                        true,
+                        [ColorSource::Default; 3],
+                    );
+                };
+                paint(&mut chat);
+                if action.is_some() {
+                    let body = card_point(&chat, area, None);
+                    chat.update_button_pointer(Some(body));
+                    paint(&mut chat);
+                }
+                let (x, y) = card_point(&chat, area, action);
+                // A history result can shift row indices before the next paint.
+                chat.active
+                    .as_mut()
+                    .unwrap()
+                    .history
+                    .entries
+                    .push_front(view::Entry::new(ChannelMessage {
+                        message: posted(41),
+                        text: "different message".into(),
+                        attachments: Vec::new(),
+                        current_delegation: None,
+                    }));
+                let mouse = MouseEvent {
+                    x,
+                    y,
+                    mouse_buttons: MouseButtons::RIGHT,
+                    modifiers: Modifiers::empty(),
+                };
+                assert!(matches!(
+                    chat.mouse(mouse, MouseButton::Right, MouseAction::Press, read_only),
+                    Effect::None
+                ));
+                assert!(!chat.editor_open());
+                assert!(!chat.card_focused());
+                chat.paste("reply", false);
+                let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
+                    chat.send(false)
+                else {
+                    panic!("expected a channel post");
+                };
+                assert_eq!(post.reply_to, (!read_only).then_some(original));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_failure_retries_on_reentry_even_if_the_old_attempt_is_still_pending() {
+        let (mut chat, channel) = open_chat();
+        let attachment = AttachmentId("preview".into());
+        let mut message = posted(12);
+        message.attachments.push(attachment.clone());
+        let (kind, Job::Request(ChannelRequest::History { .. })) = chat.next_job(true).unwrap()
+        else {
+            panic!("expected initial history");
+        };
+        let key = chat.track(kind);
+        assert!(
+            chat.complete(
+                &key,
+                Ok(Completion::History {
+                    entries: vec![view::Entry::new(ChannelMessage {
+                        message,
+                        text: "Preview".into(),
+                        attachments: vec![AttachmentDescriptor {
+                            id: attachment.clone(),
+                            media_type: AttachmentMediaType::Png,
+                            alt_text: None,
+                            byte_len: 113,
+                            file: None,
+                        }],
+                        current_delegation: None,
+                    })],
+                    older: false,
+                }),
+            )
+            .is_none()
+        );
+        let size = bkpr_protocol::Size {
+            cols: 40,
+            rows: 18,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let theme = bkpr_tui_framework::Theme::default();
+        let paint = |chat: &mut Chat| {
+            chat.paint(
+                bkpr_tui_framework::Rect {
+                    width: size.cols,
+                    height: size.rows,
+                    ..Default::default()
+                },
+                size,
+                &theme,
+                true,
+                true,
+                true,
+                [bkpr_protocol::ColorSource::Default; 3],
+            );
+        };
+        let request = |chat: &mut Chat| {
+            let (kind, Job::Image(owner, image)) = chat.next_job(true).unwrap() else {
+                panic!("expected a preview job");
+            };
+            assert_eq!(owner, channel);
+            assert_eq!(image, attachment);
+            chat.track(kind)
+        };
+        let reenter = |chat: &mut Chat| {
+            chat.set_channel_chooser(true);
+            paint(chat);
+            assert!(chat.next_job(true).is_none());
+            chat.set_channel_chooser(false);
+            paint(chat);
+        };
+
+        paint(&mut chat);
+        let first = request(&mut chat);
+        reenter(&mut chat);
+        assert!(chat.next_job(true).is_none());
+        assert!(
+            chat.complete(&first, Err(anyhow::anyhow!("preview workers busy")))
+                .is_none()
+        );
+        let retry = request(&mut chat);
+        assert!(
+            chat.complete(&retry, Err(anyhow::anyhow!("job not admitted")))
+                .is_none()
+        );
+
+        let point = (0..size.rows)
+            .flat_map(|y| (0..size.cols).map(move |x| (x, y)))
+            .find(|&(x, y)| matches!(chat.paint.hit(x, y), Some(Hit::File(_))))
+            .expect("visible attachment");
+        for pointer in [Some(point), None, Some(point)] {
+            chat.update_button_pointer(pointer);
+            paint(&mut chat);
+            assert!(chat.next_job(true).is_none());
+        }
+
+        reenter(&mut chat);
+        let retry = request(&mut chat);
+        assert!(chat.complete(&retry, Ok(Completion::Image(None))).is_none());
+        reenter(&mut chat);
+        assert!(chat.next_job(true).is_none());
+    }
+
     #[test]
     fn a_rejected_retry_does_not_unlock_an_unknown_original_post() {
         let (mut chat, id) = open_chat();
@@ -3211,7 +3504,7 @@ mod tests {
         };
         let key = chat.track(kind);
         let error = transport::mark_outcome_unknown(anyhow::anyhow!("lost receipt"));
-        assert!(chat.complete(&key, Err(error), true).is_some());
+        assert!(chat.complete(&key, Err(error)).is_some());
 
         for error in ["not admitted", "binding changed"] {
             let Effect::Submit(kind, Job::Request(retry)) = chat.send(true) else {
@@ -3222,7 +3515,7 @@ mod tests {
             assert!(chat.is_shutdown_write(&key));
             assert!(chat.has_unknown_send());
             assert!(
-                chat.complete(&key, Err(anyhow::anyhow!("{error}")), true)
+                chat.complete(&key, Err(anyhow::anyhow!("{error}")))
                     .is_some()
             );
             assert!(matches!(chat.send(false), Effect::None));
@@ -3241,7 +3534,7 @@ mod tests {
             attention: false,
         };
         assert!(
-            chat.complete(&key, Ok(Completion::Response(response)), true)
+            chat.complete(&key, Ok(Completion::Response(response)))
                 .is_none()
         );
         assert!(!chat.has_unknown_send());
@@ -3265,7 +3558,7 @@ mod tests {
         let mut stale = channel("desk");
         stale.unread_attention = true;
         let receipt = Completion::Response(ChannelResponse::Channel { channel: stale });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.catalog[&id], latest);
         assert_eq!(chat.attention().count(), 0);
 
@@ -3284,7 +3577,7 @@ mod tests {
         let receipt = Completion::Response(ChannelResponse::Channel {
             channel: created.clone(),
         });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.summary().map(|entry| &entry.id), Some(&created.id));
         assert_eq!(chat.attention().count(), 0);
         assert!(chat.upsert(created.clone()));
@@ -3294,7 +3587,7 @@ mod tests {
         let receipt = Completion::Response(ChannelResponse::Channel {
             channel: channel("created"),
         });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.summary(), Some(&created));
     }
 
@@ -3322,7 +3615,7 @@ mod tests {
             entries: vec![entry],
             older: true,
         };
-        assert!(chat.complete(&key, Ok(page), true).is_none());
+        assert!(chat.complete(&key, Ok(page)).is_none());
         assert!(chat.next_job(false).is_none());
     }
 
@@ -3342,7 +3635,7 @@ mod tests {
         chat.attend(true, false);
         chat.explicit_read();
         assert!(matches!(
-            chat.complete(&key, Err(anyhow::anyhow!("rejected")), true),
+            chat.complete(&key, Err(anyhow::anyhow!("rejected"))),
             Some(Feedback::Failure { summary, .. }) if summary.contains("Alt-m")
         ));
         chat.attend(true, false);
@@ -3430,7 +3723,7 @@ mod tests {
                 next_after: cursor.clone(),
             };
             assert!(
-                chat.complete(&key, Ok(Completion::Response(response)), true)
+                chat.complete(&key, Ok(Completion::Response(response)))
                     .is_none()
             );
             assert_eq!(

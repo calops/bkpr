@@ -1,5 +1,5 @@
 use super::{Permit, artifacts::Artifacts};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
     channels::{AttachmentFile, AttachmentId, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION},
     image_source::verify_png_stream,
@@ -34,9 +34,9 @@ pub(super) enum Input {
 }
 
 impl Input {
-    fn read(self, deadline: Instant) -> Option<Vec<u8>> {
+    fn read(self, deadline: Instant) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::Legacy(bytes) => Some(bytes),
+            Self::Legacy(bytes) => Ok(Some(bytes)),
             Self::Snapshot {
                 artifacts,
                 id,
@@ -44,7 +44,18 @@ impl Input {
                 byte_len,
                 stamp,
             } => {
-                let reader = artifacts.open_snapshot(&id, &file, byte_len, &stamp).ok()?;
+                let reader = match artifacts.open_snapshot(&id, &file, byte_len, &stamp) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        if let Some(io) = error.downcast_ref::<io::Error>()
+                            && io.kind() != io::ErrorKind::NotFound
+                            && io.raw_os_error() != Some(libc::ELOOP)
+                        {
+                            return Err(error);
+                        }
+                        return Ok(None);
+                    }
+                };
                 read_snapshot(reader, byte_len, &file.sha256, deadline)
             }
         }
@@ -68,27 +79,38 @@ impl Work {
         self.deadline
     }
 
-    pub(super) fn render(self, input: Input) -> Option<Bytes> {
+    pub(super) fn render(self, input: Input) -> Result<Option<Bytes>> {
         let Self { permit, deadline } = self;
+        before_deadline(deadline)?;
         let (send, reply) = crossbeam_channel::bounded(1);
         // A filesystem call cannot be interrupted portably. The request still
         // has a deadline; a stalled worker keeps its host-wide permit, not a store lock.
         thread::Builder::new()
             .name("attachment-thumbnail".into())
             .spawn(move || {
-                let result = if Instant::now() < deadline {
-                    input
-                        .read(deadline)
-                        .and_then(|bytes| decode(&bytes, deadline))
-                } else {
-                    None
-                };
+                let result = before_deadline(deadline).and_then(|()| {
+                    let bytes = input
+                        .read(deadline)?
+                        .and_then(|bytes| decode(&bytes, deadline));
+                    before_deadline(deadline)?;
+                    Ok(bytes)
+                });
                 drop(permit);
                 let _ = send.send(result);
             })
-            .ok()?;
-        reply.recv_deadline(deadline).ok().flatten()
+            .context("start attachment thumbnail worker")?;
+        reply
+            .recv_deadline(deadline)
+            .context("await attachment thumbnail worker")?
     }
+}
+
+fn before_deadline(deadline: Instant) -> Result<()> {
+    ensure!(
+        Instant::now() < deadline,
+        "channel thumbnail deadline expired"
+    );
+    Ok(())
 }
 
 fn read_snapshot(
@@ -96,24 +118,27 @@ fn read_snapshot(
     byte_len: u32,
     sha256: &str,
     deadline: Instant,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let count = byte_len as usize;
-    if !(1..=MAX_SOURCE_BYTES).contains(&count) || Instant::now() >= deadline {
-        return None;
+    if !(1..=MAX_SOURCE_BYTES).contains(&count) {
+        return Ok(None);
     }
     let mut digest = Sha256::new();
     let mut bytes = vec![0; count];
     for turn in bytes.chunks_mut(TURN_BYTES) {
-        if Instant::now() >= deadline {
-            return None;
+        before_deadline(deadline)?;
+        if let Err(error) = file.read_exact(turn) {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                return Ok(None);
+            }
+            return Err(error).context("read attachment thumbnail source");
         }
-        file.read_exact(turn).ok()?;
         digest.update(&*turn);
     }
     let (hex, rest) = sha256.as_bytes().as_chunks::<2>();
     let digest = digest.finalize();
     const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
-    (rest.is_empty()
+    let matches = rest.is_empty()
         && digest.len() == hex.len()
         && digest.iter().zip(hex).all(|(&byte, pair)| {
             *pair
@@ -121,8 +146,8 @@ fn read_snapshot(
                     LOWER_HEX[(byte >> 4) as usize],
                     LOWER_HEX[(byte & 15) as usize],
                 ]
-        }))
-    .then_some(bytes)
+        });
+    Ok(matches.then_some(bytes))
 }
 
 fn decode(bytes: &[u8], deadline: Instant) -> Option<Bytes> {
@@ -274,9 +299,8 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_animated_over_budget_and_expired_png_sources_have_no_preview() {
-        let now = Instant::now();
-        let deadline = now + TIMEOUT;
+    fn corrupt_animated_and_over_budget_png_sources_have_no_preview() {
+        let deadline = Instant::now() + TIMEOUT;
         let original = png(1, 1);
         assert!(decode(b"<svg/>", deadline).is_none());
         assert!(decode(&original[..original.len() - 8], deadline).is_none());
@@ -294,7 +318,16 @@ mod tests {
         writer.write_image_data(&[80]).unwrap();
         writer.finish().unwrap();
         assert!(decode(&animated, deadline).is_none());
-        assert!(decode(&original, now).is_none());
+    }
+
+    #[test]
+    fn an_expired_attempt_is_a_request_error_not_a_no_preview_receipt() {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        let work = Work {
+            permit: Permit::acquire(&ACTIVE, 1).unwrap(),
+            deadline: Instant::now(),
+        };
+        assert!(work.render(Input::Legacy(png(1, 1))).is_err());
     }
 
     #[test]
@@ -304,11 +337,17 @@ mod tests {
         let len = original.len() as u32;
         let sha = format!("{:x}", Sha256::digest(&original));
         assert_eq!(
-            read_snapshot(original.as_slice(), len, &sha, deadline).as_deref(),
+            read_snapshot(original.as_slice(), len, &sha, deadline)
+                .unwrap()
+                .as_deref(),
             Some(original.as_slice())
         );
         let mut changed = original;
         changed[10] ^= 1;
-        assert!(read_snapshot(changed.as_slice(), len, &sha, deadline).is_none());
+        assert!(
+            read_snapshot(changed.as_slice(), len, &sha, deadline)
+                .unwrap()
+                .is_none()
+        );
     }
 }

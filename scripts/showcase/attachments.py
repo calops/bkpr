@@ -306,13 +306,14 @@ def preview_samples(content: str, grid: dict, image: Image.Image) -> list[tuple[
     ch, y_margin = divmod(image.height, grid["lines"])
     require(cw > 0 and ch > 0 and x_margin <= 1 and y_margin <= 1,
             f"Unexpected Kitty viewport for the checkerboard: {image.size}, {grid}")
-    # The fixture colors, not the card's implementation width, locate the actual image.
-    title_x = wcswidth(line.partition(PNG_TITLE)[0]) * cw
-    require(title_x > 0, "Checkerboard card has no room left of its inline icon")
+    # In this full-width fixture the six-cell preview ends one cell before the header icon.
+    title_col = wcswidth(line.partition(PNG_TITLE)[0])
+    require(title_col >= 7 and row + 3 <= grid["lines"], "PNG card is clipped")
+    slot_start, slot_end = (title_col - 7) * cw, (title_col - 1) * cw
     points = [
         (x, y)
         for y in range(row * ch, (row + 3) * ch)
-        for x in range(title_x)
+        for x in range(slot_start, slot_end)
         if image.getpixel((x, y)) in (BLUE, GOLD)
     ]
     if not points:

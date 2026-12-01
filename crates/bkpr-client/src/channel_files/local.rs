@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -20,6 +20,7 @@ const CACHE_BUDGET: CacheBudget = CacheBudget {
 };
 const OPEN_PROTECTION: Duration = Duration::from_secs(5 * 60);
 const CACHE_INCOMING: &CStr = c".incoming";
+const CACHE_PROTECTION: &CStr = c".open-protection";
 const PAYLOAD: &CStr = c"payload";
 const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 const SHA256_HEX_LEN: usize = 64;
@@ -514,9 +515,7 @@ struct Stage<'a> {
 
 impl<'a> Stage<'a> {
     fn create(parent: &'a File, name: &'a CStr) -> Result<Self> {
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } == -1 {
-            return Err(io::Error::last_os_error()).context("create private attachment staging");
-        }
+        mkdir_at(parent, name).context("create private attachment staging")?;
         Self::open(parent, name).context("open private attachment staging")
     }
 
@@ -678,6 +677,14 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> i
     }
 }
 
+fn mkdir_at(dir: &File, name: &CStr) -> io::Result<()> {
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn unlink_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
         Ok(())
@@ -693,9 +700,9 @@ struct CacheBudget {
 }
 
 struct CacheEntry {
-    path: PathBuf,
+    name: CString,
     bytes: u64,
-    modified: SystemTime,
+    prepared_at: SystemTime,
 }
 
 fn private_regular_file(metadata: &Metadata) -> bool {
@@ -762,48 +769,148 @@ fn open_cache_root(root: &Path) -> Result<Directory> {
     Ok(directory)
 }
 
-fn cache_entries(directory: &Directory, max_entries: usize) -> Result<Vec<CacheEntry>> {
+fn open_cache_protection(directory: &Directory) -> Result<Directory> {
+    match mkdir_at(&directory.file, CACHE_PROTECTION) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("create attachment cache protection"),
+    }
+    let protection = Directory {
+        path: directory
+            .path
+            .join(OsStr::from_bytes(CACHE_PROTECTION.to_bytes())),
+        file: open_at(&directory.file, CACHE_PROTECTION, DIRECTORY_FLAGS, 0)
+            .context("open attachment cache protection")?,
+    };
+    ensure!(
+        private_directory(&protection.file.metadata()?),
+        "unsafe attachment cache protection directory"
+    );
+    protection.verify()?;
+    Ok(protection)
+}
+
+fn check_cache_name(name: &OsStr) -> Result<()> {
+    let name = name.to_str().context("unexpected attachment cache entry")?;
+    let (digest, extension) = name
+        .split_once('.')
+        .map_or((name, None), |(hex, extension)| (hex, Some(extension)));
+    ensure!(
+        digest.len() == SHA256_HEX_LEN
+            && digest
+                .as_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            && extension.is_none_or(|extension| {
+                !extension.is_empty()
+                    && !extension.contains(['.', '\\'])
+                    && !extension.chars().any(char::is_control)
+            }),
+        "unexpected attachment cache entry"
+    );
+    Ok(())
+}
+
+fn check_protection_marker(metadata: &Metadata) -> Result<()> {
+    ensure!(
+        private_regular_file(metadata) && metadata.len() == 0,
+        "unsafe attachment cache protection marker"
+    );
+    Ok(())
+}
+
+fn cache_entries(
+    directory: &Directory,
+    protection: &Directory,
+    max_entries: usize,
+) -> Result<Vec<CacheEntry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(&directory.path)? {
         let entry = entry?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let name = entry.file_name();
+        if name.as_bytes() == CACHE_PROTECTION.to_bytes() {
+            continue;
+        }
+        let metadata = entry.metadata()?;
         ensure!(
             private_regular_file(&metadata),
             "unsafe attachment cache entry"
         );
-        let name = entry.file_name();
-        let name = name.to_str().context("unexpected attachment cache entry")?;
-        let (digest, extension) = name
-            .split_once('.')
-            .map_or((name, None), |(hex, extension)| (hex, Some(extension)));
-        ensure!(
-            digest.len() == SHA256_HEX_LEN
-                && digest
-                    .as_bytes()
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                && extension.is_none_or(|extension| {
-                    !extension.is_empty()
-                        && !extension.contains(['.', '\\'])
-                        && !extension.chars().any(char::is_control)
-                }),
-            "unexpected attachment cache entry"
-        );
+        check_cache_name(&name)?;
         ensure!(
             entries.len() < max_entries,
             "too many attachment cache entries"
         );
         entries.push(CacheEntry {
-            path,
+            name: CString::new(name.into_vec())?,
             bytes: metadata.len(),
-            modified: metadata.modified()?,
+            // Older caches recorded their most recent verified Open on the payload.
+            prepared_at: metadata.modified()?,
         });
+    }
+    entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    let mut orphaned = Vec::new();
+    for (index, marker) in fs::read_dir(&protection.path)?.enumerate() {
+        ensure!(
+            index < max_entries,
+            "too many attachment cache protection markers"
+        );
+        let marker = marker?;
+        let metadata = marker.metadata()?;
+        check_protection_marker(&metadata)?;
+        let name = marker.file_name();
+        let key = name.as_bytes();
+        if let Ok(index) = entries.binary_search_by(|entry| entry.name.to_bytes().cmp(key)) {
+            entries[index].prepared_at = metadata.modified()?;
+        } else {
+            check_cache_name(&name)?;
+            orphaned.push(CString::new(name.into_vec())?);
+        }
+    }
+    for name in orphaned {
+        unlink_at(&protection.file, &name, 0)
+            .context("remove orphaned attachment cache protection")?;
     }
     Ok(entries)
 }
 
-fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Result<()> {
+fn protect_open(protection: &Directory, name: &CStr) -> Result<()> {
+    protection.verify()?;
+    let marker = open_at(
+        &protection.file,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CREAT,
+        0o600,
+    )
+    .context("open attachment cache protection marker")?;
+    check_protection_marker(&marker.metadata()?)?;
+    // Touch only the marker: mtime and ctime on the payload are part of every held SourceStamp.
+    marker
+        .set_modified(SystemTime::now())
+        .context("refresh attachment cache protection")
+}
+
+fn remove_cache_entry(
+    directory: &Directory,
+    protection: &Directory,
+    name: &CStr,
+) -> io::Result<()> {
+    // Remove the marker first so a crash cannot leave protection attached to a future payload.
+    match unlink_at(&protection.file, name, 0) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    unlink_at(&directory.file, name, 0)
+}
+
+fn make_room(
+    directory: &Directory,
+    protection: &Directory,
+    entries: &mut [CacheEntry],
+    budget: CacheBudget,
+    length: u64,
+) -> Result<()> {
     let mut count = entries.len();
     let mut bytes = entries.iter().try_fold(length, |total, entry| {
         total
@@ -814,14 +921,14 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
         return Ok(());
     }
     entries.sort_unstable_by(|left, right| {
-        left.modified
-            .cmp(&right.modified)
-            .then_with(|| left.path.cmp(&right.path))
+        left.prepared_at
+            .cmp(&right.prepared_at)
+            .then_with(|| left.name.cmp(&right.name))
     });
     let now = SystemTime::now();
     let mut evict = 0;
     for entry in &*entries {
-        if now.duration_since(entry.modified).unwrap_or_default() < OPEN_PROTECTION {
+        if now.duration_since(entry.prepared_at).unwrap_or_default() < OPEN_PROTECTION {
             break;
         }
         count -= 1;
@@ -836,7 +943,8 @@ fn make_room(entries: &mut [CacheEntry], budget: CacheBudget, length: u64) -> Re
         "attachment cache is full of recently opened files; use Download"
     );
     for entry in &entries[..evict] {
-        fs::remove_file(&entry.path).context("evict attachment cache entry")?;
+        remove_cache_entry(directory, protection, &entry.name)
+            .context("evict attachment cache entry")?;
     }
     Ok(())
 }
@@ -871,7 +979,8 @@ fn cache_verified_with_budget(
     let _lock = CacheLock(&directory.file);
     directory.verify()?;
     remove_abandoned_stage(&directory)?;
-    let mut entries = cache_entries(&directory, budget.entries)?;
+    let protection = open_cache_protection(&directory)?;
+    let mut entries = cache_entries(&directory, &protection, budget.entries)?;
     let mut leaf = [0; CACHE_NAME_BYTES + 1];
     for (byte, digits) in digest
         .iter()
@@ -894,7 +1003,8 @@ fn cache_verified_with_budget(
     }
     let name = CStr::from_bytes_with_nul(&leaf[..=end]).expect("ASCII cache filename");
     let path = directory.path.join(OsStr::from_bytes(name.to_bytes()));
-    let replace_corrupt = if let Some(index) = entries.iter().position(|entry| entry.path == path) {
+    let existing = entries.binary_search_by(|entry| entry.name.as_c_str().cmp(name));
+    let replace_corrupt = if let Ok(index) = existing {
         let entry = entries.swap_remove(index);
         if entry.bytes == length {
             let mut source = Source::open(&path)?;
@@ -902,12 +1012,11 @@ fn cache_verified_with_budget(
                 private_regular_file(&source.file.metadata()?),
                 "unsafe attachment cache entry"
             );
-            source.file.set_modified(SystemTime::now())?;
-            source.stamp = SourceStamp::from_metadata(&source.file.metadata()?)?;
             if source.copy_to(&mut io::sink(), cancel)? == digest {
                 directory.verify()?;
-                make_room(&mut entries, budget, length)?;
+                make_room(&directory, &protection, &mut entries, budget, length)?;
                 check_cancel(cancel)?;
+                protect_open(&protection, name)?;
                 return Ok(source);
             }
         }
@@ -915,9 +1024,10 @@ fn cache_verified_with_budget(
     } else {
         false
     };
-    make_room(&mut entries, budget, length)?;
+    make_room(&directory, &protection, &mut entries, budget, length)?;
     if replace_corrupt {
-        fs::remove_file(&path).context("discard corrupted attachment cache entry")?;
+        remove_cache_entry(&directory, &protection, name)
+            .context("discard corrupted attachment cache entry")?;
     }
     let stored = store(
         &directory,
@@ -947,6 +1057,7 @@ fn cache_verified_with_budget(
     };
     source.verify()?;
     check_cancel(cancel)?;
+    protect_open(&protection, name)?;
     Ok(source)
 }
 
@@ -1406,6 +1517,20 @@ mod tests {
             .map(Path::to_path_buf)
     }
 
+    fn protection_marker(path: &Path) -> PathBuf {
+        path.parent()
+            .unwrap()
+            .join(OsStr::from_bytes(CACHE_PROTECTION.to_bytes()))
+            .join(path.file_name().unwrap())
+    }
+
+    fn expire_protection(path: &Path) {
+        File::open(protection_marker(path))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+    }
+
     #[test]
     fn cache_revalidates_hits_and_repairs_corrupted_contents() {
         let (_temp, root) = scratch();
@@ -1431,6 +1556,37 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(&entry).unwrap(), b"test");
+    }
+
+    #[test]
+    fn another_verified_open_keeps_the_first_target_valid_until_the_path_changes() {
+        let (_temp, root) = scratch();
+        let cache = root.join("cache");
+        let token = CancellationToken::new();
+        let cancel = TransferCancellation::new(&token);
+        let expected = digest(b"same");
+        let mut first = cache_verified(&cache, "report.TXT", 4, expected, &cancel, |output| {
+            let digest = write_bytes(output, b"same")?;
+            output.set_modified(UNIX_EPOCH)?;
+            Ok(digest)
+        })
+        .unwrap();
+        let path = first.verified_path().unwrap().to_owned();
+        let mut second = cache_verified(&cache, "renamed.txt", 4, expected, &cancel, |_| {
+            panic!("a verified cache hit must not invoke the receiver")
+        })
+        .unwrap();
+        for source in [&mut first, &mut second] {
+            assert_eq!(source.verified_path().unwrap(), path.as_path());
+            assert_eq!(source.copy_to(&mut io::sink(), &cancel).unwrap(), expected);
+        }
+
+        let replacement = root.join("same-bytes.txt");
+        fs::write(&replacement, b"same").unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert!(first.verified_path().is_err());
+        assert!(second.verified_path().is_err());
     }
 
     #[test]
@@ -1481,7 +1637,11 @@ mod tests {
             cache_verified_with_budget(&cache, budget, name, 1, expected, &cancel, receive)
                 .and_then(|source| source.verified_path().map(Path::to_path_buf))
         };
-        let write = |output: &mut File| write_bytes(output, b"a");
+        let write = |output: &mut File| {
+            let digest = write_bytes(output, b"a")?;
+            output.set_modified(UNIX_EPOCH)?;
+            Ok(digest)
+        };
         let abandon = |_: &mut File| -> Result<[u8; 32]> {
             panic!("a hit or protected full cache must not receive bytes")
         };
@@ -1498,14 +1658,13 @@ mod tests {
         refuses_other();
         assert_eq!(fs::read(&first).unwrap(), b"a");
 
-        let expire = |path: &Path| File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        expire(&first);
+        expire_protection(&first);
         let refreshed = open("renamed.png", abandon).unwrap();
         assert_eq!(refreshed, first);
         refuses_other();
         assert_eq!(fs::read(&refreshed).unwrap(), b"a");
 
-        expire(&refreshed);
+        expire_protection(&refreshed);
         let replacement = open("other.jpg", write).unwrap();
         assert!(!refreshed.exists());
         assert_eq!(replacement.extension(), Some(OsStr::new("jpg")));
@@ -1573,27 +1732,30 @@ mod tests {
         let first = add(b"aa").unwrap();
         assert!(add(b"bb").unwrap_err().to_string().contains("use Download"));
         assert_eq!(fs::read(&first).unwrap(), b"aa");
-        File::open(&first)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
+        expire_protection(&first);
         let second = add(b"bb").unwrap();
         assert!(!first.exists());
         add(b"").unwrap();
         assert!(add(b"x").is_err());
-        File::open(second)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
+        expire_protection(&second);
         add(b"x").unwrap();
-        let cache_entries: Vec<_> = fs::read_dir(&cache).unwrap().collect();
+        let cache_entries: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .collect();
         assert_eq!(cache_entries.len(), budget.entries);
         assert!(
             cache_entries
                 .into_iter()
-                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .map(|entry| entry.metadata().unwrap().len())
                 .sum::<u64>()
                 <= budget.bytes
+        );
+        let marker = protection_marker(&second);
+        assert_eq!(
+            fs::read_dir(marker.parent().unwrap()).unwrap().count(),
+            budget.entries
         );
     }
 
@@ -1621,14 +1783,13 @@ mod tests {
         };
         let eligible = open(b"aa", write_bytes).unwrap();
         let protected = open(b"bb", write_bytes).unwrap();
-        let expire = |path| File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        expire(&eligible);
+        expire_protection(&eligible);
         let error = open(b"ccc", |_, _| panic!("the receiver must not start")).unwrap_err();
         assert!(error.to_string().contains("use Download"));
         assert_eq!(fs::read(&eligible).unwrap(), b"aa");
         assert_eq!(fs::read(&protected).unwrap(), b"bb");
 
-        expire(&protected);
+        expire_protection(&protected);
         let replacement = open(b"ccc", write_bytes).unwrap();
         assert!(!eligible.exists());
         assert!(!protected.exists());
@@ -1636,7 +1797,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_is_busy_during_receipt_and_cleans_abandoned_staging() {
+    fn cache_is_busy_during_receipt_and_recovers_a_published_abandoned_stage() {
         let (_temp, root) = scratch();
         let cache = root.join("cache");
         let incoming = cache.join(".incoming");
@@ -1645,17 +1806,42 @@ mod tests {
             .recursive(true)
             .create(&incoming)
             .unwrap();
-        fs::write(incoming.join("payload"), b"abandoned").unwrap();
+        let payload = incoming.join("payload");
+        fs::write(&payload, b"a").unwrap();
+        fs::set_permissions(&payload, fs::Permissions::from_mode(0o600)).unwrap();
+        let published = cache.join(format!("{:x}.txt", Sha256::digest(b"a")));
+        fs::hard_link(&payload, &published).unwrap();
         let token = CancellationToken::new();
         let cancel = TransferCancellation::new(&token);
-        cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |output| {
-            let busy = cached_open(&cache, "b.txt", 1, digest(b"b"), &cancel, |_| {
+        let other = cache_verified_with_budget(
+            &cache,
+            CacheBudget {
+                bytes: 1,
+                entries: 1,
+            },
+            "other.txt",
+            1,
+            digest(b"b"),
+            &cancel,
+            |_| panic!("a recently opened legacy entry must still be protected"),
+        );
+        assert!(other.unwrap_err().to_string().contains("use Download"));
+        let recovered = cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |_| {
+            panic!("a previously published payload must be reusable")
+        })
+        .unwrap();
+        assert_eq!(recovered, published);
+        assert!(!incoming.exists());
+        fs::remove_file(&recovered).unwrap();
+        cached_open(&cache, "b.txt", 1, digest(b"b"), &cancel, |output| {
+            let busy = cached_open(&cache, "c.txt", 1, digest(b"c"), &cancel, |_| {
                 panic!("the second receiver must not start")
             });
             assert_eq!(busy.unwrap_err().to_string(), "attachment cache is busy");
-            write_bytes(output, b"a")
+            write_bytes(output, b"b")
         })
         .unwrap();
-        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        assert!(!incoming.exists());
+        assert!(!protection_marker(&recovered).exists());
     }
 }

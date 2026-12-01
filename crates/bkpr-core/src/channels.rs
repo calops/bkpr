@@ -357,26 +357,28 @@ impl ChannelEngine {
                     routes.exact_mentions,
                 )
             })?;
-            let legacy = matches!(input, Some(thumbnail::Input::Legacy(_)));
-            let mut bytes = input.and_then(|input| work.render(input));
-            if bytes.is_some() {
-                // Do not publish outside the deadline or after read or staging authority changes.
-                if Instant::now() < deadline {
-                    writer()?.run(&workspace_open, |store| {
-                        store.recheck_thumbnail(
-                            &channel_id,
-                            &attachment_id,
-                            &admit,
-                            routes.workspace,
-                            routes.exact_mentions,
-                            legacy,
-                        )
-                    })?;
-                }
-                if Instant::now() >= deadline {
-                    bytes = None;
-                }
-            }
+            let bytes = if let Some(input) = input {
+                let legacy = matches!(input, thumbnail::Input::Legacy(_));
+                let bytes = work.render(input)?;
+                // Recheck read and staging authority before publishing either outcome.
+                writer()?.run(&workspace_open, |store| {
+                    store.recheck_thumbnail(
+                        &channel_id,
+                        &attachment_id,
+                        &admit,
+                        routes.workspace,
+                        routes.exact_mentions,
+                        legacy,
+                    )
+                })?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "channel thumbnail deadline expired"
+                );
+                bytes
+            } else {
+                None
+            };
             return Ok((
                 ChannelResponse::AttachmentThumbnail {
                     attachment_id,

@@ -1715,13 +1715,13 @@ impl App {
             self.jobs.submit(key.clone(), run)
         };
         if let Err(error) = admitted {
-            self.complete_chat(&key, Err(error), false);
+            self.complete_chat(&key, Err(error));
         }
     }
 
-    fn complete_chat(&mut self, key: &str, result: Result<chat::Completion>, admitted: bool) {
+    fn complete_chat(&mut self, key: &str, result: Result<chat::Completion>) {
         self.chat.redraw();
-        match self.chat.complete(key, result, admitted) {
+        match self.chat.complete(key, result) {
             Some(chat::Feedback::Toast(message)) => self.notify(message),
             Some(chat::Feedback::Failure {
                 summary,
@@ -1920,7 +1920,7 @@ impl App {
                     Background::Chat(result) => *result,
                     _ => bail!("chat job returned an unrelated completion"),
                 });
-                self.complete_chat(&completion.key, result, true);
+                self.complete_chat(&completion.key, result);
                 continue;
             }
             if completion.key.starts_with(composer_paste::JOB_PREFIX) {
@@ -4725,6 +4725,7 @@ impl App {
                 self.chat.clear_history_selection();
             }
             let effect = self.chat.key(&event, self.options.read_only);
+            self.cancel_paste_for_card_input();
             self.chat_effect(effect);
             if self.chat.editor_open() {
                 self.begin_modal();
@@ -5545,6 +5546,7 @@ impl App {
                     let effect =
                         self.chat
                             .mouse(event, event_button, action, self.options.read_only);
+                    self.cancel_paste_for_card_input();
                     self.chat_effect(effect);
                 }
             }
@@ -8306,16 +8308,28 @@ fn finish_chat_write(
     chat: &mut chat::Chat,
     completion: jobs::Completion<Background>,
 ) -> Result<()> {
-    if !chat.is_shutdown_write(&completion.key) {
+    let file_action = chat.is_file_action(&completion.key);
+    if !file_action && !chat.is_shutdown_write(&completion.key) {
         return Ok(());
     }
     let result = completion.result.and_then(|value| match value {
         Background::Chat(result) => *result,
         _ => bail!("chat job returned an unrelated completion"),
     });
-    match chat.complete(&completion.key, result, true) {
-        Some(chat::Feedback::Failure { summary, error, .. }) => {
-            Err(anyhow::anyhow!("{summary} {error:#}"))
+    if file_action && !result.as_ref().is_err_and(transport::outcome_unknown) {
+        return Ok(());
+    }
+    match chat.complete(&completion.key, result) {
+        Some(chat::Feedback::Failure {
+            summary,
+            error,
+            unknown_summary,
+        }) => {
+            if transport::outcome_unknown(&error) {
+                Err(error.context(unknown_summary.map_or(summary, std::borrow::Cow::Borrowed)))
+            } else {
+                Err(anyhow::anyhow!("{summary} {error:#}"))
+            }
         }
         Some(chat::Feedback::Toast(_)) | None => Ok(()),
     }
@@ -8330,6 +8344,7 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 }
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
+    app.chat.cancel_file_action();
     app.cancel_recovery();
     app.cancel_composer_paste(None);
     let endpoint = app.socket.clone();

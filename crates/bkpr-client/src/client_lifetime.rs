@@ -1145,21 +1145,29 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_upload_reply_is_unknown_only_after_fin() {
+    fn upload_receipts_check_source_identity_but_accept_daemon_preview_policy() {
         let wrong_digest: fn(&mut AttachmentDescriptor) = |attachment| {
             attachment.file.as_mut().unwrap().sha256 = "0".repeat(64);
         };
-        let mismatches = [
-            (false, wrong_digest),
-            (true, wrong_digest),
-            (true, |attachment| {
-                attachment.file.as_mut().unwrap().session_id = "another-session".into();
-            }),
-            (true, |attachment| {
-                attachment.media_type = AttachmentMediaType::Png;
-            }),
+        let cases = [
+            (false, None),
+            (true, None),
+            (false, Some(wrong_digest)),
+            (true, Some(wrong_digest)),
+            (
+                true,
+                Some(|attachment| {
+                    attachment.file.as_mut().unwrap().session_id = "another-session".into();
+                }),
+            ),
+            (
+                true,
+                Some(|attachment| {
+                    attachment.media_type = AttachmentMediaType::Png;
+                }),
+            ),
         ];
-        for (after_fin, mismatch) in mismatches {
+        for (after_fin, mismatch) in cases {
             let directory = tempfile::tempdir().unwrap();
             let source = directory.path().join("source.txt");
             std::fs::write(&source, b"abc").unwrap();
@@ -1179,15 +1187,23 @@ mod tests {
                     bulk::receive(&mut stream, &mut std::io::sink(), 3).unwrap();
                 }
                 let mut attachment = file_attachment();
-                mismatch(&mut attachment);
+                attachment.file.as_mut().unwrap().download_only = true;
+                if let Some(alter) = mismatch {
+                    alter(&mut attachment);
+                }
                 stream
                     .write_all(&payload_response(attachment_response(attachment)))
                     .unwrap();
                 assert_eq!(stream.read(&mut [0]).unwrap(), 0);
             });
-            let error =
-                upload_fixture(&endpoint, &source, &CancellationToken::new(), |_| {}).unwrap_err();
+            let result = upload_fixture(&endpoint, &source, &CancellationToken::new(), |_| {});
             server.join().unwrap();
+            if mismatch.is_none() {
+                let attachment = result.unwrap();
+                assert!(attachment.file.unwrap().download_only);
+                continue;
+            }
+            let error = result.unwrap_err();
             assert_eq!(super::super::outcome_unknown(&error), after_fin);
             if !after_fin {
                 assert_eq!(

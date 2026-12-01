@@ -109,7 +109,7 @@ fn file_icon(name: &str, mime: &str) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat) struct CardKey {
-    pub(super) sequence: u64,
+    pub(in crate::app::chat) sequence: u64,
     pub(super) slot: usize,
 }
 
@@ -227,7 +227,7 @@ pub(super) fn paint_content(
     x: u16,
     y: i32,
     theme: &Theme,
-    graphics: bool,
+    kitty_images: bool,
 ) {
     let area = paint.history;
     let Some(layout) = label.layout(dim, (x, y), area) else {
@@ -237,19 +237,11 @@ pub(super) fn paint_content(
         .cards
         .interaction(key, paint.button_pointer, paint.button_press);
     paint.target(layout.outer(), Hit::File(key));
-    if graphics && let Some(((left, top), body)) = layout.preview() {
+    if kitty_images && let Some(preview) = layout.preview(area) {
         wanted.push(file.id.clone());
-        images.append(
-            &mut paint.images,
-            channel,
-            &file.id,
-            chat_images::PreviewArea {
-                col: left - area.x,
-                row: top - i32::from(area.y),
-                columns: body.width,
-                rows: body.height,
-            },
-        );
+        if let Some(image) = images.visible(channel, &file.id) {
+            preview.mount(&mut paint.images, image);
+        }
     }
     if interaction.revealed(layout) {
         for index in 0..2 {
@@ -516,6 +508,7 @@ mod tests {
     #[test]
     fn adjacent_png_and_jpeg_only_request_the_png() {
         let mut fixture = Fixture::new(72);
+        fixture.paint.button_pointer = Some((3, 4));
         let mut wanted = Vec::new();
         let mut cache = chat_images::Cache::default();
         let channel = ChannelId("gallery".into());
@@ -545,19 +538,16 @@ mod tests {
             );
         }
         assert_eq!(wanted, [AttachmentId("diagram.png".into())]);
-        assert!(
-            fixture.paint.cards.visible[0]
-                .tile
-                .layout
-                .preview()
-                .is_some()
-        );
-        assert!(
-            fixture.paint.cards.visible[1]
-                .tile
-                .layout
-                .preview()
-                .is_none()
+        let area = fixture.paint.history;
+        let png = fixture.paint.cards.visible[0].tile.layout;
+        let jpeg = fixture.paint.cards.visible[1].tile.layout;
+        assert!(png.preview(area).is_some());
+        assert!(jpeg.preview(area).is_none());
+        let open = png.action(1).unwrap();
+        assert_eq!(fixture.paint.button_at((3, open.y)), None);
+        assert_eq!(
+            fixture.paint.button_at((open.x, open.y)),
+            Some((open, Hit::FileAction(KEY, 1)))
         );
     }
 

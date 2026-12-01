@@ -3,15 +3,14 @@
 use crate::transport::Endpoint;
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    Frame, Image, ImageLayer, ImageSource, ImageSourceEncoding, Operation, Payload, PixelFormat,
-    Placement, Size,
+    Image, ImageSource, ImageSourceEncoding, Operation, Payload, PixelFormat,
     channels::{
         AttachmentId, ChannelId, ChannelRequest, ChannelResponse, MAX_THUMBNAIL_BYTES,
         MAX_THUMBNAIL_DIMENSION,
     },
     image_source::decode_png_rgba,
 };
-use bkpr_tui_framework::{PreparedTransport, image_viewer::fit_pixels};
+use bkpr_tui_framework::PreparedTransport;
 use std::{
     collections::HashMap,
     sync::{
@@ -21,18 +20,6 @@ use std::{
 };
 
 const MAX_ENTRIES: usize = 64;
-
-/// Preview box within a tile in scene cells, before vertical viewport clipping.
-pub(super) struct PreviewArea {
-    /// First column of the preview box.
-    pub(super) col: u16,
-    /// First row relative to the history viewport; may be above it.
-    pub(super) row: i32,
-    /// Width before clipping at the right scene edge.
-    pub(super) columns: u16,
-    /// Full box height, including rows scrolled out of view.
-    pub(super) rows: u16,
-}
 
 // A stable scene surface can outlive any chat cache or channel selection.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -48,7 +35,7 @@ pub(super) fn load(
     endpoint: &Endpoint,
     channel_id: ChannelId,
     attachment_id: AttachmentId,
-) -> Result<Loaded> {
+) -> Result<Option<Loaded>> {
     let response = endpoint.checked_payload(Operation::Channels {
         request: ChannelRequest::GetAttachmentThumbnail {
             channel_id,
@@ -63,7 +50,7 @@ pub(super) fn load(
         anyhow::bail!("unexpected channel thumbnail reply");
     };
     ensure!(returned == attachment_id, "unexpected thumbnail identity");
-    decode(&bytes.context("no thumbnail available")?)
+    Ok(bytes.and_then(|bytes| decode(&bytes).ok()))
 }
 
 fn decode(bytes: &[u8]) -> Result<Loaded> {
@@ -110,11 +97,22 @@ fn decode(bytes: &[u8]) -> Result<Loaded> {
 
 struct Slot {
     last_visible: u64,
+    visit: u64,
     state: State,
 }
 
+impl Slot {
+    fn observe(&mut self, frame: u64) {
+        if self.last_visible != frame && self.last_visible.wrapping_add(1) != frame {
+            self.visit = frame;
+        }
+        self.last_visible = frame;
+    }
+}
+
 enum State {
-    Pending,
+    Pending { visit: u64 },
+    Retry { visit: u64 },
     Ready(Arc<Image>),
     Fallback,
 }
@@ -135,11 +133,16 @@ impl Cache {
         self.frame = self.frame.wrapping_add(1);
     }
 
-    /// Reserve one worker job for a visible, previously uncached attachment.
+    /// Reserve one worker job for an uncached attachment or a new visible visit
+    /// after a transient failure. Repaints during the same visit do not retry.
     pub(super) fn begin(&mut self, channel: &ChannelId, attachment: &AttachmentId) -> bool {
         let frame = self.frame;
         if let Some(slot) = self.slot(channel, attachment) {
-            slot.last_visible = frame;
+            slot.observe(frame);
+            if matches!(slot.state, State::Retry { visit } if visit != slot.visit) {
+                slot.state = State::Pending { visit: slot.visit };
+                return true;
+            }
             return false;
         }
         if self.count >= MAX_ENTRIES && !self.evict() {
@@ -147,7 +150,8 @@ impl Cache {
         }
         let slot = Slot {
             last_visible: frame,
-            state: State::Pending,
+            visit: frame,
+            state: State::Pending { visit: frame },
         };
         if let Some(entries) = self.channels.get_mut(channel) {
             entries.insert(attachment.clone(), slot);
@@ -159,73 +163,47 @@ impl Cache {
         true
     }
 
-    /// Release a reservation for which no job was admitted and no result will arrive.
-    pub(super) fn cancel(&mut self, channel: &ChannelId, attachment: &AttachmentId) {
-        let Some(entries) = self.channels.get_mut(channel) else {
-            return;
-        };
-        if !entries
-            .get(attachment)
-            .is_some_and(|slot| matches!(slot.state, State::Pending))
-        {
-            return;
-        }
-        entries.remove(attachment);
-        if entries.is_empty() {
-            self.channels.remove(channel);
-        }
-        self.count -= 1;
-    }
-
-    /// Publish the result of an admitted job. Register a returned payload with
-    /// the terminal guard before submitting any frame that uses its image.
+    /// Publish an attempt, including a failure to admit it. Register a returned
+    /// payload with the terminal guard before submitting a frame that uses it.
     pub(super) fn finish(
         &mut self,
         channel: &ChannelId,
         attachment: &AttachmentId,
-        result: Result<Loaded>,
+        result: Result<Option<Loaded>>,
     ) -> Option<PreparedTransport> {
         let slot = self.slot(channel, attachment)?;
-        if !matches!(slot.state, State::Pending) {
+        let State::Pending { visit } = slot.state else {
             return None;
-        }
-        let loaded = result.ok();
-        if let Some(Loaded { image, transport }) = loaded {
-            slot.state = State::Ready(image);
-            Some(transport)
-        } else {
-            slot.state = State::Fallback;
-            None
+        };
+        match result {
+            Ok(Some(Loaded { image, transport })) => {
+                slot.state = State::Ready(image);
+                Some(transport)
+            }
+            Ok(None) => {
+                slot.state = State::Fallback;
+                None
+            }
+            Err(_) => {
+                slot.state = State::Retry { visit };
+                None
+            }
         }
     }
 
-    /// Add a ready preview to the history-local graphics frame. A negative row
-    /// leaves partially scrolled images to ordinary scene clipping.
-    pub(super) fn append(
+    /// Observe a visible preview slot and borrow its immutable raster if ready.
+    pub(super) fn visible(
         &mut self,
-        frame: &mut Frame,
         channel: &ChannelId,
         attachment: &AttachmentId,
-        area: PreviewArea,
-    ) {
+    ) -> Option<&Arc<Image>> {
         let visible_frame = self.frame;
-        let Some(slot) = self.slot(channel, attachment) else {
-            return;
-        };
-        if area.row >= i32::from(frame.size.rows) || area.row + i32::from(area.rows) <= 0 {
-            return;
+        let slot = self.slot(channel, attachment)?;
+        slot.observe(visible_frame);
+        match &slot.state {
+            State::Ready(image) => Some(image),
+            _ => None,
         }
-        slot.last_visible = visible_frame;
-        let State::Ready(image) = &slot.state else {
-            return;
-        };
-        let Some(placement) = placement(image, frame.size, area) else {
-            return;
-        };
-        if !frame.images.iter().any(|entry| Arc::ptr_eq(entry, image)) {
-            frame.images.push(Arc::clone(image));
-        }
-        frame.placements.push(placement);
     }
 
     fn slot(&mut self, channel: &ChannelId, attachment: &AttachmentId) -> Option<&mut Slot> {
@@ -233,8 +211,9 @@ impl Cache {
     }
 
     fn evict(&mut self) -> bool {
-        let evictable =
-            |slot: &Slot| slot.last_visible != self.frame && !matches!(slot.state, State::Pending);
+        let evictable = |slot: &Slot| {
+            slot.last_visible != self.frame && !matches!(slot.state, State::Pending { .. })
+        };
         let Some(oldest) = self
             .channels
             .values()
@@ -259,192 +238,22 @@ impl Cache {
     }
 }
 
-fn placement(image: &Image, size: Size, area: PreviewArea) -> Option<Placement> {
-    let max_width = u32::from(area.columns).checked_mul(size.cell_width)?;
-    let max_height = u32::from(area.rows).checked_mul(size.cell_height)?;
-    let cell = [size.cell_width, size.cell_height];
-    if cell.contains(&0) {
-        return None;
-    }
-    let inset = bkpr_tui_framework::tile::vertical_inset(cell[0], cell[1]);
-    let (width, height) = fit_pixels(image, max_width, max_height.checked_sub(2 * inset)?)?;
-    // Kitty can scale the original raster directly when its trailing edges
-    // land on cell boundaries. Choose the closest such fit to the slot center.
-    let centered = |extent: u32, available: u32, cell: u32, inset: u32| {
-        let extent = u64::from(extent);
-        let cell = u64::from(cell);
-        let available = u64::from(available);
-        let inset = u64::from(inset);
-        let first = (extent + inset).div_ceil(cell);
-        let last = (available - inset) / cell;
-        if first > last {
-            return ((available - extent) / 2) as u32;
-        }
-        let end = ((available + extent + cell) / (2 * cell)).clamp(first, last);
-        (end * cell - extent) as u32
-    };
-    let x = centered(width, max_width, cell[0], 0);
-    let y = centered(height, max_height, cell[1], inset);
-    let col = i32::from(area.col) + (x / cell[0]) as i32;
-    let row = area.row.checked_add((y / cell[1]) as i32)?;
-    let [offset_x, offset_y] = [x % cell[0], y % cell[1]];
-    let left = i64::from(col) * i64::from(cell[0]) + i64::from(offset_x);
-    let top = i64::from(row) * i64::from(cell[1]) + i64::from(offset_y);
-    if left >= i64::from(size.cols) * i64::from(cell[0])
-        || top >= i64::from(size.rows) * i64::from(cell[1])
-        || top + i64::from(height) <= 0
-    {
-        return None;
-    }
-    Some(Placement {
-        image_id: image.id,
-        generation: image.generation,
-        placement_id: 0,
-        col,
-        row,
-        offset_x,
-        offset_y,
-        width,
-        height,
-        source_x: 0,
-        source_y: 0,
-        source_width: image.width,
-        source_height: image.height,
-        layer: ImageLayer::BelowText,
-        z: -1,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_partly_visible_preview_preserves_scale_and_the_unclipped_placement() {
-        let image = Image {
-            id: 1,
-            generation: 2,
-            width: 160,
-            height: 90,
-            format: PixelFormat::Rgba,
-            pixels: vec![],
-            source: None,
-        };
-        let size = Size {
-            cols: 20,
-            rows: 10,
-            cell_width: 10,
-            cell_height: 20,
-        };
-        let area = |row| PreviewArea {
-            col: 2,
-            row,
-            columns: 6,
-            rows: 3,
-        };
-        let full = placement(&image, size, area(0)).unwrap();
-        let preview = placement(&image, size, area(-1)).unwrap();
-        assert_eq!((preview.width, preview.height), (60, 33));
-        assert_eq!((preview.width, preview.height), (full.width, full.height));
-        assert_eq!((preview.col, preview.row), (full.col, full.row - 1));
-        assert_eq!(
-            (preview.offset_x, preview.offset_y),
-            (full.offset_x, full.offset_y)
-        );
-        assert_eq!((preview.source_width, preview.source_height), (160, 90));
-        assert_eq!((preview.width + preview.offset_x) % size.cell_width, 0);
-        assert_eq!((preview.height + preview.offset_y) % size.cell_height, 0);
-        assert!(placement(&image, size, area(-2)).is_none());
-    }
-
-    #[test]
-    fn tall_preview_stays_in_its_slot_with_the_full_source() {
-        let image = Image {
-            id: 1,
-            generation: 1,
-            width: 40,
-            height: 80,
-            format: PixelFormat::Rgba,
-            pixels: vec![],
-            source: None,
-        };
-        let size = Size {
-            cols: 6,
-            rows: 3,
-            cell_width: 10,
-            cell_height: 22,
-        };
-        let area = PreviewArea {
-            col: 0,
-            row: 0,
-            columns: 6,
-            rows: 3,
-        };
-        let face_width = u32::from(area.columns) * size.cell_width;
-        let face_height = u32::from(area.rows) * size.cell_height;
-        let p = placement(&image, size, area).unwrap();
-        let left = p.col as u32 * size.cell_width + p.offset_x;
-        let top = p.row as u32 * size.cell_height + p.offset_y;
-        assert!(left + p.width <= face_width);
-        let inset = bkpr_tui_framework::tile::vertical_inset(size.cell_width, size.cell_height);
-        assert!(top >= inset && top + p.height <= face_height - inset);
-        assert_eq!((p.width + p.offset_x) % size.cell_width, 0);
-        assert!(p.height.abs_diff(p.width * 2) <= 1);
-        assert_eq!(
-            (p.source_width, p.source_height),
-            (image.width, image.height)
-        );
-    }
-
-    #[test]
-    fn one_column_preview_keeps_the_complete_image_and_horizontal_alignment() {
-        let image = Image {
-            id: 1,
-            generation: 1,
-            width: 6,
-            height: 30,
-            format: PixelFormat::Rgba,
-            pixels: vec![],
-            source: None,
-        };
-        let size = Size {
-            cols: 1,
-            rows: 3,
-            cell_width: 10,
-            cell_height: 22,
-        };
-        let area = PreviewArea {
-            col: 0,
-            row: 0,
-            columns: 1,
-            rows: 3,
-        };
-        let preview = placement(&image, size, area).unwrap();
-        assert_eq!((preview.width, preview.height), (10, 50));
-        assert_eq!(preview.offset_x + preview.width, size.cell_width);
-    }
-
-    #[test]
-    fn a_failed_preview_does_not_reload_or_block_another_channel() {
+    fn immutable_no_preview_stays_cached_and_does_not_block_another_channel() {
         let mut cache = Cache::default();
         let channel = ChannelId("one".into());
         let other = ChannelId("two".into());
         let attachment = AttachmentId("attachment".into());
         assert!(cache.begin(&channel, &attachment));
         assert!(!cache.begin(&channel, &attachment));
-        assert!(
-            cache
-                .finish(
-                    &channel,
-                    &attachment,
-                    Err(anyhow::anyhow!("decode failure"))
-                )
-                .is_none()
-        );
-        cache.start_frame();
+        assert!(cache.finish(&channel, &attachment, Ok(None)).is_none());
+        cache.start_frame(); // hidden
+        cache.start_frame(); // visible again
         assert!(!cache.begin(&channel, &attachment));
-        assert!(cache.begin(&other, &attachment));
-        cache.cancel(&other, &attachment);
         assert!(cache.begin(&other, &attachment));
     }
 
@@ -462,11 +271,7 @@ mod tests {
         cache.start_frame();
         assert!(!cache.begin(&channel, &next));
         let first = &keys[0];
-        assert!(
-            cache
-                .finish(&channel, first, Err(anyhow::anyhow!("no thumbnail")))
-                .is_none()
-        );
+        assert!(cache.finish(&channel, first, Ok(None)).is_none());
         assert!(cache.begin(&channel, &next));
         assert!(!cache.begin(&channel, &keys[1]));
     }
