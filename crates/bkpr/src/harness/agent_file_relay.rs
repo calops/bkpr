@@ -1,7 +1,7 @@
 //! The Codex supervisor authenticates admission; only the calling MCP process opens files.
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    Payload,
+    Payload, bulk,
     channels::{ChannelRequest, ChannelResponse},
 };
 use rustix::net::{
@@ -51,7 +51,9 @@ pub(super) fn connect(
         bkpr_client::channel_files::with_cancellable_stream(&mut relay, cancel, |stream| {
             let value =
                 super::relay_request(stream, token, &json!({"method":METHOD,"operation":request}))?;
-            if matches!(kind, ReplyKind::Begin) && value.get("ready") == Some(&Value::Bool(true)) {
+            if matches!(kind, ReplyKind::Begin)
+                && bulk::Admission::parse(&value) == Some(bulk::Admission::Ready)
+            {
                 // A newline reader may read ahead. Acknowledge the JSON reply before the sender emits SCM_RIGHTS.
                 stream.write_all(b"+")?;
                 return Ok((Some(receive_stream(stream)?), Payload::Control(value)));
@@ -90,9 +92,16 @@ impl ReplyKind {
     /// Extract metadata and indicate whether the caller needs the admitted upload socket.
     pub(in crate::harness) fn reply(self, payload: Payload) -> Result<(Value, bool)> {
         match (self, payload) {
-            (Self::Begin, Payload::Control(value)) if value["ready"] == true => Ok((value, true)),
+            (Self::Begin, Payload::Control(value))
+                if bulk::Admission::parse(&value) == Some(bulk::Admission::Ready) =>
+            {
+                Ok((value, true))
+            }
             (Self::Status, Payload::Control(value))
-                if value["missing"] == true || value["active"] == true =>
+                if matches!(
+                    bulk::Admission::parse(&value),
+                    Some(bulk::Admission::Missing | bulk::Admission::Active)
+                ) =>
             {
                 Ok((value, false))
             }

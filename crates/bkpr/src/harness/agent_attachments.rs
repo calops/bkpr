@@ -41,7 +41,7 @@ impl AttachmentToolRequest {
                 ensure!(alt_text.is_none(), "status lookup does not accept alt_text");
                 let key =
                     transfer_key.context("channel_upload requires a path or a transfer_key")?;
-                let attachment = client.status(&channel_id, &key)?;
+                let attachment = client.status(&channel_id, &key, cancel)?;
                 Ok(json!({"kind":"attachment_status","transfer_key":key,"attachment":attachment}))
             }
             Self::ChannelUpload {
@@ -88,7 +88,7 @@ impl AttachmentToolRequest {
                     )?;
                     Ok(json!({"kind":"attachment_fetched","attachment":attachment}))
                 } else {
-                    let attachment = client.resolve(&channel_id, &attachment_id)?;
+                    let attachment = client.resolve(&channel_id, &attachment_id, cancel)?;
                     let file = attachment
                         .file
                         .as_ref()
