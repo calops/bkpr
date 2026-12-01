@@ -1,24 +1,46 @@
 //! Presentation of immutable posted files. Identity comes from the selected history, not a row index.
 use super::super::display_label;
-use super::{Chat, Hit, Paint, chat_images};
+use super::{Chat, CopyAction, Hit, Paint, chat_images};
 use crate::attachment_desktop;
 use bkpr_protocol::channels::*;
 use bkpr_tui_framework::{Rect, Theme, tile};
 
-const DOWNLOAD: tile::Action = tile::Action {
-    name: "Download",
-    icon: "\u{f01da}",
-    enabled: true,
-};
+impl CopyAction {
+    pub(in crate::app::chat) const fn button(self) -> tile::Action {
+        let (name, icon) = match self {
+            Self::Save => ("Save", "\u{f0193}"),
+            Self::Download => ("Download", "\u{f01da}"),
+        };
+        tile::Action {
+            name,
+            icon,
+            enabled: true,
+        }
+    }
+
+    fn actions(self) -> &'static tile::Actions {
+        use std::sync::LazyLock;
+        static LOCAL: LazyLock<tile::Actions> =
+            LazyLock::new(|| tile::Actions::new(CopyAction::Save.button(), Some(OPEN)));
+        static REMOTE: LazyLock<tile::Actions> =
+            LazyLock::new(|| tile::Actions::new(CopyAction::Download.button(), Some(OPEN)));
+        match self {
+            Self::Save => &LOCAL,
+            Self::Download => &REMOTE,
+        }
+    }
+}
+
 const OPEN: tile::Action = tile::Action {
     name: "Open",
     icon: "\u{f03cc}",
     enabled: true,
 };
-static FILE_ACTIONS: std::sync::LazyLock<tile::Actions> =
-    std::sync::LazyLock::new(|| tile::Actions::new(DOWNLOAD, Some(OPEN)));
 
-pub(super) fn file_label(attachment: &AttachmentDescriptor) -> tile::Content<'static> {
+pub(super) fn file_label(
+    copy: CopyAction,
+    attachment: &AttachmentDescriptor,
+) -> tile::Content<'static> {
     let file = attachment.file.as_ref();
     let (name, mime) = file.map_or_else(
         || {
@@ -43,7 +65,7 @@ pub(super) fn file_label(attachment: &AttachmentDescriptor) -> tile::Content<'st
         display_label(mime.as_bytes()),
         FileSize(attachment.byte_len).to_string(),
     ];
-    tile::Content::new(lines, &FILE_ACTIONS, attachment.may_have_thumbnail())
+    tile::Content::new(lines, copy.actions(), attachment.may_have_thumbnail())
 }
 
 struct FileSize(u32);
@@ -270,7 +292,11 @@ impl Chat {
         let (key, index) = self.paint.cards.focus?;
         let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
         card.tile.layout.action(index)?;
-        Some(if index == 0 { DOWNLOAD.name } else { OPEN.name })
+        Some(if index == 0 {
+            self.copy_action.button().name
+        } else {
+            OPEN.name
+        })
     }
 
     pub(in crate::app::chat) fn files_visible(&self) -> bool {
@@ -452,7 +478,7 @@ mod tests {
         let mut fixture = Fixture::new(30);
         let top = 2;
         let file = attachment("résumé.pdf", "/private/temp/snapshot");
-        let label = file_label(&file);
+        let label = file_label(CopyAction::Save, &file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].tile.layout;
@@ -525,7 +551,7 @@ mod tests {
                 &mut wanted,
                 &channel,
                 &file,
-                &file_label(&file),
+                &file_label(CopyAction::Save, &file),
                 CardKey { slot, ..KEY },
                 tile::Dimensions {
                     width: 29,
@@ -558,7 +584,7 @@ mod tests {
         let metadata = file.file.as_mut().unwrap();
         metadata.mime_type = "application/octet-stream".into();
         metadata.download_only = true;
-        let label = file_label(&file);
+        let label = file_label(CopyAction::Save, &file);
         let other = CardKey { slot: 1, ..KEY };
         let draw = |f: &mut Fixture| {
             f.draw(KEY, 2, &file, &label);

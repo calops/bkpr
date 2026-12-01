@@ -1,6 +1,6 @@
 use super::super::roles_ui;
 use super::upload::UploadProgress;
-use super::{Active, Anchor, Chat, Draft, Picker, Roster, Send, chat_images};
+use super::{Active, Anchor, Chat, CopyAction, Draft, Picker, Roster, Send, chat_images};
 use bkpr_protocol::{
     ColorSource, Cursor, CursorShape, Frame, ImageKey, SelectionSpan, Size, Style, channels::*,
 };
@@ -37,9 +37,13 @@ pub(in crate::app) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn new(message: ChannelMessage) -> Self {
+    pub(super) fn new(copy: CopyAction, message: ChannelMessage) -> Self {
         let document = markdown::Document::parse(&message.text);
-        let files = message.attachments.iter().map(cards::file_label).collect();
+        let files = message
+            .attachments
+            .iter()
+            .map(|file| cards::file_label(copy, file))
+            .collect();
         Self {
             message,
             document,
@@ -2934,28 +2938,31 @@ mod tests {
                 }),
             })
             .collect();
-        Entry::new(ChannelMessage {
-            message: MessageSummary {
-                id: MessageId(format!("post-{sequence}")),
-                sequence,
-                author: Participant {
-                    id: ParticipantId("user".into()),
-                    kind: ParticipantKind::User,
-                    display_name: "User".into(),
+        Entry::new(
+            CopyAction::Save,
+            ChannelMessage {
+                message: MessageSummary {
+                    id: MessageId(format!("post-{sequence}")),
+                    sequence,
+                    author: Participant {
+                        id: ParticipantId("user".into()),
+                        kind: ParticipantKind::User,
+                        display_name: "User".into(),
+                    },
+                    posted_at_ms: 0,
+                    intent: PostIntent::Note,
+                    mentions: Vec::new(),
+                    mention_spans: Vec::new(),
+                    reply_to: None,
+                    attachments: attachments.iter().map(|file| file.id.clone()).collect(),
+                    source: None,
+                    role: None,
                 },
-                posted_at_ms: 0,
-                intent: PostIntent::Note,
-                mentions: Vec::new(),
-                mention_spans: Vec::new(),
-                reply_to: None,
-                attachments: attachments.iter().map(|file| file.id.clone()).collect(),
-                source: None,
-                role: None,
+                text: String::new(),
+                attachments,
+                current_delegation: None,
             },
-            text: String::new(),
-            attachments,
-            current_delegation: None,
-        })
+        )
     }
 
     struct AttachmentPaint {
@@ -3338,7 +3345,7 @@ mod tests {
                 .flat_map(|row| &row.cells)
                 .map(|cell| cell.text.as_str())
                 .collect();
-            assert!(title.contains("session 0: Downloaded to /client/file.png"));
+            assert!(title.contains("session 0: Saved to /client/file.png"));
         }
     }
 
@@ -4246,28 +4253,31 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, text)| {
-            Entry::new(ChannelMessage {
-                message: MessageSummary {
-                    id: MessageId(format!("message-{index}")),
-                    sequence: index as u64 + 1,
-                    author: Participant {
-                        id: ParticipantId("workspace-user".into()),
-                        kind: ParticipantKind::User,
-                        display_name: "User".into(),
+            Entry::new(
+                CopyAction::Save,
+                ChannelMessage {
+                    message: MessageSummary {
+                        id: MessageId(format!("message-{index}")),
+                        sequence: index as u64 + 1,
+                        author: Participant {
+                            id: ParticipantId("workspace-user".into()),
+                            kind: ParticipantKind::User,
+                            display_name: "User".into(),
+                        },
+                        posted_at_ms: 0,
+                        intent: PostIntent::Note,
+                        mentions: Vec::new(),
+                        mention_spans: Vec::new(),
+                        reply_to: None,
+                        attachments: Vec::new(),
+                        source: None,
+                        role: None,
                     },
-                    posted_at_ms: 0,
-                    intent: PostIntent::Note,
-                    mentions: Vec::new(),
-                    mention_spans: Vec::new(),
-                    reply_to: None,
+                    text: text.into(),
                     attachments: Vec::new(),
-                    source: None,
-                    role: None,
+                    current_delegation: None,
                 },
-                text: text.into(),
-                attachments: Vec::new(),
-                current_delegation: None,
-            })
+            )
         })
         .collect();
         assert!(

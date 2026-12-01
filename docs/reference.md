@@ -1514,7 +1514,7 @@ mode. Endpoints without live roster support don't offer this control.
 of the conversation. Each card uses three rows: the filetype icon and filename,
 the media type, and the readable size. It never shows a snapshot path. Hover anywhere
 on the card, or press Alt-j in the composer, to replace the type and size with
-**Download** and **Open**. The filename and any PNG thumbnail stay visible;
+**Save** (local session) or **Download** (SSH session), and **Open**. The filename and any PNG thumbnail stay visible;
 the buttons don't move neighboring cards. Open is available for every file.
 Tab and Shift-Tab move between actions, Enter activates the action
 named in the key guide, and Esc returns to the composer. Only PNGs request a
@@ -1522,13 +1522,14 @@ bounded thumbnail. Browsing never fetches the original.
 Plain cards are solid rectangles without an outline. Fancy cards round the
 corners of the same theme-colored surface; both modes use the same action targets.
 
-* **Download** opens **Save attachment** with the filename already filled in.
-  Press Enter or click **Download** to save in the displayed **client** Downloads
-  folder, including for SSH sessions. Edit the name or enter a relative path under
+* **Save** (floppy icon) opens **Save attachment** for a local session;
+  **Download** (down-arrow icon) opens **Download attachment** for an SSH session.
+  Both prefill the filename. Press Enter or click the matching button to save in
+  the displayed **client** Downloads folder. Edit the name or enter a relative path under
   that folder; use an absolute path to choose another location. Linux uses the
   XDG Downloads folder (default `~/Downloads`); macOS uses the native Downloads
   folder. No shell expansion is performed. If the destination exists, choose
-  Download again and confirm replacement, or enter a different path. Saving
+  the same action again and confirm replacement, or enter a different path. Saving
   never launches an application.
 * **Open** asks the client desktop to handle the verified file (`gio open` on
   Linux, `/usr/bin/open` on macOS). For local sessions, Bkpr can open a private,
@@ -1537,7 +1538,7 @@ corners of the same theme-colored surface; both modes use the same action target
   as it does for SSH. The cache lives under `$XDG_CACHE_HOME/bkpr/attachments`
   (default `~/.cache/bkpr/attachments`) and holds up to 32 files and 2 GiB.
   Each verified preparation protects that copy from eviction for five minutes.
-  Use Download for a lasting pathname. Open reports **dispatch**, not that a
+  Save or download a copy for a lasting pathname. Open reports **dispatch**, not that a
   viewer displayed the file. If the launcher starts but does not confirm within
   30 seconds, Bkpr reports that the file may already have opened; it does not retry.
 
@@ -1545,8 +1546,8 @@ Open uses the desktop's registered application, including for unfamiliar and
 extensionless files. Bkpr never runs the attachment as a command. A Python
 filename suffix or declared Python MIME type routes the file to the desktop
 text editor through a non-executable `.txt` copy; Bkpr does not inspect the
-contents to recognize Python. Download retains the original name and bytes.
-If the desktop has no handler, Open reports the failure and Download remains available.
+contents to recognize Python. Saving or downloading retains the original name and bytes.
+If the desktop has no handler, Open reports the failure and you can still save a copy.
 
 In a writable channel, type `/role coordinator @`, select an agent from the
 workspace candidate picker, then press Enter again to grant or replace

@@ -71,7 +71,7 @@ pub(super) fn run(
                 ["DISPLAY", "WAYLAND_DISPLAY"]
                     .into_iter()
                     .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty())),
-                "No client desktop display is available; use Download or run Bkpr from a desktop terminal"
+                "No client desktop display is available; save a copy or run Bkpr from a desktop terminal"
             );
             let cache = cache_root();
             let target = client.open_path(channel, descriptor, cache.as_deref(), cancel)?;
@@ -143,7 +143,7 @@ fn desktop_opener(plain_text: bool) -> Result<Command> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn desktop_opener(_plain_text: bool) -> Result<Command> {
-    anyhow::bail!("Desktop Open is unavailable on this client platform; use Download")
+    anyhow::bail!("Desktop Open is unavailable on this client platform; save a copy instead")
 }
 
 fn dispatch(
@@ -159,7 +159,7 @@ fn dispatch(
         .context("creating the desktop opener runtime")?;
     command
         .arg(target.path().context(
-            "The attachment changed or is no longer readable; reopen the attachment or use Download",
+            "The attachment changed or is no longer readable; reopen the attachment or save a copy",
         )?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -176,9 +176,9 @@ async fn launch(command: Command, cancel: &CancellationToken) -> Result<()> {
     check_cancel(cancel)?;
     let mut child = command.spawn().map_err(|error| {
         let advice = if cfg!(target_os = "linux") && error.kind() == io::ErrorKind::NotFound {
-            "gio is missing; install the GLib CLI on the client or use Download"
+            "gio is missing; install the GLib CLI on the client or save a copy"
         } else {
-            "Could not run the client desktop opener; check the desktop session or use Download"
+            "Could not run the client desktop opener; check the desktop session or save a copy"
         };
         anyhow::Error::new(error).context(advice)
     })?;
@@ -190,7 +190,7 @@ async fn launch(command: Command, cancel: &CancellationToken) -> Result<()> {
     .await?;
     ensure!(
         status.success(),
-        "The desktop did not accept Open; check the desktop session and default app for this file type, or use Download ({status})"
+        "The desktop did not accept Open; check the desktop session and default app for this file type, or save a copy ({status})"
     );
     Ok(())
 }
@@ -246,8 +246,9 @@ mod linux_text {
         // Ask GIO for the user's text association, not the file's detected MIME
         // type or a generic file URI handler. The filename is owned by the app info.
         let editor = unsafe { g_app_info_get_default_for_type(c"text/plain".as_ptr(), 0) };
-        let editor = NonNull::new(editor)
-            .context("No client desktop handler is registered for plain text; use Download")?;
+        let editor = NonNull::new(editor).context(
+            "No client desktop handler is registered for plain text; save a copy instead",
+        )?;
         let path = unsafe {
             let filename = g_desktop_app_info_get_filename(editor.as_ptr());
             let path = (!filename.is_null())
@@ -255,8 +256,8 @@ mod linux_text {
             g_object_unref(editor.as_ptr());
             path
         };
-        let path =
-            path.context("The default plain-text handler has no desktop file; use Download")?;
+        let path = path
+            .context("The default plain-text handler has no desktop file; save a copy instead")?;
         ensure!(
             path.is_absolute(),
             "The default plain-text handler has no absolute desktop file"

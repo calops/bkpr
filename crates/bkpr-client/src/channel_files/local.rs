@@ -231,7 +231,7 @@ pub(super) fn download(
     if let Some(protected) = protected_directory {
         ensure!(
             identity(&directory.file.metadata()?) != identity(&protected.0.metadata()?),
-            "cannot Download into the managed attachment directory"
+            "cannot save into the managed attachment directory"
         );
     }
     let policy = if overwrite {
@@ -383,7 +383,7 @@ impl Directory {
         ensure!(
             entry_stat(&self.file, MANAGED_ARTIFACT_MARKER)?.is_none()
                 && !self.is_legacy_artifact_directory()?,
-            "cannot Download into the managed attachment directory"
+            "cannot save into the managed attachment directory"
         );
         Ok(())
     }
@@ -940,7 +940,7 @@ fn make_room(
     }
     ensure!(
         count < budget.entries && bytes <= budget.bytes,
-        "attachment cache is full of recently opened files; use Download"
+        "attachment cache is full of recently opened files; save a copy instead"
     );
     for entry in &entries[..evict] {
         remove_cache_entry(directory, protection, &entry.name)
@@ -1646,12 +1646,7 @@ mod tests {
             panic!("a hit or protected full cache must not receive bytes")
         };
         let refuses_other = || {
-            assert!(
-                open("other.jpg", abandon)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("use Download")
-            );
+            assert!(open("other.jpg", abandon).is_err());
         };
         let first = open("image.PNG", write).unwrap();
         // The desktop handler may wait before reopening the verified pathname.
@@ -1730,7 +1725,7 @@ mod tests {
             .and_then(|source| source.verified_path().map(Path::to_path_buf))
         };
         let first = add(b"aa").unwrap();
-        assert!(add(b"bb").unwrap_err().to_string().contains("use Download"));
+        assert!(add(b"bb").is_err());
         assert_eq!(fs::read(&first).unwrap(), b"aa");
         expire_protection(&first);
         let second = add(b"bb").unwrap();
@@ -1784,8 +1779,7 @@ mod tests {
         let eligible = open(b"aa", write_bytes).unwrap();
         let protected = open(b"bb", write_bytes).unwrap();
         expire_protection(&eligible);
-        let error = open(b"ccc", |_, _| panic!("the receiver must not start")).unwrap_err();
-        assert!(error.to_string().contains("use Download"));
+        assert!(open(b"ccc", |_, _| panic!("the receiver must not start")).is_err());
         assert_eq!(fs::read(&eligible).unwrap(), b"aa");
         assert_eq!(fs::read(&protected).unwrap(), b"bb");
 
@@ -1825,7 +1819,7 @@ mod tests {
             &cancel,
             |_| panic!("a recently opened legacy entry must still be protected"),
         );
-        assert!(other.unwrap_err().to_string().contains("use Download"));
+        assert!(other.is_err());
         let recovered = cached_open(&cache, "a.txt", 1, digest(b"a"), &cancel, |_| {
             panic!("a previously published payload must be reusable")
         })

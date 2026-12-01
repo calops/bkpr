@@ -26,6 +26,38 @@ mod upload;
 pub(super) use upload::DraftTarget;
 use upload::{UploadFlight, UploadJob};
 
+/// Presentation of the same client-side file copy on this session's endpoint.
+#[derive(Clone, Copy, Default)]
+enum CopyAction {
+    #[default]
+    Save,
+    Download,
+}
+
+impl CopyAction {
+    fn for_endpoint(endpoint: &transport::Endpoint) -> Self {
+        if endpoint.is_remote() {
+            Self::Download
+        } else {
+            Self::Save
+        }
+    }
+
+    fn dialog_title(self) -> &'static str {
+        match self {
+            Self::Save => "Save attachment",
+            Self::Download => "Download attachment",
+        }
+    }
+
+    fn past_tense(self) -> &'static str {
+        match self {
+            Self::Save => "Saved",
+            Self::Download => "Downloaded",
+        }
+    }
+}
+
 const PAGE: u16 = 32;
 const HISTORY_ROWS: usize = 160;
 const HISTORY_BYTES: usize = 1024 * 1024;
@@ -375,7 +407,13 @@ impl Job {
                 next_before,
                 ..
             } => Completion::History {
-                entries: messages.into_iter().map(view::Entry::new).collect(),
+                entries: {
+                    let copy = CopyAction::for_endpoint(endpoint);
+                    messages
+                        .into_iter()
+                        .map(|message| view::Entry::new(copy, message))
+                        .collect()
+                },
                 older: next_before.is_some(),
             },
             response => Completion::Response(response),
@@ -449,6 +487,7 @@ pub(super) struct Chat {
     next: u64,
     editor: Option<Editor>,
     path_prompt: Option<(PathTarget, path_form::PathForm)>,
+    copy_action: CopyAction,
     downloads: Option<&'static download_paths::Directory>,
     file_cursor: Option<usize>,
     paint: Paint,
@@ -461,9 +500,10 @@ pub(super) struct Chat {
 }
 
 impl Chat {
-    /// Construct a chat with the physical client's previously resolved Downloads directory.
-    pub(super) fn new() -> Self {
+    /// Bind file actions to this session and the physical client's Downloads directory.
+    pub(super) fn new(endpoint: &transport::Endpoint) -> Self {
         Self {
+            copy_action: CopyAction::for_endpoint(endpoint),
             downloads: download_paths::directory(),
             ..Self::default()
         }
@@ -487,8 +527,8 @@ impl Chat {
             )
         } else {
             (
-                "Save attachment",
-                "Download",
+                self.copy_action.dialog_title(),
+                self.copy_action.button().name,
                 download_paths::suggested_name(&file).into(),
                 None,
             )
@@ -2288,13 +2328,17 @@ impl Chat {
                     }
                     attachment_desktop::Receipt::DownloadedPath(path) => {
                         format!(
-                            "Downloaded to {}",
+                            "{} to {}",
+                            self.copy_action.past_tense(),
                             display_label(path.as_os_str().as_encoded_bytes())
                         )
                     }
                     attachment_desktop::Receipt::DestinationExists(path) => {
                         self.existing_destination = Some((epoch, id, path));
-                        "Destination exists. Choose Download again to replace it or enter another path.".into()
+                        format!(
+                            "Destination exists. Choose {} again to replace it or enter another path.",
+                            self.copy_action.button().name
+                        )
                     }
                 }),
                 result => {
@@ -3293,12 +3337,15 @@ pub(super) mod tests {
         let id = message.id.clone();
         message.attachments.push(file.id.clone());
         let history = &mut chat.active.as_mut().unwrap().history;
-        history.entries.push_back(view::Entry::new(ChannelMessage {
-            message,
-            text: "original message".into(),
-            attachments: vec![file],
-            current_delegation: None,
-        }));
+        history.entries.push_back(view::Entry::new(
+            CopyAction::Save,
+            ChannelMessage {
+                message,
+                text: "original message".into(),
+                attachments: vec![file],
+                current_delegation: None,
+            },
+        ));
         id
     }
 
@@ -3362,12 +3409,15 @@ pub(super) mod tests {
                     .unwrap()
                     .history
                     .entries
-                    .push_front(view::Entry::new(ChannelMessage {
-                        message: posted(41),
-                        text: "different message".into(),
-                        attachments: Vec::new(),
-                        current_delegation: None,
-                    }));
+                    .push_front(view::Entry::new(
+                        CopyAction::Save,
+                        ChannelMessage {
+                            message: posted(41),
+                            text: "different message".into(),
+                            attachments: Vec::new(),
+                            current_delegation: None,
+                        },
+                    ));
                 let mouse = MouseEvent {
                     x,
                     y,
@@ -3406,18 +3456,21 @@ pub(super) mod tests {
             chat.complete(
                 &key,
                 Ok(Completion::History {
-                    entries: vec![view::Entry::new(ChannelMessage {
-                        message,
-                        text: "Preview".into(),
-                        attachments: vec![AttachmentDescriptor {
-                            id: attachment.clone(),
-                            media_type: AttachmentMediaType::Png,
-                            alt_text: None,
-                            byte_len: 113,
-                            file: None,
-                        }],
-                        current_delegation: None,
-                    })],
+                    entries: vec![view::Entry::new(
+                        CopyAction::Save,
+                        ChannelMessage {
+                            message,
+                            text: "Preview".into(),
+                            attachments: vec![AttachmentDescriptor {
+                                id: attachment.clone(),
+                                media_type: AttachmentMediaType::Png,
+                                alt_text: None,
+                                byte_len: 113,
+                                file: None,
+                            }],
+                            current_delegation: None,
+                        }
+                    )],
                     older: false,
                 }),
             )
@@ -3605,12 +3658,15 @@ pub(super) mod tests {
         let key = chat.track(kind);
         chat.active.as_mut().unwrap().history.load = Some(boundary);
         assert!(chat.next_job(false).is_none());
-        let entry = view::Entry::new(ChannelMessage {
-            message: posted(5),
-            text: "older".into(),
-            attachments: Vec::new(),
-            current_delegation: None,
-        });
+        let entry = view::Entry::new(
+            CopyAction::Save,
+            ChannelMessage {
+                message: posted(5),
+                text: "older".into(),
+                attachments: Vec::new(),
+                current_delegation: None,
+            },
+        );
         let page = Completion::History {
             entries: vec![entry],
             older: true,

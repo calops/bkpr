@@ -5898,6 +5898,7 @@ impl App {
             Some(input) => input,
             None => InputPump::new(&socket)?,
         };
+        let chat = chat::Chat::new(&socket);
         Ok(Self {
             socket,
             options,
@@ -5914,7 +5915,7 @@ impl App {
             notification_source: None,
             registry,
             state,
-            chat: chat::Chat::new(),
+            chat,
             roles: roles_ui::State::default(),
             views: HashMap::new(),
             pane_feedback: HashMap::new(),

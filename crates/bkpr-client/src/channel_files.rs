@@ -439,7 +439,7 @@ impl TransferClient<'_> {
             Some(source)
         };
         let cache_root = cache_root.context(
-            "Set an absolute XDG_CACHE_HOME or HOME for the desktop attachment cache, or use Download",
+            "Set an absolute XDG_CACHE_HOME or HOME for the desktop attachment cache, or save a copy",
         )?;
         let name = if plain_text {
             "source.txt"
