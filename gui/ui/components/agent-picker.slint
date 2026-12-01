@@ -1,0 +1,162 @@
+import { ActionSurface, Panel, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+import { Harness, PaneStyle } from "workspaces.slint";
+
+component AgentChoice inherits ActionSurface {
+    in property <Harness> harness;
+    in property <bool> divided;
+
+    label: PaneStyle.harness-name(root.harness);
+
+    if root.divided: Rectangle {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: 1px;
+        background: Theme.rule;
+    }
+
+    Text {
+        x: 11px;
+        width: parent.width - 22px;
+        text: root.label;
+        color: Theme.ink;
+        font-family: Theme.mono;
+        font-size: 15px;
+        font-weight: 650;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component AgentPicker inherits Rectangle {
+    in property <bool> open;
+    in property <string> workspace-name;
+    in property <[Harness]> agents;
+    callback chosen(Harness);
+    callback dismissed();
+
+    public function focus-first() {
+        if (root.open) {
+            if (root.agents.length > 0) { first-choice.focus-action(); }
+            else { cancel.focus-action(); }
+        }
+    }
+
+    private property <float> progress: root.open ? 1 : 0;
+    private property <length> margin: root.width < 345px || root.height < 270px ? 8px : 14px;
+    private property <length> sheet-inset: 10px;
+    private property <length> header-height: 52px;
+    private property <length> header-gap: 4px;
+    private property <length> choice-height: 44px;
+    animate progress { duration: Theme.navigation; easing: ease-out; }
+
+    visible: root.open || root.progress > 0;
+    clip: true;
+    background: black.with-alpha(root.progress * (Theme.dark ? 0.62 : 0.36));
+
+    TouchArea {
+        enabled: root.open;
+        clicked => { root.dismissed(); }
+    }
+
+    Panel {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - root.margin + (1 - root.progress) * 24px;
+        width: max(0px, min(420px, parent.width - 2 * root.margin));
+        height: sheet.preferred-height;
+        opacity: root.progress;
+        accessible-role: groupbox;
+        accessible-label: "New agent in " + root.workspace-name;
+
+        // The sheet, not its backdrop, owns taps between its controls.
+        TouchArea { enabled: root.open; }
+
+        sheet := VerticalLayout {
+            padding: root.sheet-inset;
+            spacing: root.header-gap;
+
+            HorizontalLayout {
+                height: root.header-height;
+                spacing: 6px;
+
+                VerticalLayout {
+                    padding-left: 3px;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+
+                    Text {
+                        text: "New agent";
+                        color: Theme.ink;
+                        font-family: Theme.mono;
+                        font-size: 19px;
+                        font-weight: 750;
+                    }
+                    Text {
+                        text: "Sample pane in " + root.workspace-name;
+                        color: Theme.muted;
+                        font-family: Theme.mono;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+
+                cancel := ActionSurface {
+                    width: 70px;
+                    height: 44px;
+                    enabled: root.open;
+                    label: "Cancel";
+                    activated => { root.dismissed(); }
+
+                    Text {
+                        text: cancel.label;
+                        color: Theme.secondary;
+                        font-family: Theme.mono;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
+
+            choices := SceneScroll {
+                height: min(root.agents.length * root.choice-height, max(0px,
+                    root.height - 2 * root.margin - 2 * root.sheet-inset - root.header-height - root.header-gap));
+                background: Theme.canvas;
+                border-radius: Theme.tile-radius;
+                border-width: 1px;
+                border-color: Theme.rule;
+                clip: true;
+                enabled: root.open;
+                body-height: root.agents.length * root.choice-height;
+
+                VerticalLayout {
+                    y: 0px;
+                    width: choices.width;
+                    height: choices.body-height;
+
+                    first-choice := AgentChoice {
+                        visible: root.agents.length > 0;
+                        height: self.visible ? root.choice-height : 0px;
+                        enabled: root.open && self.visible;
+                        harness: root.agents[0];
+                        activated => { root.chosen(self.harness); }
+                        focused => { choices.reveal(self.absolute-position.y, self.height); }
+                    }
+
+                    for offset in max(0, root.agents.length - 1): AgentChoice {
+                        height: root.choice-height;
+                        enabled: root.open;
+                        harness: root.agents[offset + 1];
+                        divided: true;
+                        activated => { root.chosen(self.harness); }
+                        focused => { choices.reveal(self.absolute-position.y, self.height); }
+                    }
+                }
+            }
+        }
+    }
+}

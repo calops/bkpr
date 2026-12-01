@@ -1,15 +1,9 @@
 import { Theme } from "components/theme.slint";
 import { ActionSurface, BackArrow, SceneScroll } from "components/controls.slint";
-import { Harness, PaneState, ProjectFixture, WorkspaceCard, WorkspaceFixture } from "components/workspaces.slint";
+import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
+import { AgentPicker } from "components/agent-picker.slint";
+import { WorkspaceChat } from "components/workspace-chat.slint";
 import { TerminalScene } from "components/terminal-scene.slint";
-
-component Wordmark inherits Image {
-    source: Theme.dark ? @image-url("../../assets/logo/bkpr-banner-dark.svg")
-                       : @image-url("../../assets/logo/bkpr-banner-light.svg");
-    image-fit: contain;
-    accessible-role: text;
-    accessible-label: "bkpr";
-}
 
 export component AppWindow inherits Window {
     title: "Bkpr · Mobile Design Preview";
@@ -23,22 +17,34 @@ export component AppWindow inherits Window {
 
     private property <bool> compact: root.height < 630px;
     private property <length> gutter: root.width < 345px ? 13px : root.width < 500px ? 18px : 24px;
-    private property <bool> showing-pane;
+    private property <int> view: -1;
+    // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
+    private property <int> desk-route: -3;
+    private property <bool> chatting: root.view <= root.desk-route;
+    private property <int> channel: root.selected-pane == root.desk-route - 1 ? 1 : 0;
+    private property <int> thread-index: 2 * root.selected-workspace + root.channel;
+    private property <bool> showing-pane: root.view >= 0;
+    private property <bool> picking-agent: root.view == -2;
     private property <int> selected-workspace: 0;
     private property <int> selected-pane: -1;
-    private property <float> navigation-progress: root.showing-pane ? 1 : 0;
+    private property <float> navigation-progress: root.showing-pane || root.chatting ? 1 : 0;
     animate navigation-progress { duration: Theme.navigation; easing: ease-in-out; }
 
-    private property <ProjectFixture> mux-project: { name: "bkpr", tint: Theme.dark ? Theme.accent : #005f87 };
-    private property <ProjectFixture> browser-project: { name: "kittybrowser", tint: Theme.dark ? Theme.info : #8700af };
-    private property <ProjectFixture> notes-project: { name: "lab-notes", tint: Theme.dark ? Theme.green : #005faf };
+    private property <ProjectFixture> mux-project: { name: "bkpr", accent: ProjectAccent.blue };
+    private property <ProjectFixture> browser-project: { name: "kittybrowser", accent: ProjectAccent.violet };
+    private property <ProjectFixture> notes-project: { name: "lab-notes", accent: ProjectAccent.green };
 
-    private property <[WorkspaceFixture]> workspaces: [
+    out property <[WorkspaceFixture]> workspaces: [
         {
             name: "bkpr",
             host: "devbox",
             remote: false,
             projects: [root.mux-project, root.browser-project],
+            desk: [
+                { author: "You", own: true, body: "What did the project scan find?" },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser." },
+            ],
+            team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
             panes: [
                 { title: "Mobile design", project: root.mux-project, harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
                 { title: "Native review", project: root.mux-project, harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
@@ -51,6 +57,11 @@ export component AppWindow inherits Window {
             host: "buildbox",
             remote: true,
             projects: [root.notes-project],
+            desk: [
+                { author: "You", own: true, body: "What’s still open for the release?" },
+                { author: "Release checklist", body: "The notes are ready. I’m checking the install instructions against the tag." },
+            ],
+            team: [{ author: "Release checklist", body: "I’ll keep the smoke results together in the release notes." }],
             panes: [
                 { title: "Release checklist", project: root.notes-project, harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
                 { title: "Notes shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
@@ -58,32 +69,45 @@ export component AppWindow inherits Window {
         },
     ];
 
+    in property <[[PaneFixture]]> added-panes;
+    in property <[Harness]> available-agents: [Harness.codex, Harness.claude];
+    in property <[[string]]> posted-messages;
+    in property <[string]> drafts;
+    callback post-sample(int, int, string) -> bool;
+    callback edit-draft(int, int, string);
+    callback create-sample(int, Harness) -> int;
     callback navigated(int, int);
 
     public function show-view(workspace: int, pane: int) {
-        if (pane == -1) {
-            root.showing-pane = false;
-        } else if (workspace >= 0 && workspace < root.workspaces.length
-                && pane >= 0 && pane < root.workspaces[workspace].panes.length) {
-            root.selected-workspace = workspace;
-            root.selected-pane = pane;
-            root.showing-pane = true;
-        }
+        if (workspace < 0 || workspace >= root.workspaces.length) { return; }
+        if (pane < root.desk-route - 1 || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
+        root.selected-workspace = workspace;
+        if (pane != -1) { root.selected-pane = pane; }
+        root.view = pane;
     }
 
     function navigate(workspace: int, pane: int) {
+        let entering-chat = !root.chatting && pane <= root.desk-route;
         root.show-view(workspace, pane);
         if (root.showing-pane) { back.focus-action(); }
+        if (root.picking-agent) { picker.focus-first(); }
+        if (entering-chat) { chat.focus-back(); }
         root.navigated(workspace, pane);
     }
 
+    function launch(workspace: int, harness: Harness) {
+        let pane = root.create-sample(workspace, harness);
+        if (pane >= 0) { root.navigate(workspace, pane); }
+    }
+
     navigation-keys := FocusScope {
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
-            if (event.text == Key.Escape && root.showing-pane) {
+            if (event.text == Key.Escape && root.view != -1) {
                 root.navigate(root.selected-workspace, -1);
                 return accept;
             }
-            if (!root.showing-pane && (event.text == Key.PageDown || event.text == Key.PageUp)) {
+            if (root.view == -1 && (event.text == Key.PageDown || event.text == Key.PageUp)) {
                 let direction = event.text == Key.PageDown ? 1 : -1;
                 overview.scroll-by(direction * overview.height * 0.85);
                 return accept;
@@ -91,81 +115,70 @@ export component AppWindow inherits Window {
             return reject;
         }
 
-        Rectangle {
+        overview := SceneScroll {
             x: (parent.width - self.width) / 2 - root.navigation-progress * parent.width;
             width: min(parent.width, 574px);
             visible: root.navigation-progress < 1;
             background: Theme.backdrop;
             clip: true;
 
-            Rectangle {
-                y: header.height;
-                height: parent.height - header.height;
-                clip: true;
+            enabled: root.view == -1;
+            body-height: overview-content.preferred-height;
 
-                overview := SceneScroll {
-                    enabled: !root.showing-pane;
-                    body-height: overview-content.preferred-height;
+            overview-content := VerticalLayout {
+                y: 0px;
+                width: overview.width;
+                height: self.preferred-height;
+                padding-left: root.gutter;
+                padding-right: root.gutter;
+                padding-top: root.compact ? 11px : 19px;
+                padding-bottom: 16px;
+                spacing: root.compact ? 9px : 13px;
 
-                    overview-content := VerticalLayout {
-                        y: 0px;
-                        width: overview.width;
-                        height: self.preferred-height;
-                        padding-left: root.gutter;
-                        padding-right: root.gutter;
-                        padding-top: root.compact ? 11px : 19px;
-                        padding-bottom: 16px;
-                        spacing: root.compact ? 9px : 13px;
-
-                        Text {
-                            text: "Workspaces";
-                            font-family: Theme.mono;
-                            font-size: root.compact ? 21px : 24px;
-                            font-weight: 650;
-                            color: Theme.ink;
-                        }
-
-                        for workspace[index] in root.workspaces: WorkspaceCard {
-                            workspace: workspace;
-                            compact: root.compact;
-                            enabled: !root.showing-pane;
-                            restore-pane: !root.showing-pane && root.selected-workspace == index ? root.selected-pane : -1;
-                            open-pane(pane) => { root.navigate(index, pane); }
-                            reveal(window-y, height) => { overview.reveal(window-y, height); }
-                        }
-
-                        Text {
-                            height: 21px;
-                            text: "Sample data · No daemon connected";
-                            font-size: 11px;
-                            color: Theme.muted;
-                            font-family: Theme.mono;
-                            vertical-alignment: center;
-                        }
+                HorizontalLayout {
+                    height: root.compact ? 43px : 53px;
+                    spacing: 12px;
+                    Text {
+                        text: "Workspaces";
+                        color: Theme.ink;
+                        font-size: root.compact ? 27px : 32px;
+                        font-weight: 650;
+                        letter-spacing: -1px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Image {
+                        width: parent.height;
+                        source: Theme.dark ? @image-url("../../assets/logo/bkpr-logo-dark.svg")
+                                           : @image-url("../../assets/logo/bkpr-logo-light.svg");
+                        image-fit: contain;
+                        accessible-role: text;
+                        accessible-label: "bkpr";
                     }
                 }
-            }
 
-            header := Rectangle {
-                y: 0px;
-                height: root.compact ? 49px : 59px;
-                background: Theme.masthead;
-
-                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
-
-                Wordmark {
-                    height: parent.height;
-                    x: root.gutter - 6px;
-                    width: self.height * 1.49;
+                for workspace[index] in root.workspaces: WorkspaceCard {
+                    workspace: workspace;
+                    compact: root.compact;
+                    added-panes: root.added-panes[index];
+                    private property <[string]> local-desk: root.posted-messages[index * 2];
+                    desk-preview: self.local-desk.length > 0 ? self.local-desk[self.local-desk.length - 1]
+                        : workspace.desk[workspace.desk.length - 1].body;
+                    enabled: root.view == -1;
+                    restore-pane: root.view == -1 && root.selected-workspace == index ? max(root.desk-route, root.selected-pane) : -1;
+                    open-chat => { root.navigate(index, root.desk-route); }
+                    new-shell => { root.launch(index, Harness.shell); }
+                    new-agent => { root.navigate(index, -2); }
+                    open-pane(pane) => { root.navigate(index, pane); }
+                    reveal(window-y, height) => { overview.reveal(window-y, height); }
                 }
 
                 Text {
-                    x: parent.width - self.width - root.gutter;
-                    width: self.preferred-width;
-                    text: "design preview";
+                    height: 21px;
+                    text: "Sample data · No daemon connected";
+                    font-size: 11px;
                     color: Theme.muted;
                     font-family: Theme.mono;
-                    font-size: 12px;
                     vertical-alignment: center;
                 }
             }
@@ -176,9 +189,11 @@ export component AppWindow inherits Window {
             y: 0px;
             width: parent.width;
             height: parent.height;
-            visible: root.showing-pane || root.navigation-progress > 0;
+            visible: root.selected-pane > root.desk-route && (root.showing-pane || root.navigation-progress > 0);
             workspace: root.workspaces[root.selected-workspace];
-            pane: self.workspace.panes[max(0, root.selected-pane)];
+            fresh: root.selected-pane >= self.workspace.panes.length;
+            pane: self.fresh ? root.added-panes[root.selected-workspace][root.selected-pane - self.workspace.panes.length]
+                             : self.workspace.panes[max(0, root.selected-pane)];
 
             back := ActionSurface {
                 x: parent.width - self.width - 12px;
@@ -191,6 +206,29 @@ export component AppWindow inherits Window {
                 activated => { root.navigate(root.selected-workspace, -1); }
                 BackArrow {}
             }
+        }
+
+        chat := WorkspaceChat {
+            x: (1 - root.navigation-progress) * parent.width;
+            width: parent.width; height: parent.height;
+            visible: root.selected-pane <= root.desk-route && (root.chatting || root.navigation-progress > 0);
+            active: root.chatting;
+            workspace: root.workspaces[root.selected-workspace];
+            channel: root.channel;
+            draft: root.drafts[root.thread-index];
+            posted: root.posted-messages[root.thread-index];
+            back => { root.navigate(root.selected-workspace, -1); }
+            select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
+            edit-draft(text) => { root.edit-draft(root.selected-workspace, root.channel, text); }
+            post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+        }
+
+        picker := AgentPicker {
+            open: root.picking-agent;
+            workspace-name: root.workspaces[root.selected-workspace].name;
+            agents: root.available-agents;
+            chosen(harness) => { root.launch(root.selected-workspace, harness); }
+            dismissed => { root.navigate(root.selected-workspace, -1); }
         }
     }
 }

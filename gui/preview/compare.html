@@ -50,13 +50,18 @@
   <script>
     (() => {
       const frames = [...document.querySelectorAll("iframe")];
-      // The wrapper survives Trunk reloading either frame, so the latest view
-      // can be reapplied as each fresh app comes online.
+      // The wrapper survives Trunk reloading either frame. Replay accepted
+      // local updates before restoring the selected view.
+      const updates = [];
       let view = null;
       let mirroring = false;
 
+      function bridge(frame) {
+        return frame.contentDocument?.defaultView?.bkprPreviewBridge;
+      }
+
       function mirror(frame) {
-        const showView = frame.contentDocument?.defaultView?.bkprPreviewBridge?.showView;
+        const showView = bridge(frame)?.showView;
         if (!view || !showView) return;
         mirroring = true;
         try {
@@ -67,8 +72,17 @@
       }
 
       window.bkprPreviewComparison = {
-        ready(frame) {
-          if (frames.includes(frame)) mirror(frame);
+        ready(frame, target) {
+          if (!frames.includes(frame) || bridge(frame) !== target) return;
+          for (const [method, args] of updates) target[method](...args);
+          mirror(frame);
+        },
+        changed(source, method, args) {
+          if (!frames.includes(source)) return;
+          updates.push([method, args]);
+          for (const frame of frames) {
+            if (frame !== source) bridge(frame)?.[method]?.(...args);
+          }
         },
         navigated(source, workspace, pane) {
           if (mirroring || !frames.includes(source)) return;

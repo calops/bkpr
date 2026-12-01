@@ -1,0 +1,112 @@
+import { ActionSurface, BackArrow } from "controls.slint";
+import { SamplePost, WorkspaceFixture } from "workspaces.slint";
+import { Theme } from "theme.slint";
+
+component Post inherits VerticalLayout {
+    in property <string> author;
+    in property <string> body;
+    in property <bool> own;
+    spacing: 4px;
+    Text { text: root.author; color: root.own ? Theme.secondary : Theme.ink; font-family: Theme.mono; font-weight: 700; font-size: 13px; }
+    Text { text: root.body; color: Theme.ink; font-size: 15px; wrap: word-wrap; }
+}
+
+component ChannelTab inherits ActionSurface {
+    in property <bool> selected;
+    height: 44px;
+    Text {
+        text: root.label;
+        color: root.selected ? Theme.ink : Theme.muted;
+        font-family: Theme.mono;
+        font-size: 14px;
+        font-weight: root.selected ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.selected: Rectangle {
+        height: 2px; width: 34px; y: parent.height - self.height;
+        background: Theme.ink;
+    }
+}
+
+export component WorkspaceChat inherits Rectangle {
+    in property <WorkspaceFixture> workspace;
+    in property <int> channel;
+    in property <[string]> posted;
+    in property <string> draft;
+    in property <bool> active;
+    callback back();
+    callback select-channel(int);
+    callback edit-draft(string);
+    callback post(string);
+    public function focus-back() { back-button.focus-action(); }
+
+    private property <string> channel-name: root.channel == 0 ? "#desk" : "#team";
+    private property <[SamplePost]> history: root.channel == 0 ? root.workspace.desk : root.workspace.team;
+
+    background: Theme.card-face;
+    clip: true;
+    changed draft => { if (entry.text != root.draft) { entry.text = root.draft; } }
+
+    VerticalLayout {
+        HorizontalLayout {
+            height: 57px; padding-left: 6px; padding-right: 16px; spacing: 8px;
+            back-button := ActionSurface {
+                width: 44px; height: 44px; label: "Back to workspaces"; enabled: root.active;
+                activated => { root.back(); }
+                BackArrow {}
+            }
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1;
+                Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
+                Text { text: "Workspace chat"; color: Theme.muted; font-size: 12px; }
+            }
+            Text { text: root.workspace.host; font-family: Theme.mono; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            padding-left: 16px; alignment: start;
+            ChannelTab { width: 76px; label: "#desk"; selected: root.channel == 0; enabled: root.active; activated => { root.select-channel(0); } }
+            ChannelTab { width: 76px; label: "#team"; selected: root.channel == 1; enabled: root.active; activated => { root.select-channel(1); } }
+        }
+        Rectangle { height: 1px; background: Theme.rule; }
+        thread := Flickable {
+            vertical-stretch: 1; min-height: 0px;
+            interactive: root.active;
+            content-width: self.width;
+            content-height: max(self.height, messages.preferred-height);
+            property <length> extent: self.content-height - self.height;
+            changed extent => { self.content-y = -self.extent; }
+            messages := VerticalLayout {
+                y: 0px; width: thread.width; height: self.preferred-height;
+                padding: 18px; spacing: 19px;
+                for item in root.history: Post { author: item.author; body: item.body; own: item.own; }
+                for text in root.posted: Post { author: "You"; body: text; own: true; }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.rule; }
+        VerticalLayout {
+            padding-left: 14px; padding-right: 14px; padding-top: 6px; padding-bottom: 8px;
+            HorizontalLayout {
+                height: 46px; spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1; min-width: 0px;
+                    if entry.text == "": Text { width: parent.width; text: "Message " + root.channel-name; color: Theme.muted; font-size: 15px; vertical-alignment: center; }
+                    entry := TextInput {
+                        width: parent.width; height: parent.height;
+                        enabled: root.active; single-line: true; color: Theme.ink;
+                        font-size: 15px; vertical-alignment: center;
+                        accessible-label: "Message " + root.channel-name;
+                        edited => { root.edit-draft(self.text); }
+                        accepted => { if (self.text != "") { root.post(self.text); } }
+                    }
+                }
+                ActionSurface {
+                    width: 54px; label: "Send preview message"; enabled: root.active && entry.text != "";
+                    activated => { root.post(entry.text); }
+                    Text { text: "Send"; font-size: 14px; font-weight: 700; color: parent.enabled ? Theme.ink : Theme.muted; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            Text { text: "Local preview · no messages are delivered"; color: Theme.muted; font-size: 11px; }
+        }
+    }
+}

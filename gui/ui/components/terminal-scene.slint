@@ -30,8 +30,16 @@ component TranscriptBlock inherits Rectangle {
 export component TerminalScene inherits Rectangle {
     in property <PaneFixture> pane;
     in property <WorkspaceFixture> workspace;
+    in property <bool> fresh;
 
     private property <bool> release-sample: root.pane.project.name == "lab-notes";
+    private property <[TranscriptRow]> fresh-rows: [
+        { content: "# sample pane · offline", tint: Theme.muted },
+        { content: "", tint: Theme.ink },
+        { content: root.pane.directory, tint: Theme.secondary },
+        { content: root.pane.harness == Harness.shell ? root.workspace.host + " $ ▌"
+                 : root.pane.harness == Harness.codex ? ">_ OpenAI Codex" : "✻ Claude Code", tint: Theme.accent },
+    ];
     private property <[TranscriptRow]> shell-rows: [
         { content: "$ git log -3 --oneline", tint: Theme.ink },
         { content: root.release-sample ? "f61b2de Update release notes" : "2c25a10 Refine pane layout", tint: Theme.secondary },
@@ -77,7 +85,7 @@ export component TerminalScene inherits Rectangle {
         x: 13px;
         y: 12px;
         width: root.width - self.x;
-        rows: [
+        rows: root.fresh ? root.fresh-rows : [
             { content: "# sample transcript · offline", tint: Theme.muted },
             { content: "", tint: Theme.ink },
             { content: "$ dirs", tint: Theme.ink },
@@ -88,6 +96,7 @@ export component TerminalScene inherits Rectangle {
     }
 
     TranscriptBlock {
+        visible: !root.fresh;
         x: intro.x;
         y: intro.y + intro.height + intro.row-height;
         width: intro.width;
