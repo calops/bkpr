@@ -10,8 +10,26 @@
   <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/NOTICE">
   <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/MaterialDesign-LICENSE">
   <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/Apache-2.0.txt">
+  <link data-trunk rel="copy-file" href="compare.html">
   <link rel="icon" type="image/svg+xml" href="bkpr-favicon-light.svg">
   <link rel="icon" type="image/svg+xml" href="bkpr-favicon-dark.svg" media="(prefers-color-scheme: dark)">
+  <script>
+    (() => {
+      const frame = window.frameElement;
+      const comparison = frame && window.parent.bkprPreviewComparison;
+      const bridge = {
+        isComparison: () => Boolean(comparison),
+        navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
+        ready(showView) {
+          queueMicrotask(() => {
+            bridge.showView = showView;
+            comparison.ready(frame);
+          });
+        },
+      };
+      window.bkprPreviewBridge = bridge;
+    })();
+  </script>
   <link data-trunk rel="rust" href="Cargo.toml">
   <style>
     html, body {

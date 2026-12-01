@@ -4,11 +4,17 @@ import { ActionSurface, Caps, Panel } from "controls.slint";
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
 
+export struct ProjectFixture {
+    name: string,
+    tint: color,
+}
+
 export struct PaneFixture {
     title: string,
     harness: Harness,
     status: PaneState,
     branch: string,
+    project: ProjectFixture,
     directory: string,
 }
 
@@ -16,16 +22,13 @@ export struct WorkspaceFixture {
     name: string,
     host: string,
     remote: bool,
+    projects: [ProjectFixture],
     panes: [PaneFixture],
 }
 
 export global PaneStyle {
     pure public function harness-name(harness: Harness) -> string {
         return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude" : "Shell";
-    }
-
-    pure public function harness-tint(harness: Harness) -> color {
-        return harness == Harness.codex ? Theme.accent : harness == Harness.claude ? Theme.info : Theme.secondary;
     }
 
     pure public function status-name(status: PaneState) -> string {
@@ -41,8 +44,9 @@ export global PaneStyle {
     }
 }
 
-export component PaneMark inherits Rectangle {
+component PaneMark inherits Rectangle {
     in property <Harness> harness;
+    in property <color> tint;
     in property <length> size: 15px;
     width: root.size;
     min-height: root.size;
@@ -51,7 +55,7 @@ export component PaneMark inherits Rectangle {
         font-family: Theme.mono;
         font-size: root.size * 0.78;
         font-weight: 650;
-        color: Theme.secondary;
+        color: root.tint;
         vertical-alignment: center;
         accessible-role: none;
     }
@@ -59,11 +63,11 @@ export component PaneMark inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: root.size; height: root.size;
         source: @image-url("../../../crates/bkpr-client/assets/bee.svg");
-        colorize: PaneStyle.harness-tint(root.harness);
+        colorize: root.tint;
     }
 }
 
-export component StatusBadge inherits Rectangle {
+component StatusBadge inherits Rectangle {
     in property <PaneState> status;
     private property <color> tint: PaneStyle.status-tint(root.status);
 
@@ -104,9 +108,9 @@ component PaneRow inherits ActionSurface {
     private property <length> content-height: root.title-line-height + root.metadata-line-height + 1px;
     private property <length> content-y: (root.height - root.content-height) / 2;
     private property <length> state-width: 65px;
-    private property <length> marker-y: root.content-y + root.title-line-height / 2;
 
     label: root.pane.title + ", " + PaneStyle.harness-name(root.pane.harness) + ", " + PaneStyle.status-name(root.pane.status)
+        + ", " + root.pane.project.name
         + (root.has-branch ? ", branch " + root.pane.branch : "");
     height: root.compact ? 49px : 53px;
     border-radius: 0px;
@@ -115,31 +119,16 @@ component PaneRow inherits ActionSurface {
         if (root.restore-focus) { root.focus-action(); }
     }
 
-    Rectangle {
-        x: 16px;
-        y: 0px;
-        width: 1px;
-        height: root.last ? root.marker-y + 1px : root.height;
-        background: Theme.border;
-    }
-
-    Rectangle {
-        x: 17px;
-        y: root.marker-y;
-        width: 6px;
-        height: 1px;
-        background: Theme.border;
-    }
-
     PaneMark {
-        x: 23px;
+        x: 10px;
         y: root.content-y;
         height: root.title-line-height;
         harness: root.pane.harness;
+        tint: root.pane.project.tint;
     }
 
     VerticalLayout {
-        x: 45px;
+        x: 34px;
         y: root.content-y;
         width: parent.width - self.x - 11px;
         height: root.content-height;
@@ -173,31 +162,16 @@ component PaneRow inherits ActionSurface {
             height: root.metadata-line-height;
             spacing: 6px;
 
-            HorizontalLayout {
-                padding-left: 2px;
-                spacing: 5px;
+            Text {
+                text: root.pane.branch;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 12px;
                 horizontal-stretch: 1;
                 min-width: 0px;
-
-                if root.has-branch: Rectangle {
-                    width: 8px;
-                    height: 10px;
-
-                    Rectangle { x: 0px; y: 0px; width: 1px; height: 6px; background: Theme.border; }
-                    Rectangle { x: 1px; y: 5px; width: 7px; height: 1px; background: Theme.border; }
-                }
-
-                Text {
-                    text: root.pane.branch;
-                    color: Theme.muted;
-                    font-family: Theme.mono;
-                    font-size: 12px;
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    accessible-role: none;
-                }
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
             }
 
             Text {
@@ -213,7 +187,7 @@ component PaneRow inherits ActionSurface {
     }
 
     if !root.last: Rectangle {
-        x: 45px;
+        x: 34px;
         y: root.height - 1px;
         width: parent.width - self.x - 11px;
         height: 1px;
@@ -221,7 +195,7 @@ component PaneRow inherits ActionSurface {
     }
 }
 
-export component WorkspaceCard inherits Rectangle {
+export component WorkspaceCard inherits Panel {
     in property <WorkspaceFixture> workspace;
     in property <bool> compact;
     in property <bool> enabled: true;
@@ -232,22 +206,15 @@ export component WorkspaceCard inherits Rectangle {
     preferred-height: group.preferred-height;
 
     group := VerticalLayout {
+        padding: 3px;
         Rectangle {
             height: root.compact ? 45px : 49px;
-
-            if root.workspace.panes.length > 0: Rectangle {
-                x: 18px;
-                y: parent.height / 2 + 8px;
-                width: 1px;
-                height: parent.height - self.y;
-                background: Theme.border;
-            }
 
             Image {
                 x: 10px;
                 y: (parent.height - self.height) / 2;
                 source: @image-url("../../../crates/bkpr-client/assets/hive.svg");
-                colorize: root.workspace.remote ? Theme.info : Theme.secondary;
+                colorize: Theme.secondary;
                 width: 17px;
                 height: 17px;
             }
@@ -289,23 +256,30 @@ export component WorkspaceCard inherits Rectangle {
             }
         }
 
-        if root.workspace.panes.length > 0: Panel {
-            preferred-height: lanes.preferred-height;
-            clip: true;
-
-            lanes := VerticalLayout {
-                padding: 2px;
-
-                for pane[index] in root.workspace.panes: PaneRow {
-                    pane: pane;
-                    compact: root.compact;
-                    last: index + 1 == root.workspace.panes.length;
-                    enabled: root.enabled;
-                    restore-focus: root.restore-pane == index;
-                    activated => { root.open-pane(index); }
-                    focused => { root.reveal(self.absolute-position.y, self.height); }
-                }
+        HorizontalLayout {
+            padding-left: 36px;
+            padding-right: 11px;
+            padding-bottom: 8px;
+            spacing: 12px;
+            alignment: start;
+            for project in root.workspace.projects: Text {
+                text: project.name;
+                color: project.tint;
+                font-family: Theme.mono;
+                font-size: 13px;
+                font-weight: 650;
             }
+        }
+
+        Rectangle { height: 1px; background: Theme.rule; }
+        for pane[index] in root.workspace.panes: PaneRow {
+            pane: pane;
+            compact: root.compact;
+            last: index + 1 == root.workspace.panes.length;
+            enabled: root.enabled;
+            restore-focus: root.restore-pane == index;
+            activated => { root.open-pane(index); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
         }
     }
 }

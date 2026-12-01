@@ -1,7 +1,7 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, Glyph, Icon, SceneScroll } from "components/controls.slint";
-import { Harness, PaneState, WorkspaceCard, WorkspaceFixture } from "components/workspaces.slint";
-import { PaneDetail } from "components/pane-detail.slint";
+import { ActionSurface, BackArrow, SceneScroll } from "components/controls.slint";
+import { Harness, PaneState, ProjectFixture, WorkspaceCard, WorkspaceFixture } from "components/workspaces.slint";
+import { TerminalScene } from "components/terminal-scene.slint";
 
 component Wordmark inherits Image {
     source: Theme.dark ? @image-url("../../assets/logo/bkpr-banner-dark.svg")
@@ -29,67 +29,81 @@ export component AppWindow inherits Window {
     private property <float> navigation-progress: root.showing-pane ? 1 : 0;
     animate navigation-progress { duration: Theme.navigation; easing: ease-in-out; }
 
+    private property <ProjectFixture> mux-project: { name: "bkpr", tint: Theme.dark ? Theme.accent : #005f87 };
+    private property <ProjectFixture> browser-project: { name: "kittybrowser", tint: Theme.dark ? Theme.info : #8700af };
+    private property <ProjectFixture> notes-project: { name: "lab-notes", tint: Theme.dark ? Theme.green : #005faf };
+
     private property <[WorkspaceFixture]> workspaces: [
         {
             name: "bkpr",
             host: "devbox",
             remote: false,
+            projects: [root.mux-project, root.browser-project],
             panes: [
-                { title: "Mobile design", harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
-                { title: "Native review", harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
-                { title: "Project shell", harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/projects/bkpr" },
+                { title: "Mobile design", project: root.mux-project, harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
+                { title: "Native review", project: root.mux-project, harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
+                { title: "Project shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/projects/bkpr" },
+                { title: "Browser preview", project: root.browser-project, harness: Harness.codex, status: PaneState.idle, branch: "main", directory: "~/projects/kittybrowser" },
             ],
         },
         {
             name: "lab-notes",
             host: "buildbox",
             remote: true,
+            projects: [root.notes-project],
             panes: [
-                { title: "Release checklist", harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
-                { title: "Notes shell", harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
+                { title: "Release checklist", project: root.notes-project, harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
+                { title: "Notes shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
             ],
         },
     ];
 
-    function open-pane(workspace: int, pane: int) {
-        root.selected-workspace = workspace;
-        root.selected-pane = pane;
-        detail.reset-scroll();
-        root.showing-pane = true;
-        back.focus-action();
+    callback navigated(int, int);
+
+    public function show-view(workspace: int, pane: int) {
+        if (pane == -1) {
+            root.showing-pane = false;
+        } else if (workspace >= 0 && workspace < root.workspaces.length
+                && pane >= 0 && pane < root.workspaces[workspace].panes.length) {
+            root.selected-workspace = workspace;
+            root.selected-pane = pane;
+            root.showing-pane = true;
+        }
+    }
+
+    function navigate(workspace: int, pane: int) {
+        root.show-view(workspace, pane);
+        if (root.showing-pane) { back.focus-action(); }
+        root.navigated(workspace, pane);
     }
 
     navigation-keys := FocusScope {
         key-pressed(event) => {
             if (event.text == Key.Escape && root.showing-pane) {
-                root.showing-pane = false;
+                root.navigate(root.selected-workspace, -1);
                 return accept;
             }
-            if (event.text == Key.PageDown || event.text == Key.PageUp) {
+            if (!root.showing-pane && (event.text == Key.PageDown || event.text == Key.PageUp)) {
                 let direction = event.text == Key.PageDown ? 1 : -1;
-                if (root.showing-pane) {
-                    detail.scroll-by(direction * detail.height * 0.85);
-                } else {
-                    overview.scroll-by(direction * overview.height * 0.85);
-                }
+                overview.scroll-by(direction * overview.height * 0.85);
                 return accept;
             }
             return reject;
         }
 
         Rectangle {
+            x: (parent.width - self.width) / 2 - root.navigation-progress * parent.width;
             width: min(parent.width, 574px);
-            background: Theme.canvas;
+            visible: root.navigation-progress < 1;
+            background: Theme.backdrop;
             clip: true;
 
-            pages := Rectangle {
+            Rectangle {
                 y: header.height;
                 height: parent.height - header.height;
                 clip: true;
 
                 overview := SceneScroll {
-                    x: -root.navigation-progress * parent.width;
-                    visible: root.navigation-progress < 1;
                     enabled: !root.showing-pane;
                     body-height: overview-content.preferred-height;
 
@@ -116,7 +130,7 @@ export component AppWindow inherits Window {
                             compact: root.compact;
                             enabled: !root.showing-pane;
                             restore-pane: !root.showing-pane && root.selected-workspace == index ? root.selected-pane : -1;
-                            open-pane(pane) => { root.open-pane(index, pane); }
+                            open-pane(pane) => { root.navigate(index, pane); }
                             reveal(window-y, height) => { overview.reveal(window-y, height); }
                         }
 
@@ -128,27 +142,6 @@ export component AppWindow inherits Window {
                             font-family: Theme.mono;
                             vertical-alignment: center;
                         }
-                    }
-                }
-
-                detail := SceneScroll {
-                    x: (1 - root.navigation-progress) * parent.width;
-                    visible: root.showing-pane || root.navigation-progress > 0;
-                    enabled: root.showing-pane;
-                    background: Theme.canvas;
-                    body-height: detail-content.preferred-height;
-
-                    detail-content := PaneDetail {
-                        y: 0px;
-                        width: detail.width;
-                        height: self.preferred-height;
-                        padding-left: root.gutter;
-                        padding-right: root.gutter;
-                        padding-top: root.compact ? 11px : 19px;
-                        padding-bottom: 16px;
-                        compact: root.compact;
-                        workspace: root.workspaces[root.selected-workspace];
-                        pane: self.workspace.panes[max(0, root.selected-pane)];
                     }
                 }
             }
@@ -164,34 +157,6 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     x: root.gutter - 6px;
                     width: self.height * 1.49;
-                    visible: !root.showing-pane;
-                }
-
-                back := ActionSurface {
-                    visible: root.showing-pane;
-                    enabled: root.showing-pane;
-                    label: "Back to Workspaces";
-                    beveled: true;
-                    x: root.gutter - 4px;
-                    width: 134px;
-                    height: 44px;
-                    activated => { root.showing-pane = false; }
-
-                    HorizontalLayout {
-                        spacing: 7px;
-                        padding-left: 12px;
-                        alignment: start;
-
-                        Icon { glyph: Glyph.back; tint: Theme.secondary; size: 18px; }
-                        Text {
-                            text: "Workspaces";
-                            font-size: 14px;
-                            font-weight: 650;
-                            color: Theme.ink;
-                            vertical-alignment: center;
-                            accessible-role: none;
-                        }
-                    }
                 }
 
                 Text {
@@ -203,6 +168,28 @@ export component AppWindow inherits Window {
                     font-size: 12px;
                     vertical-alignment: center;
                 }
+            }
+        }
+
+        TerminalScene {
+            x: (1 - root.navigation-progress) * parent.width;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            visible: root.showing-pane || root.navigation-progress > 0;
+            workspace: root.workspaces[root.selected-workspace];
+            pane: self.workspace.panes[max(0, root.selected-pane)];
+
+            back := ActionSurface {
+                x: parent.width - self.width - 12px;
+                y: parent.height - self.height - 12px;
+                width: 48px;
+                height: 48px;
+                label: "Back to workspaces";
+                enabled: root.showing-pane;
+                beveled: true;
+                activated => { root.navigate(root.selected-workspace, -1); }
+                BackArrow {}
             }
         }
     }

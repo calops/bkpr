@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bkpr mobile preview · PaperColor comparison</title>
+  <meta name="color-scheme" content="light dark">
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: light-dark(#eee, #222);
+      font: 14px/1.5 system-ui, sans-serif;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(260px, 430px));
+      justify-content: safe center;
+      gap: 16px;
+    }
+
+    figure { margin: 0; }
+    figcaption { margin-bottom: 8px; }
+
+    iframe {
+      display: block;
+      width: 100%;
+      height: clamp(400px, calc(100dvh - 61px), 840px);
+      border: 0;
+      background: light-dark(#fafafa, #131313);
+    }
+
+    .light { color-scheme: only light; }
+    .dark { color-scheme: only dark; }
+  </style>
+</head>
+<body>
+  <noscript>Enable JavaScript to run the Bkpr mobile design preview.</noscript>
+  <main>
+    <figure>
+      <figcaption>PaperColor Light</figcaption>
+      <iframe class="light" title="PaperColor Light mobile preview"></iframe>
+    </figure>
+    <figure>
+      <figcaption>PaperColor Dark</figcaption>
+      <iframe class="dark" title="PaperColor Dark mobile preview"></iframe>
+    </figure>
+  </main>
+  <script>
+    (() => {
+      const frames = [...document.querySelectorAll("iframe")];
+      // The wrapper survives Trunk reloading either frame, so the latest view
+      // can be reapplied as each fresh app comes online.
+      let view = null;
+      let mirroring = false;
+
+      function mirror(frame) {
+        const showView = frame.contentDocument?.defaultView?.bkprPreviewBridge?.showView;
+        if (!view || !showView) return;
+        mirroring = true;
+        try {
+          showView(...view);
+        } finally {
+          mirroring = false;
+        }
+      }
+
+      window.bkprPreviewComparison = {
+        ready(frame) {
+          if (frames.includes(frame)) mirror(frame);
+        },
+        navigated(source, workspace, pane) {
+          if (mirroring || !frames.includes(source)) return;
+          view = [workspace, pane];
+          for (const frame of frames) {
+            if (frame !== source) mirror(frame);
+          }
+        },
+      };
+      for (const frame of frames) frame.src = "./";
+    })();
+  </script>
+</body>
+</html>
