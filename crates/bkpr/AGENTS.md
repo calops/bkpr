@@ -18,6 +18,8 @@ Codex thread defaults query the existing private app server through a loopback W
 
 Channel file tools open explicit source and destination paths in the calling MCP helper, never in the Codex supervisor or the daemon. The authenticated Codex relay hands the caller a single admitted upload stream, not the launch credential or a general request connection. Use the already locked `rustix` (`net`, MIT/Apache-2.0) for owned `SCM_RIGHTS` descriptors instead of raw ancillary parsing. MCP replies carry only metadata; local access denial never triggers a daemon download. Explicit save publishes a fresh file without clobbering.
 
+The Codex caller keeps its relay control socket through the final upload receipt. The supervisor revokes the data socket on caller exit, control disconnect or relay shutdown. AGY admits one binding-changing call at a time; while a file call holds that slot its reader still processes ping and matching cancellation. File workers decide whether FIN completed; MCP must not turn a drained receipt into an unknown outcome.
+
 Role MCP tools use the same managed launch authentication as channel tools. Native adapters accept exactly one channel or role wake pointer per notification. Preserve shared notification generations, launch-local binding validation and the harness's own consent and acknowledgement rules.
 
 ## Installation boundaries

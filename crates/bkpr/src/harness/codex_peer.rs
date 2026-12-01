@@ -1,5 +1,5 @@
 //! Narrow provenance port of core transport.rs/harness_process.rs; keep kernel birth checks aligned.
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 #[cfg(target_os = "linux")]
@@ -24,7 +24,7 @@ impl Root {
 pub(super) struct Peer {
     process: Process,
     #[cfg(target_os = "linux")]
-    pidfd: std::os::fd::OwnedFd,
+    pidfd: OwnedFd,
     #[cfg(target_os = "macos")]
     version: u32,
 }
@@ -66,6 +66,46 @@ impl Peer {
             current = process(parent)?;
         }
         anyhow::bail!("Codex relay peer is outside this owned launch")
+    }
+
+    /// Begin the handoff with an exit witness, then wait for the caller's lifetime
+    /// or the watch-only control socket to end. These are independent: another
+    /// process holding the control socket open cannot extend the caller's lifetime.
+    pub fn hold_upload_lease(
+        &self,
+        relay: &UnixStream,
+        handoff: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let exit = &self.pidfd;
+        #[cfg(target_os = "macos")]
+        let exit = darwin_watch_exit(self.process.pid)?;
+        // Darwin registers a PID; check the audit-token version after installing
+        // the watch. The handoff separately checks full ancestry after the ACK.
+        self.pinned()?;
+        handoff()?;
+        let mut descriptors = [
+            libc::pollfd {
+                fd: relay.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: exit.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // EOF, relay shutdown and unsolicited control traffic all end the lease.
+            if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } >= 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -133,7 +173,7 @@ fn process(pid: i32) -> Result<Process> {
 
 #[cfg(target_os = "linux")]
 fn platform_peer(stream: &UnixStream) -> Result<Peer> {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::FromRawFd;
     let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     ensure!(
@@ -255,6 +295,31 @@ fn darwin_version(pid: i32) -> Result<u32> {
     Ok(unique.version as u32)
 }
 #[cfg(target_os = "macos")]
+fn darwin_watch_exit(pid: i32) -> Result<OwnedFd> {
+    use anyhow::Context;
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("Codex relay peer kqueue");
+    }
+    let exit = unsafe { OwnedFd::from_raw_fd(fd) };
+    rustix::io::fcntl_setfd(&exit, rustix::io::FdFlags::CLOEXEC)?;
+    let event = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    if unsafe { libc::kevent(fd, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("observing Codex relay peer exit");
+    }
+    Ok(exit)
+}
+
+#[cfg(target_os = "macos")]
 fn platform_peer(stream: &UnixStream) -> Result<Peer> {
     let mut token = [0_u32; 8];
     let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
@@ -286,6 +351,7 @@ mod tests {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixListener;
+    use std::{sync::mpsc, thread, time::Duration};
 
     struct Child(i32);
     impl Drop for Child {
@@ -336,6 +402,7 @@ mod tests {
         let listener = UnixListener::bind(&path)?;
         let first = child_connect(&path);
         let (mut first_stream, _) = listener.accept()?;
+        first_stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         first_stream.read_exact(&mut [0])?;
         let first_peer = Peer::authenticate(&first_stream)?;
         first_peer.validate(&Root::current()?)?;
@@ -343,6 +410,7 @@ mod tests {
         first_peer.validate(&launch_root)?;
         let second = child_connect(&path);
         let (mut second_stream, _) = listener.accept()?;
+        second_stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         second_stream.read_exact(&mut [0])?;
         let sibling_peer = Peer::authenticate(&second_stream)?;
         assert!(
@@ -356,5 +424,38 @@ mod tests {
             "exited original peer retained relay authority"
         );
         Ok(())
+    }
+
+    #[test]
+    fn authenticated_upload_lease_ends_on_original_process_exit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("peer.sock");
+        let listener = UnixListener::bind(&path)?;
+        let child = child_connect(&path);
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.read_exact(&mut [0])?;
+        let peer = Peer::authenticate(&stream)?;
+        peer.validate(&Root::current()?)?;
+
+        // Keep the control side open so only the kernel exit event can wake the lease.
+        let (control, watch) = UnixStream::pair()?;
+        thread::scope(|scope| -> Result<()> {
+            let (started, ready) = mpsc::channel();
+            let (finished, exited) = mpsc::channel();
+            scope.spawn(move || {
+                let result = peer.hold_upload_lease(&watch, || {
+                    started.send(())?;
+                    Ok(())
+                });
+                let _ = finished.send(result);
+            });
+            let result = ready.recv_timeout(Duration::from_secs(3));
+            drop(child);
+            let exit = exited.recv_timeout(Duration::from_secs(3));
+            drop(control);
+            result?;
+            exit?
+        })
     }
 }

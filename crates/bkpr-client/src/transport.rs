@@ -214,7 +214,11 @@ fn request_client_stream(
 const FILE_RECEIPT_LIMIT: usize = 16 * 1024;
 pub(crate) const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn file_admission(
+/// Dispatch one file admission and read a bounded native reply on the caller's socket.
+/// `None` uses the ordinary operation envelope (for example, launch-authenticated agents);
+/// `Some` uses registered client authority. Set socket deadlines before dispatch.
+/// A ready reply leaves the socket positioned for bulk I/O; no request is replayed.
+pub fn file_admission(
     stream: &mut UnixStream,
     authority: Option<&ClientAuthority>,
     operation: Operation,

@@ -100,22 +100,8 @@ impl Authority {
         request: AgentRequest,
         selection: Option<(&Selection, u64)>,
     ) -> Result<Payload> {
-        self.native_connection(request, selection)
-            .map(|(_, payload)| payload)
-    }
-    fn native_connection(
-        &self,
-        request: AgentRequest,
-        selection: Option<(&Selection, u64)>,
-    ) -> Result<(UnixStream, Payload)> {
         let subscription = matches!(request, AgentRequest::ReceiverSubscribe { .. });
-        let mut stream = super::super::connect_private_socket(&self.socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(if subscription {
-            30
-        } else {
-            15
-        })))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = self.open_native(if subscription { 30 } else { 15 })?;
         // Selection and registration share an ordering: a newer selection closes every old
         // outstanding stream, and an old worker cannot subsequently insert another wait.
         let selected = selection.map(|(selection, revision)| (selection.state.lock(), revision));
@@ -127,17 +113,24 @@ impl Authority {
         }
         let _active = self.calls.track(&stream)?;
         drop(selected);
-        let payload = bkpr_client::transport::checked_stream_payload(
-            &mut stream,
-            Operation::Agent {
-                launch_id: self.launch_id.clone(),
-                token: self.token.clone(),
-                guard: None,
-                request,
-            },
-        )
-        .map_err(|error| super::super::sanitize_request_error(error, &self.token))?;
-        Ok((stream, payload))
+        bkpr_client::transport::checked_stream_payload(&mut stream, self.operation(request))
+            .map_err(|error| super::super::sanitize_request_error(error, &self.token))
+    }
+
+    fn open_native(&self, response_seconds: u64) -> Result<UnixStream> {
+        let stream = super::super::connect_private_socket(&self.socket)?;
+        stream.set_read_timeout(Some(Duration::from_secs(response_seconds)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(stream)
+    }
+
+    fn operation(&self, request: AgentRequest) -> Operation {
+        Operation::Agent {
+            launch_id: self.launch_id.clone(),
+            token: self.token.clone(),
+            guard: None,
+            request,
+        }
     }
     fn diagnostic(&self, message: &str) {
         let _ = (|| -> Result<()> {
@@ -268,36 +261,42 @@ fn serve(
     let _active = authority.calls.track(&stream)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let mut bytes = Vec::new();
-    BufReader::new(stream.try_clone()?)
-        .take(MAX_FRAME as u64 + 1)
-        .read_until(b'\n', &mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_FRAME && bytes.ends_with(b"\n"),
-        "invalid bounded agent relay frame"
-    );
+    let bytes = {
+        let mut bytes = Vec::new();
+        let mut reader = BufReader::new(&stream);
+        (&mut reader)
+            .take(MAX_FRAME as u64 + 1)
+            .read_until(b'\n', &mut bytes)?;
+        ensure!(
+            bytes.len() <= MAX_FRAME && bytes.ends_with(b"\n") && reader.buffer().is_empty(),
+            "invalid bounded agent relay frame"
+        );
+        bytes
+    };
     let mut admitted = None;
     let result = (|| {
         let value = super::super::agy::strict_json(&bytes)?;
         let request = validate_envelope(&value, secret)?;
         peer.validate(root)?;
         if request["method"] == file_relay::METHOD {
-            let request = file_relay::parse(request)?;
+            let request = file_relay::parse(request, secret)?;
             let kind = file_relay::ReplyKind::for_request(&request)?;
-            let (native, payload) = authority.native_connection(
-                AgentRequest::Channels {
-                    request: Box::new(request),
-                },
-                None,
-            )?;
+            let mut native = authority.open_native(15)?;
+            let active = authority.calls.track(&native)?;
+            let operation = authority.operation(AgentRequest::Channels {
+                request: Box::new(request),
+            });
+            let payload = bkpr_client::transport::file_admission(&mut native, None, operation)
+                .map_err(|error| super::super::sanitize_request_error(error, &authority.token))?;
             let (value, pass) = kind.reply(payload)?;
             if pass {
-                admitted = Some(native);
+                admitted = Some((active, native));
             }
             return Ok(value);
         }
         authority.request(request.clone())
     })();
+    drop(bytes);
     let value = match result {
         Ok(value) => json!({"result":value}),
         Err(error) => json!({
@@ -313,8 +312,13 @@ fn serve(
     stream.write_all(&bytes)?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-    if let Some(native) = admitted {
-        file_relay::pass_stream(&stream, &native, || peer.validate(root))?;
+    if let Some((_, native)) = &admitted {
+        let lease = peer.hold_upload_lease(&stream, || {
+            file_relay::pass_stream(&stream, native, || peer.validate(root))
+        });
+        // Closing only our descriptor would leave the transferred descriptor alive.
+        let _ = native.shutdown(Shutdown::Both);
+        lease?;
     }
     Ok(())
 }
@@ -563,6 +567,251 @@ fn queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_client::channel_files::{Source, TransferClient, UploadMetadata};
+    use bkpr_protocol::{
+        CaptureGrant, HarnessKind, Response, bulk,
+        channels::{
+            AttachmentDescriptor, AttachmentFile, AttachmentFileSpec, AttachmentId,
+            AttachmentMediaType, ChannelId, ChannelRequest, ChannelResponse,
+        },
+        wire,
+    };
+    use std::{cell::OnceCell, fmt::Write as _, sync::atomic::AtomicBool};
+    use tokio_util::sync::CancellationToken;
+
+    fn file_fixture() -> Result<(tempfile::TempDir, UnixListener, Relay)> {
+        let directory = tempfile::tempdir()?;
+        let socket = directory.path().join("native.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let capture = Capture {
+            grant: CaptureGrant {
+                launch_id: "fixture-launch".into(),
+                token: "fixture-capture-credential".into(),
+                pane_id: "fixture-pane".into(),
+                kind: HarnessKind::Codex,
+            },
+            program: "/unused/bkpr".into(),
+            socket,
+            revoke_on_drop: false,
+            ended: AtomicBool::new(false),
+        };
+        let relay = Relay::start(&capture, directory.path())?;
+        Ok((directory, listener, relay))
+    }
+
+    fn read_admission(listener: &UnixListener) -> Result<(UnixStream, ChannelRequest)> {
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        ensure!(
+            unsafe { libc::poll(&mut ready, 1, 5_000) } == 1 && ready.revents & libc::POLLIN != 0,
+            "fixture native admission did not arrive"
+        );
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let bytes = wire::read_frame(&mut stream, wire::Kind::Request, 16 * 1024)?;
+        let Operation::Agent {
+            launch_id,
+            token,
+            guard: None,
+            request: AgentRequest::Channels { request },
+        } = wire::decode_request(&bytes)?.operation
+        else {
+            anyhow::bail!("fixture expected the supervisor's native file admission");
+        };
+        assert_eq!(launch_id, "fixture-launch");
+        assert_eq!(token, "fixture-capture-credential");
+        Ok((stream, *request))
+    }
+
+    fn reply_fixture(stream: &mut UnixStream, payload: Payload) -> Result<()> {
+        let mut codec = wire::Codec::new();
+        let bytes = codec.encode_response(&Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: true,
+            result: Some(payload),
+            error: None,
+            failure: None,
+        })?;
+        wire::write_frame(stream, wire::Kind::Response, bytes)
+    }
+
+    #[test]
+    fn authenticated_file_relay_drains_receipt_after_fin_and_cancellation() -> Result<()> {
+        const BODY: &[u8] = b"fixture file contents";
+        let (directory, listener, relay) = file_fixture()?;
+        let source_path = directory.path().join("sample.txt");
+        let host_path = directory.path().join("committed");
+        fs::write(&source_path, BODY)?;
+        let mut source = Source::open(&source_path)?;
+        let cancel = CancellationToken::new();
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let (mut native, request) = read_admission(&listener)?;
+                let ChannelRequest::BeginFile {
+                    channel_id,
+                    key,
+                    spec,
+                } = request
+                else {
+                    anyhow::bail!("fixture expected an upload");
+                };
+                assert_eq!(channel_id.as_ref(), "fixture-channel");
+                assert_eq!(key, "fixture-transfer");
+                assert_eq!(spec.display_name, "sample.txt");
+                assert_eq!(spec.byte_len, BODY.len() as u64);
+                reply_fixture(&mut native, bulk::Admission::Ready.into_payload())?;
+                let mut stored = Vec::new();
+                let digest = bulk::receive(&mut native, &mut stored, spec.byte_len)?;
+                assert_eq!(stored.as_slice(), BODY);
+                fs::write(&host_path, &stored)?;
+                let mut sha256 = String::with_capacity(64);
+                for byte in digest {
+                    write!(sha256, "{byte:02x}")?;
+                }
+                cancel.cancel();
+                reply_fixture(
+                    &mut native,
+                    Payload::Channels(ChannelResponse::AttachmentResolved {
+                        attachment: AttachmentDescriptor {
+                            id: AttachmentId("fixture-attachment".into()),
+                            media_type: AttachmentMediaType::File,
+                            alt_text: spec.alt_text,
+                            byte_len: stored.len() as u32,
+                            file: Some(AttachmentFile {
+                                session_id: "fixture-session".into(),
+                                host_path: host_path.clone(),
+                                display_name: spec.display_name,
+                                mime_type: spec.mime_type,
+                                sha256,
+                                download_only: spec.download_only,
+                            }),
+                        },
+                    }),
+                )
+            });
+            let attachment = {
+                let lease = OnceCell::new();
+                TransferClient::Relay {
+                    connect: &|request| {
+                        file_relay::connect(&relay.socket, &relay.token, request, &cancel, &lease)
+                    },
+                }
+                .upload(
+                    &ChannelId("fixture-channel".into()),
+                    "fixture-transfer",
+                    &mut source,
+                    UploadMetadata {
+                        display_name: "sample.txt",
+                        media_type: "text/plain",
+                        alt_text: None,
+                    },
+                    &cancel,
+                    |_| {},
+                )
+            };
+            worker.join().unwrap()?;
+            let attachment = attachment?;
+            assert_eq!(attachment.id.as_ref(), "fixture-attachment");
+            let artifact = attachment.file.context("receipt omitted artifact")?;
+            assert_eq!(artifact.host_path, host_path);
+            assert_eq!(fs::read(artifact.host_path)?.as_slice(), BODY);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn authenticated_file_relay_revokes_the_handoff_on_disconnect_or_shutdown() -> Result<()> {
+        for stop_relay in [false, true] {
+            let (_directory, listener, relay) = file_fixture()?;
+            thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| -> Result<UnixStream> {
+                    let (mut native, request) = read_admission(&listener)?;
+                    assert!(matches!(request, ChannelRequest::BeginFile { .. }));
+                    reply_fixture(&mut native, bulk::Admission::Ready.into_payload())?;
+                    Ok(native)
+                });
+                let lease = OnceCell::new();
+                let (mut data, _) = file_relay::connect(
+                    &relay.socket,
+                    &relay.token,
+                    ChannelRequest::BeginFile {
+                        channel_id: ChannelId("fixture-channel".into()),
+                        key: "fixture-transfer".into(),
+                        spec: AttachmentFileSpec {
+                            display_name: "sample.txt".into(),
+                            mime_type: "text/plain".into(),
+                            byte_len: 1,
+                            download_only: false,
+                            alt_text: None,
+                        },
+                    },
+                    &CancellationToken::new(),
+                    &lease,
+                )?;
+                let mut native = worker.join().unwrap()?;
+                data.set_read_timeout(Some(Duration::from_secs(5)))?;
+                if stop_relay {
+                    let (done, stopped) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        drop(relay);
+                        let _ = done.send(());
+                    });
+                    let result = stopped.recv_timeout(Duration::from_secs(5));
+                    if result.is_ok() {
+                        assert_eq!(native.read(&mut [0])?, 0);
+                    }
+                    drop(lease);
+                    result?;
+                } else {
+                    drop(lease);
+                    assert_eq!(native.read(&mut [0])?, 0);
+                }
+                assert_eq!(data.read(&mut [0])?, 0);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn authenticated_file_relay_bounds_native_admission_replies() -> Result<()> {
+        let (_directory, listener, relay) = file_fixture()?;
+        thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let (mut native, request) = read_admission(&listener)?;
+                assert!(matches!(request, ChannelRequest::FileStatus { .. }));
+                let frame = wire::encode_frame(wire::Kind::Response, &[0; 32 * 1024])?;
+                native.write_all(&frame[..wire::HEADER_LEN])?;
+                Ok(())
+            });
+            let lease = OnceCell::new();
+            let result = file_relay::connect(
+                &relay.socket,
+                &relay.token,
+                ChannelRequest::FileStatus {
+                    channel_id: ChannelId("fixture-channel".into()),
+                    key: "fixture-transfer".into(),
+                },
+                &CancellationToken::new(),
+                &lease,
+            );
+            worker.join().unwrap()?;
+            let error = result.err().context("oversized admission was accepted")?;
+            assert!(super::super::super::outcome_unknown(&error));
+            assert!(
+                error
+                    .to_string()
+                    .contains("native frame exceeds payload limit")
+            );
+            assert!(lease.get().is_none());
+            Ok(())
+        })
+    }
+
     #[test]
     fn native_tools_cannot_promote_relay_token_to_receiver_or_capture_authority() {
         for method in [

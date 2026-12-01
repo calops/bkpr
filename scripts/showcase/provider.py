@@ -91,6 +91,28 @@ def _decode_result(value: Any) -> Any:
     return value
 
 
+def _pi_envelope_marker(value: Any) -> dict[str, Any]:
+    # Flattening blocks or searching for the marker would discard model-visible output.
+    if not isinstance(value, str):
+        raise ValueError("Native Pi envelope must be a single codemode text value")
+    frame = re.match(r"Script completed\nWall time [0-9]+\.[0-9] seconds\nOutput:\n\nBKPR_RESULT:", value)
+    if frame is None:
+        raise ValueError("Native Pi envelope has unexpected codemode framing")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Native Pi envelope has duplicate JSON fields")
+        return fields
+
+    wrapped, end = json.JSONDecoder(object_pairs_hook=unique_object).raw_decode(value, frame.end())
+    if end != len(value):
+        raise ValueError("Native Pi envelope has text after the MCP result")
+    if not isinstance(wrapped, dict) or wrapped.keys() != {"name", "result"}:
+        raise ValueError("Native Pi envelope has unexpected MCP marker fields")
+    return wrapped
+
+
 def _claude_mcp_result(content: str) -> Any:
     text = content.lstrip()
     value, offset = json.JSONDecoder().raw_decode(text)
@@ -587,21 +609,27 @@ text("BKPR_RESULT:" + JSON.stringify({{name:{json.dumps(name)},result:{projectio
             if call is None or (role, call_id) in self._seen:
                 continue
             name = call["name"]
-            content = _text(value)
-            if role == "pi" and name == "bash":
-                result = content
-            elif role == "pi":
-                marker = "BKPR_RESULT:"
-                if marker not in content:
-                    raise ValueError(f"Native Pi tool {name} returned no MCP result marker")
-                wrapped, _ = json.JSONDecoder().raw_decode(content.split(marker, 1)[1])
+            pi_envelope = role == "pi" and call.get("pi_envelope", False)
+            if role == "pi" and (pi_envelope or name != "bash"):
+                if pi_envelope:
+                    wrapped = _pi_envelope_marker(value)
+                else:
+                    content = _text(value)
+                    marker = "BKPR_RESULT:"
+                    if marker not in content:
+                        raise ValueError(f"Native Pi tool {name} returned no MCP result marker")
+                    wrapped, _ = json.JSONDecoder().raw_decode(content.split(marker, 1)[1])
                 if wrapped["name"] != name:
                     raise ValueError("Native Pi result marker does not match emitted tool")
-                result = wrapped["result"] if call.get("pi_envelope") else _decode_result(wrapped["result"])
-            elif role == "claude" and name != "native_mcp_startup" and not failed:
-                result = _claude_mcp_result(content)
+                result = wrapped["result"] if pi_envelope else _decode_result(wrapped["result"])
             else:
-                result = _decode_result(content)
+                content = _text(value)
+                if role == "pi":
+                    result = content
+                elif role == "claude" and name != "native_mcp_startup" and not failed:
+                    result = _claude_mcp_result(content)
+                else:
+                    result = _decode_result(content)
             if failed:
                 result = {"isError": True, "content": result}
             self._seen.add((role, call_id))

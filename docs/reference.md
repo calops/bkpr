@@ -890,9 +890,10 @@ through 1 GiB inclusive, not URLs or symlink sources. It stages a snapshot
 under channel access controls and returns `attachment.id`. Include that ID in
 `channel_post.attachments` for the same channel. Use a shared workspace
 channel; direct channels do not support attachment transfers.
-Supply a unique `transfer_key` to recover a lost upload receipt: call
-`channel_upload` with just `channel_id` and the same key to check status.
-This does not reread the source or retry the transfer.
+Supply a unique `transfer_key` before uploading if you need to recover a lost
+receipt. From the **original launch and conversation binding**, call
+`channel_upload` with just `channel_id` and that key. Status does not reread or
+retry the upload. A missing receipt after a rebind does not mean the upload failed.
 
 `channel_read` lists descriptors in its top-level `attachments` field;
 `message.attachments` holds IDs only. An expanded wake exposes descriptors
@@ -909,11 +910,12 @@ using another tool or destination to work around native restrictions.
 
 `channel_fetch` takes `{channel_id,attachment_id,path?}` and rechecks current
 channel access. Without `path`, it returns
-`{kind:"attachment_resolved",attachment}` with metadata only; it does not copy
-the file. This can resolve a legacy attachment whose `file` descriptor was
-omitted in history. An explicit `path` instead saves a fresh local copy where
-authorized. The destination must be absolute, its parent must already exist,
-and an existing file is never overwritten.
+`{kind:"attachment_resolved",attachment}` with metadata only. It checks that
+the caller can open a regular file of the recorded size; it does not read or
+hash that file. The SHA-256 describes the daemon's snapshot. Resolving a
+legacy PNG may materialize that snapshot, not a caller-selected copy.
+An explicit `path` saves a digest-verified local copy where authorized.
+Its parent must exist, and an existing destination is never overwritten.
 
 Channel history carries attachment metadata, not file contents. A file
 descriptor identifies the owning session, immutable attachment ID, filename,

@@ -29,8 +29,19 @@ impl AttachmentToolRequest {
     pub(super) fn dispatch(
         self,
         client: &TransferClient<'_>,
+        credential: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        if let Self::ChannelUpload {
+            transfer_key: Some(key),
+            ..
+        } = &self
+        {
+            ensure!(
+                !key.contains(credential),
+                "transfer key contains a private capability"
+            );
+        }
         match self {
             Self::ChannelUpload {
                 channel_id,
@@ -114,4 +125,70 @@ fn validate_path(path: &Path) -> Result<()> {
         "attachment path must name an absolute local file"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bkpr_protocol::{
+        Payload,
+        channels::{
+            AttachmentDescriptor, AttachmentFile, AttachmentMediaType, ChannelRequest,
+            ChannelResponse,
+        },
+    };
+    use std::{cell::Cell, os::unix::net::UnixStream};
+
+    #[test]
+    fn authorized_snapshot_outside_the_callers_filesystem_is_not_returned_or_fetched() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let resolved = Cell::new(false);
+        let connect = |request| {
+            let ChannelRequest::ResolveAttachment { attachment_id, .. } = request else {
+                panic!("an inaccessible local path must not trigger a content request")
+            };
+            assert!(!resolved.replace(true), "must not replay the resolution");
+            let (socket, _) = UnixStream::pair()?;
+            Ok((
+                socket,
+                Payload::Channels(ChannelResponse::AttachmentResolved {
+                    attachment: AttachmentDescriptor {
+                        id: attachment_id,
+                        media_type: AttachmentMediaType::File,
+                        byte_len: 1,
+                        alt_text: None,
+                        file: Some(AttachmentFile {
+                            session_id: "session".into(),
+                            host_path: directory.path().join("not-mounted.txt"),
+                            display_name: "not-mounted.txt".into(),
+                            mime_type: "text/plain".into(),
+                            sha256: "0".repeat(64),
+                            download_only: false,
+                        }),
+                    },
+                }),
+            ))
+        };
+        let request = AttachmentToolRequest::ChannelFetch {
+            channel_id: ChannelId("channel".into()),
+            attachment_id: AttachmentId("attachment".into()),
+            path: None,
+        };
+        let error = request
+            .dispatch(
+                &TransferClient::Relay { connect: &connect },
+                "fixture-token",
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+        assert!(resolved.get());
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        Ok(())
+    }
 }

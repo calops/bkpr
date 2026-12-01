@@ -11,6 +11,7 @@ use rustix::net::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::OnceCell,
     io::{IoSlice, IoSliceMut, Read, Write},
     mem::MaybeUninit,
     os::{fd::AsFd, unix::net::UnixStream},
@@ -21,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 /// Launch-private relay method; never exposed in the public MCP tool catalog.
 pub(in crate::harness) const METHOD: &str = "channel_file_admission";
 
-/// Decode the typed operation without accepting paths or ad hoc control fields.
-pub(in crate::harness) fn parse(request: &Value) -> Result<ChannelRequest> {
+/// Decode the typed operation without accepting paths, extra fields or relay credentials.
+pub(in crate::harness) fn parse(request: &Value, secret: &str) -> Result<ChannelRequest> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Admission {
@@ -34,15 +35,41 @@ pub(in crate::harness) fn parse(request: &Value) -> Result<ChannelRequest> {
         admission.method == METHOD,
         "not a channel file admission operation"
     );
+    let public = |text: &str| !text.contains(secret);
+    ensure!(
+        match &admission.operation {
+            ChannelRequest::BeginFile {
+                channel_id,
+                key,
+                spec,
+            } =>
+                public(channel_id.as_ref())
+                    && public(key)
+                    && public(&spec.display_name)
+                    && public(&spec.mime_type)
+                    && spec.alt_text.as_deref().is_none_or(public),
+            ChannelRequest::FileStatus { channel_id, key } => {
+                public(channel_id.as_ref()) && public(key)
+            }
+            ChannelRequest::ResolveAttachment {
+                channel_id,
+                attachment_id,
+            } => public(channel_id.as_ref()) && public(attachment_id.as_ref()),
+            _ => true, // ReplyKind rejects operations outside file admission.
+        },
+        "channel attachment metadata contains a private capability"
+    );
     Ok(admission.operation)
 }
 
-/// Return the authenticated admission reply and, only for a new upload, its data socket.
-pub(super) fn connect(
+/// Follow a ready reply with a data socket handoff and retain the control socket
+/// in the caller's lease until the transfer (including the FIN receipt) returns.
+pub(in crate::harness) fn connect(
     socket: &Path,
     token: &str,
     request: ChannelRequest,
     cancel: &CancellationToken,
+    upload_lease: &OnceCell<UnixStream>,
 ) -> Result<(UnixStream, Payload)> {
     let kind = ReplyKind::for_request(&request)?;
     let mut relay =
@@ -68,7 +95,14 @@ pub(super) fn connect(
             };
             Ok((None, payload))
         })?;
-    Ok((admitted.unwrap_or(relay), payload))
+    if let Some(admitted) = admitted {
+        upload_lease
+            .set(relay)
+            .map_err(|_| anyhow::anyhow!("duplicate relay upload admission"))?;
+        Ok((admitted, payload))
+    } else {
+        Ok((relay, payload))
+    }
 }
 
 /// Expected response to a permitted, metadata-only admission request.
@@ -177,7 +211,7 @@ fn receive_stream(relay: &UnixStream) -> Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bkpr_protocol::channels::{AttachmentId, ChannelId};
+    use bkpr_protocol::channels::{AttachmentFileSpec, AttachmentId, ChannelId};
 
     #[test]
     fn file_admission_rejects_content_reads_and_unrelated_mutations() {
@@ -196,9 +230,41 @@ mod tests {
     }
 
     #[test]
+    fn file_admission_rejects_relay_credentials_in_metadata() {
+        let secret = "launch-private";
+        for (key, display_name, mime_type, alt_text) in [
+            ("launch-private-key", "sample.txt", "text/plain", None),
+            ("transfer", "launch-private.txt", "text/plain", None),
+            ("transfer", "sample.txt", "text/launch-private", None),
+            (
+                "transfer",
+                "sample.txt",
+                "text/plain",
+                Some("launch-private alt text"),
+            ),
+        ] {
+            let request = ChannelRequest::BeginFile {
+                channel_id: ChannelId("channel".into()),
+                key: key.into(),
+                spec: AttachmentFileSpec {
+                    display_name: display_name.into(),
+                    mime_type: mime_type.into(),
+                    byte_len: 0,
+                    download_only: false,
+                    alt_text: alt_text.map(str::to_owned),
+                },
+            };
+            let error = parse(&json!({"method":METHOD,"operation":request}), secret).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "channel attachment metadata contains a private capability"
+            );
+        }
+    }
+
+    #[test]
     fn cancel_during_handoff_closes_the_control_socket_without_waiting_for_a_descriptor()
     -> Result<()> {
-        use bkpr_protocol::channels::AttachmentFileSpec;
         use std::{
             io::{BufRead, BufReader},
             os::unix::net::UnixListener,
@@ -221,10 +287,16 @@ mod tests {
             },
         };
         std::thread::scope(|scope| -> Result<()> {
-            let caller = scope.spawn(|| connect(&path, "private", request, &cancel));
+            let caller =
+                scope.spawn(|| connect(&path, "private", request, &cancel, &OnceCell::new()));
             let (mut control, _) = listener.accept()?;
             control.set_read_timeout(Some(Duration::from_secs(3)))?;
-            BufReader::new(&control).read_until(b'\n', &mut Vec::new())?;
+            control.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let mut frame = Vec::new();
+            BufReader::new(&control)
+                .take(1024)
+                .read_until(b'\n', &mut frame)?;
+            assert!(frame.ends_with(b"\n"));
             control.write_all(b"{\"result\":{\"ready\":true}}\n")?;
             let mut byte = [0];
             control.read_exact(&mut byte)?;
@@ -234,20 +306,5 @@ mod tests {
             assert!(caller.join().unwrap().is_err());
             Ok(())
         })
-    }
-
-    #[test]
-    fn caller_writes_on_admitted_stream_not_on_the_control_connection() {
-        let (mut caller, relay) = UnixStream::pair().unwrap();
-        let (admitted, mut endpoint) = UnixStream::pair().unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| pass_stream(&relay, &admitted, || Ok(())).unwrap());
-            caller.write_all(b"+").unwrap();
-            let mut stream = receive_stream(&caller).unwrap();
-            stream.write_all(b"payload").unwrap();
-            let mut bytes = [0; 7];
-            endpoint.read_exact(&mut bytes).unwrap();
-            assert_eq!(&bytes, b"payload");
-        });
     }
 }

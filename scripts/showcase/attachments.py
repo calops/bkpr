@@ -352,15 +352,20 @@ def capture_channel(session: Session, owned: OwnedProcesses, root: Path) -> dict
     text_path, image_path = evidence / "channel.txt", evidence / "channel.png"
     text_path.write_text(content, encoding="utf-8")
     # Kitty's text grid can be ready before its graphics are physically visible.
-    deadline = time.monotonic() + 15
-    while True:
-        owned.command([tools["import"], "-window", window_id, image_path])
-        with Image.open(image_path) as frame:
-            points = preview_samples(content, grid, frame.size)
-            rgb = frame.convert("RGB")
-            if [rgb.getpixel(point) for point in points] == [BLUE, GOLD, GOLD, BLUE]:
-                break
-        require(time.monotonic() < deadline, "PNG tile did not present all four checkerboard quadrants")
+    with tempfile.TemporaryDirectory(dir=evidence) as samples:
+        candidate = Path(samples) / image_path.name
+        deadline = time.monotonic() + 15
+        while (remaining := deadline - time.monotonic()) > 0:
+            owned.command([tools["import"], "-window", window_id, candidate], timeout=remaining)
+            with Image.open(candidate) as frame, frame.convert("RGB") as rgb:
+                points = preview_samples(content, grid, frame.size)
+                if ([rgb.getpixel(point) for point in points] == [BLUE, GOLD, GOLD, BLUE]
+                        and time.monotonic() < deadline):
+                    break
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        else:
+            raise RuntimeError("PNG tile did not present all four checkerboard quadrants")
+        candidate.rename(image_path)
     kitty("send-text", "--", "\x02d")
     require(terminal.wait(timeout=30) == 0, "Native TUI did not detach cleanly")
     return {"both_posts_visible": True, "screen_sha256": digest(text_path), "frame_sha256": digest(image_path),

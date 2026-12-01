@@ -171,8 +171,8 @@ fn channel_tools() -> [Value; 10] {
         }),
         json!({
             "name":"channel_upload",
-            "description":"Stage an immutable snapshot of an accessible local regular file (up to 1 GiB). Use the exact shared channel ID from channel_list or reply_target. Post attachment.id in channel_post.attachments in that channel; don't send a textual path or file contents. Supply a fresh transfer_key to recover a lost receipt. With only channel_id and transfer_key, check status without uploading or retrying.",
-            "inputSchema":{"type":"object","properties":{
+            "description":"Stage a readable local regular file (up to 1 GiB). Upload: give the exact shared channel_id and path, optionally alt_text and a fresh transfer_key. Post attachment.id in that same channel, not the path or contents. Status: give only channel_id and transfer_key from the original launch binding. A missing receipt is not permission to replay.",
+            "inputSchema":{"type":"object","minProperties":2,"dependentRequired":{"alt_text":["path"]},"properties":{
                 "channel_id":id,"path":path,"transfer_key":id,
                 "alt_text":{"type":"string","maxLength":MAX_ALT_TEXT_BYTES}
             },"required":["channel_id"],"additionalProperties":false}
@@ -251,7 +251,8 @@ fn channel_envelope_tool(name: &str) -> bool {
     )
 }
 
-fn attachment_tool(name: &str) -> bool {
+/// Tools whose file worker owns cancellation and the final mutation receipt.
+pub(super) fn attachment_tool(name: &str) -> bool {
     matches!(name, "channel_upload" | "channel_fetch")
 }
 
@@ -275,7 +276,14 @@ pub(super) fn public_tool(name: &str) -> bool {
                 | "role_status"
         )
 }
-pub(super) fn call(capture: &Capture, name: &str, mut arguments: Value) -> Result<Value> {
+/// Dispatch a named tool under the caller's exact native binding and cancellation token.
+pub(super) fn call(
+    capture: &Capture,
+    name: &str,
+    mut arguments: Value,
+    guard: &AgentBindingGuard,
+    cancel: &CancellationToken,
+) -> Result<Value> {
     if !public_tool(name) {
         bail!("unknown Bkpr agent tool");
     }
@@ -288,7 +296,7 @@ pub(super) fn call(capture: &Capture, name: &str, mut arguments: Value) -> Resul
     {
         bail!("tool arguments cannot override method");
     }
-    call_request(capture, arguments)
+    call_request_guarded(capture, arguments, Some(guard.clone()), cancel)
 }
 
 #[derive(serde::Deserialize)]
@@ -584,6 +592,7 @@ fn call_request_guarded(
                             })
                         },
                     },
+                    &capture.grant.token,
                     cancel,
                 )
                 .map_err(|error| super::sanitize_request_error(error, &capture.grant.token))
@@ -640,12 +649,18 @@ fn request_cancellable(request: Value, cancel: &CancellationToken) -> Result<Val
     if request["method"].as_str().is_some_and(attachment_tool) {
         let file: AttachmentToolRequest =
             serde_json::from_value(request).context("invalid channel attachment arguments")?;
-        return file.dispatch(
-            &TransferClient::Relay {
-                connect: &|request| file_relay::connect(&socket, &token, request, cancel),
-            },
-            cancel,
-        );
+        let upload_lease = std::cell::OnceCell::new();
+        return file
+            .dispatch(
+                &TransferClient::Relay {
+                    connect: &|request| {
+                        file_relay::connect(&socket, &token, request, cancel, &upload_lease)
+                    },
+                },
+                &token,
+                cancel,
+            )
+            .map_err(|error| super::sanitize_request_error(error, &token));
     }
     let mut stream =
         super::connect_private_socket(&socket).context("connect launch-local agent relay")?;
@@ -993,7 +1008,8 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                     }
                     dispatched = true;
                     let result = mcp_request(args, guard.as_ref(), &cancelled);
-                    if cancelled.is_cancelled() {
+                    // File transfers distinguish cancellation before FIN from a drained final receipt.
+                    if !attachment_tool(name) && cancelled.is_cancelled() {
                         return Err(super::request_error(
                             "request cancelled after dispatch; outcome unknown, do not replay mutations",
                             true,
