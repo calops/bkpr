@@ -20,10 +20,14 @@
       const bridge = {
         isComparison: () => Boolean(comparison),
         navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
-        ready(showView) {
+        created: (...args) => comparison.changed(frame, "addSample", args),
+        posted: (...args) => comparison.changed(frame, "addMessage", args),
+        ready(showView, addSample, addMessage) {
           queueMicrotask(() => {
             bridge.showView = showView;
-            comparison.ready(frame);
+            bridge.addSample = addSample;
+            bridge.addMessage = addMessage;
+            comparison.ready(frame, bridge);
           });
         },
       };

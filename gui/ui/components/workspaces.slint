@@ -3,10 +3,11 @@ import { ActionSurface, Caps, Panel } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
+export enum ProjectAccent { blue, violet, green }
 
 export struct ProjectFixture {
     name: string,
-    tint: color,
+    accent: ProjectAccent,
 }
 
 export struct PaneFixture {
@@ -18,15 +19,25 @@ export struct PaneFixture {
     directory: string,
 }
 
+export struct SamplePost { author: string, body: string, own: bool }
+
 export struct WorkspaceFixture {
     name: string,
     host: string,
     remote: bool,
     projects: [ProjectFixture],
     panes: [PaneFixture],
+    desk: [SamplePost],
+    team: [SamplePost],
 }
 
 export global PaneStyle {
+    pure public function project-tint(project: ProjectFixture) -> color {
+        return project.accent == ProjectAccent.blue ? (Theme.dark ? Theme.accent : #005f87)
+            : project.accent == ProjectAccent.violet ? (Theme.dark ? Theme.info : #8700af)
+            : (Theme.dark ? Theme.green : #005faf);
+    }
+
     pure public function harness-name(harness: Harness) -> string {
         return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude" : "Shell";
     }
@@ -124,7 +135,7 @@ component PaneRow inherits ActionSurface {
         y: root.content-y;
         height: root.title-line-height;
         harness: root.pane.harness;
-        tint: root.pane.project.tint;
+        tint: PaneStyle.project-tint(root.pane.project);
     }
 
     VerticalLayout {
@@ -195,91 +206,194 @@ component PaneRow inherits ActionSurface {
     }
 }
 
+component WorkspaceAction inherits ActionSurface {
+    in property <string> caption;
+    height: 44px;
+    min-width: 44px;
+    horizontal-stretch: 1;
+
+    Text {
+        text: root.caption;
+        color: Theme.secondary;
+        font-family: Theme.mono;
+        font-size: 13px;
+        font-weight: 650;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
 export component WorkspaceCard inherits Panel {
     in property <WorkspaceFixture> workspace;
+    in property <[PaneFixture]> added-panes;
+    in property <string> desk-preview;
     in property <bool> compact;
     in property <bool> enabled: true;
     in property <int> restore-pane: -1;
     callback open-pane(int);
+    callback open-chat();
+    callback new-shell();
+    callback new-agent();
     callback reveal(length, length);
+
+    private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
+    private property <bool> narrow: root.width < 260px;
+    private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
+
+    changed restore-pane => {
+        if (root.enabled) {
+            if (root.restore-pane == -2) { new-agent-action.focus-action(); }
+            if (root.restore-pane == -3) { chat-action.focus-action(); }
+        }
+    }
 
     preferred-height: group.preferred-height;
 
     group := VerticalLayout {
         padding: 3px;
-        Rectangle {
-            height: root.compact ? 45px : 49px;
+        chat-action := ActionSurface {
+            height: workspace-heading.preferred-height;
+            border-radius: Theme.card-radius - 3px;
+            enabled: root.enabled;
+            label: "Open chat for " + root.workspace.name + ", " + PaneStyle.host-label(root.workspace);
+            activated => { root.open-chat(); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
 
             Image {
-                x: 10px;
-                y: (parent.height - self.height) / 2;
+                x: 9px;
+                y: root.compact ? 18px : 21px;
                 source: @image-url("../../../crates/bkpr-client/assets/hive.svg");
                 colorize: Theme.secondary;
                 width: 17px;
                 height: 17px;
+                accessible-role: none;
             }
 
-            HorizontalLayout {
-                padding-left: 36px;
-                padding-right: 11px;
-                spacing: 9px;
+            workspace-heading := VerticalLayout {
+                padding-left: root.narrow ? 30px : 34px;
+                padding-right: root.narrow ? 8px : 11px;
+                padding-top: root.compact ? 6px : 8px;
+                padding-bottom: 8px;
+                spacing: 4px;
 
-                VerticalLayout {
-                    min-width: 0px;
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    alignment: center;
+                HorizontalLayout {
+                    height: root.compact ? 41px : 45px;
+                    spacing: root.narrow ? 5px : 9px;
 
-                    Text {
-                        text: root.workspace.name;
-                        color: Theme.ink;
+                    VerticalLayout {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        alignment: center;
+
+                        Text {
+                            text: root.workspace.name;
+                            color: Theme.ink;
+                            font-family: Theme.mono;
+                            font-size: root.narrow ? 16px : 18px;
+                            font-weight: 750;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        Text {
+                            text: PaneStyle.host-label(root.workspace);
+                            color: Theme.muted;
+                            font-family: Theme.mono;
+                            font-size: root.narrow ? 11px : 12px;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+
+                    Rectangle {
+                        width: chat-label.preferred-width + (root.narrow ? 12px : 18px);
+                        height: 29px;
+                        border-radius: Theme.tile-radius;
+                        background: root.chat-accent.with-alpha(Theme.dark ? 0.14 : 0.08);
+
+                        chat-label := Text {
+                            text: "Open chat →";
+                            color: root.chat-accent;
+                            font-family: Theme.mono;
+                            font-size: root.narrow ? 11px : 12px;
+                            font-weight: 750;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: root.narrow ? 5px : 9px;
+                    for project in root.workspace.projects: Text {
+                        text: project.name;
+                        color: PaneStyle.project-tint(project);
                         font-family: Theme.mono;
-                        font-size: 15px;
-                        font-weight: 750;
+                        font-size: root.narrow ? 12px : 13px;
+                        font-weight: 650;
+                        min-width: 0px;
                         overflow: elide;
                     }
-                    Text {
-                        text: PaneStyle.host-label(root.workspace);
-                        color: Theme.muted;
-                        font-family: Theme.mono;
+                    Rectangle { horizontal-stretch: 1; }
+                    Caps {
+                        text: root.pane-count + (root.pane-count == 1 ? " pane" : " panes");
                         font-size: 12px;
-                        overflow: elide;
+                        letter-spacing: 0px;
+                        font-weight: 500;
                     }
                 }
-
-                Caps {
-                    text: root.workspace.panes.length + (root.workspace.panes.length == 1 ? " pane" : " panes");
-                    font-size: 12px;
-                    letter-spacing: 0px;
-                    font-weight: 500;
+                HorizontalLayout {
+                    height: 27px;
+                    spacing: 8px;
+                    Text {
+                        text: "#desk"; color: root.chat-accent;
+                        font-family: Theme.mono; font-weight: 650; font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.desk-preview; color: Theme.secondary;
+                        horizontal-stretch: 1; min-width: 0px; font-size: 13px;
+                        vertical-alignment: center; overflow: elide;
+                    }
                 }
-            }
-        }
-
-        HorizontalLayout {
-            padding-left: 36px;
-            padding-right: 11px;
-            padding-bottom: 8px;
-            spacing: 12px;
-            alignment: start;
-            for project in root.workspace.projects: Text {
-                text: project.name;
-                color: project.tint;
-                font-family: Theme.mono;
-                font-size: 13px;
-                font-weight: 650;
             }
         }
 
         Rectangle { height: 1px; background: Theme.rule; }
-        for pane[index] in root.workspace.panes: PaneRow {
-            pane: pane;
+        for index in root.pane-count: PaneRow {
+            pane: index < root.workspace.panes.length ? root.workspace.panes[index]
+                : root.added-panes[index - root.workspace.panes.length];
             compact: root.compact;
-            last: index + 1 == root.workspace.panes.length;
+            last: index + 1 == root.pane-count;
             enabled: root.enabled;
             restore-focus: root.restore-pane == index;
             activated => { root.open-pane(index); }
             focused => { root.reveal(self.absolute-position.y, self.height); }
+        }
+
+        if root.pane-count > 0: Rectangle { height: 1px; background: Theme.rule; }
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 2px;
+
+            WorkspaceAction {
+                caption: "New shell";
+                label: self.caption + " in " + root.workspace.name;
+                enabled: root.enabled;
+                activated => { root.new-shell(); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+
+            new-agent-action := WorkspaceAction {
+                caption: "New agent";
+                label: self.caption + " in " + root.workspace.name;
+                enabled: root.enabled;
+                activated => { root.new-agent(); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
         }
     }
 }

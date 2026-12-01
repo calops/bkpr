@@ -282,8 +282,10 @@ cache; Bkpr rebuilds it as needed.
 
 ## Mobile UI design preview
 
-The mobile picker opens one read-only terminal mock edge to edge, with a
-floating back button. No daemon, Android SDK, emulator or phone is needed.
+Tap a workspace to open its chat. `#desk` and `#team` have separate histories
+and drafts. Tapping a pane opens its terminal instead. **New shell** and
+**New agent** add sample panes to the selected workspace. All of this runs
+locally: no message delivery, process launches, agent discovery or Android SDK.
 
 Run `nix develop .#mobile -c mobile-preview`. The [single view](http://127.0.0.1:8417/)
 follows the system color scheme. The [comparison view](http://127.0.0.1:8417/compare.html)
