@@ -10,13 +10,12 @@ export global Theme {
     // The matte sits a signed six-percent luminance shift away from the ink,
     // as in bkpr-client's appearance::surface. Openings retain Normal's paper.
     out property <color> canvas: dark ? #131313 : #fafafa;
+    out property <color> backdrop: dark ? canvas : inset;
+    out property <color> card-face: dark ? ink.mix(inset, 0.045) : canvas;
     out property <color> masthead: canvas;
     out property <color> secondary: ink.mix(canvas, 0.88);
     out property <color> muted: ink.mix(canvas, 0.74);
     out property <color> rule: ink.mix(canvas, 0.16);
-    out property <color> border: ink.mix(canvas, 0.30);
-    out property <color> shade: black.mix(inset, dark ? 0.78 : 0.38);
-    out property <color> glint: white.mix(inset, dark ? 0.24 : 0.90);
     out property <color> hover: ink.mix(inset, 0.06);
     out property <color> pressed: ink.mix(inset, 0.12);
     out property <color> accent: dark ? #5fafd7 : #0087af;

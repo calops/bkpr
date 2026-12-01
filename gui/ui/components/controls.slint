@@ -1,27 +1,16 @@
 import { Theme } from "theme.slint";
 
-export enum Glyph { back, chevron, terminal }
-
-export component Icon inherits Rectangle {
-    in property <Glyph> glyph;
-    in property <length> size: 20px;
-    in property <color> tint: Theme.secondary;
-
-    width: root.size;
-    min-height: root.size;
+export component BackArrow inherits Rectangle {
     Path {
-        y: (parent.height - self.height) / 2;
-        width: root.size;
-        height: root.size;
+        width: 22px;
+        height: 22px;
         viewbox-width: 24;
         viewbox-height: 24;
-        stroke: root.tint;
-        stroke-width: 1.65px;
+        stroke: Theme.ink;
+        stroke-width: 1.8px;
         stroke-line-join: round;
         stroke-line-cap: round;
-        commands: root.glyph == Glyph.back ? "M 19 12 H 5 M 11 6 L 5 12 L 11 18"
-            : root.glyph == Glyph.chevron ? "M 9 6 L 15 12 L 9 18"
-            : "M 4 5 H 20 Q 21 5 21 6 V 18 Q 21 19 20 19 H 4 Q 3 19 3 18 V 6 Q 3 5 4 5 Z M 7 9 L 10 12 L 7 15 M 13 15 H 17";
+        commands: "M 20 12 H 4 M 11 5 L 4 12 L 11 19";
     }
 }
 
@@ -36,29 +25,17 @@ export component Caps inherits Text {
 }
 
 export component Panel inherits Rectangle {
-    in property <bool> raised: false;
+    background: Theme.card-face;
     border-radius: Theme.card-radius;
-    background: @linear-gradient(145deg, root.raised ? Theme.glint : Theme.shade 0%, root.raised ? Theme.shade : Theme.glint 100%);
-
-    Rectangle {
-        x: 1.5px; y: 1.5px;
-        width: parent.width - 3px; height: parent.height - 3px;
-        border-radius: max(0px, parent.border-radius - 1.5px);
-        background: root.raised ? Theme.canvas : Theme.inset;
-        clip: true;
-        if !root.raised: Rectangle {
-            y: 0px; height: 4px;
-            background: @linear-gradient(180deg, black.with-alpha(0.16), transparent);
-        }
-        if !root.raised: Rectangle {
-            x: 0px; width: 3px;
-            background: @linear-gradient(90deg, black.with-alpha(0.12), transparent);
-        }
-    }
+    border-width: 1px;
+    border-color: Theme.ink.with-alpha(Theme.dark ? 0.13 : 0.07);
+    drop-shadow-offset-x: 1px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
+    drop-shadow-color: black.with-alpha(Theme.dark ? 0.72 : 0.23);
 
     @children
 }
-
 
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
@@ -81,16 +58,18 @@ export component ActionSurface inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.activated(); } }
     forward-focus: keys;
 
-    if root.beveled: Panel {
-        x: 2px; y: 4px; width: root.width - 4px; height: root.height - 8px;
-        raised: !hit.pressed;
+    if root.beveled: Rectangle {
+        x: 2px; y: hit.pressed ? 5px : 3px;
+        width: root.width - 4px; height: root.height - 8px;
         border-radius: Theme.tile-radius;
-        Rectangle {
-            x: 1.5px; y: 1.5px; width: parent.width - 3px; height: parent.height - 3px;
-            border-radius: 2.5px;
-            background: hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : transparent;
-            animate background { duration: Theme.feedback; }
-        }
+        border-width: 1px;
+        border-color: Theme.ink.with-alpha(0.14);
+        background: hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : Theme.canvas;
+        drop-shadow-offset-x: hit.pressed ? 0px : 1px;
+        drop-shadow-offset-y: hit.pressed ? 0px : 2px;
+        drop-shadow-blur: hit.pressed ? 0px : 4px;
+        drop-shadow-color: black.with-alpha(Theme.dark ? 0.62 : 0.28);
+        animate background { duration: Theme.feedback; }
     }
 
     @children
@@ -120,8 +99,6 @@ export component ActionSurface inherits Rectangle {
 export component SceneScroll inherits Rectangle {
     in property <length> body-height;
     in property <bool> enabled: true;
-
-    public function reset-scroll() { viewport.content-y = 0px; }
 
     public function scroll-by(delta: length) {
         viewport.content-y = clamp(viewport.content-y - delta, -root.overflow-height, 0px);
