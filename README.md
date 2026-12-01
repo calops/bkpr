@@ -288,7 +288,9 @@ client. From the checkout root, run
 `nix develop .#mobile -c mobile-preview`
 and open `http://127.0.0.1:8417/`. Changes to the mobile
 screen and shared components in `gui/ui` rebuild the preview and reload the
-browser. No Android SDK, emulator, or phone is needed.
+browser. The preview follows the system's light or dark preference with the
+same PaperColor foreground, background and accent swatches as the TUI. No
+Android SDK, emulator, or phone is needed.
 
 ## More
 

@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, Caps, Glyph, HeroPanel, Icon, IconTile, Panel } from "controls.slint";
+import { ActionSurface, Caps, Panel } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
@@ -24,12 +24,8 @@ export global PaneStyle {
         return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude" : "Shell";
     }
 
-    pure public function harness-glyph(harness: Harness) -> Glyph {
-        return harness == Harness.codex ? Glyph.codex : harness == Harness.claude ? Glyph.claude : Glyph.shell;
-    }
-
     pure public function harness-tint(harness: Harness) -> color {
-        return harness == Harness.codex ? Theme.violet : harness == Harness.claude ? Theme.peach : Theme.secondary;
+        return harness == Harness.codex ? Theme.accent : harness == Harness.claude ? Theme.info : Theme.secondary;
     }
 
     pure public function status-name(status: PaneState) -> string {
@@ -45,31 +41,52 @@ export global PaneStyle {
     }
 }
 
+export component PaneMark inherits Rectangle {
+    in property <Harness> harness;
+    in property <length> size: 15px;
+    width: root.size;
+    min-height: root.size;
+    if root.harness == Harness.shell: Text {
+        text: ">_";
+        font-family: Theme.mono;
+        font-size: root.size * 0.78;
+        font-weight: 650;
+        color: Theme.secondary;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.harness != Harness.shell: Image {
+        y: (parent.height - self.height) / 2;
+        width: root.size; height: root.size;
+        source: @image-url("../../../crates/bkpr-client/assets/bee.svg");
+        colorize: PaneStyle.harness-tint(root.harness);
+    }
+}
+
 export component StatusBadge inherits Rectangle {
     in property <PaneState> status;
     private property <color> tint: PaneStyle.status-tint(root.status);
 
     width: contents.preferred-width;
-    height: 23px;
-    border-radius: 6px;
-    background: root.tint.with-alpha(0.09);
+    height: 18px;
 
     contents := HorizontalLayout {
         spacing: 5px;
-        padding-left: 7px;
-        padding-right: 7px;
 
         Rectangle {
             width: 5px;
-            height: 5px;
-            border-radius: 3px;
-            background: root.tint;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 5px;
+                border-radius: 1px;
+                background: root.tint;
+            }
         }
         Text {
             text: PaneStyle.status-name(root.status);
-            color: root.tint;
-            font-size: 11px;
-            font-weight: 650;
+            color: root.status == PaneState.idle ? Theme.muted : Theme.ink;
+            font-family: Theme.mono;
+            font-size: 12px;
             vertical-alignment: center;
         }
     }
@@ -78,55 +95,133 @@ export component StatusBadge inherits Rectangle {
 component PaneRow inherits ActionSurface {
     in property <PaneFixture> pane;
     in property <bool> compact;
+    in property <bool> last;
     in property <bool> restore-focus;
 
-    label: root.pane.title + ", " + PaneStyle.harness-name(root.pane.harness) + ", " + PaneStyle.status-name(root.pane.status);
-    height: root.compact ? 53px : 63px;
+    private property <bool> has-branch: root.pane.branch != "";
+    private property <length> title-line-height: 22px;
+    private property <length> metadata-line-height: 16px;
+    private property <length> content-height: root.title-line-height + root.metadata-line-height + 1px;
+    private property <length> content-y: (root.height - root.content-height) / 2;
+    private property <length> state-width: 65px;
+    private property <length> marker-y: root.content-y + root.title-line-height / 2;
+
+    label: root.pane.title + ", " + PaneStyle.harness-name(root.pane.harness) + ", " + PaneStyle.status-name(root.pane.status)
+        + (root.has-branch ? ", branch " + root.pane.branch : "");
+    height: root.compact ? 49px : 53px;
+    border-radius: 0px;
 
     changed restore-focus => {
         if (root.restore-focus) { root.focus-action(); }
     }
 
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 7px;
-        spacing: root.width < 300px ? 7px : 10px;
+    Rectangle {
+        x: 16px;
+        y: 0px;
+        width: 1px;
+        height: root.last ? root.marker-y + 1px : root.height;
+        background: Theme.border;
+    }
 
-        IconTile {
-            glyph: PaneStyle.harness-glyph(root.pane.harness);
-            tint: PaneStyle.harness-tint(root.pane.harness);
-            size: root.compact ? 32px : 36px;
-        }
+    Rectangle {
+        x: 17px;
+        y: root.marker-y;
+        width: 6px;
+        height: 1px;
+        background: Theme.border;
+    }
 
-        VerticalLayout {
-            min-width: 0px;
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 2px;
+    PaneMark {
+        x: 23px;
+        y: root.content-y;
+        height: root.title-line-height;
+        harness: root.pane.harness;
+    }
+
+    VerticalLayout {
+        x: 45px;
+        y: root.content-y;
+        width: parent.width - self.x - 11px;
+        height: root.content-height;
+        spacing: 1px;
+
+        HorizontalLayout {
+            height: root.title-line-height;
+            spacing: 6px;
 
             Text {
                 text: root.pane.title;
                 color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 15px;
                 font-weight: 650;
-                font-size: 14px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
                 overflow: elide;
                 accessible-role: none;
             }
-            Text {
-                text: PaneStyle.harness-name(root.pane.harness) + " · " + root.pane.branch;
-                color: Theme.muted;
-                font-size: 12px;
-                overflow: elide;
-                accessible-role: none;
+
+            StatusBadge {
+                status: root.pane.status;
+                width: root.state-width;
+                height: root.title-line-height;
             }
         }
 
-        StatusBadge { status: root.pane.status; }
-        Icon { glyph: Glyph.chevron; tint: Theme.muted; size: 15px; }
+        HorizontalLayout {
+            height: root.metadata-line-height;
+            spacing: 6px;
+
+            HorizontalLayout {
+                padding-left: 2px;
+                spacing: 5px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+
+                if root.has-branch: Rectangle {
+                    width: 8px;
+                    height: 10px;
+
+                    Rectangle { x: 0px; y: 0px; width: 1px; height: 6px; background: Theme.border; }
+                    Rectangle { x: 1px; y: 5px; width: 7px; height: 1px; background: Theme.border; }
+                }
+
+                Text {
+                    text: root.pane.branch;
+                    color: Theme.muted;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+
+            Text {
+                width: root.state-width;
+                text: PaneStyle.harness-name(root.pane.harness);
+                color: Theme.secondary;
+                font-family: Theme.mono;
+                font-size: 12px;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+
+    if !root.last: Rectangle {
+        x: 45px;
+        y: root.height - 1px;
+        width: parent.width - self.x - 11px;
+        height: 1px;
+        background: Theme.rule;
     }
 }
 
-export component WorkspaceCard inherits Panel {
+export component WorkspaceCard inherits Rectangle {
     in property <WorkspaceFixture> workspace;
     in property <bool> compact;
     in property <bool> enabled: true;
@@ -137,129 +232,80 @@ export component WorkspaceCard inherits Panel {
     preferred-height: group.preferred-height;
 
     group := VerticalLayout {
-        padding: 4px;
+        Rectangle {
+            height: root.compact ? 45px : 49px;
 
-        HorizontalLayout {
-            height: root.compact ? 48px : 54px;
-            spacing: 10px;
-            padding-left: 9px;
-            padding-right: 9px;
-
-            IconTile {
-                glyph: root.workspace.remote ? Glyph.remote : Glyph.layers;
-                tint: root.workspace.remote ? Theme.green : Theme.violet;
-                size: 31px;
+            if root.workspace.panes.length > 0: Rectangle {
+                x: 18px;
+                y: parent.height / 2 + 8px;
+                width: 1px;
+                height: parent.height - self.y;
+                background: Theme.border;
             }
 
-            VerticalLayout {
-                min-width: 0px;
-                horizontal-stretch: 1;
-                spacing: 2px;
-                alignment: center;
-
-                Text {
-                    text: root.workspace.name;
-                    color: Theme.ink;
-                    font-size: 16px;
-                    font-weight: 750;
-                    overflow: elide;
-                }
-                Text {
-                    text: PaneStyle.host-label(root.workspace);
-                    color: Theme.muted;
-                    font-size: 12px;
-                    overflow: elide;
-                }
+            Image {
+                x: 10px;
+                y: (parent.height - self.height) / 2;
+                source: @image-url("../../../crates/bkpr-client/assets/hive.svg");
+                colorize: root.workspace.remote ? Theme.info : Theme.secondary;
+                width: 17px;
+                height: 17px;
             }
 
-            Rectangle {
-                width: count.preferred-width + 16px;
-                height: 23px;
-                border-radius: 7px;
-                border-width: 1px;
-                border-color: Theme.border;
-                background: Theme.inset;
+            HorizontalLayout {
+                padding-left: 36px;
+                padding-right: 11px;
+                spacing: 9px;
 
-                count := Caps {
+                VerticalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+
+                    Text {
+                        text: root.workspace.name;
+                        color: Theme.ink;
+                        font-family: Theme.mono;
+                        font-size: 15px;
+                        font-weight: 750;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: PaneStyle.host-label(root.workspace);
+                        color: Theme.muted;
+                        font-family: Theme.mono;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+
+                Caps {
                     text: root.workspace.panes.length + (root.workspace.panes.length == 1 ? " pane" : " panes");
-                    horizontal-alignment: center;
+                    font-size: 12px;
                     letter-spacing: 0px;
                     font-weight: 500;
                 }
             }
         }
 
-        for pane[index] in root.workspace.panes: VerticalLayout {
-            Rectangle {
-                height: 1px;
-                background: Theme.rule;
+        if root.workspace.panes.length > 0: Panel {
+            preferred-height: lanes.preferred-height;
+            clip: true;
+
+            lanes := VerticalLayout {
+                padding: 2px;
+
+                for pane[index] in root.workspace.panes: PaneRow {
+                    pane: pane;
+                    compact: root.compact;
+                    last: index + 1 == root.workspace.panes.length;
+                    enabled: root.enabled;
+                    restore-focus: root.restore-pane == index;
+                    activated => { root.open-pane(index); }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
             }
-            row := PaneRow {
-                pane: pane;
-                compact: root.compact;
-                enabled: root.enabled;
-                restore-focus: root.restore-pane == index;
-                activated => { root.open-pane(index); }
-                focused => { root.reveal(row.absolute-position.y, row.height); }
-            }
-        }
-    }
-}
-
-export component WorkspaceHero inherits HeroPanel {
-    in property <bool> compact;
-
-    preferred-height: root.compact ? 115px : 151px;
-    clip: true;
-
-    Path {
-        visible: root.width >= 290px;
-        x: root.width - self.width + 9px;
-        y: root.height - self.height + 8px;
-        width: min(root.width * 0.41 + 15px, 185px);
-        height: self.width * 0.73;
-        viewbox-width: 160;
-        viewbox-height: 116;
-        stroke: #b7a4fa50;
-        stroke-width: 1px;
-        fill: #b29af418;
-        commands: "M 62 26 L 108 7 L 157 27 L 111 47 Z M 42 46 L 88 27 L 137 47 L 91 67 Z M 22 67 L 68 48 L 117 68 L 71 88 Z M 22 67 V 84 L 71 105 L 117 85 V 68 L 71 88 V 105";
-    }
-    Path {
-        visible: root.width >= 290px;
-        x: root.width - self.width + 9px;
-        y: root.height - self.height + 8px;
-        width: min(root.width * 0.41 + 15px, 185px);
-        height: self.width * 0.73;
-        viewbox-width: 160;
-        viewbox-height: 116;
-        stroke: #dacaffaa;
-        stroke-line-cap: round;
-        stroke-line-join: round;
-        stroke-width: 1.4px;
-        commands: "M 50 62 L 56 65 L 50 68 M 62 70 L 71 74 M 128 62 V 93 L 82 113 M 145 41 V 82 M 18 105 H 31 M 24.5 98.5 V 111.5";
-    }
-
-    VerticalLayout {
-        padding-left: root.compact ? 16px : 20px;
-        padding-right: 12px;
-        spacing: root.compact ? 5px : 8px;
-        alignment: center;
-
-        Caps { text: "MOBILE CONSOLE"; color: Theme.violet; }
-        Text {
-            text: "Workspaces";
-            color: Theme.ink;
-            font-size: root.compact ? 32px : 39px;
-            font-weight: 780;
-            letter-spacing: -0.75px;
-            overflow: elide;
-        }
-        Text {
-            text: "Sample sessions and panes";
-            color: Theme.secondary;
-            font-size: 13px;
-            overflow: elide;
         }
     }
 }
