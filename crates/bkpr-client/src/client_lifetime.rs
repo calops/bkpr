@@ -96,6 +96,7 @@ fn observational(operation: &Operation) -> bool {
 
 struct Lease {
     authority: Option<ClientAuthority>,
+    session_id: Option<String>,
     cancellation: tokio_util::sync::CancellationToken,
     state: Mutex<LeaseState>,
 }
@@ -104,6 +105,7 @@ impl Lease {
     fn revoke(&self) {
         let mut state = self.state.lock().unwrap();
         state.revoked = true;
+        self.cancellation.cancel();
         // Observations are cancellable; accepted mutations must drain their
         // actual reply rather than manufacturing an unknown outcome.
         for request in state
@@ -113,8 +115,6 @@ impl Lease {
         {
             let _ = request.stream.shutdown(Shutdown::Both);
         }
-        drop(state);
-        self.cancellation.cancel();
     }
 }
 /// Admission classes let remote observations exhaust only their own capacity.
@@ -123,6 +123,7 @@ pub(crate) enum ConnectionPurpose {
     Lifetime,
     Control,
     Observation,
+    Bulk,
 }
 
 /// Opens worker-owned streams without retaining attachment lifetime ownership.
@@ -209,14 +210,19 @@ pub struct Endpoint {
 
 impl Endpoint {
     fn new(socket: &Path, authority: Option<ClientAuthority>) -> Self {
-        Self::from_connector(Arc::new(LocalConnector(socket.to_owned())), authority)
+        Self::from_connector(Arc::new(LocalConnector(socket.to_owned())), authority, None)
     }
 
-    fn from_connector(connector: Arc<dyn Connector>, authority: Option<ClientAuthority>) -> Self {
+    fn from_connector(
+        connector: Arc<dyn Connector>,
+        authority: Option<ClientAuthority>,
+        session_id: Option<String>,
+    ) -> Self {
         Self {
             connector,
             lease: Arc::new(Lease {
                 authority,
+                session_id,
                 cancellation: tokio_util::sync::CancellationToken::new(),
                 state: Mutex::new(LeaseState {
                     revoked: false,
@@ -231,7 +237,7 @@ impl Endpoint {
     /// Explicit no-backend state for an unattached UI. Every clone is revoked
     /// before publication and can never dispatch a native request.
     pub fn unavailable() -> Self {
-        let endpoint = Self::from_connector(Arc::new(UnavailableConnector), None);
+        let endpoint = Self::from_connector(Arc::new(UnavailableConnector), None, None);
         endpoint.lease.revoke();
         endpoint
     }
@@ -264,6 +270,54 @@ impl Endpoint {
 
     pub(crate) fn is_remote(&self) -> bool {
         self.connector.remote()
+    }
+
+    pub(crate) fn attachment_session(&self) -> Option<&str> {
+        self.lease.session_id.as_deref()
+    }
+
+    pub(crate) fn file_cancellation(&self) -> &tokio_util::sync::CancellationToken {
+        &self.lease.cancellation
+    }
+
+    pub(crate) fn with_file_stream<T>(
+        &self,
+        request: bkpr_protocol::channels::ChannelRequest,
+        cancel: &crate::channel_files::TransferCancellation<'_>,
+        runtime: &tokio::runtime::Runtime,
+        run: impl FnOnce(crate::channel_files::FileStream<'_>, Payload) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_live()?;
+        let authority = self
+            .lease
+            .authority
+            .as_ref()
+            .context("file transfer requires registration")?;
+        let purpose = if matches!(
+            request,
+            bkpr_protocol::channels::ChannelRequest::BeginFile { .. }
+                | bkpr_protocol::channels::ChannelRequest::ReadFile { .. }
+        ) {
+            ConnectionPurpose::Bulk
+        } else {
+            ConnectionPurpose::Control
+        };
+        let stream = runtime.block_on(async {
+            let user_cancel = cancel.user();
+            tokio::select! {
+                biased;
+                _ = self.wait_revoked() => Err(DetachedBeforeDispatch.into()),
+                stream = self.connector.connect_async(purpose, user_cancel) => stream,
+            }
+        })?;
+        self.ensure_live()?;
+        // FileStream watches the lease until FIN, then drains an upload receipt.
+        // Tracking it as an ordinary observation would close that receipt socket.
+        crate::channel_files::with_cancel(stream, cancel, runtime, |mut stream| {
+            let op = Operation::Channels { request };
+            let payload = super::file_admission(stream.socket(), Some(authority), op)?;
+            run(stream, payload)
+        })
     }
 
     /// Reject locally revoked authority before dispatching a request.
@@ -690,7 +744,11 @@ impl RegisteredClient {
         lifetime.set_write_timeout(None)?;
         lifetime.set_nonblocking(true)?;
         Ok(Self {
-            endpoint: Endpoint::from_connector(connector, Some(registered.client)),
+            endpoint: Endpoint::from_connector(
+                connector,
+                Some(registered.client),
+                Some(expected.session_id),
+            ),
             session: registered.session,
             lifetime: Some(lifetime),
             lifecycle: Lifecycle::Active,
@@ -950,8 +1008,11 @@ impl Drop for RegisteredClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel_files::{Source, TransferClient, UploadMetadata};
     use bkpr_protocol::{ClientEvent, PROTOCOL_VERSION, Response};
+    use bkpr_protocol::{bulk, channels::*};
     use std::{io::Write, os::unix::net::UnixListener, sync::mpsc, thread};
+    use tokio_util::sync::CancellationToken;
 
     fn stop_endpoint(socket: &Path) -> Endpoint {
         Endpoint::new(
@@ -961,6 +1022,330 @@ mod tests {
                 token: "fixture-token".into(),
             }),
         )
+    }
+
+    fn file_endpoint(connector: impl Connector + 'static) -> Endpoint {
+        Endpoint::from_connector(
+            Arc::new(connector),
+            Some(ClientAuthority {
+                client_id: "client".into(),
+                token: "fixture-token".into(),
+            }),
+            Some(session().session_id),
+        )
+    }
+
+    fn file_request(stream: &mut UnixStream) -> ChannelRequest {
+        let Operation::Client { request, .. } = read_request(stream).operation else {
+            panic!("expected a registered file request");
+        };
+        let Operation::Channels { request } = *request else {
+            panic!("expected a channel file request");
+        };
+        request
+    }
+
+    fn file_attachment() -> AttachmentDescriptor {
+        AttachmentDescriptor {
+            id: AttachmentId("fixture-attachment".into()),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: 3,
+            file: Some(AttachmentFile {
+                session_id: session().session_id,
+                host_path: "/private/artifacts/file".into(),
+                display_name: "source.txt".into(),
+                mime_type: "text/plain".into(),
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                download_only: false,
+            }),
+        }
+    }
+
+    fn attachment_response(attachment: AttachmentDescriptor) -> Payload {
+        Payload::Channels(ChannelResponse::AttachmentResolved { attachment })
+    }
+
+    fn upload_fixture(
+        endpoint: &Endpoint,
+        path: &Path,
+        cancel: &CancellationToken,
+        progress: impl FnMut(u64),
+    ) -> Result<AttachmentDescriptor> {
+        TransferClient::User(endpoint).upload(
+            &ChannelId("fixture-channel".into()),
+            "fixture-key",
+            &mut Source::open(path)?,
+            UploadMetadata {
+                display_name: "source.txt",
+                media_type: "text/plain",
+                alt_text: None,
+            },
+            cancel,
+            progress,
+        )
+    }
+
+    #[test]
+    fn upload_drains_original_receipt_after_fin_and_cancellation() {
+        for retire_lease in [false, true] {
+            // Durable success, definite rejection, and a lost receipt are distinct.
+            for known in [Some(true), Some(false), None] {
+                let directory = tempfile::tempdir().unwrap();
+                let source = directory.path().join("source.txt");
+                std::fs::write(&source, b"abc").unwrap();
+                let socket = directory.path().join("file.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                let endpoint = file_endpoint(LocalConnector(socket));
+                let lease = endpoint.lease.clone();
+                let cancel = CancellationToken::new();
+                let server_cancel = cancel.clone();
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    assert!(matches!(
+                        file_request(&mut stream),
+                        ChannelRequest::BeginFile { .. }
+                    ));
+                    stream
+                        .write_all(&payload_response(bulk::Admission::Ready.into_payload()))
+                        .unwrap();
+                    bulk::receive(&mut stream, &mut std::io::sink(), 3).unwrap();
+                    if retire_lease {
+                        lease.revoke();
+                    } else {
+                        server_cancel.cancel();
+                    }
+                    if let Some(ok) = known {
+                        let result = ok.then(|| attachment_response(file_attachment()));
+                        stream
+                            .write_all(&reply(Response {
+                                version: PROTOCOL_VERSION,
+                                ok,
+                                result,
+                                error: (!ok).then(|| "upload rejected".into()),
+                                failure: None,
+                            }))
+                            .unwrap();
+                    }
+                });
+                let result = upload_fixture(&endpoint, &source, &cancel, |_| {});
+                server.join().unwrap();
+                match known {
+                    Some(true) => assert_eq!(result.unwrap().id.as_ref(), "fixture-attachment"),
+                    Some(false) => {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.to_string(), "upload rejected");
+                        assert!(!super::super::outcome_unknown(&error));
+                    }
+                    None => assert!(super::super::outcome_unknown(&result.unwrap_err())),
+                }
+                assert_eq!(endpoint.is_revoked(), retire_lease);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_receipts_check_source_identity_but_accept_daemon_preview_policy() {
+        let wrong_digest: fn(&mut AttachmentDescriptor) = |attachment| {
+            attachment.file.as_mut().unwrap().sha256 = "0".repeat(64);
+        };
+        let cases = [
+            (false, None),
+            (true, None),
+            (false, Some(wrong_digest)),
+            (true, Some(wrong_digest)),
+            (
+                true,
+                Some(|attachment| {
+                    attachment.file.as_mut().unwrap().session_id = "another-session".into();
+                }),
+            ),
+            (
+                true,
+                Some(|attachment| {
+                    attachment.media_type = AttachmentMediaType::Png;
+                }),
+            ),
+        ];
+        for (after_fin, mismatch) in cases {
+            let directory = tempfile::tempdir().unwrap();
+            let source = directory.path().join("source.txt");
+            std::fs::write(&source, b"abc").unwrap();
+            let socket = directory.path().join("file.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let endpoint = file_endpoint(LocalConnector(socket));
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(matches!(
+                    file_request(&mut stream),
+                    ChannelRequest::BeginFile { .. }
+                ));
+                if after_fin {
+                    stream
+                        .write_all(&payload_response(bulk::Admission::Ready.into_payload()))
+                        .unwrap();
+                    bulk::receive(&mut stream, &mut std::io::sink(), 3).unwrap();
+                }
+                let mut attachment = file_attachment();
+                attachment.file.as_mut().unwrap().download_only = true;
+                if let Some(alter) = mismatch {
+                    alter(&mut attachment);
+                }
+                stream
+                    .write_all(&payload_response(attachment_response(attachment)))
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            });
+            let result = upload_fixture(&endpoint, &source, &CancellationToken::new(), |_| {});
+            server.join().unwrap();
+            if mismatch.is_none() {
+                let attachment = result.unwrap();
+                assert!(attachment.file.unwrap().download_only);
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(super::super::outcome_unknown(&error), after_fin);
+            if !after_fin {
+                assert_eq!(
+                    error.to_string(),
+                    "upload key already finalized for a different source"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_and_resolve_close_inflight_requests_on_cancellation() {
+        for status in [false, true] {
+            for retire_lease in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let socket = directory.path().join("file.sock");
+                let listener = UnixListener::bind(&socket).unwrap();
+                let endpoint = file_endpoint(LocalConnector(socket));
+                let lease = endpoint.lease.clone();
+                let cancel = CancellationToken::new();
+                let server_cancel = cancel.clone();
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request = file_request(&mut stream);
+                    assert!(if status {
+                        matches!(request, ChannelRequest::FileStatus { .. })
+                    } else {
+                        matches!(request, ChannelRequest::ResolveAttachment { .. })
+                    });
+                    if retire_lease {
+                        lease.revoke();
+                    } else {
+                        server_cancel.cancel();
+                    }
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                });
+                let channel = ChannelId("fixture-channel".into());
+                let client = TransferClient::User(&endpoint);
+                if status {
+                    client.status(&channel, "fixture-key", &cancel).unwrap_err();
+                } else {
+                    client
+                        .resolve(&channel, &file_attachment().id, &cancel)
+                        .unwrap_err();
+                }
+                server.join().unwrap();
+                assert_eq!(endpoint.is_revoked(), retire_lease);
+            }
+        }
+    }
+
+    #[test]
+    fn remote_download_collision_uses_authorization_without_opening_bulk_read() {
+        struct RemoteFileConnector(LocalConnector);
+        impl Connector for RemoteFileConnector {
+            fn connect(&self, purpose: ConnectionPurpose) -> Result<UnixStream> {
+                self.0.connect(purpose)
+            }
+
+            fn connect_async<'a>(
+                &'a self,
+                purpose: ConnectionPurpose,
+                cancellation: &'a CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = Result<UnixStream>> + Send + 'a>> {
+                self.0.connect_async(purpose, cancellation)
+            }
+
+            fn remote(&self) -> bool {
+                true
+            }
+        }
+
+        for authorized in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = directory.path().join("existing.txt");
+            std::fs::write(&dest, b"keep").unwrap();
+            let socket = directory.path().join("file.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let endpoint = file_endpoint(RemoteFileConnector(LocalConnector(socket)));
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(matches!(
+                    file_request(&mut stream),
+                    ChannelRequest::ResolveAttachment { .. }
+                ));
+                stream
+                    .write_all(&reply(Response {
+                        version: PROTOCOL_VERSION,
+                        ok: authorized,
+                        result: authorized.then(|| attachment_response(file_attachment())),
+                        error: (!authorized).then(|| "attachment is not readable".into()),
+                        failure: None,
+                    }))
+                    .unwrap();
+                listener.set_nonblocking(true).unwrap();
+                assert!(matches!(listener.accept(), Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock));
+            });
+            let error = TransferClient::User(&endpoint)
+                .download(
+                    &ChannelId("fixture-channel".into()),
+                    &file_attachment().id,
+                    &dest,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            if authorized {
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            } else {
+                assert_eq!(error.to_string(), "attachment is not readable");
+            }
+            assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn lease_retirement_before_upload_fin_cancels_the_transfer() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        let socket = directory.path().join("file.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let endpoint = file_endpoint(LocalConnector(socket));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            file_request(&mut stream);
+            stream
+                .write_all(&payload_response(bulk::Admission::Ready.into_payload()))
+                .unwrap();
+            assert!(bulk::receive(&mut stream, &mut std::io::sink(), 7).is_err());
+        });
+        let error = upload_fixture(&endpoint, &source, &CancellationToken::new(), |_| {
+            endpoint.lease.revoke();
+        })
+        .unwrap_err();
+        assert!(!super::super::outcome_unknown(&error));
+        server.join().unwrap();
     }
 
     #[test]
@@ -1086,10 +1471,14 @@ mod tests {
     }
 
     fn response(result: Value) -> Vec<u8> {
+        payload_response(result.into())
+    }
+
+    fn payload_response(result: Payload) -> Vec<u8> {
         reply(Response {
             version: PROTOCOL_VERSION,
             ok: true,
-            result: Some(result.into()),
+            result: Some(result),
             error: None,
             failure: None,
         })
@@ -1355,7 +1744,7 @@ mod tests {
                 Box::pin(async move { self.connect(purpose) })
             }
         }
-        let endpoint = Endpoint::from_connector(Arc::new(NoAuthority), None);
+        let endpoint = Endpoint::from_connector(Arc::new(NoAuthority), None, None);
         for operation in [
             Operation::HarnessBegin {
                 kind: bkpr_protocol::HarnessKind::Omp,

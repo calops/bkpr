@@ -70,21 +70,30 @@ async fn request_frame_async(
     frame: Vec<u8>,
     response_limit: usize,
 ) -> Result<Response> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     tokio::time::timeout(Duration::from_secs(15), async {
         stream.write_all(&frame).await?;
-        let mut header = [0; wire::HEADER_LEN];
-        stream.read_exact(&mut header).await?;
-        let length = wire::frame_payload_len(&header, Kind::Response, response_limit)?;
-        let mut payload = vec![0; length];
-        stream.read_exact(&mut payload).await?;
-        validate_response(wire::decode_response_owned(payload)?)
+        read_response_async(stream, response_limit).await
     })
     .await
     .context("native response deadline")
     .and_then(|response| response)
     .context(OutcomeUnknown)
 }
+
+async fn read_response_async(
+    stream: &mut tokio::net::UnixStream,
+    limit: usize,
+) -> Result<Response> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0; wire::HEADER_LEN];
+    stream.read_exact(&mut header).await?;
+    let length = wire::frame_payload_len(&header, Kind::Response, limit)?;
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).await?;
+    validate_response(wire::decode_response_owned(payload)?)
+}
+
 #[derive(Debug)]
 struct OutcomeUnknown;
 impl std::fmt::Display for OutcomeUnknown {
@@ -202,7 +211,58 @@ fn request_client_stream(
     request_encoded_stream(stream, payload)
 }
 
+const FILE_RECEIPT_LIMIT: usize = 16 * 1024;
+pub(crate) const FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Dispatch one file admission and read a bounded native reply on the caller's socket.
+/// `None` uses the ordinary operation envelope (for example, launch-authenticated agents);
+/// `Some` uses registered client authority. Set socket deadlines before dispatch.
+/// A ready reply leaves the socket positioned for bulk I/O; no request is replayed.
+pub fn file_admission(
+    stream: &mut UnixStream,
+    authority: Option<&ClientAuthority>,
+    operation: Operation,
+) -> Result<Payload> {
+    let mut codec = Codec::new();
+    let payload = match authority {
+        Some(authority) => codec.encode_client_request(authority, &operation)?,
+        None => codec.encode_request(&Request::new(operation))?,
+    };
+    checked_payload_response(request_encoded_limited(
+        stream,
+        payload,
+        FILE_RECEIPT_LIMIT,
+    )?)
+}
+
+/// The caller has written the complete FIN. Drain a bounded reply even after
+/// cancellation; a validated rejection is known, but a lost response is not.
+pub(crate) async fn file_receipt(stream: &mut tokio::net::UnixStream) -> Result<Payload> {
+    let response = tokio::time::timeout(
+        FILE_STREAM_TIMEOUT,
+        read_response_async(stream, FILE_RECEIPT_LIMIT),
+    )
+    .await
+    .context("file upload receipt deadline")
+    .and_then(|response| response)
+    .context(OutcomeUnknown)?;
+    checked_payload_response(response)
+}
+
+fn read_response(stream: &mut UnixStream, limit: usize) -> Result<Response> {
+    let bytes = wire::read_frame(stream, Kind::Response, limit)?;
+    validate_response(wire::decode_response_owned(bytes).context("decoding server response")?)
+}
+
 fn request_encoded_stream(stream: &mut UnixStream, payload: &[u8]) -> Result<Response> {
+    request_encoded_limited(stream, payload, wire::MAX_RESPONSE)
+}
+
+fn request_encoded_limited(
+    stream: &mut UnixStream,
+    payload: &[u8],
+    limit: usize,
+) -> Result<Response> {
     anyhow::ensure!(
         payload.len() <= wire::MAX_REQUEST,
         "native request exceeds frame limit"
@@ -215,8 +275,7 @@ fn request_encoded_stream(stream: &mut UnixStream, payload: &[u8]) -> Result<Res
             wire::write_frame(&mut writer, Kind::Request, payload)?;
             writer.flush()?;
         }
-        let bytes = wire::read_frame(stream, Kind::Response, wire::MAX_RESPONSE)?;
-        validate_response(wire::decode_response_owned(bytes).context("decoding server response")?)
+        read_response(stream, limit)
     })();
     response.context(OutcomeUnknown)
 }

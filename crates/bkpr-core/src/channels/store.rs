@@ -1,15 +1,18 @@
 use super::{
     ChannelAccessLost, ChannelAuthority, ChannelRoutes, STALE_USER_MENTION, WakeTarget,
     WorkspaceParticipant,
+    artifacts::{Artifacts, DiskVolume},
+    thumbnail,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use bkpr_protocol::ChannelAttentionKind;
 use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelChange, ChannelChangeKind,
     ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage, ChannelPost, ChannelRequest,
     ChannelResolvedMentionSpan, ChannelResponse, ChannelRosterEntry, ChannelSettings,
-    ChannelSummary, MAX_HISTORY_BYTES, MAX_MEMBERS, MAX_MENTIONS, MembershipMode, MessageId,
-    MessageSummary, Participant, ParticipantId, ParticipantKind, PostIntent, WakePolicy,
+    ChannelSummary, MAX_ATTACHMENT_BYTES, MAX_HISTORY_BYTES, MAX_MEMBERS, MAX_MENTIONS,
+    MembershipMode, MessageId, MessageSummary, Participant, ParticipantId, ParticipantKind,
+    PostIntent, WakePolicy,
 };
 use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleThread, WorkspaceRole};
 use rusqlite::{
@@ -22,7 +25,7 @@ use std::{
     fs::{File, OpenOptions},
     io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,8 +33,15 @@ use uuid::Uuid;
 
 #[path = "catalog.rs"]
 pub(super) mod catalog;
+#[path = "files.rs"]
+pub(super) mod files;
 #[path = "legacy.rs"]
 mod legacy;
+#[cfg(test)]
+#[path = "png_budget_tests.rs"]
+mod png_budget_tests;
+#[path = "recovery_index.rs"]
+mod recovery_index;
 #[path = "role_threads.rs"]
 mod role_threads;
 #[path = "wakes.rs"]
@@ -39,7 +49,7 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 18;
+const STORE_VERSION: i64 = 19;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
 const STORE_NAME: &str = "channels.sqlite3";
@@ -142,6 +152,11 @@ const WAKE_QUEUE_SCHEMA: &str = "
 
 pub(crate) struct Store {
     pub(super) connection: Connection,
+    database_path: PathBuf,
+    database_volume: Arc<DiskVolume>,
+    artifacts: Artifacts,
+    session_id: String,
+    uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
     pub(super) retirement_epoch: u64,
     pub(super) catalog_epoch: Option<u64>,
     pub(super) launch_active: Option<Arc<OnceLock<Box<super::LaunchActive>>>>,
@@ -170,6 +185,7 @@ struct ReplyTarget<'a> {
 #[derive(serde::Serialize)]
 struct MessagePage<'a> {
     message: MessageSummary,
+    attachments: Vec<AttachmentDescriptor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_delegation: Option<&'a RoleGrantId>,
     text: &'a str,
@@ -193,7 +209,16 @@ fn open_session_directory(root: &Path) -> Result<File> {
 }
 
 impl Store {
+    #[cfg(test)]
     pub(super) fn open(root: &Path) -> Result<Self> {
+        Self::open_for(root, "fixture-session", Arc::default())
+    }
+
+    pub(super) fn open_for(
+        root: &Path,
+        session_id: &str,
+        uploads: Arc<std::sync::Mutex<files::ActiveUploads>>,
+    ) -> Result<Self> {
         let (directory, mut connection, empty) =
             open_channel_database(root, true)?.context("missing channel store")?;
         store_version(&connection, empty)?;
@@ -300,8 +325,11 @@ impl Store {
                     WHERE pending=1 AND launch_id IS NULL;",
             )?;
         }
-        if version < STORE_VERSION {
+        if version < 18 {
             tx.execute_batch(include_str!("role_threads.sql"))?;
+        }
+        if version < STORE_VERSION {
+            tx.execute_batch(include_str!("files.sql"))?;
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
         if version != 0 {
@@ -318,8 +346,21 @@ impl Store {
         if version == 0 {
             directory.sync_all()?;
         }
+        let database_path = root.join(STORE_NAME);
+        // Use the SQLite file's device, not the directory's. Do not open a
+        // second raw descriptor for the database; its close can drop SQLite locks.
+        let database_device = private_storage_metadata(&database_path)?
+            .context("missing channel database")?
+            .dev();
+        let artifacts = Artifacts::open(root)?;
+        recovery_index::recover(&mut connection, &artifacts)?;
         Ok(Self {
             connection,
+            database_path,
+            database_volume: DiskVolume::shared(database_device),
+            artifacts,
+            session_id: session_id.to_owned(),
+            uploads,
             retirement_epoch: 0,
             catalog_epoch: None,
             launch_active: None,
@@ -441,6 +482,63 @@ impl Store {
         let (channel, authority) = self.access(id, admit, caller_workspace)?;
         channel.require_shared()?;
         self.require_compose(id, &channel, &authority)
+    }
+
+    pub(super) fn thumbnail_source(
+        &self,
+        channel: &ChannelId,
+        attachment_id: &AttachmentId,
+        admit: &impl Fn(&str) -> Result<ChannelAuthority>,
+        caller_workspace: Option<&str>,
+        exact_binding: Option<(&str, u64)>,
+    ) -> Result<Option<thumbnail::Input>> {
+        let (_, authority) = self.file_access(channel, admit, caller_workspace)?;
+        if let Some((_, bytes)) = self.legacy_attachment(channel, attachment_id)? {
+            return Ok(Some(thumbnail::Input::Legacy(bytes)));
+        }
+        let principal = files::file_principal(&authority, exact_binding)?;
+        let (attachment, stamp) = self
+            .stored_file(channel, attachment_id, &authority.actor.id, &principal)?
+            .context("channel attachment unavailable")?;
+        if !attachment.may_have_thumbnail()
+            || !(1..=thumbnail::MAX_SOURCE_BYTES).contains(&(attachment.byte_len as usize))
+        {
+            return Ok(None);
+        }
+        Ok(Some(thumbnail::Input::Snapshot {
+            artifacts: self.artifacts.clone(),
+            id: attachment.id,
+            file: attachment
+                .file
+                .context("missing attachment file metadata")?,
+            byte_len: attachment.byte_len,
+            stamp,
+        }))
+    }
+
+    pub(super) fn recheck_thumbnail(
+        &self,
+        channel: &ChannelId,
+        attachment_id: &AttachmentId,
+        admit: &impl Fn(&str) -> Result<ChannelAuthority>,
+        caller_workspace: Option<&str>,
+        exact_binding: Option<(&str, u64)>,
+        legacy: bool,
+    ) -> Result<()> {
+        let (_, authority) = self.file_access(channel, admit, caller_workspace)?;
+        let available = if legacy {
+            self.query_legacy_attachment(channel, attachment_id, false, |_| Ok(()))?
+        } else {
+            let principal = files::file_principal(&authority, exact_binding)?;
+            self.query_stored_file(
+                channel,
+                attachment_id,
+                &authority.actor.id,
+                &principal,
+                |_| Ok(()),
+            )?
+        };
+        available.context("channel attachment unavailable")
     }
 
     pub(super) fn request(
@@ -689,25 +787,33 @@ impl Store {
                 before,
                 after,
                 limit,
+                supports_file_attachments,
             } => Ok((
-                self.history(
-                    &channel_id,
-                    &channel,
-                    channel.delegation_workspace(&authority, routes.workspace),
-                    before,
-                    after,
-                    limit,
+                files::compatible_read(
+                    self.history(
+                        &channel_id,
+                        &channel,
+                        channel.delegation_workspace(&authority, routes.workspace),
+                        before,
+                        after,
+                        limit,
+                    )?,
+                    supports_file_attachments,
                 )?,
                 false,
             )),
             ChannelRequest::Read {
                 channel_id,
                 message_id,
+                supports_file_attachments,
             } => Ok((
-                self.read(
-                    &channel_id,
-                    &message_id,
-                    channel.delegation_workspace(&authority, routes.workspace),
+                files::compatible_read(
+                    self.read(
+                        &channel_id,
+                        &message_id,
+                        channel.delegation_workspace(&authority, routes.workspace),
+                    )?,
+                    supports_file_attachments,
                 )?,
                 false,
             )),
@@ -724,7 +830,10 @@ impl Store {
             }
             ChannelRequest::UploadAttachment { channel_id, upload } => {
                 self.require_compose(&channel_id, &channel, &authority)?;
-                Ok((self.upload(&channel_id, upload)?, false))
+                let response = self.upload(&channel_id, upload, |path| {
+                    fs2::available_space(path).context("inspect channel database free disk space")
+                })?;
+                Ok((response, false))
             }
             ChannelRequest::GetAttachment {
                 channel_id,
@@ -1410,6 +1519,37 @@ impl Store {
                 )
             })
             .map(role_threads::attribution);
+        let tx = self.connection.transaction()?;
+        if let Some((peer, true)) = &selected_direct {
+            insert_direct_channel(
+                &tx,
+                id,
+                &channel.workspace_id,
+                &authority.actor,
+                &peer.actor,
+            )?;
+        }
+        if let Some(reply) = &post.reply_to {
+            ensure!(
+                exists(
+                    &tx,
+                    "SELECT EXISTS(SELECT 1 FROM posts WHERE channel_id=?1 AND id=?2)",
+                    id,
+                    reply.as_ref()
+                )?,
+                "channel reply target unavailable"
+            );
+        }
+        if !post.attachments.is_empty() {
+            promote_attachments(
+                &tx,
+                id,
+                &post.attachments,
+                &authority,
+                routes.exact_mentions,
+                posted_at_ms,
+            )?;
+        }
         let message = MessageSummary {
             id: MessageId(new_id()),
             sequence,
@@ -1423,24 +1563,6 @@ impl Store {
             source: post.source,
             role,
         };
-        let tx = self.connection.transaction()?;
-        if let Some((peer, true)) = &selected_direct {
-            insert_direct_channel(&tx, id, &channel.workspace_id, &message.author, &peer.actor)?;
-        }
-        if let Some(reply) = &message.reply_to {
-            ensure!(
-                exists(
-                    &tx,
-                    "SELECT EXISTS(SELECT 1 FROM posts WHERE channel_id=?1 AND id=?2)",
-                    id,
-                    reply.as_ref()
-                )?,
-                "channel reply target unavailable"
-            );
-        }
-        if !message.attachments.is_empty() {
-            promote_attachments(&tx, id, &message.attachments, message.posted_at_ms)?;
-        }
         let wake_count = u32::try_from(wakes.len())?;
         insert_post(
             &tx,
@@ -1764,6 +1886,7 @@ impl Store {
             before,
             after,
             limit,
+            ..
         } = request
         else {
             unreachable!("compact history requires a history request");
@@ -1891,6 +2014,7 @@ impl Store {
         let ChannelRequest::Read {
             channel_id,
             message_id,
+            ..
         } = request
         else {
             unreachable!("compact message requires a read request");
@@ -1912,13 +2036,10 @@ impl Store {
                     kind: &'static str,
                     #[serde(flatten)]
                     page: MessagePage<'a>,
-                    attachments: Vec<AttachmentDescriptor>,
                 }
-                let attachments = self.message_attachments(&channel_id, &page.message)?;
                 Ok(serde_json::to_value(Reply {
                     kind: "message_page",
                     page,
-                    attachments,
                 })?)
             },
         )
@@ -1961,6 +2082,7 @@ impl Store {
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         let current_delegation = role_threads::delegation(grant, &message);
         project(MessagePage {
+            attachments: self.message_attachments(channel_id, &message)?,
             message,
             current_delegation,
             text: &text[offset..end],
@@ -2000,7 +2122,7 @@ impl Store {
         if !message.attachments.is_empty() {
             let mut statement = self
                 .connection
-                .prepare("SELECT descriptor FROM attachments WHERE channel_id=?1 AND id=?2")?;
+                .prepare("SELECT descriptor FROM channel_attachment_descriptors WHERE channel_id=?1 AND id=?2")?;
             for attachment in &message.attachments {
                 attachments.push(
                     statement.query_row(params![id.as_ref(), attachment.as_ref()], |row| {
@@ -2088,13 +2210,26 @@ impl Store {
         Ok((sequence, changes, more, open))
     }
 
-    fn upload(&mut self, id: &ChannelId, upload: AttachmentUpload) -> Result<ChannelResponse> {
+    fn upload(
+        &mut self,
+        id: &ChannelId,
+        upload: AttachmentUpload,
+        probe: impl FnOnce(&Path) -> Result<u64>,
+    ) -> Result<ChannelResponse> {
         let now = unix_time_ms()?;
+        let bytes = upload.bytes.len() as u64;
+        // Retained quota includes a possible host snapshot. Only the BLOB
+        // consumes space at this step, on the SQLite filesystem.
+        self.admit_capacity(bytes, bytes * 2)?;
+        let mut disk = self
+            .database_volume
+            .reserve(bytes, || probe(&self.database_path))?;
         let attachment = AttachmentDescriptor {
             id: AttachmentId(new_id()),
             media_type: upload.media_type,
             alt_text: upload.alt_text,
             byte_len: upload.bytes.len().try_into()?,
+            file: None,
         };
         let tx = self.connection.transaction()?;
         let staged: u64 = tx.query_row(
@@ -2102,21 +2237,13 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        let reclaimed = reclaim_staged_attachments(&tx, now, u64::MAX)?;
-        let remaining = staged
-            .checked_sub(reclaimed)
-            .context("inconsistent channel attachment budget")?;
-        let total = remaining
+        let total = staged
             .checked_add(u64::from(attachment.byte_len))
             .context("inconsistent channel attachment budget")?;
-        if total > MAX_STAGED_BYTES {
-            // Leave progress durable even if a bounded sweep could not free enough space.
-            if reclaimed != 0 {
-                set_staged_bytes(&tx, remaining)?;
-                tx.commit()?;
-            }
-            bail!("channel unattached upload capacity exceeded");
-        }
+        ensure!(
+            total <= MAX_STAGED_BYTES,
+            "channel unattached upload capacity exceeded"
+        );
         tx.execute(
             "INSERT INTO attachments VALUES(?1,?2,?3,?4)",
             params![
@@ -2136,25 +2263,64 @@ impl Store {
         )?;
         set_staged_bytes(&tx, total)?;
         tx.commit()?;
+        disk.record_write(bytes);
         Ok(ChannelResponse::AttachmentUploaded { attachment })
     }
 
     fn attachment(&self, id: &ChannelId, attachment_id: &AttachmentId) -> Result<ChannelResponse> {
-        self.connection
+        let (attachment, bytes) = self
+            .legacy_attachment(id, attachment_id)?
+            .context("channel attachment unavailable")?;
+        Ok(ChannelResponse::Attachment {
+            attachment,
+            bytes: bytes.into(),
+        })
+    }
+
+    fn legacy_attachment(
+        &self,
+        id: &ChannelId,
+        attachment_id: &AttachmentId,
+    ) -> Result<Option<(AttachmentDescriptor, Vec<u8>)>> {
+        let retained = self.query_legacy_attachment(id, attachment_id, true, |row| {
+            Ok((
+                json::<AttachmentDescriptor>(row, 0)?,
+                row.get::<_, Vec<u8>>(1)?,
+            ))
+        })?;
+        if let Some((attachment, bytes)) = &retained {
+            ensure!(
+                &attachment.id == attachment_id && attachment.byte_len as usize == bytes.len(),
+                "channel attachment identity or size mismatch"
+            );
+        }
+        Ok(retained)
+    }
+
+    fn query_legacy_attachment<T>(
+        &self,
+        id: &ChannelId,
+        attachment_id: &AttachmentId,
+        read_bytes: bool,
+        read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self
+            .connection
             .query_row(
-                "SELECT a.descriptor,a.bytes FROM attachments a
+                "SELECT a.descriptor, CASE WHEN ?5 THEN a.bytes END FROM attachments a
                  LEFT JOIN staged_attachments s ON s.id=a.id
-                 WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)",
-                params![id.as_ref(), attachment_id.as_ref(), unix_time_ms()?],
-                |r| {
-                    Ok(ChannelResponse::Attachment {
-                        attachment: json(r, 0)?,
-                        bytes: r.get::<_, Vec<u8>>(1)?.into(),
-                    })
-                },
+                 WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)
+                   AND length(a.bytes) BETWEEN 1 AND ?4",
+                params![
+                    id.as_ref(),
+                    attachment_id.as_ref(),
+                    unix_time_ms()?,
+                    MAX_ATTACHMENT_BYTES,
+                    read_bytes,
+                ],
+                read,
             )
-            .optional()?
-            .context("channel attachment unavailable")
+            .optional()?)
     }
 }
 
@@ -2208,6 +2374,8 @@ fn promote_attachments(
     tx: &Transaction<'_>,
     channel: &ChannelId,
     ids: &[AttachmentId],
+    authority: &ChannelAuthority,
+    exact_binding: Option<(&str, u64)>,
     now: u64,
 ) -> Result<()> {
     let mut lookup = tx.prepare(
@@ -2215,8 +2383,14 @@ fn promote_attachments(
          WHERE a.channel_id=?1 AND a.id=?2 AND (s.expires_ms IS NULL OR s.expires_ms>?3)",
     )?;
     let mut promote = tx.prepare("DELETE FROM staged_attachments WHERE id=?1")?;
+    let principal = std::cell::LazyCell::new(|| files::file_principal(authority, exact_binding));
     let mut credited = 0;
     for id in ids {
+        if files::promote_file(tx, channel, id, &authority.actor.id, now, || {
+            principal.as_deref().ok()
+        })? {
+            continue;
+        }
         let bytes: Option<u64> = lookup
             .query_row(params![channel.as_ref(), id.as_ref(), now], |row| {
                 row.get(0)

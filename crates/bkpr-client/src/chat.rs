@@ -1,20 +1,121 @@
 use super::{chat_controls, chat_draft::Draft, chat_images, transport};
+use crate::attachment_desktop;
+use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
 use anyhow::{Result, bail};
-use bkpr_protocol::roles::{RoleRequest, RoleResponse, WorkspaceRole};
+use bkpr_protocol::roles::{RoleGrant, RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
-use bkpr_tui_framework::{Role, UiSurface, safe_text};
-use std::collections::{HashMap, HashSet, VecDeque};
+use bkpr_tui_framework::{EditAction, UiSurface, safe_text};
+use std::fmt::Write as _;
 use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 #[path = "chat_view.rs"]
 mod view;
 use view::{Hit, Paint};
 
+#[path = "path_form.rs"]
+pub(super) mod path_form;
+#[path = "chat_upload.rs"]
+mod upload;
+pub(super) use upload::DraftTarget;
+use upload::{UploadFlight, UploadJob};
+
+/// Presentation of the same client-side file copy on this session's endpoint.
+#[derive(Clone, Copy, Default)]
+enum CopyAction {
+    #[default]
+    Save,
+    Download,
+}
+
+impl CopyAction {
+    fn for_endpoint(endpoint: &transport::Endpoint) -> Self {
+        if endpoint.is_remote() {
+            Self::Download
+        } else {
+            Self::Save
+        }
+    }
+
+    fn dialog_title(self) -> &'static str {
+        match self {
+            Self::Save => "Save attachment",
+            Self::Download => "Download attachment",
+        }
+    }
+
+    fn past_tense(self) -> &'static str {
+        match self {
+            Self::Save => "Saved",
+            Self::Download => "Downloaded",
+        }
+    }
+}
+
 const PAGE: u16 = 32;
 const HISTORY_ROWS: usize = 160;
 const HISTORY_BYTES: usize = 1024 * 1024;
+
+pub(super) enum ComposerEdit<'a> {
+    Insert(Cow<'a, str>, bool),
+    Paste(Cow<'a, str>),
+    Edit(EditAction),
+    Vertical(usize, isize),
+}
+
+impl ComposerEdit<'_> {
+    pub(super) fn byte_len(&self) -> usize {
+        match self {
+            Self::Insert(text, _) | Self::Paste(text) => text.len(),
+            _ => 0,
+        }
+    }
+
+    pub(super) fn into_owned(self) -> ComposerEdit<'static> {
+        match self {
+            Self::Insert(text, typed) => ComposerEdit::Insert(text.into_owned().into(), typed),
+            Self::Paste(text) => ComposerEdit::Paste(text.into_owned().into()),
+            Self::Edit(edit) => ComposerEdit::Edit(edit),
+            Self::Vertical(width, delta) => ComposerEdit::Vertical(width, delta),
+        }
+    }
+
+    fn apply(self, draft: &mut Draft) {
+        match self {
+            Self::Insert(text, typed) => {
+                draft.insert(&text, typed);
+            }
+            Self::Paste(text) => draft.paste(&text),
+            Self::Edit(edit) => draft.edit(edit),
+            Self::Vertical(width, delta) => draft.move_vertical(width, delta),
+        }
+    }
+}
+
+/// Render a path or label losslessly without terminal controls or directional overrides.
+fn display_label(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\\' => value.push_str("\\\\"),
+                ch if ch.is_control() => value.extend(ch.escape_debug()),
+                ch if download_paths::unsafe_text_char(ch) => value.extend(ch.escape_unicode()),
+                ch => value.push(ch),
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(value, "\\x{byte:02x}").expect("writing to a String");
+        }
+    }
+    value
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Anchor {
@@ -180,7 +281,27 @@ struct Editor {
     form: chat_controls::Editor,
 }
 
+enum PathTarget {
+    Select(DraftTarget),
+    Download {
+        epoch: u64,
+        channel: ChannelId,
+        file: AttachmentDescriptor,
+        replace: Option<std::path::PathBuf>,
+    },
+}
+
+impl PathTarget {
+    fn editable(&self, read_only: bool) -> bool {
+        match self {
+            Self::Select(_) => !read_only,
+            Self::Download { .. } => true,
+        }
+    }
+}
+
 enum Send {
+    Uploading(UploadFlight),
     Pending {
         request: ChannelRequest,
         retry: bool,
@@ -211,6 +332,11 @@ pub(super) enum JobKind {
     AssignRole(String),
     EditorRead(u64),
     EditorWrite(u64),
+    File {
+        epoch: u64,
+    },
+    /// Validate an explicitly selected client-side source for its original draft.
+    SelectDraftFile(DraftTarget),
     Image {
         channel: ChannelId,
         attachment: AttachmentId,
@@ -218,15 +344,27 @@ pub(super) enum JobKind {
 }
 
 pub(super) enum Job {
+    Upload(UploadJob),
     Request(ChannelRequest),
     Role(RoleRequest),
     Image(ChannelId, AttachmentId),
+    File(
+        ChannelId,
+        AttachmentDescriptor,
+        attachment_desktop::Action,
+        CancellationToken,
+    ),
+    /// Select a literal local path without a backend request.
+    SelectDraftFile(std::path::PathBuf),
 }
 
 pub(super) enum Completion {
     Response(ChannelResponse),
     Role(RoleResponse),
-    Image(chat_images::Loaded),
+    Image(Option<chat_images::Loaded>),
+    File(AttachmentId, attachment_desktop::Receipt),
+    /// Result of validating an explicitly entered local path.
+    DraftFile(super::composer_files::DraftFile),
     History {
         entries: Vec<view::Entry>,
         older: bool,
@@ -234,33 +372,48 @@ pub(super) enum Completion {
 }
 
 impl Job {
-    pub(super) fn run(self, endpoint: &transport::Endpoint) -> Result<Completion> {
-        match self {
-            Self::Request(request) => {
-                let Payload::Channels(response) =
-                    endpoint.checked_payload(Operation::Channels { request })?
-                else {
-                    bail!("endpoint returned a non-channel response");
-                };
-                Ok(match response {
-                    ChannelResponse::History {
-                        messages,
-                        next_before,
-                        ..
-                    } => Completion::History {
-                        entries: messages.into_iter().map(view::Entry::new).collect(),
-                        older: next_before.is_some(),
-                    },
-                    response => Completion::Response(response),
-                })
-            }
+    pub(super) fn run(self, endpoint: &transport::Endpoint, wake: impl Fn()) -> Result<Completion> {
+        let request = match self {
+            Self::Upload(job) => job.prepare_post(endpoint, wake)?,
+            Self::Request(request) => request,
             Self::Role(request) => {
-                super::roles_ui::request(endpoint, request).map(Completion::Role)
+                return super::roles_ui::request(endpoint, request).map(Completion::Role);
+            }
+            Self::File(channel, file, action, cancel) => {
+                let receipt = attachment_desktop::run(endpoint, &channel, &file, action, &cancel)?;
+                return Ok(Completion::File(file.id, receipt));
             }
             Self::Image(channel, attachment) => {
-                chat_images::load(endpoint, channel, attachment).map(Completion::Image)
+                return chat_images::load(endpoint, channel, attachment).map(Completion::Image);
             }
-        }
+            Self::SelectDraftFile(path) => {
+                return super::composer_files::DraftFile::select(&path).map(Completion::DraftFile);
+            }
+        };
+        let Payload::Channels(response) =
+            endpoint.checked_payload(Operation::Channels { request })?
+        else {
+            return Err(transport::mark_outcome_unknown(anyhow::anyhow!(
+                "endpoint returned a non-channel response"
+            )));
+        };
+        Ok(match response {
+            ChannelResponse::History {
+                messages,
+                next_before,
+                ..
+            } => Completion::History {
+                entries: {
+                    let copy = CopyAction::for_endpoint(endpoint);
+                    messages
+                        .into_iter()
+                        .map(|message| view::Entry::new(copy, message))
+                        .collect()
+                },
+                older: next_before.is_some(),
+            },
+            response => Completion::Response(response),
+        })
     }
 }
 // Input dispatch is stack-only; a submitted request is moved directly into its worker.
@@ -268,7 +421,36 @@ impl Job {
 pub(super) enum Effect {
     None,
     Native,
+    Notify(&'static str),
     Submit(JobKind, Job),
+}
+
+/// A one-shot completion notification for the app that owns this chat.
+pub(super) enum Feedback {
+    Toast(String),
+    Failure {
+        summary: Cow<'static, str>,
+        error: anyhow::Error,
+        /// Operation-specific wording for a lost receipt, when the default advice doesn't fit.
+        unknown_summary: Option<&'static str>,
+    },
+}
+
+impl Feedback {
+    fn failure(summary: &'static str, error: anyhow::Error) -> Self {
+        Self::Failure {
+            summary: Cow::Borrowed(summary),
+            error,
+            unknown_summary: None,
+        }
+    }
+
+    fn coordinator_updated(grant: Option<RoleGrant>) -> Self {
+        Self::Toast(match grant {
+            Some(grant) => format!("Coordinator set to {}", safe_text(&grant.display_name)),
+            None => "Coordinator cleared".into(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -300,15 +482,103 @@ pub(super) struct Chat {
     epoch: u64,
     next: u64,
     editor: Option<Editor>,
+    path_prompt: Option<(PathTarget, path_form::PathForm)>,
+    copy_action: CopyAction,
+    downloads: Option<&'static download_paths::Directory>,
+    file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
+    file_guard: Option<DropGuard>,
+    existing_destination: Option<(u64, AttachmentId, std::path::PathBuf)>,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
     images_wanted: Vec<AttachmentId>,
     mark: Option<(ChannelId, u64)>,
-    notice: Option<(Role, String)>,
 }
 
 impl Chat {
+    /// Bind file actions to this session and the physical client's Downloads directory.
+    pub(super) fn new(endpoint: &transport::Endpoint) -> Self {
+        Self {
+            copy_action: CopyAction::for_endpoint(endpoint),
+            downloads: download_paths::directory(),
+            ..Self::default()
+        }
+    }
+
+    fn choose_download_path(&mut self, channel: ChannelId, file: AttachmentDescriptor) {
+        let replace = self
+            .existing_destination
+            .take()
+            .filter(|(epoch, id, _)| *epoch == self.epoch && *id == file.id)
+            .map(|(_, _, path)| path);
+        let (title, button, value, replace) = if let Some(value) = replace
+            .as_deref()
+            .and_then(|path| download_paths::replacement_text(path, self.downloads))
+        {
+            (
+                "Destination exists on this client",
+                "Replace file",
+                value.to_owned(),
+                replace,
+            )
+        } else {
+            (
+                self.copy_action.dialog_title(),
+                self.copy_action.button().name,
+                download_paths::suggested_name(&file).into(),
+                None,
+            )
+        };
+        let mut form = path_form::PathForm::new(title, button, value);
+        if let Some(base) = self.downloads {
+            form = form.with_base(base.path());
+        }
+        self.cancel_button_press();
+        self.path_prompt = Some((
+            PathTarget::Download {
+                epoch: self.epoch,
+                channel,
+                file,
+                replace,
+            },
+            form,
+        ));
+        self.redraw();
+    }
+
+    fn file_job(
+        &mut self,
+        channel: ChannelId,
+        file: AttachmentDescriptor,
+        action: attachment_desktop::Action,
+    ) -> Effect {
+        if self.file_guard.is_some() {
+            return Effect::Notify("Another file action is in progress");
+        }
+        let cancel = CancellationToken::new();
+        self.file_guard = Some(cancel.clone().drop_guard());
+        self.redraw();
+        Effect::Submit(
+            JobKind::File { epoch: self.epoch },
+            Job::File(channel, file, action, cancel),
+        )
+    }
+
+    /// Cancel any posted-file operation for this attachment before draining its worker.
+    pub(super) fn cancel_file_action(&mut self) {
+        self.file_guard.take();
+    }
+
+    /// Whether this receipt belongs to a posted-file action rather than a channel write.
+    pub(super) fn is_file_action(&self, key: &str) -> bool {
+        matches!(self.pending.get(key), Some(JobKind::File { .. }))
+    }
+
+    /// Whether a posted card, rather than the composer, owns chat keyboard input.
+    pub(super) fn card_focused(&self) -> bool {
+        self.file_focused()
+    }
+
     pub(super) fn workspace(&self) -> Option<&str> {
         self.workspace.as_deref()
     }
@@ -318,7 +588,7 @@ impl Chat {
     }
 
     pub(super) fn dialog_open(&self) -> bool {
-        self.editor.is_some() || self.channel_chooser
+        self.editor_open() || self.channel_chooser
     }
 
     pub(super) fn is_attending(&self) -> bool {
@@ -373,12 +643,21 @@ impl Chat {
         self.channel_chooser = false;
         self.members_scroll = None;
         self.editor = None;
-        self.images_wanted.clear();
+        self.path_prompt = None;
+        self.file_cursor = None;
+        self.hide_previews();
+        self.cancel_file_action();
         self.mark = None;
-        self.notice = None;
         self.hover_channel(None);
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// End the current preview visit without discarding immutable cached results.
+    pub(super) fn hide_previews(&mut self) {
+        self.images.start_frame();
+        self.images_wanted.clear();
+        self.redraw();
     }
 
     pub(super) fn jump(
@@ -406,6 +685,7 @@ impl Chat {
             };
             active.members = Roster::default();
             active.invite_choices = None;
+            self.cancel_file_action();
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
         }
@@ -413,11 +693,14 @@ impl Chat {
 
     pub(super) fn replace_catalog(&mut self, catalog: HashMap<ChannelId, ChannelSummary>) {
         self.attention.clear();
-        for entry in catalog.values().filter(|entry| entry.unread_attention) {
-            *self
-                .attention
-                .entry(entry.workspace_id.clone())
-                .or_default() += 1;
+        for entry in catalog.values() {
+            self.release_archived_draft_files(entry);
+            if entry.unread_attention {
+                *self
+                    .attention
+                    .entry(entry.workspace_id.clone())
+                    .or_default() += 1;
+            }
         }
         self.recent_history
             .retain(|(id, _)| catalog.contains_key(id));
@@ -508,8 +791,26 @@ impl Chat {
             self.picker = None;
             self.invalidate_roster();
         }
+        self.release_archived_draft_files(&summary);
         self.catalog.insert(summary.id.clone(), summary);
         (badge_changed, rebuild && projected, projected)
+    }
+
+    fn release_archived_draft_files(&mut self, summary: &ChannelSummary) {
+        if summary.role_thread.is_some_and(|thread| thread.archived)
+            && let Some(draft) = self.drafts.get_mut(&summary.id)
+            && !draft.files.is_empty()
+        {
+            draft.files.clear();
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == summary.id)
+            {
+                self.file_cursor = None;
+                self.invalidate_file_buttons();
+            }
+        }
     }
 
     fn refresh_catalog_projection(&mut self, rebuild: bool, projected: bool) {
@@ -587,6 +888,7 @@ impl Chat {
             self.select(id);
         } else {
             self.active = None;
+            self.cancel_file_action();
             self.members_scroll = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.paint.invalidate_hits();
@@ -634,8 +936,10 @@ impl Chat {
         self.rail_members_scroll = 0;
         self.members_scroll = None;
         self.editor = None;
-        self.notice = None;
-        self.images_wanted.clear();
+        self.path_prompt = None;
+        self.file_cursor = None;
+        self.hide_previews();
+        self.cancel_file_action();
         self.mark = None;
         self.paint.invalidate_hits();
         self.epoch = self.epoch.wrapping_add(1);
@@ -794,11 +1098,16 @@ impl Chat {
     }
 
     pub(super) fn paste(&mut self, text: &str, read_only: bool) {
-        if let Some(editor) = &mut self.editor {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            if target.editable(read_only) {
+                prompt.paste(text);
+            }
+        } else if let Some(editor) = &mut self.editor {
             if !read_only {
                 editor.form.paste(text);
             }
-        } else if !self.channel_chooser
+        } else if !self.file_focused()
+            && !self.channel_chooser
             && self.members_scroll.is_none()
             && self.writable(read_only)
             && let Some(active) = &self.active
@@ -810,10 +1119,13 @@ impl Chat {
     }
 
     pub(super) fn editor_open(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.path_prompt.is_some()
     }
 
     pub(super) fn editor_height(&self, width: u16, read_only: bool) -> Option<u16> {
+        if let Some((_, prompt)) = &self.path_prompt {
+            return Some(prompt.preferred_height(width));
+        }
         Some(
             self.editor
                 .as_ref()?
@@ -823,7 +1135,9 @@ impl Chat {
     }
 
     pub(super) fn close_editor(&mut self) {
-        if self.editor.take().is_some() {
+        if self.editor_open() {
+            self.editor = None;
+            self.path_prompt = None;
             self.redraw();
         }
     }
@@ -831,6 +1145,9 @@ impl Chat {
     pub(super) fn cancel_editor_press(&mut self) {
         if let Some(editor) = &mut self.editor {
             editor.form.cancel_press();
+        }
+        if let Some((_, prompt)) = &mut self.path_prompt {
+            prompt.cancel_press();
         }
     }
 
@@ -841,6 +1158,16 @@ impl Chat {
         read_only: bool,
         graphics: &crate::chrome_graphics::ChromeGraphics,
     ) -> Option<bkpr_tui_framework::Rect> {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            prompt.paint(
+                surfaces.surface,
+                surfaces.effects,
+                theme,
+                graphics,
+                target.editable(read_only),
+            );
+            return None;
+        }
         self.editor
             .as_mut()?
             .form
@@ -854,6 +1181,10 @@ impl Chat {
         button: bkpr_protocol::MouseButton,
         read_only: bool,
     ) -> Effect {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            let action = prompt.mouse(mouse, action, button, target.editable(read_only));
+            return self.path_action(action, read_only);
+        }
         let Some(editor) = &mut self.editor else {
             return Effect::None;
         };
@@ -862,7 +1193,7 @@ impl Chat {
     }
 
     fn activate_button(&mut self, hit: Hit, read_only: bool) {
-        if self.editor.is_some() {
+        if self.editor_open() {
             return;
         }
         match hit {
@@ -875,6 +1206,135 @@ impl Chat {
             Hit::Assign => self.toggle_picker(Picker::Assign, read_only),
             Hit::Invite => self.toggle_picker(Picker::Invite, read_only),
             _ => {}
+        }
+    }
+
+    fn current_draft(&self) -> Option<&Draft> {
+        self.drafts.get(&self.active.as_ref()?.id)
+    }
+
+    fn active_file_count(&self) -> usize {
+        self.current_draft().map_or(0, |draft| draft.files.len())
+    }
+
+    fn move_file_cursor(&mut self, delta: isize) {
+        if let Some(last) = self.active_file_count().checked_sub(1) {
+            let next = Some(self.file_cursor.map_or_else(
+                || if delta < 0 { last } else { 0 },
+                |index| index.saturating_add_signed(delta).min(last),
+            ));
+            if next != self.file_cursor {
+                self.file_cursor = next;
+                self.cancel_button_press();
+                self.redraw();
+            }
+        }
+    }
+
+    fn remove_draft_file(&mut self, index: usize, read_only: bool) {
+        if !self.can_target_draft(read_only) {
+            return;
+        }
+        if let Some(draft) = self.draft()
+            && index < draft.files.len()
+        {
+            draft.files.remove(index);
+            draft.error = None;
+            self.file_cursor = draft.files.len().checked_sub(1).map(|last| index.min(last));
+            self.invalidate_file_buttons();
+            self.redraw();
+        }
+    }
+
+    fn cancel_composer_upload(&mut self) {
+        if self.cancel_upload() {
+            self.redraw();
+        }
+    }
+
+    fn start_attach(&mut self, read_only: bool) {
+        if self.supports(ChatAction::Attach, read_only)
+            && let Some(target) = self.draft_target(read_only)
+        {
+            self.cancel_button_press();
+            self.path_prompt = Some((
+                PathTarget::Select(target),
+                path_form::PathForm::new("Attach local file", "Select file", String::new()),
+            ));
+            self.redraw();
+        }
+    }
+
+    fn path_action(&mut self, action: path_form::Action, read_only: bool) -> Effect {
+        match action {
+            path_form::Action::None => Effect::None,
+            path_form::Action::Close => {
+                self.close_editor();
+                Effect::None
+            }
+            path_form::Action::Submit(path) => {
+                let Some((target, mut form)) = self.path_prompt.take() else {
+                    return Effect::None;
+                };
+                self.redraw();
+                match target {
+                    PathTarget::Select(target) => {
+                        if !self.is_current_draft_target(&target, read_only)
+                            || !self.begin_stage(&target)
+                        {
+                            return Effect::None;
+                        }
+                        Effect::Submit(JobKind::SelectDraftFile(target), Job::SelectDraftFile(path))
+                    }
+                    PathTarget::Download {
+                        epoch,
+                        channel,
+                        file,
+                        replace,
+                    } => {
+                        if epoch != self.epoch
+                            || self
+                                .active
+                                .as_ref()
+                                .is_none_or(|active| active.id != channel)
+                        {
+                            return Effect::None;
+                        }
+                        let base = match download_paths::relative_base(&path, self.downloads) {
+                            Ok(base) => base,
+                            Err(error) => {
+                                let value = path.into_os_string().into_string().unwrap_or_default();
+                                form.reject(value, error);
+                                self.path_prompt = Some((
+                                    PathTarget::Download {
+                                        epoch,
+                                        channel,
+                                        file,
+                                        replace,
+                                    },
+                                    form,
+                                ));
+                                return Effect::None;
+                            }
+                        };
+                        let path = if let Some(base) = base {
+                            base.join(&path)
+                        } else {
+                            path
+                        };
+                        let overwrite = replace.as_deref() == Some(path.as_path());
+                        self.file_job(
+                            channel,
+                            file,
+                            attachment_desktop::Action::Download {
+                                path,
+                                overwrite,
+                                create_base: base.and_then(download_paths::Directory::create_base),
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -912,12 +1372,16 @@ impl Chat {
     }
 
     pub(super) fn context(&self) -> Context {
-        if self.editor.is_some() {
+        if self.path_prompt.is_some() {
+            Context::LocalPath
+        } else if self.editor.is_some() {
             Context::ChatControls
         } else if self.members_scroll.is_some() {
             Context::ChatMembers
         } else if self.channel_chooser {
             Context::ChatChannels
+        } else if let Some(action) = self.focused_file_action() {
+            Context::ChatAttachment { action }
         } else if self.completing() {
             Context::ChatMention
         } else {
@@ -932,6 +1396,8 @@ impl Chat {
             .and_then(|active| self.sends.get(&active.id));
         match action {
             ChatAction::Create => !read_only && self.catalog_ready && self.catalog_error.is_none(),
+            ChatAction::FocusAttachment => self.files_visible(),
+            ChatAction::Choose if self.file_focused() => true,
             ChatAction::Manage => !read_only && self.summary().is_some_and(Self::can_manage),
             ChatAction::Members => {
                 !self.paint.has_member_rail()
@@ -940,10 +1406,34 @@ impl Chat {
                         .is_some_and(|channel| Self::can_show_members(channel, self.roles_enabled))
             }
             ChatAction::MarkRead => !read_only && self.active.is_some(),
-            ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
-            ChatAction::Send | ChatAction::Newline | ChatAction::Edit(_) => {
-                self.writable(read_only) && send.is_none()
+            ChatAction::Attach => {
+                self.can_target_draft(read_only)
+                    && self
+                        .current_draft()
+                        .is_none_or(|draft| !draft.staging && draft.files.len() < MAX_ATTACHMENTS)
             }
+            ChatAction::MoveFile(_) | ChatAction::RemoveFile => {
+                self.can_target_draft(read_only)
+                    && self.paint.file_rows_visible()
+                    && match action {
+                        ChatAction::RemoveFile => self
+                            .file_cursor
+                            .is_some_and(|index| index < self.active_file_count()),
+                        _ => self.active_file_count() != 0,
+                    }
+            }
+            ChatAction::CancelUpload => self.can_cancel_upload(read_only, self.upload_progress()),
+            ChatAction::ConfirmPath => self
+                .path_prompt
+                .as_ref()
+                .is_some_and(|(target, form)| form.can_submit(target.editable(read_only))),
+            ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
+            ChatAction::Send => {
+                self.writable(read_only)
+                    && send.is_none()
+                    && self.current_draft().is_none_or(|draft| !draft.staging)
+            }
+            ChatAction::Newline | ChatAction::Edit(_) => self.writable(read_only) && send.is_none(),
             ChatAction::Choose if !self.channel_chooser && self.completing() => {
                 self.active.as_ref().is_some_and(|active| {
                     self.drafts.get(&active.id).is_some_and(|draft| {
@@ -988,7 +1478,7 @@ impl Chat {
     fn can_picker(&self, picker: Picker, read_only: bool) -> bool {
         !read_only
             && self.roles_enabled == Some(true)
-            && self.editor.is_none()
+            && !self.editor_open()
             && !self.channel_chooser
             && self.catalog_ready
             && self.catalog_error.is_none()
@@ -1111,7 +1601,56 @@ impl Chat {
         effect
     }
 
+    pub(super) fn composer_input_edit<'a>(
+        &self,
+        event: &'a KeyEvent,
+        read_only: bool,
+    ) -> Option<ComposerEdit<'a>> {
+        let context = self.context();
+        if !matches!(context, Context::Chat | Context::ChatMention)
+            || !self.can_target_draft(read_only)
+        {
+            return None;
+        }
+        match keyguide::lookup(context, event) {
+            Some(Action::Chat(ChatAction::Newline)) => {
+                Some(ComposerEdit::Insert("\n".into(), false))
+            }
+            Some(Action::Chat(ChatAction::Edit(edit))) => Some(ComposerEdit::Edit(edit)),
+            None => self.composer_key_edit(event),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_composer_edits(
+        &mut self,
+        target: &DraftTarget,
+        edits: Vec<ComposerEdit<'static>>,
+    ) -> bool {
+        if edits.is_empty() {
+            return true;
+        }
+        let Some(draft) = self.matching_draft(target) else {
+            return false;
+        };
+        for edit in edits {
+            edit.apply(draft);
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == target.channel)
+        {
+            self.redraw_composer();
+        }
+        true
+    }
+
     pub(super) fn key(&mut self, event: &KeyEvent, read_only: bool) -> Effect {
+        if let Some((target, prompt)) = &mut self.path_prompt {
+            let action = prompt.key(event, target.editable(read_only));
+            return self.path_action(action, read_only);
+        }
         if self.picker_open() {
             match keyguide::lookup(Context::ChatDropdown, event) {
                 Some(Action::Chat(ChatAction::Choose)) => {
@@ -1130,6 +1669,16 @@ impl Chat {
                         Navigation::PageNext => page,
                     });
                 }
+                _ => {}
+            }
+            return Effect::None;
+        }
+        if let context @ Context::ChatAttachment { .. } = self.context() {
+            match keyguide::lookup(context, event) {
+                Some(Action::Chat(ChatAction::Choose)) => return self.activate_focused_file(),
+                Some(Action::Chat(ChatAction::Back)) => self.blur_file(),
+                Some(Action::Navigate(Navigation::Next)) => self.focus_file(true),
+                Some(Action::Navigate(Navigation::Previous)) => self.focus_file(false),
                 _ => {}
             }
             return Effect::None;
@@ -1155,6 +1704,7 @@ impl Chat {
             |action| !matches!(action, Action::Chat(action) if !self.supports(action, read_only)),
         );
         match action {
+            Some(Action::Chat(ChatAction::FocusAttachment)) => self.focus_file(true),
             Some(Action::Chat(ChatAction::ChannelChooser)) => {
                 self.set_channel_chooser(!self.channel_chooser);
             }
@@ -1180,6 +1730,16 @@ impl Chat {
             Some(Action::Chat(ChatAction::MarkRead)) => {
                 self.redraw();
                 self.explicit_read();
+            }
+            Some(Action::Chat(ChatAction::Attach)) => self.start_attach(read_only),
+            Some(Action::Chat(ChatAction::MoveFile(delta))) => self.move_file_cursor(delta.into()),
+            Some(Action::Chat(ChatAction::RemoveFile)) => {
+                if let Some(index) = self.file_cursor {
+                    self.remove_draft_file(index, read_only);
+                }
+            }
+            Some(Action::Chat(ChatAction::CancelUpload)) => {
+                self.cancel_composer_upload();
             }
             Some(Action::Chat(action @ (ChatAction::Retry | ChatAction::Send))) => {
                 self.redraw();
@@ -1296,10 +1856,7 @@ impl Chat {
     }
 
     pub(super) fn slash_completing(&self) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|active| self.drafts.get(&active.id))
-            .is_some_and(Draft::slash_completing)
+        !self.editor_open() && self.current_draft().is_some_and(Draft::slash_completing)
     }
 
     fn composer_key(&mut self, event: &KeyEvent) {
@@ -1309,15 +1866,29 @@ impl Chat {
         if self.sends.contains_key(&active.id) {
             return;
         }
-        let draft = self.drafts.entry(active.id.clone()).or_default();
+        if let Some(edit) = self.composer_key_edit(event)
+            && let Some(draft) = self.draft()
+        {
+            edit.apply(draft);
+            self.redraw_composer();
+        }
+    }
+
+    fn composer_key_edit<'a>(&self, event: &'a KeyEvent) -> Option<ComposerEdit<'a>> {
         let mods = event.modifiers & 15;
         if mods == 0 && matches!(event.key.as_str(), "ArrowUp" | "ArrowDown") {
             let delta = if event.key == "ArrowUp" { -1 } else { 1 };
-            draft.move_vertical(usize::from(self.paint.composer_width()), delta);
-            self.redraw_composer();
+            Some(ComposerEdit::Vertical(
+                usize::from(self.paint.composer_width()),
+                delta,
+            ))
         } else if mods & !1 == 0 && event.text.chars().any(|ch| !ch.is_control()) {
-            draft.insert(&event.text, event.action == KeyAction::Press);
-            self.redraw_composer();
+            Some(ComposerEdit::Insert(
+                event.text.as_str().into(),
+                event.action == KeyAction::Press,
+            ))
+        } else {
+            None
         }
     }
 
@@ -1331,6 +1902,10 @@ impl Chat {
             None if retry => return Effect::None,
             None => {
                 let draft = self.drafts.entry(id.clone()).or_default();
+                if draft.staging {
+                    draft.error = Some("Wait for the attachment selection before sending".into());
+                    return Effect::None;
+                }
                 if let Some(target) = draft.role_target() {
                     let target = target.and_then(|target| match self.roles_enabled {
                         Some(true) => Ok(target.cloned()),
@@ -1364,6 +1939,11 @@ impl Chat {
                 }
             }
         };
+        if !retry && let Some(draft) = self.drafts.get(&id).filter(|d| !d.files.is_empty()) {
+            let (flight, job) = UploadFlight::start(id.clone(), &draft.files, request);
+            self.sends.insert(id.clone(), Send::Uploading(flight));
+            return Effect::Submit(JobKind::Send(id), Job::Upload(job));
+        }
         self.sends.insert(
             id.clone(),
             Send::Pending {
@@ -1467,6 +2047,9 @@ impl Chat {
         use bkpr_protocol::{MouseAction as A, MouseButton as B};
         let hit = self.paint.hit(mouse.x, mouse.y);
         let writable = self.writable(read_only);
+        if button == B::Left && action == A::Press && !matches!(hit, Some(Hit::FileAction(..))) {
+            self.blur_file();
+        }
         if self.picker_open() {
             match (button, action, hit) {
                 (
@@ -1499,9 +2082,12 @@ impl Chat {
                     .saturating_add_signed(if button == B::WheelUp { -3 } else { 3 })
                     .min(self.ids.len().saturating_sub(1));
             }
-            (B::WheelUp | B::WheelDown, _, Some(Hit::History(_))) => {
-                self.scroll(if button == B::WheelUp { -3 } else { 3 })
-            }
+            (
+                B::WheelUp | B::WheelDown,
+                _,
+                Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..)),
+            ) => self.scroll(if button == B::WheelUp { -3 } else { 3 }),
+            (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {
                 if let Some(id) = self.ids.get(index).cloned() {
                     let viewport = self.list_cursor;
@@ -1524,18 +2110,35 @@ impl Chat {
                 }
             }
             (B::Left, A::Press, Some(Hit::Latest)) => self.live_tail(),
-            (B::Right, A::Press, Some(Hit::History(Some(index)))) if writable => {
-                if let Some(active) = &self.active
-                    && !self.sends.contains_key(&active.id)
-                    && let Some(entry) = active.history.entries.get(index)
-                {
-                    self.drafts.entry(active.id.clone()).or_default().reply_to =
-                        Some(entry.message.message.id.clone());
-                }
+            (B::Right, A::Press, Some(hit)) if writable => {
+                self.reply_to_hit(hit);
             }
             _ => {}
         }
         Effect::None
+    }
+
+    fn reply_to_hit(&mut self, hit: Hit) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        if self.sends.contains_key(&active.id) {
+            return;
+        }
+        let entry = match hit {
+            Hit::History(Some(index)) => active.history.entries.get(index),
+            Hit::File(key) | Hit::FileAction(key, _) => active
+                .history
+                .entries
+                .iter()
+                .find(|entry| entry.sequence() == key.sequence),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            self.drafts.entry(active.id.clone()).or_default().reply_to =
+                Some(entry.message.message.id.clone());
+            self.redraw();
+        }
     }
 
     pub(super) fn next_job(&mut self, read_only: bool) -> Option<(JobKind, Job)> {
@@ -1578,6 +2181,7 @@ impl Chat {
                 return Some((
                     JobKind::History { epoch, load },
                     Job::Request(ChannelRequest::History {
+                        supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
                         after,
@@ -1604,6 +2208,13 @@ impl Chat {
                     through,
                 }),
             ));
+        }
+        if self
+            .pending
+            .values()
+            .any(|kind| matches!(kind, JobKind::Image { .. }))
+        {
+            return None;
         }
         for id in &self.images_wanted {
             if self.images.begin(channel, id) {
@@ -1698,13 +2309,67 @@ impl Chat {
             .any(|send| matches!(send, Send::Unknown(_) | Send::Pending { retry: true, .. }))
     }
 
-    pub(super) fn complete(
-        &mut self,
-        key: &str,
-        result: Result<Completion>,
-        admitted: bool,
-    ) -> Option<(String, anyhow::Error)> {
+    pub(super) fn complete(&mut self, key: &str, result: Result<Completion>) -> Option<Feedback> {
         let kind = self.pending.remove(key)?;
+        if let JobKind::File { epoch } = kind {
+            if self.epoch == epoch {
+                self.cancel_file_action();
+            } else if !result.as_ref().is_err_and(transport::outcome_unknown) {
+                return None;
+            }
+            return Some(match result {
+                Ok(Completion::File(id, receipt)) => Feedback::Toast(match receipt {
+                    attachment_desktop::Receipt::OpenDispatched => {
+                        "Sent to the client desktop handler".into()
+                    }
+                    attachment_desktop::Receipt::DownloadedPath(path) => {
+                        format!(
+                            "{} to {}",
+                            self.copy_action.past_tense(),
+                            display_label(path.as_os_str().as_encoded_bytes())
+                        )
+                    }
+                    attachment_desktop::Receipt::DestinationExists(path) => {
+                        self.existing_destination = Some((epoch, id, path));
+                        format!(
+                            "Destination exists. Choose {} again to replace it or enter another path.",
+                            self.copy_action.button().name
+                        )
+                    }
+                }),
+                result => {
+                    let error = result
+                        .err()
+                        .unwrap_or_else(|| anyhow::anyhow!("unexpected file action receipt"));
+                    Feedback::Failure {
+                        summary: format!(
+                            "Attachment action failed: {}",
+                            safe_text(&error.to_string())
+                        )
+                        .into(),
+                        error,
+                        unknown_summary: Some(
+                            "Attachment action outcome unknown. Check the client before trying again.",
+                        ),
+                    }
+                }
+            });
+        }
+        if let JobKind::SelectDraftFile(target) = kind {
+            self.end_stage(&target);
+            let failed = match result {
+                Ok(Completion::DraftFile(file)) => self
+                    .stage_files(&target, vec![file])
+                    .err()
+                    .map(str::to_owned),
+                Err(error) => Some(format!("Couldn't select file: {}", error_text(&error))),
+                Ok(_) => Some("Couldn't select file: unexpected worker response".into()),
+            };
+            if let Some(error) = failed {
+                self.draft_failure(&target, error);
+            }
+            return None;
+        }
         if let JobKind::History { epoch, load } = kind {
             if epoch == self.epoch
                 && let Some(active) = &mut self.active
@@ -1728,17 +2393,22 @@ impl Chat {
         }
         if let JobKind::AssignRole(workspace) = kind {
             return match result {
-                Ok(Completion::Role(RoleResponse::Updated { .. })) => None,
+                Ok(Completion::Role(RoleResponse::Updated { grant })) => (self.workspace.as_ref()
+                    == Some(&workspace))
+                .then(|| Feedback::coordinator_updated(grant)),
                 result => {
                     let error = result.err().unwrap_or_else(|| {
                         transport::mark_outcome_unknown(anyhow::anyhow!(
                             "unexpected assignment receipt"
                         ))
                     });
-                    if self.workspace.as_ref() == Some(&workspace) {
-                        self.redraw();
-                    }
-                    Some(("Couldn't confirm the Coordinator assignment.".into(), error))
+                    Some(Feedback::Failure {
+                        summary: "Couldn't confirm the Coordinator assignment.".into(),
+                        error,
+                        unknown_summary: (self.workspace.as_ref() == Some(&workspace)).then_some(
+                            "Coordinator assignment outcome unknown. Check #coordinator before trying again.",
+                        ),
+                    })
                 }
             };
         }
@@ -1747,10 +2417,6 @@ impl Chat {
                 channel,
                 attachment,
             } => {
-                if !admitted {
-                    self.images.cancel(&channel, &attachment);
-                    return None;
-                }
                 let image = result.and_then(|result| match result {
                     Completion::Image(image) => Ok(image),
                     _ => bail!("invalid channel image response"),
@@ -1858,7 +2524,10 @@ impl Chat {
                     {
                         self.invalidate_roster();
                     }
-                    return Some(("Couldn't confirm the channel invitation.".into(), error));
+                    return Some(Feedback::failure(
+                        "Couldn't confirm the channel invitation.",
+                        error,
+                    ));
                 }
             },
             JobKind::Mark { channel, through } => match result {
@@ -1868,24 +2537,77 @@ impl Chat {
                     }
                 }
                 result => {
-                    if let Some(active) = &mut self.active
-                        && active.id == channel
-                    {
+                    let visible = self.active.as_mut().filter(|active| active.id == channel);
+                    let retry_in_channel = visible.is_some()
+                        && self.catalog.get(&channel).is_some_and(|summary| {
+                            summary.read_through < through
+                                && summary.read_through < summary.last_sequence
+                        });
+                    if let Some(active) = visible {
                         active.history.read_failed = Some(through);
-                        self.notice =
-                            Some((Role::Warning, "Could not mark read; Alt-m retries".into()));
                     }
                     let error = result.err().unwrap_or_else(|| {
                         transport::mark_outcome_unknown(anyhow::anyhow!(
                             "unexpected mark-read response"
                         ))
                     });
-                    return Some(("Couldn't confirm a channel read position.".into(), error));
+                    return Some(Feedback::Failure {
+                        summary: if retry_in_channel {
+                            "Could not mark read. Alt-m marks the current channel read."
+                        } else {
+                            "Couldn't confirm a channel read position."
+                        }
+                        .into(),
+                        error,
+                        unknown_summary: Some(if retry_in_channel {
+                            "Read marker outcome unknown. To mark the current channel read, press Alt-m."
+                        } else {
+                            "A channel read marker outcome is unknown."
+                        }),
+                    });
                 }
             },
             JobKind::Send(channel) => {
-                let Some(Send::Pending { request, retry }) = self.sends.remove(&channel) else {
-                    return None;
+                let (request, retry) = match self.sends.remove(&channel)? {
+                    Send::Pending { request, retry } => (request, retry),
+                    Send::Uploading(flight) => match flight.take_post() {
+                        Some(request) => (request, false),
+                        None => {
+                            let error = result
+                                .err()
+                                .unwrap_or_else(|| anyhow::anyhow!("missing upload result"));
+                            if flight.cancel_requested() {
+                                if let Some(draft) = self.drafts.get_mut(&channel) {
+                                    draft.error = Some(
+                                        "Upload canceled · Draft kept · Enter to retry".into(),
+                                    );
+                                }
+                                return None;
+                            }
+                            if let Some(draft) = self.drafts.get_mut(&channel) {
+                                draft.error = Some(
+                                    if let Some(file) =
+                                        draft.files.iter().find(|file| file.needs_reselection())
+                                    {
+                                        format!(
+                                            "Remove the file, then use Attach again · {} changed or is unavailable",
+                                            safe_text(file.name())
+                                        )
+                                    } else {
+                                        format!(
+                                            "No post sent: {} · Enter to try again",
+                                            safe_text(&format!("{error:#}"))
+                                        )
+                                    },
+                                );
+                            }
+                            return Some(Feedback::failure(
+                                "Attachment upload did not finish.",
+                                error,
+                            ));
+                        }
+                    },
+                    _ => return None,
                 };
                 match result {
                     Ok(ChannelResponse::Posted {
@@ -1894,6 +2616,13 @@ impl Chat {
                         ..
                     }) if channel_id.as_ref().is_none_or(|id| id == &channel) => {
                         self.drafts.remove(&channel);
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.id == channel)
+                        {
+                            self.file_cursor = None;
+                        }
                         if let Some(summary) = self.catalog.get_mut(&channel) {
                             summary.last_sequence = summary.last_sequence.max(message.sequence);
                         }
@@ -1919,7 +2648,7 @@ impl Chat {
                         if retry || unknown {
                             self.sends.insert(channel, Send::Unknown(request));
                         }
-                        return Some(("Couldn't confirm a channel post.".into(), error));
+                        return Some(Feedback::failure("Couldn't confirm a channel post.", error));
                     }
                 }
             }
@@ -1972,7 +2701,10 @@ impl Chat {
                                 EditorResult::Rejected(&description)
                             });
                         }
-                        return Some(("Couldn't confirm a channel change.".into(), error));
+                        return Some(Feedback::failure(
+                            "Couldn't confirm a channel change.",
+                            error,
+                        ));
                     }
                 }
             }
@@ -1985,7 +2717,7 @@ impl Chat {
         &mut self,
         channel: ChannelId,
         result: Result<Completion>,
-    ) -> Option<(String, anyhow::Error)> {
+    ) -> Option<Feedback> {
         if !matches!(self.sends.remove(&channel), Some(Send::SettingRole)) {
             return None;
         }
@@ -1996,14 +2728,7 @@ impl Chat {
         let error = match result {
             Ok(Completion::Role(RoleResponse::Updated { grant })) => {
                 self.drafts.remove(&channel);
-                if visible {
-                    let notice = grant.map_or_else(
-                        || "Coordinator cleared".into(),
-                        |grant| format!("Coordinator set to {}", safe_text(&grant.display_name)),
-                    );
-                    self.notice = Some((Role::Success, notice));
-                }
-                return None;
+                return visible.then(|| Feedback::coordinator_updated(grant));
             }
             Err(error) => error,
             _ => {
@@ -2013,16 +2738,20 @@ impl Chat {
         if transport::outcome_unknown(&error) {
             // Unlike chat posts, a role command has no idempotency key.
             self.drafts.remove(&channel);
-            if visible {
-                self.notice = Some((
-                    Role::Warning,
-                    "Role command outcome unknown · check Members".into(),
-                ));
-            }
+            return Some(Feedback::Failure {
+                summary: "Couldn't confirm the workspace role command.".into(),
+                error,
+                unknown_summary: visible.then_some(
+                    "Coordinator change outcome unknown. Check Members or #coordinator before trying again.",
+                ),
+            });
         } else if let Some(draft) = self.drafts.get_mut(&channel) {
             draft.error = Some(format!("Role command rejected: {}", error_text(&error)));
         }
-        Some(("Couldn't confirm the workspace role command.".into(), error))
+        Some(Feedback::failure(
+            "Couldn't confirm the workspace role command.",
+            error,
+        ))
     }
 
     pub(super) fn transports(&mut self) -> Vec<bkpr_tui_framework::PreparedTransport> {
@@ -2117,7 +2846,7 @@ fn error_text(error: &anyhow::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn channel(id: &str) -> ChannelSummary {
@@ -2145,6 +2874,368 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_rejects_an_attachment_batch_over_the_session_staging_cap() {
+        let (mut chat, id) = open_chat();
+        chat.paste("keep the draft caption", false);
+        let target = chat.draft_target(false).unwrap();
+        let large = tempfile::NamedTempFile::new().unwrap();
+        large.as_file().set_len(MAX_FILE_ATTACHMENT_BYTES).unwrap();
+        let count = (MAX_UNPOSTED_ATTACHMENT_BYTES / MAX_FILE_ATTACHMENT_BYTES) as usize;
+        let files = (0..count)
+            .map(|_| super::super::composer_files::DraftFile::select(large.path()).unwrap())
+            .collect();
+        chat.stage_files(&target, files).unwrap();
+
+        let mut spool = super::super::composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"x").unwrap();
+        let extra = spool
+            .finish("extra.txt".into(), "text/plain".into())
+            .unwrap();
+        assert!(chat.stage_files(&target, vec![extra]).is_err());
+        assert_eq!(chat.drafts[&id].files.len(), count);
+        assert_eq!(chat.drafts[&id].input.value, "keep the draft caption");
+    }
+
+    #[test]
+    fn only_a_confirmed_coordinator_archive_releases_its_draft_files() {
+        for baseline in [false, true] {
+            let (mut chat, other_id) = open_chat();
+            let mut coordinator = channel("coordinator-tenure");
+            let coordinator_id = coordinator.id.clone();
+            coordinator.role_thread = Some(bkpr_protocol::roles::RoleThread {
+                role: WorkspaceRole::Coordinator,
+                archived: false,
+            });
+            let other = chat.catalog[&other_id].clone();
+            chat.upsert(coordinator.clone());
+            for (id, caption) in [
+                (&other_id, "other draft"),
+                (&coordinator_id, "coordinator caption"),
+            ] {
+                chat.select(id.clone());
+                chat.paste(caption, false);
+                let target = chat.draft_target(false).unwrap();
+                let mut spool = super::super::composer_files::Spool::new().unwrap();
+                spool.write_chunk(b"staged").unwrap();
+                let file = spool
+                    .finish("staged.txt".into(), "text/plain".into())
+                    .unwrap();
+                chat.stage_files(&target, vec![file]).unwrap();
+            }
+            let Effect::Submit(kind, Job::Upload(job)) = chat.send(false) else {
+                panic!("expected an upload before posting the Coordinator draft");
+            };
+            let key = chat.track(kind);
+            let request = job
+                .prepare_post_with(|| {}, |_, _, _, _| Ok(AttachmentId("staged-id".into())))
+                .unwrap();
+            chat.complete(
+                &key,
+                Err(transport::mark_outcome_unknown(anyhow::anyhow!(
+                    "post receipt lost"
+                ))),
+            );
+            chat.reset_catalog();
+            assert_eq!(chat.drafts[&coordinator_id].files.len(), 1);
+            assert_eq!(chat.drafts[&other_id].files.len(), 1);
+
+            coordinator.role_thread.as_mut().unwrap().archived = true;
+            if baseline {
+                chat.replace_catalog(HashMap::from([
+                    (coordinator_id.clone(), coordinator),
+                    (other_id.clone(), other),
+                ]));
+            } else {
+                chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert {
+                    channel: coordinator,
+                }]);
+            }
+            assert!(chat.drafts[&coordinator_id].files.is_empty());
+            assert_eq!(
+                chat.drafts[&coordinator_id].input.value,
+                "coordinator caption"
+            );
+            assert_eq!(chat.drafts[&other_id].files.len(), 1);
+            assert_eq!(chat.drafts[&other_id].input.value, "other draft");
+            assert!(matches!(
+                &chat.sends[&coordinator_id],
+                Send::Unknown(original) if original == &request
+            ));
+        }
+    }
+
+    fn download_fixture() -> (Chat, ChannelId, AttachmentDescriptor) {
+        static DOWNLOADS: std::sync::LazyLock<download_paths::Directory> =
+            std::sync::LazyLock::new(|| {
+                download_paths::Directory::new("/client/Downloads".into(), true).unwrap()
+            });
+        let (mut chat, channel) = open_chat();
+        chat.downloads = Some(&DOWNLOADS);
+        let file = AttachmentDescriptor {
+            id: AttachmentId("image".into()),
+            media_type: AttachmentMediaType::Png,
+            alt_text: None,
+            byte_len: 4096,
+            file: None,
+        };
+        (chat, channel, file)
+    }
+
+    #[test]
+    fn download_prefills_a_literal_basename_and_rejects_relative_parent_components() {
+        let (mut chat, channel, file) = download_fixture();
+        chat.choose_download_path(channel.clone(), file.clone());
+        let enter = KeyEvent {
+            key: "Enter".into(),
+            modifiers: 0,
+            text: String::new(),
+            action: KeyAction::Press,
+            unshifted_codepoint: 0,
+        };
+        let Effect::Submit(
+            _,
+            Job::File(
+                owner,
+                selected,
+                attachment_desktop::Action::Download {
+                    path,
+                    overwrite: false,
+                    create_base: Some(base),
+                },
+                _,
+            ),
+        ) = chat.key(&enter, true)
+        else {
+            panic!("confirm should save a new copy in client Downloads");
+        };
+        assert_eq!(owner, channel);
+        assert_eq!(selected.id, file.id);
+        assert_eq!(base, std::path::Path::new("/client/Downloads"));
+        assert_eq!(path, base.join("attachment.png"));
+
+        let (mut chat, channel, file) = download_fixture();
+        chat.choose_download_path(channel, file);
+        assert!(matches!(
+            chat.path_action(
+                path_form::Action::Submit("sub/../../escape.png".into()),
+                true
+            ),
+            Effect::None
+        ));
+        assert!(!chat.path_prompt.as_ref().unwrap().1.can_submit(true));
+        assert!(matches!(chat.key(&enter, true), Effect::None));
+    }
+
+    #[test]
+    fn download_confirmation_is_read_only_safe_and_bound_to_the_exact_local_path() {
+        use std::path::{Path, PathBuf};
+        let existing = PathBuf::from("/client/Downloads/existing.png");
+        for (entered, expected, expected_overwrite, expected_base) in [
+            (
+                "existing.png",
+                "/client/Downloads/existing.png",
+                true,
+                Some("/client/Downloads"),
+            ),
+            (
+                "different.png",
+                "/client/Downloads/different.png",
+                false,
+                Some("/client/Downloads"),
+            ),
+            (
+                "/client/Downloads/existing.png",
+                "/client/Downloads/existing.png",
+                true,
+                None,
+            ),
+            (
+                "/client/elsewhere.png",
+                "/client/elsewhere.png",
+                false,
+                None,
+            ),
+        ] {
+            let (mut chat, channel, file) = download_fixture();
+            let Effect::Submit(kind, _) = chat.file_job(
+                channel.clone(),
+                file.clone(),
+                attachment_desktop::Action::Download {
+                    path: existing.clone(),
+                    overwrite: false,
+                    create_base: None,
+                },
+            ) else {
+                panic!("expected a non-replacing download");
+            };
+            let key = chat.track(kind);
+            let collision = Completion::File(
+                file.id.clone(),
+                attachment_desktop::Receipt::DestinationExists(existing.clone()),
+            );
+            assert!(matches!(
+                chat.complete(&key, Ok(collision)),
+                Some(Feedback::Toast(message)) if message.starts_with("Destination exists.")
+            ));
+            chat.choose_download_path(channel.clone(), file.clone());
+            let (target, _) = chat.path_prompt.as_ref().expect("explicit Save form");
+            assert!(target.editable(true));
+            let result = chat.path_action(path_form::Action::Submit(entered.into()), true);
+            let Effect::Submit(
+                _,
+                Job::File(
+                    owner,
+                    selected,
+                    attachment_desktop::Action::Download {
+                        path: actual,
+                        overwrite,
+                        create_base,
+                    },
+                    _,
+                ),
+            ) = result
+            else {
+                panic!("a client-local read-only download should be submitted");
+            };
+            assert_eq!(owner, channel);
+            assert_eq!(selected.id, file.id);
+            assert_eq!(actual, Path::new(expected));
+            assert_eq!(overwrite, expected_overwrite);
+            assert_eq!(create_base, expected_base.map(Path::new));
+        }
+        let (mut chat, channel, file) = download_fixture();
+        chat.choose_download_path(channel, file);
+        chat.close();
+        assert!(matches!(
+            chat.path_action(path_form::Action::Submit(existing), true),
+            Effect::None
+        ));
+    }
+
+    #[test]
+    fn retired_file_actions_do_not_report_or_clear_the_replacement_flight() {
+        let (mut chat, original, file) = download_fixture();
+        let other = channel("other");
+        let other_id = other.id.clone();
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: other }]);
+        let Effect::Submit(kind, Job::File(_, _, _, cancel)) =
+            chat.file_job(original, file.clone(), attachment_desktop::Action::Open)
+        else {
+            panic!("expected the first attachment action");
+        };
+        let old = chat.track(kind);
+        chat.select(other_id.clone());
+        assert!(cancel.is_cancelled());
+
+        let Effect::Submit(kind, Job::File(_, _, _, cancel)) = chat.file_job(
+            other_id.clone(),
+            file.clone(),
+            attachment_desktop::Action::Open,
+        ) else {
+            panic!("the new channel owns an independent attachment action");
+        };
+        let current = chat.track(kind);
+        assert!(
+            chat.complete(&old, Err(anyhow::anyhow!("cancelled")))
+                .is_none()
+        );
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            chat.file_job(other_id, file.clone(), attachment_desktop::Action::Open),
+            Effect::Notify(_)
+        ));
+        let receipt = Completion::File(file.id, attachment_desktop::Receipt::OpenDispatched);
+        assert!(matches!(
+            chat.complete(&current, Ok(receipt)),
+            Some(Feedback::Toast(message)) if message == "Sent to the client desktop handler"
+        ));
+    }
+
+    #[test]
+    fn shutdown_cancels_a_queued_open_but_keeps_an_unknown_dispatch_receipt() {
+        use super::super::{Background, finish_chat_write, jobs};
+
+        let (mut chat, channel, file) = download_fixture();
+        let Effect::Submit(kind, queued) = chat.file_job(
+            channel.clone(),
+            file.clone(),
+            attachment_desktop::Action::Open,
+        ) else {
+            panic!("expected an Open action");
+        };
+        let key = chat.track(kind);
+        chat.cancel_file_action();
+        let endpoint = transport::Endpoint::unmanaged(std::path::Path::new("/unused-file-test"));
+        let Err(error) = queued.run(&endpoint, || {}) else {
+            panic!("cancelled Open must not dispatch");
+        };
+        assert_eq!(error.to_string(), "Attachment action cancelled");
+        assert!(
+            finish_chat_write(
+                &mut chat,
+                jobs::Completion {
+                    key,
+                    result: Ok(Background::Chat(Box::new(Err(error)))),
+                },
+            )
+            .is_ok()
+        );
+
+        let Effect::Submit(kind, _) =
+            chat.file_job(channel, file, attachment_desktop::Action::Open)
+        else {
+            panic!("expected an independent Open action");
+        };
+        let key = chat.track(kind);
+        chat.cancel_file_action();
+        let error = transport::mark_outcome_unknown(anyhow::anyhow!("cancelled after spawn"));
+        let reported = finish_chat_write(
+            &mut chat,
+            jobs::Completion {
+                key,
+                result: Ok(Background::Chat(Box::new(Err(error)))),
+            },
+        )
+        .unwrap_err();
+        assert!(transport::outcome_unknown(&reported));
+        assert_eq!(
+            reported.to_string(),
+            "Attachment action outcome unknown. Check the client before trying again."
+        );
+    }
+
+    #[test]
+    fn a_pending_selection_gates_send_and_completes_in_its_original_draft() {
+        let (mut chat, id) = open_chat();
+        let other = channel("other");
+        let other_id = other.id.clone();
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: other }]);
+        let target = chat.draft_target(false).unwrap();
+        assert!(chat.begin_stage(&target));
+        chat.paste("with attachment", false);
+        assert!(matches!(chat.send(false), Effect::None));
+        chat.select(other_id.clone());
+        chat.paste("untouched", false);
+        let mut spool = super::super::composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"\0sample\xff").unwrap();
+        let file = spool
+            .finish("sample.bin".into(), "application/octet-stream".into())
+            .unwrap();
+        chat.end_stage(&target);
+        chat.stage_files(&target, vec![file]).unwrap();
+        assert_eq!(chat.drafts[&id].files[0].size(), 8);
+        assert!(chat.drafts[&other_id].files.is_empty());
+        assert_eq!(chat.drafts[&other_id].input.value, "untouched");
+        chat.select(id.clone());
+        assert!(matches!(
+            chat.send(false),
+            Effect::Submit(JobKind::Send(_), Job::Upload(_))
+        ));
+        assert!(!chat.paste_target_text(&target, "late"));
+        assert!(chat.cancel_upload());
+    }
+
+    #[test]
     fn a_role_command_cannot_fall_back_to_a_post_or_retry_an_unknown_write() {
         let (mut chat, id) = open_chat();
         chat.drafts
@@ -2167,9 +3258,47 @@ mod tests {
         assert_eq!(workspace_id, "workspace");
         let key = chat.track(kind);
         let error = transport::mark_outcome_unknown(anyhow::anyhow!("receipt lost"));
-        assert!(chat.complete(&key, Err(error), true).is_some());
+        assert!(matches!(
+            chat.complete(&key, Err(error)),
+            Some(Feedback::Failure { error, unknown_summary: Some(summary), .. })
+                if transport::outcome_unknown(&error)
+                    && summary.contains("outcome unknown")
+                    && summary.contains("Check Members")
+        ));
         assert!(matches!(chat.send(true), Effect::None));
         assert!(matches!(chat.send(false), Effect::None));
+    }
+
+    #[test]
+    fn coordinator_success_follows_the_command_channel_and_clears_its_draft() {
+        for channel_visible in [true, false] {
+            let (mut chat, id) = open_chat();
+            chat.drafts
+                .entry(id.clone())
+                .or_default()
+                .paste("/role coordinator none");
+            chat.set_roles_enabled(true);
+            let Effect::Submit(kind, Job::Role(_)) = chat.send(false) else {
+                panic!("expected a coordinator clear command");
+            };
+            let key = chat.track(kind);
+            if !channel_visible {
+                chat.close();
+            }
+            let result = chat.complete(
+                &key,
+                Ok(Completion::Role(RoleResponse::Updated { grant: None })),
+            );
+            if channel_visible {
+                assert!(matches!(
+                    result,
+                    Some(Feedback::Toast(message)) if message == "Coordinator cleared"
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+            assert!(!chat.drafts.contains_key(&id));
+        }
     }
 
     fn posted(sequence: u64) -> MessageSummary {
@@ -2192,6 +3321,226 @@ mod tests {
         }
     }
 
+    pub(in crate::app) fn posted_file(chat: &mut Chat) -> MessageId {
+        let file = AttachmentDescriptor {
+            id: AttachmentId("posted-file".into()),
+            media_type: AttachmentMediaType::Png,
+            alt_text: Some("example".into()),
+            byte_len: 64,
+            file: None,
+        };
+        let mut message = posted(42);
+        let id = message.id.clone();
+        message.attachments.push(file.id.clone());
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history.entries.push_back(view::Entry::new(
+            CopyAction::Save,
+            ChannelMessage {
+                message,
+                text: "original message".into(),
+                attachments: vec![file],
+                current_delegation: None,
+            },
+        ));
+        id
+    }
+
+    pub(in crate::app) fn card_point(
+        chat: &Chat,
+        area: bkpr_tui_framework::Rect,
+        action: Option<usize>,
+    ) -> (u16, u16) {
+        for y in 0..area.height {
+            for x in 0..area.width {
+                match (action, chat.paint.hit(x, y)) {
+                    (None, Some(Hit::File(_))) => return (area.x + x, area.y + y),
+                    (Some(index), Some(Hit::FileAction(_, hit))) if index == hit => {
+                        return (area.x + x, area.y + y);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("posted card target was not painted");
+    }
+
+    #[test]
+    fn right_click_on_card_body_or_button_replies_to_the_original_message_without_dispatch() {
+        use bkpr_protocol::{ColorSource, MouseAction, MouseButton};
+        use bkpr_tui_framework::{Rect, Theme};
+        use termwiz::input::{Modifiers, MouseButtons, MouseEvent};
+
+        let size = super::super::tests::size();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        for read_only in [false, true] {
+            for action in [None, Some(0), Some(1)] {
+                let (mut chat, _) = open_chat();
+                let original = posted_file(&mut chat);
+                let paint = |chat: &mut Chat| {
+                    chat.paint(
+                        area,
+                        size,
+                        &Theme::default(),
+                        read_only,
+                        false,
+                        true,
+                        [ColorSource::Default; 3],
+                    );
+                };
+                paint(&mut chat);
+                if action.is_some() {
+                    let body = card_point(&chat, area, None);
+                    chat.update_button_pointer(Some(body));
+                    paint(&mut chat);
+                }
+                let (x, y) = card_point(&chat, area, action);
+                // A history result can shift row indices before the next paint.
+                chat.active
+                    .as_mut()
+                    .unwrap()
+                    .history
+                    .entries
+                    .push_front(view::Entry::new(
+                        CopyAction::Save,
+                        ChannelMessage {
+                            message: posted(41),
+                            text: "different message".into(),
+                            attachments: Vec::new(),
+                            current_delegation: None,
+                        },
+                    ));
+                let mouse = MouseEvent {
+                    x,
+                    y,
+                    mouse_buttons: MouseButtons::RIGHT,
+                    modifiers: Modifiers::empty(),
+                };
+                assert!(matches!(
+                    chat.mouse(mouse, MouseButton::Right, MouseAction::Press, read_only),
+                    Effect::None
+                ));
+                assert!(!chat.editor_open());
+                assert!(!chat.card_focused());
+                chat.paste("reply", false);
+                let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
+                    chat.send(false)
+                else {
+                    panic!("expected a channel post");
+                };
+                assert_eq!(post.reply_to, (!read_only).then_some(original));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_failure_retries_on_reentry_even_if_the_old_attempt_is_still_pending() {
+        let (mut chat, channel) = open_chat();
+        let attachment = AttachmentId("preview".into());
+        let mut message = posted(12);
+        message.attachments.push(attachment.clone());
+        let (kind, Job::Request(ChannelRequest::History { .. })) = chat.next_job(true).unwrap()
+        else {
+            panic!("expected initial history");
+        };
+        let key = chat.track(kind);
+        assert!(
+            chat.complete(
+                &key,
+                Ok(Completion::History {
+                    entries: vec![view::Entry::new(
+                        CopyAction::Save,
+                        ChannelMessage {
+                            message,
+                            text: "Preview".into(),
+                            attachments: vec![AttachmentDescriptor {
+                                id: attachment.clone(),
+                                media_type: AttachmentMediaType::Png,
+                                alt_text: None,
+                                byte_len: 113,
+                                file: None,
+                            }],
+                            current_delegation: None,
+                        }
+                    )],
+                    older: false,
+                }),
+            )
+            .is_none()
+        );
+        let size = bkpr_protocol::Size {
+            cols: 40,
+            rows: 18,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let theme = bkpr_tui_framework::Theme::default();
+        let paint = |chat: &mut Chat| {
+            chat.paint(
+                bkpr_tui_framework::Rect {
+                    width: size.cols,
+                    height: size.rows,
+                    ..Default::default()
+                },
+                size,
+                &theme,
+                true,
+                true,
+                true,
+                [bkpr_protocol::ColorSource::Default; 3],
+            );
+        };
+        let request = |chat: &mut Chat| {
+            let (kind, Job::Image(owner, image)) = chat.next_job(true).unwrap() else {
+                panic!("expected a preview job");
+            };
+            assert_eq!(owner, channel);
+            assert_eq!(image, attachment);
+            chat.track(kind)
+        };
+        let reenter = |chat: &mut Chat| {
+            chat.set_channel_chooser(true);
+            paint(chat);
+            assert!(chat.next_job(true).is_none());
+            chat.set_channel_chooser(false);
+            paint(chat);
+        };
+
+        paint(&mut chat);
+        let first = request(&mut chat);
+        reenter(&mut chat);
+        assert!(chat.next_job(true).is_none());
+        assert!(
+            chat.complete(&first, Err(anyhow::anyhow!("preview workers busy")))
+                .is_none()
+        );
+        let retry = request(&mut chat);
+        assert!(
+            chat.complete(&retry, Err(anyhow::anyhow!("job not admitted")))
+                .is_none()
+        );
+
+        let point = (0..size.rows)
+            .flat_map(|y| (0..size.cols).map(move |x| (x, y)))
+            .find(|&(x, y)| matches!(chat.paint.hit(x, y), Some(Hit::File(_))))
+            .expect("visible attachment");
+        for pointer in [Some(point), None, Some(point)] {
+            chat.update_button_pointer(pointer);
+            paint(&mut chat);
+            assert!(chat.next_job(true).is_none());
+        }
+
+        reenter(&mut chat);
+        let retry = request(&mut chat);
+        assert!(chat.complete(&retry, Ok(Completion::Image(None))).is_none());
+        reenter(&mut chat);
+        assert!(chat.next_job(true).is_none());
+    }
+
     #[test]
     fn a_rejected_retry_does_not_unlock_an_unknown_original_post() {
         let (mut chat, id) = open_chat();
@@ -2204,7 +3553,7 @@ mod tests {
         };
         let key = chat.track(kind);
         let error = transport::mark_outcome_unknown(anyhow::anyhow!("lost receipt"));
-        assert!(chat.complete(&key, Err(error), true).is_some());
+        assert!(chat.complete(&key, Err(error)).is_some());
 
         for error in ["not admitted", "binding changed"] {
             let Effect::Submit(kind, Job::Request(retry)) = chat.send(true) else {
@@ -2215,7 +3564,7 @@ mod tests {
             assert!(chat.is_shutdown_write(&key));
             assert!(chat.has_unknown_send());
             assert!(
-                chat.complete(&key, Err(anyhow::anyhow!("{error}")), true)
+                chat.complete(&key, Err(anyhow::anyhow!("{error}")))
                     .is_some()
             );
             assert!(matches!(chat.send(false), Effect::None));
@@ -2234,7 +3583,7 @@ mod tests {
             attention: false,
         };
         assert!(
-            chat.complete(&key, Ok(Completion::Response(response)), true)
+            chat.complete(&key, Ok(Completion::Response(response)))
                 .is_none()
         );
         assert!(!chat.has_unknown_send());
@@ -2258,7 +3607,7 @@ mod tests {
         let mut stale = channel("desk");
         stale.unread_attention = true;
         let receipt = Completion::Response(ChannelResponse::Channel { channel: stale });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.catalog[&id], latest);
         assert_eq!(chat.attention().count(), 0);
 
@@ -2277,7 +3626,7 @@ mod tests {
         let receipt = Completion::Response(ChannelResponse::Channel {
             channel: created.clone(),
         });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.summary().map(|entry| &entry.id), Some(&created.id));
         assert_eq!(chat.attention().count(), 0);
         assert!(chat.upsert(created.clone()));
@@ -2287,7 +3636,7 @@ mod tests {
         let receipt = Completion::Response(ChannelResponse::Channel {
             channel: channel("created"),
         });
-        assert!(chat.complete(&key, Ok(receipt), true).is_none());
+        assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.summary(), Some(&created));
     }
 
@@ -2305,17 +3654,20 @@ mod tests {
         let key = chat.track(kind);
         chat.active.as_mut().unwrap().history.load = Some(boundary);
         assert!(chat.next_job(false).is_none());
-        let entry = view::Entry::new(ChannelMessage {
-            message: posted(5),
-            text: "older".into(),
-            attachments: Vec::new(),
-            current_delegation: None,
-        });
+        let entry = view::Entry::new(
+            CopyAction::Save,
+            ChannelMessage {
+                message: posted(5),
+                text: "older".into(),
+                attachments: Vec::new(),
+                current_delegation: None,
+            },
+        );
         let page = Completion::History {
             entries: vec![entry],
             older: true,
         };
-        assert!(chat.complete(&key, Ok(page), true).is_none());
+        assert!(chat.complete(&key, Ok(page)).is_none());
         assert!(chat.next_job(false).is_none());
     }
 
@@ -2334,10 +3686,10 @@ mod tests {
         let key = chat.track(kind);
         chat.attend(true, false);
         chat.explicit_read();
-        assert!(
-            chat.complete(&key, Err(anyhow::anyhow!("rejected")), true)
-                .is_some()
-        );
+        assert!(matches!(
+            chat.complete(&key, Err(anyhow::anyhow!("rejected"))),
+            Some(Feedback::Failure { summary, .. }) if summary.contains("Alt-m")
+        ));
         chat.attend(true, false);
         assert!(chat.next_job(false).is_none());
         chat.explicit_read();
@@ -2423,7 +3775,7 @@ mod tests {
                 next_after: cursor.clone(),
             };
             assert!(
-                chat.complete(&key, Ok(Completion::Response(response)), true)
+                chat.complete(&key, Ok(Completion::Response(response)))
                     .is_none()
             );
             assert_eq!(

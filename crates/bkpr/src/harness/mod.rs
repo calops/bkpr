@@ -39,6 +39,13 @@ use std::{
 
 const HARNESS_HELP: &str = "Usage: bkpr run HARNESS [--] ARGS...\nHarnesses: claude, codex, omp, agy, opencode, cursor, copilot, aider, cline, goose, pi";
 
+fn connect_private_socket(path: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.connect_timeout(&SockAddr::unix(path)?, std::time::Duration::from_secs(5))?;
+    Ok(socket.into())
+}
+
 #[derive(serde::Serialize)]
 enum NativeWake {
     #[serde(rename = "channel_wake")]

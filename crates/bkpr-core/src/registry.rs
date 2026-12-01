@@ -8,6 +8,7 @@ mod ci;
 mod context;
 mod control;
 mod directories;
+pub(crate) mod files;
 mod legacy_channels;
 pub(crate) mod notification_capture;
 mod project;
@@ -944,6 +945,15 @@ impl Registry {
     ) -> Result<Payload> {
         use crate::channels::CatalogRead;
         use bkpr_protocol::channels::ChannelRequest;
+        ensure!(
+            !matches!(
+                request,
+                ChannelRequest::BeginFile { .. }
+                    | ChannelRequest::FileStatus { .. }
+                    | ChannelRequest::ReadFile { .. }
+            ),
+            "file transfers require a direct authenticated transport opener"
+        );
         let catalog = match &request {
             ChannelRequest::CatalogSnapshot { after, limit } => {
                 Some((CatalogRead::Snapshot(after.as_ref()), *limit, 0))

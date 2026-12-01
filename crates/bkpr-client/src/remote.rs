@@ -37,7 +37,7 @@ use tokio_util::{
 };
 
 const STREAMS: usize = 96;
-const RECEIVE_WINDOW: usize = 24 * 1024 * 1024;
+const RECEIVE_WINDOW: usize = 28 * 1024 * 1024;
 const CHUNK: usize = 16 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -128,6 +128,7 @@ struct RemoteConnector {
     lifetime: Arc<Semaphore>,
     control: Arc<Semaphore>,
     observations: Arc<Semaphore>,
+    bulk: Arc<Semaphore>,
 }
 
 impl RemoteConnector {
@@ -136,6 +137,13 @@ impl RemoteConnector {
             ConnectionPurpose::Lifetime => &self.lifetime,
             ConnectionPurpose::Control => &self.control,
             ConnectionPurpose::Observation => &self.observations,
+            ConnectionPurpose::Bulk => {
+                return self
+                    .bulk
+                    .clone()
+                    .try_acquire_owned()
+                    .context("remote bulk streams busy");
+            }
         };
         pool.clone()
             .acquire_owned()
@@ -380,6 +388,7 @@ impl RemoteSession {
             lifetime: Arc::new(Semaphore::new(1)),
             control: Arc::new(Semaphore::new(15)),
             observations: Arc::new(Semaphore::new(77)),
+            bulk: Arc::new(Semaphore::new(2)),
         });
         let (stop, stop_rx) = watch::channel(false);
         let (ready, ready_rx) = sync::sync_channel(1);
@@ -662,15 +671,19 @@ async fn drive_mux<T: AsyncRead + AsyncWrite + Unpin>(
         enum Event {
             Inbound(Option<yamux::Result<yamux::Stream>>),
             Outbound(yamux::Result<yamux::Stream>),
+            Abandoned,
         }
         tokio::select! {
             open = opens.recv(), if pending.is_none() => { pending = open; }
             event = poll_fn(|cx| {
                 if let Poll::Ready(stream) = connection.poll_next_inbound(cx) { return Poll::Ready(Event::Inbound(stream)); }
-                if pending.is_some()
-                    && let Poll::Ready(stream) = connection.poll_new_outbound(cx)
-                {
-                    return Poll::Ready(Event::Outbound(stream));
+                if let Some(reply) = pending.as_mut() {
+                    if reply.poll_closed(cx).is_ready() {
+                        return Poll::Ready(Event::Abandoned);
+                    }
+                    if let Poll::Ready(stream) = connection.poll_new_outbound(cx) {
+                        return Poll::Ready(Event::Outbound(stream));
+                    }
                 }
                 Poll::Pending
             }) => match event {
@@ -678,6 +691,7 @@ async fn drive_mux<T: AsyncRead + AsyncWrite + Unpin>(
                 Event::Inbound(Some(Err(error))) => return Err(error.into()),
                 Event::Inbound(None) => bail!("remote multiplexed connection reached EOF"),
                 Event::Outbound(result) => { if let Some(reply) = pending.take() { let _ = reply.send(result.map_err(Into::into)); } }
+                Event::Abandoned => { pending = None; }
             }
         }
     }

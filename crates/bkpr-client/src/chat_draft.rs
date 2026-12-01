@@ -41,6 +41,9 @@ fn slash_options(value: &str) -> Option<(usize, &'static [&'static str])> {
 }
 
 pub(super) struct Draft {
+    pub(super) id: uuid::Uuid,
+    pub(super) files: Vec<super::composer_files::DraftFile>,
+    pub(super) staging: bool,
     pub input: TextInput,
     mentions: Vec<Mention>,
     pub completion: Option<Completion>,
@@ -51,6 +54,9 @@ pub(super) struct Draft {
 impl Default for Draft {
     fn default() -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
+            files: Vec::new(),
+            staging: false,
             input: TextInput::multiline(MAX_POST_BYTES),
             mentions: Vec::new(),
             completion: None,
@@ -65,7 +71,9 @@ impl Draft {
         &self,
     ) -> Option<Result<Option<&ChannelMentionBinding>, &'static str>> {
         let target = role_argument(&self.input.value)?;
-        Some(if self.input.value.contains('\n') {
+        Some(if !self.files.is_empty() {
+            Err("Remove the attachments before submitting a role command")
+        } else if self.input.value.contains('\n') {
             Err("A role command must be on one line")
         } else if let Some((_, "none")) = target {
             Ok(None)
@@ -385,8 +393,8 @@ impl Draft {
     }
 
     pub(super) fn post(&self, channel_id: ChannelId) -> Result<ChannelRequest, &'static str> {
-        if self.input.value.trim().is_empty() {
-            return Err("Write a message first");
+        if self.input.value.trim().is_empty() && self.files.is_empty() {
+            return Err("Write a message or attach a file first");
         }
         let mut bindings = Vec::<ChannelMentionBinding>::new();
         let mut mention_spans = Vec::with_capacity(self.mentions.len());

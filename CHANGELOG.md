@@ -6,10 +6,13 @@
 
 ### Features
 
+* **channels:** stream generic file attachments over the owning local or SSH session, stop transfers on channel access loss, and protect managed originals during Download ([#121](https://github.com/calops/bkpr/issues/121)).
 * **channels:** expose shared agent channel tools and addressed native wakes ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** fetch an addressed or singleton wake's first body page and reply target in one authenticated call ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** link posts to an exact source and include one authorized source page in a wake lookup on request ([#75](https://github.com/calops/bkpr/issues/75))
 * **channels:** let managed agents upload and fetch PNG attachments without putting image bytes in tool context ([#75](https://github.com/calops/bkpr/issues/75))
+* **channels:** retain immutable session-owned file snapshots with named, host-qualified attachment descriptors and authorized local resolution ([#120](https://github.com/calops/bkpr/issues/120))
+* **channels:** let managed agents attach regular files and use named session-local snapshots without fetching contents through MCP. Cancelling an upload preserves any confirmed receipt; the original launch binding can recover it by key ([#122](https://github.com/calops/bkpr/issues/122)).
 * **channels:** include a live author mention in the selected wake post so peers can address their reply without a roster lookup
 * **channels:** route private messages through the channel engine and preserve private history after acknowledgement and session restart ([#76](https://github.com/calops/bkpr/issues/76))
 * **channels:** expose a resumable session catalog and unread attention for local and SSH attachments ([#79](https://github.com/calops/bkpr/issues/79))
@@ -20,6 +23,7 @@
 * **channels:** add an exact live agent to an explicit channel without overwriting other members ([#109](https://github.com/calops/bkpr/issues/109))
 * **roles:** fence structured `@coordinator` mentions by the selected tenure and live binding ([#109](https://github.com/calops/bkpr/issues/109))
 * **tui:** approve Coordinator requests, grant or clear the role from the channel composer, and browse live channel members ([#110](https://github.com/calops/bkpr/issues/110)).
+* **tui:** show posted files as compact cards with PNG previews, a solid theme-colored face in plain mode and rounded corners in fancy mode. Files without thumbnails use a filetype icon in the preview slot, up to three rows high on terminals that support text scaling. Known filenames and extensions use contrast-adjusted devicons colors on truecolor terminals. Save local attachments or download them from SSH sessions. Open uses the client desktop; files labeled as Python open in a text editor ([#124](https://github.com/calops/bkpr/issues/124)).
 
 ### Bug Fixes
 

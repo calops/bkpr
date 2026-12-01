@@ -18,9 +18,12 @@ use std::{
 };
 
 pub(crate) use store::catalog::CatalogRead;
+pub use store::files::{FileAccess, FileUpload, FileUploadStart, FileUploadStatus};
+mod artifacts;
 mod store;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
 
 const MAX_REQUESTS: usize = 16;
 const MAX_SUBSCRIBERS: usize = 16;
@@ -124,6 +127,9 @@ pub(crate) enum RosterScope<'a> {
 /// Channel storage and bounded subscription admission for one exclusively leased session.
 pub struct ChannelEngine {
     root: Arc<Path>,
+    session_id: String,
+    file_cleanup: Mutex<()>,
+    uploads: Arc<Mutex<store::files::ActiveUploads>>,
     store: Mutex<StoreSlot>,
     store_ready: Condvar,
     retirement_epoch: AtomicU64,
@@ -179,10 +185,17 @@ struct Subscription {
 }
 
 impl ChannelEngine {
-    /// Construct a lazy engine beneath an existing private, exclusively leased session root.
-    pub fn new(root: PathBuf) -> Self {
+    #[cfg(test)]
+    fn new(root: PathBuf) -> Self {
+        Self::with_identity(root, "fixture-session".into())
+    }
+
+    fn with_identity(root: PathBuf, session_id: String) -> Self {
         Self {
             root: root.into(),
+            session_id,
+            file_cleanup: Mutex::new(()),
+            uploads: Arc::default(),
             store: Mutex::new(StoreSlot::Idle(None)),
             store_ready: Condvar::new(),
             retirement_epoch: AtomicU64::new(0),
@@ -197,8 +210,9 @@ impl ChannelEngine {
         }
     }
 
-    pub(crate) fn for_session(root: PathBuf, session: &SessionInfo) -> Self {
-        let mut engine = Self::new(root);
+    /// Construct a lazy engine beneath the private, exclusively leased root of the identified session.
+    pub fn for_session(root: PathBuf, session: &SessionInfo) -> Self {
+        let mut engine = Self::with_identity(root, session.session_id.clone());
         engine.attention_origin = Some(
             serde_json::to_string(&attention_session(session))
                 .expect("typed attention origin serialization is infallible"),
@@ -301,10 +315,78 @@ impl ChannelEngine {
                 .map(|response| (response, false));
         }
         let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        if let ChannelRequest::ResolveAttachment {
+            channel_id,
+            attachment_id,
+        } = &request
+        {
+            let (attachment, _) = self.resolve_routed(
+                channel_id,
+                attachment_id,
+                routes.workspace,
+                &|ws| admit(ws, RosterScope::Workspace),
+                &cancelled,
+                |authority| {
+                    Ok(
+                        store::files::file_principal(authority, routes.exact_mentions)?
+                            .into_owned(),
+                    )
+                },
+            )?;
+            return Ok((ChannelResponse::AttachmentResolved { attachment }, false));
+        }
         let with_store = |deadline| {
             self.acquire_store(deadline, &cancelled)
                 .map_err(StoreAdmission::into_error)
         };
+        if let ChannelRequest::GetAttachmentThumbnail {
+            channel_id,
+            attachment_id,
+        } = request
+        {
+            let work = thumbnail::Work::admit()?;
+            let deadline = work.deadline();
+            let writer = || with_store(deadline.min(Instant::now() + STORE_WAIT));
+            let admit = |workspace: &str| admit(workspace, RosterScope::Workspace);
+            let input = writer()?.run(&workspace_open, |store| {
+                store.thumbnail_source(
+                    &channel_id,
+                    &attachment_id,
+                    &admit,
+                    routes.workspace,
+                    routes.exact_mentions,
+                )
+            })?;
+            let bytes = if let Some(input) = input {
+                let legacy = matches!(input, thumbnail::Input::Legacy(_));
+                let bytes = work.render(input)?;
+                // Recheck read and staging authority before publishing either outcome.
+                writer()?.run(&workspace_open, |store| {
+                    store.recheck_thumbnail(
+                        &channel_id,
+                        &attachment_id,
+                        &admit,
+                        routes.workspace,
+                        routes.exact_mentions,
+                        legacy,
+                    )
+                })?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "channel thumbnail deadline expired"
+                );
+                bytes
+            } else {
+                None
+            };
+            return Ok((
+                ChannelResponse::AttachmentThumbnail {
+                    attachment_id,
+                    bytes,
+                },
+                false,
+            ));
+        }
         if let ChannelRequest::UploadAttachment { channel_id, upload } = &request {
             let mut writer = with_store(Instant::now() + STORE_WAIT)?;
             writer.run(&workspace_open, |store| {
@@ -316,6 +398,7 @@ impl ChannelEngine {
             })?;
             drop(writer);
             validate_image(upload)?;
+            self.clean_files(&cancelled)?;
         }
         let mut writer = with_store(Instant::now() + STORE_WAIT)?;
         writer.run(&workspace_open, |store| {
@@ -359,7 +442,7 @@ impl ChannelEngine {
 
     /// Share post/tenure serialization without making volatile revocation
     /// depend on unrelated durable wake reconciliation.
-    pub(crate) fn with_role_store<T>(
+    pub(crate) fn with_channel_store<T>(
         &self,
         cancelled: &impl Fn() -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
@@ -373,10 +456,28 @@ impl ChannelEngine {
         work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
     ) -> Result<T> {
         let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        self.with_available_store(Instant::now() + STORE_WAIT, cancelled, work)
+    }
+
+    fn with_available_store<T>(
+        &self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut writer = self
-            .acquire_store(Instant::now() + STORE_WAIT, cancelled)
+            .acquire_store(deadline, &cancelled)
             .map_err(StoreAdmission::into_error)?;
         work(&mut writer)
+    }
+
+    /// Simulates already admitted ordinary requests without holding the store.
+    #[cfg(test)]
+    pub(crate) fn with_request_capacity_exhausted<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _permits = std::array::from_fn::<_, MAX_REQUESTS, _>(|_| {
+            Permit::acquire(&self.requests, MAX_REQUESTS).unwrap()
+        });
+        work()
     }
 
     /// Defer only admission backpressure. Once work starts, its errors retain their meaning.
@@ -471,7 +572,8 @@ impl ChannelEngine {
                 drop(slot);
                 if writer.store.is_none() {
                     let mut store =
-                        store::Store::open(&self.root).map_err(StoreAdmission::Storage)?;
+                        store::Store::open_for(&self.root, &self.session_id, self.uploads.clone())
+                            .map_err(StoreAdmission::Storage)?;
                     store.launch_active = Some(self.launch_active.clone());
                     writer.store = Some(store);
                 }
@@ -558,6 +660,12 @@ impl ChannelEngine {
                 waiting = true;
             }
             self.wait_for_change(observed, deadline, &cancelled);
+            ensure!(!cancelled(), "channel catalog request disconnected");
+            if Instant::now() >= deadline {
+                // This empty page keeps the caller's cursor; a concurrent commit
+                // will be read on renewal. No second store admission is needed.
+                return Ok(page);
+            }
         }
     }
 
@@ -826,6 +934,7 @@ fn validate_image(upload: &AttachmentUpload) -> Result<()> {
                 "animated PNG attachments are unsupported"
             );
         }
+        AttachmentMediaType::File => anyhow::bail!("legacy uploads require a PNG raster"),
     }
     Ok(())
 }

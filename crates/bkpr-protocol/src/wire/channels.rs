@@ -1,3 +1,4 @@
+use super::paths::{path_bytes, path_ref};
 use super::types::{read_text, write_optional_text, write_text};
 use super::{Budget, generated::native_wire as g, retain_binary};
 use crate::channels::*;
@@ -35,7 +36,7 @@ wire_enum!(PostIntent {
     Question,
     Report
 });
-wire_enum!(AttachmentMediaType { Png });
+wire_enum!(AttachmentMediaType { Png, File });
 wire_enum!(ChannelChangeKind {
     Post,
     Settings,
@@ -194,20 +195,30 @@ pub(super) fn write_request(
             before,
             after,
             limit,
+            supports_file_attachments,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let before = write_optional_sequence(b, *before, budget, depth)?;
             let after = write_optional_sequence(b, *after, budget, depth)?;
-            let offset = g::ChannelRequestHistory::create(b, channel, before, *limit, after);
+            let offset = g::ChannelRequestHistory::create(
+                b,
+                channel,
+                before,
+                *limit,
+                after,
+                *supports_file_attachments,
+            );
             G::create_channel_request_history(b, offset)
         }
         ChannelRequest::Read {
             channel_id,
             message_id,
+            supports_file_attachments,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let message = write_text(b, message_id.as_ref(), budget)?;
-            let offset = g::ChannelRequestRead::create(b, channel, message);
+            let offset =
+                g::ChannelRequestRead::create(b, channel, message, *supports_file_attachments);
             G::create_channel_request_read(b, offset)
         }
         ChannelRequest::MarkRead {
@@ -246,6 +257,15 @@ pub(super) fn write_request(
             );
             G::create_channel_request_upload_attachment(b, offset)
         }
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id,
+            attachment_id,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let attachment = write_text(b, attachment_id.as_ref(), budget)?;
+            let offset = g::ChannelRequestGetAttachmentThumbnail::create(b, channel, attachment);
+            G::create_channel_request_get_attachment_thumbnail(b, offset)
+        }
         ChannelRequest::GetAttachment {
             channel_id,
             attachment_id,
@@ -254,6 +274,15 @@ pub(super) fn write_request(
             let attachment = write_text(b, attachment_id.as_ref(), budget)?;
             let offset = g::ChannelRequestGetAttachment::create(b, channel, attachment);
             G::create_channel_request_get_attachment(b, offset)
+        }
+        ChannelRequest::ResolveAttachment {
+            channel_id,
+            attachment_id,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let attachment = write_text(b, attachment_id.as_ref(), budget)?;
+            let offset = g::ChannelRequestResolveAttachment::create(b, channel, attachment);
+            G::create_channel_request_resolve_attachment(b, offset)
         }
         ChannelRequest::CatalogSnapshot { after, limit } => {
             let after = after
@@ -271,6 +300,43 @@ pub(super) fn write_request(
             let after = write_catalog_cursor(b, after, budget, depth)?;
             let offset = g::ChannelRequestCatalogSubscribe::create(b, after, *limit, *wait_ms);
             G::create_channel_request_catalog_subscribe(b, offset)
+        }
+        ChannelRequest::BeginFile {
+            channel_id,
+            key,
+            spec,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let key = write_text(b, key, budget)?;
+            budget.node(depth)?;
+            let display_name = write_text(b, &spec.display_name, budget)?;
+            let mime_type = write_text(b, &spec.mime_type, budget)?;
+            let alt = write_optional_text(b, spec.alt_text.as_deref(), budget)?;
+            let spec = g::AttachmentFileSpec::create(
+                b,
+                display_name,
+                mime_type,
+                spec.byte_len,
+                spec.download_only,
+                alt,
+            );
+            let offset = g::ChannelRequestBeginFile::create(b, channel, key, spec);
+            G::create_channel_request_begin_file(b, offset)
+        }
+        ChannelRequest::FileStatus { channel_id, key } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let key = write_text(b, key, budget)?;
+            let offset = g::ChannelRequestFileStatus::create(b, channel, key);
+            G::create_channel_request_file_status(b, offset)
+        }
+        ChannelRequest::ReadFile {
+            channel_id,
+            attachment_id,
+        } => {
+            let channel = write_text(b, channel_id.as_ref(), budget)?;
+            let attachment = write_text(b, attachment_id.as_ref(), budget)?;
+            let offset = g::ChannelRequestReadFile::create(b, channel, attachment);
+            G::create_channel_request_read_file(b, offset)
         }
     })
 }
@@ -356,10 +422,12 @@ pub(super) fn read_request(
             before: read_optional_sequence(v.before()?, budget, depth)?,
             after: read_optional_sequence(v.after()?, budget, depth)?,
             limit: v.limit()?,
+            supports_file_attachments: v.supports_file_attachments()?,
         },
         R::ChannelRequestRead(v) => ChannelRequest::Read {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             message_id: MessageId(read_id(v.message_id()?, budget)?),
+            supports_file_attachments: v.supports_file_attachments()?,
         },
         R::ChannelRequestMarkRead(v) => ChannelRequest::MarkRead {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -377,6 +445,7 @@ pub(super) fn read_request(
         R::ChannelRequestUploadAttachment(v) => {
             let channel_id = ChannelId(read_id(v.channel_id()?, budget)?);
             let media_type = v.media_type()?.into();
+            valid_png_attachment(media_type)?;
             let alt_text = read_alt(v.alt_text()?, budget)?;
             let bytes = v.bytes()?;
             valid_attachment_size(bytes.len())?;
@@ -390,7 +459,15 @@ pub(super) fn read_request(
                 },
             }
         }
+        R::ChannelRequestGetAttachmentThumbnail(v) => ChannelRequest::GetAttachmentThumbnail {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
+        },
         R::ChannelRequestGetAttachment(v) => ChannelRequest::GetAttachment {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
+        },
+        R::ChannelRequestResolveAttachment(v) => ChannelRequest::ResolveAttachment {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
         },
@@ -405,6 +482,31 @@ pub(super) fn read_request(
             after: read_catalog_cursor(v.after()?, budget, depth)?,
             limit: v.limit()?,
             wait_ms: v.wait_ms()?,
+        },
+        R::ChannelRequestBeginFile(v) => {
+            let channel_id = ChannelId(read_id(v.channel_id()?, budget)?);
+            let key = read_id(v.key()?, budget)?;
+            budget.node(depth)?;
+            let spec = v.spec()?;
+            ChannelRequest::BeginFile {
+                channel_id,
+                key,
+                spec: AttachmentFileSpec {
+                    display_name: read_text(spec.display_name()?, budget)?,
+                    mime_type: read_text(spec.mime_type()?, budget)?,
+                    byte_len: spec.byte_len()?,
+                    download_only: spec.download_only()?,
+                    alt_text: read_alt(spec.alt_text()?, budget)?,
+                },
+            }
+        }
+        R::ChannelRequestFileStatus(v) => ChannelRequest::FileStatus {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            key: read_id(v.key()?, budget)?,
+        },
+        R::ChannelRequestReadFile(v) => ChannelRequest::ReadFile {
+            channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
+            attachment_id: AttachmentId(read_id(v.attachment_id()?, budget)?),
         },
     };
     request.validate()?;
@@ -527,21 +629,41 @@ pub(super) fn write_response(
             let offset = g::ChannelResponseChanges::create(b, cursor, changes, *more, status);
             G::create_channel_response_changes(b, offset)
         }
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id,
+            bytes,
+        } => {
+            let id = write_text(b, attachment_id.as_ref(), budget)?;
+            let bytes = bytes
+                .as_ref()
+                .map(|bytes| -> Result<_> {
+                    valid_thumbnail_size(bytes.len())?;
+                    budget.bytes(bytes.len())?;
+                    Ok(b.create_vector(bytes.as_ref()))
+                })
+                .transpose()?;
+            let offset = g::ChannelResponseAttachmentThumbnail::create(b, id, bytes);
+            G::create_channel_response_attachment_thumbnail(b, offset)
+        }
         ChannelResponse::AttachmentUploaded { attachment } => {
+            valid_png_attachment(attachment.media_type)?;
             let attachment = write_descriptor(b, attachment, budget, 1)?;
             let offset = g::ChannelResponseAttachmentUploaded::create(b, attachment);
             G::create_channel_response_attachment_uploaded(b, offset)
         }
         ChannelResponse::Attachment { attachment, bytes } => {
-            ensure!(
-                attachment.byte_len as usize == bytes.len(),
-                "attachment size mismatch"
-            );
+            validate_png_attachment_bytes(attachment, bytes.len())?;
             let attachment = write_descriptor(b, attachment, budget, 1)?;
             budget.bytes(bytes.len())?;
             let bytes = b.create_vector(bytes.as_ref());
             let offset = g::ChannelResponseAttachment::create(b, attachment, bytes);
             G::create_channel_response_attachment(b, offset)
+        }
+        ChannelResponse::AttachmentResolved { attachment } => {
+            attachment.require_resolved_file()?;
+            let attachment = write_descriptor(b, attachment, budget, 1)?;
+            let offset = g::ChannelResponseAttachmentResolved::create(b, attachment);
+            G::create_channel_response_attachment_resolved(b, offset)
         }
         ChannelResponse::CatalogSnapshot {
             channels,
@@ -667,19 +789,37 @@ pub(super) fn read_response(
                 status,
             }
         }
-        R::ChannelResponseAttachmentUploaded(v) => ChannelResponse::AttachmentUploaded {
-            attachment: read_descriptor(v.attachment()?, budget, 1)?,
-        },
+        R::ChannelResponseAttachmentUploaded(v) => {
+            let attachment = read_descriptor(v.attachment()?, budget, 1)?;
+            valid_png_attachment(attachment.media_type)?;
+            ChannelResponse::AttachmentUploaded { attachment }
+        }
         R::ChannelResponseAttachment(v) => {
             let attachment = read_descriptor(v.attachment()?, budget, 1)?;
             let bytes = v.bytes()?;
-            ensure!(
-                attachment.byte_len as usize == bytes.len(),
-                "attachment size mismatch"
-            );
+            validate_png_attachment_bytes(&attachment, bytes.len())?;
             ChannelResponse::Attachment {
                 attachment,
                 bytes: retain_binary(bytes, owner, budget)?,
+            }
+        }
+        R::ChannelResponseAttachmentResolved(v) => {
+            let attachment = read_descriptor(v.attachment()?, budget, 1)?;
+            attachment.require_resolved_file()?;
+            ChannelResponse::AttachmentResolved { attachment }
+        }
+        R::ChannelResponseAttachmentThumbnail(v) => {
+            let attachment_id = AttachmentId(read_id(v.attachment_id()?, budget)?);
+            let bytes = v
+                .bytes()?
+                .map(|bytes| {
+                    valid_thumbnail_size(bytes.len())?;
+                    retain_binary(bytes, owner, budget)
+                })
+                .transpose()?;
+            ChannelResponse::AttachmentThumbnail {
+                attachment_id,
+                bytes,
             }
         }
         R::ChannelResponseCatalogSnapshot(v) => ChannelResponse::CatalogSnapshot {
@@ -1410,17 +1550,21 @@ fn write_descriptor(
     depth: usize,
 ) -> Result<Offset<g::AttachmentDescriptor>> {
     budget.node(depth)?;
-    valid_id(value.id.as_ref())?;
-    valid_alt_text(value.alt_text.as_deref())?;
-    valid_attachment_size(value.byte_len as usize)?;
+    value.validate()?;
     let id = write_text(b, value.id.as_ref(), budget)?;
     let alt = write_optional_text(b, value.alt_text.as_deref(), budget)?;
+    let file = value
+        .file
+        .as_ref()
+        .map(|file| write_attachment_file(b, file, budget, depth + 1))
+        .transpose()?;
     Ok(g::AttachmentDescriptor::create(
         b,
         id,
         g::AttachmentMediaType::from(value.media_type),
         alt,
         value.byte_len,
+        file,
     ))
 }
 
@@ -1431,12 +1575,67 @@ fn read_descriptor(
 ) -> Result<AttachmentDescriptor> {
     budget.node(depth)?;
     let byte_len = v.byte_len()?;
-    valid_attachment_size(byte_len as usize)?;
+    let media_type = v.media_type()?.into();
+    let file = v.file()?;
+    valid_attachment_descriptor_size(media_type, file.is_some(), byte_len)?;
     Ok(AttachmentDescriptor {
         id: AttachmentId(read_id(v.id()?, budget)?),
-        media_type: v.media_type()?.into(),
+        media_type,
         alt_text: read_alt(v.alt_text()?, budget)?,
         byte_len,
+        file: file
+            .map(|file| read_attachment_file(file, budget, depth + 1))
+            .transpose()?,
+    })
+}
+
+fn write_attachment_file(
+    b: &mut Builder,
+    file: &AttachmentFile,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Offset<g::AttachmentFile>> {
+    budget.node(depth)?;
+    let session_id = write_text(b, &file.session_id, budget)?;
+    let host_path = path_bytes(&file.host_path)?;
+    budget.bytes(host_path.len())?;
+    let host_path = b.create_vector(host_path.as_ref());
+    let display_name = write_text(b, &file.display_name, budget)?;
+    let mime_type = write_text(b, &file.mime_type, budget)?;
+    let sha256 = write_text(b, &file.sha256, budget)?;
+    Ok(g::AttachmentFile::create(
+        b,
+        session_id,
+        host_path,
+        display_name,
+        mime_type,
+        sha256,
+        file.download_only,
+    ))
+}
+
+fn read_attachment_file(
+    file: g::AttachmentFileRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<AttachmentFile> {
+    budget.node(depth)?;
+    let host_path_bytes = file.host_path()?;
+    let host_path = path_ref(host_path_bytes)?;
+    valid_file_host_path(host_path)?;
+    let display_name = file.display_name()?;
+    let mime_type = file.mime_type()?;
+    valid_file_metadata(display_name, mime_type)?;
+    let sha256 = file.sha256()?;
+    valid_file_sha256(sha256)?;
+    budget.bytes(host_path_bytes.len())?;
+    Ok(AttachmentFile {
+        session_id: read_id(file.session_id()?, budget)?,
+        host_path: host_path.to_owned(),
+        display_name: read_text(display_name, budget)?,
+        mime_type: read_text(mime_type, budget)?,
+        sha256: read_text(sha256, budget)?,
+        download_only: file.download_only()?,
     })
 }
 
@@ -1589,4 +1788,106 @@ where
     ensure!(values.len() <= max, "channel vector exceeds limit");
     budget.vector(values.len(), size_of::<U>())?;
     values.iter().map(|value| read(value?, budget)).collect()
+}
+
+#[cfg(test)]
+mod file_request_tests {
+    use super::*;
+    use crate::wire::{Codec, Kind, SUPPORTED_CAPABILITIES, decode_request, encode_frame};
+    use crate::{Operation, PROTOCOL_VERSION, Request};
+
+    fn file_spec(byte_len: u64) -> AttachmentFileSpec {
+        AttachmentFileSpec {
+            display_name: "log.txt".into(),
+            mime_type: "text/plain".into(),
+            byte_len,
+            download_only: true,
+            alt_text: Some("Build log".into()),
+        }
+    }
+
+    #[test]
+    fn file_requests_round_trip_with_baseline_capabilities() {
+        let channel_id = ChannelId("channel".into());
+        let mut codec = Codec::new();
+        for request in [
+            ChannelRequest::BeginFile {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+                spec: file_spec(crate::bulk::MAX_BYTES),
+            },
+            ChannelRequest::FileStatus {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+            },
+            ChannelRequest::ReadFile {
+                channel_id,
+                attachment_id: AttachmentId("attachment".into()),
+            },
+        ] {
+            let request = Request::new(Operation::Channels { request });
+            let encoded = codec.encode_request(&request).unwrap();
+            let decoded = decode_request(encoded).unwrap();
+            let (
+                Operation::Channels { request: expected },
+                Operation::Channels { request: actual },
+            ) = (request.operation, decoded.operation)
+            else {
+                panic!("expected channel file request");
+            };
+            assert_eq!(actual, expected);
+            let frame = encode_frame(Kind::Request, encoded).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(frame[16..24].try_into().unwrap()),
+                SUPPORTED_CAPABILITIES
+            );
+        }
+    }
+
+    #[test]
+    fn file_request_encoder_rejects_invalid_metadata_and_references() {
+        let channel_id = ChannelId("channel".into());
+        let mut codec = Codec::new();
+        for request in [
+            ChannelRequest::BeginFile {
+                channel_id: channel_id.clone(),
+                key: "upload".into(),
+                spec: file_spec(crate::bulk::MAX_BYTES + 1),
+            },
+            ChannelRequest::FileStatus {
+                channel_id: channel_id.clone(),
+                key: "x".repeat(MAX_ID_BYTES + 1),
+            },
+            ChannelRequest::ReadFile {
+                channel_id,
+                attachment_id: AttachmentId(String::new()),
+            },
+        ] {
+            let request = Request::new(Operation::Channels { request });
+            assert!(codec.encode_request(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn file_request_decoder_rejects_oversized_spec() {
+        let mut b = Builder::new();
+        let channel = b.create_string("channel");
+        let key = b.create_string("upload");
+        let display_name = b.create_string("log.txt");
+        let mime_type = b.create_string("text/plain");
+        let spec = g::AttachmentFileSpec::create(
+            &mut b,
+            display_name,
+            mime_type,
+            crate::bulk::MAX_BYTES + 1,
+            true,
+            None::<Offset<str>>,
+        );
+        let begin = g::ChannelRequestBeginFile::create(&mut b, channel, key, spec);
+        let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
+        let channels = g::OperationChannels::create(&mut b, request);
+        let operation = g::Operation::create_operation_channels(&mut b, channels);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        assert!(decode_request(b.finish(root, None)).is_err());
+    }
 }

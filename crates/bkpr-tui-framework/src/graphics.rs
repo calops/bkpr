@@ -27,7 +27,7 @@ const MAX_COLORS: usize = 32;
 const MAX_IMAGES: usize = 64;
 const MAX_ASSETS: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECORATIONS: usize = 23;
+const MAX_DECORATIONS: usize = 24;
 const MAX_DECORATION_CACHE: usize = MAX_DECORATIONS;
 const MAX_DECORATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RETAINED_DECORATION_BYTES: usize = 1024 * 1024;
@@ -1143,6 +1143,249 @@ mod tests {
         };
         assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
         assert!(graphics.drain().unwrap());
+    }
+
+    #[test]
+    fn prepared_card_preserves_seams_and_caption_geometry_or_falls_back_whole() {
+        use crate::theme::{Role, Theme, ThemeStyles};
+        use crate::tile::{
+            Action, Actions, Card, Dimensions, Interaction, Layout, Materials, PLACEMENT_IDS,
+            RenderContext,
+        };
+        let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
+        let size = Size {
+            cols: 32,
+            rows: 6,
+            ..size(10)
+        };
+        let fg = [130; 3];
+        let bg = [20; 3];
+        let backdrop = ColorSource::Rgb(bg);
+        let fill = Materials::from_palette(fg, bg, size.cell_width, size.cell_height);
+        let fill_rgb = [35; 3];
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| ThemeStyles {
+            base: std::array::from_fn(|_| bkpr_protocol::Style {
+                foreground: fg,
+                foreground_source: ColorSource::Rgb(fg),
+                ..crate::default_style()
+            }),
+            selected: std::array::from_fn(|_| crate::default_style()),
+            panel: std::array::from_fn(|_| crate::default_style()),
+        });
+        let ink = theme.style(Role::Accent);
+        let enabled_faces = crate::button::Materials::new(ink.foreground, 5, 1200, 400, 400);
+        let buttons = enabled_faces.with_disabled([70; 3]);
+        let [idle, hover, pressed] = *buttons.styles();
+
+        let icon = "\u{f01da}";
+        let actions = Actions::new(
+            Action {
+                name: "Download",
+                icon,
+                enabled: true,
+            },
+            Some(Action {
+                name: "Open",
+                icon: "\u{f03cc}",
+                enabled: false,
+            }),
+        );
+        let layout_at = |row| {
+            Layout::new(
+                Dimensions::card(actions.width(), true),
+                (2, row),
+                crate::Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.cols,
+                    height: size.rows,
+                },
+                actions,
+                true,
+            )
+            .unwrap()
+        };
+        let layout = layout_at(1);
+        let interaction = Interaction {
+            focused: Some(0),
+            ..Interaction::default()
+        };
+        let header = layout.text_row(0).unwrap();
+        let outer = layout.outer();
+        let mut content = crate::blank(size);
+        crate::text(&mut content, header.x, header.y, "report.png", false);
+        let underlay = [[11; 3], [21; 3], [31; 3]];
+        for (row, rgb) in underlay.into_iter().enumerate() {
+            let cap = &mut content.rows[usize::from(outer.y) + row].cells[usize::from(outer.x)];
+            cap.style.background = rgb;
+            cap.style.background_source = ColorSource::Rgb(rgb);
+        }
+        let card = Card::new(layout, &content);
+        let mut plain = content.clone();
+        let mut effects = crate::graphics_frame(size);
+        RenderContext::new(
+            &mut plain,
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(buttons),
+            64,
+        )
+        .paint(&card, interaction);
+        assert!(effects.placements.is_empty());
+        graphics.prepare_with_decorations(
+            &host(),
+            size,
+            &[],
+            &[
+                fill.style(),
+                idle,
+                hover,
+                pressed,
+                buttons.disabled_style().unwrap(),
+            ],
+        );
+        prepared(&mut graphics);
+
+        let mut fancy = plain.clone();
+        RenderContext::new(
+            &mut fancy,
+            &mut effects,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(buttons),
+            64,
+        )
+        .paint(&card, interaction);
+        let primary = layout.action(0).unwrap();
+        let secondary = layout.text_row(2).unwrap();
+        assert!(layout.action(1).is_none());
+        let start = usize::from(primary.x + 1);
+        let end = usize::from(primary.x + primary.width - 1);
+        let plain_caption = &plain.rows[usize::from(primary.y)].cells[start..end];
+        let fancy_caption = &fancy.rows[usize::from(primary.y)].cells[start..end];
+        assert_eq!(plain_caption[0].text, icon);
+        assert!(plain_caption.iter().any(|cell| cell.text == "D"));
+        assert!(
+            plain_caption
+                .iter()
+                .zip(fancy_caption)
+                .all(|(plain, fancy)| plain.text == fancy.text)
+        );
+        for frame in [&plain, &fancy] {
+            assert_eq!(
+                frame.rows[usize::from(header.y)].cells[usize::from(header.x)].text,
+                "r",
+            );
+        }
+        let caps = usize::from(outer.x);
+        assert_eq!(plain.rows[usize::from(outer.y)].cells[caps].text, " ");
+        assert_eq!(fancy.rows[usize::from(outer.y)].cells[caps].text, " ");
+        for (row, rgb) in underlay.into_iter().enumerate() {
+            let y = usize::from(outer.y) + row;
+            assert_eq!(
+                fancy.rows[y].cells[caps].style.background_source,
+                ColorSource::Rgb(rgb)
+            );
+            let x = usize::from(header.x);
+            assert_eq!(
+                plain.rows[y].cells[x].style.background_source,
+                ColorSource::Rgb(fill_rgb)
+            );
+            assert_eq!(
+                fancy.rows[y].cells[x].style.background_source,
+                ColorSource::Rgb(rgb)
+            );
+        }
+        assert_eq!(plain.cursor, fancy.cursor);
+        assert!(effects.placements.iter().any(|placement| placement.z == -2));
+        assert!(effects.placements.iter().any(|placement| placement.z == 0));
+        for placement in &effects.placements {
+            assert_eq!(placement.layer, bkpr_protocol::ImageLayer::BelowText);
+            let x = placement.col as u32 * size.cell_width + placement.offset_x;
+            let y = placement.row as u32 * size.cell_height + placement.offset_y;
+            let bounds = if placement.z == -2 {
+                outer
+            } else if placement.row == i32::from(primary.y) {
+                primary
+            } else {
+                secondary
+            };
+            assert!(x >= u32::from(bounds.x) * size.cell_width);
+            let seam = if placement.z == -2 { 2 } else { 0 };
+            assert!(y >= u32::from(bounds.y) * size.cell_height + seam);
+            assert!(x + placement.width <= u32::from(bounds.x + bounds.width) * size.cell_width);
+            assert!(
+                y + placement.height
+                    <= u32::from(bounds.y + bounds.height) * size.cell_height - seam
+            );
+        }
+        assert!(
+            effects
+                .placements
+                .iter()
+                .any(|placement| { placement.z == 0 && placement.row == i32::from(secondary.y) })
+        );
+
+        let mut rejected = crate::graphics_frame(size);
+        RenderContext::new(
+            &mut content,
+            &mut rejected,
+            &theme,
+            &graphics,
+            backdrop,
+            Some(enabled_faces),
+            64,
+        )
+        .paint(&card, interaction);
+        assert!(rejected.images.is_empty());
+        assert!(rejected.placements.is_empty());
+        assert_eq!(content.rows, plain.rows);
+
+        let mut cells = crate::blank(size);
+        let clipped = Card::new(layout_at(-1), &cells);
+        let second = Card::new(layout_at(3), &cells);
+        let mut clipped_effects = crate::graphics_frame(size);
+        let base = 64;
+        let mut ctx = RenderContext::new(
+            &mut cells,
+            &mut clipped_effects,
+            &theme,
+            &graphics,
+            backdrop,
+            None,
+            base,
+        );
+        ctx.paint(&clipped, Interaction::default());
+        ctx.paint(&second, Interaction::default());
+        assert!(clipped_effects.placements.iter().any(|placement| {
+            placement.row == 0 && placement.offset_y == 0 && placement.z == -2
+        }));
+        let bottom = u32::from(clipped.layout.outer().height) * size.cell_height - 2;
+        let second_base = base + PLACEMENT_IDS;
+        for placement in &clipped_effects.placements {
+            if placement.row < i32::from(second.layout.outer().y) {
+                assert!((base..second_base).contains(&placement.placement_id));
+                assert!(placement.row >= 0);
+                assert!(
+                    placement.row as u32 * size.cell_height + placement.offset_y + placement.height
+                        <= bottom
+                );
+            } else {
+                assert!(
+                    (second_base..second_base + PLACEMENT_IDS).contains(&placement.placement_id)
+                );
+            }
+        }
+        assert!(
+            clipped_effects
+                .placements
+                .iter()
+                .any(|placement| placement.placement_id >= second_base)
+        );
     }
 
     #[test]

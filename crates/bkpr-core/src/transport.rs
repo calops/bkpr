@@ -4,6 +4,7 @@
 
 use crate::registry::{Registry, RegistryBusy, SessionClosing};
 mod administration;
+mod bulk_files;
 mod capacity;
 mod clients;
 mod status;
@@ -50,6 +51,12 @@ impl PendingResponse {
         let mut pending = drain.pending.lock().unwrap();
         *pending += 1;
         Self(drain.clone())
+    }
+    fn track_live(drain: &Arc<ResponseDrain>, live: &dyn Fn() -> bool) -> Result<Self> {
+        let mut pending = drain.pending.lock().unwrap();
+        anyhow::ensure!(live(), SessionClosing("endpoint is shutting down"));
+        *pending += 1;
+        Ok(Self(drain.clone()))
     }
 }
 impl Drop for PendingResponse {
@@ -507,6 +514,7 @@ impl BoundSocket {
         let request_buffers = Arc::new(FrameBuffers::default());
         let decode_work = Arc::new(WorkStages::new(FRAME_WORKERS));
         let response_work = Arc::new(WorkStages::new(FRAME_WORKERS));
+        let bulk_workers = Arc::new(bulk_files::Workers::default());
         let response_buffers = Arc::new(FrameBuffers::new(
             8 * 1024 * 1024,
             FRAME_WORKERS * MAX_RESPONSE,
@@ -630,6 +638,7 @@ impl BoundSocket {
                         let request_buffers = request_buffers.clone();
                         let decode_work = decode_work.clone();
                         let response_work = response_work.clone();
+                        let bulk_workers = bulk_workers.clone();
                         let wake_write = wake_write.clone();
                         let responses = responses.clone();
                         let startup = startup.clone();
@@ -670,8 +679,8 @@ impl BoundSocket {
                     let mut diagnostic = None;
                     let mut response_target = None;
                     let mut service = None;
-                    let result = (|| -> Result<_> {
-                        let (request, _request_buffer) = incoming?;
+                    let result = (|| -> Result<Option<Payload>> {
+                        let (request, request_buffer) = incoming?;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
                         let service = service.as_ref().context("endpoint is shutting down")?;
@@ -687,12 +696,13 @@ impl BoundSocket {
                         };
                         anyhow::ensure!(request.version == PROTOCOL_VERSION, "unsupported protocol version");
                         if let Service::Host(host) = service.as_ref() {
+                            anyhow::ensure!(!bulk_files::is_opener(&request.operation), "file transfers require the session endpoint");
                             dispatched = true;
                             let result = host.request(request.operation, &|| {
                                 !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
                             })?;
                             stop = host.stop_requested();
-                            return Ok(result);
+                            return Ok(Some(result));
                         }
                         let registry = service.registry().expect("session endpoint");
                         stop = matches!(&request.operation, Operation::Shutdown);
@@ -727,6 +737,23 @@ impl BoundSocket {
                         if stop {
                             closing.store(true, Ordering::Release);
                             startup.cancel();
+                        }
+                        if bulk_files::is_opener(&request.operation) {
+                            let live = || !shutdown.load(Ordering::Acquire) && !closing.load(Ordering::Acquire);
+                            let track_receipt = || PendingResponse::track_live(&responses, &live);
+                            // Keep the decoded body charged while waiting on authentication. Only a
+                            // validated request in a claimed transfer slot leaves the native path.
+                            let enter_stream = || {
+                                drop(request_buffer);
+                                drop(pending_response.take());
+                            };
+                            let result = bulk_files::serve(
+                                registry, &stream, request.operation, &bulk_workers, &live, enter_stream, &track_receipt,
+                            );
+                            if pending_response.is_none() && !matches!(result, Ok(None)) {
+                                pending_response = track_receipt().ok();
+                            }
+                            return result;
                         }
                         let result = match request.operation {
                             Operation::ClientRegister { session_id, daemon_id, session_instance_id } => {
@@ -772,7 +799,7 @@ impl BoundSocket {
                                 notification.get("generation")?.as_u64()?,
                             ))
                         });
-                        Ok(result)
+                        Ok(Some(result))
                     })();
                     if pending_response.is_none() && shutdown.load(Ordering::Acquire) {
                         return;
@@ -784,7 +811,9 @@ impl BoundSocket {
                         Err(error) if error.is::<SessionClosing>() => {
                             service.as_ref().and_then(|service| service.registry()).map_or(Ok(()), Registry::request_health).and(Err(error))
                         }
-                        result => result,
+                        Ok(None) => return,
+                        Ok(Some(payload)) => Ok(payload),
+                        Err(error) => Err(error),
                     };
                     let reply = response(result, dispatched);
                     // Encoding is short work; a stalled reader retains only its
@@ -972,7 +1001,7 @@ fn write_buffered_response(
 }
 
 fn write_response(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     bytes: &[u8],
     timeout: Duration,
     target: Option<&str>,

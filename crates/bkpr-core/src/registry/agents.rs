@@ -1049,6 +1049,19 @@ impl Registry {
         self.authorize_agent_guard(launch)?;
         Ok(state)
     }
+    /// Authenticates one callback and returns its verified originating process.
+    pub(super) fn admit_agent_callback(
+        &self,
+        launch: &mut Launch,
+        peer: &Peer,
+    ) -> Result<crate::harness_process::Process> {
+        let chain = crate::harness::validate_callback(peer, launch)?;
+        self.capture_pane(&launch.grant.pane_id)?;
+        self.inner.captures.lock().unwrap().admit(launch)?;
+        drop(self.agent_request_state(launch)?);
+        chain.into_iter().next().context("missing callback process")
+    }
+
     pub(super) fn agent_request(
         &self,
         mut launch: Launch,
@@ -1056,10 +1069,7 @@ impl Registry {
         request: AgentRequest,
         is_connected: &dyn Fn() -> bool,
     ) -> Result<Payload> {
-        crate::harness::validate_callback(peer, &launch)?;
-        self.capture_pane(&launch.grant.pane_id)?;
-        self.inner.captures.lock().unwrap().admit(&mut launch)?;
-        drop(self.agent_request_state(&launch)?);
+        self.admit_agent_callback(&mut launch, peer)?;
         #[cfg(test)]
         self.inner.agents.wait_request_barrier(false);
         let request = match request {
@@ -1278,6 +1288,7 @@ impl Registry {
                     detail,
                 );
                 identity["protocol_version"] = json!(bkpr_protocol::PROTOCOL_VERSION);
+                identity["session_id"] = json!(self.session_info().session_id);
                 identity["binding_revision"] = json!(own.binding_revision);
                 Ok(identity)
             }

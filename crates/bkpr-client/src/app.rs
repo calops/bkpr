@@ -149,6 +149,7 @@ fn button_graphics<'a>(id: &'static str, rect: Rect, frame: &'a Frame, faint: bo
 }
 
 const SIDEBAR_MENU: &str = "ui:sidebar-menu";
+const CHAT_CELLS: &str = "ui:chat";
 
 struct SidebarMenu {
     target: TreeTarget,
@@ -163,6 +164,12 @@ mod chat_controls;
 mod chat_draft;
 #[path = "chat_images.rs"]
 mod chat_images;
+#[path = "composer_drop.rs"]
+mod composer_drop;
+#[path = "composer_files.rs"]
+mod composer_files;
+#[path = "composer_paste.rs"]
+mod composer_paste;
 #[path = "diagnostics.rs"]
 mod diagnostics;
 #[path = "identity_copy.rs"]
@@ -201,6 +208,8 @@ enum Background {
     SessionStop(Result<()>),
     Recovery(Box<recovery_ui::Completion>),
     Chat(Box<Result<chat::Completion>>),
+    ComposerPaste(Vec<composer_files::DraftFile>),
+    ComposerPastePaths(Arc<[(PathBuf, String)]>),
     Role(bkpr_protocol::roles::RoleResponse),
     CiRefresh {
         owner: TreeOwner,
@@ -553,6 +562,8 @@ struct App {
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
+    // Drop the spool sender before the job scope can join its workers.
+    composer_paste: Option<composer_paste::Capture>,
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
     selection_epoch: u64,
@@ -637,6 +648,7 @@ impl App {
             summary,
             &diagnostics::technical(format_args!("{error:#}")),
             diagnostics::Outcome::from_error(error),
+            None,
         )
     }
 
@@ -645,7 +657,14 @@ impl App {
         summary: &str,
         details: &str,
         outcome: diagnostics::Outcome,
+        unknown_summary: Option<&str>,
     ) -> diagnostics::DiagnosticId {
+        let unknown = outcome == diagnostics::Outcome::Unknown;
+        let summary = if unknown {
+            unknown_summary.unwrap_or(summary)
+        } else {
+            summary
+        };
         let mut summary = match self
             .notification_source
             .as_deref()
@@ -654,7 +673,7 @@ impl App {
             Some(source) => format!("{source}: {summary}"),
             None => summary.to_owned(),
         };
-        if outcome == diagnostics::Outcome::Unknown {
+        if unknown && unknown_summary.is_none() {
             summary.push_str(" Its result couldn't be confirmed. Don't repeat it yet.");
         }
         let (id, message) = {
@@ -841,7 +860,14 @@ impl App {
         }
         self.chat.close_editor();
         self.cancel_recovery();
+        let clipboard_paths = matches!(
+            self.state.form.as_ref().map(|form| &form.kind),
+            Some(FormKind::ConfirmClipboardPaths(_))
+        );
         self.state.cancel();
+        if clipboard_paths {
+            self.cancel_composer_path_confirmation();
+        }
         self.restore_theme_preview();
         self.finder = None;
         if let Some(focus) = self.overlays.remove("ui:modal") {
@@ -1304,7 +1330,8 @@ impl App {
                 FormKind::TerminatePane
                 | FormKind::CloseWorkspace
                 | FormKind::CloseWindow
-                | FormKind::StopSession(_) => ModalContext::Confirmation,
+                | FormKind::StopSession(_)
+                | FormKind::ConfirmClipboardPaths(_) => ModalContext::Confirmation,
                 FormKind::ProjectDetails => ModalContext::Details,
                 FormKind::ReopenPane { .. } => ModalContext::Chooser,
             })
@@ -1348,6 +1375,8 @@ impl App {
         if context == Context::Application && self.chat.visible() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
+            } else if let attachment @ Context::ChatAttachment { .. } = self.chat.context() {
+                attachment
             } else if self.chat.slash_completing() {
                 Context::ChatSlash
             } else if self.chat.picker_available(self.options.read_only) {
@@ -1543,6 +1572,9 @@ impl App {
                 ) => (88, 9),
                 Some(FormKind::ReopenPane { .. }) => (100, 12),
                 Some(FormKind::StopSession(_)) => (112, 20),
+                Some(FormKind::ConfirmClipboardPaths(_)) => {
+                    (screen.cols, screen.rows.saturating_sub(4))
+                }
                 _ => (112, screen.rows.saturating_sub(4)),
             }
         };
@@ -1669,17 +1701,42 @@ impl App {
     fn submit_chat(&mut self, kind: chat::JobKind, job: chat::Job) {
         let key = self.chat.track(kind);
         let endpoint = self.socket.clone();
-        if let Err(error) = self.jobs.submit(key.clone(), move || {
-            Ok(Background::Chat(Box::new(job.run(&endpoint))))
-        }) {
-            self.complete_chat(&key, Err(error), false);
+        let upload = matches!(job, chat::Job::Upload(_));
+        let wake = upload.then(|| self.jobs.progress_wake());
+        let run = move || {
+            Ok(Background::Chat(Box::new(job.run(&endpoint, || {
+                if let Some(wake) = &wake {
+                    wake();
+                }
+            }))))
+        };
+        let admitted = if upload {
+            self.jobs.submit_upload(key.clone(), run)
+        } else {
+            self.jobs.submit(key.clone(), run)
+        };
+        if let Err(error) = admitted {
+            self.complete_chat(&key, Err(error));
         }
     }
 
-    fn complete_chat(&mut self, key: &str, result: Result<chat::Completion>, admitted: bool) {
+    fn complete_chat(&mut self, key: &str, result: Result<chat::Completion>) {
         self.chat.redraw();
-        if let Some((summary, error)) = self.chat.complete(key, result, admitted) {
-            self.report_failure(&summary, &error);
+        match self.chat.complete(key, result) {
+            Some(chat::Feedback::Toast(message)) => self.notify(message),
+            Some(chat::Feedback::Failure {
+                summary,
+                error,
+                unknown_summary,
+            }) => {
+                self.report_details(
+                    &summary,
+                    &diagnostics::technical(format_args!("{error:#}")),
+                    diagnostics::Outcome::from_error(&error),
+                    unknown_summary,
+                );
+            }
+            None => {}
         }
     }
 
@@ -1695,6 +1752,7 @@ impl App {
         match effect {
             chat::Effect::None => {}
             chat::Effect::Native => self.chat.close(),
+            chat::Effect::Notify(message) => self.notify(message.into()),
             chat::Effect::Submit(kind, job) => self.submit_chat(kind, job),
         }
     }
@@ -1863,7 +1921,11 @@ impl App {
                     Background::Chat(result) => *result,
                     _ => bail!("chat job returned an unrelated completion"),
                 });
-                self.complete_chat(&completion.key, result, true);
+                self.complete_chat(&completion.key, result);
+                continue;
+            }
+            if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                self.complete_composer_paste(completion);
                 continue;
             }
             if completion.key.starts_with("roles:") {
@@ -1925,6 +1987,9 @@ impl App {
                 }
                 Ok(Background::Recovery(_)) => bail!("recovery receipt escaped its owner"),
                 Ok(Background::Chat(_)) => bail!("chat receipt escaped its owner"),
+                Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {
+                    bail!("clipboard receipt escaped its owner")
+                }
                 Ok(Background::Role(_)) => bail!("role receipt escaped its owner"),
                 Ok(Background::Attached { pane, attached }) => {
                     if self.views.contains_key(&pane) || attached.retirement_requested {
@@ -1995,6 +2060,7 @@ impl App {
             summary,
             &diagnostics::technical(format_args!("{failure}")),
             outcome,
+            None,
         );
         let slot = &mut self
             .input_failures
@@ -3334,8 +3400,10 @@ impl App {
         }
         result
     }
-    fn clipboard(&mut self, out: &mut impl Write) -> Result<()> {
-        self.identity_clipboard(out)?;
+    fn clipboard(&mut self, out: &mut impl Write, composer_wire_active: bool) -> Result<()> {
+        if !composer_wire_active {
+            self.identity_clipboard(out)?;
+        }
         self.answered.retain(|pane, id| {
             self.views
                 .get(pane)
@@ -3406,7 +3474,8 @@ impl App {
             {
                 continue;
             }
-            if self.consent.is_some()
+            if composer_wire_active
+                || self.consent.is_some()
                 || self.paste_offer.is_some()
                 || self.state.form.is_some()
                 || self.chat.editor_open()
@@ -3468,10 +3537,11 @@ impl App {
         if let Some(consent) = self.consent.as_mut() {
             consent.state.enhanced_supported = self.enhanced_supported;
         }
-        if self
-            .consent
-            .as_ref()
-            .is_some_and(|consent| consent.state.allowed && !consent.state.sent)
+        if !composer_wire_active
+            && self
+                .consent
+                .as_ref()
+                .is_some_and(|consent| consent.state.allowed && !consent.state.sent)
         {
             self.begin_consent(out)?;
         }
@@ -3554,6 +3624,16 @@ impl App {
             );
         }
         match form.kind {
+            FormKind::ConfirmClipboardPaths(paths) => {
+                if form.confirmed
+                    && crate::controller::clipboard_paths_visible(
+                        self.modal_geometry(size).1.size(size),
+                        &paths,
+                    )
+                {
+                    self.confirm_composer_paths(paths);
+                }
+            }
             FormKind::StopSession(target) => {
                 anyhow::ensure!(
                     !self.options.read_only,
@@ -4639,10 +4719,14 @@ impl App {
         }
         if self.chat.visible() {
             self.state.suppressed.insert(event.key.clone());
+            if self.composer_paste_key(&event) {
+                return Ok(false);
+            }
             if matches!(self.pointer_capture, Some(PointerCapture::ChatSelection)) {
                 self.chat.clear_history_selection();
             }
             let effect = self.chat.key(&event, self.options.read_only);
+            self.cancel_paste_for_card_input();
             self.chat_effect(effect);
             if self.chat.editor_open() {
                 self.begin_modal();
@@ -4777,7 +4861,7 @@ impl App {
         let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
             && match scene_target {
-                Some("ui:chat" | "ui:chat-picker") => true,
+                Some(CHAT_CELLS | "ui:chat-picker") => true,
                 Some("ui:resize:edges") => self.chat.divider(point).is_some(),
                 _ => false,
             };
@@ -4828,7 +4912,9 @@ impl App {
             !wheel && matches!(event_button, MouseButton::Left | MouseButton::None),
         );
         self.button_pointer = None;
-        self.chat.update_button_pointer(None);
+        if !chat_target {
+            self.chat.update_button_pointer(None);
+        }
         if !chat_target && action == MouseAction::Release && event_button == MouseButton::Left {
             self.chat.cancel_button_press();
         }
@@ -5461,6 +5547,7 @@ impl App {
                     let effect =
                         self.chat
                             .mouse(event, event_button, action, self.options.read_only);
+                    self.cancel_paste_for_card_input();
                     self.chat_effect(effect);
                 }
             }
@@ -5679,7 +5766,7 @@ impl App {
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|n| *n <= 4)
             {
-                let supported = (1..=4).contains(&status);
+                let supported = (1..=3).contains(&status);
                 self.enhanced_supported = Some(supported);
                 if supported {
                     terminal.observe_enhanced_paste(matches!(status, 1 | 3));
@@ -5812,6 +5899,7 @@ impl App {
             Some(input) => input,
             None => InputPump::new(&socket)?,
         };
+        let chat = chat::Chat::new(&socket);
         Ok(Self {
             socket,
             options,
@@ -5828,7 +5916,7 @@ impl App {
             notification_source: None,
             registry,
             state,
-            chat: chat::Chat::default(),
+            chat,
             roles: roles_ui::State::default(),
             views: HashMap::new(),
             pane_feedback: HashMap::new(),
@@ -5849,6 +5937,7 @@ impl App {
             deferred: RefCell::new(VecDeque::new()),
             paste_offer: None,
             paste_target: None,
+            composer_paste: None,
             enhanced_supported: None,
             colors: ColorProbe::default(),
             color_query_pending: false,
@@ -5886,6 +5975,77 @@ impl App {
     }
 }
 
+const INPUT_CHUNK_BYTES: usize = 8192;
+const INPUT_TURN_BYTES: usize = 256 * 1024;
+const INPUT_TURN_TIME: Duration = Duration::from_millis(4);
+
+struct PhysicalInputTurn<'a> {
+    buffer: &'a mut [u8; INPUT_CHUNK_BYTES],
+    bytes_read: usize,
+    deadline: Instant,
+    clipboard_only: bool,
+}
+
+impl<'a> PhysicalInputTurn<'a> {
+    fn new(buffer: &'a mut [u8; INPUT_CHUNK_BYTES], deadline: Instant) -> Self {
+        Self {
+            buffer,
+            bytes_read: 0,
+            deadline,
+            clipboard_only: true,
+        }
+    }
+
+    fn ready(input: &libc::pollfd) -> bool {
+        input.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
+
+    fn limit_to_clipboard(&mut self, parts: &[InputPart]) {
+        self.clipboard_only = parts
+            .iter()
+            .all(|part| matches!(part, InputPart::Reply(reply) if reply.starts_with(b"5522;")));
+    }
+
+    /// Descriptor zero is the sole terminal reader. Recheck readiness without
+    /// waiting before extending a turn; never buffer further device bytes ahead
+    /// of dispatch or a ready lifecycle, resize, or completion descriptor.
+    fn read(&mut self, fds: &mut [libc::pollfd]) -> std::io::Result<Option<&[u8]>> {
+        let len = (INPUT_TURN_BYTES - self.bytes_read).min(self.buffer.len());
+        if len == 0 || !Self::ready(&fds[0]) {
+            return Ok(None);
+        }
+        if self.bytes_read != 0 {
+            if !self.clipboard_only || Instant::now() >= self.deadline {
+                return Ok(None);
+            }
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                return if error.kind() == std::io::ErrorKind::Interrupted {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            if ready != 1 || !Self::ready(&fds[0]) || Instant::now() >= self.deadline {
+                return Ok(None);
+            }
+        }
+        // Use the same descriptor as poll, with no stdio read-ahead outside the budget.
+        let n = unsafe { libc::read(fds[0].fd, self.buffer.as_mut_ptr().cast(), len) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            return match error.kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Ok(None),
+                _ => Err(error),
+            };
+        }
+        let n = n as usize;
+        self.bytes_read += n;
+        Ok(Some(&self.buffer[..n]))
+    }
+}
+
 /// Run the physical terminal until detach, terminal closure or a fatal client error.
 ///
 /// Rejects unsupported clipboard policies before entering terminal mode.
@@ -5894,6 +6054,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         matches!(options.clipboard_policy.as_str(), "ask" | "allow" | "deny"),
         "clipboard must be ask, allow or deny"
     );
+    crate::download_paths::initialize();
+    let mut composer_drop = composer_drop::ComposerDrop::default();
     let terminal = TerminalGuard::enter()?;
     let initial_size = dimensions()?;
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
@@ -5943,6 +6105,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut parser = InputParser::new();
         let mut demux = ReplyDemux::default();
         let mut incoming = VecDeque::new();
+        let mut input_buffer = [0; INPUT_CHUNK_BYTES];
         let mut scoped_panes = Vec::<String>::new();
         let mut resource_namespace = None;
         let mut last_input = Instant::now();
@@ -6023,12 +6186,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut session_notice = pane_feedback::NoticeCard::new(initial_size);
         let mut session_fds = Vec::new();
         let mut fds = Vec::new();
-        loop {
+        'ui: loop {
             // UiSurface may retain identical text/theme inputs. Remove the last
             // transient effect before any ordinary styling/layout update.
             title_animation.restore(&mut chrome_surface.frame);
             let size = dimensions()?;
             sessions.tick(size)?;
+            if let Some(owner) = composer_drop.owner()
+                && owner != sessions.current_owner()
+            {
+                composer_drop.retire(
+                    sessions.composer_drop_app(owner),
+                    terminal.drop_device(),
+                    &mut out,
+                )?;
+            }
             sessions.desktop_notifications(&mut terminal, &mut out)?;
             if sessions.should_exit() {
                 return Ok(());
@@ -6049,6 +6221,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     });
             let (attachment, generation) = sessions.namespace();
             let active_owner = sessions.current_owner();
+            let composer_wire_active = sessions.composer_paste_wire_active();
             let app = sessions.app_mut();
             app.role_activity(terminal.observed_focus(), false);
             app.sync_role_surface()?;
@@ -6107,9 +6280,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.scope_input_result(search)?;
             let tick = app.selection_tick();
             app.scope_input_result(tick)?;
-            app.selection_clipboard(&mut out)?;
+            if !composer_wire_active {
+                app.selection_clipboard(&mut out)?;
+            }
             app.sync_pane_colors()?;
-            let clipboard = app.clipboard(&mut out);
+            let clipboard = app.clipboard(&mut out, composer_wire_active);
             app.scope_input_result(clipboard)?;
             let transfer = app.paste_offer.is_some()
                 || app
@@ -6125,7 +6300,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     || (app.enhanced_supported == Some(true)
                         && !app.options.read_only
                         && app.options.clipboard_policy != "deny"
-                        && !local),
+                        && (!local || app.composer_paste_mode())),
             )?;
             app.validate_resize(size);
             app.flush_resize()?;
@@ -7112,7 +7287,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 resize_feedback_regions = feedback_regions;
                 resize_feedback_style = Some(feedback_style);
             }
-            app.history_clipboard(&mut out)?;
+            if !composer_wire_active {
+                app.history_clipboard(&mut out)?;
+            }
             fds.clear();
             fds.extend([
                 libc::pollfd {
@@ -7127,11 +7304,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 },
                 libc::pollfd {
                     fd: app.input.wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: app.jobs.wake.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -7160,6 +7332,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let timeout = app.selection_timeout(timeout);
             let timeout = app.pane_feedback_timeout(timeout, Instant::now());
+            let timeout = composer_drop.timeout(timeout, Instant::now());
             let timeout = if incoming.is_empty() {
                 app.toast_timeout(timeout.min(session_timeout), Instant::now())
             } else {
@@ -7228,7 +7401,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 if let Some((chat_rect, outer)) = chat_rect.zip(chat_frame) {
                     let surface = Surface {
                         palette: None,
-                        id: "ui:chat",
+                        id: CHAT_CELLS,
                         content: SurfaceContent::Cells,
                         rect: chat_rect,
                         frame: &app.chat.surface().frame,
@@ -7242,19 +7415,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         surfaces.extend(gutters);
                     }
                     surfaces.push(surface);
-                    if let Some((rect, frame)) = app.chat.image_surface() {
-                        surfaces.push(Surface {
-                            palette: None,
-                            id: "ui:chat-images",
-                            content: SurfaceContent::Graphics,
-                            rect,
-                            frame,
-                            selection: &[],
-                            search: &[],
-                            focused: false,
-                            faint: faint_background,
-                        });
-                    }
                 }
                 for (id, outer) in &rects {
                     let rect = app.pane_content(*outer);
@@ -7392,6 +7552,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         content: SurfaceContent::Graphics,
                         rect,
                         frame: &chat_button_effects,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: faint_background,
+                    });
+                }
+                if chat_rect.is_some()
+                    && let Some((rect, frame)) = app.chat.image_surface()
+                {
+                    surfaces.push(Surface {
+                        palette: None,
+                        id: "ui:chat-images",
+                        content: SurfaceContent::Graphics,
+                        rect,
+                        frame,
                         selection: &[],
                         search: &[],
                         focused: false,
@@ -7880,6 +8055,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     &app.colors,
                     &mut terminal,
                     Some(&tree_artwork),
+                    chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
                 if hits.is_none() {
                     hits = Some(scene.hit_map());
@@ -7892,7 +8068,28 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         );
                         app.schedule_chat();
                     }
+                    if composer_drop.present(
+                        app,
+                        active_owner,
+                        hits.as_ref()
+                            .filter(|_| chat_rect.is_some() && tooltip.is_none()),
+                        terminal.drop_device(),
+                        &mut out,
+                        Instant::now(),
+                    )? {
+                        break hits.expect("composer drop changed the draft after rendering");
+                    }
+                    fds.extend(composer_drop.poll());
                 }
+                app.composer_paths_presented(
+                    !consent_open
+                        && app.image_viewer.is_none()
+                        && !app.diagnostic_active()
+                        && matches!(
+                            app.state.form.as_ref().map(|form| &form.kind),
+                            Some(FormKind::ConfirmClipboardPaths(_))
+                        ),
+                );
                 if let Some(presentation) = role_presented {
                     app.roles.present(presentation);
                 } else {
@@ -7927,7 +8124,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 size
             };
             if geometry_changed {
+                composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
+                app.composer_paths_presented(false);
                 app.cancel_button_presses();
                 app.retire_resize();
                 app.chat.clear_history_selection();
@@ -7937,23 +8136,59 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             }
             let resized_rects = (input_size != size).then(|| app.rects(input_size));
             let input_rects = resized_rects.as_deref().unwrap_or(&rects);
-            let available = fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0;
-            let mut bytes = [0u8; 8192];
-            let parts = if available {
-                let n = std::io::stdin().read(&mut bytes)?;
-                if n == 0 {
-                    break;
-                }
-                last_input = Instant::now();
-                demux.feed(&bytes[..n])
-            } else if last_input.elapsed() > Duration::from_millis(50) {
-                vec![InputPart::Keys(demux.flush_escape())]
-            } else {
-                Vec::new()
-            };
-            incoming.extend(decode_input(&mut parser, parts, available));
-            while let Some(event) = incoming.pop_front() {
+            if !PhysicalInputTurn::ready(&fds[0]) {
+                let parts = if last_input.elapsed() > Duration::from_millis(50) {
+                    vec![InputPart::Keys(demux.flush_escape())]
+                } else {
+                    Vec::new()
+                };
+                incoming.extend(decode_input(&mut parser, parts, false));
+            }
+            let mut input_turn = PhysicalInputTurn::new(
+                &mut input_buffer,
+                presentation_deadline.min(Instant::now() + INPUT_TURN_TIME),
+            );
+            loop {
+                let Some(event) = incoming.pop_front() else {
+                    let Some(bytes) = input_turn.read(&mut fds)? else {
+                        break;
+                    };
+                    if bytes.is_empty() {
+                        break 'ui;
+                    }
+                    last_input = Instant::now();
+                    let parts = demux.feed(bytes);
+                    input_turn.limit_to_clipboard(&parts);
+                    incoming.extend(decode_input(&mut parser, parts, true));
+                    continue;
+                };
                 if let ClientEvent::Reply(response) = &event {
+                    if terminal.observe_scaled_text_reply(response, Instant::now()) {
+                        continue;
+                    }
+                    if bkpr_tui_framework::dnd::Device::routed(response) {
+                        let device = terminal.drop_device();
+                        if let Some(event) = device.reply(response) {
+                            if let Some(owner) = composer_drop.owner()
+                                && owner != sessions.current_owner()
+                            {
+                                composer_drop.retire(
+                                    sessions.composer_drop_app(owner),
+                                    device,
+                                    &mut out,
+                                )?;
+                            } else {
+                                composer_drop.event(
+                                    sessions.app_mut(),
+                                    event,
+                                    &hits,
+                                    device,
+                                    &mut out,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(focused) = terminal.observe_focus_reply(response) {
                         sessions.app_mut().role_activity(Some(focused), false);
                     }
@@ -7973,7 +8208,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     continue;
                 }
                 if let ClientEvent::Reply(response) = &event
-                    && sessions.route_device_reply(response)?
+                    && sessions.route_device_reply(response, &mut out)?
                 {
                     continue;
                 }
@@ -7985,6 +8220,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             let key = kitty_key(key)?;
                             if key.action == KeyAction::Press {
                                 app.role_activity(terminal.observed_focus(), true);
+                                if key.key == "Escape" && composer_drop.has_gesture() {
+                                    composer_drop.retire(
+                                        Some(app),
+                                        terminal.drop_device(),
+                                        &mut out,
+                                    )?;
+                                }
                             }
                             if app.dispatch_key(key, &mut out, input_size, input_rects)? {
                                 return Ok(());
@@ -7999,6 +8241,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         let key = key_event(key);
                         if key.action == KeyAction::Press {
                             app.role_activity(terminal.observed_focus(), true);
+                            if key.key == "Escape" && composer_drop.has_gesture() {
+                                composer_drop.retire(
+                                    Some(app),
+                                    terminal.drop_device(),
+                                    &mut out,
+                                )?;
+                            }
                         }
                         if app.dispatch_key(key, &mut out, input_size, input_rects)? {
                             return Ok(());
@@ -8008,8 +8257,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         if !app.resize_capturing() && app.sidebar_menu.is_none() =>
                     {
                         app.role_activity(terminal.observed_focus(), true);
-                        let result = app.paste(text);
-                        app.scope_input_result(result)?;
+                        if let Some(text) = app.defer_composer_text(text) {
+                            let result = app.paste(text);
+                            app.scope_input_result(result)?;
+                        }
                     }
                     event @ (ClientEvent::Legacy(InputEvent::Mouse(_))
                     | ClientEvent::Mouse { .. }) => {
@@ -8063,17 +8314,31 @@ fn finish_chat_write(
     chat: &mut chat::Chat,
     completion: jobs::Completion<Background>,
 ) -> Result<()> {
-    if !chat.is_shutdown_write(&completion.key) {
+    let file_action = chat.is_file_action(&completion.key);
+    if !file_action && !chat.is_shutdown_write(&completion.key) {
         return Ok(());
     }
     let result = completion.result.and_then(|value| match value {
         Background::Chat(result) => *result,
         _ => bail!("chat job returned an unrelated completion"),
     });
-    chat.complete(&completion.key, result, true)
-        .map_or(Ok(()), |(summary, error)| {
-            Err(anyhow::anyhow!("{summary} {error:#}"))
-        })
+    if file_action && !result.as_ref().is_err_and(transport::outcome_unknown) {
+        return Ok(());
+    }
+    match chat.complete(&completion.key, result) {
+        Some(chat::Feedback::Failure {
+            summary,
+            error,
+            unknown_summary,
+        }) => {
+            if transport::outcome_unknown(&error) {
+                Err(error.context(unknown_summary.map_or(summary, std::borrow::Cow::Borrowed)))
+            } else {
+                Err(anyhow::anyhow!("{summary} {error:#}"))
+            }
+        }
+        Some(chat::Feedback::Toast(_)) | None => Ok(()),
+    }
 }
 
 fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
@@ -8085,7 +8350,9 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 }
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
+    app.chat.cancel_file_action();
     app.cancel_recovery();
+    app.cancel_composer_paste(None);
     let endpoint = app.socket.clone();
     let socket = &endpoint;
     let result = Ok(());
@@ -8094,6 +8361,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
         match app.jobs.finish() {
             Ok(completions) => {
                 for completion in completions {
+                    if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                        continue;
+                    }
                     if completion.key.starts_with("chat:") {
                         accumulate_cleanup(
                             &mut finished,
@@ -8178,6 +8448,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
     match app.jobs.finish() {
         Ok(completions) => {
             for completion in completions {
+                if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                    continue;
+                }
                 if completion.key.starts_with("chat:") {
                     accumulate_cleanup(&mut cleanup, finish_chat_write(&mut app.chat, completion));
                     continue;
@@ -8203,6 +8476,7 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         accumulate_cleanup(&mut cleanup, result.context(completion.key));
                     }
                     Ok(Background::Management(_) | Background::Resize(_)) => {}
+                    Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
                         Err(anyhow::anyhow!("chat receipt escaped its owner")),
@@ -8349,6 +8623,103 @@ pub(super) mod tests {
     use super::*;
     use crate::tree;
     use std::{io, path::Path};
+
+    fn input_poll_fd(file: &impl AsRawFd) -> libc::pollfd {
+        libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }
+    }
+
+    #[test]
+    fn physical_clipboard_drain_batches_actual_reads_and_yields_after_cancel_input() {
+        use io::Seek;
+
+        const FRAME_BYTES: usize = 4096;
+        let mut frame =
+            b"\x1b]5522;type=read:id=own:status=DATA:mime=YXBwbGljYXRpb24vb2N0ZXQtc3RyZWFt;"
+                .to_vec();
+        frame.resize(FRAME_BYTES - 2, b'A');
+        frame.extend_from_slice(b"\x1b\\");
+        let mut data = frame.repeat(INPUT_TURN_BYTES / FRAME_BYTES + 1);
+        data.extend_from_slice(b"\x1b[27u");
+        data.extend_from_slice(&frame.repeat(4));
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&data).unwrap();
+        file.rewind().unwrap();
+        let mut fds = [input_poll_fd(&file)];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut demux = ReplyDemux::default();
+        let mut parser = InputParser::new();
+        let mut buffer = [0; INPUT_CHUNK_BYTES];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let (mut reads, mut bytes_read, mut replies) = (0, 0, 0);
+        while let Some(bytes) = turn.read(&mut fds).unwrap() {
+            reads += 1;
+            bytes_read += bytes.len();
+            let parts = demux.feed(bytes);
+            turn.limit_to_clipboard(&parts);
+            for event in decode_input(&mut parser, parts, true) {
+                assert!(matches!(
+                    event,
+                    ClientEvent::Reply(reply) if reply.as_slice() == &frame[2..FRAME_BYTES - 2]
+                ));
+                replies += 1;
+            }
+        }
+        assert!(reads > 1, "the turn processed only one physical read");
+        assert_eq!(bytes_read, INPUT_TURN_BYTES);
+        assert_eq!(replies * FRAME_BYTES, bytes_read);
+
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        turn.limit_to_clipboard(&parts);
+        let events = decode_input(&mut parser, parts, true);
+        assert!(matches!(
+            events.as_slice(),
+            [ClientEvent::Reply(reply), ClientEvent::Reply(key)]
+                if reply.as_slice() == &frame[2..FRAME_BYTES - 2] && key == b"key;27"
+        ));
+        assert!(turn.read(&mut fds).unwrap().is_none());
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        assert!(matches!(
+            decode_input(&mut parser, parts, true).first(),
+            Some(ClientEvent::Reply(reply)) if reply.as_slice() == &frame[2..FRAME_BYTES - 2]
+        ));
+    }
+
+    #[test]
+    fn physical_clipboard_drain_yields_to_expired_deadlines_and_new_wakes() {
+        use io::Seek;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![b'a'; INPUT_CHUNK_BYTES * 3]).unwrap();
+        file.rewind().unwrap();
+        let (wake, mut notify) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut fds = [input_poll_fd(&file), input_poll_fd(&wake)];
+        let mut buffer = [0; INPUT_CHUNK_BYTES];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) }, 1);
+        let mut expired = PhysicalInputTurn::new(&mut buffer, Instant::now());
+        assert!(!expired.read(&mut fds).unwrap().unwrap().is_empty());
+        assert!(expired.read(&mut fds).unwrap().is_none());
+
+        let mut turn =
+            PhysicalInputTurn::new(&mut buffer, Instant::now() + Duration::from_secs(30));
+        assert!(!turn.read(&mut fds).unwrap().unwrap().is_empty());
+        notify.write_all(b"1").unwrap();
+        assert!(turn.read(&mut fds).unwrap().is_none());
+        assert_ne!(fds[1].revents & libc::POLLIN, 0);
+        assert_eq!(
+            file.stream_position().unwrap(),
+            (INPUT_CHUNK_BYTES * 2) as u64
+        );
+    }
+
     #[test]
     fn rich_material_clears_frame_labels_without_touching_application_cells() {
         let size = Size {
@@ -8441,6 +8812,7 @@ pub(super) mod tests {
                 deferred: RefCell::new(VecDeque::new()),
                 paste_offer: None,
                 paste_target: None,
+                composer_paste: None,
                 enhanced_supported: None,
                 colors: ColorProbe::default(),
                 color_query_pending: false,
@@ -10206,7 +10578,7 @@ pub(super) mod tests {
             Ok(())
         }
     }
-    fn paint_test_toasts(app: &mut App, size: Size) {
+    pub(super) fn paint_test_toasts(app: &mut App, size: Size) {
         app.toasts.lock().unwrap().paint(
             size,
             toast::ToastLayout {
@@ -11454,7 +11826,7 @@ pub(super) mod tests {
         assert_eq!(consent.pane, "focused-pane");
         assert_eq!(consent.view, "focused-view");
         let mut host = Vec::new();
-        app.clipboard(&mut host).unwrap();
+        app.clipboard(&mut host, false).unwrap();
         assert!(std::str::from_utf8(&host).unwrap().contains(":pw=cHc=;"));
         assert!(capture.try_recv().is_err());
     }

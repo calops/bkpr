@@ -16,9 +16,12 @@ use termwiz::input::{InputEvent, InputParser, KeyCode, Modifiers};
 mod background;
 #[path = "render_geometry.rs"]
 mod geometry;
+#[path = "scaled_text.rs"]
+mod scaled_text;
 #[path = "render_style.rs"]
 mod style;
 pub use background::TerminalBackground;
+pub(crate) use geometry::{MAX_IMAGES, MAX_PLACEMENTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ColorState {
@@ -38,6 +41,9 @@ struct TextState {
     chrome: String,
     cursor: Option<Cursor>,
     physical_cursor_color: Option<Option<[u8; 3]>>,
+    scaled: Vec<ScaledGlyph>,
+    scaled_damage: ScaledDamage,
+    scaled_uncertain: bool,
 }
 
 const MAX_CACHED_PROJECTIONS: usize = 512;
@@ -181,8 +187,26 @@ pub struct TerminalGuard {
     notification_probe: crate::notification::Probe,
     notifications: VecDeque<OwnedNotification>,
     observed_focus: Option<bool>,
+    drop_device: crate::dnd::Device,
+    scaled_text: scaled_text::Probe,
 }
 impl TerminalGuard {
+    /// Whether this physical terminal demonstrated OSC 66 text scaling.
+    pub fn supports_scaled_text(&self) -> bool {
+        self.scaled_text.supported()
+    }
+
+    /// Consume private cursor-position replies framed by [`ReplyDemux`].
+    /// Only the current startup probe can establish scaling support.
+    pub fn observe_scaled_text_reply(&mut self, packet: &[u8], now: Instant) -> bool {
+        self.scaled_text.consume(packet, now)
+    }
+
+    /// Access the physical terminal's OSC 72 state through the existing writer.
+    pub fn drop_device(&mut self) -> &mut crate::dnd::Device {
+        &mut self.drop_device
+    }
+
     /// Retain bounded worker-verified PNG transports for exact source allocations.
     /// Expired sources are purged; registration performs no codec or disk work.
     pub fn register_prepared_transports<'a>(
@@ -380,6 +404,7 @@ impl TerminalGuard {
         // OSC restoration must precede alternate-screen reset, including when
         // unwinding after a partial write or render error.
         let _ = self.background.restore(out);
+        let _ = self.drop_device.unregister(out);
         while let Some(owned) = self.notifications.pop_front() {
             if let Some(capabilities) = self.notification_capabilities()
                 && capabilities.close
@@ -575,6 +600,7 @@ fn transmit_image_payload(
 struct PhysicalTarget<'a> {
     graphics: &'a mut GraphicsState,
     background: Option<[u8; 3]>,
+    scaled: &'a [ScaledGlyph],
 }
 
 #[cfg(test)]
@@ -596,6 +622,7 @@ fn draw(
         PhysicalTarget {
             graphics,
             background: None,
+            scaled: &[],
         },
         prepared,
     )
@@ -646,6 +673,68 @@ fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u
     (start < end).then_some((start, end))
 }
 
+type DamageSpan = (u16, u16);
+
+#[derive(Default)]
+struct ScaledDamage {
+    rows: Vec<(bool, Option<DamageSpan>)>,
+    retired: Vec<ScaledGlyph>,
+    spans: Vec<DamageSpan>,
+}
+
+impl ScaledDamage {
+    fn needs_paint(&self, glyph: ScaledGlyph, other: &[ScaledGlyph]) -> bool {
+        let (left, right) = glyph.columns();
+        glyph.rows().any(|y| {
+            self.rows
+                .get(usize::from(y))
+                .and_then(|&(_, span)| span)
+                .is_some_and(|(start, end)| left < end && right > start)
+        }) || other
+            .binary_search_by_key(&glyph.position(), |other| other.position())
+            .map(|index| other[index])
+            != Ok(glyph)
+    }
+
+    fn spans(
+        &mut self,
+        y: u16,
+        mut normal: Option<DamageSpan>,
+    ) -> impl Iterator<Item = DamageSpan> + '_ {
+        self.spans.clear();
+        if !self.retired.is_empty() {
+            let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
+            let start = self.retired.partition_point(|glyph| glyph.y < first);
+            self.spans.extend(
+                self.retired[start..]
+                    .iter()
+                    .copied()
+                    .take_while(|glyph| glyph.y <= y)
+                    .filter(|glyph| glyph.rows().contains(&y))
+                    .map(ScaledGlyph::columns),
+            );
+        }
+        if !self.spans.is_empty() {
+            // A wide glyph newly crossing a retired edge is already part of
+            // normal damage: the previous complete fallback had no such glyph.
+            self.spans.extend(normal.take());
+            self.spans.sort_unstable();
+        }
+        let mut spans = self.spans.iter().copied().peekable();
+        normal.into_iter().chain(std::iter::from_fn(move || {
+            let (left, mut right) = spans.next()?;
+            while let Some(&(start, end)) = spans.peek() {
+                if start > right {
+                    break;
+                }
+                right = right.max(end);
+                spans.next();
+            }
+            Some((left, right))
+        }))
+    }
+}
+
 fn draw_prepared(
     out: &mut impl Write,
     frame: &Frame,
@@ -658,6 +747,7 @@ fn draw_prepared(
     let PhysicalTarget {
         graphics,
         background: physical_background,
+        scaled,
     } = target;
     graphics.purge_expired_transports();
     // Scene strings are never interpreted as terminal programs. Only renderer-owned
@@ -689,11 +779,16 @@ fn draw_prepared(
         truecolor: host.truecolor,
         physical_background,
     };
-    let full = graphics.text.viewport != Some(viewport)
+    let resized = graphics.text.viewport != Some(viewport);
+    let clear_uncertain =
+        graphics.text.scaled_uncertain || (resized && !graphics.text.scaled.is_empty());
+    let full = resized
+        || clear_uncertain
         || graphics.text.colors != Some(colors)
         || graphics.text.palette != frame.palette;
     let text_changed =
         full || (0..viewport.rows as usize).any(|y| frame.rows.get(y) != graphics.text.rows.get(y));
+    let scaled_changed = graphics.text.scaled.as_slice() != scaled;
     let chrome_changed = full || graphics.text.chrome != chrome;
     let placements_changed = graphics.projections != prepared.placements;
     let resources_changed = graphics
@@ -713,6 +808,7 @@ fn draw_prepared(
             .iter()
             .any(|key| !graphics.derived_ids.contains_key(key));
     if !text_changed
+        && !scaled_changed
         && !chrome_changed
         && !placements_changed
         && !resources_changed
@@ -720,6 +816,9 @@ fn draw_prepared(
     {
         out.flush()?;
         return Ok(());
+    }
+    if !graphics.text.scaled.is_empty() || !scaled.is_empty() {
+        graphics.text.scaled_uncertain = true;
     }
     // Placement/source retirement belongs to the same physical update as its
     // replacement. Deleting before this boundary exposes an empty-image frame
@@ -747,27 +846,73 @@ fn draw_prepared(
             resource.placed = false;
         }
     }
+    let retained = &graphics.text.scaled;
+    let scale_damage = &mut graphics.text.scaled_damage;
+    scale_damage.rows.clear();
+    scale_damage.retired.clear();
+    if !full && text_changed && (!retained.is_empty() || !scaled.is_empty()) {
+        scale_damage
+            .rows
+            .extend((0..usize::from(viewport.rows)).map(|y| {
+                let row = frame.rows.get(y);
+                let old = graphics.text.rows.get(y);
+                let changed = row != old;
+                (
+                    changed,
+                    changed
+                        .then(|| row_damage(row, old, viewport.cols))
+                        .flatten(),
+                )
+            }));
+    }
+    if clear_uncertain {
+        // A resize can reflow the old anchors. Erase the current grid before
+        // restoring any row. Unlike ED, ECH does not erase Kitty images.
+        for y in 1..=viewport.rows {
+            write!(out, "\x1b[{y};1H\x1b[{}X", viewport.cols)?;
+        }
+    } else {
+        for &glyph in retained {
+            if full || scale_damage.needs_paint(glyph, scaled) {
+                // Lower-row text would skip a live multicell. Retire from the
+                // top left before painting any of the restored underlay.
+                write!(out, "\x1b[{};{}H\x1b[X", glyph.y + 1, glyph.x + 1)?;
+                if !full {
+                    scale_damage.retired.push(glyph);
+                }
+            }
+        }
+    }
     let visible_rows = frame.rows.len().min(viewport.rows as usize);
     let mut previous_style: Option<&Style> = None;
     for y in 0..viewport.rows as usize {
         let row = frame.rows.get(y);
-        if !full && row == graphics.text.rows.get(y) {
+        let old = graphics.text.rows.get(y);
+        let cached = scale_damage.rows.get(y).copied();
+        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| changed);
+        if !full && !row_changed && scale_damage.retired.is_empty() {
             continue;
         }
         let damage = if full {
             Some((0, viewport.cols))
+        } else if let Some((_, span)) = cached {
+            span
+        } else if row_changed {
+            row_damage(row, old, viewport.cols)
         } else {
-            row_damage(row, graphics.text.rows.get(y), viewport.cols)
+            None
         };
-        if let Some((start, end)) = damage {
+        let mut glyphs = row_glyphs(row, viewport.cols).peekable();
+        for (start, end) in scale_damage.spans(y as u16, damage) {
             write!(out, "\x1b[{};{}H", y + 1, start + 1)?;
             let mut x = start;
-            for (left, right, cell) in row_glyphs(row, viewport.cols) {
-                if left < start {
-                    continue;
-                }
+            while let Some(&(left, right, cell)) = glyphs.peek() {
                 if left >= end {
                     break;
+                }
+                glyphs.next();
+                if left < start {
+                    continue;
                 }
                 let s = &cell.style;
                 if previous_style != Some(s) {
@@ -801,12 +946,30 @@ fn draw_prepared(
                 previous_style = None;
             }
         }
-        if let Some(row) = row {
+        if row_changed && let Some(row) = row {
             if let Some(previous) = graphics.text.rows.get_mut(y) {
                 previous.clone_from(row);
             } else {
                 graphics.text.rows.push(row.clone());
             }
+        }
+    }
+    for &glyph in scaled {
+        if full || scale_damage.needs_paint(glyph, retained) {
+            let s = &frame.rows[usize::from(glyph.y)].cells[usize::from(glyph.x)].style;
+            if previous_style != Some(s) {
+                style::transition(out, previous_style, s, frame, host, physical_background)?;
+                previous_style = Some(s);
+            }
+            write!(
+                out,
+                "\x1b[{};{}H\x1b]66;s={}:w={};{}\x1b\\",
+                glyph.y + 1,
+                glyph.x + 1,
+                glyph.scale,
+                glyph.width,
+                glyph.glyph,
+            )?;
         }
     }
     for (key, image) in &prepared.images {
@@ -942,6 +1105,11 @@ fn draw_prepared(
     graphics.text.cursor = Some(frame.cursor.clone());
     write!(out, "\x1b[?2026l")?;
     out.flush()?;
+    graphics.text.scaled_uncertain = false;
+    if scaled_changed {
+        graphics.text.scaled.clear();
+        graphics.text.scaled.extend_from_slice(scaled);
+    }
     Ok(())
 }
 
@@ -1194,6 +1362,22 @@ impl ReplyDemux {
                             cursor += end + 3;
                             continue;
                         }
+                        // Private CPR is a device report even if the probe
+                        // has timed out. Ordinary CSI ... R can be F3.
+                        if tail[end] == b'R'
+                            && let Some(params) = tail[..end].strip_prefix(b"?")
+                            && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                        {
+                            if params.len() <= 17 {
+                                let prefix = scaled_text::REPLY_PREFIX;
+                                let mut reply = Vec::with_capacity(prefix.len() + params.len());
+                                reply.extend_from_slice(prefix);
+                                reply.extend_from_slice(params);
+                                emit_reply(&mut parts, &mut keys, reply);
+                            }
+                            cursor += end + 3;
+                            continue;
+                        }
                         // Theme notifications are private DSR reports: the '?'
                         // is part of the wire grammar, not an optional marker.
                         if tail[end] == b'n' && tail.starts_with(b"?997;") {
@@ -1223,6 +1407,15 @@ impl ReplyDemux {
                             let mut reply = b"clipboard-cap;".to_vec();
                             reply.extend_from_slice(&tail[..end]);
                             emit_reply(&mut parts, &mut keys, reply);
+                            cursor += end + 3;
+                            continue;
+                        }
+                        if tail[end] == b'c'
+                            && let Some(attributes) = tail[..end].strip_prefix(b"?")
+                            && attributes.first().is_some_and(u8::is_ascii_digit)
+                            && attributes.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                        {
+                            emit_reply(&mut parts, &mut keys, crate::dnd::DA_PREFIX.to_vec());
                             cursor += end + 3;
                             continue;
                         }
@@ -1259,6 +1452,7 @@ impl ReplyDemux {
                 }
                 if matches!(self.buffer[cursor + 1], b']' | b'P' | b'_' | b'^') {
                     let start = cursor;
+                    let drop = self.buffer[start + 1..].starts_with(b"]72;");
                     let mut end = None;
                     let mut i = cursor + 2;
                     while i < self.buffer.len() {
@@ -1274,6 +1468,20 @@ impl ReplyDemux {
                     }
                     if let Some((payload_end, next)) = end {
                         let payload = &self.buffer[start + 2..payload_end];
+                        if self.buffer[start + 1] != b']' && payload.starts_with(b"5522;") {
+                            // Clipboard authority cannot be acquired through another
+                            // control string, nor may its contents become keys.
+                            cursor = next;
+                            continue;
+                        }
+                        if drop
+                            && (next != payload_end + 2
+                                || payload.len() > crate::dnd::MAX_FRAME
+                                || payload.get(3) == Some(&0))
+                        {
+                            cursor = next;
+                            continue;
+                        }
                         let prefix: &[u8] = if self.buffer[start + 1] == b'_'
                             && next == payload_end + 2
                             && payload.starts_with(b"G")
@@ -1281,9 +1489,13 @@ impl ReplyDemux {
                             b"graphics;"
                         } else if self.buffer[start + 1] == b']' && payload.starts_with(b"99;") {
                             crate::notification::REPLY_PREFIX
+                        } else if drop {
+                            crate::dnd::REPLY_PREFIX
                         } else if payload.starts_with(b"graphics;")
                             || payload.starts_with(crate::notification::REPLY_PREFIX)
+                            || crate::dnd::Device::routed(payload)
                             || payload.starts_with(b"focus;")
+                            || payload.starts_with(scaled_text::REPLY_PREFIX)
                         {
                             // Internal route tags cannot be forged by a literal
                             // OSC/DCS payload carrying their spelling.
@@ -1298,9 +1510,19 @@ impl ReplyDemux {
                         cursor = next;
                         continue;
                     }
-                    if self.buffer.len() - start > 2 * 1024 * 1024 {
+                    let limit = if drop {
+                        crate::dnd::MAX_FRAME + 3
+                    } else {
+                        2 * 1024 * 1024
+                    };
+                    if self.buffer.len() - start > limit {
                         let trailing_escape = self.buffer.last() == Some(&0x1b);
-                        self.buffer.truncate(start + 2);
+                        self.buffer.truncate(start + if drop { 5 } else { 2 });
+                        if drop {
+                            // Retain an invalid OSC 72 header until its delimiter so
+                            // a truncated tail cannot be redispatched as another reply.
+                            self.buffer.push(0);
+                        }
                         if trailing_escape {
                             self.buffer.push(0x1b);
                         }
@@ -1376,40 +1598,141 @@ pub struct PasteOffer {
     pub started: Instant,
 }
 
-/// Routing identity only; payload validation and transfer state remain in
-/// `clipboard_packet` / `paste_offer_packet`. Borrowing avoids copying MIME data.
+/// Routing identity only; borrowing avoids copying MIME payloads.
 pub enum ClipboardReplyOrigin<'a> {
     /// Explicit transfer request ID.
     Request(&'a str),
-    /// Paste-offer password for a read without an explicit request ID.
-    Offer(&'a str),
+    /// A token-bound unsolicited offer. Only its opening OK may acquire an owner.
+    Offer {
+        /// Exact encoded paste-offer token.
+        password: &'a str,
+        /// Whether this packet opens an offer.
+        start: bool,
+    },
 }
 
-/// Read routing correlation only; does not validate payloads, grant consent or complete transfers.
-pub fn clipboard_reply_origin(packet: &[u8]) -> Option<ClipboardReplyOrigin<'_>> {
-    let packet = packet.strip_prefix(b"5522;")?;
-    let metadata = std::str::from_utf8(packet.split(|byte| *byte == b';').next()?).ok()?;
-    let mut id = None;
-    let mut password = None;
-    let mut read = false;
+#[derive(Default)]
+struct ClipboardFields<'a> {
+    kind: &'a str,
+    id: &'a str,
+    password: &'a str,
+    status: &'a str,
+    location: &'a str,
+    mime: &'a str,
+    payload: &'a [u8],
+}
+
+fn clipboard_fields(packet: &[u8]) -> Result<Option<ClipboardFields<'_>>> {
+    let Some(packet) = packet.strip_prefix(b"5522;") else {
+        return Ok(None);
+    };
+    let mut parts = packet.splitn(2, |b| *b == b';');
+    let metadata = std::str::from_utf8(parts.next().unwrap_or_default())?;
+    let mut fields = ClipboardFields::default();
     for (key, value) in metadata
         .split(':')
         .filter_map(|field| field.split_once('='))
     {
         match key {
-            "id" if !value.is_empty() => id = Some(value),
-            "pw" => password = Some(value),
-            "type" => read = value == "read",
+            "type" => fields.kind = value,
+            "id" => fields.id = value,
+            "pw" => fields.password = value,
+            "status" => fields.status = value,
+            "loc" => fields.location = value,
+            "mime" => fields.mime = value,
             _ => {}
         }
     }
-    if let Some(id) = id {
-        Some(ClipboardReplyOrigin::Request(id))
-    } else if read {
-        password.map(ClipboardReplyOrigin::Offer)
+    fields.payload = parts.next().unwrap_or_default();
+    Ok(Some(fields))
+}
+
+/// Read routing correlation only; does not validate payloads, grant consent or complete transfers.
+pub fn clipboard_reply_origin(packet: &[u8]) -> Option<ClipboardReplyOrigin<'_>> {
+    let fields = clipboard_fields(packet).ok()??;
+    if !fields.id.is_empty() {
+        Some(ClipboardReplyOrigin::Request(fields.id))
+    } else if fields.kind == "read" && !fields.password.is_empty() {
+        Some(ClipboardReplyOrigin::Offer {
+            password: fields.password,
+            start: fields.status == "OK",
+        })
     } else {
         None
     }
+}
+
+/// A correlated single-representation clipboard read response.
+pub enum ClipboardReadReply<'a> {
+    /// The terminal accepted the read.
+    Started,
+    /// A bounded encoded data packet.
+    Data(ClipboardReadData<'a>),
+    /// The terminal completed the read.
+    Done,
+    /// The terminal refused the read or reported an unknown status.
+    Rejected,
+}
+
+/// Borrowed MIME and data from one enhanced clipboard DATA packet.
+pub struct ClipboardReadData<'a> {
+    mime: &'a str,
+    payload: &'a [u8],
+}
+
+impl ClipboardReadData<'_> {
+    /// Decode the chunk into `bytes` if its MIME is `expected` and `limit`
+    /// permits the resulting total. The output is unmodified on rejection.
+    pub fn append(self, expected: &str, bytes: &mut Vec<u8>, limit: usize) -> Result<()> {
+        let mut mime = [0; 258];
+        let len = BASE64.decode_slice(self.mime, &mut mime)?;
+        anyhow::ensure!(
+            &mime[..len] == expected.as_bytes(),
+            "unexpected clipboard MIME"
+        );
+        const CHUNK_BYTES: usize = 4096;
+        let start = bytes.len();
+        let encoded_len = self.payload.len();
+        anyhow::ensure!(
+            encoded_len.is_multiple_of(4),
+            "invalid clipboard Base64 length"
+        );
+        let padding =
+            usize::from(self.payload.ends_with(b"=")) + usize::from(self.payload.ends_with(b"=="));
+        let len = encoded_len / 4 * 3 - padding;
+        anyhow::ensure!(
+            len <= CHUNK_BYTES && len <= limit.saturating_sub(start),
+            "clipboard data size limit"
+        );
+        if let Err(error) = BASE64.decode_vec(self.payload, bytes) {
+            bytes.truncate(start);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+/// Frame an explicit read reply for `id`; unrelated packets produce `None`.
+/// DATA encoding is checked by [`ClipboardReadData::append`], not by routing.
+pub fn clipboard_read_reply<'a>(
+    packet: &'a [u8],
+    id: &str,
+) -> Result<Option<ClipboardReadReply<'a>>> {
+    let Some(fields) = clipboard_fields(packet)? else {
+        return Ok(None);
+    };
+    if id.is_empty() || fields.id != id || fields.kind != "read" {
+        return Ok(None);
+    }
+    Ok(Some(match fields.status {
+        "OK" => ClipboardReadReply::Started,
+        "DATA" => ClipboardReadReply::Data(ClipboardReadData {
+            mime: fields.mime,
+            payload: fields.payload,
+        }),
+        "DONE" => ClipboardReadReply::Done,
+        _ => ClipboardReadReply::Rejected,
+    }))
 }
 
 /// Advance a correlated enhanced paste offer and return a pending consent on completion.
@@ -1418,47 +1741,38 @@ pub fn paste_offer_packet(
     offer: &mut Option<PasteOffer>,
     packet: &[u8],
 ) -> Result<Option<Consent>> {
-    let Some(packet) = packet.strip_prefix(b"5522;") else {
+    let Some(fields) = clipboard_fields(packet)? else {
         return Ok(None);
     };
-    let mut parts = packet.splitn(2, |b| *b == b';');
-    let meta = std::str::from_utf8(parts.next().unwrap_or_default())?;
-    let fields = meta
-        .split(':')
-        .filter_map(|field| field.split_once('='))
-        .collect::<HashMap<_, _>>();
-    if fields.get("type").copied() != Some("read")
-        || fields.get("id").is_some_and(|id| !id.is_empty())
-    {
+    if fields.kind != "read" || !fields.id.is_empty() || fields.password.is_empty() {
         return Ok(None);
     }
-    let Some(password) = fields.get("pw").copied() else {
-        return Ok(None);
-    };
-    if BASE64.decode(password)?.len() > 128 {
-        bail!("paste password size limit");
-    }
-    match fields.get("status").copied().unwrap_or("") {
+    let password = fields.password;
+    match fields.status {
         "OK" => {
             if offer.is_some() {
                 bail!("overlapping enhanced paste offer");
             }
+            anyhow::ensure!(
+                password.len() <= 172 && BASE64.decode(password)?.len() <= 128,
+                "paste password size limit"
+            );
             *offer = Some(PasteOffer {
                 password: password.into(),
                 mimes: Vec::new(),
-                primary: fields.get("loc").copied() == Some("primary"),
+                primary: fields.location == "primary",
                 started: Instant::now(),
             });
         }
         "DATA" => {
-            if let Some(offer) = offer.as_mut().filter(|o| o.password == password)
-                && fields.get("mime").copied() == Some("Lg==")
-            {
-                let data = BASE64.decode(parts.next().unwrap_or_default())?;
-                if data.len() > 4096 {
-                    bail!("paste targets size limit");
+            if let Some(offer) = offer.as_mut().filter(|o| o.password == password) {
+                let mut data = Vec::new();
+                ClipboardReadData {
+                    mime: fields.mime,
+                    payload: fields.payload,
                 }
-                for mime in std::str::from_utf8(&data)?.split_whitespace() {
+                .append(".", &mut data, 4096)?;
+                for mime in std::str::from_utf8(&data)?.split_ascii_whitespace() {
                     if mime.len() > 256
                         || offer.mimes.len() >= 16
                         || offer.mimes.iter().map(String::len).sum::<usize>() + mime.len() > 4096
@@ -1486,7 +1800,7 @@ pub fn paste_offer_packet(
                     } else {
                         ClipboardLocation::Standard
                     },
-                    name: "bkpr".into(),
+                    name: "Paste event".into(),
                     granted: false,
                     can_remember: false,
                     paste_offer_id: None,
@@ -1575,10 +1889,12 @@ pub fn begin_clipboard(
                     ..ClipboardResponse::denied()
                 }));
             }
-            let mut requested = mimes.clone();
-            if *list {
-                requested.push(".".into());
-            }
+            let requested = match (mimes.as_slice(), *list) {
+                ([], true) => Cow::Borrowed("."),
+                ([mime], false) => Cow::Borrowed(mime.as_str()),
+                (_, true) => Cow::Owned(format!("{} .", mimes.join(" "))),
+                (_, false) => Cow::Owned(mimes.join(" ")),
+            };
             write!(
                 out,
                 "\x1b]5522;type=read:id={}{}:name={}{};{}\x1b\\",
@@ -1594,7 +1910,7 @@ pub fn begin_clipboard(
                     .as_ref()
                     .map(|pw| format!(":pw={pw}"))
                     .unwrap_or_default(),
-                BASE64.encode(requested.join(" "))
+                BASE64.encode(requested.as_bytes())
             )?;
             out.flush()?;
             Ok(None)
@@ -1604,35 +1920,22 @@ pub fn begin_clipboard(
 /// Accumulate a matching enhanced clipboard response; unrelated packets leave state unchanged.
 /// Rejects invalid UTF-8/base64 and excessive response data or MIME counts.
 pub fn clipboard_packet(consent: &mut Consent, packet: &[u8]) -> Result<Option<ClipboardResponse>> {
-    let Some(packet) = packet.strip_prefix(b"5522;") else {
+    let Some(fields) = clipboard_fields(packet)? else {
         return Ok(None);
     };
-    let mut parts = packet.splitn(2, |b| *b == b';');
-    let metadata = std::str::from_utf8(parts.next().unwrap_or_default())?;
-    let fields = metadata
-        .split(':')
-        .filter_map(|field| field.split_once('='))
-        .collect::<HashMap<_, _>>();
-    if fields.get("type").copied()
-        != Some(
-            if matches!(&consent.request.operation, ClipboardOperation::Read { .. }) {
-                "read"
-            } else {
-                "write"
-            },
-        )
-    {
+    let kind = if matches!(&consent.request.operation, ClipboardOperation::Read { .. }) {
+        "read"
+    } else {
+        "write"
+    };
+    if fields.kind != kind || fields.id.is_empty() || fields.id != consent.id {
         return Ok(None);
     }
-    if fields.get("id").copied() != Some(consent.id.as_str()) {
-        return Ok(None);
-    }
-    match fields.get("status").copied().unwrap_or("") {
+    match fields.status {
         "OK" => Ok(None),
         "DATA" => {
-            let mime =
-                String::from_utf8(BASE64.decode(fields.get("mime").copied().unwrap_or(""))?)?;
-            let data = BASE64.decode(parts.next().unwrap_or_default())?;
+            let mime = String::from_utf8(BASE64.decode(fields.mime)?)?;
+            let data = BASE64.decode(fields.payload)?;
             if mime.len() > 256
                 || data.len() > 4096
                 || consent.contents.iter().map(|c| c.data.len()).sum::<usize>()
@@ -2212,6 +2515,58 @@ mod tests {
         assert_eq!(split(p.feed(b"\x1b_Gi=1;OK\x1b\\")).0, b"");
     }
     #[test]
+    fn enhanced_clipboard_requires_osc_without_swallowing_keyboard_or_paste() {
+        let payload = b"5522;type=read:id=own:status=DATA:mime=dGV4dC9wbGFpbg==;eA==";
+        for introducer in [b']', b'P', b'_', b'^'] {
+            for terminator in [b"\x1b\\".as_slice(), b"\x07"] {
+                let mut wire = vec![b'a', 0x1b, introducer];
+                wire.extend_from_slice(payload);
+                wire.extend_from_slice(terminator);
+                wire.extend_from_slice(b"b5522;");
+                for boundary in 0..=wire.len() {
+                    let mut demux = ReplyDemux::default();
+                    let mut parser = InputParser::new();
+                    let mut keys = String::new();
+                    let mut replies = Vec::new();
+                    for chunk in [&wire[..boundary], &wire[boundary..]] {
+                        for event in decode_input(&mut parser, demux.feed(chunk), true) {
+                            match event {
+                                ClientEvent::Reply(reply) => replies.push(reply),
+                                ClientEvent::Legacy(InputEvent::Key(key)) => {
+                                    let KeyCode::Char(ch) = key.key else {
+                                        panic!("control string leaked a key: {key:?}");
+                                    };
+                                    keys.push(ch);
+                                }
+                                _ => panic!("unexpected physical input event"),
+                            }
+                        }
+                    }
+                    assert_eq!(keys, "ab5522;");
+                    if introducer == b']' {
+                        assert_eq!(replies, [payload.to_vec()]);
+                    } else {
+                        assert!(replies.is_empty());
+                    }
+                }
+            }
+        }
+
+        let mut wire = b"\x1b[200~\x1b]".to_vec();
+        wire.extend_from_slice(payload);
+        wire.extend_from_slice(b"\x1b\\\x1b[201~");
+        let events = decode_input(
+            &mut InputParser::new(),
+            ReplyDemux::default().feed(&wire),
+            false,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [ClientEvent::Legacy(InputEvent::Paste(text))]
+                if text.as_bytes() == &wire[6..wire.len() - 6]
+        ));
+    }
+    #[test]
     fn scene_text_cannot_inject_terminal_programs() {
         assert!(validate_text("x\x1b]52;c;YQ==\x07").is_err());
         assert!(validate_text("\u{10eeee}\u{305}\u{305}").is_err());
@@ -2343,10 +2698,12 @@ mod tests {
             clipboard_mode: None,
             requested_clipboard_mode: None,
             theme_mode: None,
+            scaled_text: scaled_text::Probe::default(),
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         });
         let mut out = Vec::new();
         for reply in [
@@ -2831,8 +3188,10 @@ mod material_cache_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         });
 
         let cold = render(&mut renderer, &mut terminal, &first, None);
@@ -2901,8 +3260,10 @@ mod notification_host_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 
@@ -3208,8 +3569,10 @@ mod prepared_png_tests {
             theme_mode: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
+            scaled_text: scaled_text::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
+            drop_device: crate::dnd::Device::default(),
         })
     }
 

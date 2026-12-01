@@ -25,6 +25,7 @@
 //! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //! SOFTWARE.
 use crate::Rect;
+use crate::render::{MAX_IMAGES, MAX_PLACEMENTS};
 use bkpr_protocol::{Frame, Image, ImageLayer, Placement};
 use std::sync::Arc;
 
@@ -47,13 +48,15 @@ pub enum DecorationKind {
     ButtonPressed,
     /// Recessed below-text face with a solid fill, including the center tile.
     RecessedField,
+    /// Flat rounded fill with transparent corners, painted below text.
+    FlatSurface,
 }
 
 impl DecorationKind {
     fn fills_center(self) -> bool {
         matches!(
             self,
-            Self::ButtonRaised | Self::ButtonPressed | Self::RecessedField
+            Self::ButtonRaised | Self::ButtonPressed | Self::RecessedField | Self::FlatSurface
         )
     }
 }
@@ -335,11 +338,17 @@ impl PreparedDecoration {
             fragments = next;
             count = next_count;
         }
+        if count > MAX_PLACEMENTS.saturating_sub(frame.placements.len()) {
+            return false;
+        }
         if !frame
             .images
             .iter()
             .any(|image| image.key() == self.image.key())
         {
+            if frame.images.len() >= MAX_IMAGES {
+                return false;
+            }
             frame.images.push(Arc::clone(&self.image));
         }
         for (index, &[x, y, sx, sy, width, height, source_width, source_height]) in
@@ -367,12 +376,17 @@ impl PreparedDecoration {
                         | DecorationKind::ButtonPressed
                         | DecorationKind::RecessedOpaqueOpening
                         | DecorationKind::RecessedField
+                        | DecorationKind::FlatSurface
                 ) {
                     ImageLayer::BelowText
                 } else {
                     ImageLayer::AboveText
                 },
-                z: 0,
+                z: if self.style.kind == DecorationKind::FlatSurface {
+                    -2
+                } else {
+                    0
+                },
             });
         }
         true
@@ -387,7 +401,7 @@ pub(crate) fn atlas_size(style: DecorationStyle, cell: [u32; 2]) -> Option<[u32;
     let sigma = f64::from(style.sigma_milli) / 1000.0;
     let support = if matches!(
         style.kind,
-        DecorationKind::ButtonRaised | DecorationKind::ButtonPressed
+        DecorationKind::ButtonRaised | DecorationKind::ButtonPressed | DecorationKind::FlatSurface
     ) {
         0.0
     } else {
@@ -548,6 +562,14 @@ impl Material {
             return [0.0; 4];
         }
         match self.style.kind {
+            DecorationKind::FlatSurface => {
+                if distance < 0.0 {
+                    [0.0; 4]
+                } else {
+                    let [r, g, b] = self.style.background.map(f64::from);
+                    [r, g, b, 255.0]
+                }
+            }
             DecorationKind::ButtonRaised | DecorationKind::ButtonPressed => {
                 if distance < 0.0 {
                     [0.0; 4]

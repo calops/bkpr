@@ -365,7 +365,7 @@ enum MembershipMode : ubyte { Explicit, WorkspaceWide }
 enum WakePolicy : ubyte { All, AddressedOrAll, AddressedOnly, None }
 enum ParticipantKind : ubyte { User, Agent }
 enum PostIntent : ubyte { Note, Question, Report }
-enum AttachmentMediaType : ubyte { Png }
+enum AttachmentMediaType : ubyte { Png, File }
 enum ChannelChangeKind : ubyte { Post, Settings, Membership, ReadPosition }
 enum ChannelSubscriptionStatus : ubyte { Unspecified, Active, Closed }
 table ChannelSettings {
@@ -424,10 +424,12 @@ table ChannelRequestHistory {
   before:OptionalU64;
   limit:ushort;
   after:OptionalU64;
+  supports_file_attachments:bool;
 }
 table ChannelRequestRead {
   channel_id:string (required);
   message_id:string (required);
+  supports_file_attachments:bool;
 }
 table ChannelRequestMarkRead { channel_id:string (required); through:ulong; }
 table ChannelRequestSubscribe {
@@ -442,7 +444,15 @@ table ChannelRequestUploadAttachment {
   alt_text:string;
   bytes:[ubyte] (required);
 }
+table ChannelRequestGetAttachmentThumbnail {
+  channel_id:string (required);
+  attachment_id:string (required);
+}
 table ChannelRequestGetAttachment {
+  channel_id:string (required);
+  attachment_id:string (required);
+}
+table ChannelRequestResolveAttachment {
   channel_id:string (required);
   attachment_id:string (required);
 }
@@ -493,6 +503,26 @@ table ChannelRequestPostUserWithCoordinator {
   bindings:[ChannelMentionBinding] (required);
   coordinator_grant_id:string (required);
 }
+table AttachmentFileSpec {
+  display_name:string (required);
+  mime_type:string (required);
+  byte_len:ulong;
+  download_only:bool;
+  alt_text:string;
+}
+table ChannelRequestBeginFile {
+  channel_id:string (required);
+  key:string (required);
+  spec:AttachmentFileSpec (required);
+}
+table ChannelRequestFileStatus {
+  channel_id:string (required);
+  key:string (required);
+}
+table ChannelRequestReadFile {
+  channel_id:string (required);
+  attachment_id:string (required);
+}
 union ChannelRequest {
   ChannelRequestList,
   ChannelRequestListMembers,
@@ -513,7 +543,12 @@ union ChannelRequest {
   ChannelRequestUserRoster,
   ChannelRequestPostUser,
   ChannelRequestInviteUser,
-  ChannelRequestPostUserWithCoordinator
+  ChannelRequestPostUserWithCoordinator,
+  ChannelRequestResolveAttachment,
+  ChannelRequestBeginFile,
+  ChannelRequestFileStatus,
+  ChannelRequestReadFile,
+  ChannelRequestGetAttachmentThumbnail
 }
 table OperationChannels { request:ChannelRequest (required); }
 enum WorkspaceRole:ubyte { Coordinator = 1 }
@@ -939,11 +974,20 @@ table ChannelMessageSummary {
   role:RoleAttribution;
 }
 table ChannelChange { sequence:ulong; kind:ChannelChangeKind; }
+table AttachmentFile {
+  session_id:string (required);
+  host_path:[ubyte] (required);
+  display_name:string (required);
+  mime_type:string (required);
+  sha256:string (required);
+  download_only:bool;
+}
 table AttachmentDescriptor {
   id:string (required);
   media_type:AttachmentMediaType;
   alt_text:string;
   byte_len:uint;
+  file:AttachmentFile;
 }
 table ChannelMessage {
   message:ChannelMessageSummary (required);
@@ -982,11 +1026,16 @@ table ChannelResponseChanges {
   more:bool;
   status:ChannelSubscriptionStatus;
 }
+table ChannelResponseAttachmentThumbnail {
+  attachment_id:string (required);
+  bytes:[ubyte];
+}
 table ChannelResponseAttachmentUploaded { attachment:AttachmentDescriptor (required); }
 table ChannelResponseAttachment {
   attachment:AttachmentDescriptor (required);
   bytes:[ubyte] (required);
 }
+table ChannelResponseAttachmentResolved { attachment:AttachmentDescriptor (required); }
 table ChannelResponseArchivedWorkspaces {
   workspace_ids:[string] (required);
   next_after:string;
@@ -1038,7 +1087,9 @@ union ChannelResponse {
   ChannelResponseCatalogSnapshot,
   ChannelResponseCatalogChanges,
   ChannelResponseCatalogReset,
-  ChannelResponseUserRoster
+  ChannelResponseUserRoster,
+  ChannelResponseAttachmentResolved,
+  ChannelResponseAttachmentThumbnail
 }
 table ChannelPayload { response:ChannelResponse (required); }
 table RoleAttribution { role:WorkspaceRole = Coordinator; grant_id:string (required); }

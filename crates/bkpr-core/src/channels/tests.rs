@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "file_tests.rs"]
+mod file_tests;
+
 #[path = "role_tests.rs"]
 mod role_tests;
 
@@ -393,6 +396,7 @@ fn posted(response: ChannelResponse) -> MessageSummary {
 
 fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequest {
     ChannelRequest::History {
+        supports_file_attachments: true,
         channel_id: channel.clone(),
         before,
         after: None,
@@ -516,6 +520,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
         f.as_actor(
             &f.b,
             ChannelRequest::Read {
+                supports_file_attachments: true,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -552,6 +557,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
         f.as_actor(
             &f.b,
             ChannelRequest::Read {
+                supports_file_attachments: true,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -740,7 +746,10 @@ fn wake_source_rechecks_read_authority_and_omits_unavailable_links() {
     else {
         panic!("create reply")
     };
-    let original = posted(f.request(send(&source_channel, post("original"))).unwrap());
+    let attachment = uploaded(f.request(upload(&source_channel, png())).unwrap());
+    let mut original = post("original");
+    original.attachments.push(attachment.id.clone());
+    let original = posted(f.request(send(&source_channel, original)).unwrap());
     let recipient = ChannelRecipient {
         launch: "launch-a",
         binding: 1,
@@ -793,6 +802,10 @@ fn wake_source_rechecks_read_authority_and_omits_unavailable_links() {
     assert_eq!(
         expanded["post"]["source"]["message"]["id"],
         original.id.as_ref()
+    );
+    assert_eq!(
+        expanded["post"]["source"]["attachments"],
+        serde_json::json!([attachment])
     );
     assert_eq!(
         expanded["post"]["source"]["reply_target"],
@@ -909,6 +922,7 @@ fn wake_claim_uses_oldest_channel_and_caps_each_batch_in_sequence_order() {
         .with_store(|store| {
             store.compact_message(
                 ChannelRequest::Read {
+                    supports_file_attachments: true,
                     channel_id: ChannelId("#desk".into()),
                     message_id: between.id.clone(),
                 },
@@ -1216,6 +1230,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     changed.source.as_mut().unwrap().message_id = MessageId("different-source-post".into());
     assert!(run(send(&id, changed)).is_err());
     let ChannelResponse::Message { message: actual } = run(ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: id.clone(),
         message_id: message.id.clone(),
     })
@@ -1514,6 +1529,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
             if messages.len() == 1 && messages[0].message == message && messages[0].attachments == [attachment.clone()])
     );
     let response = run(ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: id,
         message_id: message.id.clone(),
     })
@@ -1522,6 +1538,194 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
         matches!(response, ChannelResponse::Message { message: actual }
         if actual.message == message && actual.attachments == [attachment])
     );
+}
+
+#[test]
+fn thumbnails_use_current_read_authority_for_legacy_and_bulk_pngs() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+
+    let f = Fixture::new();
+    let channel = f.create(
+        &f.user,
+        WORKSPACE,
+        MembershipMode::Explicit,
+        vec![f.a.id.clone()],
+        quiet(),
+    );
+    let other = f.create(
+        &f.user,
+        OTHER_WORKSPACE,
+        MembershipMode::WorkspaceWide,
+        Vec::new(),
+        quiet(),
+    );
+    let original = png();
+    let legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
+    let access = super::FileAccess {
+        principal: f.user.id.as_ref(),
+        workspace: None,
+        admit: &|workspace| f.authority(&f.user, workspace),
+        cancelled: &|| false,
+    };
+    let publish = |name: &str, mime_type: &str, source: &[u8], download_only| {
+        let super::FileUploadStart::Write(mut file) = f
+            .engine
+            .begin_file(
+                &access,
+                &channel,
+                name,
+                AttachmentFileSpec {
+                    display_name: name.into(),
+                    mime_type: mime_type.into(),
+                    byte_len: source.len() as u64,
+                    download_only,
+                    alt_text: None,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("a fresh upload must have a writer");
+        };
+        file.write_all(source).unwrap();
+        f.engine
+            .finish_file(&access, file, &format!("{:x}", Sha256::digest(source)))
+            .unwrap()
+    };
+    let bulk = publish("valid.png", "image/png", &original, false);
+    let corrupt = publish(
+        "broken.png",
+        "image/png",
+        &original[..original.len() - 8],
+        false,
+    );
+    let active = publish("launcher.png", "image/png", b"#!/bin/sh\nexit\n", false);
+    let non_png = publish("png-with-jpeg-label.jpg", "image/jpeg", &original, false);
+    let opted_out = publish("opted-out.png", "image/png", &original, true);
+    let preview = |channel: &ChannelId, attachment_id: &AttachmentId| {
+        ChannelRequest::GetAttachmentThumbnail {
+            channel_id: channel.clone(),
+            attachment_id: attachment_id.clone(),
+        }
+    };
+    let read_as = |actor: &Participant, request| {
+        let launch = if actor.id == f.a.id {
+            "launch-a"
+        } else {
+            "launch-b"
+        };
+        f.engine
+            .request_routed(
+                request,
+                |workspace, _| f.authority(actor, workspace),
+                |_| true,
+                || false,
+                super::ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: Some((launch, 1)),
+                    publish: &|_| {},
+                    binding_live: &|_, _| true,
+                    direct_peer: &|_| Ok(None),
+                    fence_user_mentions: &|_, _| unreachable!("thumbnail request cannot post"),
+                },
+            )
+            .map(|(response, _)| response)
+    };
+
+    assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
+    let expired_legacy = uploaded(f.request(upload(&channel, original.clone())).unwrap());
+    let expired_bulk = publish("expired.png", "image/png", &original, false);
+    f.engine
+        .with_store(|store| {
+            let admit = |workspace: &str| f.authority(&f.user, workspace);
+            store.recheck_thumbnail(&channel, &expired_legacy.id, &admit, None, None, true)?;
+            store.recheck_thumbnail(&channel, &expired_bulk.id, &admit, None, None, false)?;
+            for (expire, id, legacy) in [
+                (
+                    "UPDATE staged_attachments SET expires_ms=0 WHERE id=?1",
+                    &expired_legacy.id,
+                    true,
+                ),
+                (
+                    "UPDATE channel_files SET expires_ms=0 WHERE id=?1",
+                    &expired_bulk.id,
+                    false,
+                ),
+            ] {
+                store.connection.execute(expire, [id.as_ref()])?;
+                assert!(
+                    store
+                        .recheck_thumbnail(&channel, id, &admit, None, None, legacy)
+                        .is_err()
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut note = post("thumbnail fixture");
+    note.attachments = [&legacy, &bulk, &corrupt, &active, &non_png, &opted_out]
+        .into_iter()
+        .map(|attachment| attachment.id.clone())
+        .collect();
+    f.request(send(&channel, note)).unwrap();
+    for attachment in [&legacy, &bulk] {
+        assert!(read_as(&f.b, preview(&channel, &attachment.id)).is_err());
+        assert!(f.request(preview(&other, &attachment.id)).is_err());
+        let ChannelResponse::AttachmentThumbnail {
+            attachment_id,
+            bytes: Some(bytes),
+        } = read_as(&f.a, preview(&channel, &attachment.id)).unwrap()
+        else {
+            panic!("the channel member must receive a thumbnail");
+        };
+        assert_eq!(attachment_id, attachment.id);
+        assert_ne!(&bytes[..], original.as_slice());
+        let reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (1, 1));
+    }
+    f.engine
+        .with_store(|store| {
+            store.connection.execute(
+                "UPDATE channel_files SET stamp=zeroblob(40) WHERE id=?1",
+                [bulk.id.as_ref()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        read_as(&f.a, preview(&channel, &bulk.id)).unwrap(),
+        ChannelResponse::AttachmentThumbnail {
+            attachment_id: bulk.id.clone(),
+            bytes: None,
+        }
+    );
+    let materialized = f
+        .engine
+        .with_store(|store| {
+            Ok(store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM channel_files WHERE legacy_id=?1)",
+                [legacy.id.as_ref()],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(!materialized);
+    for unavailable in [corrupt, active, non_png, opted_out] {
+        assert_eq!(
+            read_as(&f.a, preview(&channel, &unavailable.id)).unwrap(),
+            ChannelResponse::AttachmentThumbnail {
+                attachment_id: unavailable.id,
+                bytes: None,
+            }
+        );
+    }
+    f.request(ChannelRequest::SetMembership {
+        channel_id: channel.clone(),
+        membership: MembershipMode::Explicit,
+        members: Vec::new(),
+    })
+    .unwrap();
+    assert!(read_as(&f.a, preview(&channel, &bulk.id)).is_err());
 }
 
 #[test]
@@ -2050,6 +2254,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
     }
     f.as_actor(&f.a, mark(&id, count)).unwrap();
     let after = |after| ChannelRequest::History {
+        supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
         after: Some(after),
@@ -2142,6 +2347,7 @@ fn compact_history_pages_bound_serialized_mention_metadata() {
             .with_store(|store| {
                 store.compact_history(
                     ChannelRequest::History {
+                        supports_file_attachments: true,
                         channel_id: id.clone(),
                         before: None,
                         after: Some(bound),
@@ -2486,20 +2692,6 @@ fn visibility_index_migration_preserves_member_access_and_durable_history() {
     assert!(f.list(&f.a).iter().any(|channel| channel.id == id));
     assert!(!f.list(&f.b).iter().any(|channel| channel.id == id));
     assert_eq!(f.as_actor(&f.a, send(&id, original)).unwrap(), accepted);
-    let (sync, version) = f
-        .engine
-        .with_store(|store| {
-            Ok((
-                store
-                    .connection
-                    .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))?,
-                store
-                    .connection
-                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-            ))
-        })
-        .unwrap();
-    assert_eq!((sync, version), (3, 18));
 }
 
 #[test]

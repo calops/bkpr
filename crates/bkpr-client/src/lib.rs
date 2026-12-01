@@ -3,13 +3,16 @@
 #![deny(missing_docs)]
 mod app;
 mod appearance;
+mod attachment_desktop;
 /// Attachment destinations and deferred local bootstrap.
 pub mod attachments;
 mod catalog_updates;
+pub mod channel_files;
 mod chrome_graphics;
 mod ci;
 mod controller;
 mod desktop;
+mod download_paths;
 mod finder;
 mod form_fields;
 mod keyguide;

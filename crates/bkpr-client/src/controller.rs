@@ -46,6 +46,8 @@ pub enum FormKind {
     CloseWindow,
     /// Stop the exact session runtime while retaining its recovery metadata.
     StopSession(SessionStopTarget),
+    /// Ask whether the exact clipboard paths should be resolved on this client host.
+    ConfirmClipboardPaths(std::sync::Arc<[(std::path::PathBuf, String)]>),
     ProjectDetails,
 }
 #[derive(Clone, Debug)]
@@ -89,7 +91,8 @@ impl Form {
             FormKind::TerminatePane
             | FormKind::CloseWorkspace
             | FormKind::CloseWindow
-            | FormKind::StopSession(_) => Context::Confirmation,
+            | FormKind::StopSession(_)
+            | FormKind::ConfirmClipboardPaths(_) => Context::Confirmation,
             FormKind::ProjectDetails => Context::Details,
             FormKind::ReopenPane { .. } => Context::Chooser,
         }
@@ -1988,6 +1991,16 @@ pub(crate) fn project_detail_lines(
         .collect()
 }
 
+pub(crate) fn clipboard_paths_visible(size: Size, paths: &[(std::path::PathBuf, String)]) -> bool {
+    size.cols >= bkpr_tui_framework::text_width("Attach these paths from this computer?") as u16
+        && paths
+            .iter()
+            .flat_map(|(_, path)| wrapped(path, usize::from(size.cols)))
+            .take(usize::from(size.rows.saturating_sub(4)) + 1)
+            .count()
+            <= usize::from(size.rows.saturating_sub(4))
+}
+
 pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &RegistrySnapshot) {
     let x = 0;
     let y = 0;
@@ -2003,6 +2016,7 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
         FormKind::CloseWorkspace => "Close workspace, all its windows and owned terminals?",
         FormKind::CloseWindow => "Close window and all its owned terminals?",
         FormKind::StopSession(_) => "Stop session, keep recovery?",
+        FormKind::ConfirmClipboardPaths(_) => "Attach these paths from this computer?",
         FormKind::ProjectDetails => "Focused project",
     };
     if matches!(
@@ -2077,6 +2091,31 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             "No old program or conversation is resumed",
             false,
         ));
+    } else if let FormKind::ConfirmClipboardPaths(paths) = &form.kind {
+        lines.push(line(
+            x,
+            1,
+            width,
+            format!("{} offered files", paths.len()),
+            false,
+        ));
+        for (index, path) in paths
+            .iter()
+            .flat_map(|(_, path)| wrapped(path, usize::from(width)))
+            .take(usize::from(size.rows.saturating_sub(4)))
+            .enumerate()
+        {
+            lines.push(line(x, 2 + index as u16, width, path, false));
+        }
+        if !clipboard_paths_visible(size, paths) {
+            lines.push(line(
+                x,
+                size.rows.saturating_sub(2),
+                width,
+                "Make the terminal larger to review all paths",
+                false,
+            ));
+        }
     } else if let FormKind::StopSession(target) = &form.kind {
         let descriptions = [
             format!("Session: {}", target.session.name),

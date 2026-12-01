@@ -282,6 +282,19 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PasteDestination {
+    Pane,
+    Composer,
+    Ignore,
+}
+
+struct OfferOrigin {
+    password: String,
+    owner: TreeOwner,
+    destination: PasteDestination,
+}
+
 /// One physical terminal; every native authority and asynchronous completion is
 /// owned by exactly one attachment and one attempt generation. Admission uses
 /// independent cancellable workers, never the shared management executor.
@@ -299,7 +312,7 @@ pub(super) struct Coordinator {
     diagnostics: Arc<Mutex<diagnostics::Store>>,
     tree_owner: Option<crate::tree::Owner>,
     release_owners: HashMap<String, (usize, u64)>,
-    offer_origins: VecDeque<(String, usize, u64)>,
+    offer_origins: VecDeque<OfferOrigin>,
     presentation_dirty: bool,
     empty: EmptyMetadata,
     pointer_tombstone: bool,
@@ -672,6 +685,12 @@ impl Coordinator {
         }
     }
 
+    pub(super) fn composer_drop_app(&mut self, owner: crate::tree::Owner) -> Option<&mut App> {
+        let session = self.sessions.get_mut(owner.slot)?;
+        (session.generation == owner.generation).then_some(())?;
+        session.app.as_mut()
+    }
+
     pub fn should_exit(&self) -> bool {
         !self.sessions.iter().any(|session| session.present) && self.stops.is_empty()
     }
@@ -901,7 +920,9 @@ impl Coordinator {
         session.notifications_attempted = false;
         let mut app = session.app.take();
         if let Some(app) = &mut app {
+            app.chat.cancel_file_action();
             app.backgrounded = true;
+            app.cancel_composer_paste(None);
         }
         if let Some(app) = &mut app
             && index == self.selected
@@ -1099,6 +1120,9 @@ impl Coordinator {
         })?;
         let origin = self.current_owner();
         self.sessions[target.owner.slot].stop = StopState::Pending;
+        if let Some(app) = &mut self.sessions[target.owner.slot].app {
+            app.cancel_composer_paste(None);
+        }
         self.sessions[target.owner.slot].next_attempt = None;
         self.stops.insert(key, PendingStop { target, origin });
         self.presentation_dirty = true;
@@ -1271,6 +1295,7 @@ impl Coordinator {
         self.remember_origins();
         if let Some(app) = self.sessions[old].app.as_mut() {
             app.backgrounded = true;
+            app.chat.hide_previews();
             app.role_activity(Some(false), false);
             let host_focused = app.host_focused;
             app.host_focused = false;
@@ -1296,18 +1321,6 @@ impl Coordinator {
         if let Some(app) = self.sessions[index].app.as_ref() {
             for key in app.held.keys() {
                 self.release_owners.insert(key.clone(), (index, generation));
-            }
-            if let Some(offer) = &app.paste_offer
-                && !self
-                    .offer_origins
-                    .iter()
-                    .any(|(password, _, _)| *password == offer.password)
-            {
-                if self.offer_origins.len() == 128 {
-                    self.offer_origins.pop_front();
-                }
-                self.offer_origins
-                    .push_back((offer.password.clone(), index, generation));
             }
         }
     }
@@ -1744,6 +1757,9 @@ impl Coordinator {
                     .iter()
                     .filter_map(|session| session.app.as_ref()?.role_retry_deadline()),
             )
+            .chain(self.sessions.iter().filter_map(|session| {
+                Some(session.app.as_ref()?.composer_paste.as_ref()?.deadline())
+            }))
             .fold(timeout, |timeout, deadline| {
                 timeout.min(
                     deadline
@@ -2026,6 +2042,7 @@ impl Coordinator {
                         .checked_observation_payload_async(
                             Operation::Channels {
                                 request: ChannelRequest::Read {
+                                    supports_file_attachments: true,
                                     channel_id,
                                     message_id: message_id.clone(),
                                 },
@@ -2192,30 +2209,110 @@ impl Coordinator {
         Ok(true)
     }
 
-    pub fn route_device_reply(&mut self, response: &[u8]) -> Result<bool> {
-        self.remember_origins();
-        let Some(origin) = clipboard_reply_origin(response) else {
+    pub(super) fn composer_paste_wire_active(&self) -> bool {
+        self.sessions.iter().any(|session| {
+            session
+                .app
+                .as_ref()
+                .and_then(|app| app.composer_paste.as_ref())
+                .is_some_and(composer_paste::Capture::wire_active)
+        })
+    }
+
+    pub(super) fn route_device_reply(
+        &mut self,
+        response: &[u8],
+        out: &mut impl Write,
+    ) -> Result<bool> {
+        if !response.starts_with(b"5522;") {
             return Ok(false);
-        };
-        let origin = match origin {
-            ClipboardReplyOrigin::Request(id) => physical_origin(id),
-            ClipboardReplyOrigin::Offer(password) => self
-                .offer_origins
-                .iter()
-                .find(|(known, _, _)| known == password)
-                .map(|(_, index, generation)| (*index, *generation))
-                .or_else(|| Some((self.selected, self.sessions[self.selected].generation))),
-        };
-        if let Some((index, generation)) = origin
-            && let Some(session) = self.sessions.get_mut(index)
-            && session.generation == generation
-            && let Some(app) = session.app.as_mut()
-        {
-            let result = app.device_reply(response);
-            app.scope_input_result(result)?;
         }
-        self.remember_origins();
+        match clipboard_reply_origin(response) {
+            Some(ClipboardReplyOrigin::Request(id)) => {
+                if let Some((index, generation)) = physical_origin(id)
+                    && let Some(app) = self.device_owner(TreeOwner {
+                        slot: index,
+                        generation,
+                    })
+                {
+                    if composer_paste::owns_request(id) {
+                        app.composer_paste_read(response);
+                    } else {
+                        let result = app.device_reply(response);
+                        app.scope_input_result(result)?;
+                    }
+                }
+            }
+            Some(ClipboardReplyOrigin::Offer { password, start }) => {
+                if let Some(origin) = self
+                    .offer_origins
+                    .iter()
+                    .find(|origin| origin.password == password)
+                {
+                    let (owner, destination) = (origin.owner, origin.destination);
+                    if !start && let Some(app) = self.device_owner(owner) {
+                        match destination {
+                            PasteDestination::Composer => {
+                                app.composer_paste_offer(password, response, out);
+                            }
+                            PasteDestination::Pane => {
+                                let result = app.device_reply(response);
+                                app.scope_input_result(result)?;
+                            }
+                            PasteDestination::Ignore => {}
+                        }
+                    }
+                } else if start && password.len() <= 172 {
+                    let owner = self.current_owner();
+                    let composer_busy = self.composer_paste_wire_active();
+                    let pane_busy = self.sessions.iter().any(|session| {
+                        session
+                            .app
+                            .as_ref()
+                            .is_some_and(|app| app.paste_offer.is_some() || app.consent.is_some())
+                    });
+                    let mut destination = PasteDestination::Ignore;
+                    if let Some(app) = self.device_owner(owner) {
+                        if app.chat.visible() {
+                            app.composer_paste_start(response, composer_busy || pane_busy);
+                            destination = PasteDestination::Composer;
+                        } else if composer_busy {
+                            app.notify(
+                                "Clipboard exchange busy; pane paste was not started".into(),
+                            );
+                        } else {
+                            destination = PasteDestination::Pane;
+                            let result = app.device_reply(response);
+                            app.scope_input_result(result)?;
+                        }
+                    }
+                    // Keep retired tokens as tombstones: nobody takes over an
+                    // offer after a switch, cancellation, malformed reply or EOF.
+                    if self.offer_origins.len() >= 128 {
+                        self.offer_origins.pop_front();
+                    }
+                    self.offer_origins.push_back(OfferOrigin {
+                        password: password.into(),
+                        owner,
+                        destination,
+                    });
+                }
+            }
+            None => {}
+        }
         Ok(true)
+    }
+
+    fn device_owner(&mut self, owner: TreeOwner) -> Option<&mut App> {
+        self.sessions
+            .get_mut(owner.slot)
+            .filter(|session| {
+                session.present
+                    && session.generation == owner.generation
+                    && session.stop != StopState::Pending
+            })?
+            .app
+            .as_mut()
     }
 
     /// Key releases are addressed to the exact original view, even after a
@@ -2358,6 +2455,13 @@ impl Coordinator {
 
     pub fn finish(mut self) -> Result<()> {
         self.channel_activation = None;
+        for app in self
+            .sessions
+            .iter_mut()
+            .filter_map(|session| session.app.as_mut())
+        {
+            app.chat.cancel_file_action();
+        }
         let replacement = self.jobs.scope()?;
         let jobs = std::mem::replace(&mut self.jobs, replacement);
         let mut stop_result = self.stop_error.take().map_or(Ok(()), Err);
@@ -2580,6 +2684,7 @@ impl App {
     }
 
     fn expire_devices(&mut self) -> Result<()> {
+        self.expire_composer_paste(Instant::now());
         if self
             .paste_offer
             .as_ref()
@@ -2649,6 +2754,215 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    fn composer_channels(app: &mut App) -> (ChannelId, ChannelId) {
+        use bkpr_protocol::channels::{ChannelSettings, MembershipMode};
+        let first = ChannelId("first".into());
+        let second = ChannelId("second".into());
+        app.state.sidebar.active = false;
+        app.chat.replace_catalog(
+            [first.clone(), second.clone()]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        ChannelSummary {
+                            name: format!("#{}", id.0),
+                            id,
+                            workspace_id: "workspace".into(),
+                            membership: MembershipMode::WorkspaceWide,
+                            settings: ChannelSettings::default(),
+                            last_sequence: 0,
+                            read_through: 0,
+                            unread_attention: false,
+                            direct: false,
+                            role_thread: None,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        activate_composer(app, &first);
+        (first, second)
+    }
+
+    fn activate_composer(app: &mut App, channel: &ChannelId) {
+        app.chat.jump(
+            "workspace".into(),
+            channel.clone(),
+            bkpr_protocol::channels::MessageId("unused".into()),
+            0,
+        );
+    }
+
+    fn offer(
+        coordinator: &mut Coordinator,
+        token: &str,
+        status: &str,
+        suffix: &str,
+        out: &mut impl Write,
+    ) {
+        let packet = format!("5522;type=read:status={status}:pw={token}{suffix}");
+        assert!(
+            coordinator
+                .route_device_reply(packet.as_bytes(), out)
+                .unwrap()
+        );
+    }
+
+    fn clipboard_read(coordinator: &mut Coordinator, id: &str, status: &str, suffix: &str) {
+        let packet = format!("5522;type=read:status={status}:id={id}{suffix}");
+        assert!(
+            coordinator
+                .route_device_reply(packet.as_bytes(), &mut io::sink())
+                .unwrap()
+        );
+    }
+
+    fn request_id(output: &[u8], token: &str, mime: &str) -> String {
+        let output = std::str::from_utf8(output).unwrap();
+        let (id, metadata) = output
+            .strip_prefix("\x1b]5522;type=read:id=")
+            .unwrap()
+            .split_once(':')
+            .unwrap();
+        assert_eq!(
+            metadata,
+            format!("name=UGFzdGUgZXZlbnQ=:pw={token};{mime}\x1b\\")
+        );
+        id.into()
+    }
+
+    #[test]
+    fn composer_paste_offer_survives_channel_and_session_switches_as_literal_text() {
+        let (mut coordinator, [first_input, second_input]) = coordinator_fixture();
+        let (first, second) = composer_channels(coordinator.app_mut());
+        let token = "cHc=";
+        let mut out = Vec::new();
+        offer(&mut coordinator, token, "OK", "", &mut out);
+        assert!(coordinator.composer_paste_wire_active());
+        activate_composer(coordinator.app_mut(), &second);
+        coordinator.select(1, size()).unwrap();
+        take_operations(&first_input);
+        take_operations(&second_input);
+        offer(
+            &mut coordinator,
+            token,
+            "DATA",
+            ":mime=Lg==;dGV4dC9wbGFpbg==",
+            &mut out,
+        );
+        offer(&mut coordinator, token, "DONE", "", &mut out);
+        let id = request_id(&out, token, "dGV4dC9wbGFpbg==");
+        clipboard_read(&mut coordinator, &id, "OK", "");
+        clipboard_read(
+            &mut coordinator,
+            &id,
+            "DATA",
+            ":mime=dGV4dC9wbGFpbg==;QGFnZW50IC90bXAvY2Fmw6kudHh0",
+        );
+        clipboard_read(&mut coordinator, &id, "DONE", "");
+        assert!(!coordinator.composer_paste_wire_active());
+        assert!(first_input.try_recv().is_err());
+        assert!(second_input.try_recv().is_err());
+
+        let original = coordinator.sessions[0].app.as_mut().unwrap();
+        assert!(matches!(
+            original.chat.key(&key("Enter"), false),
+            chat::Effect::None
+        ));
+        activate_composer(original, &first);
+        let chat::Effect::Submit(
+            _,
+            chat::Job::Request(ChannelRequest::PostUser {
+                channel_id,
+                post,
+                bindings,
+            }),
+        ) = original.chat.key(&key("Enter"), false)
+        else {
+            panic!("the paste should make a text-only post in the original channel");
+        };
+        assert_eq!(channel_id, first);
+        assert_eq!(post.text, "@agent /tmp/café.txt");
+        assert!(bindings.is_empty() && post.mentions.is_empty() && post.attachments.is_empty());
+    }
+
+    #[test]
+    fn composer_paste_cancel_consumes_late_packets_and_fences_a_ready_spool() {
+        let (mut coordinator, [first_input, second_input]) = coordinator_fixture();
+        composer_channels(coordinator.app_mut());
+        let token = "cHc=";
+        let mut out = Vec::new();
+        offer(&mut coordinator, token, "OK", "", &mut out);
+        // An image and alternate text are offered; only the PNG is requested.
+        offer(
+            &mut coordinator,
+            token,
+            "DATA",
+            ":mime=Lg==;dGV4dC9wbGFpbiBpbWFnZS9wbmc=",
+            &mut out,
+        );
+        offer(&mut coordinator, token, "DONE", "", &mut out);
+        let id = request_id(&out, token, "aW1hZ2UvcG5n");
+        clipboard_read(&mut coordinator, &id, "OK", "");
+        clipboard_read(&mut coordinator, &id, "DATA", ":mime=aW1hZ2UvcG5n;AAECAw==");
+        clipboard_read(&mut coordinator, &id, "DONE", "");
+        let app = coordinator.app_mut();
+        let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        let completed = jobs.finish().unwrap().into_iter().next().unwrap();
+        assert!(
+            matches!(&completed.result, Ok(Background::ComposerPaste(files))
+            if files.len() == 1 && files[0].name() == "clipboard.png" && files[0].size() == 4)
+        );
+        app.key(key("Escape"), &mut io::sink(), size(), &[])
+            .unwrap();
+        assert!(app.composer_paste.is_none());
+
+        // A new gesture may start before the ready result is dispatched.
+        offer(&mut coordinator, "bmV3", "OK", "", &mut io::sink());
+        coordinator.app_mut().complete_composer_paste(completed);
+        assert!(coordinator.composer_paste_wire_active());
+        coordinator
+            .app_mut()
+            .key(key("Escape"), &mut io::sink(), size(), &[])
+            .unwrap();
+        assert!(matches!(
+            coordinator.app_mut().chat.key(&key("Enter"), false),
+            chat::Effect::None
+        ));
+        coordinator.select(1, size()).unwrap();
+        take_operations(&first_input);
+        take_operations(&second_input);
+        offer(&mut coordinator, token, "DONE", "", &mut io::sink());
+        clipboard_read(&mut coordinator, &id, "DATA", ":mime=aW1hZ2UvcG5n;BAUG");
+        clipboard_read(&mut coordinator, &id, "DONE", "");
+        assert!(first_input.try_recv().is_err());
+        assert!(second_input.try_recv().is_err());
+    }
+
+    #[test]
+    fn expired_composer_listing_cannot_restart_from_late_offer_packets() {
+        let (mut coordinator, _) = coordinator_fixture();
+        composer_channels(coordinator.app_mut());
+        let mut out = Vec::new();
+        offer(&mut coordinator, "cHc=", "OK", "", &mut out);
+        let app = coordinator.app_mut();
+        let deadline = app.composer_paste.as_ref().unwrap().deadline();
+        app.expire_composer_paste(deadline);
+        assert!(app.composer_paste.is_none());
+        offer(&mut coordinator, "cHc=", "OK", "", &mut out);
+        offer(
+            &mut coordinator,
+            "cHc=",
+            "DATA",
+            ":mime=Lg==;dGV4dC9wbGFpbg==",
+            &mut out,
+        );
+        offer(&mut coordinator, "cHc=", "DONE", "", &mut out);
+        assert!(out.is_empty());
+        assert!(coordinator.app().composer_paste.is_none());
     }
 
     fn take_operations(capture: &updates::Capture) -> Vec<Operation> {
@@ -2806,7 +3120,7 @@ mod tests {
                 }
                 let mut stream = accept();
                 assert!(matches!(read_owned(&mut stream),
-                    Operation::Channels { request: ChannelRequest::Read { channel_id, message_id } }
+                    Operation::Channels { request: ChannelRequest::Read { channel_id, message_id, .. } }
                         if channel_id == expected.channel_id && message_id == expected.message_id
                 ));
                 reply(
@@ -3174,9 +3488,13 @@ mod tests {
         let app = coordinator.app_mut();
         app.key(key("KeyA"), &mut io::sink(), size(), &[]).unwrap();
         take_operations(&first_input);
-        app.paste_reply(b"5522;type=read:status=OK:pw=cHc=;")
+        coordinator
+            .route_device_reply(b"5522;type=read:status=OK:pw=cHc=;", &mut io::sink())
             .unwrap();
-        app.key(key("KeyB"), &mut io::sink(), size(), &[]).unwrap();
+        coordinator
+            .app_mut()
+            .key(key("KeyB"), &mut io::sink(), size(), &[])
+            .unwrap();
         assert!(first_input.try_recv().is_err());
         coordinator.select(1, size()).unwrap();
         take_operations(&first_input);
@@ -3197,7 +3515,7 @@ mod tests {
 
         assert!(
             coordinator
-                .route_device_reply(b"5522;type=read:status=DONE:pw=cHc=;")
+                .route_device_reply(b"5522;type=read:status=DONE:pw=cHc=;", &mut io::sink())
                 .unwrap()
         );
         assert!(matches!(first_input.try_recv().unwrap(), Operation::Pane {

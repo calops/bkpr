@@ -318,7 +318,7 @@ impl Registry {
                 .map(Payload::Roles);
         }
         let roles = &self.inner.roles;
-        let response = self.inner.channels.with_role_store(
+        let response = self.inner.channels.with_channel_store(
             &|| !connected() || self.session_end_requested(),
             |store| {
                 ensure!(connected(), "role attachment disconnected");
@@ -635,7 +635,7 @@ impl Registry {
         connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let roles = &self.inner.roles;
-        self.inner.channels.with_role_store(
+        self.inner.channels.with_channel_store(
             &|| !connected() || self.session_end_requested(),
             |store| {
                 ensure!(
@@ -726,7 +726,7 @@ impl Registry {
         role: WorkspaceRole,
         connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        self.inner.channels.with_role_store(&|| !connected() || self.session_end_requested(), |store| {
+        self.inner.channels.with_channel_store(&|| !connected() || self.session_end_requested(), |store| {
             ensure!(connected(), "role requester disconnected");
             let (workspace, target, _, _) = self.agent_role_target(launch)?;
             let grant = store.role_grant(&workspace).filter(|g| g.holder.launch_id == target.launch_id);
@@ -746,7 +746,7 @@ impl Registry {
         id: RoleGrantId,
         connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        self.inner.channels.with_role_store(
+        self.inner.channels.with_channel_store(
             &|| !connected() || self.session_end_requested(),
             |store| {
                 let (workspace, target, _, _) = self.agent_role_target(launch)?;
@@ -831,7 +831,7 @@ impl Registry {
             let result =
                 self.inner
                     .channels
-                    .with_role_store(&|| self.session_end_requested(), |store| {
+                    .with_channel_store(&|| self.session_end_requested(), |store| {
                         let retired =
                             self.role_grants_by_liveness(store.role_grants(), false, |g| {
                                 g.workspace_id.clone()

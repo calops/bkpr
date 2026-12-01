@@ -67,8 +67,10 @@ impl Server {
         .unwrap()
     }
     fn register(&self) -> Client {
-        let session = self.session();
-        let mut stream = UnixStream::connect(&self.socket).unwrap();
+        Self::client_at_socket(&self.socket, self.session())
+    }
+    fn client_at_socket(socket: &Path, session: SessionInfo) -> Client {
+        let mut stream = UnixStream::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -190,6 +192,173 @@ fn spec() -> ViewSpec {
         input: true,
         clipboard: true,
     }
+}
+
+#[test]
+#[ignore = "private subprocess listener for the file receipt test"]
+fn file_receipt_server() {
+    let server = Server::new("file-receipts");
+    println!("FILE_RECEIPT_SOCKET={}", server.socket.display());
+    std::io::stdout().flush().unwrap();
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+#[test]
+fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() {
+    use bkpr_protocol::channels::{
+        AttachmentFileSpec, ChannelPost, ChannelRequest, ChannelResponse,
+    };
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "registry::sessions::tests::file_receipt_server",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let socket = loop {
+        let mut line = String::new();
+        assert!(
+            output.read_line(&mut line).unwrap() > 0,
+            "receipt server exited"
+        );
+        if let Some(path) = line.trim().strip_prefix("FILE_RECEIPT_SOCKET=") {
+            break PathBuf::from(path);
+        }
+    };
+    let created = wire(
+        &socket,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: None,
+        },
+    );
+    let workspace = created["result"]["workspace_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session =
+        serde_json::from_value(wire(&socket, Operation::SessionInfo)["result"]["session"].clone())
+            .unwrap();
+    let client = Server::client_at_socket(&socket, session);
+    let activated = wire(
+        &socket,
+        Operation::Client {
+            authority: client.authority.clone(),
+            request: Box::new(Operation::ClientActivate {
+                detach_others: false,
+                agent_socket: None,
+            }),
+        },
+    );
+    assert_eq!(activated["ok"], true, "{activated}");
+    let open = |request| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        wire::write_frame(
+            &mut stream,
+            wire::Kind::Request,
+            wire::Codec::new()
+                .encode_client_request(&client.authority, &Operation::Channels { request })
+                .unwrap(),
+        )
+        .unwrap();
+        stream
+    };
+    let receive = |stream: &mut UnixStream| {
+        let bytes = wire::read_frame(stream, wire::Kind::Response, wire::MAX_RESPONSE).unwrap();
+        let response = wire::decode_response(&bytes).unwrap();
+        assert!(response.ok, "{:?}", response.error);
+        response.result.unwrap()
+    };
+    let lose_receipt = |mut stream: UnixStream| {
+        // The first header byte proves the server started its reply, but does
+        // not tell the client whether the mutation succeeded.
+        stream.read_exact(&mut [0]).unwrap();
+    };
+    let Payload::Channels(ChannelResponse::Listed { channels, .. }) =
+        receive(&mut open(ChannelRequest::List {
+            workspace_id: workspace,
+            after: None,
+            limit: 64,
+        }))
+    else {
+        panic!("expected channels")
+    };
+    let channel = channels.into_iter().find(|c| c.name == "#desk").unwrap().id;
+    let content = b"exact bytes";
+    let mut upload = open(ChannelRequest::BeginFile {
+        channel_id: channel.clone(),
+        key: "lost-upload".into(),
+        spec: AttachmentFileSpec {
+            byte_len: content.len() as u64,
+            display_name: "report.txt".into(),
+            mime_type: "text/plain".into(),
+            alt_text: None,
+            download_only: false,
+        },
+    });
+    assert!(matches!(receive(&mut upload), Payload::Control(value) if value["ready"] == true));
+    bkpr_protocol::bulk::send(&mut &content[..], &mut upload, content.len() as u64, |_| {
+        Ok(())
+    })
+    .unwrap();
+    lose_receipt(upload);
+    let Payload::Channels(ChannelResponse::AttachmentResolved { attachment }) =
+        receive(&mut open(ChannelRequest::FileStatus {
+            channel_id: channel.clone(),
+            key: "lost-upload".into(),
+        }))
+    else {
+        panic!("expected durable file status")
+    };
+    assert_eq!(
+        fs::read(&attachment.file.as_ref().unwrap().host_path).unwrap(),
+        content
+    );
+    let post = ChannelRequest::PostUser {
+        channel_id: channel.clone(),
+        bindings: Vec::new(),
+        post: ChannelPost {
+            idempotency_key: "lost-post".into(),
+            text: "report".into(),
+            intent: Default::default(),
+            mentions: vec![],
+            mention_spans: vec![],
+            reply_to: None,
+            attachments: vec![attachment.id.clone()],
+            source: None,
+        },
+    };
+    lose_receipt(open(post.clone()));
+    let Payload::Channels(ChannelResponse::Posted { message, .. }) = receive(&mut open(post))
+    else {
+        panic!("expected idempotent post receipt")
+    };
+    let Payload::Channels(ChannelResponse::History { messages, .. }) =
+        receive(&mut open(ChannelRequest::History {
+            channel_id: channel,
+            before: None,
+            after: None,
+            limit: 8,
+            supports_file_attachments: true,
+        }))
+    else {
+        panic!("expected history")
+    };
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].message, message);
+    assert_eq!(messages[0].attachments, [attachment]);
+    drop(client);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -859,6 +1028,64 @@ fn queued_native_commands_lose_client_grant_but_accepted_releases_remain_cleanup
 }
 
 #[test]
+fn registered_client_token_is_rejected_in_every_persisted_file_upload_field() {
+    use bkpr_protocol::channels::{AttachmentFileSpec, ChannelId};
+
+    let server = Server::new("file-token");
+    let client = server.register();
+    assert_eq!(server.activate(&client, false)["ok"], true);
+    let lease = server.registry.inner.clients.lock().unwrap()[&client.authority.client_id].clone();
+    let token = &client.authority.token;
+    server
+        .registry
+        .with_file_client(&lease, &|| true, |access| {
+            let channel = ChannelId("test-channel".into());
+            let spec = AttachmentFileSpec {
+                display_name: "document.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                byte_len: 3,
+                download_only: true,
+                alt_text: None,
+            };
+            for (key, spec) in [
+                (token.as_str(), spec.clone()),
+                (
+                    "file-key",
+                    AttachmentFileSpec {
+                        display_name: format!("{token}.bin"),
+                        ..spec.clone()
+                    },
+                ),
+                (
+                    "file-key",
+                    AttachmentFileSpec {
+                        mime_type: format!("application/{token}"),
+                        ..spec.clone()
+                    },
+                ),
+                (
+                    "file-key",
+                    AttachmentFileSpec {
+                        alt_text: Some(format!("copied {token}")),
+                        ..spec
+                    },
+                ),
+            ] {
+                let error = access
+                    .begin(&channel, key, spec)
+                    .err()
+                    .expect("upload would persist the active client credential");
+                assert_eq!(
+                    error.to_string(),
+                    "channel attachment metadata contains a private capability"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 #[ignore = "subprocess-only client security fixture"]
 fn foreign_client_fixture() {
     assert_eq!(std::env::var("BKPR_CLIENT_FIXTURE").unwrap(), "foreign");
@@ -1008,12 +1235,13 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
     let clients = server.registry.inner.clients.lock().unwrap();
     assert_eq!(clients.len(), 1);
     let client = clients.values().next().unwrap();
-    assert!(client.channel_connected(&request));
+    let connected = || crate::transport::lifetime_connected(&request);
+    assert!(client.channel_connected(connected));
     child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(client.is_active());
     assert!(crate::transport::lifetime_connected(&client.lifetime));
-    assert!(!client.channel_connected(&request));
+    assert!(!client.channel_connected(connected));
     drop(clients);
     eventually(|| server.registry.inner.clients.lock().unwrap().is_empty());
     let mut poll = libc::pollfd {

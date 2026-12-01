@@ -1,23 +1,27 @@
 //! Antigravity capture uses only root-conversation MCP metadata. Launch never installs settings.
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread::{self, ScopedJoinHandle};
 
 use anyhow::{Context, Result, ensure};
-use bkpr_protocol::{ConversationSource, HarnessKind};
+use bkpr_protocol::{
+    AgentBindingGuard, CaptureEvent, ConversationSource, HarnessKind, NativeConversation,
+};
 use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-use super::agent;
+use super::agent::{self, MAX_FRAME, write_frame};
 use super::{Capture, passthrough, run_managed};
 #[path = "agy_receiver.rs"]
 mod native_receiver;
 
-const MAX_FRAME: usize = 1024 * 1024;
-const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const ROOT_METADATA: &str = "antigravity.google/root_conversation_id";
 
 // Option values are not commands; everything after -- is interactive prompt text.
@@ -148,6 +152,27 @@ fn canonical_uuid(value: &str) -> bool {
         })
 }
 
+fn bind_root(capture: &Capture, root: &str) -> Result<AgentBindingGuard> {
+    let response = capture.event(CaptureEvent::Bind {
+        source: ConversationSource::AgyMcp,
+        conversation_id: root.to_owned(),
+        expected_revision: None,
+    })?;
+    let conversation = NativeConversation::deserialize(&response["binding"]["conversation"])
+        .context("missing authenticated AGY root binding")?;
+    ensure!(
+        response["accepted"] == true
+            && conversation.source == ConversationSource::AgyMcp
+            && conversation.id == root
+            && conversation.generation != 0,
+        "AGY root binding changed"
+    );
+    Ok(AgentBindingGuard {
+        context_id: conversation.id.clone(),
+        conversation,
+    })
+}
+
 fn live_context(capture: &Capture) -> Result<Value> {
     ensure!(
         capture.grant.kind == HarnessKind::Agy,
@@ -185,13 +210,25 @@ fn tools() -> Value {
     json!({"tools":tools})
 }
 
-fn read_frame(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
-    let mut frame = Vec::new();
+enum InputEvent {
+    Frame,
+    TransferFinished,
+    Eof,
+}
+
+fn read_frame<R: Read>(
+    input: &mut BufReader<R>,
+    frame: &mut Vec<u8>,
+    mut completed: impl FnMut(&R, bool) -> io::Result<bool>,
+) -> Result<InputEvent> {
     loop {
+        if completed(input.get_ref(), !input.buffer().is_empty())? {
+            return Ok(InputEvent::TransferFinished);
+        }
         let available = input.fill_buf()?;
         if available.is_empty() {
             ensure!(frame.is_empty(), "truncated MCP frame");
-            return Ok(None);
+            return Ok(InputEvent::Eof);
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let count = newline.map_or(available.len(), |index| index + 1);
@@ -202,193 +239,359 @@ fn read_frame(input: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
         frame.extend_from_slice(&available[..count]);
         input.consume(count);
         if newline.is_some() {
-            return Ok(Some(frame));
+            return Ok(InputEvent::Frame);
         }
     }
 }
 
-fn write_frame(output: &mut impl Write, value: &Value) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(
-        bytes.len() < MAX_RESPONSE,
-        "MCP response exceeds frame limit"
-    );
-    output.write_all(&bytes)?;
-    output.write_all(b"\n")?;
-    output.flush()?;
-    Ok(())
+// The worker owns the other socket endpoint. Its exit wakes the reader even
+// if the client is idle or has sent only part of its next frame.
+fn transfer_finished(
+    input: &impl AsRawFd,
+    completion: &UnixStream,
+    buffered: bool,
+) -> io::Result<bool> {
+    let mut descriptors = [
+        libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: completion.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // Both descriptors are borrowed and stay open throughout poll.
+        let ready =
+            unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if buffered { 0 } else { -1 }) };
+        if ready >= 0 {
+            if descriptors
+                .iter()
+                .any(|fd| fd.revents & libc::POLLNVAL != 0)
+            {
+                return Err(io::Error::other(
+                    "invalid AGY MCP input or completion descriptor",
+                ));
+            }
+            return Ok(descriptors[1].revents != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+struct Transfer<'scope> {
+    id: Value,
+    cancel: CancellationToken,
+    completion: UnixStream,
+    worker: ScopedJoinHandle<'scope, Option<Value>>,
+}
+
+impl Transfer<'_> {
+    fn finish(self, output: &mut impl Write) -> Result<bool> {
+        let result = self
+            .worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("AGY MCP transfer worker panicked"))?;
+        respond_to_tool(output, self.id, result)
+    }
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-// Short, bounded backend operations are processed serially: cancellation notifications have no
-// outstanding asynchronous work to cancel and never produce responses or establish a binding.
-fn serve(input: &mut impl BufRead, output: &mut impl Write, capture: &Capture) -> Result<()> {
-    live_context(capture)?; // Authenticate source before advertising even the tool descriptions.
-    let mut initialized = false;
-    let mut ready = false;
-    let pages = agent::output::Pages::default();
-    while let Some(frame) = read_frame(input)? {
-        let message = match strict_json(&frame) {
-            Ok(value) => value,
-            Err(_) => {
-                write_frame(output, &rpc_error(Value::Null, -32700, "Parse error"))?;
-                continue;
-            }
-        };
-        let id = message.get("id");
-        let valid_id =
-            id.is_none_or(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some());
-        let method = message.get("method").and_then(Value::as_str);
-        if !message.is_object()
-            || message["jsonrpc"] != "2.0"
-            || method.is_none()
-            || !valid_id
-            || message
-                .get("params")
-                .is_some_and(|params| !params.is_object())
-        {
-            write_frame(output, &rpc_error(Value::Null, -32600, "Invalid Request"))?;
-            continue;
-        }
-        let method = method.expect("validated method");
-        if id.is_none() {
-            match method {
-                "notifications/initialized" if initialized => {
-                    ready = true;
-                }
-                "notifications/cancelled" | "notifications/roots/list_changed" => {}
-                _ => {}
-            }
-            continue;
-        }
-        let id = id.expect("request id").clone();
-        // Every request revalidates capability, process birth and lineage in the backend. A stale
-        // MCP connection cannot keep serving a replaced or background launch's context.
-        let authenticated = live_context(capture);
-        if authenticated.is_err() {
+fn respond_to_tool(output: &mut impl Write, id: Value, result: Option<Value>) -> Result<bool> {
+    let response = match result {
+        Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        None => {
             write_frame(
                 output,
                 &rpc_error(id, -32001, "AGY capture authorization is no longer live"),
             )?;
-            return Ok(());
+            return Ok(false);
         }
-        let response = match method {
-            "initialize" if !initialized => {
-                initialized = true;
-                let version = message["params"]["protocolVersion"]
-                    .as_str()
-                    .filter(|version| {
-                        matches!(
-                            *version,
-                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                        )
-                    })
-                    .unwrap_or("2025-11-25");
-                json!({"jsonrpc":"2.0","id":id,"result":{
-                    "protocolVersion":version,"capabilities":{"tools":{},"resources":{}},
-                    "serverInfo":{"name":"bkpr","version":env!("CARGO_PKG_VERSION")},
-                    "instructions":format!("{}\n{}", agent::INSTRUCTIONS, bootstrap(capture)?)
-                }})
+    };
+    write_frame(output, &response)?;
+    Ok(true)
+}
+
+fn call_tool(
+    capture: &Capture,
+    pages: &agent::output::Pages,
+    instructions: &str,
+    mut message: Value,
+    cancel: &CancellationToken,
+) -> Value {
+    let whoami =
+        |guard: &AgentBindingGuard| agent::call(capture, "whoami", json!({}), guard, cancel);
+    let mut origin = None;
+    let mut binding = None;
+    let mut dispatched = false;
+    let result = (|| -> Result<Value> {
+        ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
+        binding = Some(bind_root(capture, root_metadata(&message)?)?);
+        let guard = binding.as_ref().expect("authenticated root binding");
+        ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
+        let mut params = message["params"].take();
+        let name = params["name"].take();
+        let name = name.as_str().context("missing tool name")?;
+        let arguments = params
+            .get_mut("arguments")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({}));
+        let context = if name == "context" {
+            ensure!(
+                arguments.as_object().is_some_and(|value| value.is_empty()),
+                "context accepts no arguments"
+            );
+            let context = live_context(capture)?;
+            ensure!(
+                context["session_id"] == guard.conversation.id,
+                "AGY root binding changed"
+            );
+            Some(context)
+        } else {
+            None
+        };
+        // Check the exact bind generation after reading context and before any tool
+        // mutation. A diagnostic made after dispatch cannot hide a durable receipt.
+        let identity = whoami(guard)?;
+        origin = Some(agent::output::Owner::from_identity(&identity)?);
+        let ready = identity["notification_ready"] == true;
+        ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
+        let mut value = if let Some(context) = context {
+            context
+        } else if name == "read_result" {
+            pages.read(
+                origin.as_ref().expect("authenticated tool origin"),
+                arguments,
+            )?
+        } else if name == "whoami" && arguments.as_object().is_some_and(|value| value.is_empty()) {
+            identity
+        } else {
+            dispatched = true;
+            // The transfer client distinguishes cancellation before FIN from a missing
+            // receipt after FIN. A late cancellation does not overwrite its outcome.
+            agent::call(capture, name, arguments, guard, cancel)?
+        };
+        if !ready {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("receiver_instructions".into(), json!(instructions));
+            } else {
+                value = json!({"result":value,"receiver_instructions":instructions});
             }
-            "ping" if initialized => json!({"jsonrpc":"2.0","id":id,"result":{}}),
-            "tools/list" if ready => json!({"jsonrpc":"2.0","id":id,"result":tools()}),
-            "resources/list" if ready => {
-                json!({"jsonrpc":"2.0","id":id,"result":agent::resources()})
-            }
-            "resources/templates/list" if ready => {
-                json!({"jsonrpc":"2.0","id":id,"result":{"resourceTemplates":[]}})
-            }
-            "resources/read" if ready => {
-                match agent::resource(message["params"]["uri"].as_str().unwrap_or("")) {
-                    Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-                    None => rpc_error(id, -32002, "resource not found"),
-                }
-            }
-            "tools/call" if ready => {
-                let mut receiver_instructions = None;
-                let mut origin = None;
-                let mut dispatched = false;
-                let result = (|| -> Result<Value> {
-                    let root = root_metadata(&message)?;
-                    capture.bind(ConversationSource::AgyMcp, root)?;
-                    let name = message["params"]["name"]
-                        .as_str()
-                        .context("missing tool name")?;
-                    let arguments = message["params"]
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    // Obtain readiness before any user mutation: a later diagnostic failure must
-                    // never hide a durable send's successful result.
-                    let identity = agent::call(capture, "whoami", json!({}))?;
-                    origin = Some(agent::output::Owner::from_identity(&identity)?);
-                    let instructions = bootstrap(capture)?;
-                    let value = if name == "context" {
-                        ensure!(
-                            arguments.as_object().is_some_and(|value| value.is_empty()),
-                            "context accepts no arguments"
-                        );
-                        live_context(capture)?
-                    } else if name == "read_result" {
-                        pages.read(
-                            origin.as_ref().expect("authenticated tool origin"),
-                            arguments,
-                        )?
-                    } else if name == "whoami"
-                        && arguments.as_object().is_some_and(|value| value.is_empty())
-                    {
-                        identity.clone()
+        }
+        Ok(value)
+    })();
+    let result = if dispatched {
+        result
+    } else {
+        result.map_err(agent::before_dispatch_error)
+    };
+    agent::tool_result(pages, result, origin.as_ref(), || {
+        let guard = binding
+            .as_ref()
+            .context("missing authenticated AGY root binding")?;
+        agent::output::Owner::from_identity(&whoami(guard)?)
+    })
+}
+
+fn serve(
+    input: impl Read + AsRawFd,
+    output: &mut impl Write,
+    instructions: &str,
+    authenticate: impl Fn() -> Result<()> + Sync,
+    call: impl Fn(Value, &CancellationToken) -> Value + Sync,
+) -> Result<()> {
+    authenticate()?; // Authenticate source before advertising even the tool descriptions.
+    let mut input = BufReader::new(input);
+    let mut frame = Vec::new();
+    let mut initialized = false;
+    let mut ready = false;
+    let serial = CancellationToken::new();
+    let (authenticate, call) = (&authenticate, &call);
+    thread::scope(|scope| {
+        let mut active: Option<Transfer<'_>> = None;
+        let result = (|| -> Result<()> {
+            loop {
+                match read_frame(&mut input, &mut frame, |input, buffered| {
+                    if let Some(transfer) = &active {
+                        transfer_finished(input, &transfer.completion, buffered)
                     } else {
-                        dispatched = true;
-                        agent::call(capture, name, arguments)?
-                    };
-                    if identity["notification_ready"] != true {
-                        receiver_instructions = Some(instructions);
+                        Ok(false)
                     }
-                    let value = match receiver_instructions {
-                        Some(instructions) => {
-                            let mut value = value;
-                            if let Some(object) = value.as_object_mut() {
-                                object.insert("receiver_instructions".into(), json!(instructions));
-                                value
-                            } else {
-                                json!({"result":value,"receiver_instructions":instructions})
+                })? {
+                    InputEvent::Eof => return Ok(()),
+                    InputEvent::TransferFinished => {
+                        if !active.take().expect("active transfer").finish(output)? {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    InputEvent::Frame => {}
+                }
+                let parsed = strict_json(&frame);
+                frame.clear();
+                let message = match parsed {
+                    Ok(value) => value,
+                    Err(_) => {
+                        write_frame(output, &rpc_error(Value::Null, -32700, "Parse error"))?;
+                        continue;
+                    }
+                };
+                let id = message.get("id");
+                let valid_id = id.is_none_or(|id| {
+                    id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()
+                });
+                let method = message.get("method").and_then(Value::as_str);
+                if !message.is_object()
+                    || message["jsonrpc"] != "2.0"
+                    || method.is_none()
+                    || !valid_id
+                    || message
+                        .get("params")
+                        .is_some_and(|params| !params.is_object())
+                {
+                    write_frame(output, &rpc_error(Value::Null, -32600, "Invalid Request"))?;
+                    continue;
+                }
+                let method = method.expect("validated method");
+                let Some(id) = id else {
+                    match method {
+                        "notifications/initialized" if initialized => ready = true,
+                        "notifications/cancelled" => {
+                            if let Some(transfer) = &active
+                                && message["params"].get("requestId") == Some(&transfer.id)
+                            {
+                                transfer.cancel.cancel();
                             }
                         }
-                        None => value,
-                    };
-                    Ok(value)
-                })();
-                let result = if dispatched {
-                    result
-                } else {
-                    result.map_err(agent::before_dispatch_error)
+                        _ => {}
+                    }
+                    continue;
                 };
-                let result = agent::tool_result(&pages, result, origin.as_ref(), || {
-                    agent::output::Owner::from_identity(&agent::call(capture, "whoami", json!({}))?)
-                });
-                json!({"jsonrpc":"2.0","id":id,"result":result})
+                // Do not admit a second bind or native call while a transfer owns
+                // the serial slot. Transport-only ping does not touch the daemon.
+                if let Some(transfer) = &active {
+                    let response = if id == &transfer.id {
+                        rpc_error(Value::Null, -32600, "Duplicate active request ID")
+                    } else if method == "ping" {
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                    } else {
+                        rpc_error(
+                            id.clone(),
+                            -32000,
+                            "AGY transfer in progress; request was not dispatched",
+                        )
+                    };
+                    write_frame(output, &response)?;
+                    continue;
+                }
+                let id = id.clone();
+                if method == "tools/call"
+                    && ready
+                    && message["params"]["name"]
+                        .as_str()
+                        .is_some_and(agent::attachment_tool)
+                {
+                    let (completion, signal) = UnixStream::pair()?;
+                    let cancel = CancellationToken::new();
+                    let worker_cancel = cancel.clone();
+                    let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                        let _signal = signal;
+                        authenticate().ok().map(|()| call(message, &worker_cancel))
+                    })?;
+                    active = Some(Transfer {
+                        id,
+                        cancel,
+                        completion,
+                        worker,
+                    });
+                    continue;
+                }
+                // Revalidate launch authority before any other request exposes context.
+                if authenticate().is_err() {
+                    respond_to_tool(output, id, None)?;
+                    return Ok(());
+                }
+                let response = match method {
+                    "initialize" if !initialized => {
+                        initialized = true;
+                        let version = message["params"]["protocolVersion"]
+                            .as_str()
+                            .filter(|version| {
+                                matches!(
+                                    *version,
+                                    "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                                )
+                            })
+                            .unwrap_or("2025-11-25");
+                        json!({"jsonrpc":"2.0","id":id,"result":{
+                            "protocolVersion":version,"capabilities":{"tools":{},"resources":{}},
+                            "serverInfo":{"name":"bkpr","version":env!("CARGO_PKG_VERSION")},
+                            "instructions":format!("{}\n{instructions}", agent::INSTRUCTIONS)
+                        }})
+                    }
+                    "ping" if initialized => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                    "tools/list" if ready => json!({"jsonrpc":"2.0","id":id,"result":tools()}),
+                    "resources/list" if ready => {
+                        json!({"jsonrpc":"2.0","id":id,"result":agent::resources()})
+                    }
+                    "resources/templates/list" if ready => {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"resourceTemplates":[]}})
+                    }
+                    "resources/read" if ready => {
+                        match agent::resource(message["params"]["uri"].as_str().unwrap_or("")) {
+                            Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                            None => rpc_error(id, -32002, "resource not found"),
+                        }
+                    }
+                    "tools/call" if ready => {
+                        let result = call(message, &serial);
+                        json!({"jsonrpc":"2.0","id":id,"result":result})
+                    }
+                    "initialize" => rpc_error(id, -32600, "MCP connection is already initialized"),
+                    "tools/list"
+                    | "tools/call"
+                    | "resources/list"
+                    | "resources/read"
+                    | "resources/templates/list"
+                    | "ping" => rpc_error(id, -32002, "MCP connection is not initialized"),
+                    _ => rpc_error(id, -32601, "Method not found"),
+                };
+                write_frame(output, &response)?;
             }
-            "initialize" => rpc_error(id, -32600, "MCP connection is already initialized"),
-            "tools/list"
-            | "tools/call"
-            | "resources/list"
-            | "resources/read"
-            | "resources/templates/list"
-            | "ping" => rpc_error(id, -32002, "MCP connection is not initialized"),
-            _ => rpc_error(id, -32601, "Method not found"),
-        };
-        write_frame(output, &response)?;
-    }
-    Ok(())
+        })();
+        if let Some(transfer) = active {
+            transfer.cancel.cancel();
+            if result.is_ok() {
+                transfer.finish(output)?; // Input EOF can leave the response pipe open.
+            } else {
+                let _ = transfer.worker.join();
+            }
+        }
+        result
+    })
 }
 
 pub(super) fn mcp() -> Result<i32> {
     let capture = Capture::from_environment()?;
-    serve(&mut io::stdin().lock(), &mut io::stdout().lock(), &capture)?;
+    let instructions = bootstrap(&capture)?;
+    let pages = agent::output::Pages::default();
+    let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    serve(
+        input,
+        &mut io::stdout().lock(),
+        &instructions,
+        || live_context(&capture).map(|_| ()),
+        |message, cancel| call_tool(&capture, &pages, &instructions, message, cancel),
+    )?;
     Ok(0)
 }
 
@@ -471,6 +674,169 @@ pub(super) fn strict_json(bytes: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Shutdown;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn read_reply(replies: &mut impl BufRead) -> Value {
+        let mut reply = String::new();
+        replies.read_line(&mut reply).unwrap();
+        assert!(
+            reply.ends_with('\n'),
+            "missing complete MCP reply: {reply:?}"
+        );
+        strict_json(reply.as_bytes()).unwrap()
+    }
+
+    fn initialize_client(client: &mut UnixStream) -> BufReader<UnixStream> {
+        client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut replies = BufReader::new(client.try_clone().unwrap());
+        write_frame(
+            client,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        )
+        .unwrap();
+        assert_eq!(read_reply(&mut replies)["id"], 1);
+        write_frame(
+            client,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .unwrap();
+        replies
+    }
+
+    fn tool(id: u64, name: &str, root: &str) -> Value {
+        json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"_meta":{"antigravity.google/root_conversation_id":root}}
+        })
+    }
+
+    fn await_cancellation(cancel: &CancellationToken) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(TEST_TIMEOUT, cancel.cancelled())
+                    .await
+                    .expect("transfer was not cancelled");
+            });
+    }
+
+    #[test]
+    fn cancellation_notification_targets_only_the_active_transfer() {
+        const ROOT: &str = "2b0ec54f-1f81-4c9c-821b-38d4fdc8d8af";
+        const OTHER: &str = "7e62d6da-6990-46ed-929a-ec04b9192044";
+        thread::scope(|scope| {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let (started, waiting) = mpsc::sync_channel(1);
+            let worker = scope.spawn(move || {
+                serve(
+                    server.try_clone().unwrap(),
+                    &mut server,
+                    "",
+                    || Ok(()),
+                    |message, cancel| {
+                        assert_eq!(root_metadata(&message).unwrap(), ROOT);
+                        if message["params"]["name"] == "channel_upload" {
+                            started.send(cancel.clone()).unwrap();
+                            await_cancellation(cancel);
+                        }
+                        json!({"root":ROOT})
+                    },
+                )
+            });
+            let mut replies = initialize_client(&mut client);
+            write_frame(&mut client, &tool(2, "channel_upload", ROOT)).unwrap();
+            let cancel = waiting.recv_timeout(TEST_TIMEOUT).unwrap();
+            write_frame(
+                &mut client,
+                &json!({
+                    "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"2"}
+                }),
+            )
+            .unwrap();
+            write_frame(
+                &mut client,
+                &json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+            )
+            .unwrap();
+            assert_eq!(
+                read_reply(&mut replies),
+                json!({"jsonrpc":"2.0","id":3,"result":{}})
+            );
+            assert!(!cancel.is_cancelled());
+
+            write_frame(&mut client, &tool(4, "whoami", OTHER)).unwrap();
+            let busy = read_reply(&mut replies);
+            assert_eq!(busy["id"], 4);
+            assert_eq!(busy["error"]["code"], -32000);
+
+            write_frame(
+                &mut client,
+                &json!({
+                    "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}
+                }),
+            )
+            .unwrap();
+            client.write_all(br#"{"jsonrpc":"2.0","id":5"#).unwrap();
+            assert_eq!(
+                read_reply(&mut replies),
+                json!({"jsonrpc":"2.0","id":2,"result":{"root":ROOT}})
+            );
+            client.write_all(b",\"method\":\"ping\"}\n").unwrap();
+            assert_eq!(read_reply(&mut replies)["id"], 5);
+            write_frame(&mut client, &tool(6, "whoami", ROOT)).unwrap();
+            assert_eq!(
+                read_reply(&mut replies),
+                json!({"jsonrpc":"2.0","id":6,"result":{"root":ROOT}})
+            );
+            client.shutdown(Shutdown::Write).unwrap();
+            worker.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn input_close_or_frame_error_cancels_and_joins_the_transfer() {
+        const ROOT: &str = "2b0ec54f-1f81-4c9c-821b-38d4fdc8d8af";
+        for truncated in [false, true] {
+            thread::scope(|scope| {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let (started, waiting) = mpsc::sync_channel(1);
+                let worker = scope.spawn(move || {
+                    serve(
+                        server.try_clone().unwrap(),
+                        &mut server,
+                        "",
+                        || Ok(()),
+                        |_, cancel| {
+                            started.send(cancel.clone()).unwrap();
+                            await_cancellation(cancel);
+                            json!({"cancelled":true})
+                        },
+                    )
+                });
+                let mut replies = initialize_client(&mut client);
+                write_frame(&mut client, &tool(2, "channel_fetch", ROOT)).unwrap();
+                let cancel = waiting.recv_timeout(TEST_TIMEOUT).unwrap();
+                if truncated {
+                    client.write_all(b"{").unwrap();
+                }
+                client.shutdown(Shutdown::Write).unwrap();
+                let result = worker.join().unwrap();
+                assert!(cancel.is_cancelled());
+                if truncated {
+                    assert_eq!(result.unwrap_err().to_string(), "truncated MCP frame");
+                } else {
+                    result.unwrap();
+                    assert_eq!(read_reply(&mut replies)["result"]["cancelled"], true);
+                }
+            });
+        }
+    }
 
     #[test]
     fn only_canonical_root_metadata_binds() {
@@ -493,17 +859,30 @@ mod tests {
 
     #[test]
     fn frames_are_bounded_complete_and_duplicate_free() {
-        assert_eq!(
-            read_frame(&mut &b"{\"jsonrpc\":\"2.0\"}\n"[..])
-                .unwrap()
-                .unwrap(),
-            b"{\"jsonrpc\":\"2.0\"}\n"
-        );
-        assert!(read_frame(&mut &b"{}"[..]).is_err());
-        assert!(read_frame(&mut &vec![b' '; MAX_FRAME + 1][..]).is_err());
+        let mut frame = Vec::new();
+        let mut input = BufReader::new(&b"{\"jsonrpc\":\"2.0\"}\n"[..]);
+        assert!(matches!(
+            read_frame(&mut input, &mut frame, |_, _| Ok(false)).unwrap(),
+            InputEvent::Frame
+        ));
+        assert_eq!(frame, b"{\"jsonrpc\":\"2.0\"}\n");
         assert!(strict_json(br#"{"params":{"x":1,"x":2}}"#).is_err());
         assert!(strict_json(br#"{"x":1}{}"#).is_err());
-        assert!(read_frame(&mut &b""[..]).unwrap().is_none());
+        for bytes in [&b"{}"[..], &vec![b' '; MAX_FRAME + 1][..]] {
+            assert!(
+                read_frame(&mut BufReader::new(bytes), &mut Vec::new(), |_, _| Ok(
+                    false
+                ))
+                .is_err()
+            );
+        }
+        assert!(matches!(
+            read_frame(&mut BufReader::new(&b""[..]), &mut Vec::new(), |_, _| Ok(
+                false
+            ))
+            .unwrap(),
+            InputEvent::Eof
+        ));
     }
 
     #[test]

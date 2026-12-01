@@ -17,6 +17,15 @@ pub enum Border {
     Rounded,
 }
 
+impl Border {
+    pub(crate) fn corners(self) -> (char, char, char, char) {
+        match self {
+            Self::Plain => ('┌', '┐', '└', '┘'),
+            Self::Rounded => ('╭', '╮', '╰', '╯'),
+        }
+    }
+}
+
 /// Strip terminal controls, host image placeholders and directional formatting from metadata.
 pub fn clean(value: &str) -> String {
     value.chars().filter(|c| printable(*c)).collect()
@@ -326,10 +335,7 @@ pub fn border_rows(size: Size, title: &str, border: Border) -> Vec<TextLine> {
     if size.cols < 3 || size.rows < 3 {
         return Vec::new();
     }
-    let (tl, tr, bl, br) = match border {
-        Border::Plain => ('┌', '┐', '└', '┘'),
-        Border::Rounded => ('╭', '╮', '╰', '╯'),
-    };
+    let (tl, tr, bl, br) = border.corners();
     let middle = "─".repeat(usize::from(size.cols - 2));
     let mut rows = Vec::with_capacity(usize::from(size.rows) + 1);
     let mut add = |x, y, width, label| {

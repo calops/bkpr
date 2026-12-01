@@ -122,11 +122,13 @@ impl ClientLease {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire) && !self.detached.load(Ordering::Acquire)
     }
-    fn channel_connected(&self, stream: &UnixStream) -> bool {
-        self.is_active()
-            && crate::transport::lifetime_connected(stream)
-            && crate::transport::lifetime_connected(&self.lifetime)
-            && self.owner.is_alive()
+    /// The authenticated lease secret that must not enter durable channel file metadata.
+    pub(super) fn channel_token(&self) -> &str {
+        &self.token
+    }
+    /// Checks the owner lifetime in addition to the request socket's liveness policy.
+    pub(super) fn channel_connected(&self, peer_connected: impl FnOnce() -> bool) -> bool {
+        self.role_connected() && peer_connected()
     }
     pub(super) fn role_connected(&self) -> bool {
         self.is_active()
@@ -349,6 +351,23 @@ impl Registry {
         Ok(client.clone())
     }
 
+    /// Authenticates the active external client that sent a direct file opener.
+    pub(crate) fn file_client(
+        &self,
+        authority: &ClientAuthority,
+        operation: &Operation,
+        stream: &UnixStream,
+    ) -> Result<Arc<ClientLease>> {
+        let client = self.client_lease(authority, operation, stream)?;
+        Self::admit_channel_client(&client)?;
+        Ok(client)
+    }
+
+    fn admit_channel_client(client: &ClientLease) -> Result<()> {
+        client.ensure_active()?;
+        client.owner.ensure_external_to_daemon()
+    }
+
     pub(crate) fn client_request(
         &self,
         authority: ClientAuthority,
@@ -373,14 +392,16 @@ impl Registry {
                     && crate::transport::lifetime_connected(&client.lifetime)
             }),
             Operation::Channels { request } => {
-                client.ensure_active()?;
-                client.owner.ensure_external_to_daemon()?;
-                self.request_channels(request, &|| client.channel_connected(stream))
+                Self::admit_channel_client(&client)?;
+                self.request_channels(request, &|| {
+                    client.channel_connected(|| crate::transport::lifetime_connected(stream))
+                })
             }
             Operation::Roles { request } => {
-                client.ensure_active()?;
-                client.owner.ensure_external_to_daemon()?;
-                self.request_roles(&client, request, &|| client.channel_connected(stream))
+                Self::admit_channel_client(&client)?;
+                self.request_roles(&client, request, &|| {
+                    client.channel_connected(|| crate::transport::lifetime_connected(stream))
+                })
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }

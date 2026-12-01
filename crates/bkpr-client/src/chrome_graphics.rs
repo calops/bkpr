@@ -1,6 +1,6 @@
 //! Bkpr's embedded decorative artwork. Generic preparation and scene resources
 //! belong to the terminal UI framework; this wrapper owns only marker policy.
-use bkpr_protocol::{ColorSource, Frame, Size};
+use bkpr_protocol::{ColorSource, Frame, ImageKey, Size};
 use bkpr_tui_framework::{
     ColorProbe, Rect,
     decoration::{DecorationGeometry, DecorationStyle},
@@ -126,6 +126,7 @@ const NATIVE_PANE: usize = 0;
 const SIDEBAR_EDGE_PANE: usize = 11;
 const CHAT_PANE: usize = 12;
 const CYAN_PANE: usize = 13;
+const CHAT_CARD: usize = 23;
 
 pub(crate) enum FormControlFace {
     Action,
@@ -141,7 +142,7 @@ struct SplitGeometry {
 }
 pub(crate) struct ChromeGraphics(
     SvgGraphics,
-    Option<[DecorationStyle; 23]>,
+    Option<[DecorationStyle; 24]>,
     Option<DecorationEvidence>,
     SplitGeometry,
     Option<[bkpr_tui_framework::button::Materials; 2]>,
@@ -227,6 +228,12 @@ impl ChromeGraphics {
                 let buttons = crate::appearance::button_materials(host, size).with_disabled(muted_face);
                 let fields = crate::appearance::field_materials(pane.foreground, pane.background, size);
                 self.4 = Some([buttons, fields]);
+                let tile = bkpr_tui_framework::tile::Materials::from_palette(
+                    pane.foreground,
+                    neutral,
+                    size.cell_width,
+                    size.cell_height,
+                );
                 let [idle, hover, pressed] = *buttons.styles();
                 let [field, field_hover, field_pressed] = *fields.styles();
                 let recesses = crate::appearance::recessed_fields(host, size, pane);
@@ -256,6 +263,7 @@ impl ChromeGraphics {
                     buttons.disabled_style().expect("disabled button face configured"),
                     recessed,
                     recessed_focus,
+                    tile.style(),
                 ]
             });
             self.2 = Some(evidence);
@@ -266,6 +274,45 @@ impl ChromeGraphics {
             sources,
             self.1.as_ref().map_or(&[], |styles| styles.as_slice()),
         );
+    }
+
+    pub(crate) fn render_context<'a>(
+        &'a self,
+        cells: &'a mut Frame,
+        effects: &'a mut Frame,
+        theme: &'a bkpr_tui_framework::Theme,
+        backdrop: ColorSource,
+        placement_base: u32,
+    ) -> bkpr_tui_framework::tile::RenderContext<'a> {
+        bkpr_tui_framework::tile::RenderContext::new(
+            cells,
+            effects,
+            theme,
+            &self.0,
+            backdrop,
+            self.4.map(|controls| controls[0]),
+            placement_base,
+        )
+    }
+
+    /// Ready sources that can affect the dedicated chat control graphics layer.
+    pub(crate) fn chat_control_sources(&self) -> [Option<ImageKey>; 8] {
+        let Some([actions, fields]) = self.4.as_ref() else {
+            return [None; 8];
+        };
+        let ready = |style| self.0.decoration_key(style);
+        let [idle, hover, pressed] = actions.styles().map(ready);
+        let [field, field_hover, field_pressed] = fields.styles().map(ready);
+        [
+            self.1.as_ref().and_then(|styles| ready(styles[CHAT_CARD])),
+            idle,
+            hover,
+            pressed,
+            actions.disabled_style().and_then(ready),
+            field,
+            field_hover,
+            field_pressed,
+        ]
     }
 
     pub(crate) fn button_keys(&self) -> [Option<bkpr_protocol::ImageKey>; 3] {

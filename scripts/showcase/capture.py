@@ -192,8 +192,10 @@ def native_request(pair: Path, env: dict[str, str], endpoint: Path, family: int,
 
 
 class Host:
-    def __init__(self, label: str, env: dict[str, str], pair: Path, owned: OwnedProcesses, cwd: Path):
+    def __init__(self, label: str, env: dict[str, str], pair: Path, owned: OwnedProcesses, cwd: Path,
+                 *, launch_prefix=()):
         self.label, self.env, self.pair, self.owned, self.cwd = label, env, pair, owned, cwd
+        self.launch_prefix = launch_prefix
         self.endpoint = Path(env["XDG_RUNTIME_DIR"]) / "bkpr/d"
         self.state = Path(env["XDG_STATE_HOME"]) / "bkpr"
         for directory in (self.endpoint.parent, self.state):
@@ -207,7 +209,7 @@ class Host:
             if self.process.poll() is not None:
                 raise RuntimeError(f"Owned host {self.label} unexpectedly exited")
             return
-        argv = [self.pair / "bkprd", "--bkpr", self.pair / "bkpr",
+        argv = [*self.launch_prefix, self.pair / "bkprd", "--bkpr", self.pair / "bkpr",
                 "--socket", self.endpoint, "--state-root", self.state,
                 "--home", self.env["HOME"], "--cwd", self.cwd]
         log_path = self.owned.evidence / f"daemon-{self.label}.log"
@@ -331,7 +333,8 @@ def repository(owned: OwnedProcesses, root: Path, branch: str) -> None:
     (root / "tests/unicode.txt").write_text("café\n東京\n")
 
 
-def start_ssh(owned: OwnedProcesses, tools: dict, root: Path, remote_env: dict, pair: Path) -> tuple[Path, Path, dict]:
+def start_ssh(owned: OwnedProcesses, tools: dict, root: Path, remote_env: dict, pair: Path,
+              *, launch_prefix=()) -> tuple[Path, Path, dict]:
     ssh_root = root / "ssh"
     ssh_root.mkdir(mode=0o700)
     for name in ("host", "client"):
@@ -360,7 +363,7 @@ UseDNS no
 PrintMotd no
 LogLevel VERBOSE
 """)
-    daemon = owned.start("sshd", [tools["sshd"], "-D", "-e", "-f", config])
+    daemon = owned.start("sshd", [*launch_prefix, tools["sshd"], "-D", "-e", "-f", config])
     log = owned.evidence / "sshd.log"
     with Changes([log]) as changes:
         def listening():

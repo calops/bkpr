@@ -159,12 +159,14 @@ impl Registry {
                     .is_none_or(|text| !text.contains(&launch.grant.token)),
                 "channel attachment alt text contains a private capability"
             ),
-            ChannelRequest::GetAttachment { .. } => {}
+            ChannelRequest::GetAttachment { .. } | ChannelRequest::ResolveAttachment { .. } => {}
             _ => bail!("unsupported agent channel operation"),
         }
         let attachment = matches!(
             request,
-            ChannelRequest::UploadAttachment { .. } | ChannelRequest::GetAttachment { .. }
+            ChannelRequest::UploadAttachment { .. }
+                | ChannelRequest::GetAttachment { .. }
+                | ChannelRequest::ResolveAttachment { .. }
         );
         let payload =
             self.request_channels_for(request, Some(launch), connected, ChannelProjection::Agent)?;
@@ -192,6 +194,7 @@ impl Registry {
         let offset = offset.unwrap_or(0) as usize;
         let workspace = self.channel_caller_workspace(launch)?;
         let request = ChannelRequest::Read {
+            supports_file_attachments: true,
             channel_id,
             message_id: message_id.clone(),
         };

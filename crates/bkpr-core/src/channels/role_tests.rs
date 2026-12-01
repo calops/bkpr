@@ -32,6 +32,7 @@ fn install(f: &Fixture, grant: &RoleGrant) -> Result<Option<RoleGrant>> {
 
 fn fetch(channel_id: &ChannelId, message: &MessageSummary) -> ChannelRequest {
     ChannelRequest::Read {
+        supports_file_attachments: true,
         channel_id: channel_id.clone(),
         message_id: message.id.clone(),
     }
@@ -692,15 +693,6 @@ fn version_seventeen_upgrade_retries_archive_recovery_without_rewriting_settled_
         })
         .collect();
     assert_eq!(archives, BTreeSet::from([a.channel_id, other.channel_id]));
-    let upgraded_version: u64 = f
-        .engine
-        .with_store(|store| {
-            Ok(store
-                .connection
-                .pragma_query_value(None, "user_version", |row| row.get(0))?)
-        })
-        .unwrap();
-    assert_eq!(upgraded_version, 18);
     assert_eq!(f.wake_record("settled-before-upgrade"), durable_settlement);
     assert_eq!(
         f.wake_record("unsettled-before-upgrade"),

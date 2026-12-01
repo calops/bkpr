@@ -74,6 +74,12 @@ def result(role, identifier, name, value, *, failed=False):
             return {"type": "function_call_output", "call_id": identifier, "output": json.dumps(value)}
 
 
+def pi_envelope_result(identifier, name, value):
+    message = result("pi", identifier, name, value)
+    message["content"] = "Script completed\nWall time 0.1 seconds\nOutput:\n\n" + message["content"]
+    return message
+
+
 class ScriptedProviderTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -163,6 +169,71 @@ Connected (their tools are now available — call them directly): bkpr
                 self.assertEqual(self.provider.wait_result(role, "whoami", timeout=0), {"launch_id": role})
                 self.assertIsNone(self.provider.pending_call(role))
         self.assertEqual({row["role"] for row in self.provider.receipts}, {"claude", "pi", "codex"})
+
+    def test_pi_envelope_preserves_content_alongside_structured_result(self):
+        self.provider.tool("pi", "channel_read", pi_envelope=True)
+        _, chunks = request(self.provider, "pi", [], ["codemode"])
+        identifier, _, arguments = call(chunks, "pi")
+        self.assertIn("result:r}", arguments["code"])
+        value = {"message": {"id": "post"}}
+        envelope = {"structuredContent": value, "content": [{"type": "text", "text": json.dumps(value)}],
+                    "isError": False}
+        self.provider.stop("pi", "Read observed.")
+        request(self.provider, "pi", [pi_envelope_result(identifier, "channel_read", envelope)], ["codemode"])
+        self.assertEqual(self.provider.wait_result("pi", "channel_read", timeout=0), envelope)
+
+    def assert_pi_envelope_content_rejected(self, change_content, error):
+        self.provider.tool("pi", "channel_read", pi_envelope=True)
+        _, chunks = request(self.provider, "pi", [], ["codemode"])
+        identifier, _, _ = call(chunks, "pi")
+        message = pi_envelope_result(identifier, "channel_read", {
+            "content": [{"type": "text", "text": "{}"}],
+            "structuredContent": {},
+            "isError": False,
+        })
+        message["content"] = change_content(message["content"])
+        self.provider.stop("pi", "Never accepted.")
+        status, _ = request(self.provider, "pi", [message], ["codemode"])
+        self.assertEqual(status, 500)
+        with self.assertRaisesRegex(RuntimeError, error):
+            self.provider.wait_result("pi", "channel_read", timeout=0)
+        self.assertEqual(self.provider.receipts, [])
+
+    def test_pi_envelope_rejects_a_separate_provider_visible_payload_block(self):
+        self.assert_pi_envelope_content_rejected(
+            lambda text: [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,cHJpdmF0ZQ=="}},
+            ],
+            "single codemode text value",
+        )
+
+    def test_pi_envelope_rejects_surplus_text_before_the_marker(self):
+        self.assert_pi_envelope_content_rejected(
+            lambda text: text.replace("BKPR_RESULT:", "Private stdout\nBKPR_RESULT:", 1),
+            "unexpected codemode framing")
+
+    def test_pi_envelope_rejects_surplus_text_after_the_marker_json(self):
+        self.assert_pi_envelope_content_rejected(
+            lambda text: text + "\nPrivate stdout", "text after the MCP result")
+
+    def test_pi_envelope_rejects_payload_fields_outside_the_nested_result(self):
+        self.assert_pi_envelope_content_rejected(
+            lambda text: text[:-1] + ', "data": "private"}', "unexpected MCP marker fields")
+
+    def test_pi_envelope_rejects_duplicate_fields_that_would_hide_payloads(self):
+        self.assert_pi_envelope_content_rejected(
+            lambda text: text.replace('"result": ', '"result": "private", "result": ', 1),
+            "duplicate JSON fields")
+
+    def test_pi_bash_is_an_advertised_native_call_and_returns_its_actual_stdout(self):
+        self.provider.pi_bash("sha256sum -- /fixture/example")
+        _, chunks = request(self.provider, "pi", [], ["bash"])
+        identifier, name, arguments = call(chunks, "pi")
+        self.assertEqual((name, arguments), ("bash", {"command": "sha256sum -- /fixture/example"}))
+        self.provider.stop("pi", "Native call observed.")
+        request(self.provider, "pi", [{"role": "tool", "tool_call_id": identifier, "content": "hash output\n"}], ["bash"])
+        self.assertEqual(self.provider.wait_result("pi", "bash", timeout=0), "hash output\n")
 
     def test_wrong_and_cross_role_ids_never_create_receipts(self):
         self.provider.tool("claude", "whoami")

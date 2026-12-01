@@ -5,8 +5,8 @@ const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;
 // Tagged Kitty 0.49.2 rejects uploaded image dimensions above 10000. Larger
 // visible projections are represented by bounded, phase-preserving tiles.
 const MAX_TILE_DIMENSION: u32 = 10000;
-pub(super) const MAX_IMAGES: usize = 1024;
-pub(super) const MAX_PLACEMENTS: usize = 4096;
+pub(crate) const MAX_IMAGES: usize = 1024;
+pub(crate) const MAX_PLACEMENTS: usize = 4096;
 
 /// A half-open image rectangle in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -104,6 +104,21 @@ pub(crate) fn luminance(rgb: [u8; 3]) -> Luminance {
     Srgb::from(rgb).into_format::<f64>().relative_luminance()
 }
 
+/// Keep readable raw ink; otherwise resolve its hue at 4.5:1 against this face.
+pub(crate) fn readable_ink(source: [u8; 3], background: [u8; 3]) -> [u8; 3] {
+    const MINIMUM_CONTRAST: f64 = 4.5;
+    let background = luminance(background);
+    if luminance(source).relative_contrast(background) >= MINIMUM_CONTRAST {
+        return source;
+    }
+    let hue = Okhsl::from_color(Srgb::from(source).into_format::<f64>());
+    vivid(hue, is_achromatic(source), background, MINIMUM_CONTRAST)
+}
+
+fn is_achromatic([r, g, b]: [u8; 3]) -> bool {
+    r == g && g == b
+}
+
 fn rgb_at(source: Okhsl<f64>, saturation: f64, lightness: f64) -> [u8; 3] {
     Srgb::from_color(Okhsl::new(source.hue, saturation, lightness))
         .into_format::<u8>()
@@ -183,7 +198,7 @@ impl ColorTones {
     /// when the source palette changes rather than resolving on every frame.
     pub fn resolve(self, rgb: [u8; 3]) -> ColorVariants {
         let source = Okhsl::from_color(Srgb::from(rgb).into_format::<f64>());
-        let achromatic = rgb[0] == rgb[1] && rgb[1] == rgb[2];
+        let achromatic = is_achromatic(rgb);
         ColorVariants {
             base: rgb,
             bright: self.bright.resolve(source, achromatic),

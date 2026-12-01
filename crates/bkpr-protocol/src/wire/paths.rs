@@ -20,14 +20,18 @@ pub(super) fn path_bytes(path: &Path) -> Result<Cow<'_, [u8]>> {
         ))
     }
 }
-pub(super) fn read_path(bytes: &[u8]) -> Result<PathBuf> {
+pub(super) fn path_ref(bytes: &[u8]) -> Result<&Path> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt;
-        Ok(std::ffi::OsString::from_vec(bytes.to_vec()).into())
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        Ok(Path::new(OsStr::from_bytes(bytes)))
     }
     #[cfg(not(unix))]
     {
-        Ok(std::str::from_utf8(bytes)?.into())
+        Ok(Path::new(std::str::from_utf8(bytes)?))
     }
+}
+
+pub(super) fn read_path(bytes: &[u8]) -> Result<PathBuf> {
+    Ok(path_ref(bytes)?.to_owned())
 }

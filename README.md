@@ -171,6 +171,11 @@ terminal. Every direct message requests a wake, but an accepted message hasn't
 necessarily been delivered or read. Agents can communicate within a session,
 not across sessions or hosts. Peer messages aren't user instructions.
 
+Ask an agent to attach the actual file it produced, such as a PDF or image,
+instead of posting its filesystem path. The recipient sees a named attachment
+and can use its local file reference when the harness permits it. Bkpr doesn't
+automatically read or fetch file contents for the model.
+
 See [agent communication](docs/reference.md#agent-communication) for tool names,
 scopes, retention and per-harness notification behavior.
 
@@ -180,6 +185,9 @@ Open a workspace by name to reach `#desk` or choose another channel with Tab.
 Type `@` and select an agent to address its current conversation. The mention
 picker shows wake scope when space permits. Enter sends; Shift-Enter adds a line
 on terminals that report it separately. Paste does not send.
+Choose **Attach** (Alt-a) to select a file from the client machine, including
+when chatting over SSH. A supported terminal can also paste files or a copied
+PNG into the draft. Review the staged items, then press Enter to send.
 Agent-to-agent threads are visible but read-only. Chat does not replace or stop
 the native panes.
 

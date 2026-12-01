@@ -196,36 +196,94 @@ fn close_rect(size: Size) -> Option<Rect> {
 
 fn aspect_fit(image: &Image, size: Size) -> Option<Placement> {
     let content = window::content(size);
-    let available_width = u32::from(content.width).checked_mul(size.cell_width)?;
-    let available_height = u32::from(content.height).checked_mul(size.cell_height)?;
-    if image.width == 0 || image.height == 0 || available_width == 0 || available_height == 0 {
+    fit_placement(
+        image,
+        size,
+        (i32::from(content.x), i32::from(content.y)),
+        (content.width, content.height),
+        Alignment::Center,
+        1,
+    )
+}
+
+fn fit_pixels(image: &Image, width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || image.width == 0 || image.height == 0 {
         return None;
     }
-    let (width, height) = if u64::from(available_width) * u64::from(image.height)
-        <= u64::from(available_height) * u64::from(image.width)
-    {
+    let scaled_height = u64::from(width) * u64::from(image.height);
+    let scaled_width = u64::from(height) * u64::from(image.width);
+    Some(if scaled_height <= scaled_width {
         (
-            available_width,
-            (u64::from(available_width) * u64::from(image.height) / u64::from(image.width)).max(1)
-                as u32,
+            width,
+            (scaled_height / u64::from(image.width)).max(1) as u32,
         )
     } else {
         (
-            (u64::from(available_height) * u64::from(image.width) / u64::from(image.height)).max(1)
-                as u32,
-            available_height,
+            (scaled_width / u64::from(image.height)).max(1) as u32,
+            height,
         )
+    })
+}
+
+/// Align fitted image pixels within their full destination box.
+pub(crate) enum Alignment {
+    Center,
+    CellEnd { vertical_inset: u32 },
+}
+
+/// Fit against the full box, then reject invisible placements without rescaling.
+pub(crate) fn fit_placement(
+    image: &Image,
+    size: Size,
+    (col, row): (i32, i32),
+    (columns, rows): (u16, u16),
+    alignment: Alignment,
+    placement_id: u32,
+) -> Option<Placement> {
+    let (cw, ch) = (size.cell_width, size.cell_height);
+    let available_width = u32::from(columns).checked_mul(cw)?;
+    let available_height = u32::from(rows).checked_mul(ch)?;
+    let inset = match alignment {
+        Alignment::Center => 0,
+        Alignment::CellEnd { vertical_inset } => vertical_inset,
     };
-    let x = (available_width - width) / 2;
-    let y = (available_height - height) / 2;
+    let (width, height) = fit_pixels(
+        image,
+        available_width,
+        available_height.checked_sub(2 * inset)?,
+    )?;
+    let (x, y) = match alignment {
+        Alignment::Center => (
+            (available_width - width) / 2,
+            (available_height - height) / 2,
+        ),
+        Alignment::CellEnd { .. } => (
+            cell_end(width, available_width, cw, 0),
+            cell_end(height, available_height, ch, inset),
+        ),
+    };
+    let col = col.checked_add((x / cw) as i32)?;
+    let row = row.checked_add((y / ch) as i32)?;
+    let (offset_x, offset_y) = (x % cw, y % ch);
+    let left = i64::from(col) * i64::from(cw) + i64::from(offset_x);
+    let top = i64::from(row) * i64::from(ch) + i64::from(offset_y);
+    if size.cols == 0
+        || size.rows == 0
+        || left >= i64::from(size.cols) * i64::from(cw)
+        || top >= i64::from(size.rows) * i64::from(ch)
+        || left + i64::from(width) <= 0
+        || top + i64::from(height) <= 0
+    {
+        return None;
+    }
     Some(Placement {
         image_id: image.id,
         generation: image.generation,
-        placement_id: 1,
-        col: i32::from(content.x) + (x / size.cell_width) as i32,
-        row: i32::from(content.y) + (y / size.cell_height) as i32,
-        offset_x: x % size.cell_width,
-        offset_y: y % size.cell_height,
+        placement_id,
+        col,
+        row,
+        offset_x,
+        offset_y,
         width,
         height,
         source_x: 0,
@@ -235,6 +293,19 @@ fn aspect_fit(image: &Image, size: Size) -> Option<Placement> {
         layer: ImageLayer::BelowText,
         z: -1,
     })
+}
+
+// Kitty can scale the original raster directly when trailing edges are on
+// cell boundaries. Choose the closest such fit to the slot center.
+fn cell_end(extent: u32, available: u32, cell: u32, inset: u32) -> u32 {
+    let [extent, available, cell, inset] = [extent, available, cell, inset].map(u64::from);
+    let first = (extent + inset).div_ceil(cell);
+    let last = (available - inset) / cell;
+    if first > last {
+        return ((available - extent) / 2) as u32;
+    }
+    let end = ((available + extent + cell) / (2 * cell)).clamp(first, last);
+    (end * cell - extent) as u32
 }
 
 #[cfg(test)]

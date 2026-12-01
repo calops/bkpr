@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -28,6 +28,7 @@ pub(crate) struct Jobs<T: Send + 'static> {
     receiver: Option<mpsc::Receiver<Completion<T>>>,
     workers: Vec<JoinHandle<()>>,
     pub wake: UnixStream,
+    notify: Arc<UnixStream>,
 }
 
 impl<T: Send + 'static> Jobs<T> {
@@ -46,6 +47,7 @@ impl<T: Send + 'static> Jobs<T> {
         let (wake, notify) = UnixStream::pair().context("creating background job wake channel")?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
+        let notify = Arc::new(notify);
         let (sender, jobs) = mpsc::sync_channel::<Job<T>>(limit);
         let (completed, receiver) = mpsc::sync_channel(limit);
         let jobs = Arc::new(Mutex::new(jobs));
@@ -56,13 +58,12 @@ impl<T: Send + 'static> Jobs<T> {
             receiver: Some(receiver),
             workers: Vec::new(),
             wake,
+            notify: notify.clone(),
         };
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs);
             let completed = completed.clone();
-            let mut notify = notify
-                .try_clone()
-                .context("cloning background job wake channel")?;
+            let notify = notify.clone();
             let worker = thread::Builder::new()
                 .spawn(move || {
                     loop {
@@ -85,7 +86,7 @@ impl<T: Send + 'static> Jobs<T> {
                             // run accepted queued jobs, without blocking on results.
                             continue;
                         }
-                        if signal(&mut notify).is_err() {
+                        if signal(&notify).is_err() {
                             return;
                         }
                     }
@@ -139,6 +140,11 @@ impl<T: Send + 'static> Jobs<T> {
     /// Drain notifications before results: a concurrent publication either gets
     /// consumed here or leaves a readable notification for the next UI turn.
     pub fn latest(&mut self) -> Result<Vec<Completion<T>>> {
+        self.drain_wake()?;
+        self.collect()
+    }
+
+    fn drain_wake(&mut self) -> Result<()> {
         let mut bytes = [0u8; 256];
         loop {
             match self.wake.read(&mut bytes) {
@@ -149,6 +155,10 @@ impl<T: Send + 'static> Jobs<T> {
                 Err(error) => return Err(error).context("reading background job wake channel"),
             }
         }
+        Ok(())
+    }
+
+    fn collect(&mut self) -> Result<Vec<Completion<T>>> {
         let mut completions = Vec::new();
         loop {
             let received = self
@@ -242,12 +252,50 @@ impl<T: Send + 'static> Drop for Jobs<T> {
     }
 }
 
+struct Admission {
+    remote: bool,
+    upload: bool,
+}
+
 struct ScopedDispatcher<T: Send + 'static> {
     jobs: Jobs<T>,
     live: HashSet<u64>,
-    ready: std::collections::HashMap<u64, Vec<Completion<T>>>,
-    remote_pending: HashSet<String>,
+    ready: HashMap<u64, Vec<Completion<T>>>,
+    admitted: HashMap<String, Admission>,
     next: u64,
+}
+
+impl<T: Send + 'static> ScopedDispatcher<T> {
+    fn remote_limit(&self) -> usize {
+        self.jobs.limit.saturating_sub(2).max(1)
+    }
+
+    fn remote_pending(&self) -> usize {
+        self.admitted.values().filter(|job| job.remote).count()
+    }
+
+    fn full(&self) -> bool {
+        self.jobs.pending.len() + self.ready.values().map(Vec::len).sum::<usize>()
+            >= self.jobs.limit
+    }
+
+    fn collect(&mut self) -> Result<()> {
+        for completion in self.jobs.collect()? {
+            self.admitted.remove(&completion.key);
+            let (scope, key) = completion
+                .key
+                .split_once(':')
+                .context("invalid scoped job key")?;
+            let scope = scope.parse::<u64>()?;
+            if self.live.contains(&scope) {
+                self.ready.entry(scope).or_default().push(Completion {
+                    key: key.to_owned(),
+                    result: completion.result,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Generation-local handles share the terminal's eight management workers.
@@ -267,8 +315,8 @@ impl<T: Send + 'static> Scope<T> {
             shared: Arc::new(Mutex::new(ScopedDispatcher {
                 jobs,
                 live: HashSet::from([0]),
-                ready: std::collections::HashMap::new(),
-                remote_pending: HashSet::new(),
+                ready: HashMap::new(),
+                admitted: HashMap::new(),
                 next: 0,
             })),
             id: 0,
@@ -295,6 +343,13 @@ impl<T: Send + 'static> Scope<T> {
         })
     }
 
+    /// Wake the existing poll loop after publishing intermediate job progress.
+    pub fn progress_wake(&self) -> impl Fn() + Send + 'static {
+        let notify = self.shared.lock().unwrap().jobs.notify.clone();
+        move || {
+            let _ = signal(&notify);
+        }
+    }
     fn key(&self, key: &str) -> String {
         format!("{}:{key}", self.id)
     }
@@ -310,10 +365,7 @@ impl<T: Send + 'static> Scope<T> {
 
     pub fn is_full(&self) -> bool {
         let shared = self.shared.lock().unwrap();
-        shared.jobs.pending.len() + shared.ready.values().map(Vec::len).sum::<usize>()
-            >= shared.jobs.limit
-            || (self.remote
-                && shared.remote_pending.len() >= shared.jobs.limit.saturating_sub(2).max(1))
+        shared.full() || (self.remote && shared.remote_pending() >= shared.remote_limit())
     }
 
     pub fn submit(
@@ -321,17 +373,48 @@ impl<T: Send + 'static> Scope<T> {
         key: String,
         job: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<()> {
+        self.submit_job(key, false, job)
+    }
+
+    /// Admit a long upload without using every overall or remote management slot.
+    pub fn submit_upload(
+        &mut self,
+        key: String,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<()> {
+        self.submit_job(key, true, job)
+    }
+
+    fn submit_job(
+        &mut self,
+        key: String,
+        upload: bool,
+        job: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<()> {
         let mut shared = self.shared.lock().unwrap();
+        anyhow::ensure!(!shared.full(), "background job limit reached");
         anyhow::ensure!(
-            shared.jobs.pending.len() + shared.ready.values().map(Vec::len).sum::<usize>()
-                < shared.jobs.limit,
-            "background job limit reached"
-        );
-        anyhow::ensure!(
-            !self.remote
-                || shared.remote_pending.len() < shared.jobs.limit.saturating_sub(2).max(1),
+            !self.remote || shared.remote_pending() < shared.remote_limit(),
             "remote management capacity reached; local workers remain reserved"
         );
+        if upload {
+            const MAX_UPLOADS: usize = 2;
+            let limit = shared.jobs.limit.saturating_sub(1).min(MAX_UPLOADS);
+            anyhow::ensure!(
+                shared.admitted.values().filter(|job| job.upload).count() < limit,
+                "attachment upload capacity reached; management workers remain reserved"
+            );
+            anyhow::ensure!(
+                !self.remote
+                    || shared
+                        .admitted
+                        .values()
+                        .filter(|job| job.remote && job.upload)
+                        .count()
+                        < shared.remote_limit().saturating_sub(1),
+                "remote attachment upload capacity reached; remote management remains reserved"
+            );
+        }
         anyhow::ensure!(
             !shared
                 .ready
@@ -340,9 +423,15 @@ impl<T: Send + 'static> Scope<T> {
             "background job already pending: {key}"
         );
         let key = self.key(&key);
-        if self.remote {
+        if self.remote || upload {
             shared.jobs.submit(key.clone(), job)?;
-            shared.remote_pending.insert(key);
+            shared.admitted.insert(
+                key,
+                Admission {
+                    remote: self.remote,
+                    upload,
+                },
+            );
             Ok(())
         } else {
             shared.jobs.submit(key, job)
@@ -351,40 +440,33 @@ impl<T: Send + 'static> Scope<T> {
 
     pub fn latest(&mut self) -> Result<Vec<Completion<T>>> {
         let mut shared = self.shared.lock().unwrap();
-        for completion in shared.jobs.latest()? {
-            shared.remote_pending.remove(&completion.key);
-            let (scope, key) = completion
-                .key
-                .split_once(':')
-                .context("invalid scoped job key")?;
-            let scope = scope.parse::<u64>()?;
-            if shared.live.contains(&scope) {
-                shared.ready.entry(scope).or_default().push(Completion {
-                    key: key.to_owned(),
-                    result: completion.result,
-                });
-            }
+        // The coordinator owns the descriptor. A child may collect a result
+        // for an already serviced scope but must leave its wake for next turn.
+        if self.id == 0 {
+            shared.jobs.drain_wake()?;
         }
+        shared.collect()?;
         Ok(shared.ready.remove(&self.id).unwrap_or_default())
     }
 
-    /// Called only after the physical UI stops. Never waits holding the shared
-    /// dispatcher lock, so retired generations cannot stall current admissions.
-    pub fn finish(mut self) -> Result<Vec<Completion<T>>> {
+    /// Drain this scope outside the UI loop without consuming its poll wake.
+    /// Never wait holding the shared dispatcher lock.
+    pub fn finish(self) -> Result<Vec<Completion<T>>> {
         let prefix = format!("{}:", self.id);
         let mut completed = Vec::new();
         loop {
-            completed.extend(self.latest()?);
-            if !self
-                .shared
-                .lock()
-                .unwrap()
-                .jobs
-                .pending
-                .iter()
-                .any(|key| key.starts_with(&prefix))
             {
-                return Ok(completed);
+                let mut shared = self.shared.lock().unwrap();
+                shared.collect()?;
+                completed.extend(shared.ready.remove(&self.id).unwrap_or_default());
+                if !shared
+                    .jobs
+                    .pending
+                    .iter()
+                    .any(|key| key.starts_with(&prefix))
+                {
+                    return Ok(completed);
+                }
             }
             thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -409,7 +491,7 @@ fn panic_error(panic: Box<dyn Any + Send>) -> anyhow::Error {
     }
 }
 
-fn signal(notify: &mut UnixStream) -> io::Result<()> {
+fn signal(mut notify: &UnixStream) -> io::Result<()> {
     loop {
         match notify.write(&[1]) {
             Ok(1) => return Ok(()),
@@ -449,6 +531,109 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(first.pop().unwrap().result.unwrap(), 11);
         assert_eq!(second.pop().unwrap().result.unwrap(), 22);
+    }
+
+    #[test]
+    fn long_uploads_leave_local_and_remote_management_admission() {
+        for remote_uploads in [false, true] {
+            let shared = Scope::new(8).unwrap();
+            let mut first = shared.scope_for(remote_uploads).unwrap();
+            let mut second = shared.scope_for(remote_uploads).unwrap();
+            let mut local = shared.scope().unwrap();
+            let mut remote = shared.scope_for(true).unwrap();
+            let (release_first, blocked_first) = mpsc::channel();
+            let (release_second, blocked_second) = mpsc::channel();
+            first
+                .submit_upload("first".into(), move || {
+                    blocked_first.recv()?;
+                    Ok(1)
+                })
+                .unwrap();
+            second
+                .submit_upload("second".into(), move || {
+                    blocked_second.recv()?;
+                    Ok(2)
+                })
+                .unwrap();
+            for scope in [&mut local, &mut remote] {
+                assert!(scope.submit_upload("overflow".into(), || Ok(99)).is_err());
+                let (progress, observed) = mpsc::channel();
+                scope
+                    .submit("manage".into(), move || {
+                        progress.send(())?;
+                        Ok(3)
+                    })
+                    .unwrap();
+                observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            release_first.send(()).unwrap();
+            assert_eq!(first.finish().unwrap().pop().unwrap().result.unwrap(), 1);
+            remote
+                .submit_upload("now available".into(), || Ok(4))
+                .unwrap();
+            release_second.send(()).unwrap();
+            assert_eq!(second.finish().unwrap().pop().unwrap().result.unwrap(), 2);
+            assert_eq!(local.finish().unwrap().pop().unwrap().result.unwrap(), 3);
+            assert_eq!(remote.finish().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn long_remote_upload_cannot_fill_a_smaller_remote_quota() {
+        let shared = Scope::new(4).unwrap();
+        let mut uploading = shared.scope_for(true).unwrap();
+        let mut managing = shared.scope_for(true).unwrap();
+        let (release, blocked) = mpsc::channel();
+        uploading
+            .submit_upload("upload".into(), move || {
+                blocked.recv()?;
+                Ok(1)
+            })
+            .unwrap();
+        assert!(
+            managing
+                .submit_upload("second upload".into(), || Ok(2))
+                .is_err()
+        );
+        managing.submit("manage".into(), || Ok(3)).unwrap();
+        assert_eq!(managing.finish().unwrap().pop().unwrap().result.unwrap(), 3);
+        release.send(()).unwrap();
+        assert_eq!(
+            uploading.finish().unwrap().pop().unwrap().result.unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn retirement_drains_upload_receipt_without_draining_the_ui_wake() {
+        let mut ui = Scope::new(8).unwrap();
+        let mut retiring = ui.scope().unwrap();
+        let mut observing = ui.scope().unwrap();
+        let wake = retiring.progress_wake();
+        let (cancel, canceled) = mpsc::channel();
+        retiring
+            .submit_upload("upload".into(), move || {
+                wake();
+                canceled.recv()?;
+                bail!("upload canceled")
+            })
+            .unwrap();
+        let mut fd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&ui.wake),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+        assert!(observing.latest().unwrap().is_empty());
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        cancel.send(()).unwrap();
+        let mut completed: Vec<Completion<()>> = retiring.finish().unwrap();
+        assert_eq!(
+            completed.pop().unwrap().result.unwrap_err().to_string(),
+            "upload canceled"
+        );
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert!(ui.latest().unwrap().is_empty());
     }
 
     #[test]
