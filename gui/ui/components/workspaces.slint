@@ -1,0 +1,265 @@
+import { Theme } from "theme.slint";
+import { ActionSurface, Caps, Glyph, HeroPanel, Icon, IconTile, Panel } from "controls.slint";
+
+export enum Harness { codex, claude, shell }
+export enum PaneState { waiting, running, idle }
+
+export struct PaneFixture {
+    title: string,
+    harness: Harness,
+    status: PaneState,
+    branch: string,
+    directory: string,
+}
+
+export struct WorkspaceFixture {
+    name: string,
+    host: string,
+    remote: bool,
+    panes: [PaneFixture],
+}
+
+export global PaneStyle {
+    pure public function harness-name(harness: Harness) -> string {
+        return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude" : "Shell";
+    }
+
+    pure public function harness-glyph(harness: Harness) -> Glyph {
+        return harness == Harness.codex ? Glyph.codex : harness == Harness.claude ? Glyph.claude : Glyph.shell;
+    }
+
+    pure public function harness-tint(harness: Harness) -> color {
+        return harness == Harness.codex ? Theme.violet : harness == Harness.claude ? Theme.peach : Theme.secondary;
+    }
+
+    pure public function status-name(status: PaneState) -> string {
+        return status == PaneState.waiting ? "Waiting" : status == PaneState.running ? "Running" : "Idle";
+    }
+
+    pure public function status-tint(status: PaneState) -> color {
+        return status == PaneState.waiting ? Theme.amber : status == PaneState.running ? Theme.green : Theme.muted;
+    }
+
+    pure public function host-label(workspace: WorkspaceFixture) -> string {
+        return workspace.host + (workspace.remote ? " · SSH" : " · Local");
+    }
+}
+
+export component StatusBadge inherits Rectangle {
+    in property <PaneState> status;
+    private property <color> tint: PaneStyle.status-tint(root.status);
+
+    width: contents.preferred-width;
+    height: 23px;
+    border-radius: 6px;
+    background: root.tint.with-alpha(0.09);
+
+    contents := HorizontalLayout {
+        spacing: 5px;
+        padding-left: 7px;
+        padding-right: 7px;
+
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            border-radius: 3px;
+            background: root.tint;
+        }
+        Text {
+            text: PaneStyle.status-name(root.status);
+            color: root.tint;
+            font-size: 11px;
+            font-weight: 650;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component PaneRow inherits ActionSurface {
+    in property <PaneFixture> pane;
+    in property <bool> compact;
+    in property <bool> restore-focus;
+
+    label: root.pane.title + ", " + PaneStyle.harness-name(root.pane.harness) + ", " + PaneStyle.status-name(root.pane.status);
+    height: root.compact ? 53px : 63px;
+
+    changed restore-focus => {
+        if (root.restore-focus) { root.focus-action(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 7px;
+        spacing: root.width < 300px ? 7px : 10px;
+
+        IconTile {
+            glyph: PaneStyle.harness-glyph(root.pane.harness);
+            tint: PaneStyle.harness-tint(root.pane.harness);
+            size: root.compact ? 32px : 36px;
+        }
+
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            Text {
+                text: root.pane.title;
+                color: Theme.ink;
+                font-weight: 650;
+                font-size: 14px;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Text {
+                text: PaneStyle.harness-name(root.pane.harness) + " · " + root.pane.branch;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+
+        StatusBadge { status: root.pane.status; }
+        Icon { glyph: Glyph.chevron; tint: Theme.muted; size: 15px; }
+    }
+}
+
+export component WorkspaceCard inherits Panel {
+    in property <WorkspaceFixture> workspace;
+    in property <bool> compact;
+    in property <bool> enabled: true;
+    in property <int> restore-pane: -1;
+    callback open-pane(int);
+    callback reveal(length, length);
+
+    preferred-height: group.preferred-height;
+
+    group := VerticalLayout {
+        padding: 4px;
+
+        HorizontalLayout {
+            height: root.compact ? 48px : 54px;
+            spacing: 10px;
+            padding-left: 9px;
+            padding-right: 9px;
+
+            IconTile {
+                glyph: root.workspace.remote ? Glyph.remote : Glyph.layers;
+                tint: root.workspace.remote ? Theme.green : Theme.violet;
+                size: 31px;
+            }
+
+            VerticalLayout {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                alignment: center;
+
+                Text {
+                    text: root.workspace.name;
+                    color: Theme.ink;
+                    font-size: 16px;
+                    font-weight: 750;
+                    overflow: elide;
+                }
+                Text {
+                    text: PaneStyle.host-label(root.workspace);
+                    color: Theme.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+
+            Rectangle {
+                width: count.preferred-width + 16px;
+                height: 23px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.inset;
+
+                count := Caps {
+                    text: root.workspace.panes.length + (root.workspace.panes.length == 1 ? " pane" : " panes");
+                    horizontal-alignment: center;
+                    letter-spacing: 0px;
+                    font-weight: 500;
+                }
+            }
+        }
+
+        for pane[index] in root.workspace.panes: VerticalLayout {
+            Rectangle {
+                height: 1px;
+                background: Theme.rule;
+            }
+            row := PaneRow {
+                pane: pane;
+                compact: root.compact;
+                enabled: root.enabled;
+                restore-focus: root.restore-pane == index;
+                activated => { root.open-pane(index); }
+                focused => { root.reveal(row.absolute-position.y, row.height); }
+            }
+        }
+    }
+}
+
+export component WorkspaceHero inherits HeroPanel {
+    in property <bool> compact;
+
+    preferred-height: root.compact ? 115px : 151px;
+    clip: true;
+
+    Path {
+        visible: root.width >= 290px;
+        x: root.width - self.width + 9px;
+        y: root.height - self.height + 8px;
+        width: min(root.width * 0.41 + 15px, 185px);
+        height: self.width * 0.73;
+        viewbox-width: 160;
+        viewbox-height: 116;
+        stroke: #b7a4fa50;
+        stroke-width: 1px;
+        fill: #b29af418;
+        commands: "M 62 26 L 108 7 L 157 27 L 111 47 Z M 42 46 L 88 27 L 137 47 L 91 67 Z M 22 67 L 68 48 L 117 68 L 71 88 Z M 22 67 V 84 L 71 105 L 117 85 V 68 L 71 88 V 105";
+    }
+    Path {
+        visible: root.width >= 290px;
+        x: root.width - self.width + 9px;
+        y: root.height - self.height + 8px;
+        width: min(root.width * 0.41 + 15px, 185px);
+        height: self.width * 0.73;
+        viewbox-width: 160;
+        viewbox-height: 116;
+        stroke: #dacaffaa;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        stroke-width: 1.4px;
+        commands: "M 50 62 L 56 65 L 50 68 M 62 70 L 71 74 M 128 62 V 93 L 82 113 M 145 41 V 82 M 18 105 H 31 M 24.5 98.5 V 111.5";
+    }
+
+    VerticalLayout {
+        padding-left: root.compact ? 16px : 20px;
+        padding-right: 12px;
+        spacing: root.compact ? 5px : 8px;
+        alignment: center;
+
+        Caps { text: "MOBILE CONSOLE"; color: Theme.violet; }
+        Text {
+            text: "Workspaces";
+            color: Theme.ink;
+            font-size: root.compact ? 32px : 39px;
+            font-weight: 780;
+            letter-spacing: -0.75px;
+            overflow: elide;
+        }
+        Text {
+            text: "Sample sessions and panes";
+            color: Theme.secondary;
+            font-size: 13px;
+            overflow: elide;
+        }
+    }
+}

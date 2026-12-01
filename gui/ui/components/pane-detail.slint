@@ -1,0 +1,157 @@
+import { Theme } from "theme.slint";
+import { Caps, Glyph, HeroPanel, IconTile, Panel } from "controls.slint";
+import { PaneFixture, PaneStyle, StatusBadge, WorkspaceFixture } from "workspaces.slint";
+
+component PaneHero inherits HeroPanel {
+    in property <PaneFixture> pane;
+    in property <string> workspace-name;
+    in property <bool> compact;
+
+    preferred-height: content.preferred-height;
+    clip: true;
+
+    Path {
+        width: 130px;
+        height: 107px;
+        x: root.width - self.width + 21px;
+        y: -3px;
+        viewbox-width: 130;
+        viewbox-height: 107;
+        stroke: #b7a4fa32;
+        stroke-width: 1px;
+        commands: "M 35 -5 A 77 77 0 0 0 131 93 M 53 -5 A 60 60 0 0 0 131 76 M 71 -5 A 44 44 0 0 0 131 59 M 89 -5 A 28 28 0 0 0 131 42";
+    }
+
+    content := VerticalLayout {
+        padding: root.compact ? 14px : 20px;
+        spacing: 9px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 9px;
+
+            IconTile {
+                glyph: PaneStyle.harness-glyph(root.pane.harness);
+                tint: PaneStyle.harness-tint(root.pane.harness);
+                size: root.compact ? 30px : 37px;
+            }
+            Caps {
+                text: "PANE  /  " + root.workspace-name;
+                color: Theme.violet;
+                horizontal-stretch: 1;
+            }
+            StatusBadge { status: root.pane.status; }
+        }
+
+        Text {
+            text: root.pane.title;
+            font-size: root.compact ? 28px : 34px;
+            font-weight: 780;
+            letter-spacing: -0.5px;
+            color: Theme.ink;
+            wrap: word-wrap;
+        }
+        Text {
+            text: PaneStyle.harness-name(root.pane.harness);
+            color: Theme.secondary;
+            font-size: 13px;
+        }
+    }
+}
+
+component PaneFact inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <bool> code;
+
+    spacing: 9px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    padding-left: 13px;
+    padding-right: 13px;
+
+    Text {
+        width: 82px;
+        text: root.name;
+        font-size: 12px;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: root.value;
+        color: Theme.ink;
+        font-size: 13px;
+        font-family: root.code ? Theme.mono : "";
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component PaneFacts inherits Panel {
+    in property <PaneFixture> pane;
+    in property <WorkspaceFixture> workspace;
+
+    preferred-height: facts.preferred-height;
+    facts := VerticalLayout {
+        padding: 3px;
+
+        PaneFact { name: "Workspace"; value: root.workspace.name; }
+        Rectangle { height: 1px; background: Theme.rule; }
+        PaneFact { name: "Host"; value: PaneStyle.host-label(root.workspace); }
+        Rectangle { height: 1px; background: Theme.rule; }
+        PaneFact { name: "Branch"; value: root.pane.branch; code: true; }
+        Rectangle { height: 1px; background: Theme.rule; }
+        PaneFact { name: "Directory"; value: root.pane.directory; code: true; }
+    }
+}
+
+component TerminalNotice inherits Panel {
+    preferred-height: area.preferred-height;
+    background: Theme.inset;
+
+    area := HorizontalLayout {
+        padding: 13px;
+        spacing: 11px;
+
+        IconTile { glyph: Glyph.terminal; size: 37px; tint: Theme.muted; }
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            spacing: 4px;
+            alignment: center;
+            Text {
+                text: "Terminal not connected";
+                color: Theme.ink;
+                font-weight: 650;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Sample metadata only. No live output or input.";
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component PaneDetail inherits VerticalLayout {
+    in property <PaneFixture> pane;
+    in property <WorkspaceFixture> workspace;
+    in property <bool> compact;
+
+    spacing: root.compact ? 10px : 14px;
+    alignment: start;
+
+    PaneHero {
+        pane: root.pane;
+        workspace-name: root.workspace.name;
+        compact: root.compact;
+    }
+    Caps { text: "PANE DETAILS"; }
+    PaneFacts { pane: root.pane; workspace: root.workspace; }
+    TerminalNotice {}
+}

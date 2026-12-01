@@ -143,6 +143,21 @@
               pkgs.xdotool
             ];
           };
+          mobile = pkgs.mkShell {
+            name = "bkpr-mobile-design";
+            packages = [
+              ((toolchainFor pkgs).override { targets = [ "wasm32-unknown-unknown" ]; })
+              pkgs.trunk
+              pkgs.wasm-bindgen-cli
+              (pkgs.writeShellScriptBin "mobile-preview" ''
+                cd "$(${pkgs.git}/bin/git rev-parse --show-toplevel)/gui/preview" || exit 1
+                # Trunk parses NO_COLOR as a boolean, unlike other CLI tools.
+                unset NO_COLOR
+                exec trunk serve "$@"
+              '')
+            ];
+            CARGO_BUILD_JOBS = "8";
+          };
           harnesses = pkgs.mkShell {
             name = "bkpr-harnesses";
             inputsFrom = [ self.devShells.${system}.default ];

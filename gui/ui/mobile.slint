@@ -1,0 +1,230 @@
+import { Theme } from "components/theme.slint";
+import { ActionSurface, Caps, Glyph, Icon, SceneScroll } from "components/controls.slint";
+import { Harness, PaneState, WorkspaceCard, WorkspaceFixture, WorkspaceHero } from "components/workspaces.slint";
+import { PaneDetail } from "components/pane-detail.slint";
+
+component Wordmark inherits HorizontalLayout {
+    spacing: 9px;
+
+    Rectangle {
+        width: 31px;
+        height: 31px;
+        border-radius: 9px;
+        background: @linear-gradient(145deg, #ddceff 0%, #aa8cf5 100%);
+        Icon { glyph: Glyph.mark; size: 23px; tint: #211a35; }
+    }
+    Text {
+        text: "bkpr";
+        color: Theme.ink;
+        font-size: 21px;
+        font-weight: 780;
+        letter-spacing: -0.5px;
+        vertical-alignment: center;
+    }
+}
+
+component PreviewTag inherits Rectangle {
+    width: tag.preferred-width + 16px;
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: #44375c;
+    background: #282136;
+    tag := Caps {
+        text: "DESIGN PREVIEW";
+        color: Theme.violet;
+        font-size: 10px;
+        horizontal-alignment: center;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Bkpr · Mobile Design Preview";
+    preferred-width: 430px;
+    preferred-height: 840px;
+    min-width: 260px;
+    min-height: 200px;
+    default-font-size: 14px;
+    background: @linear-gradient(150deg, #272137 0%, #14151f 54%, #182226 100%);
+    forward-focus: navigation-keys;
+
+    private property <bool> compact: root.height < 630px;
+    private property <length> gutter: root.width < 345px ? 13px : root.width < 500px ? 18px : 24px;
+    private property <bool> showing-pane;
+    private property <int> selected-workspace: 0;
+    private property <int> selected-pane: -1;
+    private property <float> navigation-progress: root.showing-pane ? 1 : 0;
+    animate navigation-progress { duration: Theme.navigation; easing: ease-in-out; }
+
+    private property <[WorkspaceFixture]> workspaces: [
+        {
+            name: "bkpr",
+            host: "devbox",
+            remote: false,
+            panes: [
+                { title: "Mobile design", harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
+                { title: "Native review", harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
+                { title: "Project shell", harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/projects/bkpr" },
+            ],
+        },
+        {
+            name: "lab-notes",
+            host: "buildbox",
+            remote: true,
+            panes: [
+                { title: "Release checklist", harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
+                { title: "Notes shell", harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
+            ],
+        },
+    ];
+
+    function open-pane(workspace: int, pane: int) {
+        root.selected-workspace = workspace;
+        root.selected-pane = pane;
+        detail.reset-scroll();
+        root.showing-pane = true;
+        back.focus-action();
+    }
+
+    navigation-keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.showing-pane) {
+                root.showing-pane = false;
+                return accept;
+            }
+            if (event.text == Key.PageDown || event.text == Key.PageUp) {
+                let direction = event.text == Key.PageDown ? 1 : -1;
+                if (root.showing-pane) {
+                    detail.scroll-by(direction * detail.height * 0.85);
+                } else {
+                    overview.scroll-by(direction * overview.height * 0.85);
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: min(parent.width, 574px);
+            background: Theme.canvas;
+            clip: true;
+
+            pages := Rectangle {
+                y: header.height;
+                height: parent.height - header.height;
+                clip: true;
+
+                overview := SceneScroll {
+                    x: -root.navigation-progress * parent.width;
+                    visible: root.navigation-progress < 1;
+                    enabled: !root.showing-pane;
+                    body-height: overview-content.preferred-height;
+
+                    overview-content := VerticalLayout {
+                        y: 0px;
+                        width: overview.width;
+                        height: self.preferred-height;
+                        padding-left: root.gutter;
+                        padding-right: root.gutter;
+                        padding-top: root.compact ? 11px : 19px;
+                        padding-bottom: 16px;
+                        spacing: root.compact ? 9px : 13px;
+
+                        WorkspaceHero { compact: root.compact; }
+
+                        HorizontalLayout {
+                            height: 23px;
+                            padding-left: 1px;
+                            padding-right: 1px;
+
+                            Caps { text: "WORKSPACE INDEX"; horizontal-stretch: 1; }
+                            Caps { text: root.workspaces.length + " workspaces"; letter-spacing: 0px; font-weight: 500; }
+                        }
+
+                        for workspace[index] in root.workspaces: WorkspaceCard {
+                            workspace: workspace;
+                            compact: root.compact;
+                            enabled: !root.showing-pane;
+                            restore-pane: !root.showing-pane && root.selected-workspace == index ? root.selected-pane : -1;
+                            open-pane(pane) => { root.open-pane(index, pane); }
+                            reveal(window-y, height) => { overview.reveal(window-y, height); }
+                        }
+
+                        Text {
+                            height: 21px;
+                            text: "Sample data · No daemon connected";
+                            font-size: 11px;
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                detail := SceneScroll {
+                    x: (1 - root.navigation-progress) * parent.width;
+                    visible: root.showing-pane || root.navigation-progress > 0;
+                    enabled: root.showing-pane;
+                    background: Theme.canvas;
+                    body-height: detail-content.preferred-height;
+
+                    detail-content := PaneDetail {
+                        y: 0px;
+                        width: detail.width;
+                        height: self.preferred-height;
+                        padding-left: root.gutter;
+                        padding-right: root.gutter;
+                        padding-top: root.compact ? 11px : 19px;
+                        padding-bottom: 16px;
+                        compact: root.compact;
+                        workspace: root.workspaces[root.selected-workspace];
+                        pane: self.workspace.panes[max(0, root.selected-pane)];
+                    }
+                }
+            }
+
+            header := Rectangle {
+                y: 0px;
+                height: root.compact ? 49px : 59px;
+                background: Theme.masthead;
+
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.rule; }
+
+                Wordmark {
+                    height: 31px;
+                    x: root.gutter;
+                    width: self.preferred-width;
+                    visible: !root.showing-pane;
+                }
+
+                back := ActionSurface {
+                    visible: root.showing-pane;
+                    enabled: root.showing-pane;
+                    label: "Back to Workspaces";
+                    x: root.gutter - 4px;
+                    width: 134px;
+                    height: 44px;
+                    activated => { root.showing-pane = false; }
+
+                    HorizontalLayout {
+                        spacing: 7px;
+                        padding-left: 5px;
+                        alignment: start;
+
+                        Icon { glyph: Glyph.back; tint: Theme.violet; size: 20px; }
+                        Text {
+                            text: "Workspaces";
+                            font-size: 14px;
+                            font-weight: 650;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                PreviewTag { x: parent.width - self.width - root.gutter; }
+            }
+        }
+    }
+}
