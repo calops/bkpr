@@ -42,7 +42,9 @@ export component WorkspaceChat inherits Rectangle {
     in-out property <bool> channels-open;
     private property <float> menu-progress: root.channels-open ? 1 : 0;
     animate menu-progress { duration: Theme.navigation; easing: ease-out; }
-    changed active => { root.channels-open = false; if (root.active) { thread.content-y = 0px; } }
+    function show-latest() { thread.content-y = min(0px, thread.height - thread.content-height); }
+    changed active => { root.channels-open = false; if (root.active) { root.show-latest(); } }
+    changed channel => { if (root.active) { root.show-latest(); } }
 
     background: Theme.card-face;
     clip: true;

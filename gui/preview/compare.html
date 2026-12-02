@@ -15,19 +15,23 @@
 
     main {
       display: grid;
-      grid-template-columns: repeat(2, minmax(260px, 393px));
+      /* Leave room for both page insets, the caption, and its bottom margin. */
+      grid-template-columns: repeat(2, minmax(0, min(393px, calc((100dvh - 61px) * .45))));
       justify-content: safe center;
       gap: 16px;
     }
 
     figure { margin: 0; }
-    figcaption { margin-bottom: 8px; }
+    figcaption { margin-bottom: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .phone { position: relative; aspect-ratio: 9 / 20; container-type: inline-size; overflow: hidden; }
 
     iframe {
       display: block;
-      width: 100%;
-      height: auto;
-      aspect-ratio: 9 / 20;
+      position: absolute;
+      width: 393px;
+      height: calc(393px * 20 / 9);
+      transform-origin: top left;
+      transform: scale(calc(100cqw / 393px));
       border: 0;
       background: light-dark(#fafafa, #131313);
     }
@@ -41,11 +45,11 @@
   <main>
     <figure>
       <figcaption>PaperColor Light</figcaption>
-      <iframe class="light" title="PaperColor Light mobile preview"></iframe>
+      <div class="phone"><iframe class="light" title="PaperColor Light mobile preview"></iframe></div>
     </figure>
     <figure>
       <figcaption>PaperColor Dark</figcaption>
-      <iframe class="dark" title="PaperColor Dark mobile preview"></iframe>
+      <div class="phone"><iframe class="dark" title="PaperColor Dark mobile preview"></iframe></div>
     </figure>
   </main>
   <script>
