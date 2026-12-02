@@ -65,3 +65,5 @@ adb -s "$serial" uninstall dev.bkpr.preview
 3. **Connect** lists this host’s real sessions via `bkpr list`. Choose a session and workspace. Select a pane to watch its canonical scene, or **Workspace chat** to list channels and page through their history without marking anything read. Each visit freezes host trust and credentials. A replaced session or runtime fails closed. The observer never takes size or input ownership. Disconnect, focus loss, surface loss and backgrounding revoke presentation and cancel SSH. Returning to the activity requires another tap.
 
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
+
+The emulator checks that a fresh workspace's `#desk` opens with an empty history and no attached pane. It then uses Back to select a live terminal, backgrounds the app, and checks for a clean detach before an explicit reconnect.
