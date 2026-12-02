@@ -22,11 +22,13 @@
         navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
         created: (...args) => comparison.changed(frame, "addSample", args),
         posted: (...args) => comparison.changed(frame, "addMessage", args),
-        ready(showView, addSample, addMessage) {
+        attached: (...args) => comparison.changed(frame, "addAttachment", args),
+        ready(showView, addSample, addMessage, addAttachment) {
           queueMicrotask(() => {
             bridge.showView = showView;
             bridge.addSample = addSample;
             bridge.addMessage = addMessage;
+            bridge.addAttachment = addAttachment;
             comparison.ready(frame, bridge);
           });
         },

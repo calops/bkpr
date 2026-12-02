@@ -283,7 +283,9 @@ cache; Bkpr rebuilds it as needed.
 
 ## Mobile UI design preview
 
-The preview opens on **Sessions**. Each session lists its connection, waiting
+The preview opens on **Sessions**. Mobile sessions belong to remote hosts.
+**Attach session** adds an existing sample session to the list without opening
+an SSH connection or creating a session. Each session lists its host, waiting
 workspaces and unread notifications. Tap the session name for its workspace
 list, or tap a workspace summary to open that list with its panes expanded.
 Otherwise workspaces start collapsed. Tap a workspace to show or hide its panes, or

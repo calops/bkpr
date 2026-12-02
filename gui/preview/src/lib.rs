@@ -16,7 +16,14 @@ extern "C" {
 
     fn posted(workspace: i32, channel: i32, row: i32, text: &str);
 
-    fn ready(show_view: JsValue, add_sample: JsValue, add_message: JsValue);
+    fn attached(session: i32);
+
+    fn ready(
+        show_view: JsValue,
+        add_sample: JsValue,
+        add_message: JsValue,
+        add_attachment: JsValue,
+    );
 }
 
 const CHANNELS: i32 = 2;
@@ -124,7 +131,50 @@ fn install_session_summary(app: &AppWindow) {
     app.set_unread(rows(unread));
 }
 
+fn install_session_attachments(app: &AppWindow) {
+    let mut attached = Vec::new();
+    let mut available = Vec::new();
+    for (index, session) in app.get_sessions().iter().enumerate() {
+        let target = if session.initially_attached {
+            &mut attached
+        } else {
+            &mut available
+        };
+        target.push(index as i32);
+    }
+    app.set_attached(rows(attached));
+    app.set_available(rows(available));
+}
+
+fn attach_sample(app: &AppWindow, session: i32) -> bool {
+    let available = app.get_available();
+    let Some(row) = available.iter().position(|index| index == session) else {
+        return false;
+    };
+    let attached = app.get_attached();
+    available
+        .remove_row(row)
+        .expect("available session model supports removal");
+    attached
+        .insert_row(attached.row_count(), session)
+        .expect("attached session model supports insertion");
+    true
+}
+
 fn install_local_actions(app: &AppWindow, comparison: bool) {
+    install_session_attachments(app);
+
+    let weak = app.as_weak();
+    app.on_attach_sample(move |session| {
+        let accepted = weak
+            .upgrade()
+            .is_some_and(|app| attach_sample(&app, session));
+        if accepted && comparison {
+            attached(session);
+        }
+        accepted
+    });
+
     let workspaces = app.get_workspaces().row_count();
     let threads = workspaces * CHANNELS as usize;
     app.set_added_panes(empty_lists(workspaces));
@@ -201,10 +251,17 @@ fn connect_comparison(app: &AppWindow) {
             }
         },
     );
+    let weak = app.as_weak();
+    let add_attachment = Closure::<dyn Fn(i32)>::own_aborting(move |session| {
+        if let Some(app) = weak.upgrade() {
+            attach_sample(&app, session);
+        }
+    });
     ready(
         show_view.into_js_value(),
         add_sample.into_js_value(),
         add_message.into_js_value(),
+        add_attachment.into_js_value(),
     );
 }
 

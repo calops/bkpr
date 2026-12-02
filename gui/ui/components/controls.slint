@@ -24,6 +24,14 @@ export component Caps inherits Text {
     overflow: elide;
 }
 
+export component HostLabel inherits HorizontalLayout {
+    in property <string> host;
+    spacing: 5px;
+    alignment: start;
+    Image { width: 14px; image-fit: contain; source: @image-url("../icons/server.svg"); colorize: Theme.muted; accessible-role: none; }
+    Caps { text: root.host; color: Theme.secondary; min-width: 0px; }
+}
+
 export component Panel inherits Rectangle {
     background: Theme.card-face;
     border-radius: Theme.card-radius;
@@ -33,6 +41,24 @@ export component Panel inherits Rectangle {
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 6px;
     drop-shadow-color: black.with-alpha(Theme.dark ? 0.72 : 0.23);
+
+    @children
+}
+
+export component GlassSurface inherits Rectangle {
+    in property <color> tint: Theme.canvas;
+    in property <float> focus-rim-opacity: 0;
+
+    border-radius: self.height / 2;
+    backdrop-blur: 8px;
+    background: root.tint.with-alpha(Theme.dark ? 0.68 : 0.73);
+    border-width: 1px;
+    border-color: root.focus-rim-opacity > 0
+        ? Theme.accent.with-alpha(root.focus-rim-opacity)
+        : Theme.ink.with-alpha(0.20);
+    drop-shadow-color: black.with-alpha(Theme.dark ? 0.44 : 0.15);
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 9px;
 
     @children
 }
@@ -49,6 +75,9 @@ export component ActionSurface inherits Rectangle {
     in property <string> label;
     in property <bool> selected: false;
     in property <bool> beveled: false;
+    out property <bool> action-has-focus: root.enabled && keys.has-focus;
+    out property <bool> action-pressed: root.enabled && hit.pressed;
+    out property <bool> action-hovered: root.enabled && hit.has-hover;
     callback activated;
     callback focused;
 
@@ -56,8 +85,8 @@ export component ActionSurface inherits Rectangle {
 
     border-radius: Theme.tile-radius;
     border-width: 1px;
-    border-color: keys.has-focus && root.enabled ? Theme.accent : transparent;
-    background: !root.enabled || root.selected ? transparent : hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : transparent;
+    border-color: root.action-has-focus ? Theme.accent : transparent;
+    background: root.selected ? transparent : root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : transparent;
     animate background, border-color { duration: Theme.feedback; easing: ease-out; }
 
     accessible-role: button;
@@ -131,6 +160,43 @@ export component PillButton inherits ActionSurface {
     height: 44px;
     border-radius: self.height / 2;
     face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; primary: root.primary; }
+}
+
+export component GlassAttachButton inherits ActionSurface {
+    label: "Attach session";
+    width: contents.preferred-width + 32px;
+    height: 48px;
+    border-width: 0px;
+    border-color: transparent;
+    background: transparent;
+
+    GlassSurface {
+        tint: root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : Theme.canvas;
+        focus-rim-opacity: root.action-has-focus ? 1 : 0;
+        animate background, border-color { duration: Theme.feedback; easing: ease-out; }
+    }
+
+    contents := HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        Rectangle {
+            width: 18px;
+            Path {
+                width: 18px; height: 18px;
+                viewbox-width: 24; viewbox-height: 24;
+                stroke: root.enabled ? Theme.ink : Theme.muted;
+                stroke-width: 2px; stroke-line-cap: round;
+                commands: "M 12 5 V 19 M 5 12 H 19";
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.ink : Theme.muted;
+            font-size: 14px; font-weight: 600;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
 }
 
 export component SceneScroll inherits Rectangle {

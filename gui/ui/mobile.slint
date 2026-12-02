@@ -1,5 +1,5 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, BackArrow, SceneScroll } from "components/controls.slint";
+import { ActionSurface, BackArrow, GlassAttachButton, HostLabel, Panel, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
@@ -20,20 +20,28 @@ export component AppWindow inherits Window {
     private property <length> gutter: root.width < 345px ? 13px : root.width < 500px ? 18px : 24px;
     private property <int> sessions-route: -5;
     private property <int> workspace-entry: -6;
+    private property <int> attach-route: -7;
+    private property <bool> attaching: root.view == root.attach-route;
+    private property <float> attach-progress: root.attaching ? 1 : 0;
+    animate attach-progress { duration: Theme.navigation; easing: ease-out; }
     private property <int> view: root.sessions-route;
     private property <bool> listing: root.view == root.sessions-route;
     private property <int> entry-workspace: -1;
     private property <int> session-index: root.workspaces[root.selected-workspace].session;
     private property <SessionFixture> session: root.sessions[root.session-index];
     out property <[SessionFixture]> sessions: [
-        { name: "Workbench", host: "devbox", remote: false },
-        { name: "Build lab", host: "buildbox", remote: true },
+        { name: "Workbench", host: "devbox", initially-attached: true },
+        { name: "Build lab", host: "buildbox", initially-attached: true },
+        { name: "Review", host: "devbox", initially-attached: false },
     ];
     in property <[[int]]> members;
+    in property <[int]> attached;
+    in property <[int]> available;
+    callback attach-sample(int) -> bool;
     in property <[PaneState]> states;
     in property <[int]> waiting;
     in property <[int]> unread;
-    private property <float> list-progress: root.listing ? 0 : 1;
+    private property <float> list-progress: root.listing || root.attaching ? 0 : 1;
     animate list-progress { duration: Theme.navigation; easing: ease-out; }
     // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
     private property <int> desk-route: -3;
@@ -89,6 +97,12 @@ export component AppWindow inherits Window {
             team: [{ author: "You", own: true, body: "Keep release checks here." }],
             panes: [{ title: "Build shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/build/bkpr" }],
         },
+        {
+            name: "code-review", session: 2, projects: [root.mux-project],
+            desk: [{ author: "You", own: true, body: "Which patch is ready to review?" }],
+            team: [{ author: "You", own: true, body: "Leave review notes here." }],
+            panes: [{ title: "Review shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/review/bkpr" }],
+        },
     ];
 
     in property <[[PaneFixture]]> added-panes;
@@ -102,7 +116,7 @@ export component AppWindow inherits Window {
 
     public function show-view(workspace: int, pane: int) {
         if (workspace < 0 || workspace >= root.workspaces.length) { return; }
-        if (pane < root.workspace-entry || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
+        if (pane < root.attach-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
         if (root.listing || pane == root.sessions-route || pane == root.workspace-entry) {
             root.entry-workspace = pane == root.workspace-entry ? workspace : -1;
             root.selected-pane = -1;
@@ -114,10 +128,13 @@ export component AppWindow inherits Window {
 
     function navigate(workspace: int, pane: int) {
         let entering-chat = !root.chatting && (pane == root.desk-route || pane == root.desk-route - 1);
+        let cancelling-attach = root.attaching && pane == root.sessions-route;
         root.show-view(workspace, pane);
         if (root.showing-pane) { back.focus-action(); }
         if (root.picking-agent) { picker.focus-first(); }
         if (entering-chat) { chat.focus-back(); }
+        if (root.attaching) { attach-back.focus-action(); }
+        if (cancelling-attach) { attach-button.focus-action(); }
         root.navigated(workspace, pane);
     }
 
@@ -130,7 +147,7 @@ export component AppWindow inherits Window {
         focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape && !root.listing) {
-                root.navigate(root.selected-workspace, root.view == -1 ? root.sessions-route : -1);
+                root.navigate(root.selected-workspace, root.view == -1 || root.attaching ? root.sessions-route : -1);
                 return accept;
             }
             if (root.view == -1 && (event.text == Key.PageDown || event.text == Key.PageUp)) {
@@ -149,14 +166,14 @@ export component AppWindow inherits Window {
             directory := VerticalLayout {
                 y: 0px; width: session-list.width; height: self.preferred-height;
                 padding-left: root.gutter; padding-right: root.gutter;
-                padding-top: root.compact ? 11px : 19px; padding-bottom: 16px; spacing: 13px;
+                padding-top: root.compact ? 11px : 19px; padding-bottom: attach-button.height + 30px; spacing: 13px;
                 HorizontalLayout {
                     height: root.compact ? 43px : 53px;
                     Text { text: "Sessions"; color: Theme.ink; font-size: root.compact ? 27px : 32px; font-weight: 650; letter-spacing: -1px; vertical-alignment: center; horizontal-stretch: 1; }
                     Image { width: parent.height; source: Theme.dark ? @image-url("../../assets/logo/bkpr-logo-dark.svg") : @image-url("../../assets/logo/bkpr-logo-light.svg"); image-fit: contain; }
                 }
-                for item[index] in root.sessions: SessionCard {
-                    session: item; members: root.members[index]; workspaces: root.workspaces;
+                for index in root.attached: SessionCard {
+                    session: root.sessions[index]; members: root.members[index]; workspaces: root.workspaces;
                     states: root.states; waiting: root.waiting[index]; unread: root.unread[index]; enabled: root.listing;
                     open-session => { root.navigate(root.members[index][0], -1); }
                     open-workspace(workspace) => { root.navigate(workspace, root.workspace-entry); }
@@ -164,6 +181,12 @@ export component AppWindow inherits Window {
                 }
                 Text { text: "Sample data · No daemon connected"; color: Theme.muted; font-family: Theme.mono; font-size: 11px; }
             }
+        }
+
+        attach-button := GlassAttachButton {
+            x: session-list.x + root.gutter; y: parent.height - self.height - 16px;
+            visible: root.list-progress < 1; enabled: root.listing;
+            activated => { root.navigate(root.selected-workspace, root.attach-route); }
         }
 
         overview := SceneScroll {
@@ -203,7 +226,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Text { text: root.session.host + (root.session.remote ? " · SSH" : " · Local"); font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                    HostLabel { host: root.session.host; }
                 }
 
                 for index in (root.listing ? [] : root.members[root.session-index]): WorkspaceCard {
@@ -272,6 +295,51 @@ export component AppWindow inherits Window {
             select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
             edit-draft(text) => { root.edit-draft(root.selected-workspace, root.channel, text); }
             post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+        }
+
+        attach-page := SceneScroll {
+            x: (parent.width - self.width) / 2 + (1 - root.attach-progress) * parent.width;
+            width: min(parent.width, 574px); visible: root.attach-progress > 0;
+            enabled: root.attaching; background: Theme.backdrop; clip: true;
+            body-height: attach-content.preferred-height;
+            attach-content := VerticalLayout {
+                y: 0px; width: attach-page.width; height: self.preferred-height;
+                padding: root.gutter; spacing: 14px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    attach-back := ActionSurface {
+                        width: 44px; height: 44px; enabled: root.attaching; label: "Back to sessions";
+                        activated => { root.navigate(root.selected-workspace, root.sessions-route); }
+                        BackArrow {}
+                    }
+                    Text { text: "Attach session"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
+                }
+                Text {
+                    text: root.available.length > 0 ? "Choose an existing session on a remote host." : "All available sessions are attached.";
+                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+                }
+                for index in root.available: Panel {
+                    height: 68px;
+                    ActionSurface {
+                        enabled: root.attaching; label: "Attach to " + root.sessions[index].name + " on " + root.sessions[index].host;
+                        activated => {
+                            let workspace = root.members[index][0];
+                            if (root.attach-sample(index)) { root.navigate(workspace, -1); }
+                        }
+                        focused => { attach-page.reveal(self.absolute-position.y, self.height); }
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 14px;
+                            VerticalLayout {
+                                alignment: center; spacing: 3px; horizontal-stretch: 1;
+                                Text { text: root.sessions[index].name; color: Theme.ink; font-size: 18px; font-weight: 650; }
+                                HostLabel { host: root.sessions[index].host; }
+                            }
+                            Text { text: "Attach →"; color: Theme.accent; font-weight: 600; vertical-alignment: center; }
+                        }
+                    }
+                }
+                Text { text: "Sample hosts · No SSH connection is opened"; color: Theme.muted; font-size: 12px; }
+            }
         }
 
         picker := AgentPicker {
