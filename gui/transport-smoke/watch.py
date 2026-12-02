@@ -195,7 +195,7 @@ class NativeWindow:
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
 
-    def click_label(self, client, window, text, label, deadline, *, field=False, beside=None, bottom=False, form=False):
+    def click_label(self, client, window, text, label, deadline, *, field=False, beside=None, bottom=False, form=False, observe_only=False):
         def find(limit):
             self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
             data = ["--tessdata-dir", os.environ["TESSDATA_PREFIX"]] if os.environ.get("TESSDATA_PREFIX") else []
@@ -213,6 +213,8 @@ class NativeWindow:
         finally:
             if self.candidate.exists():
                 shutil.copyfile(self.candidate, self.output / f"{label}.png")
+        if observe_only:
+            return control
         if field:
             control["tap"][1] += 28
         self.command("xdotool", "windowfocus", "--sync", window, "mousemove", "--window", window,

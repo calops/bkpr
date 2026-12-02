@@ -35,12 +35,18 @@ use tokio::{
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 mod catalog;
+mod chat;
 mod observer;
 mod profile;
 pub use profile::HostProfile;
 
 pub use catalog::{
-    PaneCatalog, PaneEntry, SessionEntry, list_existing_panes, list_existing_sessions,
+    PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,
+    list_existing_sessions,
+};
+pub use chat::{
+    ChannelEntry, ChannelPage, HistoryBound, HistoryPage, MessageEntry, list_workspace_channels,
+    read_channel_history,
 };
 pub use observer::{PaneScene, WatchSession, watch_existing};
 

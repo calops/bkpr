@@ -15,8 +15,13 @@ import { ForegroundCatalog, CatalogItem } from "components/foreground-catalog.sl
 export { CatalogItem } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
+import { ChannelReader, ChatRow } from "components/channel-reader.slint";
+export { ChatRow } from "components/channel-reader.slint";
 
 component PhoneWindow inherits Window {
+    in property <bool> handle-back;
+    callback commit-back();
+    public function focus-navigation() { route-keys.focus(); }
     out property <length> usable-width: max(0px, self.width - self.safe-area-insets.left - self.safe-area-insets.right);
     out property <length> usable-height: max(0px, min(self.height - self.safe-area-insets.bottom,
         self.virtual-keyboard-size.height > 0px
@@ -26,11 +31,26 @@ component PhoneWindow inherits Window {
         x: root.safe-area-insets.left; y: root.safe-area-insets.top;
         width: root.usable-width; height: root.usable-height;
         clip: true;
-        @children
+        route-keys := FocusScope {
+            focus-on-tab-navigation: false;
+            capture-key-pressed(event) => { return event.text == Key.Back && root.handle-back ? accept : reject; }
+            capture-key-released(event) => {
+                if (event.text == Key.Back && root.handle-back) { root.commit-back(); return accept; }
+                return reject;
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.handle-back) { root.commit-back(); return accept; }
+                return reject;
+            }
+            @children
+        }
     }
+    forward-focus: route-keys;
 }
 
 export component AppWindow inherits PhoneWindow {
+    handle-back: !root.listing;
+    commit-back => { root.go-back(); }
     callback show-recording(int);
     callback replay-selected(int);
     in property <int> replay-last;
@@ -217,17 +237,7 @@ export component AppWindow inherits PhoneWindow {
 
     navigation-keys := FocusScope {
         focus-on-tab-navigation: false;
-        // Slint supplies a press/release pair for committed Android Back.
-        // Act only on release so a held key cannot traverse multiple routes.
-        capture-key-pressed(event) => {
-            return event.text == Key.Back && !root.listing ? accept : reject;
-        }
-        capture-key-released(event) => {
-            if (event.text == Key.Back && root.go-back()) { return accept; }
-            return reject;
-        }
         key-pressed(event) => {
-            if (event.text == Key.Escape && root.go-back()) { return accept; }
             if (root.view == -1 && (event.text == Key.PageDown || event.text == Key.PageUp)) {
                 let direction = event.text == Key.PageDown ? 1 : -1;
                 overview.scroll-by(direction * overview.height * 0.85);
@@ -499,6 +509,18 @@ export component ForegroundPane inherits PhoneWindow {
     callback forget-profile();
     in property <string> catalog-heading;
     in property <[CatalogItem]> catalog-items;
+    in property <string> catalog-action-label;
+    callback catalog-action();
+    in property <bool> reading-chat;
+    in property <string> chat-session;
+    in property <string> chat-workspace;
+    in property <string> chat-name;
+    in property <[ChatRow]> chat-rows;
+    in property <bool> chat-older;
+    in property <bool> chat-newer;
+    in property <bool> chat-busy;
+    in property <string> chat-error;
+    callback read-page(int);
     callback choose-item(string);
     callback navigate-back();
     in property <bool> key-busy;
@@ -512,26 +534,20 @@ export component ForegroundPane inherits PhoneWindow {
     preferred-height: 840px;
     background: Theme.inset;
     if Recording.columns > 0: TerminalScene {}
-    forward-focus: keys;
-    keys := FocusScope {
-        key-pressed(event) => {
-            if (!root.profile-open && root.manual-connection && root.active && (event.text == Key.Back || event.text == Key.Escape)) {
-                root.navigate-back();
-                return accept;
-            }
-            return reject;
-        }
-    }
+    handle-back: root.manual-connection && root.active && !root.profile-open;
+    commit-back => { root.navigate-back(); }
+    changed catalog-heading => { if (root.catalog-heading != "") { root.focus-navigation(); } }
     if root.manual-connection && root.catalog-heading != "": ForegroundCatalog {
         x: 16px; width: root.usable-width - 32px;
         y: 66px; height: max(0px, root.usable-height - self.y - 74px);
         heading: root.catalog-heading; empty-text: root.message; items: root.catalog-items;
+        action-label: root.catalog-action-label; action => { root.catalog-action(); }
         chosen(id) => { root.choose-item(id); }
     }
-    if root.manual-connection && root.active: BackButton {
+    if root.manual-connection && root.active && !root.reading-chat: BackButton {
         label: "Back"; activated => { root.navigate-back(); }
     }
-    if !root.profile-open && Recording.columns == 0 && root.catalog-heading == "": Text {
+    if !root.reading-chat && !root.profile-open && Recording.columns == 0 && root.catalog-heading == "": Text {
         x: 16px; width: root.usable-width - 32px;
         text: (!root.active && root.profile-controls && root.profile-initial.address != ""
             ? root.profile-initial.user + " @ " + root.profile-initial.address + "\n\n" : "")
@@ -539,7 +555,7 @@ export component ForegroundPane inherits PhoneWindow {
         color: Theme.ink; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if root.manual-connection && !root.profile-open: GlassIconButton {
+    if root.manual-connection && !root.profile-open && !root.reading-chat: GlassIconButton {
         x: parent.width - self.width - 16px;
         y: parent.height - self.height - 16px;
         label: root.active ? "Disconnect" : root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
@@ -587,6 +603,16 @@ export component ForegroundPane inherits PhoneWindow {
             enabled: root.can-connect && !root.key-busy;
             activated => { key-line.select-all(); key-line.copy(); }
         }
+    }
+    if root.reading-chat: ChannelReader {
+        session-name: root.chat-session; workspace-name: root.chat-workspace;
+        channel-name: root.chat-name; messages: root.chat-rows;
+        has-older: root.chat-older; has-newer: root.chat-newer;
+        busy: root.chat-busy; error-message: root.chat-error;
+        back => { root.navigate-back(); }
+        older => { root.read-page(-1); }
+        newer => { root.read-page(1); }
+        refresh => { root.read-page(0); }
     }
     if root.profile-open: HostProfilePage {
         active: true; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
