@@ -15,7 +15,8 @@ use super::{
     types::{Asset, Bundle, Definition, Format, OwnedFile, Paths, read_native},
 };
 
-const MCP_FILENAMES: [&str; 2] = ["mcp.json", ".mcp.json"];
+const USER_MCP_FILENAME: &str = "mcp.json";
+const MCP_FILENAMES: [&str; 2] = [USER_MCP_FILENAME, ".mcp.json"];
 const MCP_FIELDS: [(&str, &str); 3] = [
     ("mcp-type", "type"),
     ("mcp-command", "command"),
@@ -100,7 +101,6 @@ fn agent_directory(paths: &Paths) -> Result<PathBuf> {
 #[derive(Default)]
 struct Preferences {
     extension_disabled: Option<bool>,
-    project_mcp: Option<bool>,
 }
 
 fn preferences(path: &Path) -> Result<Preferences> {
@@ -128,15 +128,6 @@ fn preferences(path: &Path) -> Result<Preferences> {
                             == "extension-module:bkpr";
                     }
                     Ok::<_, anyhow::Error>(disabled)
-                })
-                .transpose()?,
-            project_mcp: document
-                .get(&["mcp".into(), "enableProjectConfig".into()])?
-                .as_ref()
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .context("native Omp mcp.enableProjectConfig must be a boolean")
                 })
                 .transpose()?,
         });
@@ -167,15 +158,6 @@ fn preferences(path: &Path) -> Result<Preferences> {
                         == "extension-module:bkpr";
                 }
                 Ok::<_, anyhow::Error>(disabled)
-            })
-            .transpose()?,
-        project_mcp: document
-            .as_mapping_get("mcp")
-            .and_then(|value| value.as_mapping_get("enableProjectConfig"))
-            .map(|value| {
-                value
-                    .as_bool()
-                    .context("native Omp mcp.enableProjectConfig must be a boolean")
             })
             .transpose()?,
     })
@@ -229,31 +211,17 @@ fn native_blockers(
         });
     }
     let mut disabled = false;
-    let mut project_mcp = true;
     let mut blockers = Vec::new();
     for source in sources {
         match preferences(&source) {
             Ok(policy) => {
                 disabled = policy.extension_disabled.unwrap_or(disabled);
-                project_mcp = policy.project_mcp.unwrap_or(project_mcp);
             }
             Err(_) => blockers.push(format!("Cannot inspect native Omp extension preferences at {}; correct the native configuration before installing or launching managed capture.", source.display())),
         }
     }
     if disabled && !installing {
         blockers.push("Omp's effective native disabledExtensions disables extension-module:bkpr; enable the extension natively to use managed capture.".into());
-    }
-    if project_mcp {
-        for directory in [paths.cwd.join(".omp"), paths.cwd.clone()] {
-            for name in MCP_FILENAMES {
-                let file = directory.join(name);
-                match has_mcp_server(&file) {
-                    Ok(true) => blockers.push(format!("A project Omp MCP registration for bkpr in {} conflicts with the Bkpr extension; resolve it without changing unrelated servers.", file.display())),
-                    Ok(false) => {}
-                    Err(_) => blockers.push(format!("Cannot inspect the project Omp MCP configuration at {}; correct it before installing or launching managed capture.", file.display())),
-                }
-            }
-        }
     }
     Ok(blockers)
 }
@@ -306,6 +274,7 @@ pub(super) fn definition(
         blockers,
         notes: vec![
             "Restart Omp to reload its native Bkpr extension. Disable it with Omp's disabledExtensions entry extension-module:bkpr or --no-extensions. Native tool filters and approvals still apply. Bkpr control skills are supplied only to managed launches and respect --no-skills.".into(),
+            "Active native MCP registrations are checked by Omp when the managed extension loads.".into(),
         ],
     })
 }
@@ -421,25 +390,17 @@ pub(super) fn validate_legacy_record(
     Ok(())
 }
 
-fn has_mcp_server(path: &Path) -> Result<bool> {
-    let Some(bytes) = read_native(path)? else {
-        return Ok(false);
-    };
-    Ok(Document::parse(Format::Json, Some(&bytes), path)?
-        .get(&mcp_keys())?
-        .is_some())
+fn server_denied(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|config| {
+        config
+            .get("disabledServers")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("bkpr")))
+    })
 }
 
-fn server_denied(document: &Document) -> Result<bool> {
-    Ok(document
-        .get(&["disabledServers".into()])?
-        .as_ref()
-        .and_then(Value::as_array)
-        .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("bkpr"))))
-}
-
-/// Check native profile MCP conflicts without changing or adopting foreign settings.
-/// Only an explicit mutation may apply the returned exact, journaled retirement.
+/// Respect the profile's MCP deny policy and retire only journaled legacy entries.
+/// Omp itself checks effective registrations before the managed extension activates.
 pub(super) fn plan_mcp(
     loader: &Path,
     owners: &[Manifest],
@@ -455,7 +416,10 @@ pub(super) fn plan_mcp(
         let owned = owners
             .iter()
             .any(|owner| owner.entries.iter().any(|entry| entry.file == file));
-        if removing && !owned {
+        // Omp's getMCPConfigPath("user") reads override lists only from mcp.json.
+        // Other files are relevant here only if the journal attests to ownership.
+        let check_deny = !removing && name == USER_MCP_FILENAME;
+        if !owned && !check_deny {
             continue;
         }
         let before = if owned {
@@ -466,13 +430,16 @@ pub(super) fn plan_mcp(
         let Some(bytes) = &before else {
             continue;
         };
-        let mut document = Document::parse(Format::Json, Some(bytes), &file)?;
-        if !removing && server_denied(&document)? {
+        if check_deny && server_denied(bytes) {
             bail!(
                 "Omp MCP policy disables bkpr in {}; use native disabledExtensions: [extension-module:bkpr] for the Bkpr extension instead",
                 file.display()
             );
         }
+        if !owned {
+            continue;
+        }
+        let mut document = Document::parse(Format::Json, Some(bytes), &file)?;
         let keys = mcp_keys();
         let Some(server) = document.get(&keys)? else {
             continue;

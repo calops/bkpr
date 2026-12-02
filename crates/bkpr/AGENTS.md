@@ -34,6 +34,8 @@ Omp's compiled legacy shim traverses relative imports, not `file:` re-exports; i
 
 The managed Omp extension owns its MCP child. Keep the tool catalog and execution in the Rust MCP server, and leave unrelated servers under Omp's configured host. Never accept another Omp process's daemon as proof of the caller's launch.
 
+Use Omp's native discovery at activation to detect competing MCP registrations; the installer owns its recorded profile files, not project or third-party configuration.
+
 Omp subscriber recovery stays within the selected native binding. Bound automatic retries across short-lived helpers; rearm an exhausted budget only on a new conversation or a root user prompt. Retire queued callbacks and timers on binding changes or shutdown. Reconnection is not permission to reoffer a claimed aside.
 
 Managed execution supplies `BKPR_INTEGRATION_FILE` only after scrub; it names a 0600 grant file in a 0700 launch root, never persistent configuration. Installed commands do not begin capture or discover a daemon. Missing context is inactive; malformed present context fails closed. Keep Codex relay transport and Antigravity native root metadata/context intact.

@@ -559,6 +559,11 @@ its native MCP entry. Antigravity uses its native MCP configuration and
 root-conversation metadata. Supported native profile/directory environment
 overrides are honored; for example, `OMP_PROFILE=work bkpr install omp`.
 
+For Omp, a successful install or inspect confirms ownership of the loader, not
+that it can activate in every project. At launch the extension checks Omp’s
+effective MCP configuration for that directory. If another provider registers
+`bkpr`, the managed extension stays inactive; it does not replace that server.
+
 Installation stores code references and ownership records, never launch IDs,
 tokens, sockets, or live bindings. Managed launches supply private
 credentials separately. Outside a valid managed launch, installed extensions
@@ -569,8 +574,10 @@ installation does not adopt an unwrapped process: ordinary Bkpr wrappers or
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
 installations require explicit repair rather than duplicate injection.
-If you previously ran `bkpr install omp`, run `bkpr install omp --update`
-once to migrate the owned registration before starting a new managed Omp.
+For each previously installed Omp profile, run `bkpr install omp --update`
+with the same profile or directory override before starting a managed Omp.
+For example, `OMP_PROFILE=work bkpr install omp --update` migrates `work`;
+an unqualified command selects the default profile if no override is set.
 Restart/reload the native harness after changes. Native trust, authentication,
 disabled settings and tool approvals remain authoritative; Antigravity receiver
 bootstrap still requires its native command approval.

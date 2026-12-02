@@ -1186,7 +1186,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
         Mode::Install
     };
     let paths = paths()?;
-    let definition = definition(&paths, kind, &[], true)?;
+    let definition = definition(&paths, kind, &[], mode != Mode::Inspect)?;
     let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
     let root = paths.data.join(kind.as_str());
     let absent =
@@ -1235,8 +1235,9 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
                 .into(),
         );
     }
-    if kind == HarnessKind::Omp && owners.iter().any(|owner| !owner.entries.is_empty()) {
-        report.notes.push("Run bkpr install omp --update to retire the exact Bkpr-owned MCP registration and update the native extension.".into());
+    if kind == HarnessKind::Omp && readonly && owners.iter().any(|owner| !owner.entries.is_empty())
+    {
+        report.notes.push("Run bkpr install omp --update with this profile selected to migrate its Bkpr-owned MCP registration.".into());
     }
     if mode != Mode::Uninstall && !definition.blockers.is_empty() {
         report.status = "blocked".into();

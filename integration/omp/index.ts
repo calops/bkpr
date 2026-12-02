@@ -27,6 +27,29 @@ function object(value: unknown): Json {
   return value as Json;
 }
 
+async function nativeMcpConflict(cwd: string): Promise<string | undefined> {
+  const [{ boundSettings }, { cfgMcpEnableProjectConfig }, { loadAllMCPConfigs, createMCPToolName, validateServerConfig }] =
+    await Promise.all([
+      import('@oh-my-pi/pi-coding-agent/capability'),
+      import('@oh-my-pi/pi-coding-agent/mcp/settings'),
+      import('@oh-my-pi/pi-coding-agent/mcp'),
+    ]);
+  const settings = boundSettings();
+  if (!settings) throw new Error('native Omp discovery settings are unavailable');
+  // Discover effective configurations, not connected tools: native MCP connections
+  // may still be starting when this extension receives session_start.
+  const { configs, sources } = await loadAllMCPConfigs(cwd, {
+    enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+  });
+  const bkprToolName = createMCPToolName('bkpr', 'whoami');
+  for (const [name, config] of Object.entries(configs)) {
+    if (createMCPToolName(name, 'whoami') !== bkprToolName || validateServerConfig(name, config).length) continue;
+    const alias = name === 'bkpr' ? '' : ` (${JSON.stringify(name)})`;
+    const source = sources[name]?.path;
+    return `active native Omp MCP registration for bkpr${alias}${source ? ` in ${JSON.stringify(source)}` : ''}; disable or rename it before using the managed Bkpr extension.`;
+  }
+}
+
 /** Native binding, step-boundary asides and Omp's adapter for the shared Bkpr MCP. */
 export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   const activation = await optionalNativeCallbacks('omp');
@@ -41,6 +64,18 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   let receiver: Receiver | undefined;
   let disposed = false;
   let promptObserved = false;
+  let preflight: Promise<boolean> | undefined;
+
+  const admit = (ctx: ExtensionContext): Promise<boolean> => preflight ??= (async () => {
+    let problem: string | undefined;
+    try {
+      problem = await nativeMcpConflict(ctx.cwd);
+    } catch (error) {
+      problem = `could not inspect native Omp MCP registrations: ${String(error)}`;
+    }
+    if (problem && !disposed) ctx.ui.notify(`Bkpr managed integration unavailable: ${problem.slice(0, 512)}`, 'warning');
+    return !problem;
+  })();
 
   const current = (selection: Conversation, ctx: ExtensionContext): boolean =>
     conversation === selection && !selection.lifetime.signal.aborted && ctx.sessionManager.getSessionId() === selection.session;
@@ -179,6 +214,7 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   let binding = Promise.resolve();
   const bind = async (ctx: ExtensionContext): Promise<(Conversation & OmpToolSelection) | undefined> => {
     if (ctx.agent.kind !== 'main' || disposed) return;
+    if (!await admit(ctx) || disposed) return;
     const session = ctx.sessionManager.getSessionId();
     if (conversation?.session !== session) {
       stop();
@@ -195,9 +231,12 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
     selection?.binding !== undefined;
   const ensureTools = (ctx: ExtensionContext): Promise<void> | undefined => {
     if (ctx.agent.kind !== 'main' || disposed) return;
-    return initializingTools ??= registerBkprTools(pi, native,
-      bind, () => isBound(conversation) ? conversation : undefined, lifetime.signal,
-    ).then(adapter => { tools = adapter; }, error => {
+    return initializingTools ??= admit(ctx).then(async allowed => {
+      if (!allowed || disposed) return;
+      tools = await registerBkprTools(pi, native,
+        bind, () => isBound(conversation) ? conversation : undefined, lifetime.signal,
+      );
+    }).catch(error => {
       if (!disposed) ctx.ui.notify(`Bkpr tools unavailable: ${String(error).slice(0, 512)}`, 'warning');
     });
   };

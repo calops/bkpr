@@ -572,7 +572,7 @@ fn omp_migration_preserves_native_contents_and_stable_profile_scope() -> Result<
 }
 
 #[test]
-fn omp_migration_refuses_modified_or_unmappable_registrations() -> Result<()> {
+fn omp_migration_refuses_modified_owned_registrations() -> Result<()> {
     let (_root, paths) = fixture()?;
     let definition = omp::definition(&paths, &[], true)?;
     let (location, config, server) = legacy_omp(&paths, &definition, "mcp.json")?;
@@ -601,10 +601,45 @@ fn omp_migration_refuses_modified_or_unmappable_registrations() -> Result<()> {
         br#"{"disabledServers":["bkpr"]}"#,
     ] {
         fs::write(&other, foreign)?;
-        assert!(plan(&definition, &paths, &owners, Mode::Update).is_err());
+        let planned = plan(&definition, &paths, &owners, Mode::Update)?;
+        assert!(planned.changes.iter().any(|change| change.path == config));
+        assert!(!planned.changes.iter().any(|change| change.path == other));
         assert_eq!(fs::read(&other)?, foreign);
         assert_eq!(fs::read(&config)?, exact);
     }
+    let denied = serde_json::to_vec(
+        &serde_json::json!({"disabledServers": ["bkpr"], "mcpServers": {"bkpr": server}}),
+    )?;
+    fs::write(&config, &denied)?;
+    let error = plan(&definition, &paths, &owners, Mode::Update)
+        .err()
+        .context("ignored the native denylist")?;
+    assert!(error.to_string().contains("MCP policy disables bkpr"));
+    assert_eq!(fs::read(&config)?, denied);
+    Ok(())
+}
+
+#[test]
+fn omp_migrates_owned_profile_config_in_the_project_directory() -> Result<()> {
+    let (_root, mut paths) = fixture()?;
+    paths.environment.insert(
+        "PI_CODING_AGENT_DIR".into(),
+        paths.cwd.join(".omp").into_os_string(),
+    );
+    let definition = omp::definition(&paths, &[], true)?;
+    let (location, config, server) = legacy_omp(&paths, &definition, "mcp.json")?;
+    fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({"mcpServers": {"bkpr": server}}))?,
+    )?;
+    let previous = record(&location, HarnessKind::Omp)?.context("missing legacy ownership")?;
+    let definition = omp::definition(&paths, &[], true)?;
+    assert!(definition.blockers.is_empty());
+    let updated = apply(&paths, &definition, &[previous], Mode::Update)?;
+    assert!(updated.entries.is_empty());
+    let contents: Value = serde_json::from_slice(&fs::read(config)?)?;
+    assert!(contents["mcpServers"].get("bkpr").is_none());
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[])?.is_some());
     Ok(())
 }
 
@@ -639,35 +674,34 @@ fn interrupted_omp_migration_recovers_without_recreating_mcp() -> Result<()> {
 }
 
 #[test]
-fn launch_only_omp_respects_native_mcp_conflicts_and_extension_disable() -> Result<()> {
+fn launch_only_omp_respects_profile_denylist_and_extension_disable() -> Result<()> {
     let (_root, paths) = fixture()?;
     assert!(runtime_at(&paths, HarnessKind::Omp, &[])?.is_none());
     let project = paths.cwd.join(".mcp.json");
     let foreign = br#"{"mcpServers":{"bkpr":{"command":"foreign"}}}"#;
     fs::write(&project, foreign)?;
-    assert!(runtime_at(&paths, HarnessKind::Omp, &[]).is_err());
-    let overlay = paths.cwd.join("overlay.yml");
-    fs::write(&overlay, "mcp:\n  enableProjectConfig: false\n")?;
-    let overlays = [overlay];
-    assert!(runtime_at(&paths, HarnessKind::Omp, &overlays)?.is_none());
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[])?.is_none());
     assert_eq!(fs::read(project)?, foreign);
     let agent = paths.home.join(".omp/agent");
     directory(&agent, false)?;
-    let config = agent.join(".mcp.json");
-    for contents in [foreign.as_slice(), br#"{"disabledServers":["bkpr"]}"#] {
-        fs::write(&config, contents)?;
-        assert!(runtime_at(&paths, HarnessKind::Omp, &overlays).is_err());
-        assert_eq!(fs::read(&config)?, contents);
-    }
-    fs::remove_file(config)?;
+    let incidental = agent.join(".mcp.json");
+    let denied = br#"{"disabledServers":["bkpr"]}"#;
+    fs::write(&incidental, denied)?;
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[])?.is_none());
+    let canonical = agent.join("mcp.json");
+    fs::write(&canonical, denied)?;
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[]).is_err());
+    assert_eq!(fs::read(&canonical)?, denied);
+    assert_eq!(fs::read(incidental)?, denied);
+    fs::remove_file(canonical)?;
     let native = agent.join("config.yml");
     let disabled = "disabledExtensions: [extension-module:bkpr]\n";
     fs::write(&native, disabled)?;
-    assert!(runtime_at(&paths, HarnessKind::Omp, &overlays).is_err());
-    let definition = omp::definition(&paths, &overlays, true)?;
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[]).is_err());
+    let definition = omp::definition(&paths, &[], true)?;
     assert!(definition.blockers.is_empty());
     apply(&paths, &definition, &[], Mode::Install)?;
-    assert!(runtime_at(&paths, HarnessKind::Omp, &overlays).is_err());
+    assert!(runtime_at(&paths, HarnessKind::Omp, &[]).is_err());
     assert_eq!(fs::read_to_string(native)?, disabled);
     Ok(())
 }
