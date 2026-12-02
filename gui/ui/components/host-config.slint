@@ -1,0 +1,197 @@
+import { ActionSurface, BackArrow, Caps, Panel, PillButton, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct RemoteHost {
+    address: string,
+    user: string,
+    port: int,
+    sample: bool,
+}
+
+component HostField inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> enabled;
+    in-out property <string> text <=> entry.text;
+    callback accepted();
+    callback focused();
+    private property <bool> editing: entry.has-focus;
+
+    public function focus-entry() { entry.focus(); }
+    changed editing => { if (root.editing) { root.focused(); } }
+
+    spacing: 5px;
+    Caps { text: root.label; accessible-role: none; }
+    Rectangle {
+        height: 44px;
+        background: Theme.canvas;
+        border-radius: Theme.tile-radius;
+        border-width: 1px;
+        border-color: root.editing ? Theme.accent : Theme.rule;
+
+        entry := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            enabled: root.enabled;
+            single-line: true;
+            color: Theme.ink;
+            font-family: Theme.mono;
+            font-size: 15px;
+            vertical-alignment: center;
+            accessible-label: root.label;
+            accepted => { root.accepted(); }
+        }
+    }
+}
+
+export component ConnectHostPage inherits Rectangle {
+    in property <bool> active;
+    callback cancel();
+    callback save(string, string, string) -> string;
+    callback saved();
+    private property <string> error-message;
+
+    public function focus-first() {
+        if (root.active) { hostname.focus-entry(); }
+    }
+
+    changed active => {
+        if (root.active) {
+            hostname.text = "";
+            username.text = "";
+            port.text = "22";
+            root.error-message = "";
+        }
+    }
+
+    visible: root.active;
+    background: Theme.backdrop;
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.active && event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+
+        scroll := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            width: min(parent.width, 574px);
+            height: parent.height;
+            enabled: root.active;
+            clip: true;
+            body-height: content.preferred-height;
+
+            content := VerticalLayout {
+                y: 0px;
+                width: scroll.width;
+                height: self.preferred-height;
+                padding: 14px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionSurface {
+                        width: 44px;
+                        height: 44px;
+                        label: "Back";
+                        enabled: root.active;
+                        activated => { root.cancel(); }
+                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        BackArrow {}
+                    }
+                    Text {
+                        text: "Connect host";
+                        color: Theme.ink;
+                        font-size: 26px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Panel {
+                    preferred-height: form.preferred-height;
+                    form := VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Preview only. Connect saves a host for this preview; it does not open an SSH connection or scan the host.";
+                            min-width: 0px;
+                            color: Theme.secondary;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        hostname := HostField {
+                            label: "Hostname";
+                            enabled: root.active;
+                            accepted => { username.focus-entry(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        username := HostField {
+                            label: "Username";
+                            enabled: root.active;
+                            accepted => { port.focus-entry(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        port := HostField {
+                            label: "Port";
+                            enabled: root.active;
+                            text: "22";
+                            accepted => { connect.focus-action(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+
+                        Text {
+                            text: "Try lab.example.test / demo / 22";
+                            min-width: 0px;
+                            color: Theme.muted;
+                            font-family: Theme.mono;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.error-message != "": Text {
+                            text: root.error-message;
+                            min-width: 0px;
+                            color: Theme.dark ? #ff8787 : #af0000;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            PillButton {
+                                caption: "Cancel";
+                                label: self.caption;
+                                enabled: root.active;
+                                activated => { root.cancel(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            connect := PillButton {
+                                caption: "Connect";
+                                label: self.caption;
+                                icon: @image-url("../icons/server.svg");
+                                primary: true;
+                                enabled: root.active;
+                                activated => {
+                                    root.error-message = root.save(hostname.text, username.text, port.text);
+                                    if (root.error-message == "") { root.saved(); }
+                                    else { scroll.reveal(self.absolute-position.y, self.height); }
+                                }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
