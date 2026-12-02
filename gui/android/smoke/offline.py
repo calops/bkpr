@@ -193,31 +193,59 @@ class Smoke:
                        *options, "tsv", data=data.getvalue())
         return Text(tsv, scale=scale, origin=origin)
 
+    def editor_rows(self, shot, caption, *, scale):
+        # The recording has 36 columns with 2:1 cell height. Anchor the grid
+        # to the caption so the OS status inset does not shift these crops.
+        cell_width = shot.width / 36
+        cell_height = cell_width * 2
+        grid_top = center(caption)[1] + round(30 * self.density)
+        # Segment the filename and mode separately so each dark band is
+        # inverted on its own rather than skipped by whole-screen OCR.
+        for row, left_col, right_col in ((0, 3, 17), (11, 0, 8)):
+            left = round(left_col * cell_width)
+            right = round(right_col * cell_width)
+            top = round(grid_top + (row + 0.08) * cell_height)
+            bottom = round(grid_top + (row + 0.92) * cell_height)
+            if bottom <= shot.height:
+                band = shot.crop((left, top, right, bottom))
+                yield from self.ocr(band, origin=(left, top), scale=scale, psm=7).lines
+
+    def recognize_screen(self, shot, *, frame=None):
+        scale = 2 if shot.width < 700 else 1
+        text = self.ocr(shot, scale=scale)
+        toolbar = counter = None
+        if frame is not None:
+            caption = text.find(PANE)
+            if not caption or frame >= 4:
+                # The caption is a single line above the terminal document.
+                left, top = round(65 * self.density), round(24 * self.density)
+                band = shot.crop((left, top, min(shot.width, round(360 * self.density)),
+                                  min(shot.height, round(84 * self.density))))
+                heading = self.ocr(band, origin=(left, top), psm=7)
+                text.lines.extend(heading.lines)
+                caption = heading.find(PANE) or caption
+            if caption:
+                # Search only the center segment of the bottom toolbar.
+                x = shot.width // 2
+                y = max(0, shot.height - round(145 * self.density))
+                half = round(54 * self.density)
+                strip = shot.crop((x - half, y, x + half, shot.height))
+                toolbar = self.ocr(strip, origin=(x - half, y), scale=2, digits=True)
+                counter = toolbar.counter(frame)
+                if counter and frame >= 4:
+                    text.lines.extend(self.editor_rows(shot, caption, scale=scale))
+        self.last_text = text.summary()
+        if toolbar is not None:
+            self.last_text += "\n[replay toolbar]\n" + toolbar.summary()
+        return text, counter
+
     def wait_screen(self, label, *visible, absent=(), frame=None, portrait=True, foreground=True, scroll=None):
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             if self.focused() is foreground:
                 shot = self.screenshot()
                 if (shot.height > shot.width) == portrait:
-                    text = self.ocr(shot, scale=2 if shot.width < 700 else 1)
-                    if frame is not None and not text.find(PANE):
-                        # The monospaced replay caption is a single line above a dense terminal,
-                        # not part of its document. Keep it separate from body segmentation.
-                        left, top = round(65 * self.density), round(24 * self.density)
-                        band = shot.crop((left, top, min(shot.width, round(360 * self.density)),
-                                          min(shot.height, round(84 * self.density))))
-                        text.lines.extend(self.ocr(band, origin=(left, top), psm=7).lines)
-                    self.last_text = text.summary()
-                    counter = None
-                    if frame is not None and text.find(PANE):
-                        # Search only the center segment of the bottom toolbar.
-                        x = shot.width // 2
-                        y = max(0, shot.height - round(145 * self.density))
-                        half = round(54 * self.density)
-                        strip = shot.crop((x - half, y, x + half, shot.height))
-                        controls = self.ocr(strip, origin=(x - half, y), scale=2, digits=True)
-                        self.last_text += "\n[replay toolbar]\n" + controls.summary()
-                        counter = controls.counter(frame)
+                    text, counter = self.recognize_screen(shot, frame=frame)
                     if (all(text.find(phrase) for phrase in visible)
                             and not any(text.find(phrase) for phrase in absent)
                             and (frame is None or counter is not None)):

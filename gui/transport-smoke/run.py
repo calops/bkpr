@@ -657,22 +657,33 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                                "sshd_exit": code, "refused": True, "authenticated": False, "helper_entered": False}
         return receipt["control"]
 
-    def discover(label, control):
-        for route, row in ((b"list", SESSION), (b"helper", WORKSPACE)):
-            step = f"{label}-{route.decode()}"
-            entry.unlink(missing_ok=True)
-            android.tap(control)
-            deadline = time.monotonic() + SSH_TIMEOUT
-            log_path = owned.evidence / f"{step}.sshd"
-            server = start_sshd(owned, listener, sshd, step, log_path)
-            status = run_forced_helper(owned, bridge, bkpr, step, deadline, lambda: server.poll() is not None, None)
-            server.wait(timeout=max(0, deadline - time.monotonic()))
-            require(status == 0 and entry.read_bytes() == route and "Accepted publickey" in log_path.read_text(),
-                    f"{step} did not complete the selected native discovery command")
-            report[step] = observed = android.capture(step, row, deadline, row=True)
-            control = observed["control"]
-            require_quiet(listener, report, f"before selecting {row}")
+    def open_remote(step, control, route, expected):
+        entry.unlink(missing_ok=True)
         android.tap(control)
+        deadline = time.monotonic() + SSH_TIMEOUT
+        log_path = owned.evidence / f"{step}.sshd"
+        server = start_sshd(owned, listener, sshd, step, log_path)
+        status = run_forced_helper(owned, bridge, bkpr, step, deadline, lambda: server.poll() is not None, None)
+        server.wait(timeout=max(0, deadline - time.monotonic()))
+        require(status == 0 and entry.read_bytes() == route and "Accepted publickey" in log_path.read_text(),
+                f"{step} did not complete the selected native request")
+        report[step] = observed = android.capture(step, expected, deadline, row=True)
+        require_quiet(listener, report, f"after {step}")
+        return observed["control"]
+
+    def discover(label, control, *, read_desk=False):
+        control = open_remote(label + "-list", control, b"list", SESSION)
+        control = open_remote(label + "-workspace", control, b"helper", WORKSPACE)
+        android.tap(control)
+        if read_desk:
+            chat = android.capture("open-chat", "Workspace chat", time.monotonic() + COMMAND_TIMEOUT, row=True)
+            desk = open_remote("android-channels", chat["control"], b"helper", "#desk")
+            open_remote("android-desk-history", desk, b"helper", "No messages on this page")
+            require(watch_state(MARKER, 0, "before") == report["before_attach"], "reading history attached a pane")
+            for step, expected in (("channels", "Workspace chat"), ("panes", TITLE)):
+                require(android.focused_activity() == ACTIVITY, "refusing Back outside the foreground fixture")
+                android.shell("back from channel reader", "input", "keyevent", "KEYCODE_BACK")
+                android.capture("android-back-" + step, expected, time.monotonic() + COMMAND_TIMEOUT, row=True)
         return android.capture(label + "-pane", TITLE, time.monotonic() + COMMAND_TIMEOUT, row=True)["control"]
 
     def connect(label, control, stop, observe):
@@ -750,7 +761,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             observe_scenes(helper, deadline, capture)
             return report["updated_render"]["control"]
 
-        first = connect("android-connect", discover("catalog", connect_control), home, first_watch)
+        first = connect("android-connect", discover("catalog", connect_control, read_desk=True), home, first_watch)
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
