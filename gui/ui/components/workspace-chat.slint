@@ -119,7 +119,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     breadcrumb := GlassSurface {
         x: back-button.x + back-button.width + 8px; y: back-button.y;
-        width: crumbs.width + 26px; height: back-button.height;
+        width: root.width - self.x - back-button.x; height: back-button.height;
     }
     crumbs := HorizontalLayout {
         x: breadcrumb.x + 13px; y: breadcrumb.y; height: breadcrumb.height;
