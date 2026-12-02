@@ -26,6 +26,7 @@ component ChannelTab inherits ActionSurface {
 
 export component WorkspaceChat inherits Rectangle {
     in property <WorkspaceFixture> workspace;
+    in property <string> session-name;
     in property <int> channel;
     in property <[string]> channel-names;
     in property <[string]> posted;
@@ -53,16 +54,9 @@ export component WorkspaceChat inherits Rectangle {
     thread := Flickable {
         interactive: root.active && !root.channels-open;
         content-width: self.width;
-        content-height: max(self.height + 60px, messages.y + messages.height);
-        title := VerticalLayout {
-            x: back-button.x + back-button.width + 10px; y: back-button.y;
-            width: parent.width - self.x - 14px; height: back-button.height; alignment: center;
-            opacity: 1 - rail.fold;
-            Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
-            Text { text: "Workspace chat · local preview"; color: Theme.muted; font-size: 12px; }
-        }
+        content-height: max(self.height, messages.y + messages.height);
         messages := VerticalLayout {
-            y: 120px; width: thread.width; height: self.preferred-height;
+            y: rail.y + rail.height; width: thread.width; height: self.preferred-height;
             padding: 18px; padding-bottom: composer.height + 28px; spacing: 19px;
             for item in root.history: Post { author: item.author; body: item.body; own: item.own; }
             for text in root.posted: Post { author: "You"; body: text; own: true; }
@@ -73,11 +67,9 @@ export component WorkspaceChat inherits Rectangle {
     }
     if root.channels-open: TouchArea { clicked => { root.channels-open = false; } }
     rail := Rectangle {
-        property <float> fold: clamp(-thread.content-y / 60px, 0, 1);
-        property <length> dock-x: back-button.x + back-button.width + 6px;
-        width: min(292px, root.width - self.dock-x - 8px); height: 44px;
-        x: (1 - self.fold) * (root.width - self.width) / 2 + self.fold * self.dock-x;
-        y: back-button.y + (1 - self.fold) * 60px;
+        width: min(292px, root.width - 28px); height: 44px;
+        x: (root.width - self.width) / 2;
+        y: back-button.y + back-button.height + 8px;
         border-radius: self.height / 2;
         background: Theme.card-face;
         Rectangle { border-radius: parent.border-radius; background: Theme.pill-tint; }
@@ -124,8 +116,26 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     back-button := BackButton {
+        surface-width: self.width + crumbs.width + 16px;
+        tint-opacity: 0.97;
         label: "Back to workspaces"; enabled: root.active;
         activated => { root.back(); }
+    }
+    crumbs := HorizontalLayout {
+        x: back-button.x + back-button.width; y: back-button.y; height: back-button.height;
+        spacing: 7px;
+        property <length> available: root.width - self.x - 30px;
+        width: min(self.available, session.preferred-width + separator.preferred-width + workspace-name.preferred-width + 2 * self.spacing);
+        session := Text {
+            text: root.session-name; color: Theme.muted; font-size: 13px;
+            width: min(self.preferred-width, max(0px, crumbs.width - separator.preferred-width - 2 * crumbs.spacing - min(workspace-name.preferred-width, crumbs.available * 0.68)));
+            overflow: elide; vertical-alignment: center;
+        }
+        separator := Text { text: "›"; width: self.preferred-width; color: Theme.muted; vertical-alignment: center; }
+        workspace-name := Text {
+            text: root.workspace.name; color: Theme.ink; font-family: Theme.mono; font-weight: 700;
+            font-size: 14px; min-width: 0px; overflow: elide; vertical-alignment: center;
+        }
     }
 
     composer := GlassSurface {

@@ -70,11 +70,12 @@ export component Panel inherits Rectangle {
 
 export component GlassSurface inherits Rectangle {
     in property <color> tint: Theme.canvas;
+    in property <float> tint-opacity: Theme.dark ? 0.68 : 0.73;
     in property <float> focus-rim-opacity: 0;
 
     border-radius: self.height / 2;
     backdrop-blur: 8px;
-    background: root.tint.with-alpha(Theme.dark ? 0.68 : 0.73);
+    background: root.tint.with-alpha(root.tint-opacity);
     border-width: 1px;
     border-color: root.focus-rim-opacity > 0
         ? Theme.accent.with-alpha(root.focus-rim-opacity)
@@ -174,6 +175,8 @@ export component PillButton inherits ActionSurface {
 export component GlassIconButton inherits ActionSurface {
     in property <image> icon;
     in property <bool> icon-only;
+    in property <length> surface-width: root.width;
+    in property <float> tint-opacity: Theme.dark ? 0.68 : 0.73;
     width: root.icon-only ? self.height : contents.preferred-width + 32px;
     height: 48px;
     border-width: 0px;
@@ -181,6 +184,7 @@ export component GlassIconButton inherits ActionSurface {
     background: transparent;
 
     GlassSurface {
+        x: 0px; width: root.surface-width; tint-opacity: root.tint-opacity;
         tint: root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : Theme.canvas;
         focus-rim-opacity: root.action-has-focus ? 1 : 0;
         animate background, border-color { duration: Theme.feedback; easing: ease-out; }
