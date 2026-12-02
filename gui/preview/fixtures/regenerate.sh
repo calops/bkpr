@@ -12,9 +12,9 @@ if [[ ! -f "$BKPR_GHOSTTY_VT_DIR/lib/libghostty-vt.a" ]]; then
     exit 1
 fi
 
-output=$(mktemp "$fixture/.terminal-frame.XXXXXXXX")
-trap 'rm -f -- "$output"' EXIT
-cargo run --locked --quiet --manifest-path "$fixture/Cargo.toml" \
-    --target-dir "$PWD/target/mobile-preview-capture" > "$output"
-chmod 644 "$output"
-mv -f -- "$output" "$fixture/terminal-frame.bin"
+output=$(mktemp -d "$fixture/.capture.XXXXXXXX")
+trap 'rm -f -- "$output/terminal-frame.bin" "$output/replay.steps"; rmdir -- "$output"' EXIT
+cargo run --locked --quiet --jobs 8 --manifest-path "$fixture/Cargo.toml" \
+    --target-dir "$PWD/target/mobile-preview-capture" -- "$output"
+chmod 644 "$output/terminal-frame.bin" "$output/replay.steps"
+mv -f -- "$output/terminal-frame.bin" "$output/replay.steps" "$fixture"

@@ -151,19 +151,28 @@
               ((toolchainFor pkgs).override { targets = [ "wasm32-unknown-unknown" ]; })
               pkgs.trunk
               pkgs.wasm-bindgen-cli
+              pkgs.pkg-config
+              pkgs.nodejs
+              pkgs.imagemagick
               (pkgs.writeShellScriptBin "mobile-preview" ''
                 cd "$(${pkgs.git}/bin/git rev-parse --show-toplevel)/gui/preview" || exit 1
                 # Trunk parses NO_COLOR as a boolean, unlike other CLI tools.
                 unset NO_COLOR
                 exec trunk serve "$@"
               '')
-            ];
+            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.fontconfig;
             CARGO_BUILD_JOBS = "8";
           };
           harnesses = pkgs.mkShell {
             name = "bkpr-harnesses";
             inputsFrom = [ self.devShells.${system}.default ];
             packages = harnessPackages ++ [ opencode2 ];
+          };
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          mobile-android = import ./nix/mobile-android.nix {
+            inherit pkgs;
+            toolchain = toolchainFor pkgs;
           };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

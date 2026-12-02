@@ -7,15 +7,24 @@ publish = false
 [workspace]
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
-slint = { version = "=1.19.1", default-features = false, features = ["backend-winit", "compat-1-18", "renderer-femtovg"] }
+web-time = "1"
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-winit", "renderer-femtovg"] }
 # Keep the wasm-bindgen schema in sync with the CLI in the mobile dev shell.
 wasm-bindgen = "=0.2.127"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The native projection tests compile the same embedded SVGs without opening a window.
+slint = { version = "=1.19.1", default-features = false, features = ["renderer-femtovg"] }
 
 [build-dependencies]
 slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }

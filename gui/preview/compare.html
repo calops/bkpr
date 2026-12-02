@@ -59,6 +59,7 @@
       // local updates before restoring the selected view.
       const updates = [];
       let view = null;
+      let replayIndex = 0;
       let mirroring = false;
 
       function bridge(frame) {
@@ -81,6 +82,14 @@
           if (!frames.includes(frame) || bridge(frame) !== target) return;
           for (const [method, args] of updates) target[method](...args);
           mirror(frame);
+          if (view?.[1] >= 0) frame.contentWindow.bkprReplay?.show(replayIndex);
+        },
+        replaySelected(source, index) {
+          if (!frames.includes(source)) return;
+          replayIndex = index;
+          for (const frame of frames) {
+            if (frame !== source) frame.contentWindow.bkprReplay?.show(index);
+          }
         },
         changed(source, method, args) {
           if (!frames.includes(source)) return;

@@ -292,8 +292,10 @@ its host, waiting workspaces and unread notifications. Tap its name for its work
 list, or tap a workspace summary to open that list with its panes expanded.
 **New workspace** adds a named workspace with a sample shell to the current session.
 Back stays fixed while its view scrolls. Every pane opens the same **recorded**
-36×12 terminal frame, not a live PTY. Slint paints the engine's cell spans, styles,
-cursor and cropped Kitty image using bundled JetBrainsMono Nerd Font Mono.
+36×12 terminal sequence, not a live PTY. Use the floating arrows to step through
+an edit, scroll, redraw, and Kitty image move, replacement and removal. Tap the
+frame counter to restart. Slint paints the engine's cell spans, styles, cursor
+and cropped image placements using bundled JetBrainsMono Nerd Font Mono.
 Resizing the preview scales that recorded grid; it does not reflow it or resize a remote pane.
 To regenerate the recording with the pinned native engine prepared, run
 `nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
@@ -310,6 +312,10 @@ Run `nix develop .#mobile -c mobile-preview`. The [single view](http://127.0.0.1
 follows the system color scheme. The [comparison view](http://127.0.0.1:8417/compare.html)
 fits two complete 9:20 phone views inside the browser, showing the same selection
 in PaperColor Light and Dark. Both reload when you edit the Slint components in `gui/ui`.
+The [motion check](gui/preview/verify/replay.mjs) compares the rendered grid at
+three widths against independently captured full frames. The [Android host](gui/android/)
+packages this same offline UI. See the [delivery plan](gui/implementation-plan.md)
+for the boundary between the replay, foreground SSH, and eventual live phone input.
 
 ## More
 

@@ -1,146 +1,191 @@
-use super::{GridGlyph, GridImage, Recording};
-use bkpr_protocol::{ColorSource, CursorShape, ImageLayer, PixelFormat, scene_wire};
-use slint::{Color, Image, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
+use super::Recording;
+use bkpr_protocol::{Cell, Frame, scene_wire};
+use web_time::Instant;
 
-fn color([r, g, b]: [u8; 3]) -> Color {
-    Color::from_rgb_u8(r, g, b)
+#[path = "recording_scene.rs"]
+mod scene;
+use scene::Presenter;
+
+const INITIAL: &[u8] = include_bytes!("../fixtures/terminal-frame.bin");
+const STEPS: &[u8] = include_bytes!("../fixtures/replay.steps");
+
+struct Step {
+    delta: &'static [u8],
+    snapshot: &'static [u8],
 }
 
-fn texture(image: &bkpr_protocol::Image) -> Image {
-    let (w, h) = (image.width, image.height);
-    match image.format {
-        PixelFormat::Rgb => Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-            &image.pixels,
-            w,
-            h,
-        )),
-        PixelFormat::Rgba => Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            &image.pixels,
-            w,
-            h,
-        )),
-        PixelFormat::Gray | PixelFormat::GrayAlpha => {
-            let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-            let stride = image.format.bytes_per_pixel();
-            for (dst, src) in out
-                .make_mut_slice()
-                .iter_mut()
-                .zip(image.pixels.chunks_exact(stride))
-            {
-                *dst = Rgba8Pixel::new(src[0], src[0], src[0], src.get(1).copied().unwrap_or(255));
+fn next_scene(bytes: &mut &'static [u8]) -> &'static [u8] {
+    let (length, rest) = bytes.split_first_chunk().expect("bundled scene length");
+    let length = u32::from_le_bytes(*length) as usize;
+    assert!(length > 0, "empty bundled scene");
+    let (scene, rest) = rest.split_at_checked(length).expect("bundled scene bytes");
+    *bytes = rest;
+    scene
+}
+
+#[derive(Default)]
+struct Reduced {
+    revision: u64,
+    frame: Option<Frame>,
+    old_rows: Vec<*const Cell>,
+}
+
+impl Reduced {
+    fn apply(&mut self, bytes: &[u8], index: i32, standalone: bool) -> (bool, bool) {
+        let update = scene_wire::decode(bytes).expect("valid bundled scene");
+        assert_eq!(update.revision, index as u64 + 1, "bundled scene revision");
+        let replaces_grid = update.base_revision.is_none();
+        assert!(!standalone || replaces_grid, "standalone bundled scene");
+        self.old_rows.clear();
+        let previous = self.frame.as_mut().map(|frame| {
+            if !replaces_grid {
+                // The decoder allocated each replacement while the previous rows were still
+                // alive; unchanged rows keep their cell allocations through DecodedScene::apply.
+                self.old_rows
+                    .extend(frame.rows.iter().map(|row| row.cells.as_ptr()));
             }
-            Image::from_rgba8(out)
-        }
+            (frame.size, std::mem::take(&mut frame.placements))
+        });
+        update
+            .apply(&mut self.revision, &mut self.frame)
+            .expect("bundled scene baseline");
+        let frame = self.frame.as_ref().unwrap();
+        let replaces_draws = previous
+            .is_none_or(|(size, placements)| size != frame.size || placements != frame.placements);
+        (replaces_grid, replaces_draws)
     }
 }
 
-pub(super) fn install(view: Recording<'_>) {
-    if view.get_columns() != 0 {
-        return;
-    }
-    let mut scene = None;
-    scene_wire::decode(include_bytes!("../fixtures/terminal-frame.bin"))
-        .expect("valid bundled recording")
-        .apply(&mut 0, &mut scene)
-        .expect("standalone recorded frame");
-    let frame = scene.expect("frame snapshot");
-    let size = frame.size;
-    view.set_columns(i32::from(size.cols));
-    view.set_rows(i32::from(size.rows));
-    view.set_cell_width(size.cell_width as i32);
-    view.set_cell_height(size.cell_height as i32);
-    view.set_paper(color(frame.background));
-    let cursor = frame.cursor;
-    view.set_caret(color(cursor.color.unwrap_or(frame.foreground)));
-    view.set_caret_visible(cursor.visible);
-    view.set_caret_col(i32::from(cursor.x));
-    view.set_caret_row(i32::from(cursor.y));
-    view.set_caret_shape(
-        match cursor.shape {
-            CursorShape::Bar => "bar",
-            CursorShape::Block => "block",
-            CursorShape::Underline => "underline",
-            CursorShape::Hollow => "hollow",
-        }
-        .into(),
-    );
-    let mut glyphs = Vec::new();
-    for (row, line) in frame.rows.into_iter().enumerate() {
-        for (col, cell) in line.cells.into_iter().enumerate() {
-            if cell.width == 0 {
-                continue;
-            }
-            let s = cell.style;
-            let paper = if s.inverse {
-                color(s.foreground)
-            } else if s.background_source == ColorSource::Default {
-                Color::default()
-            } else {
-                color(s.background)
-            };
-            let ink = if s.inverse {
-                s.background
-            } else {
-                s.foreground
-            };
-            let text = if s.invisible { "" } else { cell.text.as_str() };
-            if (text.is_empty() || text == " ")
-                && paper.alpha() == 0
-                && s.underline == 0
-                && !s.overline
-                && !s.strikethrough
-            {
-                continue;
-            }
-            glyphs.push(GridGlyph {
-                col: col as i32,
-                row: row as i32,
-                span: i32::from(cell.width),
-                text: text.into(),
-                paper,
-                ink: Color::from_argb_u8(if s.faint { 128 } else { 255 }, ink[0], ink[1], ink[2]),
-                bold: s.bold,
-                italic: s.italic,
-                underline: s.underline != 0 && !s.invisible,
-                strike: s.strikethrough && !s.invisible,
-                overline: s.overline && !s.invisible,
-                line_color: color(s.underline_color),
+/// Time spent before frame presentation, and the work requested of the renderer.
+#[derive(Default)]
+pub(super) struct Stats {
+    /// Target recording index.
+    pub(super) index: i32,
+    /// Scene decode, baseline application and any immutable resource recovery, in milliseconds.
+    pub(super) decode_ms: f64,
+    /// Slint model, property and texture projection, in milliseconds (not GPU frame latency).
+    pub(super) project_ms: f64,
+    /// Number of terminal rows whose glyph models were replaced or rebound.
+    pub(super) invalidated_rows: usize,
+    /// Number of new Slint images created from immutable pixel generations.
+    pub(super) uploaded_textures: usize,
+}
+
+/// Offline scene player shared by the browser and native preview hosts.
+pub(super) struct Replay {
+    steps: Vec<Step>,
+    reduced: Reduced,
+    presenter: Presenter,
+    index: Option<i32>,
+    showing_reference: bool,
+    stats: Stats,
+}
+
+impl Replay {
+    /// Index the embedded snapshots and deltas without decoding their contents.
+    pub(super) fn new() -> Self {
+        let mut steps = Vec::new();
+        let mut bytes = STEPS;
+        while !bytes.is_empty() {
+            steps.push(Step {
+                delta: next_scene(&mut bytes),
+                snapshot: next_scene(&mut bytes),
             });
         }
+        Self {
+            steps,
+            reduced: Reduced::default(),
+            presenter: Presenter::default(),
+            index: None,
+            showing_reference: false,
+            stats: Stats::default(),
+        }
     }
-    view.set_glyphs(super::rows(glyphs));
-    let textures: Vec<_> = frame
-        .images
-        .iter()
-        .map(|img| (img.key(), texture(img)))
-        .collect();
-    let mut layers = [Vec::new(), Vec::new(), Vec::new()];
-    let mut draws = frame.placements;
-    draws.sort_by_key(|p| p.z);
-    for p in draws {
-        let (_, image) = textures
-            .iter()
-            .find(|(k, _)| k.id == p.image_id && k.generation == p.generation)
-            .expect("inline recorded resource");
-        let layer = match p.layer {
-            ImageLayer::BelowBackground => 0,
-            ImageLayer::BelowText => 1,
-            ImageLayer::AboveText => 2,
+
+    /// Last valid index (zero is the initial frame).
+    pub(super) fn last_index(&self) -> i32 {
+        self.steps.len().try_into().expect("bundled scene count")
+    }
+
+    /// Measurements from the most recent request, including a no-op or a fresh reference paint.
+    pub(super) fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    fn snapshot(&self, index: i32) -> &'static [u8] {
+        if index == 0 {
+            INITIAL
+        } else {
+            self.steps[index as usize - 1].snapshot
+        }
+    }
+
+    /// Display a clamped recording index. Adjacent forward steps reduce the wire delta;
+    /// reset and arbitrary seeks start at their standalone snapshots. Reference mode always
+    /// paints fresh models and textures without changing the incremental baseline or cache.
+    pub(super) fn show(&mut self, view: Recording<'_>, index: i32, reference: bool) {
+        let index = index.clamp(0, self.last_index());
+        let mut stats = Stats {
+            index,
+            ..Stats::default()
         };
-        layers[layer].push(GridImage {
-            pixels: image.clone(),
-            x: p.col * size.cell_width as i32 + p.offset_x as i32,
-            y: p.row * size.cell_height as i32 + p.offset_y as i32,
-            w: p.width as i32,
-            h: p.height as i32,
-            source_x: p.source_x as i32,
-            source_y: p.source_y as i32,
-            source_w: p.source_width as i32,
-            source_h: p.source_height as i32,
-        });
+        let snapshot = self.snapshot(index);
+        if reference {
+            let start = Instant::now();
+            let mut reference = Reduced::default();
+            reference.apply(snapshot, index, true);
+            let frame = reference.frame.as_ref().unwrap();
+            stats.decode_ms = elapsed_ms(start);
+
+            let start = Instant::now();
+            let mut presenter = Presenter::default();
+            presenter.project(&view, frame, None, true, true, &mut stats);
+            stats.project_ms = elapsed_ms(start);
+        } else if self.index != Some(index) {
+            let start = Instant::now();
+            let stepping = self.index == Some(index - 1);
+            let bytes = if stepping {
+                self.steps[index as usize - 1].delta
+            } else {
+                snapshot
+            };
+            let (replaces_grid, replaces_draws) = self.reduced.apply(bytes, index, !stepping);
+            let frame = self.reduced.frame.as_mut().unwrap();
+            if replaces_draws && stepping && self.presenter.missing_images(frame) {
+                // Seeking or bounded eviction can drop generations the recorded delta omitted.
+                // The corresponding checkpoint supplies exact pixels without a second history.
+                let resources = scene_wire::decode(snapshot).expect("bundled resource checkpoint");
+                assert_eq!(resources.revision, self.reduced.revision);
+                assert!(resources.base_revision.is_none());
+                frame.images.extend_from_slice(resources.images());
+            }
+            stats.decode_ms = elapsed_ms(start);
+
+            let start = Instant::now();
+            let old_rows = (!replaces_grid).then_some(self.reduced.old_rows.as_slice());
+            self.presenter.project(
+                &view,
+                frame,
+                old_rows,
+                replaces_draws,
+                self.index.is_none() || self.showing_reference,
+                &mut stats,
+            );
+            frame.images.clear();
+            stats.project_ms = elapsed_ms(start);
+            self.index = Some(index);
+        } else if self.showing_reference {
+            let start = Instant::now();
+            let frame = self.reduced.frame.as_ref().unwrap();
+            self.presenter.rebind(&view, frame);
+            stats.invalidated_rows = frame.rows.len();
+            stats.project_ms = elapsed_ms(start);
+        }
+        self.stats = stats;
+        self.showing_reference = reference;
     }
-    let [behind, inline, overlays] = layers;
-    view.set_behind(super::rows(behind));
-    view.set_inline_images(super::rows(inline));
-    view.set_overlays(super::rows(overlays));
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1_000.0
 }

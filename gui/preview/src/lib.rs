@@ -1,16 +1,22 @@
-#![cfg(target_arch = "wasm32")]
-
 use slint::{ComponentHandle as _, Model, ModelRc, SharedString, VecModel};
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 mod recording;
 
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(js_namespace = ["window", "bkprPreviewBridge"])]
 extern "C" {
     #[wasm_bindgen(js_name = isComparison)]
     fn is_comparison() -> bool;
+    #[wasm_bindgen(js_name = replayReference)]
+    fn replay_reference() -> bool;
+    #[wasm_bindgen(js_name = replayReady)]
+    fn replay_ready(show: JsValue, last: i32, stats: JsValue, open: JsValue);
+    #[wasm_bindgen(js_name = replaySelected)]
+    fn replay_selected(index: i32);
 
     fn navigated(workspace: i32, pane: i32);
 
@@ -331,7 +337,7 @@ fn add_fixture_workspaces(
     for (lane, &(topic, branch_prefix, title)) in WORKSPACE_LANES.iter().enumerate().skip(seeded) {
         let name = slint::format!("{scope}-{topic}");
         let title: SharedString = title.into();
-        let status = if session == 0 || session % 5 != 0 {
+        let status = if session == 0 || !session.is_multiple_of(5) {
             match (session + lane) % 7 {
                 0 | 5 => PaneState::Waiting,
                 1..=3 => PaneState::Running,
@@ -722,7 +728,7 @@ fn set_session_attachment(app: &AppWindow, session: i32, desired: bool) -> Optio
     Some(true)
 }
 
-fn install_local_actions(app: &AppWindow, comparison: bool) {
+fn install_local_actions(app: &AppWindow, _comparison: bool) {
     install_hosts(app);
 
     let weak = app.as_weak();
@@ -730,10 +736,12 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
         let Some(app) = weak.upgrade() else {
             return "Preview unavailable.".into();
         };
-        let outbound = comparison.then(|| user.clone());
+        #[cfg(target_arch = "wasm32")]
+        let outbound = _comparison.then(|| user.clone());
         if let Err(error) = configure_host(&app, &address, user, &port) {
             return error.into();
         }
+        #[cfg(target_arch = "wasm32")]
         if let Some(user) = outbound {
             configured(&address, &user, &port);
         }
@@ -742,13 +750,14 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
 
     let weak = app.as_weak();
     app.on_set_attachment(move |session, desired| {
-        let Some(changed) = weak
+        let Some(_changed) = weak
             .upgrade()
             .and_then(|app| set_session_attachment(&app, session, desired))
         else {
             return false;
         };
-        if changed && comparison {
+        #[cfg(target_arch = "wasm32")]
+        if _changed && _comparison {
             attachment_changed(session, desired);
         }
         true
@@ -770,9 +779,10 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
             return "Preview unavailable.".into();
         };
         match append_workspace(&app, session, &name, None) {
-            Ok(workspace) => {
-                if comparison {
-                    workspace_created(session, workspace, name.trim());
+            Ok(_workspace) => {
+                #[cfg(target_arch = "wasm32")]
+                if _comparison {
+                    workspace_created(session, _workspace, name.trim());
                 }
                 SharedString::default()
             }
@@ -788,7 +798,8 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
         else {
             return -1;
         };
-        if comparison {
+        #[cfg(target_arch = "wasm32")]
+        if _comparison {
             created(workspace, pane, harness as i32);
         }
         pane
@@ -809,20 +820,24 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
         let Some((app, thread)) = weak.upgrade().zip(thread_row(workspace, channel)) else {
             return false;
         };
-        let outbound = comparison.then(|| text.clone());
-        let Some(row) = append_message(&app, thread, text, None) else {
+        #[cfg(target_arch = "wasm32")]
+        let outbound = _comparison.then(|| text.clone());
+        let Some(_row) = append_message(&app, thread, text, None) else {
             return false;
         };
         app.get_drafts()
             .set_row_data(thread, SharedString::default());
+        #[cfg(target_arch = "wasm32")]
         if let Some(text) = outbound {
-            posted(workspace, channel, row, &text);
+            posted(workspace, channel, _row, &text);
         }
         true
     });
 }
 
+#[cfg(target_arch = "wasm32")]
 fn connect_comparison(app: &AppWindow) {
+    app.on_replay_selected(replay_selected);
     app.on_navigated(navigated);
     let weak = app.as_weak();
     let show_view = Closure::<dyn Fn(i32, i32)>::own_aborting(move |workspace, pane| {
@@ -878,24 +893,84 @@ fn connect_comparison(app: &AppWindow) {
         add_workspace.into_js_value(),
     );
 }
-
-/// Displays the preview and hands control back to the browser.
-#[wasm_bindgen(start)]
-pub fn start() -> Result<(), JsError> {
+fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint::PlatformError> {
     let app = AppWindow::new()?;
+    let replay = std::rc::Rc::new(std::cell::RefCell::new(recording::Replay::new()));
+    let last = replay.borrow().last_index();
+    app.set_replay_last(last);
     let weak = app.as_weak();
-    app.on_prepare_recording(move || {
-        if let Some(app) = weak.upgrade() {
-            recording::install(app.global::<Recording>());
+    app.on_show_recording({
+        let replay = replay.clone();
+        move |index| {
+            if let Some(app) = weak.upgrade()
+                && (0..=last).contains(&index)
+            {
+                let mut replay = replay.borrow_mut();
+                replay.show(app.global::<Recording>(), index, reference);
+                app.set_replay_index(replay.stats().index);
+            }
         }
     });
     install_fixtures(&app);
     install_session_summary(&app);
-    let comparison = is_comparison();
     install_local_actions(&app, comparison);
-    if comparison {
-        connect_comparison(&app);
+    #[cfg(target_arch = "wasm32")]
+    {
+        if comparison {
+            connect_comparison(&app);
+        }
+        let weak = app.as_weak();
+        let show = Closure::<dyn Fn(i32)>::own_aborting(move |index| {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_show_recording(index);
+            }
+        });
+        let weak = app.as_weak();
+        let stats = Closure::<dyn Fn() -> String>::own_aborting(move || {
+            let app = weak.upgrade().expect("running replay");
+            let rec = app.global::<Recording>();
+            let replay = replay.borrow();
+            let s = replay.stats();
+            format!(
+                r#"{{"index":{},"decode_ms":{},"project_ms":{},"invalidated_rows":{},"uploaded_textures":{},"columns":{},"rows":{},"cell_width":{},"cell_height":{},"top_inset":{}}}"#,
+                s.index,
+                s.decode_ms,
+                s.project_ms,
+                s.invalidated_rows,
+                s.uploaded_textures,
+                rec.get_columns(),
+                rec.get_rows(),
+                rec.get_cell_width(),
+                rec.get_cell_height(),
+                app.get_grid_inset()
+            )
+        });
+        let weak = app.as_weak();
+        let open = Closure::<dyn Fn()>::own_aborting(move || {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_show_view(0, 0);
+                app.invoke_show_recording(0);
+            }
+        });
+        replay_ready(
+            show.into_js_value(),
+            last,
+            stats.into_js_value(),
+            open.into_js_value(),
+        );
     }
-    app.run()?;
+    Ok(app)
+}
+
+/// Opens the offline fixture UI on the initialized native Slint backend.
+pub fn run_offline() -> Result<(), slint::PlatformError> {
+    offline_window(false, false)?.run()
+}
+
+/// Runs the browser preview with its optional comparison and measurement bridges.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(start)]
+pub fn start() -> Result<(), JsError> {
+    offline_window(is_comparison(), replay_reference())?.run()?;
     Ok(())
 }

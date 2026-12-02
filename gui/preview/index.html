@@ -19,8 +19,15 @@
     (() => {
       const frame = window.frameElement;
       const comparison = frame && window.parent.bkprPreviewComparison;
+      const options = new URLSearchParams(location.search);
       const bridge = {
         isComparison: () => Boolean(comparison),
+        replayReference: () => options.get("reference") === "1",
+        replaySelected: index => comparison?.replaySelected(frame, index),
+        replayReady(show, last, stats, open) {
+          window.bkprReplay = { show, lastIndex: () => last, stats: () => JSON.parse(stats()) };
+          if (options.get("replay") === "1") queueMicrotask(open);
+        },
         navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
         created: (...args) => comparison.changed(frame, "addSample", args),
         workspace_created: (...args) => comparison.changed(frame, "addWorkspace", args),
