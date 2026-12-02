@@ -162,8 +162,8 @@ export component PillButton inherits ActionSurface {
     face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; primary: root.primary; }
 }
 
-export component GlassAttachButton inherits ActionSurface {
-    label: "Attach session";
+export component GlassIconButton inherits ActionSurface {
+    in property <image> icon;
     width: contents.preferred-width + 32px;
     height: 48px;
     border-width: 0px;
@@ -179,16 +179,7 @@ export component GlassAttachButton inherits ActionSurface {
     contents := HorizontalLayout {
         alignment: center;
         spacing: 8px;
-        Rectangle {
-            width: 18px;
-            Path {
-                width: 18px; height: 18px;
-                viewbox-width: 24; viewbox-height: 24;
-                stroke: root.enabled ? Theme.ink : Theme.muted;
-                stroke-width: 2px; stroke-line-cap: round;
-                commands: "M 12 5 V 19 M 5 12 H 19";
-            }
-        }
+        Image { width: 18px; image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted; accessible-role: none; }
         Text {
             text: root.label;
             color: root.enabled ? Theme.ink : Theme.muted;

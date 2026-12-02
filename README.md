@@ -284,9 +284,11 @@ cache; Bkpr rebuilds it as needed.
 ## Mobile UI design preview
 
 The preview opens on **Sessions**. Mobile sessions belong to remote hosts.
-**Attach session** adds an existing sample session to the list without opening
-an SSH connection or creating a session. Each session lists its host, waiting
-workspaces and unread notifications. Tap the session name for its workspace
+**Manage sessions** lists configured SSH hosts. Toggle a session to attach or
+detach without stopping it. **Connect to new host** takes a hostname, SSH user
+and port. Try `demo@lab.example.test` on port `22` for another fixture; other
+profiles are saved in preview memory but not queried. Each attached session lists
+its host, waiting workspaces and unread notifications. Tap its name for its workspace
 list, or tap a workspace summary to open that list with its panes expanded.
 Otherwise workspaces start collapsed. Tap a workspace to show or hide its panes, or
 choose **Open chat** without expanding it. Switch between `#desk` and `#team` above
