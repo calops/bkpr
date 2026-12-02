@@ -282,7 +282,8 @@ cache; Bkpr rebuilds it as needed.
 
 ## Mobile UI design preview
 
-Tap a workspace to open its chat. Switch between `#desk` and `#team` above
+Workspaces start collapsed. Tap a workspace to show or hide its panes, or
+choose **Open chat** without expanding it. Switch between `#desk` and `#team` above
 the history. Each keeps its own draft. The composer stays visible while you
 scroll. Tapping a pane opens its terminal instead. **New shell** and
 **New agent** add sample panes to the selected workspace. All of this runs
