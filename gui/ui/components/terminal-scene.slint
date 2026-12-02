@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Harness, PaneFixture, WorkspaceFixture } from "workspaces.slint";
+import { Harness, PaneFixture } from "workspaces.slint";
 
 struct TranscriptRow {
     content: string,
@@ -29,7 +29,7 @@ component TranscriptBlock inherits Rectangle {
 
 export component TerminalScene inherits Rectangle {
     in property <PaneFixture> pane;
-    in property <WorkspaceFixture> workspace;
+    in property <string> host;
     in property <bool> fresh;
 
     private property <bool> release-sample: root.pane.project.name == "lab-notes";
@@ -37,7 +37,7 @@ export component TerminalScene inherits Rectangle {
         { content: "# sample pane · offline", tint: Theme.muted },
         { content: "", tint: Theme.ink },
         { content: root.pane.directory, tint: Theme.secondary },
-        { content: root.pane.harness == Harness.shell ? root.workspace.host + " $ ▌"
+        { content: root.pane.harness == Harness.shell ? root.host + " $ ▌"
                  : root.pane.harness == Harness.codex ? ">_ OpenAI Codex" : "✻ Claude Code", tint: Theme.accent },
     ];
     private property <[TranscriptRow]> shell-rows: [
@@ -46,7 +46,7 @@ export component TerminalScene inherits Rectangle {
         { content: root.release-sample ? "22c84aa Refresh checklist" : "dd64c3a Preserve pane focus", tint: Theme.secondary },
         { content: root.release-sample ? "760a1f3 Add smoke notes" : "a260b4d Track workspace view", tint: Theme.secondary },
         { content: "", tint: Theme.ink },
-        { content: root.workspace.host + " $ ▌", tint: Theme.green },
+        { content: root.host + " $ ▌", tint: Theme.green },
     ];
     private property <[TranscriptRow]> claude-rows: [
         { content: "$ bkpr run claude", tint: Theme.ink },

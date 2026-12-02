@@ -89,6 +89,41 @@ fn append_message(
     append_row(&messages, 0, expected, |_| text.into())
 }
 
+fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn install_session_summary(app: &AppWindow) {
+    let count = app.get_sessions().row_count();
+    let workspaces = app.get_workspaces();
+    let mut members = vec![Vec::new(); count];
+    let mut waiting = vec![0; count];
+    let mut unread = vec![0; count];
+    let mut states = Vec::with_capacity(workspaces.row_count());
+    for (index, workspace) in workspaces.iter().enumerate() {
+        let session = workspace.session as usize;
+        members[session].push(index as i32);
+        unread[session] += workspace.unread;
+        let mut state = PaneState::Idle;
+        for pane in workspace.panes.iter() {
+            match pane.status {
+                PaneState::Waiting => {
+                    state = PaneState::Waiting;
+                    break;
+                }
+                PaneState::Running => state = PaneState::Running,
+                PaneState::Idle => {}
+            }
+        }
+        waiting[session] += i32::from(state == PaneState::Waiting);
+        states.push(state);
+    }
+    app.set_members(rows(members.into_iter().map(rows).collect()));
+    app.set_states(rows(states));
+    app.set_waiting(rows(waiting));
+    app.set_unread(rows(unread));
+}
+
 fn install_local_actions(app: &AppWindow, comparison: bool) {
     let workspaces = app.get_workspaces().row_count();
     let threads = workspaces * CHANNELS as usize;
@@ -132,7 +167,8 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
         let Some(row) = append_message(&app, thread, text, None) else {
             return false;
         };
-        app.get_drafts().set_row_data(thread, SharedString::default());
+        app.get_drafts()
+            .set_row_data(thread, SharedString::default());
         if let Some(text) = outbound {
             posted(workspace, channel, row, &text);
         }
@@ -176,6 +212,7 @@ fn connect_comparison(app: &AppWindow) {
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsError> {
     let app = AppWindow::new()?;
+    install_session_summary(&app);
     let comparison = is_comparison();
     install_local_actions(&app, comparison);
     if comparison {
