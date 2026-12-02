@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, Caps, Panel, PillButton } from "controls.slint";
+import { ActionSurface, Caps, CardDivider, Panel, PillButton } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
@@ -218,6 +218,8 @@ export component WorkspaceCard inherits Panel {
     private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
     private property <bool> narrow: root.width < 260px;
     private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
+    private property <float> disclosure: root.expanded ? 1 : 0;
+    animate disclosure { duration: Theme.navigation; easing: ease-in-out; }
 
     changed restore-pane => {
         if (root.enabled) {
@@ -321,40 +323,44 @@ export component WorkspaceCard inherits Panel {
             }
         }
 
-        if root.expanded: Rectangle { height: 4px; }
-        for index in (root.expanded ? root.pane-count : 0): PaneRow {
-            pane: index < root.workspace.panes.length ? root.workspace.panes[index]
-                : root.added-panes[index - root.workspace.panes.length];
-            compact: root.compact;
-            enabled: root.enabled;
-            restore-focus: root.restore-pane == index;
-            activated => { root.open-pane(index); }
-            focused => { root.reveal(self.absolute-position.y, self.height); }
-        }
+        Rectangle {
+            height: details.preferred-height * root.disclosure;
+            clip: true;
+            details := VerticalLayout {
+                y: 0px;
+                height: self.preferred-height;
+                CardDivider {}
+                for index in (root.expanded || root.disclosure > 0 ? root.pane-count : 0): PaneRow {
+                    pane: index < root.workspace.panes.length ? root.workspace.panes[index]
+                        : root.added-panes[index - root.workspace.panes.length];
+                    compact: root.compact;
+                    enabled: root.enabled && root.expanded;
+                    restore-focus: root.restore-pane == index;
+                    activated => { root.open-pane(index); }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
 
-        HorizontalLayout {
-            visible: root.expanded;
-            height: root.expanded ? 53px : 0px;
-            alignment: center;
-            padding-top: 4px; padding-bottom: 5px;
-            spacing: 8px;
-
-            PillButton {
-                icon: @image-url("../icons/terminal.svg");
-                caption: "New shell";
-                label: self.caption + " in " + root.workspace.name;
-                enabled: root.enabled;
-                activated => { root.new-shell(); }
-                focused => { root.reveal(self.absolute-position.y, self.height); }
-            }
-
-            new-agent-action := PillButton {
-                icon: @image-url("../../../crates/bkpr-client/assets/bee.svg");
-                caption: "New agent";
-                label: self.caption + " in " + root.workspace.name;
-                enabled: root.enabled;
-                activated => { root.new-agent(); }
-                focused => { root.reveal(self.absolute-position.y, self.height); }
+                HorizontalLayout {
+                    height: 53px; alignment: center;
+                    padding-top: 4px; padding-bottom: 5px;
+                    spacing: 8px;
+                    PillButton {
+                        icon: @image-url("../icons/terminal.svg");
+                        caption: "New shell";
+                        label: self.caption + " in " + root.workspace.name;
+                        enabled: root.enabled && root.expanded;
+                        activated => { root.new-shell(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                    new-agent-action := PillButton {
+                        icon: @image-url("../../../crates/bkpr-client/assets/bee.svg");
+                        caption: "New agent";
+                        label: self.caption + " in " + root.workspace.name;
+                        enabled: root.enabled && root.expanded;
+                        activated => { root.new-agent(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                }
             }
         }
     }
