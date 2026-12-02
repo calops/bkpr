@@ -184,7 +184,8 @@ export component AppWindow inherits Window {
         }
 
         attach-button := GlassAttachButton {
-            x: session-list.x + root.gutter; y: parent.height - self.height - 16px;
+            x: session-list.x + session-list.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
             visible: root.list-progress < 1; enabled: root.listing;
             activated => { root.navigate(root.selected-workspace, root.attach-route); }
         }
