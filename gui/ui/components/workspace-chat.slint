@@ -55,6 +55,14 @@ export component WorkspaceChat inherits Rectangle {
         interactive: root.active && !root.channels-open;
         content-width: self.width;
         content-height: max(self.height, messages.y + messages.height);
+        property <length> bottom: self.height - self.content-height;
+        property <length> previous-bottom;
+        changed bottom => {
+            if (root.active && self.content-y <= self.previous-bottom + 1px) {
+                root.show-latest();
+            }
+            self.previous-bottom = self.bottom;
+        }
         messages := VerticalLayout {
             y: rail.y + rail.height; width: thread.width; height: self.preferred-height;
             padding: 18px; padding-bottom: composer.height + 28px; spacing: 19px;
