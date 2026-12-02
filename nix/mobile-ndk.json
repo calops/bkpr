@@ -1,0 +1,11 @@
+{
+  "archives": [{
+    "arch": "all", "os": "linux", "sha1": "5107f898313790e449e87eee2183d9a20602dee9",
+    "size": 738633529, "url": "https://dl.google.com/android/repository/android-ndk-r30-linux.zip"
+  }],
+  "displayName": "NDK (Side by side) 30.0.16248370",
+  "license": "android-sdk-license",
+  "name": "ndk", "path": "ndk/30.0.16248370", "revision": "30.0.16248370",
+  "revision-details": { "major:0": "30", "micro:2": "16248370", "minor:1": "0" },
+  "type-details": { "element-attributes": { "xsi:type": "ns5:genericDetailsType" } }
+}

@@ -2,13 +2,19 @@
 
 let
   inherit (pkgs) lib;
-  ndkVersion = "28.2.13676358";
+  ndk = lib.importJSON ./mobile-ndk.json;
+  ndkVersion = ndk.revision;
   # If no license acceptance was supplied, use an existing SDK via ANDROID_HOME.
   useNixSdk =
     (pkgs.config.android_sdk.accept_license or false)
     || builtins.getEnv "NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE" == "1";
   sdk =
     (pkgs.androidenv.composeAndroidPackages {
+      # The pinned nixpkgs index predates stable r30. Extend only its Linux NDK
+      # record from Google's repository2-3.xml; keep the usual SDK license gate.
+      repo = lib.recursiveUpdate (lib.importJSON (pkgs.path + "/pkgs/development/mobile/androidenv/repo.json")) {
+        packages.ndk.${ndkVersion} = ndk;
+      };
       platformVersions = [ "35" ];
       buildToolsVersions = [ "35.0.0" ];
       cmdLineToolsVersion = "22.0";
