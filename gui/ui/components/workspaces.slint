@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, Caps, Panel } from "controls.slint";
+import { ActionSurface, ButtonFace, Caps, Panel, PillButton } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
@@ -203,31 +203,6 @@ component PaneRow inherits ActionSurface {
 
 }
 
-component WorkspaceAction inherits ActionSurface {
-    in property <string> caption;
-    in property <bool> shell;
-    height: 44px;
-    min-width: 44px;
-    border-radius: self.height / 2;
-    Rectangle {
-        width: parent.width; height: parent.height - 6px;
-        border-radius: self.height / 2;
-        background: Theme.pill-tint;
-    }
-
-    HorizontalLayout {
-        alignment: center; spacing: 6px;
-        PaneMark { shell: root.shell; tint: Theme.secondary; }
-        Text {
-            text: root.caption;
-            color: Theme.secondary;
-            font-size: 14px;
-            font-weight: 600;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
-    }
-}
 
 export component WorkspaceCard inherits Panel {
     in property <WorkspaceFixture> workspace;
@@ -311,22 +286,11 @@ export component WorkspaceCard inherits Panel {
                         }
                     }
 
-                    Rectangle {
-                        width: chat-label.preferred-width + (root.narrow ? 12px : 18px);
-                        height: 29px;
-                        border-radius: Theme.tile-radius;
-                        background: root.chat-accent.with-alpha(Theme.dark ? 0.14 : 0.08);
-
-                        chat-label := Text {
-                            text: "Open chat →";
-                            color: root.chat-accent;
-                            font-family: Theme.mono;
-                            font-size: root.narrow ? 11px : 12px;
-                            font-weight: 750;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            accessible-role: none;
-                        }
+                    ButtonFace {
+                        width: self.preferred-width;
+                        caption: "Open chat";
+                        icon: @image-url("../icons/comment.svg");
+                        primary: true;
                     }
                 }
 
@@ -382,9 +346,8 @@ export component WorkspaceCard inherits Panel {
             padding-top: 4px; padding-bottom: 5px;
             spacing: 8px;
 
-            WorkspaceAction {
-                width: 100px;
-                shell: true;
+            PillButton {
+                icon: @image-url("../icons/terminal.svg");
                 caption: "New shell";
                 label: self.caption + " in " + root.workspace.name;
                 enabled: root.enabled;
@@ -392,8 +355,8 @@ export component WorkspaceCard inherits Panel {
                 focused => { root.reveal(self.absolute-position.y, self.height); }
             }
 
-            new-agent-action := WorkspaceAction {
-                width: 100px;
+            new-agent-action := PillButton {
+                icon: @image-url("../../../crates/bkpr-client/assets/bee.svg");
                 caption: "New agent";
                 label: self.caption + " in " + root.workspace.name;
                 enabled: root.enabled;
