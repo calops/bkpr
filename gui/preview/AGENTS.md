@@ -6,4 +6,6 @@ Use the root `.#mobile` dev shell and the Trunk command in the root README. Keep
 
 The first terminal-rendering experiment uses a recorded canonical scene from an isolated fixture, not raw VT or a screenshot. Package a licensed monospace Nerd Font with the renderer; verify actual prompt and file icons, styles, combining marks, wide cells and cursor alignment without relying on host fonts. Respect backend cell spans at every viewport size; do not wrap locally.
 
+Terminal defaults and ANSI16 follow the window's PaperColor scheme. Retain the canonical color source through projection: explicit RGB, extended colors, explicit cursors and Kitty image pixels are not theme swatches.
+
 Replay tests use real engine scene deltas and independent full snapshots. Keep the current row model across incremental changes and reuse resident image generations on placement-only updates. Run `node gui/preview/verify/replay.mjs --build LABEL` against a running preview to compare the painted grid at 320, 393 and 480 px. Browser callback times measure neither phone latency nor time to physical presentation.

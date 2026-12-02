@@ -347,7 +347,7 @@ fn clear(view: Recording<'_>) {
     view.set_caret_row(0);
     view.set_caret_shape(Default::default());
     view.set_caret(Default::default());
-    view.set_paper(Default::default());
+    view.set_explicit_caret(false);
     view.set_grid(Default::default());
     view.set_behind(Default::default());
     view.set_inline_images(Default::default());

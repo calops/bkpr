@@ -117,7 +117,7 @@ export component ActionSurface inherits Rectangle {
     border-width: 1px;
     border-color: root.action-has-focus ? Theme.accent : transparent;
     background: root.selected ? transparent : root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : transparent;
-    animate background, border-color { duration: Theme.feedback; easing: ease-out; }
+    animate background, border-color { duration: Theme.feedback; easing: Theme.response; }
 
     accessible-role: button;
     accessible-enabled: root.enabled;
@@ -191,7 +191,7 @@ export component GlassIconButton inherits ActionSurface {
     GlassSurface {
         tint: root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : Theme.canvas;
         focus-rim-opacity: root.action-has-focus ? 1 : 0;
-        animate background, border-color { duration: Theme.feedback; easing: ease-out; }
+        animate background, border-color { duration: Theme.feedback; easing: Theme.response; }
     }
 
     contents := HorizontalLayout {

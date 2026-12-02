@@ -50,7 +50,7 @@ export component AgentPicker inherits Rectangle {
     private property <length> header-height: 52px;
     private property <length> header-gap: 4px;
     private property <length> choice-height: 44px;
-    animate progress { duration: Theme.navigation; easing: ease-out; }
+    animate progress { duration: Theme.navigation; easing: Theme.travel; }
 
     visible: root.open || root.progress > 0;
     clip: true;

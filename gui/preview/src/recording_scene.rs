@@ -115,7 +115,7 @@ fn publish_metadata(view: &Recording<'_>, frame: &Frame) {
     view.set_rows(i32::from(size.rows));
     view.set_cell_width(size.cell_width as i32);
     view.set_cell_height(size.cell_height as i32);
-    view.set_paper(color(frame.background));
+    view.set_explicit_caret(frame.cursor.color.is_some());
     let cursor = &frame.cursor;
     view.set_caret(color(cursor.color.unwrap_or(frame.foreground)));
     view.set_caret_visible(cursor.visible);
@@ -129,6 +129,15 @@ fn publish_metadata(view: &Recording<'_>, frame: &Frame) {
     };
     if view.get_caret_shape().as_str() != shape {
         view.set_caret_shape(shape.into());
+    }
+}
+
+// Slint resolves ANSI16 per window; literals and extended colors keep their canonical RGB.
+fn theme_slot(source: ColorSource, default: i32) -> i32 {
+    match source {
+        ColorSource::Default => default,
+        ColorSource::Palette(i @ 0..=15) => i32::from(i),
+        _ => -1,
     }
 }
 
@@ -158,23 +167,33 @@ fn project_row(row: &Row) -> GridRow {
         {
             continue;
         }
-        let [r, g, b] = if s.inverse {
-            s.background
+        let fg = theme_slot(s.foreground_source, 7);
+        let bg = theme_slot(s.background_source, 0);
+        let (ink, ink_slot, paper_slot) = if s.inverse {
+            (s.background, bg, fg)
         } else {
-            s.foreground
+            (s.foreground, fg, if paper.alpha() == 0 { -1 } else { bg })
         };
         glyphs.push(GridGlyph {
             col: col as i32,
             span: i32::from(cell.width),
             text: text.into(),
             paper,
-            ink: Color::from_argb_u8(if s.faint { 128 } else { 255 }, r, g, b),
+            ink: color(ink),
+            ink_slot,
+            paper_slot,
+            line_slot: theme_slot(s.underline_source, ink_slot),
+            faint: s.faint,
             bold: s.bold,
             italic: s.italic,
             underline,
             strike,
             overline,
-            line_color: color(s.underline_color),
+            line_color: color(if s.underline_source == ColorSource::Default {
+                ink
+            } else {
+                s.underline_color
+            }),
         });
     }
     GridRow {
