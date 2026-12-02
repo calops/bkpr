@@ -68,4 +68,6 @@ The host editor requests literal keyboard input (no automatic capitalization, co
 
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
 
+The hosted runner keeps its user-namespace policy intact. The foreground controller, SSH server and native Bkpr pair run as a dedicated non-root account in a disposable, read-only container with all capabilities dropped. They share the runner’s network for the private ADB server and emulator loopback; the checkout scripts, APK, SDK tools and private emulator home are mounted read-only. No host account, SSH agent or Docker socket is mounted.
+
 The emulator checks that a fresh workspace's `#desk` opens with an empty history and no attached pane. It then uses Back to select a live terminal, backgrounds the app, and checks for a clean detach before an explicit reconnect.

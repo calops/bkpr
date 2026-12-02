@@ -62,12 +62,16 @@ jobs:
           path: target/gui-android/bkpr-mobile-foreground-${{ matrix.abi }}-debug.apk
           if-no-files-found: error
           retention-days: 3
+      - name: Build unprivileged SSH fixture image
+        if: matrix.abi == 'x86_64'
+        run: |
+          docker build --build-arg FIXTURE_UID="$(id -u)" --build-arg FIXTURE_GID="$(id -g)" \
+            -t bkpr-ssh-fixture:ci - < gui/android/smoke/Dockerfile
       - name: Exercise offline and foreground UI in a private API 35 emulator
         if: matrix.abi == 'x86_64'
         run: |
           sudo apt-get -qq update
           sudo apt-get -qq install --no-install-recommends acl python3-pil tesseract-ocr-eng tesseract-ocr
-          test -x /usr/sbin/sshd
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           pair=$(nix build --accept-flake-config --no-link --print-out-paths \
             github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
@@ -76,9 +80,19 @@ jobs:
             /usr/bin/python3 -I gui/android/smoke/offline.py --serial emulator-5556 \
               --apk target/gui-android/bkpr-mobile-preview-x86_64-debug.apk \
               --out target/smoke/android-offline || status=1
-            /usr/bin/python3 -I gui/transport-smoke/run.py --pair "$1/bin" --sshd /usr/sbin/sshd \
-              --serial emulator-5556 --android-apk target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk \
-              --out target/smoke/android-foreground || status=1
+            docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+              --network=host --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+              -v /nix/store:/nix/store:ro -v "$PWD/gui/transport-smoke:/src/gui/transport-smoke:ro" \
+              -v "$PWD/scripts/showcase:/src/scripts/showcase:ro" \
+              -v "$PWD/target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk:/lab/foreground.apk:ro" \
+              -v "$PWD/target/smoke:/evidence" -v "$ANDROID_USER_HOME:/lab/bkpr-emulator.ci/android:ro" \
+              -v "$ANDROID_HOME/platform-tools:/sdk/platform-tools:ro" \
+              -v "$ANDROID_HOME/build-tools/35.0.0:/sdk/build-tools/35.0.0:ro" \
+              -e ANDROID_HOME=/sdk -e PATH=/sdk/platform-tools:/usr/sbin:/usr/bin:/bin \
+              -e RUNNER_TEMP=/lab -e RUNNER_ENVIRONMENT -e ANDROID_ADB_SERVER_PORT \
+              -e HOME=/lab/bkpr-emulator.ci/android -e ANDROID_USER_HOME=/lab/bkpr-emulator.ci/android \
+              bkpr-ssh-fixture:ci --pair "$1/bin" --serial emulator-5556 \
+              --android-apk /lab/foreground.apk --out /evidence/android-foreground || status=1
             exit "$status"
           ' smoke "$pair"
       - name: Retain emulator evidence

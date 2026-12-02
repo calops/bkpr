@@ -47,6 +47,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import select
 import shutil
 import signal
@@ -366,14 +367,14 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
 
 
 def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path, bkpr: Path,
-                *, file_key: bool, catalog: bool):
+                *, file_key: bool, catalog: bool, container: bool):
     for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc"):
         require(not os.path.lexists(path), f"refusing host-global {path}; use a disposable Linux host without it")
     for name in ("host", "wrong-host", "client") if file_key else ("host", "wrong-host"):
         owned.command([tools["ssh-keygen"], "-q", "-t", "ed25519", "-N", "", "-C", name,
                        "-f", root / name], timeout=COMMAND_TIMEOUT, cwd=root, stdin=subprocess.DEVNULL)
 
-    user = f"bkpr-{uuid.uuid4().hex[:12]}"
+    user = "bkpr-fixture" if container else f"bkpr-{uuid.uuid4().hex[:12]}"
     audit = root / "helper-entered"
     shell = root / "forced-shell"
     executable = "'" + str(bkpr).replace("'", "'\\''") + "'"
@@ -406,12 +407,6 @@ if not status:
 raise SystemExit(status[0])
 """)
     shell.chmod(0o500)
-    passwd = root / "passwd"
-    passwd.write_text(f"{user}:fixture:{os.getuid()}:{os.getgid()}:Fixture:{owned.env['HOME']}:{shell}\n")
-    nss = root / "nsswitch.conf"
-    nss.write_text("passwd: files\ngroup: files\nshadow: files\nhosts: files\n")
-    empty = root / "empty-nscd"
-    empty.mkdir(mode=0o700)
     authorized = root / "authorized_keys"
     if file_key:
         authorized.write_text("restrict " + (root / "client.pub").read_text())
@@ -436,9 +431,27 @@ LoginGraceTime 12
 ForceCommand bkpr-fixture-helper
 LogLevel DEBUG1
 """)
-    command = [tools["unshare"], "--map-current-user", "--mount", "--propagation", "private", "--keep-caps",
-               tools["python"], "-IS", "-c", ENTER_NAMESPACE, os.readlink("/proc/self/ns/mnt"), passwd,
-               nss, empty, user, shell, tools["setpriv"], tools["sshd"], "-i", "-e", "-f", sshd_config]
+    server = [tools["sshd"], "-i", "-e", "-f", sshd_config]
+    if container:
+        account = pwd.getpwnam(user)
+        home = Path("/tmp/bkpr-fixture-home")
+        require(Path("/.dockerenv").is_file() and account.pw_uid == os.getuid() != 0
+                and account.pw_gid == os.getgid() and account.pw_dir == str(home)
+                and account.pw_shell == str(home / "login"),
+                "expected the disposable container's dedicated SSH account")
+        home.mkdir(mode=0o700)
+        (home / "login").symlink_to(shell)
+        command = server
+    else:
+        passwd = root / "passwd"
+        passwd.write_text(f"{user}:fixture:{os.getuid()}:{os.getgid()}:Fixture:{owned.env['HOME']}:{shell}\n")
+        nss = root / "nsswitch.conf"
+        nss.write_text("passwd: files\ngroup: files\nshadow: files\nhosts: files\n")
+        empty = root / "empty-nscd"
+        empty.mkdir(mode=0o700)
+        command = [tools["unshare"], "--map-current-user", "--mount", "--propagation", "private", "--keep-caps",
+                   tools["python"], "-IS", "-c", ENTER_NAMESPACE, os.readlink("/proc/self/ns/mnt"), passwd,
+                   nss, empty, user, shell, tools["setpriv"], *server]
     # Check the same account mapping, mounts and server config before connecting
     # a device. Preserve the setup error rather than racing a dead sshd's PID.
     owned.command([*command, "-t"], timeout=COMMAND_TIMEOUT, cwd=root, stdin=subprocess.DEVNULL)
@@ -792,7 +805,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
 
 def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, client: Path,
-        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool) -> None:
+        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool,
+        container: bool) -> None:
     cwd = Path(owned.env["HOME"])
     watching = watch_output is not None or android is not None
     versions = {exe.name: owned.command([exe, "--version"], timeout=COMMAND_TIMEOUT, cwd=cwd,
@@ -808,7 +822,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     ssh_root.mkdir(mode=0o700)
     handoff = ssh_root / "stdio.sock"
     user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=android is None,
-                                    catalog=catalog or watching)
+                                    catalog=catalog or watching, container=container)
     daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
     daemon_info = request(owned, bkpr, family, host, "daemon_info")["daemon"]
     require(daemon_info["pid"] == daemon.pid, "private host socket did not identify the owned daemon")
@@ -1071,6 +1085,7 @@ def main() -> None:
     mode.add_argument("--catalog", action="store_true", help="exercise CLI-only SSH session and pane discovery")
     parser.add_argument("--serial", help=f"explicit Android fixture serial ({SERIAL})")
     parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable (default: find sshd on PATH)")
+    parser.add_argument("--container-fixture", action="store_true", help="use the disposable image's dedicated SSH account")
     parser.add_argument("--out", type=Path, required=True, help="new directory for acceptance.json and cleanup.json")
     args = parser.parse_args()
     adb_port = None
@@ -1093,7 +1108,9 @@ def main() -> None:
     os.umask(0o077)
     for sig in STOP_SIGNALS:
         signal.signal(sig, interrupt)
-    tools = {name: unprivileged_native(name) for name in ("ssh-keygen", "unshare", "setpriv")}
+    tools = {"ssh-keygen": unprivileged_native("ssh-keygen")}
+    if not args.container_fixture:
+        tools.update((name, unprivileged_native(name)) for name in ("unshare", "setpriv"))
     tools["sshd"] = unprivileged_native(args.sshd)
     tools["python"] = unprivileged_native(sys.executable)
     if args.watch:
@@ -1140,7 +1157,7 @@ def main() -> None:
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
                 run(owned, tools, bkpr, bkprd, client, root, receipt, out if args.watch else None, android,
-                    catalog=args.catalog)
+                    catalog=args.catalog, container=args.container_fixture)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:
