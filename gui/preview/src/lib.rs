@@ -33,7 +33,17 @@ extern "C" {
     );
 }
 
-const CHANNELS: i32 = 2;
+const CHANNEL_NAMES: [&str; 8] = [
+    "#desk",
+    "#team",
+    "#coordinator",
+    "#design",
+    "#review",
+    "#build",
+    "#release",
+    "#handoff",
+];
+const CHANNELS: i32 = CHANNEL_NAMES.len() as i32;
 const INITIAL_HOSTS: [&str; 2] = ["devbox", "buildbox"];
 const EXTRA_HOSTS: [(&str, [(&str, &str); 2]); 6] = [
     (
@@ -744,6 +754,7 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
     });
 
     let workspaces = app.get_workspaces().row_count();
+    app.set_channel_names(rows(CHANNEL_NAMES.map(SharedString::from).to_vec()));
     let threads = workspaces * CHANNELS as usize;
     app.set_added_panes(empty_lists(workspaces));
     app.set_posted_messages(empty_lists(threads));

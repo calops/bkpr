@@ -292,10 +292,10 @@ its host, waiting workspaces and unread notifications. Tap its name for its work
 list, or tap a workspace summary to open that list with its panes expanded.
 **New workspace** adds a named workspace with a sample shell to the current session.
 Back stays fixed while its view scrolls. The terminal is a sample transcript, not a live PTY.
-Otherwise workspaces start collapsed. Tap a workspace to show or hide its panes, or
-choose **Open chat** without expanding it. Switch between `#desk` and `#team` above
-the history. Each keeps its own draft. The composer stays visible while you
-scroll. Tapping a pane opens its terminal instead. **New shell** and
+Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
+**Open chat**. As the title scrolls away, `#desk`, `#team` and `#coordinator` dock
+beside Back. **…** lists all channels; each keeps its own draft and posts.
+The composer stays visible while you scroll. Tapping a pane opens its terminal instead. **New shell** and
 **New agent** add sample panes to the selected workspace. All of this runs
 locally: no message delivery, process launches, agent discovery or Android SDK.
 
