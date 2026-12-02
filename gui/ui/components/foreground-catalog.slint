@@ -1,4 +1,4 @@
-import { ActionSurface, Panel, SceneScroll } from "controls.slint";
+import { ActionSurface, Panel, PillButton, SceneScroll } from "controls.slint";
 import { Theme } from "theme.slint";
 
 export struct CatalogItem { id: string, title: string, detail: string, selectable: bool }
@@ -6,10 +6,20 @@ export struct CatalogItem { id: string, title: string, detail: string, selectabl
 export component ForegroundCatalog inherits VerticalLayout {
     in property <string> heading;
     in property <string> empty-text;
+    in property <string> action-label;
+    callback action();
     in property <[CatalogItem]> items;
     callback chosen(string);
     spacing: 12px;
     Text { text: root.heading; color: Theme.ink; font-family: Theme.mono; font-weight: 700; font-size: 24px; }
+    if root.action-label != "": HorizontalLayout {
+        alignment: start;
+        PillButton {
+            caption: root.action-label; label: self.caption; primary: true;
+            enabled: true;
+            activated => { root.action(); }
+        }
+    }
     if root.items.length == 0: Text { text: root.empty-text; color: Theme.secondary; wrap: word-wrap; }
     scroll := SceneScroll {
         vertical-stretch: 1;

@@ -224,6 +224,10 @@ export component SceneScroll inherits Rectangle {
         viewport.content-y = clamp(viewport.content-y - delta, -root.overflow-height, 0px);
     }
 
+    public function scroll-to-edge(end: bool) {
+        viewport.content-y = end ? -root.overflow-height : 0px;
+    }
+
     public function reveal(window-y: length, item-height: length) {
         let top = window-y - root.absolute-position.y;
         let bottom = top + item-height;

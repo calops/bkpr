@@ -60,17 +60,24 @@ pub struct PaneCatalog {
     /// Full native identity, including the runtime instance. Retain this with a
     /// selected pane ID when calling [`watch_existing`](super::watch_existing).
     pub session: SessionInfo,
-    /// Entries selected by opaque pane ID, not position in this list.
-    pub panes: Vec<PaneEntry>,
+    /// Workspaces in registry order, including ones with no running panes.
+    pub workspaces: Vec<WorkspaceEntry>,
 }
 
-/// One running pane owned by a workspace and window, without scene or process data.
+/// An owned workspace and its running panes; a workspace name is not an identity.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct PaneEntry {
+pub struct WorkspaceEntry {
     /// Opaque ID of the owning workspace.
     pub workspace_id: String,
     /// Display name of the owning workspace.
     pub workspace_name: String,
+    /// Running panes, including unprojected panes, owned by this workspace.
+    pub panes: Vec<PaneEntry>,
+}
+
+/// One running pane in its owning workspace and window, without scene or process data.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PaneEntry {
     /// Opaque ID of the owning window.
     pub window_id: String,
     /// Display name of the owning window.
@@ -142,7 +149,7 @@ pub async fn list_existing_panes(
             session_instance_id: None,
         }),
     )?;
-    let (session, panes) = timeout(
+    let (session, workspaces) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
             let payload = client
@@ -154,7 +161,10 @@ pub async fn list_existing_panes(
     )
     .await
     .context("foreground SSH pane catalog deadline expired")??;
-    Ok(PaneCatalog { session, panes })
+    Ok(PaneCatalog {
+        session,
+        workspaces,
+    })
 }
 
 async fn collect_session_output(
@@ -316,34 +326,39 @@ struct PaneMetadata {
     window_id: Option<String>,
 }
 
-fn project_panes(value: Value) -> Result<Vec<PaneEntry>> {
+fn project_panes(value: Value) -> Result<Vec<WorkspaceEntry>> {
     let RegistryReply {
         registry: RegistryMetadata { workspaces, panes },
     } = serde_json::from_value(value).context("decoding native pane catalog registry")?;
     let mut workspace_ids = HashSet::with_capacity(workspaces.len());
-    let mut windows = HashMap::new();
     for workspace in &workspaces {
         validate_identity(&workspace.id, "workspace ID")?;
         ensure!(
             workspace_ids.insert(workspace.id.as_str()),
             "duplicate workspace ID"
         );
-        for window in &workspace.windows {
+    }
+    let mut result = Vec::with_capacity(workspaces.len());
+    let mut windows = HashMap::new();
+    for (index, workspace) in workspaces.into_iter().enumerate() {
+        for window in workspace.windows {
             validate_identity(&window.id, "window ID")?;
             ensure!(
-                windows
-                    .insert(window.id.as_str(), (workspace, window))
-                    .is_none(),
+                windows.insert(window.id, (index, window.name)).is_none(),
                 "duplicate window ID"
             );
         }
+        result.push(WorkspaceEntry {
+            workspace_id: workspace.id,
+            workspace_name: workspace.name,
+            panes: Vec::new(),
+        });
     }
     let mut pane_ids = HashSet::with_capacity(panes.len());
     for pane in &panes {
         validate_identity(&pane.id, "pane ID")?;
         ensure!(pane_ids.insert(pane.id.as_str()), "duplicate pane ID");
     }
-    let mut result = Vec::new();
     for pane in panes {
         if pane.status != PaneStatus::Running {
             continue;
@@ -351,15 +366,13 @@ fn project_panes(value: Value) -> Result<Vec<PaneEntry>> {
         match (pane.workspace_id, pane.window_id) {
             (None, None) => {}
             (Some(workspace_id), Some(window_id)) => {
-                let (workspace, window) = windows
-                    .get(window_id.as_str())
-                    .filter(|(workspace, _)| workspace.id == workspace_id)
+                let (index, name) = windows
+                    .get(&window_id)
+                    .filter(|(index, _)| result[*index].workspace_id == workspace_id)
                     .context("running pane has no matching registry owner")?;
-                result.push(PaneEntry {
-                    workspace_id,
-                    workspace_name: workspace.name.clone(),
+                result[*index].panes.push(PaneEntry {
                     window_id,
-                    window_name: window.name.clone(),
+                    window_name: name.clone(),
                     pane_id: pane.id,
                     title: pane.title,
                 });
@@ -545,8 +558,9 @@ mod tests {
     fn pane_catalog_uses_stable_ownership_and_only_running_owned_panes() {
         assert_eq!(
             serde_json::to_value(project_panes(registry()).unwrap()).unwrap(),
-            json!([{"workspace_id":"workspace-b","workspace_name":"Same name",
-                "window_id":"window-b","window_name":"Terminal","pane_id":"running","title":"Tab"}])
+            json!([{"workspace_id":"workspace-a","workspace_name":"Same name","panes":[]},
+                {"workspace_id":"workspace-b","workspace_name":"Same name",
+                 "panes":[{"window_id":"window-b","window_name":"Terminal","pane_id":"running","title":"Tab"}]}])
         );
         let mut changed_owner = registry();
         changed_owner["registry"]["panes"][0]["workspace_id"] = json!("workspace-a");

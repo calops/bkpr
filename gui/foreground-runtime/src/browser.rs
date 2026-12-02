@@ -1,8 +1,10 @@
 //! Foreground-only navigation of an authenticated SSH endpoint.
 
+mod chat;
 use super::{EndpointRequest, ForegroundRuntime, PaneCatalog, PaneRequest, SessionEntry};
 use anyhow::Result;
 use bkpr_mobile_preview::{CatalogItem, ForegroundPane};
+use chat::Chat;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -17,13 +19,19 @@ enum Page {
     Sessions,
     FindingPanes,
     Panes,
+    Workspaces,
+    LoadingChannels,
+    Channels,
+    History,
     Watching,
 }
 
 struct Catalog {
     endpoint: Arc<EndpointRequest>,
     sessions: Vec<SessionEntry>,
-    panes: Option<PaneCatalog>,
+    panes: Option<Arc<PaneCatalog>>,
+    workspace: Option<usize>,
+    chat: Chat,
 }
 
 /// Live session and pane chooser for one foreground Slint window. Selections carry
@@ -57,6 +65,7 @@ impl PaneBrowser {
                 owner.back();
             }
         });
+        Self::bind_chat(&owner);
         Ok(owner)
     }
 
@@ -77,6 +86,8 @@ impl PaneBrowser {
                         endpoint,
                         sessions,
                         panes: None,
+                        workspace: None,
+                        chat: Chat::default(),
                     }));
                     owner.show_sessions();
                 }
@@ -103,6 +114,8 @@ impl PaneBrowser {
     }
 
     fn reset(&self) {
+        self.clear_reader();
+        self.view.set_catalog_action_label("".into());
         self.catalog.take();
         self.page.set(Page::Idle);
         self.view.set_active(false);
@@ -117,6 +130,7 @@ impl PaneBrowser {
     }
 
     fn set_loading(&self, page: Page, message: &str) {
+        self.view.set_catalog_action_label("".into());
         self.page.set(page);
         self.view.set_catalog_items(Default::default());
         self.view.set_catalog_heading("".into());
@@ -131,6 +145,7 @@ impl PaneBrowser {
         empty: &str,
         items: impl Iterator<Item = CatalogItem>,
     ) {
+        self.view.set_catalog_action_label("".into());
         self.page.set(page);
         self.view
             .set_catalog_items(ModelRc::new(VecModel::from(items.collect::<Vec<_>>())));
@@ -154,7 +169,7 @@ impl PaneBrowser {
         }
     }
 
-    fn show_panes(&self) {
+    fn show_workspaces(&self) {
         if let Some(catalog) = self
             .catalog
             .borrow()
@@ -162,17 +177,44 @@ impl PaneBrowser {
             .and_then(|c| c.panes.as_ref())
         {
             self.list(
-                Page::Panes,
+                Page::Workspaces,
                 &catalog.session.name,
-                "No running panes in this session.",
-                catalog.panes.iter().map(|p| CatalogItem {
-                    id: p.pane_id.as_str().into(),
-                    title: p.title.as_str().into(),
+                "No workspaces in this session.",
+                catalog.workspaces.iter().map(|w| CatalogItem {
+                    id: w.workspace_id.as_str().into(),
+                    title: w.workspace_name.as_str().into(),
                     selectable: true,
-                    detail: slint::format!("{} › {}", p.workspace_name, p.window_name),
+                    detail: slint::format!(
+                        "{} running pane{}",
+                        w.panes.len(),
+                        if w.panes.len() == 1 { "" } else { "s" }
+                    ),
                 }),
             );
         }
+    }
+
+    fn show_panes(&self) {
+        let borrowed = self.catalog.borrow();
+        let Some(c) = borrowed.as_ref() else { return };
+        let Some(w) = c
+            .workspace
+            .and_then(|i| c.panes.as_ref()?.workspaces.get(i))
+        else {
+            return;
+        };
+        self.list(
+            Page::Panes,
+            &w.workspace_name,
+            "No running panes in this workspace.",
+            w.panes.iter().map(|p| CatalogItem {
+                id: p.pane_id.as_str().into(),
+                title: p.title.as_str().into(),
+                selectable: true,
+                detail: p.window_name.as_str().into(),
+            }),
+        );
+        self.view.set_catalog_action_label("Workspace chat".into());
     }
 
     fn choose(self: &Rc<Self>, id: &str) {
@@ -199,18 +241,45 @@ impl PaneBrowser {
                         match result {
                             Ok(panes) => {
                                 if let Some(c) = owner.catalog.borrow_mut().as_mut() {
-                                    c.panes = Some(panes);
+                                    c.panes = Some(Arc::new(panes));
+                                    c.workspace = None;
+                                    c.chat = Chat::default();
                                 }
-                                owner.show_panes();
+                                owner.show_workspaces();
                             }
                             Err(error) => owner.fail(error),
                         }
                     })
             }
+            Page::Workspaces => {
+                let mut borrowed = self.catalog.borrow_mut();
+                let Some(c) = borrowed.as_mut() else { return };
+                let Some(index) = c
+                    .panes
+                    .as_ref()
+                    .and_then(|p| p.workspaces.iter().position(|w| w.workspace_id == id))
+                else {
+                    return;
+                };
+                c.workspace = Some(index);
+                c.chat = Chat::default();
+                drop(borrowed);
+                self.show_panes();
+                return;
+            }
+            Page::Channels => {
+                self.open_channel(id);
+                return;
+            }
             Page::Panes => {
                 let selected = self.catalog.borrow().as_ref().and_then(|c| {
                     let panes = c.panes.as_ref()?;
-                    let pane = panes.panes.iter().find(|p| p.pane_id == id)?;
+                    let pane = panes
+                        .workspaces
+                        .get(c.workspace?)?
+                        .panes
+                        .iter()
+                        .find(|p| p.pane_id == id)?;
                     Some(PaneRequest {
                         endpoint: c.endpoint.clone(),
                         session: panes.session.clone().into(),
@@ -243,8 +312,14 @@ impl PaneBrowser {
     fn back(&self) {
         self.runtime.borrow_mut().pause();
         match self.page.get() {
+            Page::History => {
+                self.clear_reader();
+                self.show_channels();
+            }
+            Page::Channels | Page::LoadingChannels => self.show_panes(),
             Page::Watching => self.show_panes(),
-            Page::Panes | Page::FindingPanes => self.show_sessions(),
+            Page::Panes => self.show_workspaces(),
+            Page::Workspaces | Page::FindingPanes => self.show_sessions(),
             _ => {
                 self.reset();
                 self.view.set_message("Disconnected".into());

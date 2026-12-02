@@ -2,13 +2,48 @@ import { ActionSurface, BackButton, GlassSurface } from "controls.slint";
 import { SamplePost, WorkspaceFixture } from "workspaces.slint";
 import { Theme } from "theme.slint";
 
-component Post inherits VerticalLayout {
+export component Post inherits VerticalLayout {
     in property <string> author;
     in property <string> body;
     in property <bool> own;
+    in property <string> attachments;
     spacing: 4px;
-    Text { text: root.author; color: root.own ? Theme.secondary : Theme.ink; font-family: Theme.mono; font-weight: 700; font-size: 13px; }
-    Text { text: root.body; color: Theme.ink; font-size: 15px; wrap: word-wrap; }
+    Text {
+        text: root.author; color: root.own ? Theme.secondary : Theme.ink;
+        font-family: Theme.mono; font-weight: 700; font-size: 13px;
+        min-width: 0px; overflow: elide;
+    }
+    if root.body != "" || root.attachments == "": Text {
+        text: root.body; color: Theme.ink; font-size: 15px; wrap: word-wrap;
+    }
+    if root.attachments != "": Text {
+        text: root.attachments; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+    }
+}
+
+export component WorkspaceBreadcrumb inherits GlassSurface {
+    in property <string> session-name;
+    in property <string> workspace-name;
+
+    crumbs := HorizontalLayout {
+        x: 13px; height: root.height;
+        spacing: 7px;
+        property <length> available: max(0px, root.width - self.x - 16px);
+        width: min(self.available, session.preferred-width + separator.preferred-width + workspace.preferred-width + 2 * self.spacing);
+        session := Text {
+            text: root.session-name; color: Theme.muted; font-size: 13px;
+            width: min(self.preferred-width, max(0px, crumbs.width - separator.preferred-width - 2 * crumbs.spacing - min(workspace.preferred-width, crumbs.available * 0.68)));
+            overflow: elide; vertical-alignment: center;
+        }
+        separator := Text {
+            text: "›"; width: self.preferred-width; color: Theme.muted;
+            vertical-alignment: center; accessible-role: none;
+        }
+        workspace := Text {
+            text: root.workspace-name; color: Theme.ink; font-family: Theme.mono; font-weight: 700;
+            font-size: 14px; min-width: 0px; overflow: elide; vertical-alignment: center;
+        }
+    }
 }
 
 component ChannelTab inherits ActionSurface {
@@ -126,25 +161,11 @@ export component WorkspaceChat inherits Rectangle {
         enabled: root.active;
         activated => { root.back(); }
     }
-    breadcrumb := GlassSurface {
+    WorkspaceBreadcrumb {
         x: back-button.x + back-button.width + 8px; y: back-button.y;
         width: root.width - self.x - back-button.x; height: back-button.height;
-    }
-    crumbs := HorizontalLayout {
-        x: breadcrumb.x + 13px; y: breadcrumb.y; height: breadcrumb.height;
-        spacing: 7px;
-        property <length> available: root.width - self.x - 30px;
-        width: min(self.available, session.preferred-width + separator.preferred-width + workspace-name.preferred-width + 2 * self.spacing);
-        session := Text {
-            text: root.session-name; color: Theme.muted; font-size: 13px;
-            width: min(self.preferred-width, max(0px, crumbs.width - separator.preferred-width - 2 * crumbs.spacing - min(workspace-name.preferred-width, crumbs.available * 0.68)));
-            overflow: elide; vertical-alignment: center;
-        }
-        separator := Text { text: "›"; width: self.preferred-width; color: Theme.muted; vertical-alignment: center; }
-        workspace-name := Text {
-            text: root.workspace.name; color: Theme.ink; font-family: Theme.mono; font-weight: 700;
-            font-size: 14px; min-width: 0px; overflow: elide; vertical-alignment: center;
-        }
+        session-name: root.session-name;
+        workspace-name: root.workspace.name;
     }
 
     composer := GlassSurface {

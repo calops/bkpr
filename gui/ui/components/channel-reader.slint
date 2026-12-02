@@ -1,0 +1,128 @@
+import { ActionSurface, BackButton, Caps, GlassSurface, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+import { Post, WorkspaceBreadcrumb } from "workspace-chat.slint";
+
+export struct ChatRow { author: string, body: string, attachments: string }
+
+export component ChannelReader inherits Rectangle {
+    in property <string> session-name;
+    in property <string> workspace-name;
+    in property <string> channel-name;
+    in property <[ChatRow]> messages;
+    in property <bool> has-older;
+    in property <bool> has-newer;
+    in property <bool> busy;
+    in property <string> error-message;
+    callback back();
+    callback older();
+    callback newer();
+    callback refresh();
+
+    private property <bool> reveal-newest: true;
+    private property <length> page-height: rows.height;
+    changed page-height => { thread.scroll-to-edge(root.reveal-newest); }
+    // Replace the model only on success; a failed request leaves the viewport alone.
+    changed messages => { thread.scroll-to-edge(root.reveal-newest); }
+    changed busy => { if (!root.busy) { scroll-keys.focus(); } }
+
+    background: Theme.card-face;
+    clip: true;
+
+    back-button := BackButton {
+        label: "Back to channels";
+        activated => { root.back(); }
+    }
+    WorkspaceBreadcrumb {
+        x: back-button.x + back-button.width + 8px; y: back-button.y;
+        width: max(0px, root.width - self.x - back-button.x); height: back-button.height;
+        session-name: root.session-name;
+        workspace-name: root.workspace-name;
+    }
+    heading := VerticalLayout {
+        x: back-button.x; y: back-button.y + back-button.height + 12px;
+        width: max(0px, root.width - 2 * self.x); height: self.preferred-height;
+        spacing: 3px;
+        Text {
+            text: root.channel-name; color: Theme.ink; font-family: Theme.mono;
+            font-size: 19px; font-weight: 700; min-width: 0px; overflow: elide;
+        }
+        Caps {
+            text: root.busy ? "Read-only history · Loading…" : "Read-only history";
+            accessible-live-region: polite;
+        }
+        if root.error-message != "": Text {
+            text: root.error-message; color: Theme.info; font-size: 13px;
+            height: min(self.preferred-height, root.height < 270px ? 18px : 36px);
+            wrap: word-wrap; overflow: elide; accessible-live-region: polite;
+        }
+    }
+
+    scroll-keys := FocusScope {
+        x: 0px; y: heading.y + heading.height + 4px;
+        width: root.width; height: max(0px, actions.y - self.y - 6px);
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Home || event.text == Key.End) {
+                thread.scroll-to-edge(event.text == Key.End);
+                return accept;
+            }
+            if (event.text == Key.PageUp || event.text == Key.PageDown) {
+                thread.scroll-by((event.text == Key.PageUp ? -1 : 1) * thread.height);
+                return accept;
+            }
+            if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                thread.scroll-by(event.text == Key.UpArrow ? -40px : 40px);
+                return accept;
+            }
+            return reject;
+        }
+        thread := SceneScroll {
+            body-height: rows.height;
+            clip: true;
+            border-width: 1px;
+            border-color: scroll-keys.has-focus ? Theme.accent : transparent;
+            accessible-role: region;
+            accessible-label: "Channel messages";
+
+            rows := VerticalLayout {
+                y: 0px; width: thread.width; height: self.preferred-height;
+                padding: 18px; spacing: 19px;
+                for row in root.messages: Post {
+                    author: row.author; body: row.body; attachments: row.attachments;
+                }
+                if root.messages.length == 0 && !root.busy && root.error-message == "": Text {
+                    text: "No messages on this page."; color: Theme.muted; wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    actions := GlassSurface {
+        x: back-button.x; y: max(0px, root.height - self.height - self.x);
+        width: max(0px, root.width - 2 * self.x); height: 50px;
+        accessible-role: navigation;
+        accessible-label: "History navigation";
+        HorizontalLayout {
+            padding: 3px;
+            for direction in [-1, 0, 1]: ActionSurface {
+                label: direction < 0 ? "Older messages" : direction > 0 ? "Newer messages" : "Refresh latest history";
+                enabled: !root.busy && (direction < 0 ? root.has-older : direction > 0 ? root.has-newer : true);
+                border-radius: self.height / 2;
+                activated => {
+                    root.reveal-newest = direction == 0;
+                    if (direction < 0) { root.older(); }
+                    else if (direction > 0) { root.newer(); }
+                    else { root.refresh(); }
+                }
+                Text {
+                    text: direction < 0 ? "Older" : direction > 0 ? "Newer" : "Refresh";
+                    color: parent.enabled ? Theme.ink : Theme.muted;
+                    opacity: parent.enabled ? 1 : 0.6;
+                    font-size: 14px; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    overflow: elide; accessible-role: none;
+                }
+            }
+        }
+    }
+}

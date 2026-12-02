@@ -65,6 +65,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/showcase")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from android import ACTIVITY, SERIAL, AndroidLab
+from channels import LATEST, NEXT, OLDEST, history_fixture
 from runtime import OwnedProcesses, digest, native, process_identity, write_json
 from watch import ANCHOR_ROWS, CHANGING_ROWS, COLORS, GRAPHIC, NativeWindow
 
@@ -378,6 +379,9 @@ def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, hando
     executable = "'" + str(bkpr).replace("'", "'\\''") + "'"
     commands = {f"exec {executable} {' '.join(argv)}": route for route, argv in FIXED_SSH_ARGV.items()
                 if route == b"helper" or catalog}
+    if file_key and catalog:
+        # The released user console uses the same fixed helper without an `exec` prefix.
+        commands[f"{executable} __remote-helper --stdio"] = b"helper"
     shell.write_text(f"#!{tools['python']} -IS\n" + f"""
 import os
 from pathlib import Path
@@ -510,13 +514,14 @@ def start_sshd(owned: OwnedProcesses, listener: socket.socket, server: list[str]
 
 def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list[str], argv: list,
                 client_env: dict[str, str], label: str, *, bridge: tuple[socket.socket, Path] | None = None,
-                observe: Observe | None = None, navigate: Callable[[subprocess.Popen, float], None] | None = None
+                observe: Observe | None = None, navigate: Callable[[subprocess.Popen, float], None] | None = None,
+                source=subprocess.DEVNULL
                 ) -> tuple[int, str, str, str, int | None]:
     stdout, stderr, ssh_log = (owned.evidence / f"{label}.{ext}" for ext in ("out", "err", "sshd"))
     deadline = time.monotonic() + SSH_TIMEOUT
     with stdout.open("wb") as out, stderr.open("wb") as err:
         client = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
-                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+                                  start_new_session=True, stdin=source, stdout=out, stderr=err)
         owned.children.append((f"{label}-client", client))
         owned.discover()
 
@@ -525,7 +530,8 @@ def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list
             raise RuntimeError(f"{label} client exited before connecting: {read_tail(stderr)}")
 
     if navigate:
-        navigate(client, deadline)
+        navigate(client, time.monotonic() + 3 * SSH_TIMEOUT)
+        deadline = time.monotonic() + SSH_TIMEOUT
     sshd = start_sshd(owned, ssh_listener, server, label, ssh_log, client_alive)
     try:
         helper_status = run_forced_helper(
@@ -595,11 +601,11 @@ def exercise_catalog(owned: OwnedProcesses, listener: socket.socket, bridge: soc
     window, = workspace["windows"]
     selection = ("--list-panes", selected["name"], "--expect-daemon-id", selected["daemon_id"])
     panes = successful("catalog-panes", b"helper", *selection, "--expect-session-id", selected["session_id"])
-    require(panes == {"session": session, "panes": [{
-        "workspace_id": workspace["id"], "workspace_name": workspace["name"],
-        "window_id": window["id"], "window_name": window["name"],
-        "pane_id": metadata["pane"]["id"], "title": metadata["pane"]["title"],
-    }]}, "SSH pane discovery did not return exactly the live fixture identities and metadata")
+    require(panes == {"session": session, "workspaces": [{
+        "workspace_id": workspace["id"], "workspace_name": workspace["name"], "panes": [{
+            "window_id": window["id"], "window_name": window["name"],
+            "pane_id": metadata["pane"]["id"], "title": metadata["pane"]["title"],
+        }]}]}, "SSH workspace catalog did not return exactly the live fixture identities and metadata")
 
     wrong_session_id = str(uuid.UUID(int=uuid.UUID(selected["session_id"]).int ^ 1))
     code, stdout, stderr, log, status = attempt("catalog-wrong-session", *selection,
@@ -652,7 +658,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         return receipt["control"]
 
     def discover(label, control):
-        for route, row in ((b"list", SESSION), (b"helper", TITLE)):
+        for route, row in ((b"list", SESSION), (b"helper", WORKSPACE)):
             step = f"{label}-{route.decode()}"
             entry.unlink(missing_ok=True)
             android.tap(control)
@@ -666,7 +672,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             report[step] = observed = android.capture(step, row, deadline, row=True)
             control = observed["control"]
             require_quiet(listener, report, f"before selecting {row}")
-        return control
+        android.tap(control)
+        return android.capture(label + "-pane", TITLE, time.monotonic() + COMMAND_TIMEOUT, row=True)["control"]
 
     def connect(label, control, stop, observe):
         require_quiet(listener, report, f"before {label}")
@@ -921,6 +928,23 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                            "remote_bkpr_bin": str(bkpr)}
                 navigate = None
                 if watch_output is not None:
+                    def console(label, argv, env, source):
+                        entry.unlink(missing_ok=True)
+                        code, output, error, _, status = ssh_attempt(owned, listener, sshd, argv, env, label,
+                                                                    source=source, bridge=(bridge, bkpr))
+                        diagnostic = owned.evidence / f"{label}-helper.stderr"
+                        # The released console closes SSH after its last reply rather than sending a mux FIN.
+                        console_eof = status == 1 and diagnostic.is_file() and diagnostic.read_text().strip() in {
+                            "Error: remote multiplexed connection reached EOF", "Error: remote transport closed"}
+                        require(code == 0 and (status == 0 or console_eof),
+                                f"{label}: console exit {code}, helper exit {status}: {error}; "
+                                f"{read_tail(diagnostic) if diagnostic.is_file() else 'no helper'}; "
+                                f"last reply: {output[-512:]}")
+                        entry.unlink()
+                        return output
+                    channel, verify_chat = history_fixture(
+                        bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, SESSION,
+                        created["workspace_id"], private_env(root / "chat-user"), console)
                     def navigate(process, deadline):
                         window_id = window.find(process, deadline)
                         controls = watch_receipt["catalog_controls"] = []
@@ -935,15 +959,25 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
                         require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
-                        for label, route, caption in (("list-sessions", b"list", "Connect"),
-                                                      ("list-panes", b"helper", SESSION)):
-                            controls.append(window.click_label(process, window_id, caption, label, deadline, bottom=route == b"list"))
+                        def request(label, route, caption, *, bottom=False):
+                            controls.append(window.click_label(process, window_id, caption, "select-" + label, deadline, bottom=bottom))
                             entry.unlink(missing_ok=True)
                             server = start_sshd(owned, listener, sshd, label, root / f"{label}.sshd")
                             require(run_forced_helper(owned, bridge, bkpr, label, deadline,
                                                       lambda: server.poll() is not None, None) == 0
                                     and entry.read_bytes() == route, f"GUI {label} did not complete")
                             server.wait(timeout=max(0, deadline - time.monotonic()))
+                        request("list-sessions", b"list", "Connect", bottom=True)
+                        request("list-panes", b"helper", SESSION)
+                        controls.append(window.click_label(process, window_id, WORKSPACE, "choose-workspace", deadline))
+                        request("chat-channels", b"helper", "Workspace chat")
+                        for label, caption, marker in (("chat-latest", channel, LATEST), ("chat-older", "Older", OLDEST),
+                                                       ("chat-newer", "Newer", NEXT), ("chat-refresh", "Refresh", LATEST)):
+                            request(label, b"helper", caption, bottom=label != "chat-latest")
+                            window.click_label(process, window_id, marker, label, deadline, observe_only=True)
+                        window.command("xdotool", "key", "Escape", deadline=deadline)
+                        window.click_label(process, window_id, "Workspace chat", "back-to-channels", deadline, observe_only=True)
+                        window.command("xdotool", "key", "Escape", deadline=deadline)
                         controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
                         entry.unlink(missing_ok=True)
                     argv = [client, "--profile", root / "profile.json", "--private-key", ssh_root / "client"]
@@ -970,6 +1004,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                        f"forced helper stderr: {helper_error}; sshd log: {log[-4000:]}")
                 require("Accepted publickey" in log and entry.is_file() and helper_status == 0,
                         "correct pin did not reach and cleanly close the fixed native SSH helper")
+                if watch_output is not None:
+                    receipt["chat_reader"] = verify_chat()
 
     success = {"authenticated": True, "session": session, "detached": True,
                "metadata": before, "pane_process": {"pid": pid, "birth": pane_birth["birth"]},
@@ -1047,7 +1083,7 @@ def main() -> None:
     tools["sshd"] = unprivileged_native(args.sshd)
     tools["python"] = unprivileged_native(sys.executable)
     if args.watch:
-        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract"))
+        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract", "ssh"))
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     out = args.out.resolve()
     receipt: dict = {"accepted": False}
