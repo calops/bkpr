@@ -1069,13 +1069,18 @@ def main() -> None:
                 require(file_identity(before) == file_identity(apk.stat()), "Android APK changed while copying")
                 sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
                 aapt2 = shutil.which("aapt2") or (Path(sdk) / "build-tools/35.0.0/aapt2" if sdk else "aapt2")
-                adb_home = root / "adb-home"
-                adb_home.mkdir(mode=0o700)
+                android_home = Path(os.environ["ANDROID_USER_HOME"]).resolve(strict=True)
+                run_root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+                require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                        and android_home.parent.parent == run_root
+                        and android_home.parent.name.startswith("bkpr-emulator.")
+                        and android_home.name == "android" and Path.home().resolve() == android_home,
+                        "connected smoke requires the hosted emulator's private console home")
                 adb_env = {name: os.environ[name] for name in (
                     "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME", "ANDROID_AVD_HOME",
                     "LD_LIBRARY_PATH", "TESSDATA_PREFIX",
                 ) if name in os.environ}
-                adb_env.update(HOME=str(adb_home), LANG="C")
+                adb_env.update(HOME=str(android_home), LANG="C")
                 android = AndroidLab(unprivileged_native("adb"), unprivileged_native(aapt2),
                                      unprivileged_native("tesseract"), adb_port, adb_env, out, SIZE,
                                      receipt.setdefault("android", {}))
