@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
-import csv
 import io
 from itertools import groupby
 import json
@@ -17,7 +16,7 @@ import time
 from typing import TYPE_CHECKING
 
 from runtime import digest
-from watch import ANCHOR_ROWS, COLORS, scene_pixels
+from watch import ANCHOR_ROWS, COLORS, label_control, ocr_rows, scene_pixels
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -126,7 +125,7 @@ class AndroidLab:
         return b" ".join(fields)
 
     @contextmanager
-    def staged(self, apk: Path, config: dict, target: dict, initial_pin: bytes):
+    def staged(self, apk: Path, config: dict, initial_pin: bytes):
         self.verify_emulator()
         self.check_apk(apk)
         if self.installed():
@@ -137,7 +136,6 @@ class AndroidLab:
             if b"Success" not in report.splitlines() or not self.installed():
                 raise RuntimeError("Foreground package was not installed")
             self.stage_file("config.json", json.dumps(config).encode())
-            self.stage_file("target.json", json.dumps(target).encode())
             self.stage_file("host.pub", initial_pin)
             yield
         except BaseException as error:
@@ -166,7 +164,7 @@ class AndroidLab:
             raise RuntimeError("Android did not start or resume the foreground activity")
 
     def focused_activity(self) -> str | None:
-        output = self.shell("read current focus", "dumpsys", "window", "windows")
+        output = self.shell("read current focus", "dumpsys", "window", "displays")
         match = re.search(r"(?m)^\s*mCurrentFocus=Window\{\S+ u0 (\S+)\}", output)
         return match[1] if match else None
 
@@ -203,34 +201,18 @@ class AndroidLab:
         return {"png": path.name, "sha256": digest(path)}
 
     def words(self, screen: Image) -> list:
-        crop = self.image_ops.invert(screen.convert("L"))
+        crop = screen.convert("L")
+        if sum(crop.histogram()[:128]) > crop.width * crop.height // 2:
+            crop = self.image_ops.invert(crop)
         image = io.BytesIO()
         crop.save(image, format="PNG")
-        tsv = self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
-                           "--psm", "11", "tsv", data=image.getvalue()).decode()
-        return [row for row in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE)
-                if row["text"].strip()]
+        return ocr_rows(self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
+                                     "--psm", "11", "tsv", data=image.getvalue()))
 
-    def button(self, screen: Image, label: str) -> dict | None:
-        left, top = screen.width // 2, screen.height * 3 // 4
+    def button(self, screen: Image, label: str, *, row: bool) -> dict | None:
+        left, top = (0, 0) if row else (screen.width // 2, screen.height * 3 // 4)
         words = self.words(screen.crop((left, top, screen.width, screen.height)))
-        line_id = ("page_num", "block_num", "par_num", "line_num")
-        expected = label.casefold().split()
-        matches = []
-        for _, group in groupby(words, key=lambda row: tuple(row[key] for key in line_id)):
-            line = list(group)
-            for start in range(len(line) - len(expected) + 1):
-                run = line[start:start + len(expected)]
-                if [row["text"].strip().casefold() for row in run] == expected:
-                    matches.append(run)
-        if len(matches) != 1:
-            return None
-        boxes = [tuple(int(row[key]) for key in ("left", "top", "width", "height")) for row in matches[0]]
-        x0, y0 = left + min(x for x, _, _, _ in boxes), top + min(y for _, y, _, _ in boxes)
-        x1 = left + max(x + w for x, _, w, _ in boxes)
-        y1 = top + max(y + h for _, y, _, h in boxes)
-        return {"label": label, "text_bounds": [x0, y0, x1 - x0, y1 - y0],
-                "tap": [(x0 + x1) // 2, (y0 + y1) // 2]}
+        return label_control(words, label, left, top)
 
     def message_visible(self, screen: Image, message: str) -> bool:
         center = screen.crop((0, screen.height // 4, screen.width, screen.height * 3 // 4))
@@ -255,7 +237,7 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None) -> dict:
+                *, message: str | None = None, row: bool = False) -> dict:
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -263,7 +245,7 @@ class AndroidLab:
                     raise RuntimeError("Expected the fixture emulator in portrait orientation")
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
-                if scene is not None and (stage or offline) and (control := self.button(screen, button)):
+                if scene is not None and (stage or offline) and (control := self.button(screen, button, row=row)):
                     if message and not self.message_visible(screen, message):
                         continue
                     return {**self.save(label, png), "size": list(screen.size), "control": control,

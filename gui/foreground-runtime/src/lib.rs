@@ -1,16 +1,21 @@
 //! Foreground-only ownership of a native pane watch and its Slint projection.
 
+mod browser;
+pub use browser::PaneBrowser;
+
 use anyhow::{Context, Result, anyhow};
 pub use bkpr_foreground_transport::{
-    Config, SecureSigner, UserIdentity, openssh_public_key, p256_public_key,
+    Config, HostPin, PaneCatalog, SecureSigner, SessionEntry, UserIdentity, WatchSession,
+    p256_public_key,
 };
-use bkpr_foreground_transport::{PaneScene, watch_existing};
+use bkpr_foreground_transport::{
+    PaneScene, list_existing_panes, list_existing_sessions, watch_existing,
+};
 use bkpr_mobile_preview::{PaneProjection, Recording};
 use slint::{ComponentHandle, Global, Weak};
 use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
-    path::PathBuf,
     pin::Pin,
     rc::Rc,
     sync::{
@@ -18,19 +23,26 @@ use std::{
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// One explicitly selected, read-only remote pane and its SSH trust material.
-pub struct PaneRequest {
+/// An explicit foreground SSH account, endpoint and its trust material.
+pub struct EndpointRequest {
     /// Numeric SSH endpoint, account and absolute remote Bkpr executable.
     pub config: Config,
-    /// Out-of-band Ed25519 host public key file in OpenSSH format.
-    pub pin: PathBuf,
+    /// Validated out-of-band Ed25519 host public key.
+    pub pin: HostPin,
     /// SSH user identity used only after host verification.
     pub identity: UserIdentity,
+}
+
+/// One explicitly selected, read-only remote pane.
+pub struct PaneRequest {
+    /// Connection details for the endpoint that owns this session.
+    pub endpoint: Arc<EndpointRequest>,
     /// Exact existing session name; the view cannot create a session.
-    pub session: String,
+    pub session: WatchSession,
     /// Exact existing pane ID in this session.
     pub pane: String,
 }
@@ -43,7 +55,7 @@ pub struct PaneRequest {
 /// while this owner is attached.
 pub struct ForegroundRuntime {
     view: Weak<Recording<'static>>,
-    current: Option<Presentation>,
+    current: Option<Active>,
     worker: Worker,
 }
 
@@ -120,13 +132,89 @@ impl ForegroundRuntime {
             stop,
             ui: Some(ui),
         };
-        self.worker.submit(Work {
+        let work = Work {
             request: Box::new(request),
             stop: closed,
             frames,
             finished,
+        };
+        self.worker.submit(move || work.run())?;
+        self.current = Some(Active::Pane(presentation));
+        Ok(())
+    }
+
+    /// List this host's sessions once without registering a client or starting a session.
+    /// Loading, authentication and JSON decoding happen off the event thread.
+    pub fn sessions(
+        &mut self,
+        endpoint: impl FnOnce() -> Result<EndpointRequest> + Send + 'static,
+        completed: impl FnOnce(Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>) + 'static,
+    ) -> Result<()> {
+        self.lookup(
+            move || async move {
+                let e = Arc::new(endpoint()?);
+                let entries =
+                    list_existing_sessions(&e.config, &e.pin, &e.identity, Duration::from_secs(30))
+                        .await?;
+                Ok((e, entries))
+            },
+            completed,
+        )
+    }
+
+    /// Inspect one selected session's live pane catalog without attaching a pane view.
+    /// Refuses a replaced host or session; `pause` prevents a late result reaching the UI.
+    pub fn panes(
+        &mut self,
+        endpoint: Arc<EndpointRequest>,
+        session: SessionEntry,
+        completed: impl FnOnce(Result<PaneCatalog>) + 'static,
+    ) -> Result<()> {
+        self.lookup(
+            move || async move {
+                list_existing_panes(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &session,
+                    Duration::from_secs(30),
+                )
+                .await
+            },
+            completed,
+        )
+    }
+
+    fn lookup<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        self.pause();
+        let (stop, closed) = oneshot::channel::<()>();
+        let (finished, result) = oneshot::channel::<Result<T>>();
+        let ui = slint::spawn_local(async move {
+            completed(
+                result
+                    .await
+                    .context("foreground catalog worker stopped")
+                    .flatten(),
+            );
         })?;
-        self.current = Some(presentation);
+        let active = Active::Catalog {
+            _task: CatalogTask {
+                _stop: stop,
+                ui: Some(ui),
+            },
+        };
+        self.worker.submit(move || {
+            let outcome = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(anyhow::Error::from).and_then(|rt| rt.block_on(async move {
+                    tokio::select! { biased; _ = closed => Err(anyhow!("foreground catalog cancelled")), r = operation() => r }
+                }));
+            let _ = finished.send(outcome);
+        })?;
+        self.current = Some(active);
         Ok(())
     }
 
@@ -148,7 +236,10 @@ impl ForegroundRuntime {
     /// This can block for transport teardown. Report any final transport error that was
     /// not already handed to the completion callback. Event handlers should use `pause`.
     pub fn shutdown(mut self) -> Result<()> {
-        let outcome = self.current.as_ref().map(|current| current.state.clone());
+        let outcome = match self.current.as_ref() {
+            Some(Active::Pane(pane)) => Some(pane.state.clone()),
+            _ => None,
+        };
         self.pause();
         self.worker.join()?;
         outcome
@@ -160,6 +251,24 @@ impl ForegroundRuntime {
         if let Some(current) = self.current.take() {
             drop(current);
             self.worker.clear_pending();
+        }
+    }
+}
+
+enum Active {
+    Pane(Presentation),
+    Catalog { _task: CatalogTask },
+}
+
+struct CatalogTask {
+    _stop: oneshot::Sender<()>,
+    ui: Option<slint::JoinHandle<()>>,
+}
+
+impl Drop for CatalogTask {
+    fn drop(&mut self) {
+        if let Some(ui) = self.ui.take() {
+            ui.abort();
         }
     }
 }
@@ -273,9 +382,9 @@ impl Work {
                 .enable_all()
                 .build()?
                 .block_on(watch_existing(
-                    &request.config,
-                    &request.pin,
-                    &request.identity,
+                    &request.endpoint.config,
+                    &request.endpoint.pin,
+                    &request.endpoint.identity,
                     request.session,
                     request.pane,
                     stop,
@@ -286,8 +395,10 @@ impl Work {
     }
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
 struct Worker {
-    pending: Arc<Mutex<Option<Work>>>,
+    pending: Arc<Mutex<Option<Job>>>,
     ready: SyncSender<()>,
     thread: JoinHandle<()>,
 }
@@ -295,7 +406,7 @@ struct Worker {
 impl Worker {
     fn new() -> Result<Self> {
         // A single replaceable slot keeps rapid switches bounded during detach.
-        let pending = Arc::new(Mutex::new(None::<Work>));
+        let pending = Arc::new(Mutex::new(None::<Job>));
         let (ready, queued) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("foreground-ssh".into())
@@ -305,7 +416,7 @@ impl Worker {
                     while queued.recv().is_ok() {
                         let work = pending.lock().expect("foreground work slot").take();
                         if let Some(work) = work {
-                            work.run();
+                            work();
                         }
                     }
                 }
@@ -317,11 +428,11 @@ impl Worker {
         })
     }
 
-    fn submit(&self, work: Work) -> Result<()> {
+    fn submit(&self, work: impl FnOnce() + Send + 'static) -> Result<()> {
         self.pending
             .lock()
             .expect("foreground work slot")
-            .replace(work);
+            .replace(Box::new(work));
         match self.ready.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) => Ok(()),
             Err(TrySendError::Disconnected(())) => {
@@ -444,15 +555,15 @@ mod tests {
             },
             closed.clone(),
         );
-        worker.submit(running).unwrap();
+        worker.submit(move || running.run()).unwrap();
         loading
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
 
         let (superseded, mut replaced) = job(|| panic!("superseded target loaded"), closed.clone());
-        worker.submit(superseded).unwrap();
+        worker.submit(move || superseded.run()).unwrap();
         let (latest, mut result) = job(|| Err(anyhow!("latest target failed")), closed);
-        worker.submit(latest).unwrap();
+        worker.submit(move || latest.run()).unwrap();
         assert!(matches!(
             replaced.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)

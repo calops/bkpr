@@ -566,7 +566,6 @@ dependencies = [
  "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
  "jni 0.22.4",
- "serde",
  "serde_json",
  "slint",
 ]

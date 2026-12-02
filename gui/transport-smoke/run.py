@@ -13,6 +13,14 @@ Slint presentation, Kitty image motion, and window-close detach in Xvfb
 (Linux only). Watch mode also needs xdotool, xwininfo, ImageMagick 7 (magick),
 and python-xlib.
 
+Pass --catalog with the built bkpr-foreground-transport CLI and a native
+Bkpr v0.12.0 pair to check metadata-only discovery against the same private
+OpenSSH fixture:
+
+  python3 -I gui/transport-smoke/run.py --pair /path/to/bkpr-0.12.0/bin \
+      --client gui/transport/target/debug/bkpr-foreground-transport \
+      --catalog --out target/smoke/foreground-catalog
+
 For the debug NativeActivity, use a private, prebooted bkpr-ci AVD on an
 explicit nondefault ANDROID_ADB_SERVER_PORT (adb, aapt2, Pillow and English
 Tesseract required):
@@ -69,6 +77,7 @@ SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
 SSH_TIMEOUT = 35
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+FIXED_SSH_ARGV = {b"helper": ("__remote-helper", "--stdio"), b"list": ("list",)}
 Observe = Callable[[subprocess.Popen, subprocess.Popen, float], None]
 
 # The real OpenSSH server must not invoke the account's real login shell or NSS
@@ -355,7 +364,8 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
     return {"workspace": workspace, "pane": expected}
 
 
-def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path, *, file_key: bool):
+def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path, bkpr: Path,
+                *, file_key: bool, catalog: bool):
     for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc"):
         require(not os.path.lexists(path), f"refusing host-global {path}; use a disposable Linux host without it")
     for name in ("host", "wrong-host", "client") if file_key else ("host", "wrong-host"):
@@ -365,18 +375,27 @@ def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, hando
     user = f"bkpr-{uuid.uuid4().hex[:12]}"
     audit = root / "helper-entered"
     shell = root / "forced-shell"
+    executable = "'" + str(bkpr).replace("'", "'\\''") + "'"
+    commands = {f"exec {executable} {' '.join(argv)}": route for route, argv in FIXED_SSH_ARGV.items()
+                if route == b"helper" or catalog}
     shell.write_text(f"#!{tools['python']} -IS\n" + f"""
+import os
 from pathlib import Path
 import socket
 import sys
 
 if sys.argv[1:] != ['-c', 'bkpr-fixture-helper']:
-    raise SystemExit('only the fixed Bkpr helper is permitted')
-Path({str(audit)!r}).touch(exist_ok=False)
+    raise SystemExit('only the fixed Bkpr fixture entrypoint is permitted')
+# sshd supplies the request as data; only the fixed route crosses the bridge.
+route = {commands!r}.get(os.environ.get('SSH_ORIGINAL_COMMAND'))
+if route is None:
+    raise SystemExit('SSH original command is not on the Bkpr fixture allowlist')
+with Path({str(audit)!r}).open('xb') as entry:
+    entry.write(route)
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bridge:
     bridge.settimeout({SSH_TIMEOUT})
     bridge.connect({str(handoff)!r})
-    socket.send_fds(bridge, [b'run'], [0, 1])
+    socket.send_fds(bridge, [route], [0, 1])
     status = bridge.recv(1)
 if not status:
     raise SystemExit('fixed helper supervisor closed without a status')
@@ -422,9 +441,8 @@ LogLevel DEBUG1
 def run_forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, label: str,
                       deadline: float, abandoned: Callable[[], bool],
                       observe: Callable[[subprocess.Popen, float], None] | None) -> int | None:
-    # A one-ID user namespace sees the host's root-owned ancestors as overflow
-    # UID. Pass only the SSH stdio descriptors to the fixed helper so its native
-    # filesystem and peer-credential checks run under the original UID mapping.
+    # A one-ID namespace sees root-owned ancestors as overflow UID. Run the
+    # fixed argv under the original UID mapping, passing only SSH stdio.
     def accept():
         try:
             return (listener.accept()[0],)
@@ -442,18 +460,19 @@ def run_forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path
         require(uid == os.getuid() and gid == os.getgid()
                 and identity and owned.births.get(pid) == identity["birth"],
                 "fixed SSH command was not an owned fixture process")
-        message, fds, flags, _ = socket.recv_fds(conn, 3, 2, socket.MSG_CMSG_CLOEXEC)
+        message, fds, flags, _ = socket.recv_fds(conn, max(map(len, FIXED_SSH_ARGV)), 2, socket.MSG_CMSG_CLOEXEC)
         try:
-            require(message == b"run" and len(fds) == 2 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC),
+            argv = FIXED_SSH_ARGV.get(message)
+            require(argv is not None and len(fds) == 2 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC),
                     "invalid fixed SSH descriptor handoff")
             for fd in fds:
                 mode = os.fstat(fd).st_mode
                 require(stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode), "SSH handed off unrelated descriptors")
             with (owned.evidence / f"{label}-helper.stderr").open("xb") as err:
-                helper = subprocess.Popen([bkpr, "__remote-helper", "--stdio"], cwd=owned.env["HOME"],
+                helper = subprocess.Popen([bkpr, *argv], cwd=owned.env["HOME"],
                                           env=owned.env, start_new_session=True,
                                           stdin=fds[0], stdout=fds[1], stderr=err)
-                owned.children.append(("native-helper", helper))
+                owned.children.append((f"native-{message.decode('ascii')}", helper))
                 owned.discover()
         finally:
             for fd in fds:
@@ -491,7 +510,7 @@ def start_sshd(owned: OwnedProcesses, listener: socket.socket, server: list[str]
 
 def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list[str], argv: list,
                 client_env: dict[str, str], label: str, *, bridge: tuple[socket.socket, Path] | None = None,
-                observe: Observe | None = None
+                observe: Observe | None = None, navigate: Callable[[subprocess.Popen, float], None] | None = None
                 ) -> tuple[int, str, str, str, int | None]:
     stdout, stderr, ssh_log = (owned.evidence / f"{label}.{ext}" for ext in ("out", "err", "sshd"))
     deadline = time.monotonic() + SSH_TIMEOUT
@@ -505,6 +524,8 @@ def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list
         if client.poll() is not None:
             raise RuntimeError(f"{label} client exited before connecting: {read_tail(stderr)}")
 
+    if navigate:
+        navigate(client, deadline)
     sshd = start_sshd(owned, ssh_listener, server, label, ssh_log, client_alive)
     try:
         helper_status = run_forced_helper(
@@ -525,6 +546,73 @@ def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list
     return code, stdout.read_text(), stderr.read_text(), log, helper_status
 
 
+def exercise_catalog(owned: OwnedProcesses, listener: socket.socket, bridge: socket.socket, sshd: list[str],
+                     bkpr: Path, client: Path, client_env: dict[str, str], ssh_root: Path, user: str,
+                     entry: Path, session: dict, metadata: dict, owner_state: Callable[[], dict],
+                     receipt: dict) -> None:
+    config = ssh_root / "catalog.json"
+    settings = {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user,
+                "remote_bkpr_bin": str(bkpr)}
+    write_json(config, settings)
+    pin = ssh_root / "host.pub"
+    before = owner_state()
+
+    def attempt(label, *args, config_path=config, host_key=pin):
+        entry.unlink(missing_ok=True)
+        argv = [client, "--config", config_path, "--host-key", host_key, "--identity", ssh_root / "client", *args]
+        result = ssh_attempt(owned, listener, sshd, argv, client_env, label, bridge=(bridge, bkpr))
+        require(not select.select([listener, bridge], [], [], 0)[0], f"{label} left an extra connection queued")
+        return result
+
+    def successful(label, route, *args):
+        code, stdout, stderr, log, status = attempt(label, *args)
+        require(code == 0 and status == 0 and "Accepted publickey" in log
+                and entry.is_file() and entry.read_bytes() == route,
+                f"{label} did not complete through the expected fixed command (exit {code}): {stderr.strip()}")
+        return json.loads(stdout)
+
+    code, stdout, stderr, log, status = attempt("catalog-wrong-pin", "--list-sessions",
+                                                host_key=ssh_root / "wrong-host.pub")
+    require(code > 0 and not stdout.strip() and "SSH host key pin mismatch" in stderr
+            and status is None and not entry.exists()
+            and "userauth-request" not in log and "Accepted publickey" not in log,
+            "host discovery did not refuse the wrong host pin before authentication")
+    receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+
+    unlisted = ssh_root / "unlisted.json"
+    write_json(unlisted, {**settings, "remote_bkpr_bin": str(bkpr.with_name("unlisted"))})
+    code, stdout, _, log, status = attempt("catalog-unlisted", "--list-sessions", config_path=unlisted)
+    require(code > 0 and not stdout.strip() and "Accepted publickey" in log
+            and status is None and not entry.exists(),
+            "an authenticated command outside the fixed SSH allowlist reached native execution")
+
+    sessions = successful("catalog-sessions", b"list", "--list-sessions")
+    expected = {key: session[key] for key in ("name", "session_id", "daemon_id")}
+    require(sessions == [{**expected, "running": True}],
+            "SSH host discovery did not return exactly the private session's projected catalog")
+    selected, = sessions
+    workspace = metadata["workspace"]
+    window, = workspace["windows"]
+    selection = ("--list-panes", selected["name"], "--expect-daemon-id", selected["daemon_id"])
+    panes = successful("catalog-panes", b"helper", *selection, "--expect-session-id", selected["session_id"])
+    require(panes == {"session": session, "panes": [{
+        "workspace_id": workspace["id"], "workspace_name": workspace["name"],
+        "window_id": window["id"], "window_name": window["name"],
+        "pane_id": metadata["pane"]["id"], "title": metadata["pane"]["title"],
+    }]}, "SSH pane discovery did not return exactly the live fixture identities and metadata")
+
+    wrong_session_id = str(uuid.UUID(int=uuid.UUID(selected["session_id"]).int ^ 1))
+    code, stdout, stderr, log, status = attempt("catalog-wrong-session", *selection,
+                                                "--expect-session-id", wrong_session_id)
+    require(code > 0 and not stdout.strip() and "selected session identity changed" in stderr
+            and "Accepted publickey" in log and status is not None
+            and entry.is_file() and entry.read_bytes() == b"helper",
+            f"wrong stable session ID was not specifically refused (exit {code}): {stderr.strip()}")
+    require(owner_state() == before, "discovery changed the private owner or admitted a pane view")
+    receipt["catalog"] = {"sessions": sessions, "panes": panes, "unlisted_command_refused": True,
+                          "wrong_session_id_refused": True, "owner_unchanged": True, "owner": before}
+
+
 def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
     # A connection queued before or during this observation is itself a failure.
     # Do not accept it or start another server just to test for autoreconnect.
@@ -537,7 +625,7 @@ def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
 
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
-                     user: str, entry: Path, pane_id: str, watch_state, observe_scenes, detached_state) -> None:
+                     user: str, entry: Path, watch_state, observe_scenes, detached_state) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -558,6 +646,23 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report["wrong_pin"] = {**receipt, "tap_monotonic_ns": tap, "sshd_process": server_identity,
                                "sshd_exit": code, "refused": True, "authenticated": False, "helper_entered": False}
         return receipt["control"]
+
+    def discover(label, control):
+        for route, row in ((b"list", SESSION), (b"helper", TITLE)):
+            step = f"{label}-{route.decode()}"
+            entry.unlink(missing_ok=True)
+            android.tap(control)
+            deadline = time.monotonic() + SSH_TIMEOUT
+            log_path = owned.evidence / f"{step}.sshd"
+            server = start_sshd(owned, listener, sshd, step, log_path)
+            status = run_forced_helper(owned, bridge, bkpr, step, deadline, lambda: server.poll() is not None, None)
+            server.wait(timeout=max(0, deadline - time.monotonic()))
+            require(status == 0 and entry.read_bytes() == route and "Accepted publickey" in log_path.read_text(),
+                    f"{step} did not complete the selected native discovery command")
+            report[step] = observed = android.capture(step, row, deadline, row=True)
+            control = observed["control"]
+            require_quiet(listener, report, f"before selecting {row}")
+        return control
 
     def connect(label, control, stop, observe):
         require_quiet(listener, report, f"before {label}")
@@ -591,7 +696,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
     config = {"address": f"10.0.2.2:{listener.getsockname()[1]}", "username": user, "remote_bkpr_bin": str(bkpr)}
     report["loopback_via"] = "10.0.2.2"
-    with android.staged(apk, config, {"session": SESSION, "pane_id": pane_id}, (ssh_root / "wrong-host.pub").read_bytes()):
+    with android.staged(apk, config, (ssh_root / "wrong-host.pub").read_bytes()):
         android.launch()
         report["key_setup"] = setup = android.capture("android-key-setup", "Create device key",
                                                       time.monotonic() + COMMAND_TIMEOUT)
@@ -632,7 +737,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             observe_scenes(helper, deadline, capture)
             return report["updated_render"]["control"]
 
-        first = connect("android-connect", connect_control, home, first_watch)
+        first = connect("android-connect", discover("catalog", connect_control), home, first_watch)
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
@@ -650,7 +755,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                     "second Connect did not obtain a fresh passive view of the same pane")
             return image["control"]
 
-        second = connect("android-reconnect", resumed["control"], android.tap, second_watch)
+        second = connect("android-reconnect", discover("fresh-catalog", resumed["control"]), android.tap, second_watch)
         for field in ("sshd_process", "helper_process"):
             require(second[field] != first[field], f"second Connect reused the original {field}")
         report["disconnected"] = android.capture("android-disconnected", "Connect", time.monotonic() + COMMAND_TIMEOUT)
@@ -660,19 +765,23 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
 
 def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, client: Path,
-        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None) -> None:
+        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool) -> None:
     cwd = Path(owned.env["HOME"])
     watching = watch_output is not None or android is not None
     versions = {exe.name: owned.command([exe, "--version"], timeout=COMMAND_TIMEOUT, cwd=cwd,
                                         stdin=subprocess.DEVNULL).stdout.decode().strip()
                 for exe in (bkpr, bkprd)}
-    require(versions["bkpr"].split()[-1] == versions["bkprd"].split()[-1], "Bkpr pair version mismatch")
+    version = versions["bkpr"].split()[-1]
+    require(version == versions["bkprd"].split()[-1], "Bkpr pair version mismatch")
+    if catalog:
+        require(version == "0.12.0", "--catalog requires the native Bkpr v0.12.0 pair")
     receipt["binaries"] = {exe.name: {"sha256": digest(exe), "version": versions.get(exe.name)}
                            for exe in (bkpr, bkprd, client, tools["sshd"])}
     ssh_root = root / "ssh"
     ssh_root.mkdir(mode=0o700)
     handoff = ssh_root / "stdio.sock"
-    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, file_key=android is None)
+    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=android is None,
+                                    catalog=catalog or watching)
     daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
     daemon_info = request(owned, bkpr, family, host, "daemon_info")["daemon"]
     require(daemon_info["pid"] == daemon.pid, "private host socket did not identify the owned daemon")
@@ -772,7 +881,35 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
             bridge.setblocking(False)
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 created["pane_id"], watch_state, observe_scenes, detached_state)
+                                 watch_state, observe_scenes, detached_state)
+            elif catalog:
+                def owner_state() -> dict:
+                    inventory = json.loads(owned.command([bkpr, "list"], timeout=COMMAND_TIMEOUT,
+                                                          cwd=cwd, stdin=subprocess.DEVNULL).stdout)
+                    local, = inventory
+                    require(local["name"] == SESSION and local["session_id"] == session["session_id"]
+                            and local["daemon_id"] == session["daemon_id"] and local["running"] is True
+                            and local["socket"] == str(endpoint), "native host inventory changed")
+                    require(request(owned, bkpr, family, host, "daemon_info")["daemon"] == daemon_info
+                            and request(owned, bkpr, family, endpoint, "session_info")["session"] == session,
+                            "discovery changed the native daemon or session instance")
+                    require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd,
+                                           str(cwd)) == before, "discovery changed native pane metadata or layout")
+                    require((current := process_identity(pid)) and current["birth"] == pane_birth["birth"]
+                            and current["state"] not in ("Z", "X"), "discovery changed the native pane birth")
+                    pane_id = created["pane_id"]
+                    snapshot = request(owned, bkpr, family, endpoint, "pane", pane_id=pane_id,
+                                       request={"op": "inspect"})
+                    require(snapshot["pane_id"] == pane_id and snapshot["pid"] == pid
+                            and snapshot["views"] == [] and snapshot["size_owner"] is None,
+                            "discovery left a pane view or sizing owner")
+                    # The generation catches a transient view even after detach.
+                    return {"daemon_process": tracked_process(owned, daemon, "native daemon"),
+                            "pane_process": {"pid": pid, "birth": pane_birth["birth"]},
+                            "lease_generation": snapshot["lease_generation"], "views": snapshot["views"]}
+
+                exercise_catalog(owned, listener, bridge, sshd, bkpr, client, client_env, ssh_root,
+                                 user, entry, session, before, owner_state, receipt)
             else:
                 config = root / "client.json"
                 write_json(config, {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user,
@@ -786,9 +923,26 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                 require(not entry.exists() and "userauth-request" not in log and "Accepted publickey" not in log,
                         "wrong host pin reached SSH user authentication or the helper")
                 receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+                navigate = None
+                if watch_output is not None:
+                    def navigate(process, deadline):
+                        window_id = window.find(process, deadline)
+                        controls = watch_receipt["catalog_controls"] = []
+                        for label, route, caption in (("list-sessions", b"list", "Connect"),
+                                                      ("list-panes", b"helper", SESSION)):
+                            controls.append(window.click_label(process, window_id, caption, label, deadline))
+                            entry.unlink(missing_ok=True)
+                            server = start_sshd(owned, listener, sshd, label, root / f"{label}.sshd")
+                            require(run_forced_helper(owned, bridge, bkpr, label, deadline,
+                                                      lambda: server.poll() is not None, None) == 0
+                                    and entry.read_bytes() == route, f"GUI {label} did not complete")
+                            server.wait(timeout=max(0, deadline - time.monotonic()))
+                        controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
+                        entry.unlink(missing_ok=True)
+                    argv = [client, "--config", config, "--private-key", ssh_root / "client", "--pin"]
                 code, stdout, stderr, log, helper_status = ssh_attempt(
                     owned, listener, sshd, [*argv, ssh_root / "host.pub"],
-                    client_env, "correct-pin", bridge=(bridge, bkpr), observe=observe)
+                    client_env, "correct-pin", bridge=(bridge, bkpr), observe=observe, navigate=navigate)
                 if code != 0:
                     helper_log = root / "correct-pin-helper.stderr"
                     helper_error = read_tail(helper_log) if helper_log.is_file() else "native helper not started"
@@ -805,7 +959,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         require_reaped(watch_receipt["helper_process"], "SSH helper after window close")
         watch_receipt["after_detach"] = detached_state()
         watch_receipt["helper_reaped_before_daemon_shutdown"] = True
-    elif android is None:
+    elif android is None and not catalog:
         remote = json.loads(stdout)
         require(remote["session"] == session, "SSH session identity did not match the live native session")
         require(stable_inspect(remote["inspect"], created, cwd, str(cwd)) == before,
@@ -818,12 +972,13 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         require(1 <= len(sample) <= 4 and all(isinstance(row, str) and len(row) <= 32 for row in sample)
                 and sample[0].rstrip() == MARKER, "remote scene did not contain the fixture PTY's printed marker")
         success["scene"] = scene
-    require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd)) == before,
-            "detach changed native pane metadata or layout")
-    require((after := process_identity(pid)) and after["birth"] == pane_birth["birth"]
-            and after["state"] not in ("Z", "X") and daemon.poll() is None,
-            "detach did not leave the original pane process and daemon alive")
-    receipt["correct_pin"] = success
+    if not catalog:
+        require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd)) == before,
+                "detach changed native pane metadata or layout")
+        require((after := process_identity(pid)) and after["birth"] == pane_birth["birth"]
+                and after["state"] not in ("Z", "X") and daemon.poll() is None,
+                "detach did not leave the original pane process and daemon alive")
+        receipt["correct_pin"] = success
     request(owned, bkpr, family, host, "daemon_shutdown", daemon_id=daemon_info["daemon_id"])
     require(daemon.wait(timeout=COMMAND_TIMEOUT) == 0, "private daemon did not shut down cleanly")
     receipt["daemon_shutdown"] = True
@@ -839,17 +994,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pair", type=Path, required=True, help="directory containing matching native bkpr and bkprd")
     client_source = parser.add_mutually_exclusive_group(required=True)
-    client_source.add_argument("--client", type=Path, help="built foreground inspect or Slint lab executable")
+    client_source.add_argument("--client", type=Path, help="built foreground inspect/catalog CLI or Slint lab executable")
     client_source.add_argument("--android-apk", type=Path, help="built foreground debug APK for the private emulator")
-    parser.add_argument("--watch", action="store_true", help="exercise the Slint lab in an isolated Xvfb")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true", help="exercise the Slint lab in an isolated Xvfb")
+    mode.add_argument("--catalog", action="store_true", help="exercise CLI-only SSH session and pane discovery")
     parser.add_argument("--serial", help=f"explicit Android fixture serial ({SERIAL})")
     parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable (default: find sshd on PATH)")
     parser.add_argument("--out", type=Path, required=True, help="new directory for acceptance.json and cleanup.json")
     args = parser.parse_args()
     adb_port = None
     if args.android_apk is not None:
-        if args.watch or args.serial != SERIAL:
-            parser.error(f"--android-apk requires --serial {SERIAL} and is incompatible with --watch")
+        if args.watch or args.catalog or args.serial != SERIAL:
+            parser.error(f"--android-apk requires --serial {SERIAL} and is incompatible with --watch and --catalog")
         raw_port = os.environ.get("ANDROID_ADB_SERVER_PORT", "")
         if not raw_port.isascii() or not raw_port.isdecimal() or len(raw_port) > 5:
             parser.error("set ANDROID_ADB_SERVER_PORT to the private ADB server port")
@@ -870,7 +1027,7 @@ def main() -> None:
     tools["sshd"] = unprivileged_native(args.sshd)
     tools["python"] = unprivileged_native(sys.executable)
     if args.watch:
-        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick"))
+        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract"))
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     out = args.out.resolve()
     receipt: dict = {"accepted": False}
@@ -907,7 +1064,8 @@ def main() -> None:
                 client = freeze(args.client, bin_dir / client_name)
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
-                run(owned, tools, bkpr, bkprd, client, root, receipt, out if args.watch else None, android)
+                run(owned, tools, bkpr, bkprd, client, root, receipt, out if args.watch else None, android,
+                    catalog=args.catalog)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:

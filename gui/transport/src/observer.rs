@@ -1,12 +1,14 @@
 use super::{
-    Config, MAX_ACK, NativeClient, NativeStream, UserIdentity, control_payload, exchange, prepare,
+    Config, HostPin, MAX_ACK, NativeClient, NativeStream, SessionFence, UserIdentity,
+    control_payload, exchange, prepare, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, Size, ViewSpec, scene_wire,
+    ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, SessionInfo, Size, ViewSpec,
+    scene_wire,
     wire::{self, Kind},
 };
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use tokio::{
     io::AsyncReadExt,
     sync::{mpsc, oneshot, watch},
@@ -29,6 +31,27 @@ pub struct PaneScene {
     pub projected: oneshot::Sender<()>,
 }
 
+/// How to resolve the session for a pane watch.
+#[derive(Clone, Debug)]
+pub enum WatchSession {
+    /// Resolve the explicitly chosen name against the current remote session.
+    Named(String),
+    /// Require the same logical session, daemon and runtime found during discovery.
+    Exact(SessionInfo),
+}
+
+impl From<String> for WatchSession {
+    fn from(name: String) -> Self {
+        Self::Named(name)
+    }
+}
+
+impl From<SessionInfo> for WatchSession {
+    fn from(session: SessionInfo) -> Self {
+        Self::Exact(session)
+    }
+}
+
 /// Observe one exact pane in an existing session without size, input or clipboard authority.
 ///
 /// The caller must supply a dedicated `mpsc::channel(1)` and acknowledge each scene
@@ -36,6 +59,9 @@ pub struct PaneScene {
 /// a projection timeout, and native changes may coalesce. Only the last projected
 /// scene's active image generations may be omitted on the wire.
 /// The keys and runtime requirements match [`inspect_existing`](super::inspect_existing).
+/// Pass the catalog's [`SessionInfo`] for a discovered pane; a replacement is
+/// rejected before any native pane attach. An explicit name instead targets
+/// the session currently open under that name.
 ///
 /// A true stop signal, a dropped stop sender, a closed scene receiver or an
 /// abandoned projection receipt stops the watch. Once registered, the transport
@@ -44,14 +70,14 @@ pub struct PaneScene {
 /// are returned without reconnecting.
 pub async fn watch_existing(
     config: &Config,
-    pin: &Path,
+    pin: &HostPin,
     identity: &UserIdentity,
-    session_name: String,
+    session: impl Into<WatchSession>,
     pane_id: String,
     mut stop: watch::Receiver<bool>,
     scenes: mpsc::Sender<PaneScene>,
 ) -> Result<()> {
-    ensure!(!pane_id.is_empty(), "pane ID is empty");
+    validate_identity(&pane_id, "pane ID")?;
     ensure!(
         scenes.max_capacity() == 1,
         "scene channel capacity must be one"
@@ -63,7 +89,19 @@ pub async fn watch_existing(
     let startup_scenes = scenes.clone();
     let mut stopped = std::pin::pin!(watch_stopped(&mut startup_stop, &startup_scenes));
     let (ready, active) = oneshot::channel();
-    let prepared = prepare(config, pin, session_name)?;
+    let mut session = session.into();
+    let (name, fence) = match &mut session {
+        WatchSession::Named(name) => (std::mem::take(name), None),
+        WatchSession::Exact(session) => (
+            std::mem::take(&mut session.name),
+            Some(SessionFence {
+                session_id: &session.session_id,
+                daemon_id: &session.daemon_id,
+                session_instance_id: Some(&session.session_instance_id),
+            }),
+        ),
+    };
+    let prepared = prepare(config, pin, name, fence)?;
     let mut observing = std::pin::pin!(exchange(
         config,
         identity,

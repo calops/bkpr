@@ -82,12 +82,14 @@ jobs:
           pair=$(nix build --accept-flake-config --no-link --print-out-paths \
             github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
           bash gui/android/smoke/emulator.sh bash -eu -c '
+            status=0
             /usr/bin/python3 -I gui/android/smoke/offline.py --serial emulator-5556 \
               --apk target/gui-android/bkpr-mobile-preview-x86_64-debug.apk \
-              --out target/smoke/android-offline
+              --out target/smoke/android-offline || status=1
             /usr/bin/python3 -I gui/transport-smoke/run.py --pair "$1/bin" --sshd /usr/sbin/sshd \
               --serial emulator-5556 --android-apk target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk \
-              --out target/smoke/android-foreground
+              --out target/smoke/android-foreground || status=1
+            exit "$status"
           ' smoke "$pair"
       - name: Retain emulator evidence
         if: always() && matrix.abi == 'x86_64'
