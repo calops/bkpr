@@ -19,9 +19,9 @@ export CARGO_TARGET_DIR="$host_dir/../../target/gui-android"
 
 export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 : "${ANDROID_HOME:?Set ANDROID_HOME to an existing Android SDK; see gui/android/README.md}"
-export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-"$ANDROID_HOME/ndk/28.2.13676358"}}
-# Skia needs ANDROID_NDK for a source build; cargo-ndk uses ANDROID_NDK_HOME.
-export ANDROID_NDK="$ANDROID_NDK_HOME"
+ndk_version=$(python3 -c 'import json; print(json.load(open("../../nix/mobile-ndk.json"))["revision"])')
+export ANDROID_NDK_HOME=${BKPR_ANDROID_NDK:-"$ANDROID_HOME/ndk/$ndk_version"}
+export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
 export ANDROID_BUILD_TOOLS_VERSION=35.0.0
 # cargo-ndk sets ANDROID_PLATFORM to the native API floor, not the Java compile SDK.
 export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -35,7 +35,11 @@ for path in "$ANDROID_JAR" "$ANDROID_D8_JAR" "$ANDROID_NDK_HOME/source.propertie
     fi
 done
 
-cargo ndk --target "$abi" --platform 26 build --locked --lib --jobs 8 "${features[@]}"
+if ! grep -Fxq "Pkg.Revision = $ndk_version" "$ANDROID_NDK_HOME/source.properties"; then
+    printf 'The pinned Skia Android binaries require NDK %s; got %s\n' "$ndk_version" "$ANDROID_NDK_HOME" >&2
+    exit 1
+fi
+cargo ndk --target "$abi" --platform 26 rustc --locked --lib --jobs 8 "${features[@]}" -- -C link-arg=-Wl,-z,defs
 case "$abi" in
     arm64-v8a) triple=aarch64-linux-android ;;
     x86_64) triple=x86_64-linux-android ;;

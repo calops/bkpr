@@ -4,7 +4,7 @@ This debug-only APK starts the same Slint screens and recorded terminal replay a
 
 ## Build on x86-64 Linux
 
-Use an existing, licensed Android SDK with platform **35**, build-tools **35.0.0**, and NDK **28.2.13676358**. Set `ANDROID_HOME` to its root. If the NDK is not in `$ANDROID_HOME/ndk/28.2.13676358`, set `ANDROID_NDK_HOME` to its directory. The `mobile-android` shell provides Rust with both Android targets, cargo-ndk, JDK 17, adb, and the same fonts as the browser shell. It does not install or accept the SDK by default.
+Use an existing, licensed Android SDK with platform **35**, build-tools **35.0.0**, and the exact NDK in [`nix/mobile-ndk.json`](../../nix/mobile-ndk.json). Set `ANDROID_HOME` to its root. If that NDK is installed elsewhere, set `BKPR_ANDROID_NDK` to its directory. The prebuilt Skia C++ objects use the r30 libc++ ABI; mixing r29 can produce an installable APK that crashes before `android_main`. The final native link rejects unresolved symbols. The `mobile-android` shell supplies the Android Rust targets, cargo-ndk, JDK 17, adb and fonts. It does not accept or install the SDK by default.
 
 From the repository root:
 
