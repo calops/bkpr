@@ -107,6 +107,8 @@ struct Manifest {
     entries: Vec<Entry>,
     files: Vec<StoredFile>,
     removals: Vec<Removal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    omp_legacy_mcp: Option<PathBuf>,
 }
 #[derive(Serialize)]
 struct Report {
@@ -168,11 +170,16 @@ pub(super) fn claude_runtime() -> Result<ClaudeRuntime> {
         installation,
     })
 }
-fn definition(paths: &Paths, kind: HarnessKind, overlays: &[PathBuf]) -> Result<Definition> {
+fn definition(
+    paths: &Paths,
+    kind: HarnessKind,
+    overlays: &[PathBuf],
+    installing: bool,
+) -> Result<Definition> {
     match kind {
         HarnessKind::Claude => claude::definition(paths),
         HarnessKind::Codex => codex::definition(paths),
-        HarnessKind::Omp => omp::definition(paths, overlays),
+        HarnessKind::Omp => omp::definition(paths, overlays, installing),
         HarnessKind::Pi => pi::definition(paths),
         HarnessKind::Opencode => opencode::definition(paths),
         HarnessKind::Agy => agy::definition(paths),
@@ -181,14 +188,17 @@ fn definition(paths: &Paths, kind: HarnessKind, overlays: &[PathBuf]) -> Result<
         }
     }
 }
-fn location(paths: &Paths, definition: &Definition) -> PathBuf {
+fn location(paths: &Paths, definition: &Definition) -> Result<PathBuf> {
+    if definition.kind == HarnessKind::Omp {
+        return omp::location(paths, &definition.files[0].path);
+    }
     let files: Vec<_> = definition
         .entries
         .iter()
         .map(|entry| entry.file.as_path())
         .chain(definition.files.iter().map(|file| file.path.as_path()))
         .collect();
-    paths.manifest(definition.kind, &files)
+    Ok(paths.manifest(definition.kind, &files))
 }
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -223,6 +233,7 @@ fn stored(definition: &Definition, program: &Path) -> Manifest {
             })
             .collect(),
         removals: definition.removals.clone(),
+        omp_legacy_mcp: None,
     }
 }
 
@@ -436,12 +447,22 @@ fn validate_scope(path: &Path, kind: HarnessKind, manifest: &Manifest) -> Result
         cwd: PathBuf::from("/"),
         environment: BTreeMap::new(),
     };
-    let files: Vec<_> = manifest
+    let mut files: Vec<_> = manifest
         .entries
         .iter()
         .map(|entry| entry.file.as_path())
         .chain(manifest.files.iter().map(|file| file.path.as_path()))
         .collect();
+    if kind == HarnessKind::Omp {
+        let legacy_mcp = omp::scope_mcp(manifest)?;
+        files.extend(legacy_mcp);
+        omp::validate_legacy_record(manifest, path, legacy_mcp)?;
+    } else {
+        ensure!(
+            manifest.omp_legacy_mcp.is_none(),
+            "unexpected legacy Omp scope"
+        );
+    }
     ensure!(
         reference.manifest(kind, &files) == path.with_file_name("manifest.json")
             && manifest.root.parent() == Some(data.join(kind.as_str()).join("versions").as_path()),
@@ -657,30 +678,39 @@ fn runtime_at(
     kind: HarnessKind,
     overlays: &[PathBuf],
 ) -> Result<Option<RuntimeInstall>> {
-    let definition = definition(paths, kind, overlays)?;
-    let path = location(paths, &definition);
+    let definition = definition(paths, kind, overlays, false)?;
+    let path = location(paths, &definition)?;
     ensure!(
         !path.with_file_name("pending.json").exists(),
         "integration update is incomplete; run bkpr install {} --update",
         kind.as_str()
     );
-    let Some(manifest) = record(&path, kind)? else {
+    let manifest = record(&path, kind)?;
+    if kind == HarnessKind::Omp || manifest.is_some() {
+        ensure!(
+            definition.blockers.is_empty(),
+            "native integration is disabled or restricted: {}",
+            definition.blockers.join("; ")
+        );
+    }
+    let Some(manifest) = manifest else {
+        if kind == HarnessKind::Omp {
+            omp::plan_mcp(&definition.files[0].path, &[], false)?;
+        }
         if legacy_agy(&definition, paths)?.is_none() {
             check_unowned(&definition)?;
         }
         return Ok(None);
     };
-    ensure!(
-        definition.blockers.is_empty(),
-        "native integration is disabled or restricted: {}",
-        definition.blockers.join("; ")
-    );
     let expected = stored(&definition, &paths.program);
     ensure!(
         same_required_installation(&manifest, expected),
         "installed integration is stale; run bkpr install {} --update",
         kind.as_str()
     );
+    if kind == HarnessKind::Omp {
+        omp::plan_mcp(&definition.files[0].path, &[], false)?;
+    }
     verify_record(&manifest)?;
     let file = private_file(&manifest.root.join(".lease"), false)?;
     FileExt::lock_shared(&file)?;
@@ -715,17 +745,28 @@ pub(super) fn validate_command(path: &Path, kind: HarnessKind) -> Result<()> {
 }
 
 fn plan(definition: &Definition, paths: &Paths, owners: &[Manifest], mode: Mode) -> Result<Plan> {
-    let target = stored(definition, &paths.program);
+    let mut target = stored(definition, &paths.program);
     let removing = mode == Mode::Uninstall;
     let mut changes = Vec::new();
     let mut used_owners = BTreeSet::new();
+    let is_omp = definition.kind == HarnessKind::Omp;
+    if is_omp {
+        if let Some(owner) = owners.last() {
+            target.omp_legacy_mcp = omp::scope_mcp(owner)?.map(Path::to_owned);
+        }
+        if let Some((change, owner)) = omp::plan_mcp(&definition.files[0].path, owners, removing)? {
+            changes.push(change);
+            used_owners.insert(owner);
+        }
+    }
     let mut retired_claude_approvals = 0;
     let mut formats = BTreeMap::new();
-    for entry in target
-        .entries
-        .iter()
-        .chain(owners.iter().flat_map(|old| &old.entries))
-    {
+    for entry in target.entries.iter().chain(
+        owners
+            .iter()
+            .filter(|_| !is_omp)
+            .flat_map(|old| &old.entries),
+    ) {
         if let Some(format) = formats.insert(entry.file.clone(), entry.format) {
             ensure!(
                 format == entry.format,
@@ -1145,8 +1186,20 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
         Mode::Install
     };
     let paths = paths()?;
-    let definition = definition(&paths, kind, &[])?;
-    let manifest_path = location(&paths, &definition);
+    let definition = definition(&paths, kind, &[], mode != Mode::Inspect)?;
+    let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
+    let root = paths.data.join(kind.as_str());
+    let absent =
+        mode == Mode::Uninstall && !root.exists() && legacy_agy(&definition, &paths)?.is_none();
+    let _lock = if readonly || absent {
+        None
+    } else {
+        directory(&root, true)?;
+        let file = private_file(&root.join("install.lock"), true)?;
+        FileExt::lock_exclusive(&file)?;
+        Some(Lease(file))
+    };
+    let manifest_path = location(&paths, &definition)?;
     let mut report = Report {
         harness: kind,
         status: "not_installed".into(),
@@ -1156,23 +1209,10 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
         blockers: definition.blockers.clone(),
         notes: definition.notes.clone(),
     };
-    let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
-    if mode == Mode::Uninstall
-        && !paths.data.join(kind.as_str()).exists()
-        && legacy_agy(&definition, &paths)?.is_none()
-    {
+    if absent {
         print_report(&report, matches.get_flag("json"))?;
         return Ok(0);
     }
-    let _lock = if readonly {
-        None
-    } else {
-        let root = paths.data.join(kind.as_str());
-        directory(&root, true)?;
-        let file = private_file(&root.join("install.lock"), true)?;
-        FileExt::lock_exclusive(&file)?;
-        Some(Lease(file))
-    };
     let previous = record(&manifest_path, kind)?;
     let pending_path = manifest_path.with_file_name("pending.json");
     let pending = journal(&pending_path, kind)?;
@@ -1194,6 +1234,10 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
             "An exact legacy Bkpr AGY registration can be migrated to owned durable installation."
                 .into(),
         );
+    }
+    if kind == HarnessKind::Omp && readonly && owners.iter().any(|owner| !owner.entries.is_empty())
+    {
+        report.notes.push("Run bkpr install omp --update with this profile selected to migrate its Bkpr-owned MCP registration.".into());
     }
     if mode != Mode::Uninstall && !definition.blockers.is_empty() {
         report.status = "blocked".into();
@@ -1328,7 +1372,7 @@ pub(super) fn bridge(arguments: Vec<OsString>, hook: bool) -> Result<i32> {
         Arg::new("harness")
             .long("harness")
             .required(true)
-            .value_parser(["claude", "codex", "omp", "pi", "opencode", "agy"]),
+            .value_parser(["claude", "codex", "pi", "opencode", "agy"]),
     )
     .arg(
         Arg::new("installation")

@@ -552,12 +552,17 @@ bkpr install claude
 | `--json` | Return a structured report instead of human-readable output. |
 
 Claude uses native user MCP settings and command hooks; Codex uses its native
-TOML MCP entry. Omp and Pi use native extension discovery; Omp also configures its
-native MCP entry, while Pi registers MCP through its extension API. OpenCode 2
+TOML MCP entry. Omp and Pi use native extension discovery. Omp’s extension
+starts its own `bkpr` tool server; Pi registers MCP through its extension API. OpenCode 2
 uses the same native plugin package in its server and CLI configuration plus
 its native MCP entry. Antigravity uses its native MCP configuration and
 root-conversation metadata. Supported native profile/directory environment
 overrides are honored; for example, `OMP_PROFILE=work bkpr install omp`.
+
+For Omp, a successful install or inspect confirms ownership of the loader, not
+that it can activate in every project. At launch the extension checks Omp’s
+effective MCP configuration for that directory. If another provider registers
+`bkpr`, the managed extension stays inactive; it does not replace that server.
 
 Installation stores code references and ownership records, never launch IDs,
 tokens, sockets, or live bindings. Managed launches supply private
@@ -569,6 +574,10 @@ installation does not adopt an unwrapped process: ordinary Bkpr wrappers or
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
 installations require explicit repair rather than duplicate injection.
+For each previously installed Omp profile, run `bkpr install omp --update`
+with the same profile or directory override before starting a managed Omp.
+For example, `OMP_PROFILE=work bkpr install omp --update` migrates `work`;
+an unqualified command selects the default profile if no override is set.
 Restart/reload the native harness after changes. Native trust, authentication,
 disabled settings and tool approvals remain authoritative; Antigravity receiver
 bootstrap still requires its native command approval.
@@ -803,8 +812,7 @@ not terminal input, to communicate with another agent.
 
 ### Agent communication
 
-Managed Claude, Codex, Omp, OpenCode 2, Pi and Antigravity expose the shared
-tools and usage instructions through their native `bkpr` MCP registration.
+Managed harnesses use the same Bkpr MCP tools and usage instructions.
 When present, an explicit installation supplies the registration or extension;
 otherwise supported adapters use launch-local configuration. Antigravity
 requires [explicit installation](#durable-native-integrations). Native MCP
@@ -814,11 +822,16 @@ launch-local `bkpr-control` skill (subject to native skill selection), and Pi
 appends the shared usage instructions to the native system prompt, with or
 without installation.
 
-Omp's extension handles native binding and wakes. It also enables inline
-Kitty images through Omp's native TUI capability API, without spoofing
-terminal identity. Explicit `PI_FORCE_IMAGE_PROTOCOL` preferences, including
-`off`, remain authoritative. Only explicit installation commands change
-native profiles.
+Each managed Omp loads the Bkpr tools automatically, even without `bkpr install omp`.
+Its extension starts the tool server inside that launch, registers its catalog
+with Omp, and handles native binding and wakes. In Omp, read the three
+`bkpr://` resources above directly; they are not entries in the shared
+`mcp://` catalog. Leave `mcp.shared` at your preferred setting: other MCP
+servers still use it. Plain, unmanaged Omp gets no Bkpr tools.
+
+The managed launcher defaults `PI_FORCE_IMAGE_PROTOCOL` to `kitty` for inline
+images. It never changes an explicit preference, including `off`, or spoofs
+the terminal identity.
 
 Managed Codex's local TUI receives a launch-only `TERM_PROGRAM=kitty` compatibility
 override so its terminal-name-based detector can select Bkpr's inline graphics.

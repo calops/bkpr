@@ -2,12 +2,52 @@ import { expect, mock, spyOn, test } from 'bun:test';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import * as mcpTimers from 'node:timers';
 import * as nodeTimers from 'node:timers/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createNativeCallbacks, parseInboxPointer } from '../shared/native.ts';
+import type { ProtocolHandler } from '@oh-my-pi/pi-coding-agent/internal-urls';
+
+type Frame = { id?: number; method: string; params: Record<string, unknown> };
+type FixtureTool = {
+  name: string;
+  execute(id: string, args: Record<string, unknown>, signal: AbortSignal | undefined, update: undefined, ctx: FixtureContext): Promise<unknown>;
+};
+const fixtureSchema = { type: 'object', properties: { detail: { type: 'boolean' } }, additionalProperties: false };
+const fixtureInstructions = 'Shared Rust MCP instructions.';
+const fixtureResource = 'bkpr://agents/usage';
+const fixtureResources = [
+  { uri: fixtureResource, name: 'Agent usage', mimeType: 'text/plain' },
+  { uri: 'bkpr://control/guide', name: 'Native control guide', mimeType: 'text/markdown' },
+];
+const resourceHandlers = new Map<string, ProtocolHandler>();
+mock.module('@oh-my-pi/pi-ai/utils/schema', () => ({ normalizeSchemaForMCP: (schema: unknown) => schema }));
+mock.module('@oh-my-pi/pi-coding-agent/internal-urls', () => ({
+  InternalUrlRouter: { instance: () => ({
+    getHandler: (name: string) => resourceHandlers.get(name),
+    register: (handler: ProtocolHandler) => resourceHandlers.set(handler.scheme, handler),
+    unregister: (name: string) => resourceHandlers.delete(name),
+  }) },
+}));
+
+type NativeInventory = {
+  configs: Record<string, { command: string }>;
+  sources: Record<string, { path: string }>;
+};
+const discoverNativeMcp = mock(async (_cwd: string, _options: { enableProjectConfig: boolean }): Promise<NativeInventory> => ({
+  configs: {}, sources: {},
+}));
+mock.module('@oh-my-pi/pi-coding-agent/capability', () => ({ boundSettings: () => ({}) }));
+mock.module('@oh-my-pi/pi-coding-agent/mcp/settings', () => ({ cfgMcpEnableProjectConfig: { get: () => true } }));
+mock.module('@oh-my-pi/pi-coding-agent/mcp', () => ({
+  loadAllMCPConfigs: discoverNativeMcp,
+  createMCPToolName: (server: string, tool: string) => `mcp__${server.toLowerCase()}_${tool}`,
+  validateServerConfig: () => [],
+}));
 
 type FixtureContext = {
   agent: { kind: string };
+  cwd: string;
   sessionManager: { getSessionId(): string };
   ui: { notify(message: string): void };
 };
@@ -28,7 +68,20 @@ type Fixture = {
   subscribers: FixtureChild[];
   requests: Record<string, unknown>[];
   callbacks: FixtureChild[];
-  facts: { command: string; child: FixtureChild }[];
+  facts: { command: string; child: FixtureChild; event?: Record<string, unknown> }[];
+  mcpChildren: FixtureChild[];
+  frames: Frame[];
+  tools: FixtureTool[];
+  occupiedTools: string[];
+  toolMetadataLookups: number;
+  suspended: boolean;
+  holdTools: boolean;
+  deferMcpExit?: boolean;
+  mcpToolName?: 'channel_upload';
+  advanceMcpClock(ms: number): void;
+  holdResource?: boolean;
+  context(kind?: string): FixtureContext;
+  reply(id: number, reply: Record<string, unknown>): void;
   messages: { content: string; details: unknown }[];
   warnings: string[];
   timers: Map<unknown, FixtureTimer>;
@@ -41,18 +94,53 @@ type Fixture = {
   emit(event: string, value?: Record<string, unknown>, kind?: string): Promise<unknown>;
 };
 
-async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<void> {
+async function withFixture(
+  run: (fixture: Fixture) => Promise<void>,
+  managed = true,
+  { legacyMcp = false, mcpTimeoutMs }: { legacyMcp?: boolean; mcpTimeoutMs?: string } = {},
+): Promise<void> {
   const handlers = new Map<string, Handler>();
+  const mcpDeadlines = new Map<NodeJS.Timeout, { at: number; fire(): void }>();
+  let mcpNow = 0;
+  mock.module('@oh-my-pi/pi-coding-agent/mcp/timeout', () => ({
+    resolveMCPTimeoutMs: () => Number(process.env.OMP_MCP_TIMEOUT_MS ?? 30_000),
+    resolveMCPRequestDeadline: legacyMcp ? undefined : (_config: undefined, method: string) => ({
+      timeoutMs: Number(process.env.OMP_MCP_TIMEOUT_MS ?? (method === 'tools/call' ? 600_000 : 30_000)),
+    }),
+  }));
   const fixture: Fixture = {
     commands: [], subscribers: [], requests: [], callbacks: [], facts: [], messages: [], warnings: [],
+    mcpChildren: [], frames: [], tools: [], occupiedTools: [], holdTools: false, suspended: false,
+    toolMetadataLookups: 0,
     timers: new Map(), callbackKills: 0, session: 'native-one',
+    advanceMcpClock(ms) {
+      const target = mcpNow + ms;
+      for (;;) {
+        const next = [...mcpDeadlines].filter(([, timer]) => timer.at <= target)
+          .sort(([, a], [, b]) => a.at - b.at)[0];
+        if (!next) break;
+        const [handle, timer] = next;
+        mcpDeadlines.delete(handle);
+        mcpNow = timer.at;
+        timer.fire();
+      }
+      mcpNow = target;
+    },
+    context(kind = 'main') {
+      return { agent: { kind }, cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
+        ui: { notify(message: string) { fixture.warnings.push(message); } } };
+    },
     async emit(event, value = {}, kind = 'main') {
-      return handlers.get(event)!(
-        value, { agent: { kind }, sessionManager: { getSessionId: () => fixture.session },
-          ui: { notify(message: string) { fixture.warnings.push(message); } } },
-      );
+      return handlers.get(event)?.(value, fixture.context(kind));
+    },
+    reply(id, reply) {
+      const frame = JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\n';
+      const stdout = fixture.mcpChildren.at(-1)!.stdout;
+      stdout.write(frame.slice(0, 7));
+      stdout.write(frame.slice(7));
     },
   };
+  let generation = 0;
   const realSpawn = childProcess.spawn;
   const spawnFixture = (program: string, args: string[], options: childProcess.SpawnOptions) => {
     if (program !== '/private/fixture/bkpr') return realSpawn(program, args, options);
@@ -88,6 +176,53 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
         child.stdout.write(fixture.callbackResponse ?? JSON.stringify(request.method === 'wake_validate' ? { current: true } : {}) + '\n');
         child.finish();
       });
+    } else if (command === 'event') {
+      let input = '';
+      child.stdin.on('data', chunk => { input += chunk.toString(); });
+      child.stdin.on('end', () => {
+        const event = JSON.parse(input);
+        fixture.facts.push({ command: event.kind, child, event });
+        if (fixture.holdFact === event.kind) return;
+        child.stdout.write(JSON.stringify({
+          accepted: true, binding: { conversation: { id: event.conversation_id, source: event.source, generation: ++generation } },
+        }) + '\n');
+        child.finish();
+      });
+    } else if (command === 'mcp') {
+      fixture.mcpChildren.push(child);
+      expect(args).toEqual(['capture', 'mcp', '--harness', 'omp']);
+      expect(options.env?.BKPR_CAPTURE_TOKEN).toBe('private-fixture-capability');
+      child.stdin.on('end', () => { if (!fixture.deferMcpExit) child.finish(); });
+      child.stdin.on('data', chunk => {
+        const frame: Frame = JSON.parse(chunk.toString());
+        fixture.frames.push(frame);
+        if (frame.id === undefined) return;
+        const id = frame.id;
+        const result = (() => {
+          switch (frame.method) {
+            case 'initialize':
+              return { protocolVersion: '2025-11-25', serverInfo: { name: 'bkpr' }, instructions: fixtureInstructions };
+            case 'tools/list': {
+              const name = fixture.mcpToolName ?? 'whoami';
+              return { tools: [{ name, description: `Shared ${name}`, inputSchema: fixtureSchema, annotations: { readOnlyHint: name === 'whoami' } }] };
+            }
+            case 'resources/list':
+              return { resources: fixtureResources };
+            case 'resources/read':
+              return fixture.holdResource ? undefined : { contents: [{
+                uri: frame.params.uri, mimeType: fixtureResources.find(item => item.uri === frame.params.uri)?.mimeType,
+                text: 'Rust resource text',
+              }] };
+            case 'tools/call':
+              return fixture.holdTools ? undefined : {
+                content: [{ type: 'text', text: '{"launch":"id"}' }], structuredContent: { launch: 'id' }, isError: false,
+              };
+            default:
+              throw new Error(`unexpected MCP request ${frame.method}`);
+          }
+        })();
+        if (result !== undefined) queueMicrotask(() => fixture.reply(id, { result }));
+      });
     } else {
       fixture.facts.push({ command, child });
       if (fixture.holdFact !== command) queueMicrotask(() => child.finish());
@@ -95,6 +230,15 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     return child;
   };
   const spawn = spyOn(childProcess, 'spawn').mockImplementation(spawnFixture as typeof childProcess.spawn);
+  const setMcpTimer = spyOn(mcpTimers, 'setTimeout').mockImplementation((callback, ms = 0, ...args) => {
+    const timer = { at: mcpNow + ms, fire: () => callback(...args) };
+    const handle = timer as unknown as NodeJS.Timeout;
+    mcpDeadlines.set(handle, timer);
+    return handle;
+  });
+  const clearMcpTimer = spyOn(mcpTimers, 'clearTimeout').mockImplementation(handle => {
+    if (typeof handle === 'object' && handle !== null) mcpDeadlines.delete(handle);
+  });
   const schedule = spyOn(nodeTimers, 'setTimeout').mockImplementation((delay, value, options) =>
     new Promise((resolve, reject) => {
       const signal = options?.signal;
@@ -111,27 +255,32 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
       if (signal?.aborted) abort();
       else signal?.addEventListener('abort', abort, { once: true });
     }));
-  mock.module('@oh-my-pi/pi-tui', () => ({
-    ImageProtocol: { Kitty: '\x1b_G' },
-    isImageProtocolForced: () => false,
-    setTerminalImageProtocol() {},
-  }));
+  resourceHandlers.clear();
+  discoverNativeMcp.mockClear();
   const launchKey = (key: string) => key.startsWith('BKPR_CAPTURE_') || key.startsWith('BKPR_AGENT_') ||
-    key === 'BKPR_SOCKET' || key === 'BKPR_PANE_ID' || key === 'BKPR_INTEGRATION_FILE';
+    key === 'BKPR_SOCKET' || key === 'BKPR_PANE_ID' || key === 'BKPR_INTEGRATION_FILE' || key === 'OMP_MCP_TIMEOUT_MS';
   const previous = Object.fromEntries(Object.entries(process.env).filter(([key]) => launchKey(key)));
   for (const key of Object.keys(previous)) delete process.env[key];
-  process.env.BKPR_CAPTURE_HARNESS = 'omp';
-  process.env.BKPR_CAPTURE_PROGRAM = '/private/fixture/bkpr';
-  process.env.BKPR_CAPTURE_TOKEN = 'private-fixture-capability';
-  process.env.BKPR_CAPTURE_LAUNCH_ID = 'private-fixture-launch';
-  process.env.BKPR_PANE_ID = 'private-fixture-pane';
-  process.env.BKPR_SOCKET = '/private/fixture/socket';
+  if (mcpTimeoutMs !== undefined) process.env.OMP_MCP_TIMEOUT_MS = mcpTimeoutMs;
+  if (managed) Object.assign(process.env, {
+    BKPR_CAPTURE_HARNESS: 'omp', BKPR_CAPTURE_PROGRAM: '/private/fixture/bkpr',
+    BKPR_CAPTURE_TOKEN: 'private-fixture-capability', BKPR_CAPTURE_LAUNCH_ID: 'private-fixture-launch',
+    BKPR_PANE_ID: 'private-fixture-pane', BKPR_SOCKET: '/private/fixture/socket',
+  });
   const api = {
     on(event: string, handler: Handler) { handlers.set(event, handler); },
     sendMessage(message: { content: string; details: unknown }) { fixture.messages.push(message); },
+    getActiveTools() {
+      return [...(fixture.suspended ? [] : fixture.tools.map(tool => tool.name)), ...fixture.occupiedTools];
+    },
+    getAllTools() {
+      fixture.toolMetadataLookups++;
+      return [...(fixture.suspended ? [] : fixture.tools), ...fixture.occupiedTools.map(name => ({ name }))];
+    },
+    registerTool(tool: FixtureTool) { fixture.tools.push(tool); },
   };
   try {
-    // Load the extension after installing the fake harness package and subprocess boundary.
+    // Load the extension after installing the native API and subprocess boundaries.
     const { default: extension } = await import('./index');
     await extension(api as unknown as Parameters<typeof extension>[0]);
     await run(fixture);
@@ -139,11 +288,19 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
     try {
       fixture.deferSubscriberClose = false;
       for (const child of fixture.subscribers) if (child.killed) child.finish();
-      if (handlers.has('session_shutdown')) await fixture.emit('session_shutdown');
+      fixture.deferMcpExit = false;
+      for (const child of fixture.mcpChildren) if (child.stdin.readableEnded) child.finish();
+      const shutdown = fixture.emit('session_shutdown');
+      await settle();
+      fixture.advanceMcpClock(60_000);
+      await shutdown;
     } finally {
       for (const key of Object.keys(process.env)) if (launchKey(key)) delete process.env[key];
       Object.assign(process.env, previous);
+      resourceHandlers.clear();
       schedule.mockRestore();
+      setMcpTimer.mockRestore();
+      clearMcpTimer.mockRestore();
       spawn.mockRestore();
     }
   }
@@ -161,6 +318,25 @@ async function settle(): Promise<void> {
   await nextTurn();
   await nextTurn();
 }
+
+test('effective native MCP conflicts prevent tools and binding in the selected workspace', async () => withFixture(async fixture => {
+  const source = '/private/fixture/project/.mcp.json';
+  discoverNativeMcp.mockResolvedValueOnce({
+    configs: { BKPR: { command: '/private/fixture/foreign' } },
+    sources: { BKPR: { path: source } },
+  });
+  await Promise.all([
+    fixture.emit('session_start'),
+    fixture.emit('before_agent_start', { reason: 'prompt' }),
+  ]);
+  expect(discoverNativeMcp).toHaveBeenCalledTimes(1);
+  expect(discoverNativeMcp).toHaveBeenCalledWith(fixture.context().cwd, { enableProjectConfig: true });
+  expect(fixture.commands).toEqual([]);
+  expect(fixture.tools).toEqual([]);
+  expect(fixture.warnings).toEqual([
+    `Bkpr managed integration unavailable: active native Omp MCP registration for bkpr ("BKPR") in "${source}"; disable or rename it before using the managed Bkpr extension.`,
+  ]);
+}));
 
 test('native root prompt facts and batched wake pointers remain body-free and launch-scoped', async () => withFixture(async fixture => {
   const { commands, requests, messages, warnings } = fixture;
@@ -269,7 +445,7 @@ test('native root prompt facts and batched wake pointers remain body-free and la
 }));
 
 test('unexpected exit restarts the same binding without replaying claims or asides', async () => withFixture(async fixture => {
-  const { commands, requests, subscribers, timers, messages } = fixture;
+  const { requests, subscribers, timers, messages, commands } = fixture;
   await fixture.emit('session_start');
   const original = subscribers[0];
   notify(original, 'native-one', 1, 'offered');
@@ -297,9 +473,9 @@ test('unexpected exit restarts the same binding without replaying claims or asid
   retry.fire();
   await settle();
 
-  expect(commands.filter(args => args[1] === 'bind')).toEqual([[
-    'capture', 'bind', '--source', 'omp_extension', '--session-id', 'native-one',
-  ]]);
+  expect(fixture.facts.filter(fact => fact.command === 'bind').map(fact => fact.event)).toEqual([
+    { kind: 'bind', source: 'omp_extension', conversation_id: 'native-one' },
+  ]);
   expect(commands.filter(args => args[1] === 'agent-subscribe')).toEqual([
     ['capture', 'agent-subscribe', 'native-one'], ['capture', 'agent-subscribe', 'native-one'],
   ]);
@@ -348,7 +524,7 @@ test('fail-fast subscribers stop at the retry cap and only a real prompt rearms 
   expect(subscribers).toHaveLength(6);
   await fixture.emit('before_agent_start', { reason: 'prompt' });
   expect(subscribers).toHaveLength(7);
-  expect(commands.filter(args => args[1] === 'bind')).toHaveLength(1);
+  expect(fixture.facts.filter(fact => fact.command === 'bind')).toHaveLength(1);
   expect(commands.filter(args => args[1] === 'prompt-submitted')).toHaveLength(1);
   subscribers.at(-1)!.finish(1);
   expect([...timers.values()].map(timer => timer.delay)).toEqual([250]);
@@ -421,3 +597,280 @@ test('rebind cancels a pending old bind and shutdown cancels the active child an
   expect(timers.size).toBe(0);
   expect(warnings).toEqual([]);
 }));
+
+test('only the managed root registers one native catalog and reads the shared instructions and resource', async () => withFixture(async fixture => {
+  await fixture.emit('session_start', {}, 'subagent');
+  expect(fixture.commands).toEqual([]);
+  expect(fixture.tools).toEqual([]);
+  await Promise.all([fixture.emit('session_start'), fixture.emit('session_start')]);
+  expect(fixture.mcpChildren).toHaveLength(1);
+  expect(fixture.frames.map(frame => frame.method)).toEqual([
+    'initialize', 'notifications/initialized', 'tools/list', 'resources/list',
+  ]);
+  expect(fixture.tools).toHaveLength(1);
+  const [tool] = fixture.tools;
+  expect(tool).toMatchObject({
+    name: 'mcp__bkpr_whoami', description: 'Shared whoami', parameters: fixtureSchema,
+    strict: false,
+    loadMode: 'discoverable', approval: 'write', mcpServerName: 'bkpr', mcpToolName: 'whoami', mcpReadOnlyHint: true,
+  });
+  expect(process.env.BKPR_CAPTURE_TOKEN).toBeUndefined();
+  await expect(fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: ['Native'] })).resolves.toEqual({
+    systemPrompt: ['Native', fixtureInstructions],
+  });
+  expect(await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [fixtureInstructions] })).toBeUndefined();
+  expect(await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: ['Child'] }, 'subagent')).toBeUndefined();
+  await expect(tool.execute('child', {}, undefined, undefined, fixture.context('subagent'))).rejects.toThrow('live root');
+  expect(fixture.frames).toHaveLength(4);
+  await expect(tool.execute('root', { detail: true }, undefined, undefined, fixture.context())).resolves.toMatchObject({
+    content: [{ type: 'text', text: '{"launch":"id"}' }],
+    details: { structuredContent: { launch: 'id' } }, isError: false,
+  });
+  expect(fixture.frames.at(-1)).toMatchObject({
+    method: 'tools/call', params: {
+      name: 'whoami', arguments: { detail: true },
+      _meta: { 'bkpr/ompConversation': { id: 'native-one', source: 'omp_extension', generation: 1 } },
+    },
+  });
+  const resource = resourceHandlers.get('bkpr')!;
+  const url = Object.assign(new URL(fixtureResource), { rawHost: 'agents' });
+  await expect(resource.resolve(url, { sessionId: 'native-one' })).resolves.toMatchObject({
+    url: fixtureResource, content: 'Rust resource text', contentType: 'text/plain',
+  });
+  const beforeDenied = fixture.frames.length;
+  await expect(resource.resolve(url, { sessionId: 'child' })).rejects.toThrow('resource unavailable');
+  await expect(resource.resolve(Object.assign(new URL('bkpr://other/usage'), { rawHost: 'other' }), {
+    sessionId: 'native-one',
+  })).rejects.toThrow('resource unavailable');
+  fixture.suspended = true;
+  await expect(resource.resolve(url, { sessionId: 'native-one' })).rejects.toThrow('resource unavailable');
+  await expect(tool.execute('suspended', {}, undefined, undefined, fixture.context())).rejects.toThrow('live root');
+  fixture.suspended = false;
+  expect(fixture.frames).toHaveLength(beforeDenied);
+  await fixture.emit('session_shutdown');
+  expect(fixture.mcpChildren[0].closed).toBe(true);
+  expect(resourceHandlers.has('bkpr')).toBe(false);
+}));
+
+test('URL help and completion use catalog metadata without reading resources or rebuilding tool metadata', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  const resource = resourceHandlers.get('bkpr')!;
+  const host = { subagent: false, skillUriAccess: true, ruleCount: 0, securityEnabled: false, settingsApproval: false, outReplies: false };
+  const ctx = { sessionId: 'native-one' };
+  const toolMetadataLookups = fixture.toolMetadataLookups;
+  const frameCount = fixture.frames.length;
+  expect(resource.promptDoc!(host)).toContain('bkpr://control/guide');
+  expect(resource.promptDoc!({ ...host, subagent: true })).toBeUndefined();
+  expect(resource.promptReference!()).toContain(`${fixtureResource} (Agent usage)`);
+  expect(resource.promptReference!()).toContain('bkpr://control/guide (Native control guide)');
+  for (const prefix of ['', 'a', 'agents', 'agents/u']) {
+    expect(await resource.complete!(prefix, ctx)).toEqual([
+      { value: 'agents/usage', label: 'Agent usage' },
+      { value: 'control/guide', label: 'Native control guide' },
+    ]);
+  }
+  expect(await resource.complete!('', { sessionId: 'child' })).toEqual([]);
+  expect(await resource.complete!('')).toEqual([]);
+  fixture.suspended = true;
+  expect(resource.promptDoc!(host)).toBeUndefined();
+  expect(resource.promptReference!()).toBeUndefined();
+  expect(await resource.complete!('', ctx)).toEqual([]);
+  expect(fixture.toolMetadataLookups).toBe(toolMetadataLookups);
+  expect(fixture.frames).toHaveLength(frameCount);
+}));
+
+test('a pending resource read cannot expose its contents after Omp suspends the tools', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  fixture.holdResource = true;
+  const resource = resourceHandlers.get('bkpr')!;
+  const pending = resource.resolve(Object.assign(new URL(fixtureResource), { rawHost: 'agents' }), { sessionId: 'native-one' });
+  const read = fixture.frames.at(-1)!;
+  expect(read).toMatchObject({ method: 'resources/read', params: { uri: fixtureResource } });
+  fixture.suspended = true;
+  fixture.reply(read.id!, { result: { contents: [{ uri: fixtureResource, mimeType: 'text/plain', text: 'Rust resource text' }] } });
+  await expect(pending).rejects.toThrow('resource unavailable');
+}));
+
+function uploadReceipt(id: string) {
+  const structuredContent = { kind: 'attachment_uploaded', attachment: { id } };
+  return { result: { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: false } };
+}
+
+test('native Omp calls cancel by request ID and preserve Rust receipts, errors and exact binding generations', async () => withFixture(async fixture => {
+  fixture.mcpToolName = 'channel_upload';
+  await fixture.emit('session_start');
+  const [tool] = fixture.tools;
+  const already = AbortSignal.abort();
+  await expect(tool.execute('before', {}, already, undefined, fixture.context())).rejects.toThrow('before dispatch');
+  expect(fixture.frames.filter(frame => frame.method === 'tools/call')).toHaveLength(0);
+
+  fixture.holdTools = true;
+  const cancel = new AbortController();
+  const older = tool.execute('older', {}, cancel.signal, undefined, fixture.context());
+  const olderOutcome = older.then(value => ({ value }), error => ({ error }));
+  await settle();
+  const first = fixture.frames.at(-1)!;
+  const newer = tool.execute('newer', {}, undefined, undefined, fixture.context());
+  await settle();
+  const second = fixture.frames.at(-1)!;
+  expect(second.id).toBeGreaterThan(first.id!);
+  cancel.abort();
+  expect(fixture.frames.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: first.id } });
+  fixture.advanceMcpClock(29_000); // A Rust post-FIN receipt can take up to 30s.
+  fixture.reply(second.id!, uploadReceipt('newer'));
+  await expect(newer).resolves.toMatchObject({ details: { structuredContent: { attachment: { id: 'newer' } } } });
+  fixture.reply(first.id!, uploadReceipt('older'));
+  expect(await olderOutcome).toMatchObject({
+    value: { details: { structuredContent: { attachment: { id: 'older' } } }, isError: false },
+  });
+  expect(fixture.frames.filter(frame => frame.method === 'notifications/cancelled').map(frame => frame.params.requestId))
+    .toEqual([first.id]);
+
+  const stale = tool.execute('stale', {}, undefined, undefined, fixture.context());
+  await settle();
+  const old = fixture.frames.at(-1)!;
+  fixture.session = 'native-two';
+  await fixture.emit('session_switch');
+  expect(fixture.frames.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: old.id } });
+  fixture.session = 'native-one';
+  await fixture.emit('session_switch');
+  fixture.reply(old.id!, { result: {
+    content: [{ type: 'text', text: 'Rust cancellation outcome' }], structuredContent: { outcome_unknown: true }, isError: true,
+  } });
+  await expect(stale).resolves.toMatchObject({
+    content: [{ type: 'text', text: 'Error: Rust cancellation outcome' }],
+    details: { structuredContent: { outcome_unknown: true } }, isError: true,
+  });
+  fixture.holdTools = false;
+  await tool.execute('new', {}, undefined, undefined, fixture.context());
+  expect(fixture.frames.at(-1)?.params._meta).toEqual({
+    'bkpr/ompConversation': { id: 'native-one', source: 'omp_extension', generation: 3 },
+  });
+  expect(fixture.mcpChildren).toHaveLength(1);
+  expect(fixture.frames.filter(frame => frame.method === 'tools/call')).toHaveLength(4);
+}));
+
+test.each([
+  { legacyMcp: true, deadline: 30_000 },
+  { legacyMcp: false, deadline: 600_000 },
+  { legacyMcp: false, mcpTimeoutMs: '1200', deadline: 1_200 },
+])('tool cancellation follows the native Omp deadline ($deadline ms)', ({ deadline, ...policy }) => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  const [tool] = fixture.tools;
+  const call = tool.execute('deadline', {}, undefined, undefined, fixture.context());
+  await settle();
+  const request = fixture.frames.at(-1)!;
+  expect(request.method).toBe('tools/call');
+  fixture.advanceMcpClock(deadline - 1);
+  expect(fixture.frames.at(-1)).toBe(request);
+  fixture.advanceMcpClock(1);
+  expect(fixture.frames.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: request.id } });
+  fixture.reply(request.id!, { result: { content: [{ type: 'text', text: 'Rust receipt' }], isError: false } });
+  await expect(call).resolves.toMatchObject({ content: [{ type: 'text', text: 'Rust receipt' }] });
+}, true, policy));
+
+test('OMP_MCP_TIMEOUT_MS=0 leaves the tool running until Rust replies', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  const [tool] = fixture.tools;
+  const call = tool.execute('no-deadline', {}, undefined, undefined, fixture.context());
+  const outcome = call.then(value => ({ value }), error => ({ error }));
+  await settle();
+  const request = fixture.frames.at(-1)!;
+  expect(request.method).toBe('tools/call');
+  fixture.advanceMcpClock(610_000);
+  expect(fixture.frames.at(-1)).toBe(request);
+  fixture.reply(request.id!, { result: { content: [{ type: 'text', text: 'Rust receipt' }], isError: false } });
+  expect(await outcome).toMatchObject({ value: { content: [{ type: 'text', text: 'Rust receipt' }] } });
+}, true, { mcpTimeoutMs: '0' }));
+
+test('MCP shutdown cancels and drains before EOF, then awaits the child exit without killing it', async () => withFixture(async fixture => {
+  fixture.mcpToolName = 'channel_upload';
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  fixture.deferMcpExit = true;
+  const [child] = fixture.mcpChildren;
+  const [tool] = fixture.tools;
+  const call = tool.execute('upload-at-shutdown', {}, undefined, undefined, fixture.context());
+  const outcome = call.then(value => ({ value }), error => ({ error }));
+  await settle();
+  const request = fixture.frames.at(-1)!;
+  const shutdown = fixture.emit('session_shutdown');
+  let stopped = false;
+  void shutdown.then(() => { stopped = true; });
+  await settle();
+  expect(fixture.frames.at(-1)).toMatchObject({ method: 'notifications/cancelled', params: { requestId: request.id } });
+  fixture.advanceMcpClock(6_000);
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(child.killed).toBe(false);
+  fixture.reply(request.id!, uploadReceipt('shutdown'));
+  expect(await outcome).toMatchObject({
+    value: { details: { structuredContent: { attachment: { id: 'shutdown' } } }, isError: false },
+  });
+  await settle();
+  expect(child.stdin.readableEnded).toBe(true);
+  expect(stopped).toBe(false);
+  child.finish();
+  await shutdown;
+  fixture.advanceMcpClock(60_000);
+  expect(child.killed).toBe(false);
+  expect(fixture.frames.filter(frame => frame.method === 'notifications/cancelled').map(frame => frame.params.requestId))
+    .toEqual([request.id]);
+}));
+
+test('MCP shutdown force-kills only a child that fails to drain and then ignores EOF', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  fixture.deferMcpExit = true;
+  const [child] = fixture.mcpChildren;
+  const [tool] = fixture.tools;
+  const call = tool.execute('unresponsive', {}, undefined, undefined, fixture.context());
+  const outcome = call.then(value => ({ value }), error => ({ error }));
+  await settle();
+  const shutdown = fixture.emit('session_shutdown');
+  await settle();
+  fixture.advanceMcpClock(30_000);
+  expect(child.stdin.writableEnded).toBe(false);
+  expect(child.killed).toBe(false);
+  fixture.advanceMcpClock(30_000);
+  await shutdown;
+  expect(child.stdin.writableEnded).toBe(true);
+  expect(child.killed).toBe(true);
+  expect(child.closed).toBe(true);
+  expect(await outcome).toMatchObject({ error: expect.objectContaining({ message: expect.stringContaining('outcome unknown, do not replay') }) });
+  expect(fixture.frames.filter(frame => frame.method === 'tools/call')).toHaveLength(1);
+}));
+
+test('MCP disconnection fails an in-flight call without replay or restarting the child', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  const [tool] = fixture.tools;
+  const call = tool.execute('ambiguous', {}, undefined, undefined, fixture.context());
+  await settle();
+  expect(fixture.frames.at(-1)?.method).toBe('tools/call');
+  fixture.mcpChildren[0].finish(1);
+  await expect(call).rejects.toThrow('outcome unknown, do not replay');
+  await expect(tool.execute('later', {}, undefined, undefined, fixture.context())).rejects.toThrow('unavailable before dispatch');
+  expect(fixture.mcpChildren).toHaveLength(1);
+  expect(fixture.frames.filter(frame => frame.method === 'tools/call')).toHaveLength(1);
+}));
+
+test('native name collision never replaces an existing tool or starts duplicate registrations', async () => withFixture(async fixture => {
+  fixture.occupiedTools.push('mcp__bkpr_whoami');
+  await fixture.emit('session_start');
+  await fixture.emit('session_start');
+  expect(fixture.tools).toEqual([]);
+  expect(resourceHandlers.size).toBe(0);
+  expect(fixture.mcpChildren).toHaveLength(1);
+  expect(fixture.mcpChildren[0].closed).toBe(true);
+  expect(fixture.warnings).toEqual([expect.stringContaining('Bkpr tool name already registered: mcp__bkpr_whoami')]);
+}));
+
+test('unmanaged Omp installs no live tools, callbacks or resource handlers', async () => withFixture(async fixture => {
+  await fixture.emit('session_start');
+  await fixture.emit('before_agent_start', { reason: 'prompt', systemPrompt: ['Native'] });
+  expect(fixture.commands).toEqual([]);
+  expect(fixture.tools).toEqual([]);
+  expect(resourceHandlers.size).toBe(0);
+}, false));

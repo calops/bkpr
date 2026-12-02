@@ -1,4 +1,4 @@
-//! Launch-local Omp MCP, guidance and native binding/notification extension.
+//! Launch-local Omp guidance and native tool, binding and notification extension.
 use std::ffi::OsString;
 use std::fs;
 use std::io::IsTerminal;
@@ -15,7 +15,21 @@ use super::{
     passthrough, run_managed, scrub,
 };
 
-const EXTENSION: &str = include_str!("../../../../integration/omp/index.ts");
+/// Relative modules required by both the installed loader and the managed launch package.
+pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    (
+        "omp/index.ts",
+        include_bytes!("../../../../integration/omp/index.ts"),
+    ),
+    (
+        "omp/tools.ts",
+        include_bytes!("../../../../integration/omp/tools.ts"),
+    ),
+    (
+        "shared/native.ts",
+        include_bytes!("../../../../integration/shared/native.ts"),
+    ),
+];
 
 fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invocation> {
     let mut index = 0;
@@ -39,6 +53,7 @@ fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invoc
             | "-v"
             | "--export"
             | "--alias"
+            | "--no-tools"
             | "--no-extensions"
             | "--trusted-extension" => return None,
             "--cwd"
@@ -107,7 +122,6 @@ fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invoc
             | "--prewalk"
             | "--no-prewalk"
             | "--plan-yolo"
-            | "--no-tools"
             | "--no-lsp"
             | "--no-pty"
             | "--auto-approve"
@@ -194,11 +208,7 @@ fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invoc
 fn extension_package(capture: &Capture, installed: bool) -> Result<TempDir> {
     let directory =
         private_directory("bkpr-omp-").context("create launch-local Omp capture package")?;
-    let extensions = if installed {
-        Vec::<PathBuf>::new()
-    } else {
-        vec![PathBuf::from("omp/index.ts")]
-    };
+    let extensions: &[&str] = if installed { &[] } else { &["omp/index.ts"] };
     write_private(
         &directory.path().join("package.json"),
         &serde_json::to_vec(&serde_json::json!({
@@ -210,29 +220,9 @@ fn extension_package(capture: &Capture, installed: bool) -> Result<TempDir> {
     if !installed {
         fs::create_dir(directory.path().join("omp"))?;
         fs::create_dir(directory.path().join("shared"))?;
-        write_private(&directory.path().join("omp/index.ts"), EXTENSION.as_bytes())?;
-        write_private(
-            &directory.path().join("shared/native.ts"),
-            include_bytes!("../../../../integration/shared/native.ts"),
-        )?;
-        // Installed launches use the sole user MCP entry instead.
-        let config = serde_json::json!({"mcpServers":{"bkpr":{
-            "type":"stdio",
-            "command":capture.program,
-            "args":["capture","mcp","--harness","omp"],
-            "env":{
-                "BKPR_CAPTURE_LAUNCH_ID":capture.grant.launch_id,
-                "BKPR_CAPTURE_TOKEN":capture.grant.token,
-                "BKPR_CAPTURE_HARNESS":"omp",
-                "BKPR_CAPTURE_PROGRAM":capture.program,
-                "BKPR_SOCKET":capture.socket,
-                "BKPR_PANE_ID":capture.grant.pane_id
-            }
-        }}});
-        write_private(
-            &directory.path().join("mcp.json"),
-            &serde_json::to_vec(&config)?,
-        )?;
+        for &(name, bytes) in EXTENSION_FILES {
+            write_private(&directory.path().join(name), bytes)?;
+        }
     }
     // Native --no-skills/explicit skill selection governs package discovery too.
     let skill = directory.path().join("skills/bkpr-control");
@@ -261,6 +251,9 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
     let mut command = Command::new(executable);
     scrub(&mut command);
     command.env("BKPR_INTEGRATION_FILE", package.path().join("capture.json"));
+    if std::env::var_os("PI_FORCE_IMAGE_PROTOCOL").is_none() {
+        command.env("PI_FORCE_IMAGE_PROTOCOL", "kitty");
+    }
     command.arg("-e").arg(package.path()).args(arguments);
     // Keep the native loader's package alive through the child's entire life,
     // including error unwinding. run_managed owns launch revocation and signals.
@@ -280,6 +273,7 @@ mod tests {
     #[test]
     fn optouts_are_only_options_outside_consumed_values_and_literal_prompts() {
         assert!(interactive_arguments(&args(&["--no-extensions", "prompt"])).is_none());
+        assert!(interactive_arguments(&args(&["--no-tools", "--tools", "read"])).is_none());
         assert!(interactive_arguments(&args(&["--trusted-extension=/tmp/ext.ts"])).is_none());
         assert!(interactive_arguments(&args(&["--trusted-extension", "/tmp/ext.ts"])).is_none());
         assert!(
