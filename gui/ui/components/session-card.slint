@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, Caps, Panel } from "controls.slint";
+import { ActionSurface, Caps, CardDivider, Panel } from "controls.slint";
 import { PaneState, PaneStyle, WorkspaceFixture } from "workspaces.slint";
 
 export struct SessionFixture { name: string, host: string, remote: bool }
@@ -159,12 +159,7 @@ export component SessionCard inherits Panel {
             }
         }
 
-        if root.members.length > 0: HorizontalLayout {
-            height: 1px;
-            padding-left: 12px;
-            padding-right: 12px;
-            Rectangle { background: Theme.rule; }
-        }
+        if root.members.length > 0: CardDivider {}
 
         for global-index in root.members: SessionWorkspaceRow {
             workspace: root.workspaces[global-index];

@@ -37,6 +37,13 @@ export component Panel inherits Rectangle {
     @children
 }
 
+export component CardDivider inherits HorizontalLayout {
+    height: 1px;
+    padding-left: 12px;
+    padding-right: 12px;
+    Rectangle { background: Theme.rule; }
+}
+
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
