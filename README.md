@@ -293,8 +293,9 @@ list, or tap a workspace summary to open that list with its panes expanded.
 **New workspace** adds a named workspace with a sample shell to the current session.
 Back stays fixed while its view scrolls. The terminal is a sample transcript, not a live PTY.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
-**Open chat**. Channels open at the latest message. `#desk`, `#team` and
-`#coordinator` dock beside Back. **…** lists all channels; each keeps its own draft and posts.
+**Open chat**. Channels open at the latest message. The floating Back control shows
+the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.
+**…** lists all channels; each keeps its own draft and posts.
 The composer stays visible while you scroll. Tapping a pane opens its terminal instead. **New shell** and
 **New agent** add sample panes to the selected workspace. All of this runs
 locally: no message delivery, process launches, agent discovery or Android SDK.

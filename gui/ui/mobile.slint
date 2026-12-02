@@ -329,6 +329,7 @@ export component AppWindow inherits Window {
             visible: root.selected-pane <= root.desk-route && (root.chatting || root.navigation-progress > 0);
             active: root.chatting;
             workspace: root.workspaces[root.selected-workspace];
+            session-name: root.session.name;
             channel: root.channel;
             channel-names: root.channel-names;
             draft: root.drafts[root.thread-index];
