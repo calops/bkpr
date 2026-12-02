@@ -219,7 +219,7 @@ export component WorkspaceCard inherits Panel {
     private property <bool> narrow: root.width < 260px;
     private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
     private property <float> disclosure: root.expanded ? 1 : 0;
-    animate disclosure { duration: Theme.navigation; easing: Theme.travel; }
+    animate disclosure { duration: Theme.navigation; easing: Theme.curve; }
 
     changed restore-pane => {
         if (root.enabled) {

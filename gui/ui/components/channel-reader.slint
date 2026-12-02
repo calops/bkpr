@@ -81,6 +81,7 @@ export component ChannelReader inherits Rectangle {
             clip: true;
             border-width: 1px;
             border-color: scroll-keys.has-focus ? Theme.accent : transparent;
+            animate border-color { duration: Theme.feedback; easing: Theme.curve; }
             accessible-role: region;
             accessible-label: "Channel messages";
 
