@@ -1007,6 +1007,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                     and entry.read_bytes() == route, f"GUI {label} did not complete")
                             server.wait(timeout=max(0, deadline - time.monotonic()))
                         request("list-sessions", b"list", "Connect", bottom=True)
+                        window.click_label(process, window_id, "Disconnect", "catalog-disconnect", deadline,
+                                           bottom=True, form=True, observe_only=True)
                         request("list-panes", b"helper", SESSION)
                         controls.append(window.click_label(process, window_id, WORKSPACE, "choose-workspace", deadline))
                         request("chat-channels", b"helper", "Workspace chat")

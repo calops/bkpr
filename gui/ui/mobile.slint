@@ -554,7 +554,13 @@ export component ForegroundPane inherits PhoneWindow {
         color: Theme.ink; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if root.manual-connection && !root.profile-open && !root.reading-chat: Rectangle {
+    if root.manual-connection && root.active && !root.reading-chat && !root.profile-open: GlassIconButton {
+        x: max(0px, root.usable-width - self.width - 16px);
+        y: max(0px, root.usable-height - self.height - 16px);
+        label: "Disconnect"; icon: @image-url("icons/server.svg");
+        activated => { root.toggle-connection(); }
+    }
+    if root.manual-connection && !root.active && !root.profile-open && !root.reading-chat: Rectangle {
         private property <length> row-gap: 8px;
         private property <length> key-row-height: 44px;
         private property <bool> stack-actions: forget.visible && primary.width + forget.width + self.row-gap > self.width;
@@ -568,21 +574,20 @@ export component ForegroundPane inherits PhoneWindow {
         primary := GlassIconButton {
             x: max(0px, parent.width - self.width);
             y: parent.height - self.height;
-            label: root.active ? "Disconnect" : root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
+            label: root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
                  : root.device-key-controls && root.key-fingerprint == "" ? "Create device key"
                  : root.profile-controls && root.profile-initial.address == "" ? "Set up host" : "Connect";
             icon: @image-url("icons/server.svg");
-            enabled: !root.key-busy && !root.profile-busy && (root.active || root.can-connect);
+            enabled: !root.key-busy && !root.profile-busy && root.can-connect;
             activated => {
                 root.confirm-forget = false;
-                if (root.active) { root.toggle-connection(); }
-                else if (root.device-key-controls && (root.key-error || root.key-fingerprint == "")) { root.manage-key(false); }
+                if (root.device-key-controls && (root.key-error || root.key-fingerprint == "")) { root.manage-key(false); }
                 else if (root.profile-controls && root.profile-initial.address == "") { root.edit-profile(); }
                 else { root.toggle-connection(); }
             }
         }
         forget := GlassIconButton {
-            visible: root.device-key-controls && !root.active && !root.key-busy && root.key-fingerprint != "";
+            visible: root.device-key-controls && !root.key-busy && root.key-fingerprint != "";
             x: 0px; y: parent.height - self.height - (parent.stack-actions ? primary.height + parent.row-gap : 0px);
             label: root.confirm-forget ? "Confirm forget" : "Forget key";
             icon: @image-url("icons/server.svg");
