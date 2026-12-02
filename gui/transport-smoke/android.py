@@ -268,8 +268,8 @@ class AndroidLab:
                 key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
             key("text", shlex.quote(value.replace(" ", "%s")))
             key("keyevent", "KEYCODE_ENTER")
+        # Enter on the pin field focuses the primary action; activate that same
+        # visible control via keyboard, including when Android dismisses its IME.
+        key("keyevent", "KEYCODE_ENTER")
         if replace:
-            key("keyevent", "KEYCODE_ENTER")
             self.tap(find("confirm", "Replace", beside="Keep editing"))
-        else:
-            self.tap(find("submit", "Save profile"))

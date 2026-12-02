@@ -193,9 +193,8 @@ class Smoke:
                        *options, "tsv", data=data.getvalue())
         return Text(tsv, scale=scale, origin=origin)
 
-    def editor_rows(self, shot, caption, *, scale):
-        # The recording has 36 columns with 2:1 cell height. Anchor the grid
-        # to the caption so the OS status inset does not shift these crops.
+    def ocr_editor_rows(self, shot, caption, *, scale):
+        # The fixture grid scales with width; the caption tracks the status inset.
         cell_width = shot.width / 36
         cell_height = cell_width * 2
         grid_top = center(caption)[1] + round(30 * self.density)
@@ -215,8 +214,9 @@ class Smoke:
         text = self.ocr(shot, scale=scale)
         toolbar = counter = None
         if frame is not None:
+            editor = frame >= 4
             caption = text.find(PANE)
-            if not caption or frame >= 4:
+            if not caption or editor:
                 # The caption is a single line above the terminal document.
                 left, top = round(65 * self.density), round(24 * self.density)
                 band = shot.crop((left, top, min(shot.width, round(360 * self.density)),
@@ -232,8 +232,12 @@ class Smoke:
                 strip = shot.crop((x - half, y, x + half, shot.height))
                 toolbar = self.ocr(strip, origin=(x - half, y), scale=2, digits=True)
                 counter = toolbar.counter(frame)
-                if counter and frame >= 4:
-                    text.lines.extend(self.editor_rows(shot, caption, scale=scale))
+                if counter is None:
+                    whole = text.counter(frame)
+                    if whole and x - half <= center(whole)[0] <= x + half and center(whole)[1] >= y:
+                        counter = whole
+                if counter and editor:
+                    text.lines.extend(self.ocr_editor_rows(shot, caption, scale=scale))
         self.last_text = text.summary()
         if toolbar is not None:
             self.last_text += "\n[replay toolbar]\n" + toolbar.summary()
