@@ -189,7 +189,9 @@ export component PillButton inherits ActionSurface {
 export component GlassIconButton inherits ActionSurface {
     in property <image> icon;
     in property <bool> icon-only;
-    width: root.icon-only ? self.height : contents.preferred-width + 32px;
+    width: root.icon-only ? self.height : 2 * self.inset + glyph.width + self.gap + caption.preferred-width;
+    private property <length> inset: 16px;
+    private property <length> gap: 8px;
     height: 48px;
     border-width: 0px;
     border-color: transparent;
@@ -200,17 +202,20 @@ export component GlassIconButton inherits ActionSurface {
         focus-rim-opacity: root.action-has-focus ? 1 : 0;
     }
 
-    contents := HorizontalLayout {
-        alignment: center;
-        spacing: 8px;
-        Image { width: 18px; image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted; accessible-role: none; }
-        if !root.icon-only: Text {
-            text: root.label;
-            color: root.enabled ? Theme.ink : Theme.muted;
-            font-size: 14px; font-weight: 600;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
+    glyph := Image {
+        x: root.icon-only ? (root.width - self.width) / 2 : root.inset;
+        width: 18px; height: parent.height;
+        image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted;
+        accessible-role: none;
+    }
+    caption := Text {
+        visible: !root.icon-only;
+        x: glyph.x + glyph.width + root.gap;
+        width: self.preferred-width; height: parent.height;
+        text: root.icon-only ? "" : root.label;
+        color: root.enabled ? Theme.ink : Theme.muted;
+        font-size: 14px; font-weight: 600;
+        vertical-alignment: center; accessible-role: none;
     }
 }
 
