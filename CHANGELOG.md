@@ -1,3 +1,9 @@
+## Unreleased
+
+### Bug Fixes
+
+* **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Existing installations need `bkpr install omp --update` ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).
+
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 
 ### ⚠ BREAKING CHANGES

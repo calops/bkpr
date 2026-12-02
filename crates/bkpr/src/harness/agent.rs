@@ -3,8 +3,8 @@ use super::Capture;
 use anyhow::{Context, Result, bail};
 use bkpr_client::channel_files::TransferClient;
 use bkpr_protocol::{
-    AgentBindingGuard, AgentRequest, AgentScope, HarnessKind, NativeConversation, Operation,
-    Payload,
+    AgentBindingGuard, AgentRequest, AgentScope, ConversationSource, HarnessKind,
+    NativeConversation, Operation, Payload,
     channels::{
         ChannelId, ChannelMentionSpan, ChannelPost, ChannelRequest, ChannelSettings,
         MAX_ALT_TEXT_BYTES, MAX_ATTACHMENTS, MAX_ID_BYTES, MAX_MEMBERS, MAX_MENTIONS,
@@ -13,6 +13,7 @@ use bkpr_protocol::{
     control::{self, ControlAction},
     roles::WorkspaceRole,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -856,20 +857,36 @@ fn is_channel_reply(value: &Value) -> bool {
 fn native_mcp_guard(
     kind: HarnessKind,
     message: &Value,
-    identity: &Value,
+    current_identity: impl FnOnce() -> Result<Value>,
 ) -> Result<Option<AgentBindingGuard>> {
-    if kind != HarnessKind::Opencode {
-        return Ok(None);
-    }
-    let context_id = message["params"]["_meta"]["ai.opencode/sessionID"]
-        .as_str()
-        .context("native OpenCode session metadata is required")?;
-    super::validate_text(context_id, 256, "native tool context")?;
-    let conversation: NativeConversation = serde_json::from_value(identity["conversation"].clone())
-        .context("native OpenCode selected-root binding is unavailable")?;
+    let meta = &message["params"]["_meta"];
+    let (conversation, context_id) = match kind {
+        HarnessKind::Omp => {
+            let conversation = NativeConversation::deserialize(&meta["bkpr/ompConversation"])
+                .context("missing or invalid Omp root binding")?;
+            if conversation.source != ConversationSource::OmpExtension
+                || conversation.generation == 0
+            {
+                bail!("invalid Omp root binding");
+            }
+            let context_id = conversation.id.clone();
+            (conversation, context_id)
+        }
+        HarnessKind::Opencode => {
+            let context_id = meta["ai.opencode/sessionID"]
+                .as_str()
+                .context("native OpenCode session metadata is required")?;
+            let identity = current_identity()?;
+            let conversation = NativeConversation::deserialize(&identity["conversation"])
+                .context("native OpenCode selected-root binding is unavailable")?;
+            (conversation, context_id.to_owned())
+        }
+        _ => return Ok(None),
+    };
+    super::validate_text(&context_id, 256, "native tool context")?;
     Ok(Some(AgentBindingGuard {
         conversation,
-        context_id: context_id.to_owned(),
+        context_id,
     }))
 }
 
@@ -988,13 +1005,10 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    let identity = request(json!({"method":"whoami"}))?;
-                    guard = native_mcp_guard(kind, &message, &identity)?;
-                    let identity = if guard.is_some() {
-                        mcp_request(json!({"method":"whoami"}), guard.as_ref(), &cancelled)?
-                    } else {
-                        identity
-                    };
+                    guard =
+                        native_mcp_guard(kind, &message, || request(json!({"method":"whoami"})))?;
+                    let identity =
+                        mcp_request(json!({"method":"whoami"}), guard.as_ref(), &cancelled)?;
                     origin = Some(output::Owner::from_identity(&identity)?);
                     if name == "read_result" {
                         return pages
@@ -1493,28 +1507,42 @@ mod tests {
             json!({"params":{"arguments":{"sessionID":"selected-root","context_id":"selected-root"}}}),
             json!({"params":{"_meta":{"ai.opencode/sessionID":""}}}),
         ] {
-            assert!(native_mcp_guard(HarnessKind::Opencode, &message, &identity).is_err());
+            assert!(
+                native_mcp_guard(HarnessKind::Opencode, &message, || Ok(identity.clone())).is_err()
+            );
         }
         let message = json!({"params":{"_meta":{"ai.opencode/sessionID":"native-child"},"arguments":{"context_id":"forged-root"}}});
-        let guard = native_mcp_guard(HarnessKind::Opencode, &message, &identity)
+        let guard = native_mcp_guard(HarnessKind::Opencode, &message, || Ok(identity))
             .unwrap()
             .unwrap();
         assert_eq!(guard.context_id, "native-child");
         assert_eq!(guard.conversation.id, "selected-root");
         assert_eq!(guard.conversation.generation, 7);
         assert!(
-            native_mcp_guard(
-                HarnessKind::Opencode,
-                &message,
-                &json!({"conversation":null})
-            )
+            native_mcp_guard(HarnessKind::Opencode, &message, || Ok(
+                json!({"conversation":null})
+            ))
             .is_err()
         );
         assert!(
-            native_mcp_guard(HarnessKind::Pi, &json!({}), &json!({}))
+            native_mcp_guard(HarnessKind::Pi, &json!({}), || unreachable!())
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn omp_tool_arguments_cannot_select_the_binding_or_upgrade_its_generation() {
+        let root = json!({"id":"root", "source":"omp_extension", "generation":2});
+        let mut call = json!({"params":{"arguments":{"_meta":{"bkpr/ompConversation":root}}}});
+        let guard = |call: &Value| native_mcp_guard(HarnessKind::Omp, call, || unreachable!());
+        assert!(guard(&call).is_err());
+        call["params"]["_meta"] = json!({"bkpr/ompConversation":{
+            "id":"root", "source":"omp_extension", "generation":1
+        }});
+        let fenced = guard(&call).unwrap().unwrap();
+        assert_eq!(fenced.conversation.generation, 1);
+        assert_eq!(fenced.context_id, "root");
     }
 
     #[test]

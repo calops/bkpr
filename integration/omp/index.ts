@@ -1,8 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { ImageProtocol, isImageProtocolForced, setTerminalImageProtocol } from '@oh-my-pi/pi-tui';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delayRetry } from 'node:timers/promises';
 import { formatInboxWake, optionalNativeCallbacks, parseInboxPointer, type InboxPointer, type Json } from '../shared/native.ts';
+import { registerBkprTools, type OmpBinding, type OmpToolAdapter, type OmpToolSelection } from './tools.ts';
 
 const MAX_FRAME = 1024 * 1024;
 const RECEIVER_RETRY_MS = [250, 500, 1000, 2000, 4000] as const;
@@ -10,7 +10,7 @@ const RECEIVER_RETRY_MS = [250, 500, 1000, 2000, 4000] as const;
 type Conversation = {
   session: string;
   lifetime: AbortController;
-  bound: boolean;
+  binding?: OmpBinding;
   retries: number;
   retrying: boolean;
   lastSeenGeneration: number;
@@ -27,12 +27,15 @@ function object(value: unknown): Json {
   return value as Json;
 }
 
-/** Native binding and step-boundary asides; shared tools live in MCP. */
+/** Native binding, step-boundary asides and Omp's adapter for the shared Bkpr MCP. */
 export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   const activation = await optionalNativeCallbacks('omp');
   if (!activation) return;
-  const { program, environment: launchEnvironment, request, fact } = activation.native;
-  if (!isImageProtocolForced()) setTerminalImageProtocol(ImageProtocol.Kitty);
+  const { native } = activation;
+  const { program, environment: launchEnvironment, request, fact, event: captureEvent } = native;
+  const lifetime = new AbortController();
+  let tools: OmpToolAdapter | undefined;
+  let initializingTools: Promise<void> | undefined;
   let conversation: Conversation | undefined;
   let warnedSessionId: string | undefined;
   let receiver: Receiver | undefined;
@@ -89,7 +92,7 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   };
 
   const startReceiver = (selection: Conversation, ctx: ExtensionContext): void => {
-    if (!selection.bound || !current(selection, ctx) || receiver) return;
+    if (!selection.binding || !current(selection, ctx) || receiver) return;
     let child: ChildProcess;
     try {
       child = spawn(program, ['capture', 'agent-subscribe', selection.session], { env: launchEnvironment, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -150,16 +153,21 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   };
 
   const bindActual = async (selection: Conversation, ctx: ExtensionContext): Promise<void> => {
-    if (selection.bound || !current(selection, ctx)) return;
+    if (selection.binding || !current(selection, ctx)) return;
     // A killed subscriber still owns the child slot until its pipes close.
     await receiver?.closed;
     if (!current(selection, ctx)) return;
     const { session, lifetime } = selection;
     try {
       if (!session || Buffer.byteLength(session) > 256 || /[\u0000-\u001f\u007f]/u.test(session)) throw new Error('invalid native conversation ID');
-      await fact('bind', 'omp_extension', session, lifetime.signal);
+      const reply = await captureEvent({ kind: 'bind', source: 'omp_extension', conversation_id: session }, lifetime.signal);
       if (!current(selection, ctx)) return;
-      selection.bound = true;
+      const bound = object(object(reply.binding).conversation);
+      if (reply.accepted !== true || bound.id !== session || bound.source !== 'omp_extension' ||
+          typeof bound.generation !== 'number' || !Number.isSafeInteger(bound.generation) || bound.generation < 1) {
+        throw new Error('invalid native conversation binding receipt');
+      }
+      selection.binding = { id: session, source: bound.source, generation: bound.generation };
       warnedSessionId = undefined;
       startReceiver(selection, ctx);
     } catch (error) {
@@ -169,46 +177,71 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
     }
   };
   let binding = Promise.resolve();
-  const bind = async (ctx: ExtensionContext): Promise<Conversation | undefined> => {
+  const bind = async (ctx: ExtensionContext): Promise<(Conversation & OmpToolSelection) | undefined> => {
     if (ctx.agent.kind !== 'main' || disposed) return;
     const session = ctx.sessionManager.getSessionId();
     if (conversation?.session !== session) {
       stop();
-      conversation = { session, lifetime: new AbortController(), bound: false, retrying: false, retries: 0, lastSeenGeneration: 0 };
+      conversation = { session, lifetime: new AbortController(), retrying: false, retries: 0, lastSeenGeneration: 0 };
     }
     const selection = conversation;
-    if (!selection.bound) {
+    if (!selection.binding) {
       binding = binding.then(() => bindActual(selection, ctx));
       await binding;
     }
-    return selection.bound && current(selection, ctx) ? selection : undefined;
+    return isBound(selection) && current(selection, ctx) ? selection : undefined;
   };
-  for (const event of ['session_start', 'session_switch', 'session_branch', 'turn_end'] as const) {
+  const isBound = (selection: Conversation | undefined): selection is Conversation & OmpToolSelection =>
+    selection?.binding !== undefined;
+  const ensureTools = (ctx: ExtensionContext): Promise<void> | undefined => {
+    if (ctx.agent.kind !== 'main' || disposed) return;
+    return initializingTools ??= registerBkprTools(pi, native,
+      bind, () => isBound(conversation) ? conversation : undefined, lifetime.signal,
+    ).then(adapter => { tools = adapter; }, error => {
+      if (!disposed) ctx.ui.notify(`Bkpr tools unavailable: ${String(error).slice(0, 512)}`, 'warning');
+    });
+  };
+  pi.on('session_start', async (_event, ctx) => {
+    await Promise.all([bind(ctx), ensureTools(ctx)]);
+  });
+  for (const event of ['session_switch', 'session_branch', 'turn_end'] as const) {
     pi.on(event, async (_event, ctx) => { await bind(ctx); });
   }
   pi.on('before_agent_start', async (event, ctx) => {
-    // Native prompt preparation, not terminal input or semantic OSC status.
-    // Unsupported/older hosts without this reason remain unknown.
-    if (ctx.agent.kind !== 'main' || disposed || event.reason !== 'prompt') return;
-    const selection = await bind(ctx);
-    if (!selection || !current(selection, ctx)) return;
-    // User input can rearm an exhausted subscriber, but automatic turns cannot.
-    if (!receiver && !selection.retrying && selection.retries === RECEIVER_RETRY_MS.length) {
-      selection.retries = 0;
-      startReceiver(selection, ctx);
+    if (ctx.agent.kind !== 'main' || disposed) return;
+    await ensureTools(ctx);
+    if (disposed) return;
+    if (event.reason === 'prompt') {
+      // Native prompt preparation, not terminal input or semantic OSC status.
+      const selection = await bind(ctx);
+      if (selection && current(selection, ctx)) {
+        // User input can rearm an exhausted subscriber, but automatic turns cannot.
+        if (!receiver && !selection.retrying && selection.retries === RECEIVER_RETRY_MS.length) {
+          selection.retries = 0;
+          startReceiver(selection, ctx);
+        }
+        if (!promptObserved) {
+          try {
+            await fact('prompt-submitted', 'omp_extension', selection.session, selection.lifetime.signal);
+            if (current(selection, ctx)) promptObserved = true;
+          } catch (error) {
+            if (current(selection, ctx)) ctx.ui.notify(`Bkpr prompt observation: ${String(error).slice(0, 512)}`, 'warning');
+          }
+        }
+      }
     }
-    if (promptObserved) return;
-    try {
-      await fact('prompt-submitted', 'omp_extension', selection.session, selection.lifetime.signal);
-      if (current(selection, ctx)) promptObserved = true;
-    } catch (error) {
-      if (current(selection, ctx)) ctx.ui.notify(`Bkpr prompt observation: ${String(error).slice(0, 512)}`, 'warning');
+    if (!disposed && tools?.instructions && Array.isArray(event.systemPrompt) && !event.systemPrompt.includes(tools.instructions)) {
+      return { systemPrompt: [...event.systemPrompt, tools.instructions] };
     }
   });
   pi.on('session_shutdown', async (_event, ctx) => {
     if (ctx.agent.kind !== 'main') return;
     disposed = true;
+    lifetime.abort();
     stop();
-    await Promise.all([binding, receiver?.closed]);
+    await Promise.all([binding, receiver?.closed, (async () => {
+      await initializingTools;
+      await tools?.close();
+    })()]);
   });
 }
