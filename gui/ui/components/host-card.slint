@@ -38,12 +38,12 @@ export component HostCard inherits Panel {
                     track := Rectangle {
                         width: parent.width; height: 24px; border-radius: 12px;
                         background: root.attachment-flags[index] ? Theme.accent : Theme.ink.with-alpha(0.18);
-                        animate background { duration: Theme.feedback; easing: Theme.response; }
+                        animate background { duration: Theme.feedback; easing: Theme.curve; }
                         Rectangle {
                             width: 18px; height: 18px; border-radius: 9px;
                             x: root.attachment-flags[index] ? track.width - self.width - 3px : 3px;
                             background: Theme.canvas;
-                            animate x { duration: Theme.feedback; easing: Theme.response; }
+                            animate x { duration: Theme.feedback; easing: Theme.curve; }
                         }
                     }
                 }

@@ -30,6 +30,7 @@ export component FormField inherits VerticalLayout {
         border-radius: Theme.tile-radius;
         border-width: 1px;
         border-color: root.editing ? Theme.accent : Theme.rule;
+        animate border-color { duration: Theme.feedback; easing: Theme.curve; }
 
         Rectangle {
             x: 10px; width: max(0px, parent.width - 20px);
@@ -87,6 +88,7 @@ export component GlassSurface inherits Rectangle {
     border-color: root.focus-rim-opacity > 0
         ? Theme.accent.with-alpha(root.focus-rim-opacity)
         : Theme.ink.with-alpha(0.20);
+    animate border-color { duration: Theme.feedback; easing: Theme.curve; }
     drop-shadow-color: black.with-alpha(Theme.dark ? 0.44 : 0.15);
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 9px;
@@ -104,10 +106,14 @@ export component CardDivider inherits HorizontalLayout {
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
-    in property <bool> selected: false;
     out property <bool> action-has-focus: root.enabled && keys.has-focus;
-    out property <bool> action-pressed: root.enabled && hit.pressed;
-    out property <bool> action-hovered: root.enabled && hit.has-hover;
+    out property <float> press-progress: root.enabled && hit.pressed ? 1 : 0;
+    out property <float> hover-progress: root.enabled && hit.has-hover ? 1 : 0;
+    animate hover-progress, press-progress { duration: Theme.feedback; easing: Theme.curve; }
+
+    public pure function interaction-color(rest: color, hover: color, press: color) -> color {
+        return press.mix(hover.mix(rest, root.hover-progress), root.press-progress);
+    }
     callback activated;
     callback focused;
 
@@ -116,8 +122,8 @@ export component ActionSurface inherits Rectangle {
     border-radius: Theme.tile-radius;
     border-width: 1px;
     border-color: root.action-has-focus ? Theme.accent : transparent;
-    background: root.selected ? transparent : root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : transparent;
-    animate background, border-color { duration: Theme.feedback; easing: Theme.response; }
+    background: root.interaction-color(transparent, Theme.hover, Theme.pressed);
+    animate border-color { duration: Theme.feedback; easing: Theme.curve; }
 
     accessible-role: button;
     accessible-enabled: root.enabled;
@@ -189,9 +195,8 @@ export component GlassIconButton inherits ActionSurface {
     background: transparent;
 
     GlassSurface {
-        tint: root.action-pressed ? Theme.pressed : root.action-hovered ? Theme.hover : Theme.canvas;
+        tint: root.interaction-color(Theme.canvas, Theme.hover, Theme.pressed);
         focus-rim-opacity: root.action-has-focus ? 1 : 0;
-        animate background, border-color { duration: Theme.feedback; easing: Theme.response; }
     }
 
     contents := HorizontalLayout {
