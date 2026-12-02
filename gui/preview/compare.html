@@ -15,7 +15,7 @@
 
     main {
       display: grid;
-      grid-template-columns: repeat(2, minmax(260px, 430px));
+      grid-template-columns: repeat(2, minmax(260px, 393px));
       justify-content: safe center;
       gap: 16px;
     }
@@ -26,7 +26,8 @@
     iframe {
       display: block;
       width: 100%;
-      height: clamp(400px, calc(100dvh - 61px), 840px);
+      height: auto;
+      aspect-ratio: 9 / 20;
       border: 0;
       background: light-dark(#fafafa, #131313);
     }

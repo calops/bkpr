@@ -21,11 +21,12 @@ export component AppWindow inherits Window {
 
     private property <bool> compact: root.height < 630px;
     private property <length> gutter: root.width < 345px ? 13px : root.width < 500px ? 18px : 24px;
-    private property <int> sessions-route: -5;
-    private property <int> workspace-entry: -6;
-    private property <int> attach-route: -7;
-    private property <int> host-route: -8;
-    private property <int> new-workspace-route: -9;
+    // Chat routes occupy one slot per channel directly below desk-route.
+    private property <int> sessions-route: root.desk-route - root.channel-names.length;
+    private property <int> workspace-entry: root.sessions-route - 1;
+    private property <int> attach-route: root.sessions-route - 2;
+    private property <int> host-route: root.sessions-route - 3;
+    private property <int> new-workspace-route: root.sessions-route - 4;
     private property <bool> naming-workspace: root.view == root.new-workspace-route;
     private property <float> naming-progress: root.naming-workspace ? 1 : 0;
     animate naming-progress { duration: Theme.navigation; easing: ease-out; }
@@ -60,9 +61,10 @@ export component AppWindow inherits Window {
     animate list-progress { duration: Theme.navigation; easing: ease-out; }
     // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
     private property <int> desk-route: -3;
-    private property <bool> chatting: root.view == root.desk-route || root.view == root.desk-route - 1;
-    private property <int> channel: root.selected-pane == root.desk-route - 1 ? 1 : 0;
-    private property <int> thread-index: 2 * root.selected-workspace + root.channel;
+    in property <[string]> channel-names;
+    private property <bool> chatting: root.view <= root.desk-route && root.view > root.sessions-route;
+    private property <int> channel: clamp(root.desk-route - root.selected-pane, 0, max(0, root.channel-names.length - 1));
+    private property <int> thread-index: root.channel-names.length * root.selected-workspace + root.channel;
     private property <bool> showing-pane: root.view >= 0;
     private property <bool> picking-agent: root.view == -2;
     private property <int> selected-workspace: 0;
@@ -149,7 +151,7 @@ export component AppWindow inherits Window {
     }
 
     function navigate(workspace: int, pane: int) {
-        let entering-chat = !root.chatting && (pane == root.desk-route || pane == root.desk-route - 1);
+        let entering-chat = !root.chatting && pane <= root.desk-route && pane > root.sessions-route;
         let cancelling-attach = root.attaching && pane == root.sessions-route;
         let returning-from-host = root.configuring && pane == root.attach-route;
         root.show-view(workspace, pane);
@@ -173,6 +175,7 @@ export component AppWindow inherits Window {
         focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape && !root.listing) {
+                if (root.chatting && chat.channels-open) { chat.channels-open = false; return accept; }
                 root.navigate(root.selected-workspace, root.configuring ? root.attach-route : root.view == -1 || root.attaching ? root.sessions-route : -1);
                 return accept;
             }
@@ -327,6 +330,7 @@ export component AppWindow inherits Window {
             active: root.chatting;
             workspace: root.workspaces[root.selected-workspace];
             channel: root.channel;
+            channel-names: root.channel-names;
             draft: root.drafts[root.thread-index];
             posted: root.posted-messages[root.thread-index];
             back => { root.navigate(root.selected-workspace, -1); }

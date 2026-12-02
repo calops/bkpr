@@ -14,9 +14,10 @@ component Post inherits VerticalLayout {
 component ChannelTab inherits ActionSurface {
     border-radius: self.height / 2;
     Text {
+        x: 0px; width: root.width;
         text: root.label;
         color: root.selected ? Theme.ink : Theme.muted;
-        font-size: 14px;
+        font-size: root.width < 58px ? 12px : 14px;
         font-weight: root.selected ? 700 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -26,6 +27,7 @@ component ChannelTab inherits ActionSurface {
 export component WorkspaceChat inherits Rectangle {
     in property <WorkspaceFixture> workspace;
     in property <int> channel;
+    in property <[string]> channel-names;
     in property <[string]> posted;
     in property <string> draft;
     in property <bool> active;
@@ -35,57 +37,87 @@ export component WorkspaceChat inherits Rectangle {
     callback post(string);
     public function focus-back() { back-button.focus-action(); }
 
-    private property <string> channel-name: root.channel == 0 ? "#desk" : "#team";
-    private property <[SamplePost]> history: root.channel == 0 ? root.workspace.desk : root.workspace.team;
+    private property <string> channel-name: root.channel-names[root.channel];
+    private property <[SamplePost]> history: root.channel == 0 ? root.workspace.desk : root.channel == 1 ? root.workspace.team : [];
+    in-out property <bool> channels-open;
+    private property <float> menu-progress: root.channels-open ? 1 : 0;
+    animate menu-progress { duration: Theme.navigation; easing: ease-out; }
+    changed active => { root.channels-open = false; if (root.active) { thread.content-y = 0px; } }
 
     background: Theme.card-face;
     clip: true;
     changed draft => { if (entry.text != root.draft) { entry.text = root.draft; } }
 
-    VerticalLayout {
-        HorizontalLayout {
-            height: back-button.y * 2 + back-button.height;
-            padding-left: back-button.x + back-button.width + 10px; padding-right: 16px;
-            VerticalLayout {
-                alignment: center; horizontal-stretch: 1;
-                Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
-                Text { text: "Workspace chat · local preview"; color: Theme.muted; font-size: 12px; }
+    thread := Flickable {
+        interactive: root.active && !root.channels-open;
+        content-width: self.width;
+        content-height: max(self.height + 60px, messages.y + messages.height);
+        title := VerticalLayout {
+            x: back-button.x + back-button.width + 10px; y: back-button.y;
+            width: parent.width - self.x - 14px; height: back-button.height; alignment: center;
+            opacity: 1 - rail.fold;
+            Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
+            Text { text: "Workspace chat · local preview"; color: Theme.muted; font-size: 12px; }
+        }
+        messages := VerticalLayout {
+            y: 120px; width: thread.width; height: self.preferred-height;
+            padding: 18px; padding-bottom: composer.height + 28px; spacing: 19px;
+            for item in root.history: Post { author: item.author; body: item.body; own: item.own; }
+            for text in root.posted: Post { author: "You"; body: text; own: true; }
+            if root.posted.length == 0 && root.history.length == 0: Text {
+                text: "No messages in " + root.channel-name + " yet."; color: Theme.muted;
             }
         }
+    }
+    if root.channels-open: TouchArea { clicked => { root.channels-open = false; } }
+    rail := Rectangle {
+        property <float> fold: clamp(-thread.content-y / 60px, 0, 1);
+        property <length> dock-x: back-button.x + back-button.width + 6px;
+        width: min(292px, root.width - self.dock-x - 8px); height: 44px;
+        x: (1 - self.fold) * (root.width - self.width) / 2 + self.fold * self.dock-x;
+        y: back-button.y + (1 - self.fold) * 60px;
+        border-radius: self.height / 2;
+        background: Theme.card-face;
+        Rectangle { border-radius: parent.border-radius; background: Theme.pill-tint; }
+        property <length> inner: self.width - 6px;
+        property <length> short-tab: self.inner * 0.235;
+        property <length> long-tab: self.inner * 0.38;
         Rectangle {
-            height: 50px;
-            rail := Rectangle {
-                x: (parent.width - self.width) / 2; y: 1px; width: 168px; height: 42px;
-                border-radius: self.height / 2;
-                background: Theme.pill-tint;
-                Rectangle {
-                    x: 3px + root.channel * self.width; y: 3px;
-                    width: (rail.width - 6px) / 2; height: rail.height - 6px;
-                    border-radius: self.height / 2;
-                    background: Theme.dark ? Theme.ink.mix(Theme.canvas, 0.32) : Theme.canvas;
-                    drop-shadow-offset-y: 1px; drop-shadow-blur: 3px;
-                    drop-shadow-color: black.with-alpha(Theme.dark ? 0.48 : 0.18);
-                    animate x { duration: Theme.navigation; easing: ease-out; }
-                }
-                HorizontalLayout {
-                    padding-left: 3px; padding-right: 3px;
-                    ChannelTab { label: "#desk"; selected: root.channel == 0; enabled: root.active; activated => { root.select-channel(0); } }
-                    ChannelTab { label: "#team"; selected: root.channel == 1; enabled: root.active; activated => { root.select-channel(1); } }
-                }
+            y: 3px; height: rail.height - 6px; border-radius: self.height / 2;
+            x: 3px + min(2, root.channel) * rail.short-tab + (root.channel > 2 ? rail.long-tab : 0px);
+            width: root.channel > 2 ? rail.inner - 2 * rail.short-tab - rail.long-tab : root.channel == 2 ? rail.long-tab : rail.short-tab;
+            background: Theme.dark ? Theme.ink.mix(Theme.canvas, 0.32) : Theme.canvas;
+            drop-shadow-offset-y: 1px; drop-shadow-blur: 3px;
+            drop-shadow-color: black.with-alpha(Theme.dark ? 0.48 : 0.18);
+            animate x, width { duration: Theme.navigation; easing: ease-out; }
+        }
+        HorizontalLayout {
+            padding: 3px;
+            for name[index] in root.channel-names: ChannelTab {
+                visible: index < 3; width: index > 2 ? 0px : index == 2 ? rail.long-tab : rail.short-tab;
+                label: name; selected: root.channel == index; enabled: root.active && index < 3;
+                activated => { root.channels-open = false; root.select-channel(index); }
+            }
+            ChannelTab {
+                label: "…"; accessible-label: "All channels"; enabled: root.active; selected: root.channel > 2;
+                activated => { root.channels-open = !root.channels-open; }
             }
         }
-        thread := Flickable {
-            vertical-stretch: 1; min-height: 0px;
-            interactive: root.active;
-            content-width: self.width;
-            content-height: max(self.height, messages.preferred-height);
-            property <length> extent: self.content-height - self.height;
-            changed extent => { self.content-y = -self.extent; }
-            messages := VerticalLayout {
-                y: 0px; width: thread.width; height: self.preferred-height;
-                padding: 18px; padding-bottom: composer.height + 28px; spacing: 19px;
-                for item in root.history: Post { author: item.author; body: item.body; own: item.own; }
-                for text in root.posted: Post { author: "You"; body: text; own: true; }
+    }
+    menu := Flickable {
+        x: rail.x + rail.width - self.width; y: rail.y + rail.height + 5px;
+        width: 144px; height: min(items.height, max(0px, composer.y - self.y - 6px)) * root.menu-progress;
+        opacity: root.menu-progress; visible: root.menu-progress > 0;
+        interactive: root.channels-open;
+        content-width: self.width; content-height: max(self.height, items.height);
+        items := VerticalLayout {
+            width: menu.width; height: self.preferred-height; padding: 4px; spacing: 6px;
+            for name[index] in root.channel-names: GlassSurface {
+                height: 42px; tint: root.channel == index ? Theme.hover : Theme.canvas;
+                ChannelTab {
+                    label: name; selected: root.channel == index; enabled: root.channels-open;
+                    activated => { root.channels-open = false; root.select-channel(index); }
+                }
             }
         }
     }
