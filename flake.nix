@@ -170,7 +170,7 @@
               pkgs.tesseract.tesseractBase
               pkgs.openssh
               pkgs.util-linux
-              (pkgs.python3.withPackages (ps: [ ps.python-xlib ]))
+              (pkgs.python3.withPackages (ps: [ ps.python-xlib ps.pillow ]))
             ];
             CARGO_BUILD_JOBS = "8";
           } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

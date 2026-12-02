@@ -29,6 +29,9 @@ image='system-images;android-35;default;x86_64'
 "$sdkmanager" 'emulator' "$image" </dev/null
 [[ -x "$ANDROID_HOME/emulator/emulator" && -s "$ANDROID_HOME/system-images/android-35/default/x86_64/system.img" ]]
 printf 'no\n' | "$avdmanager" create avd --name bkpr-ci --package "$image" --device pixel_6
+# adb emu reads this emulator's console token from HOME. Share only the
+# disposable home with the test drivers, never the CI account's home.
+export HOME="$ANDROID_USER_HOME"
 "$adb" -P "$ANDROID_ADB_SERVER_PORT" start-server
 [[ -z $("$adb" -P "$ANDROID_ADB_SERVER_PORT" devices | tail -n +2 | tr -d '[:space:]') ]]
 "$ANDROID_HOME/emulator/emulator" -avd bkpr-ci -port 5556 -accel on -gpu swiftshader_indirect \

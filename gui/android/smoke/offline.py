@@ -180,7 +180,7 @@ class Smoke:
         with self.image.open(io.BytesIO(self.last)) as image:
             return image.convert("RGB")
 
-    def ocr(self, image, *, origin=(0, 0), scale=1, digits=False):
+    def ocr(self, image, *, origin=(0, 0), scale=1, digits=False, psm=11):
         gray = image.convert("L")
         if sum(gray.histogram()[:128]) > gray.width * gray.height / 2:
             gray = self.chops.invert(gray)
@@ -189,7 +189,7 @@ class Smoke:
         data = io.BytesIO()
         gray.save(data, format="PNG")
         options = ("-c", "tessedit_char_whitelist=0123456789/") if digits else ()
-        tsv = self.run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11",
+        tsv = self.run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(psm),
                        *options, "tsv", data=data.getvalue())
         return Text(tsv, scale=scale, origin=origin)
 
@@ -200,6 +200,13 @@ class Smoke:
                 shot = self.screenshot()
                 if (shot.height > shot.width) == portrait:
                     text = self.ocr(shot, scale=2 if shot.width < 700 else 1)
+                    if frame is not None and not text.find(PANE):
+                        # The monospaced replay caption is a single line above a dense terminal,
+                        # not part of its document. Keep it separate from body segmentation.
+                        left, top = round(65 * self.density), round(24 * self.density)
+                        band = shot.crop((left, top, min(shot.width, round(360 * self.density)),
+                                          min(shot.height, round(84 * self.density))))
+                        text.lines.extend(self.ocr(band, origin=(left, top), psm=7).lines)
                     self.last_text = text.summary()
                     counter = None
                     if frame is not None and text.find(PANE):
