@@ -112,6 +112,13 @@ class Smoke:
         return self.adb("shell", *args, **kwargs)
 
     def verify_emulator(self):
+        address = os.environ.get("ANDROID_ADB_SERVER_ADDRESS", "")
+        server = os.environ.get("ADB_SERVER_SOCKET", "")
+        loopback = ("", "localhost", "127.0.0.1", "::1", "[::1]")
+        require(address in loopback and (not server or re.fullmatch(
+            r"(?:tcp:(?:(?:localhost|127\.0\.0\.1|\[::1\]):)?\d+|local(?:abstract|filesystem|reserved):.+)",
+            server,
+        )), "The emulator smoke requires a local ADB server")
         # `emulator-N` alone is not device identity. Require the local emulator
         # console and pin subsequent requests to this ADB transport instance.
         devices = self.run("adb", "devices", "-l").splitlines()
@@ -121,8 +128,7 @@ class Smoke:
                           if field.startswith("transport_id:")), "")
         require(transport.isdecimal(), "ADB did not expose a transport ID")
         avd = self.adb("emu", "avd", "name").splitlines()
-        require(len(avd) == 2 and avd[0] and avd[1] == "OK", "No local emulator console")
-        require(avd[0].strip(), "Local emulator console did not identify its AVD")
+        require(len(avd) == 2 and avd[0].strip() and avd[1] == "OK", "No local emulator console")
         self.adb_prefix = ("adb", "-t", transport)
         require(self.adb("get-serialno").strip() == self.serial, "ADB serial changed during selection")
         qemu = self.shell("getprop", "ro.kernel.qemu").strip()
@@ -163,7 +169,7 @@ class Smoke:
         return self.shell("settings", "--user", "current", action, "system", key, *args).strip()
 
     def focused(self):
-        output = self.shell("dumpsys", "window", "windows")
+        output = self.shell("dumpsys", "window", "displays")
         line = next((line for line in output.splitlines() if "mCurrentFocus=" in line), "")
         if "Window{" not in line:
             return None
@@ -174,14 +180,17 @@ class Smoke:
         with self.image.open(io.BytesIO(self.last)) as image:
             return image.convert("RGB")
 
-    def ocr(self, image, *, origin=(0, 0), scale=1):
-        gray = self.chops.invert(image.convert("L"))
+    def ocr(self, image, *, origin=(0, 0), scale=1, digits=False):
+        gray = image.convert("L")
+        if sum(gray.histogram()[:128]) > gray.width * gray.height / 2:
+            gray = self.chops.invert(gray)
         if scale > 1:
             gray = gray.resize((gray.width * scale, gray.height * scale), self.image.Resampling.BICUBIC)
         data = io.BytesIO()
         gray.save(data, format="PNG")
-        tsv = self.run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv",
-                       data=data.getvalue())
+        options = ("-c", "tessedit_char_whitelist=0123456789/") if digits else ()
+        tsv = self.run("tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11",
+                       *options, "tsv", data=data.getvalue())
         return Text(tsv, scale=scale, origin=origin)
 
     def wait_screen(self, label, *visible, absent=(), frame=None, portrait=True, foreground=True):
@@ -199,7 +208,7 @@ class Smoke:
                         y = max(0, shot.height - round(145 * self.density))
                         half = round(54 * self.density)
                         strip = shot.crop((x - half, y, x + half, shot.height))
-                        controls = self.ocr(strip, origin=(x - half, y), scale=2)
+                        controls = self.ocr(strip, origin=(x - half, y), scale=2, digits=True)
                         self.last_text += "\n[replay toolbar]\n" + controls.summary()
                         counter = controls.counter(frame)
                     if (all(text.find(phrase) for phrase in visible)
@@ -336,6 +345,11 @@ class Smoke:
         for name, args in (
             ("failure-window.txt", ("shell", "dumpsys", "window", "windows")),
             ("failure-activities.txt", ("shell", "dumpsys", "activity", "activities")),
+            ("failure-exit.txt", ("shell", "dumpsys", "activity", "exit-info", PACKAGE)),
+            ("failure-crash.txt", ("logcat", "-d", "-b", "crash")),
+            ("failure-native.txt", ("logcat", "-d", "-b", "all", "-s", "RustStdoutStderr:V",
+                                    "rust:V", "NativeActivity:V", "AndroidRuntime:E",
+                                    "DEBUG:E", "libc:F", "linker:E", "ActivityTaskManager:I")),
             ("failure-logcat.txt", ("logcat", "-d", "-b", "main", "-b", "system", "-b", "crash", "-t", "1000")),
         ):
             try:
