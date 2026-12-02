@@ -331,9 +331,20 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
     return {"pane_id": pane_id, "pane_process": {"pid": pid, "birth": identity["birth"]},
             "size": frame["size"], "pty_geometry": {"rows": rows, "cols": cols, "pixel_width": px, "pixel_height": py},
             "scene_revision": scene["revision"], "marker": marker, "views": views, "size_owner": scene["size_owner"],
+            "lease_generation": scene["lease_generation"],
+            "frame_sha256": hashlib.sha256(json.dumps(frame, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
             "clipboard_pending": scene["clipboard_pending"], "input_receipts": len(writer["receipts"]),
             "kitty": {"resource": {**image_key, "sha256": hashlib.sha256(pixels).hexdigest()},
                       "placement": placement}}
+
+
+def verify_history_observer(receipt, watch_state):
+    before = receipt["before_attach"]
+    after = receipt["after_history"] = watch_state(MARKER, 0, "before")
+    require(after is not None, "canonical terminal content disappeared during chat history")
+    # The pane inspection revision is not a view lease or a frame-content identity.
+    changed = [key for key in before if key != "scene_revision" and before[key] != after[key]]
+    require(not changed, f"chat history changed canonical pane fields: {changed}")
 
 
 def tracked_process(owned: OwnedProcesses, process: subprocess.Popen, label: str) -> dict:
@@ -695,7 +706,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             chat = android.capture("open-chat", "Workspace chat", time.monotonic() + COMMAND_TIMEOUT, row=True)
             desk = open_remote("android-channels", chat["control"], b"helper", "#desk")
             open_remote("android-desk-history", desk, b"helper", "No messages on this page")
-            require(watch_state(MARKER, 0, "before") == report["before_attach"], "reading history attached a pane")
+            verify_history_observer(report, watch_state)
             for step, expected in (("channels", "Workspace chat"), ("panes", TITLE)):
                 require(android.focused_activity() == ACTIVITY, "refusing Back outside the foreground fixture")
                 android.shell("back from channel reader", "input", "keyevent", "KEYCODE_BACK")
@@ -1003,6 +1014,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                                        ("chat-newer", "Newer", NEXT), ("chat-refresh", "Refresh", LATEST)):
                             request(label, b"helper", caption, bottom=label != "chat-latest")
                             window.click_label(process, window_id, marker, label, deadline, observe_only=True)
+                        verify_history_observer(watch_receipt, watch_state)
                         window.command("xdotool", "key", "Escape", deadline=deadline)
                         window.click_label(process, window_id, "Workspace chat", "back-to-channels", deadline, observe_only=True)
                         window.command("xdotool", "key", "Escape", deadline=deadline)
