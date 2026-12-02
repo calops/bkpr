@@ -166,6 +166,7 @@ export component AppWindow inherits Window {
         let cancelling-attach = root.attaching && pane == root.sessions-route;
         let returning-from-host = root.configuring && pane == root.attach-route;
         root.show-view(workspace, pane);
+        if (root.view == -1) { navigation-keys.focus(); }
         if (root.showing-pane) { back.focus-action(); }
         if (root.picking-agent) { picker.focus-first(); }
         if (entering-chat) { chat.focus-back(); }
@@ -177,6 +178,19 @@ export component AppWindow inherits Window {
         root.navigated(workspace, pane);
     }
 
+    function go-back() -> bool {
+        if (root.listing) { return false; }
+        if (root.chatting && chat.channels-open) {
+            chat.channels-open = false;
+            chat.focus-back();
+        } else {
+            let parent-route = root.configuring ? root.attach-route
+                : root.view == -1 || root.attaching ? root.sessions-route : -1;
+            root.navigate(root.selected-workspace, parent-route);
+        }
+        return true;
+    }
+
     function launch(workspace: int, harness: Harness) {
         let pane = root.create-sample(workspace, harness);
         if (pane >= 0) { root.navigate(workspace, pane); }
@@ -184,12 +198,17 @@ export component AppWindow inherits Window {
 
     navigation-keys := FocusScope {
         focus-on-tab-navigation: false;
+        // Slint supplies a press/release pair for committed Android Back.
+        // Act only on release so a held key cannot traverse multiple routes.
+        capture-key-pressed(event) => {
+            return event.text == Key.Back && !root.listing ? accept : reject;
+        }
+        capture-key-released(event) => {
+            if (event.text == Key.Back && root.go-back()) { return accept; }
+            return reject;
+        }
         key-pressed(event) => {
-            if (event.text == Key.Escape && !root.listing) {
-                if (root.chatting && chat.channels-open) { chat.channels-open = false; return accept; }
-                root.navigate(root.selected-workspace, root.configuring ? root.attach-route : root.view == -1 || root.attaching ? root.sessions-route : -1);
-                return accept;
-            }
+            if (event.text == Key.Escape && root.go-back()) { return accept; }
             if (root.view == -1 && (event.text == Key.PageDown || event.text == Key.PageUp)) {
                 let direction = event.text == Key.PageDown ? 1 : -1;
                 overview.scroll-by(direction * overview.height * 0.85);
@@ -304,7 +323,7 @@ export component AppWindow inherits Window {
         session-back := BackButton {
             page-offset: overview.x;
             visible: overview.visible; enabled: root.view == -1; label: "Back to sessions";
-            activated => { root.navigate(root.selected-workspace, root.sessions-route); }
+            activated => { root.go-back(); }
         }
         new-workspace-button := GlassIconButton {
             x: overview.x + overview.width - self.width - root.gutter;
@@ -331,7 +350,7 @@ export component AppWindow inherits Window {
             back := BackButton {
                 label: "Back to workspaces";
                 enabled: root.showing-pane;
-                activated => { root.navigate(root.selected-workspace, -1); }
+                activated => { root.go-back(); }
             }
             bar := GlassSurface {
                 x: (parent.width - self.width) / 2; y: parent.height - self.height - 14px;
@@ -364,7 +383,7 @@ export component AppWindow inherits Window {
             channel-names: root.channel-names;
             draft: root.drafts[root.thread-index];
             posted: root.posted-messages[root.thread-index];
-            back => { root.navigate(root.selected-workspace, -1); }
+            back => { root.go-back(); }
             select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
             edit-draft(text) => { root.edit-draft(root.selected-workspace, root.channel, text); }
             post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
@@ -396,7 +415,7 @@ export component AppWindow inherits Window {
         attach-back := BackButton {
             page-offset: attach-page.x;
             visible: attach-page.visible; enabled: root.attaching; label: "Back to sessions";
-            activated => { root.navigate(root.selected-workspace, root.sessions-route); }
+            activated => { root.go-back(); }
         }
 
         connect-button := GlassIconButton {
@@ -412,7 +431,7 @@ export component AppWindow inherits Window {
             width: min(parent.width, 574px); height: parent.height;
             x: (parent.width - self.width) / 2 + (1 - root.host-progress) * parent.width;
             visible: root.host-progress > 0; active: root.configuring;
-            cancel => { root.navigate(root.selected-workspace, root.attach-route); }
+            cancel => { root.go-back(); }
             save(address, user, port) => { return root.configure-host(address, user, port); }
             saved => { root.navigate(root.selected-workspace, root.attach-route); }
         }
@@ -422,7 +441,7 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2 + (1 - root.naming-progress) * parent.width;
             visible: root.naming-progress > 0; active: root.naming-workspace;
             session-name: root.session.name;
-            cancel => { root.navigate(root.selected-workspace, -1); }
+            cancel => { root.go-back(); }
             create(name) => {
                 let error = root.create-workspace(root.session-index, name);
                 if (error == "") {
@@ -438,7 +457,7 @@ export component AppWindow inherits Window {
             workspace-name: root.workspaces[root.selected-workspace].name;
             agents: root.available-agents;
             chosen(harness) => { root.launch(root.selected-workspace, harness); }
-            dismissed => { root.navigate(root.selected-workspace, -1); }
+            dismissed => { root.go-back(); }
         }
     }
 }

@@ -122,7 +122,8 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     back-button := BackButton {
-        label: "Back to workspaces"; enabled: root.active;
+        label: root.channels-open ? "Close channels" : "Back to workspaces";
+        enabled: root.active;
         activated => { root.back(); }
     }
     breadcrumb := GlassSurface {

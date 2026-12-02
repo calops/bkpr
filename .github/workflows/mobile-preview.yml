@@ -23,6 +23,10 @@ concurrency:
 
 jobs:
   debug-apk:
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -33,16 +37,16 @@ jobs:
           extra_nix_config: |
             max-jobs = 1
             cores = 8
-      - name: Build and verify offline ARM64 preview with the runner SDK
+      - name: Build and verify offline preview with the runner SDK
         run: |
           # Use an already installed r28+ NDK; never accept SDK licenses in CI.
           ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | awk -F/ '$NF+0 >= 28 { print; exit }')
           test -f "$ndk/source.properties"
           export ANDROID_NDK_HOME="$ndk"
-          nix develop .#mobile-android -c bash gui/android/build-apk.sh arm64-v8a
-          apk=target/gui-android/bkpr-mobile-preview-arm64-v8a-debug.apk
+          nix develop .#mobile-android -c bash gui/android/build-apk.sh "${{ matrix.abi }}"
+          apk=target/gui-android/bkpr-mobile-preview-${{ matrix.abi }}-debug.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          unzip -p "$apk" lib/arm64-v8a/libbkpr_mobile_android.so > "$RUNNER_TEMP/preview.so"
+          unzip -p "$apk" lib/${{ matrix.abi }}/libbkpr_mobile_android.so > "$RUNNER_TEMP/preview.so"
           readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
           grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
           "$tools/apksigner" verify --print-certs "$apk"
@@ -53,7 +57,27 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: offline-preview-arm64-debug
-          path: target/gui-android/bkpr-mobile-preview-arm64-v8a-debug.apk
+          name: offline-preview-${{ matrix.abi }}-debug
+          path: target/gui-android/bkpr-mobile-preview-${{ matrix.abi }}-debug.apk
           if-no-files-found: error
           retention-days: 3
+      - name: Exercise the offline UI in a private API 35 emulator
+        if: matrix.abi == 'x86_64'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends acl python3-pil tesseract-ocr-eng tesseract-ocr
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          bash gui/android/smoke/emulator.sh \
+            /usr/bin/python3 gui/android/smoke/offline.py --serial emulator-5556 \
+            --apk target/gui-android/bkpr-mobile-preview-x86_64-debug.apk \
+            --out target/smoke/android-offline
+      - name: Retain emulator evidence
+        if: always() && matrix.abi == 'x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-emulator-evidence
+          path: |
+            target/smoke/android-offline/
+            target/smoke/android-emulator/emulator.log
+          if-no-files-found: warn
+          retention-days: 7
