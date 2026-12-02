@@ -1,0 +1,198 @@
+"""Read and close the actual Slint lab window on an owned Linux Xvfb."""
+
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+from runtime import OwnedProcesses, digest, start_display
+
+CHANGING_ROWS = range(1, 3)
+ANCHOR_ROWS = range(4, 6)
+COLORS = {"before": (229, 37, 97), "after": (20, 198, 142), "anchor": (53, 104, 219)}
+GRAPHIC = {
+    "id": 7,
+    "placement_id": 1,
+    "source_side": 16,
+    "cells": (8, 4),
+    "anchors": {"before": (8, 8), "after": (24, 8)},
+    "rgb": (248, 219, 24),
+    "background": (22, 41, 73),
+}
+WINDOW_TIMEOUT = 10
+
+
+def delete_window(display_name: str, window: int, pid: int) -> None:
+    from contextlib import closing
+
+    from Xlib import X, Xatom, error
+    from Xlib.display import Display
+    from Xlib.protocol.event import ClientMessage
+
+    with closing(Display("unix" + display_name)) as display:
+        target = display.create_resource_object("window", window)
+        pid_atom = display.intern_atom("_NET_WM_PID", only_if_exists=True)
+        owner = target.get_full_property(pid_atom, Xatom.CARDINAL) if pid_atom else None
+        if (owner is None or owner.format != 32 or list(owner.value) != [pid]
+                or target.get_attributes().map_state != X.IsViewable):
+            raise RuntimeError("fixture window is no longer viewable and owned by the lab process")
+        wm_protocols = display.intern_atom("WM_PROTOCOLS", only_if_exists=True)
+        wm_delete = display.intern_atom("WM_DELETE_WINDOW", only_if_exists=True)
+        if not (wm_protocols and wm_delete and wm_delete in target.get_wm_protocols()):
+            raise RuntimeError("fixture window does not support WM_DELETE_WINDOW")
+        # With no WM in Xvfb, deliver the same ICCCM request directly to the owned window.
+        close = ClientMessage(window=target, client_type=wm_protocols, data=(32, [wm_delete, X.CurrentTime, 0, 0, 0]))
+        failed = error.CatchError()
+        target.send_event(close, event_mask=X.NoEventMask, onerror=failed)
+        display.sync()
+        if failure := failed.get_error():
+            raise RuntimeError(f"could not deliver WM_DELETE_WINDOW: {failure}")
+
+
+class NativeWindow:
+    def __init__(self, owned: OwnedProcesses, tools: dict[str, Path], env: dict[str, str],
+                 output: Path, grid: dict[str, int]):
+        self.tools = tools
+        self.display = start_display(owned, tools)
+        env.update(DISPLAY=self.display, SLINT_BACKEND="winit-software", WINIT_X11_SCALE_FACTOR="1")
+        self.env = env
+        self.output = output
+        self.candidate = owned.evidence / "window-candidate.png"
+        self.grid = grid
+
+    def command(self, tool: str, *args, deadline: float, check: bool = True) -> subprocess.CompletedProcess:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError(f"X11 window probe deadline before running {tool}")
+        result = subprocess.run([self.tools[tool], *map(str, args)], cwd=self.env["HOME"],
+                                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(f"{tool} exited {result.returncode}: {result.stderr.decode(errors='replace').strip()}")
+        return result
+
+    def await_window(self, client: subprocess.Popen, predicate, label: str, deadline: float):
+        deadline = min(deadline, time.monotonic() + WINDOW_TIMEOUT)
+        while time.monotonic() < deadline:
+            if (code := client.poll()) is not None:
+                raise RuntimeError(f"foreground client exited {code} before {label}")
+            if result := predicate(deadline):
+                return result
+            time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+        raise TimeoutError(f"no {label} on the fixture display within the window deadline")
+
+    def find(self, client: subprocess.Popen, deadline: float) -> int:
+        def viewable(limit):
+            result = self.command("xdotool", "search", "--onlyvisible", "--pid", client.pid,
+                                  deadline=limit, check=False)
+            if result.returncode == 1:
+                return None
+            ids = result.stdout.split()
+            if result.returncode or len(ids) != 1:
+                raise RuntimeError(f"expected one viewable Slint window for pid {client.pid}: {result}")
+            return int(ids[0])
+
+        return self.await_window(client, viewable, "viewable Slint window", deadline)
+
+    def geometry(self, window: int, deadline: float) -> dict:
+        info = self.command("xwininfo", "-id", window, deadline=deadline).stdout.decode(errors="replace")
+        if "Map State: IsViewable" not in info:
+            raise RuntimeError("the Slint window is not mapped on the fixture display")
+        fields = ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height", "Depth")
+        matches = [re.search(rf"^\s*{field}:\s*(-?\d+)\s*$", info, re.MULTILINE) for field in fields]
+        if not all(matches):
+            raise RuntimeError(f"xwininfo did not report complete fixture window geometry: {info}")
+        left, top, width, height, depth = (int(match[1]) for match in matches)
+        return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
+
+    def capture(self, client: subprocess.Popen, window: int, stage: str, deadline: float) -> dict:
+        self.candidate.unlink(missing_ok=True)
+
+        def sample(limit):
+            geometry = self.geometry(window, limit)
+            width, height = geometry["size"]
+            self.command("magick", "import", "-silent", "-window", window, "-depth", 8,
+                         f"PNG24:{self.candidate}", deadline=limit)
+            sampled_at = time.monotonic_ns()
+            with self.candidate.open("rb") as image:
+                header = image.read(24)
+            if (len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                    or struct.unpack(">II", header[16:]) != (width, height)):
+                raise RuntimeError("native screenshot dimensions did not match xwininfo")
+            pixels = self.command("magick", self.candidate, "-depth", 8, "rgb:-", deadline=limit).stdout
+            if len(pixels) != width * height * 3:
+                raise RuntimeError("native screenshot did not decode to its reported RGB dimensions")
+            cw = width / self.grid["cols"]
+            ch = cw * self.grid["cell_height"] / self.grid["cell_width"]
+            # Stay right of the text and off potentially rounded fractional cell edges.
+            columns = range(44, 72)
+            spans = [(math.ceil(cw * (col + 0.25)), math.floor(cw * (col + 0.75))) for col in columns]
+            stride = width * 3
+            left, right = spans[0][0], spans[-1][1]
+            crops = []
+            for rows, color in ((CHANGING_ROWS, COLORS[stage]), (ANCHOR_ROWS, COLORS["anchor"])):
+                colors = [bytes(color) * (end - start) for start, end in spans]
+                for row in rows:
+                    top, bottom = math.ceil(ch * (row + 0.25)), math.floor(ch * (row + 0.75))
+                    if not (0 <= left < right <= width and 0 <= top < bottom <= height
+                            and all(start < end for start, end in spans)):
+                        raise RuntimeError("expected terminal band falls outside the native lab window")
+                    if not all(pixels[y * stride + start * 3:y * stride + end * 3] == expected
+                               for y in range(top, bottom) for (start, end), expected in zip(spans, colors)):
+                        return None
+                    crops.append({"window_crop": [left, top, right - left, bottom - top], "native_row": row,
+                                  "tested_columns": [columns.start, columns.stop], "rgb": color,
+                                  "exact_pixels": (bottom - top) * sum(end - start for start, end in spans)})
+            graphics = []
+            cell_cols, cell_rows = GRAPHIC["cells"]
+            for position, (col, row) in GRAPHIC["anchors"].items():
+                # Check every pixel inside the known placement, excluding its rasterized edge.
+                x0, x1 = math.ceil(col * cw) + 1, math.floor((col + cell_cols) * cw) - 1
+                y0, y1 = math.ceil(row * ch) + 1, math.floor((row + cell_rows) * ch) - 1
+                if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+                    raise RuntimeError("expected Kitty graphic falls outside the native lab window")
+                placed = position == stage
+                rgb = GRAPHIC["rgb"] if placed else GRAPHIC["background"]
+                expected = bytes(rgb) * (x1 - x0)
+                if not all(pixels[y * stride + x0 * 3:y * stride + x1 * 3] == expected for y in range(y0, y1)):
+                    return None
+                graphics.append({"anchor_cell": [col, row], "content": "image" if placed else "cell background",
+                                 "window_crop": [x0, y0, x1 - x0, y1 - y0], "rgb": rgb,
+                                 "exact_pixels": (x1 - x0) * (y1 - y0)})
+            path = self.output / f"window-{stage}.png"
+            shutil.copyfile(self.candidate, path)
+            return {"window_id": window, **geometry, "png": path.name, "sha256": digest(path),
+                    "sampled_monotonic_ns": sampled_at, "crops": crops, "graphics": graphics}
+
+        try:
+            return self.await_window(client, sample, f"{stage} native truecolor bands and Kitty graphic", deadline)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            if self.candidate.is_file():
+                shutil.copyfile(self.candidate, self.output / f"last-window-{stage}.png")
+            raise
+
+    def close(self, window: int, pid: int) -> None:
+        # python-xlib reads Xauthority from its environment; give it the same private HOME as the client.
+        bootstrap = """
+import os
+import sys
+
+sys.path[:0] = sys.argv[1].split(os.pathsep)
+from watch import delete_window
+
+delete_window(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+"""
+        modules = os.pathsep.join(path for path in sys.path if os.path.isabs(path))
+        self.command("python", "-BIS", "-c", bootstrap, modules, self.display, window, pid,
+                     deadline=time.monotonic() + WINDOW_TIMEOUT)
+
+    def require_closed(self, window: int) -> None:
+        result = self.command("xwininfo", "-id", window, deadline=time.monotonic() + WINDOW_TIMEOUT, check=False)
+        if not result.returncode or not any(marker in result.stderr for marker in (b"No such window", b"Bad Drawable", b"Bad Window")):
+            raise RuntimeError(f"fixture window was not proved destroyed after WM_DELETE_WINDOW: {result}")

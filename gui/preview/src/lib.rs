@@ -5,6 +5,8 @@ use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 mod recording;
+#[cfg(feature = "foreground")]
+pub use recording::Scene as PaneProjection;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(js_namespace = ["window", "bkprPreviewBridge"])]

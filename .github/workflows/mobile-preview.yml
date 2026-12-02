@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/mobile-preview.yml'
+      - 'gui/Cargo.*'
       - 'gui/android/**'
       - 'gui/preview/**'
       - 'gui/ui/**'
@@ -41,6 +42,9 @@ jobs:
           nix develop .#mobile-android -c bash gui/android/build-apk.sh arm64-v8a
           apk=target/gui-android/bkpr-mobile-preview-arm64-v8a-debug.apk
           tools="$ANDROID_HOME/build-tools/35.0.0"
+          unzip -p "$apk" lib/arm64-v8a/libbkpr_mobile_android.so > "$RUNNER_TEMP/preview.so"
+          readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
+          grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
           "$tools/apksigner" verify --print-certs "$apk"
           "$tools/aapt2" dump permissions "$apk" > "$RUNNER_TEMP/preview-permissions"
           if grep -q '^uses-permission' "$RUNNER_TEMP/preview-permissions"; then

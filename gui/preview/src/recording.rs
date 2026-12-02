@@ -1,5 +1,8 @@
 use super::Recording;
-use bkpr_protocol::{Cell, Frame, scene_wire};
+use bkpr_protocol::{
+    Cell, Frame,
+    scene_wire::{self, DecodedScene},
+};
 use web_time::Instant;
 
 #[path = "recording_scene.rs"]
@@ -31,28 +34,89 @@ struct Reduced {
 }
 
 impl Reduced {
-    fn apply(&mut self, bytes: &[u8], index: i32, standalone: bool) -> (bool, bool) {
+    fn apply_recorded(&mut self, bytes: &[u8], index: i32, standalone: bool) -> (bool, bool) {
         let update = scene_wire::decode(bytes).expect("valid bundled scene");
         assert_eq!(update.revision, index as u64 + 1, "bundled scene revision");
-        let replaces_grid = update.base_revision.is_none();
-        assert!(!standalone || replaces_grid, "standalone bundled scene");
-        self.old_rows.clear();
-        let previous = self.frame.as_mut().map(|frame| {
-            if !replaces_grid {
-                // The decoder allocated each replacement while the previous rows were still
-                // alive; unchanged rows keep their cell allocations through DecodedScene::apply.
-                self.old_rows
-                    .extend(frame.rows.iter().map(|row| row.cells.as_ptr()));
+        assert!(
+            !standalone || update.base_revision.is_none(),
+            "standalone bundled scene"
+        );
+        self.apply(update, |_| Ok(()))
+            .expect("bundled scene baseline")
+    }
+
+    fn check_base(&self, update: &DecodedScene) -> Result<(), String> {
+        if let Some(base) = update.base_revision {
+            if self.revision != base {
+                return Err("scene baseline revision mismatch".into());
             }
-            (frame.size, std::mem::take(&mut frame.placements))
+            let frame = self.frame.as_ref().ok_or("scene missing baseline")?;
+            if frame.size != update.size() {
+                return Err("scene baseline geometry mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        update: DecodedScene,
+        preflight: impl FnOnce(&DecodedScene) -> Result<(), String>,
+    ) -> Result<(bool, bool), String> {
+        self.check_base(&update)?;
+        preflight(&update)?;
+        let replaces_grid = update.base_revision.is_none();
+        let replaces_draws = self.frame.as_ref().is_none_or(|frame| {
+            frame.size != update.size() || frame.placements != update.placements()
         });
+        self.old_rows.clear();
+        if !replaces_grid && let Some(frame) = &self.frame {
+            // Replacement cells were allocated while the old rows were still alive.
+            self.old_rows
+                .extend(frame.rows.iter().map(|row| row.cells.as_ptr()));
+        }
         update
             .apply(&mut self.revision, &mut self.frame)
-            .expect("bundled scene baseline");
-        let frame = self.frame.as_ref().unwrap();
-        let replaces_draws = previous
-            .is_none_or(|(size, placements)| size != frame.size || placements != frame.placements);
-        (replaces_grid, replaces_draws)
+            .map_err(|error| error.to_string())?;
+        Ok((replaces_grid, replaces_draws))
+    }
+}
+
+/// Projects the ordered canonical scenes of a single live pane into the shared terminal view.
+#[cfg(any(feature = "foreground", test))]
+#[derive(Default)]
+pub struct Scene {
+    reduced: Reduced,
+    presenter: Presenter,
+}
+
+#[cfg(any(feature = "foreground", test))]
+impl Scene {
+    /// Apply a background-decoded scene on the Slint event thread.
+    ///
+    /// Start with a snapshot; a delta requires the retained revision and geometry. Reuse this
+    /// projection with the same pane and view only. Supply all active image generations unless
+    /// already resident. A rejected update leaves the last accepted scene and view unchanged.
+    #[cfg(feature = "foreground")]
+    pub fn project(&mut self, view: Recording<'_>, update: DecodedScene) -> Result<(), String> {
+        let rebind = self.reduced.frame.is_none();
+        self.update(update)?;
+        let frame = self.reduced.frame.as_ref().expect("installed scene");
+        self.presenter.publish(&view, frame, rebind);
+        Ok(())
+    }
+
+    fn update(&mut self, update: DecodedScene) -> Result<(), String> {
+        let presenter = &self.presenter;
+        let (replaces_grid, replaces_draws) = self
+            .reduced
+            .apply(update, |update| presenter.validate_images(update))?;
+        let frame = self.reduced.frame.as_mut().expect("installed scene");
+        let old_rows = (!replaces_grid).then_some(self.reduced.old_rows.as_slice());
+        self.presenter
+            .update_models(frame, old_rows, replaces_draws);
+        frame.images.clear();
+        Ok(())
     }
 }
 
@@ -133,7 +197,7 @@ impl Replay {
         if reference {
             let start = Instant::now();
             let mut reference = Reduced::default();
-            reference.apply(snapshot, index, true);
+            reference.apply_recorded(snapshot, index, true);
             let frame = reference.frame.as_ref().unwrap();
             stats.decode_ms = elapsed_ms(start);
 
@@ -149,7 +213,8 @@ impl Replay {
             } else {
                 snapshot
             };
-            let (replaces_grid, replaces_draws) = self.reduced.apply(bytes, index, !stepping);
+            let (replaces_grid, replaces_draws) =
+                self.reduced.apply_recorded(bytes, index, !stepping);
             let frame = self.reduced.frame.as_mut().unwrap();
             if replaces_draws && stepping && self.presenter.missing_images(frame) {
                 // Seeking or bounded eviction can drop generations the recorded delta omitted.

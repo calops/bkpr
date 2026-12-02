@@ -314,8 +314,10 @@ fits two complete 9:20 phone views inside the browser, showing the same selectio
 in PaperColor Light and Dark. Both reload when you edit the Slint components in `gui/ui`.
 The [motion check](gui/preview/verify/replay.mjs) compares the rendered grid at
 three widths against independently captured full frames. The [Android host](gui/android/)
-packages this same offline UI. See the [delivery plan](gui/implementation-plan.md)
-for the boundary between the replay, foreground SSH, and eventual live phone input.
+packages this same offline UI. The Linux [foreground pane lab](gui/foreground/)
+can instead follow a real pane in a native Slint window over pinned SSH. It cannot
+type, resize the pane, or service clipboard requests. See the [delivery plan](gui/implementation-plan.md)
+for the remaining Android, chat and notification work.
 
 ## More
 

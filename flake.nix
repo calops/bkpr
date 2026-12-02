@@ -143,7 +143,7 @@
               pkgs.xdotool
             ];
           };
-          mobile = pkgs.mkShell {
+          mobile = pkgs.mkShell ({
             name = "bkpr-mobile-design";
             BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
             BKPR_GUI_TERMINAL_FONTS = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts/truetype/NerdFonts/JetBrainsMono";
@@ -160,9 +160,21 @@
                 unset NO_COLOR
                 exec trunk serve "$@"
               '')
-            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.fontconfig;
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.fontconfig
+              pkgs.libxkbcommon
+              pkgs.libx11
+              pkgs.xorg-server
+              pkgs.xwininfo
+              pkgs.xdotool
+              pkgs.openssh
+              pkgs.util-linux
+              (pkgs.python3.withPackages (ps: [ ps.python-xlib ]))
+            ];
             CARGO_BUILD_JOBS = "8";
-          };
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr ]}";
+          });
           harnesses = pkgs.mkShell {
             name = "bkpr-harnesses";
             inputsFrom = [ self.devShells.${system}.default ];

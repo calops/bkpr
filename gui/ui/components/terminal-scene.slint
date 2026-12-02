@@ -49,11 +49,6 @@ export component TerminalScene inherits Rectangle {
     in property <length> top-inset;
     background: Recording.paper;
     clip: true;
-    Text {
-        x: 70px; y: 14px; height: 44px;
-        text: "Recorded pane · offline"; color: Recording.caret;
-        font-family: TerminalFont.family; font-size: 13px; vertical-alignment: center;
-    }
     grid := Rectangle {
         y: root.top-inset; width: root.width; height: Recording.rows * self.ch;
         clip: true;
