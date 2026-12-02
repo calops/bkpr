@@ -439,6 +439,9 @@ LogLevel DEBUG1
     command = [tools["unshare"], "--map-current-user", "--mount", "--propagation", "private", "--keep-caps",
                tools["python"], "-IS", "-c", ENTER_NAMESPACE, os.readlink("/proc/self/ns/mnt"), passwd,
                nss, empty, user, shell, tools["setpriv"], tools["sshd"], "-i", "-e", "-f", sshd_config]
+    # Check the same account mapping, mounts and server config before connecting
+    # a device. Preserve the setup error rather than racing a dead sshd's PID.
+    owned.command([*command, "-t"], timeout=COMMAND_TIMEOUT, cwd=root, stdin=subprocess.DEVNULL)
     return user, audit, list(map(str, command))
 
 
