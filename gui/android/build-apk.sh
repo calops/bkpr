@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-arm64-v8a}" in
+    arm64-v8a|x86_64) abi=${1:-arm64-v8a} ;;
+    *) printf 'Usage: bash %s [arm64-v8a|x86_64]\n' "$0" >&2; exit 2 ;;
+esac
+
+host_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+cd -- "$host_dir"
+export CARGO_TARGET_DIR="$host_dir/../../target/gui-android"
+
+export ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+: "${ANDROID_HOME:?Set ANDROID_HOME to an existing Android SDK; see gui/android/README.md}"
+export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-"$ANDROID_HOME/ndk/28.2.13676358"}}
+# Skia needs ANDROID_NDK for a source build; cargo-ndk uses ANDROID_NDK_HOME.
+export ANDROID_NDK="$ANDROID_NDK_HOME"
+export ANDROID_BUILD_TOOLS_VERSION=35.0.0
+# cargo-ndk sets ANDROID_PLATFORM to the native API floor, not the Java compile SDK.
+export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+export ANDROID_D8_JAR="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/lib/d8.jar"
+build_tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+for path in "$ANDROID_JAR" "$ANDROID_D8_JAR" "$ANDROID_NDK_HOME/source.properties" \
+    "$build_tools/aapt2" "$build_tools/zipalign" "$build_tools/apksigner"; do
+    if [[ ! -f "$path" ]]; then
+        printf 'Missing Android SDK or NDK file: %s\n' "$path" >&2
+        exit 1
+    fi
+done
+
+cargo ndk --target "$abi" --platform 26 build --locked --lib --jobs 8
+case "$abi" in
+    arm64-v8a) triple=aarch64-linux-android ;;
+    x86_64) triple=x86_64-linux-android ;;
+esac
+
+umask 077
+stage=$(mktemp -d "$CARGO_TARGET_DIR/apk.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/assets/licenses"
+cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
+    ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
+    "$stage/assets/licenses/"
+"$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
+    -A "$stage/assets" -o "$stage/unaligned.apk"
+library="lib/$abi/libbkpr_mobile_android.so"
+mkdir -p "$stage/$(dirname "$library")"
+ln -s "$CARGO_TARGET_DIR/$triple/debug/libbkpr_mobile_android.so" "$stage/$library"
+(cd "$stage" && zip -q -0 unaligned.apk "$library")
+"$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/preview.apk"
+
+keystore="$CARGO_TARGET_DIR/debug.keystore"
+if [[ ! -f "$keystore" ]]; then
+    keytool -genkeypair -keystore "$keystore" -storetype PKCS12 \
+        -storepass android -keypass android -alias androiddebugkey \
+        -dname 'CN=Bkpr Android Preview Debug' -keyalg RSA -keysize 2048 -validity 10000
+fi
+"$build_tools/apksigner" sign --ks "$keystore" --ks-key-alias androiddebugkey \
+    --ks-pass pass:android --v4-signing-enabled false "$stage/preview.apk"
+"$build_tools/apksigner" verify "$stage/preview.apk"
+"$build_tools/zipalign" -c -P 16 4 "$stage/preview.apk"
+apk="$CARGO_TARGET_DIR/bkpr-mobile-preview-$abi-debug.apk"
+mv -f -- "$stage/preview.apk" "$apk"
+printf 'Debug APK: %s\n' "$apk"

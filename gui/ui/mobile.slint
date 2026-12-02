@@ -1,17 +1,25 @@
 import { Theme } from "components/theme.slint";
-import { BackButton, GlassIconButton, HostLabel, SceneScroll } from "components/controls.slint";
+import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
 import { TerminalScene } from "components/terminal-scene.slint";
-export { Recording, GridGlyph, GridImage } from "components/terminal-scene.slint";
+export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
 import { HostCard } from "components/host-card.slint";
 import { NewWorkspacePage } from "components/new-workspace.slint";
 
 export component AppWindow inherits Window {
-    callback prepare-recording();
+    callback show-recording(int);
+    callback replay-selected(int);
+    in property <int> replay-last;
+    in property <int> replay-index;
+    out property <length> grid-inset: back.y + back.height + 8px;
+    function select-frame(index: int) {
+        root.show-recording(index);
+        root.replay-selected(index);
+    }
     title: "Bkpr · Mobile Design Preview";
     preferred-width: 430px;
     preferred-height: 840px;
@@ -311,13 +319,31 @@ export component AppWindow inherits Window {
             width: parent.width;
             height: parent.height;
             visible: root.selected-pane > root.desk-route && (root.showing-pane || root.navigation-progress > 0);
-            top-inset: back.y + back.height + 8px;
-            changed visible => { if (self.visible) { root.prepare-recording(); } }
+            top-inset: root.grid-inset;
+            changed visible => { if (self.visible) { root.show-recording(root.replay-index); } }
 
             back := BackButton {
                 label: "Back to workspaces";
                 enabled: root.showing-pane;
                 activated => { root.navigate(root.selected-workspace, -1); }
+            }
+            bar := GlassSurface {
+                x: (parent.width - self.width) / 2; y: parent.height - self.height - 14px;
+                height: 44px; width: min(226px, parent.width - 28px);
+                HorizontalLayout {
+                    for direction in [-1, 0, 1]: ActionSurface {
+                        label: direction < 0 ? "Previous frame" : direction > 0 ? "Next frame" : "Restart recording";
+                        border-radius: self.height / 2;
+                        enabled: root.showing-pane && (direction > 0 ? root.replay-index < root.replay-last : root.replay-index > 0);
+                        activated => { root.select-frame(direction == 0 ? 0 : root.replay-index + direction); }
+                        Text {
+                            text: direction < 0 ? "‹" : direction > 0 ? "›" : (root.replay-index + 1) + " / " + (root.replay-last + 1);
+                            color: parent.enabled ? Theme.ink : Theme.muted;
+                            font-size: direction == 0 ? 13px : 24px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                }
             }
         }
 
