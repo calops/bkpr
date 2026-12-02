@@ -6,7 +6,6 @@ import base64
 from contextlib import contextmanager
 import io
 from itertools import groupby
-import json
 from pathlib import Path
 import re
 import shlex
@@ -97,10 +96,6 @@ class AndroidLab:
         packages = self.shell("check package presence", "pm", "list", "packages", "-u", "--user", 0, PACKAGE)
         return f"package:{PACKAGE}" in packages.splitlines()
 
-    def stage_file(self, name: str, data: bytes) -> None:
-        script = f'umask 077; mkdir -p files && cat > files/{name} && test "$(stat -c %a files/{name})" = 600'
-        self.shell("stage private app file", "run-as", PACKAGE, "sh", "-c", shlex.quote(script), data=data)
-
     def device_key(self) -> bytes | None:
         script = """
             test ! -e files/identity && test ! -L files/identity && test ! -L files/device.pub || exit 1
@@ -125,7 +120,7 @@ class AndroidLab:
         return b" ".join(fields)
 
     @contextmanager
-    def staged(self, apk: Path, config: dict, initial_pin: bytes):
+    def installed_fixture(self, apk: Path):
         self.verify_emulator()
         self.check_apk(apk)
         if self.installed():
@@ -135,8 +130,6 @@ class AndroidLab:
             report = self.command("install foreground APK", *self.adb, "install", apk, timeout=60)
             if b"Success" not in report.splitlines() or not self.installed():
                 raise RuntimeError("Foreground package was not installed")
-            self.stage_file("config.json", json.dumps(config).encode())
-            self.stage_file("host.pub", initial_pin)
             yield
         except BaseException as error:
             failure = error
@@ -200,19 +193,19 @@ class AndroidLab:
         path.write_bytes(png)
         return {"png": path.name, "sha256": digest(path)}
 
-    def words(self, screen: Image) -> list:
+    def words(self, screen: Image, *, form=False) -> list:
         crop = screen.convert("L")
         if sum(crop.histogram()[:128]) > crop.width * crop.height // 2:
             crop = self.image_ops.invert(crop)
         image = io.BytesIO()
         crop.save(image, format="PNG")
         return ocr_rows(self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
-                                     "--psm", "11", "tsv", data=image.getvalue()))
+                                     "--psm", "6" if form else "11", "tsv", data=image.getvalue()))
 
-    def button(self, screen: Image, label: str, *, row: bool) -> dict | None:
+    def button(self, screen: Image, label: str, *, row: bool, beside=None) -> dict | None:
         left, top = (0, 0) if row else (screen.width // 2, screen.height * 3 // 4)
-        words = self.words(screen.crop((left, top, screen.width, screen.height)))
-        return label_control(words, label, left, top)
+        words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
+        return label_control(words, label, left, top, beside=beside)
 
     def message_visible(self, screen: Image, message: str) -> bool:
         center = screen.crop((0, screen.height // 4, screen.width, screen.height * 3 // 4))
@@ -237,7 +230,7 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None, row: bool = False) -> dict:
+                *, message: str | None = None, row: bool = False, beside=None) -> dict:
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -245,7 +238,7 @@ class AndroidLab:
                     raise RuntimeError("Expected the fixture emulator in portrait orientation")
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
-                if scene is not None and (stage or offline) and (control := self.button(screen, button, row=row)):
+                if scene is not None and (stage or offline) and (control := self.button(screen, button, row=row, beside=beside)):
                     if message and not self.message_visible(screen, message):
                         continue
                     return {**self.save(label, png), "size": list(screen.size), "control": control,
@@ -253,3 +246,30 @@ class AndroidLab:
             time.sleep(max(0, min(0.1, deadline - time.monotonic())))
         detail = message or stage or "no live scene"
         raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")
+
+    def edit_host(self, config: dict, pin: str, *, replace: bool):
+        prefix = "android-replace" if replace else "android-create"
+        def find(label, text, **kwargs):
+            return self.capture(prefix + "-" + label, text, time.monotonic() + 30, row=True, **kwargs)["control"]
+        def key(*args):
+            if self.focused_activity() != ACTIVITY:
+                raise RuntimeError("Host editor lost focus")
+            self.shell("enter fixture field", "input", *args)
+        self.tap(find("open", "Edit host" if replace else "Set up host"))
+        address = find("form", "IP address and port")
+        # Form labels are above their fields; convert the 28 logical pixel offset using Android's effective density.
+        density = re.findall(r"(?:Physical|Override) density: (\d+)", self.shell("read density", "wm", "density"))
+        if not density:
+            raise RuntimeError("Missing emulator display density")
+        address["tap"][1] += round(28 * int(density[-1]) / 160)
+        self.tap(address)
+        for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
+            if replace:
+                key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+            key("text", shlex.quote(value.replace(" ", "%s")))
+            key("keyevent", "KEYCODE_ENTER")
+        if replace:
+            key("keyevent", "KEYCODE_ENTER")
+            self.tap(find("confirm", "Replace", beside="Keep editing"))
+        else:
+            self.tap(find("submit", "Save profile"))

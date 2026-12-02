@@ -1,12 +1,14 @@
 //! Foreground-only ownership of a native pane watch and its Slint projection.
 
 mod browser;
+mod settings;
 pub use browser::PaneBrowser;
+pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
 pub use bkpr_foreground_transport::{
-    Config, HostPin, PaneCatalog, SecureSigner, SessionEntry, UserIdentity, WatchSession,
-    p256_public_key,
+    Config, HostPin, HostProfile, PaneCatalog, SecureSigner, SessionEntry, UserIdentity,
+    WatchSession, p256_public_key,
 };
 use bkpr_foreground_transport::{
     PaneScene, list_existing_panes, list_existing_sessions, watch_existing,

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use bkpr_foreground_runtime::{
-    EndpointRequest, ForegroundRuntime, HostPin, PaneBrowser, PaneRequest, UserIdentity,
+    EndpointRequest, ForegroundRuntime, HostProfile, PaneBrowser, PaneRequest, SavedHost,
+    UserIdentity,
 };
 use bkpr_mobile_preview::ForegroundPane;
 use clap::Parser;
@@ -10,12 +11,9 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 #[derive(Parser)]
 #[command(about = "Observe one existing pane over pinned SSH without input or sizing rights")]
 struct Args {
-    /// JSON with address (IP:port), username, and absolute remote_bkpr_bin.
+    /// SSH host profile in an existing private directory. The chooser can create it.
     #[arg(long)]
-    config: PathBuf,
-    /// Out-of-band Ed25519 SSH server public key in OpenSSH format.
-    #[arg(long)]
-    pin: PathBuf,
+    profile: PathBuf,
     /// Explicit unencrypted Ed25519 SSH private key for this lab connection.
     #[arg(long)]
     private_key: PathBuf,
@@ -27,16 +25,13 @@ struct Args {
     pane: Option<String>,
 }
 
-fn endpoint(args: &Args) -> Result<EndpointRequest> {
-    let config = serde_json::from_slice(
-        &std::fs::read(&args.config).context("reading foreground transport config")?,
-    )
-    .context("decoding foreground transport config")?;
-    Ok(EndpointRequest {
+fn endpoint(profile: HostProfile, identity: PathBuf) -> EndpointRequest {
+    let (config, pin) = profile.endpoint();
+    EndpointRequest {
         config,
-        pin: HostPin::read(&args.pin)?,
-        identity: UserIdentity::Ed25519File(args.private_key.clone()),
-    })
+        pin,
+        identity: UserIdentity::Ed25519File(identity),
+    }
 }
 
 fn main() -> Result<()> {
@@ -44,9 +39,10 @@ fn main() -> Result<()> {
     let window = ForegroundPane::new()?;
     let Some((session, pane)) = args.session.take().zip(args.pane.take()) else {
         let chooser = PaneBrowser::bind(&window)?;
+        let store = SavedHost::bind(&window, args.profile);
         window.set_manual_connection(true);
         window.set_message("Browse this host’s existing sessions and panes.".into());
-        let args = Arc::new(args);
+        let private_key = args.private_key;
         let weak = Rc::downgrade(&chooser);
         let view = window.as_weak();
         window.on_toggle_connection(move || {
@@ -54,8 +50,17 @@ fn main() -> Result<()> {
                 if view.get_active() {
                     chooser.disconnect();
                 } else {
-                    let args = args.clone();
-                    chooser.connect(move || endpoint(&args));
+                    let store = store.clone();
+                    let selection = SavedHost::selection(&view);
+                    let identity = UserIdentity::Ed25519File(private_key.clone());
+                    chooser.connect(move || {
+                        let (config, pin) = store.endpoint(selection?)?;
+                        Ok(EndpointRequest {
+                            config,
+                            pin,
+                            identity,
+                        })
+                    });
                 }
             }
         });
@@ -71,7 +76,10 @@ fn main() -> Result<()> {
     foreground.attach(
         move || {
             Ok(PaneRequest {
-                endpoint: Arc::new(endpoint(&args)?),
+                endpoint: Arc::new(endpoint(
+                    HostProfile::load(&args.profile)?.context("No saved host profile")?,
+                    args.private_key,
+                )),
                 session: session.into(),
                 pane,
             })
