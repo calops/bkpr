@@ -1,6 +1,7 @@
 use crate::{Config, HostPin, validate_remote_bkpr_bin};
 use anyhow::{Context, Result, anyhow, ensure};
 use russh::keys::PublicKey;
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -271,7 +272,7 @@ impl ProfileLock {
             .mode(0o600)
             .open(parent.join(lock_name))
             .context("opening SSH host profile lock")?;
-        file.lock().context("locking SSH host profile")?;
+        flock(&file, FlockOperation::LockExclusive).context("locking SSH host profile")?;
         Ok((parent, Self { file, directory }))
     }
 
@@ -285,7 +286,7 @@ impl ProfileLock {
 impl Drop for ProfileLock {
     fn drop(&mut self) {
         // Closing alone can leave a fork-inherited open file description locked.
-        let _ = self.file.unlock();
+        let _ = flock(&self.file, FlockOperation::Unlock);
     }
 }
 
