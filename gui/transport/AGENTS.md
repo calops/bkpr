@@ -4,6 +4,8 @@ Discovery, inspection and watching share one exec/authentication implementation 
 
 `HostProfile` persists a single numeric endpoint, SSH account, remote binary path and out-of-band public host pin as one bounded record. Mutations require the expected prior snapshot and sync the private file and directory. Neither key generation nor network I/O belongs in profile validation or persistence.
 
+Use `rustix::fs::flock` on the stable sibling lock file across profile mutations. Rust's `File::lock` reports unsupported on Android; proceeding without the lock would break concurrent replacement.
+
 `list_existing_sessions` executes only the quoted absolute `bkpr` path with `list`. It sheds host-local paths and accepts bounded output only after SSH exit status zero and channel closure. A session selection uses the exact name, stable session ID and live daemon ID, not a row number. `list_existing_panes` opens only that session using the native helper, checks identity before registration, and projects running workspace/window-owned panes from one registry response. Never use scene, history or pane attachment operations for discovery.
 
 The pane catalog preserves registry workspace order, including empty workspaces. Channel discovery and history are separate explicit requests. Check every returned channel's workspace, every post's channel, sequence order and pagination bounds before exposing a page. A successful read does not acknowledge messages or grant posting authority.
