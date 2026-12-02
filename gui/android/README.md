@@ -24,6 +24,8 @@ Build `x86_64` instead for an existing x86-64 emulator. The APK and its private 
 
 The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 debug APKs, verifies NativeActivity, signatures and permissions, then starts a disposable x86-64 API 35 emulator. The offline exercise captures navigation, replay, rotation, Back and Home/resume. APK artifacts are retained for three days; emulator screenshots and receipts for seven. It never uploads to Play.
 
+The workflow runs on pushes to `unstable` or a `v0.*` release tag, not on branch pushes or PR updates. For a deliberate check of an untagged commit, dispatch **Android preview** on its branch.
+
 ## Verify on an owned device or emulator
 
 The preview requires Android 8 (API 26) or newer. Select the specific test device and its ABI. In the Nix shell:
