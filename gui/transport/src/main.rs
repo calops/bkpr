@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use bkpr_foreground_transport::{Config, inspect_existing};
+use bkpr_foreground_transport::{Config, UserIdentity, inspect_existing};
 use clap::Parser;
 use std::{io::Write, path::PathBuf, time::Duration};
 
@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     let result = inspect_existing(
         &config,
         &args.pin,
-        &args.private_key,
+        &UserIdentity::Ed25519File(args.private_key),
         args.session,
         args.pane,
         Duration::from_secs(30),

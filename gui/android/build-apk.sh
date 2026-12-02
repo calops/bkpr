@@ -3,7 +3,14 @@ set -euo pipefail
 
 case "${1:-arm64-v8a}" in
     arm64-v8a|x86_64) abi=${1:-arm64-v8a} ;;
-    *) printf 'Usage: bash %s [arm64-v8a|x86_64]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: bash %s [arm64-v8a|x86_64] [offline|foreground]\n' "$0" >&2; exit 2 ;;
+esac
+flavor=${2:-offline}
+features=()
+case "$flavor" in
+    offline) name=preview ;;
+    foreground) name=foreground; features=(--features foreground) ;;
+    *) printf 'Unknown Android flavor: %s\n' "$flavor" >&2; exit 2 ;;
 esac
 
 host_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -28,7 +35,7 @@ for path in "$ANDROID_JAR" "$ANDROID_D8_JAR" "$ANDROID_NDK_HOME/source.propertie
     fi
 done
 
-cargo ndk --target "$abi" --platform 26 build --locked --lib --jobs 8
+cargo ndk --target "$abi" --platform 26 build --locked --lib --jobs 8 "${features[@]}"
 case "$abi" in
     arm64-v8a) triple=aarch64-linux-android ;;
     x86_64) triple=x86_64-linux-android ;;
@@ -41,7 +48,25 @@ mkdir -p "$stage/assets/licenses"
 cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
     ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
     "$stage/assets/licenses/"
-"$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
+manifest=AndroidManifest.xml
+if [[ $flavor == foreground ]]; then
+    manifest="$stage/AndroidManifest.xml"
+    python3 - "$manifest" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+tree = ET.parse("AndroidManifest.xml")
+root = tree.getroot()
+root.set("package", "dev.bkpr.foreground")
+app = root.find("application")
+app.set(f"{{{ns}}}label", "Bkpr Foreground Lab")
+root.insert(1, ET.Element("uses-permission", {f"{{{ns}}}name": "android.permission.INTERNET"}))
+tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
+PY
+fi
+"$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" \
     -A "$stage/assets" -o "$stage/unaligned.apk"
 library="lib/$abi/libbkpr_mobile_android.so"
 mkdir -p "$stage/$(dirname "$library")"
@@ -59,6 +84,6 @@ fi
     --ks-pass pass:android --v4-signing-enabled false "$stage/preview.apk"
 "$build_tools/apksigner" verify "$stage/preview.apk"
 "$build_tools/zipalign" -c -P 16 4 "$stage/preview.apk"
-apk="$CARGO_TARGET_DIR/bkpr-mobile-preview-$abi-debug.apk"
+apk="$CARGO_TARGET_DIR/bkpr-mobile-$name-$abi-debug.apk"
 mv -f -- "$stage/preview.apk" "$apk"
 printf 'Debug APK: %s\n' "$apk"

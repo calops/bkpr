@@ -7,7 +7,15 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+foreground = ["dep:anyhow", "dep:bkpr-foreground-runtime", "dep:jni", "dep:serde", "dep:serde_json", "bkpr-mobile-preview/foreground"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 bkpr-mobile-preview = { path = "../preview" }
 slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "compat-1-18"] }
+anyhow = { version = "1", optional = true }
+bkpr-foreground-runtime = { path = "../foreground-runtime", optional = true }
+jni = { version = "=0.22.4", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 

@@ -1,0 +1,467 @@
+//! Foreground-only ownership of a native pane watch and its Slint projection.
+
+use anyhow::{Context, Result, anyhow};
+pub use bkpr_foreground_transport::{
+    Config, SecureSigner, UserIdentity, openssh_public_key, p256_public_key,
+};
+use bkpr_foreground_transport::{PaneScene, watch_existing};
+use bkpr_mobile_preview::{PaneProjection, Recording};
+use slint::{ComponentHandle, Global, Weak};
+use std::{
+    cell::{Cell, RefCell},
+    future::{Future, poll_fn},
+    path::PathBuf,
+    pin::Pin,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
+    thread::{self, JoinHandle},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// One explicitly selected, read-only remote pane and its SSH trust material.
+pub struct PaneRequest {
+    /// Numeric SSH endpoint, account and absolute remote Bkpr executable.
+    pub config: Config,
+    /// Out-of-band Ed25519 host public key file in OpenSSH format.
+    pub pin: PathBuf,
+    /// SSH user identity used only after host verification.
+    pub identity: UserIdentity,
+    /// Exact existing session name; the view cannot create a session.
+    pub session: String,
+    /// Exact existing pane ID in this session.
+    pub pane: String,
+}
+
+/// Owns one Slint terminal global on the event thread and a serialized, passive SSH watch.
+///
+/// The host must call [`Self::pause`] when the pane is hidden or the app is backgrounded.
+/// A paused watch is never resumed automatically. Dropping this owner revokes the watch
+/// without joining the worker. Do not have another presenter write the bound global
+/// while this owner is attached.
+pub struct ForegroundRuntime {
+    view: Weak<Recording<'static>>,
+    current: Option<Presentation>,
+    worker: Worker,
+}
+
+impl ForegroundRuntime {
+    /// Bind the `Recording` global of a Slint component, such as `ForegroundPane`.
+    ///
+    /// Call on the Slint event thread. Returns an error if the worker cannot be spawned;
+    /// neither binding nor spawning opens a network connection.
+    pub fn new<C: ComponentHandle>(component: &C) -> Result<Self>
+    where
+        for<'a> Recording<'a>: Global<'a, C, StaticSelf = Recording<'static>>,
+    {
+        let global = component.global::<Recording>();
+        Ok(Self {
+            view: <Recording<'_> as Global<'_, C>>::as_weak(&global),
+            current: None,
+            worker: Worker::new()?,
+        })
+    }
+
+    /// Explicitly replace any existing watch and start a fresh read-only attachment.
+    ///
+    /// `request` loads the target on the worker, not the event thread. The previous
+    /// generation is revoked before queuing the replacement, which waits for teardown.
+    /// The callback runs on the event thread for a current generation only, with success
+    /// when the watch ends normally or an error from loading, transport or projection.
+    /// Startup scheduling errors are returned directly without invoking the callback.
+    pub fn attach(
+        &mut self,
+        request: impl FnOnce() -> Result<PaneRequest> + Send + 'static,
+        on_finished: impl FnOnce(Result<()>) + 'static,
+    ) -> Result<()> {
+        self.revoke();
+        clear(
+            self.view
+                .upgrade()
+                .context("foreground terminal was dropped")?,
+        );
+
+        let (frames, inbox) = mpsc::channel(1);
+        let (stop, closed) = watch::channel(false);
+        let (finished, result) = oneshot::channel();
+        let state = Rc::new(PresentationState {
+            valid: Cell::new(true),
+            projection: RefCell::new(None),
+            result: RefCell::new(result),
+        });
+        let ui = slint::spawn_local({
+            let view = self.view.clone();
+            let state = state.clone();
+            async move {
+                let projected = present(view.clone(), inbox, &state).await;
+                state.projection.borrow_mut().take();
+                if !state.valid.get() {
+                    return;
+                }
+                let completed = match projected {
+                    Ok(()) => poll_fn(|cx| Pin::new(&mut *state.result.borrow_mut()).poll(cx))
+                        .await
+                        .context("foreground SSH worker ended without an outcome")
+                        .flatten(),
+                    Err(error) => Err(error),
+                };
+                if state.valid.replace(false) {
+                    if let Some(view) = view.upgrade() {
+                        clear(view);
+                    }
+                    on_finished(completed);
+                }
+            }
+        })?;
+        let presentation = Presentation {
+            state,
+            stop,
+            ui: Some(ui),
+        };
+        self.worker.submit(Work {
+            request: Box::new(request),
+            stop: closed,
+            frames,
+            finished,
+        })?;
+        self.current = Some(presentation);
+        Ok(())
+    }
+
+    /// Immediately revoke queued projection and clear the terminal, signaling cancellation.
+    ///
+    /// This does not wait for the worker. No further poll or retry is requested; the worker
+    /// may still be performing the transport's bounded detach.
+    pub fn pause(&mut self) {
+        if self.current.is_some() {
+            self.revoke();
+            if let Some(view) = self.view.upgrade() {
+                clear(view);
+            }
+        }
+    }
+
+    /// Cancel and join the worker after the event loop has exited.
+    ///
+    /// This can block for transport teardown. Report any final transport error that was
+    /// not already handed to the completion callback. Event handlers should use `pause`.
+    pub fn shutdown(mut self) -> Result<()> {
+        let outcome = self.current.as_ref().map(|current| current.state.clone());
+        self.pause();
+        self.worker.join()?;
+        outcome
+            .and_then(|state| state.result.borrow_mut().try_recv().ok())
+            .unwrap_or(Ok(()))
+    }
+
+    fn revoke(&mut self) {
+        if let Some(current) = self.current.take() {
+            drop(current);
+            self.worker.clear_pending();
+        }
+    }
+}
+
+struct PresentationState {
+    valid: Cell<bool>,
+    projection: RefCell<Option<PaneProjection>>,
+    result: RefCell<oneshot::Receiver<Result<()>>>,
+}
+
+struct Presentation {
+    state: Rc<PresentationState>,
+    stop: watch::Sender<bool>,
+    ui: Option<slint::JoinHandle<()>>,
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        self.state.valid.set(false);
+        self.stop.send_replace(true);
+        if let Some(ui) = self.ui.take() {
+            ui.abort();
+        }
+        if let Ok(mut projection) = self.state.projection.try_borrow_mut() {
+            projection.take();
+        }
+    }
+}
+
+async fn present(
+    view: Weak<Recording<'static>>,
+    mut inbox: mpsc::Receiver<PaneScene>,
+    state: &PresentationState,
+) -> Result<()> {
+    while let Some(frame) = inbox.recv().await {
+        let Some(view) = view.upgrade() else {
+            state.valid.set(false);
+            break;
+        };
+        if !publish_if_current(&state.valid, frame.scene, frame.projected, |scene| {
+            state
+                .projection
+                .borrow_mut()
+                .get_or_insert_with(PaneProjection::default)
+                .project(view, scene)
+                .map_err(|message| anyhow!("projecting scene {}: {message}", frame.revision))
+        })? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn publish_if_current<T>(
+    valid: &Cell<bool>,
+    update: T,
+    projected: oneshot::Sender<()>,
+    publish: impl FnOnce(T) -> Result<()>,
+) -> Result<bool> {
+    if !valid.get() || projected.is_closed() {
+        return Ok(false);
+    }
+    publish(update)?;
+    Ok(valid.get() && projected.send(()).is_ok())
+}
+
+fn clear(view: Recording<'_>) {
+    view.set_columns(0);
+    view.set_rows(0);
+    view.set_cell_width(0);
+    view.set_cell_height(0);
+    view.set_caret_visible(false);
+    view.set_caret_col(0);
+    view.set_caret_row(0);
+    view.set_caret_shape(Default::default());
+    view.set_caret(Default::default());
+    view.set_paper(Default::default());
+    view.set_grid(Default::default());
+    view.set_behind(Default::default());
+    view.set_inline_images(Default::default());
+    view.set_overlays(Default::default());
+    view.set_behind_textures(Default::default());
+    view.set_inline_textures(Default::default());
+    view.set_overlay_textures(Default::default());
+}
+
+struct Work {
+    request: Box<dyn FnOnce() -> Result<PaneRequest> + Send>,
+    stop: watch::Receiver<bool>,
+    frames: mpsc::Sender<PaneScene>,
+    finished: oneshot::Sender<Result<()>>,
+}
+
+impl Work {
+    fn run(self) {
+        let Self {
+            request,
+            stop,
+            frames,
+            finished,
+        } = self;
+        let outcome = (|| {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            let request = request()?;
+            if *stop.borrow() {
+                return Ok(());
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(watch_existing(
+                    &request.config,
+                    &request.pin,
+                    &request.identity,
+                    request.session,
+                    request.pane,
+                    stop,
+                    frames,
+                ))
+        })();
+        let _ = finished.send(outcome);
+    }
+}
+
+struct Worker {
+    pending: Arc<Mutex<Option<Work>>>,
+    ready: SyncSender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Worker {
+    fn new() -> Result<Self> {
+        // A single replaceable slot keeps rapid switches bounded during detach.
+        let pending = Arc::new(Mutex::new(None::<Work>));
+        let (ready, queued) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("foreground-ssh".into())
+            .spawn({
+                let pending = pending.clone();
+                move || {
+                    while queued.recv().is_ok() {
+                        let work = pending.lock().expect("foreground work slot").take();
+                        if let Some(work) = work {
+                            work.run();
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            pending,
+            ready,
+            thread,
+        })
+    }
+
+    fn submit(&self, work: Work) -> Result<()> {
+        self.pending
+            .lock()
+            .expect("foreground work slot")
+            .replace(work);
+        match self.ready.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => {
+                self.clear_pending();
+                Err(anyhow!("foreground SSH worker has stopped"))
+            }
+        }
+    }
+
+    fn clear_pending(&self) {
+        let pending = self.pending.lock().expect("foreground work slot").take();
+        drop(pending);
+    }
+
+    fn join(self) -> Result<()> {
+        drop(self.ready);
+        self.thread
+            .join()
+            .map_err(|_| anyhow!("foreground SSH worker panicked"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revocation_blocks_queued_projection_and_its_receipt() {
+        let (_finished, result) = oneshot::channel();
+        let state = Rc::new(PresentationState {
+            valid: Cell::new(true),
+            projection: RefCell::new(None),
+            result: RefCell::new(result),
+        });
+        let (stop, stopped) = watch::channel(false);
+        let current = Presentation {
+            state: state.clone(),
+            stop,
+            ui: None,
+        };
+        let (projected, mut receipt) = oneshot::channel();
+        drop(current);
+        assert!(*stopped.borrow());
+        assert!(
+            !publish_if_current(&state.valid, (), projected, |()| panic!(
+                "retired scene painted"
+            ))
+            .unwrap()
+        );
+        assert_eq!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[test]
+    fn only_a_successful_current_projection_acknowledges_the_frame() {
+        let valid = Cell::new(true);
+        let (projected, mut receipt) = oneshot::channel();
+        assert!(
+            publish_if_current(&valid, (), projected, |()| {
+                assert_eq!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(receipt.try_recv(), Ok(()));
+
+        let (projected, mut receipt) = oneshot::channel();
+        assert!(
+            publish_if_current(&valid, (), projected, |()| Err(anyhow!("invalid scene"))).is_err()
+        );
+        assert_eq!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+
+        let (projected, mut receipt) = oneshot::channel();
+        assert!(
+            !publish_if_current(&valid, (), projected, |()| {
+                valid.set(false);
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[test]
+    fn only_the_latest_queued_target_loads_after_running_work_ends() {
+        fn job(
+            request: impl FnOnce() -> Result<PaneRequest> + Send + 'static,
+            stop: watch::Receiver<bool>,
+        ) -> (Work, oneshot::Receiver<Result<()>>) {
+            let (finished, result) = oneshot::channel();
+            let (frames, _) = mpsc::channel(1);
+            (
+                Work {
+                    request: Box::new(request),
+                    stop,
+                    frames,
+                    finished,
+                },
+                result,
+            )
+        }
+
+        let worker = Worker::new().unwrap();
+        let (_stop, closed) = watch::channel(false);
+        let (entered, loading) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (running, _) = job(
+            move || {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+                Err(anyhow!("original target failed"))
+            },
+            closed.clone(),
+        );
+        worker.submit(running).unwrap();
+        loading
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (superseded, mut replaced) = job(|| panic!("superseded target loaded"), closed.clone());
+        worker.submit(superseded).unwrap();
+        let (latest, mut result) = job(|| Err(anyhow!("latest target failed")), closed);
+        worker.submit(latest).unwrap();
+        assert!(matches!(
+            replaced.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            result.try_recv().unwrap().unwrap_err().to_string(),
+            "latest target failed"
+        );
+    }
+}

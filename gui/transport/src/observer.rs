@@ -1,4 +1,6 @@
-use super::{Config, MAX_ACK, NativeClient, NativeStream, control_payload, exchange, prepare};
+use super::{
+    Config, MAX_ACK, NativeClient, NativeStream, UserIdentity, control_payload, exchange, prepare,
+};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, Size, ViewSpec, scene_wire,
@@ -43,7 +45,7 @@ pub struct PaneScene {
 pub async fn watch_existing(
     config: &Config,
     pin: &Path,
-    private_key: &Path,
+    identity: &UserIdentity,
     session_name: String,
     pane_id: String,
     mut stop: watch::Receiver<bool>,
@@ -64,7 +66,7 @@ pub async fn watch_existing(
     let prepared = prepare(config, pin, session_name)?;
     let mut observing = std::pin::pin!(exchange(
         config,
-        private_key,
+        identity,
         prepared,
         Some(WATCH_IO_TIMEOUT),
         async move |client, lifetime| {

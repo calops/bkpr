@@ -8,13 +8,19 @@ use bkpr_protocol::{
     wire::{self, Kind},
 };
 use futures::future::poll_fn;
-use russh::{ChannelId, ChannelMsg, Disconnect, Sig, client, keys};
+use p256::{
+    ecdsa::{Signature, VerifyingKey, signature::Verifier as _},
+    pkcs8::DecodePublicKey as _,
+};
+use russh::{
+    ChannelId, ChannelMsg, Disconnect, Sig, client, keys, keys::ssh_encoding::Encode as _,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     future::Future,
     net::{Shutdown, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     task::Poll,
     time::Duration,
@@ -46,6 +52,50 @@ pub struct Config {
     pub remote_bkpr_bin: String,
 }
 
+/// Explicit SSH user credentials, used only after verification of the pinned host.
+pub enum UserIdentity {
+    /// Path to an unencrypted Ed25519 OpenSSH private key.
+    Ed25519File(PathBuf),
+    /// Non-exportable P-256 identity; no private key bytes enter the transport.
+    SecureSigner(Arc<dyn SecureSigner>),
+}
+
+/// Synchronous access to one non-exportable P-256 identity.
+///
+/// The transport invokes these methods on blocking workers, never on the async I/O
+/// thread. Dropping the exchange closes its socket but cannot interrupt a provider
+/// call already in progress.
+pub trait SecureSigner: Send + Sync {
+    /// Return the identity's public key as DER-encoded SubjectPublicKeyInfo.
+    fn public_key_spki_der(&self) -> Result<Vec<u8>>;
+
+    /// Sign the full SSH message using ECDSA with SHA-256, returning a DER signature.
+    ///
+    /// `message` is not a digest. Return an error if this identity can no longer sign.
+    fn sign_p256_der(&self, message: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// Validate a DER-encoded P-256 SubjectPublicKeyInfo and convert it to an SSH public key.
+///
+/// The result can be used to derive the OpenSSH key line and fingerprint without loading
+/// any private key material.
+pub fn p256_public_key(spki: &[u8]) -> Result<keys::PublicKey> {
+    Ok(p256_ssh_key(&p256_verifying_key(spki)?))
+}
+
+/// Return the canonical OpenSSH `authorized_keys` line for a DER-encoded P-256 public key.
+pub fn openssh_public_key(spki: &[u8]) -> Result<String> {
+    Ok(p256_public_key(spki)?.to_openssh()?)
+}
+
+fn p256_verifying_key(spki: &[u8]) -> Result<VerifyingKey> {
+    VerifyingKey::from_public_key_der(spki).context("decoding P-256 SSH user public key")
+}
+
+fn p256_ssh_key(key: &VerifyingKey) -> keys::PublicKey {
+    keys::ssh_key::public::EcdsaPublicKey::from(key).into()
+}
+
 /// Native metadata receipt, returned only after attachment and helper closure are confirmed.
 #[derive(Serialize)]
 pub struct Inspection {
@@ -75,7 +125,7 @@ pub struct PaneSample {
 
 /// Attach once to an existing session, inspect it, and detach without creating or closing it.
 ///
-/// Both keys use OpenSSH Ed25519 files; the private key must be unencrypted and is
+/// The host pin is an OpenSSH Ed25519 public key file. The SSH user identity is
 /// loaded only after SSH host verification. This requires a Tokio I/O/time runtime.
 /// Selecting a pane additionally reads its current scene without granting a view,
 /// sizing rights, input or clipboard access. The deadline covers the exchange
@@ -84,7 +134,7 @@ pub struct PaneSample {
 pub async fn inspect_existing(
     config: &Config,
     pin: &Path,
-    private_key: &Path,
+    identity: &UserIdentity,
     session_name: String,
     pane: Option<String>,
     deadline: Duration,
@@ -92,13 +142,9 @@ pub async fn inspect_existing(
     let prepared = prepare(config, pin, session_name)?;
     let (session, (inspect, pane)) = timeout(
         deadline,
-        exchange(
-            config,
-            private_key,
-            prepared,
-            None,
-            async move |client, _| inspect(client, pane).await,
-        ),
+        exchange(config, identity, prepared, None, async move |client, _| {
+            inspect(client, pane).await
+        }),
     )
     .await
     .context("foreground SSH transport deadline expired")??;
@@ -137,7 +183,7 @@ fn prepare(
 
 async fn exchange<T>(
     config: &Config,
-    private_key: &Path,
+    identity: &UserIdentity,
     (command, pin, hello): (String, keys::PublicKey, Hello),
     shutdown_timeout: Option<Duration>,
     work: impl AsyncFnOnce(&mut NativeClient<'_>, &mut NativeStream) -> Result<T>,
@@ -166,23 +212,7 @@ async fn exchange<T>(
     )
     .await
     .context("negotiating pinned SSH connection")?;
-    let private_key =
-        keys::load_secret_key(private_key, None).context("reading explicit SSH private key")?;
-    ensure!(
-        private_key.algorithm() == keys::Algorithm::Ed25519,
-        "SSH private key must be Ed25519"
-    );
-    let authenticated = ssh
-        .authenticate_publickey(
-            config.username.as_str(),
-            keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None),
-        )
-        .await
-        .context("authenticating with the explicit SSH private key")?;
-    ensure!(
-        authenticated.success(),
-        "SSH public-key authentication rejected"
-    );
+    authenticate(&mut ssh, &config.username, identity).await?;
     let mut channel = ssh
         .channel_open_session()
         .await
@@ -259,6 +289,84 @@ async fn exchange<T>(
     })
     .await?;
     Ok((session, result))
+}
+
+async fn authenticate(
+    ssh: &mut client::Handle<PinnedHost>,
+    username: &str,
+    identity: &UserIdentity,
+) -> Result<()> {
+    let authenticated = match identity {
+        UserIdentity::Ed25519File(path) => {
+            let private_key =
+                keys::load_secret_key(path, None).context("reading explicit SSH private key")?;
+            ensure!(
+                private_key.algorithm() == keys::Algorithm::Ed25519,
+                "SSH private key must be Ed25519"
+            );
+            ssh.authenticate_publickey(
+                username,
+                keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None),
+            )
+            .await
+            .context("authenticating with the explicit SSH private key")?
+        }
+        UserIdentity::SecureSigner(secure) => {
+            let provider = Arc::clone(secure);
+            let key = tokio::task::spawn_blocking(move || {
+                let spki = provider
+                    .public_key_spki_der()
+                    .context("loading secure SSH identity")?;
+                p256_verifying_key(&spki)
+            })
+            .await
+            .context("loading SSH user public key on the blocking worker")??;
+            let public_key = p256_ssh_key(&key);
+            let mut signer = P256SshSigner { secure, key };
+            // Russh's hash argument selects RSA variants; nistp256 fixes SHA-256.
+            ssh.authenticate_publickey_with(username, public_key, None, &mut signer)
+                .await
+                .context("authenticating with the secure SSH signer")?
+        }
+    };
+    ensure!(
+        authenticated.success(),
+        "SSH public-key authentication rejected"
+    );
+    Ok(())
+}
+
+struct P256SshSigner<'a> {
+    secure: &'a Arc<dyn SecureSigner>,
+    key: VerifyingKey,
+}
+
+impl russh::Signer for P256SshSigner<'_> {
+    type Error = anyhow::Error;
+
+    async fn auth_sign(
+        &mut self,
+        _: &keys::agent::AgentIdentity,
+        _: Option<keys::HashAlg>,
+        message: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let secure = Arc::clone(self.secure);
+        let (mut message, der) = tokio::task::spawn_blocking(move || {
+            let der = secure
+                .sign_p256_der(&message)
+                .context("signing SSH user authentication")?;
+            Ok::<_, anyhow::Error>((message, der))
+        })
+        .await
+        .context("signing SSH user authentication on the blocking worker")??;
+        let signature = Signature::from_der(&der).context("decoding P-256 SSH signature DER")?;
+        self.key
+            .verify(&message, &signature)
+            .context("SSH signature does not match the advertised P-256 identity")?;
+        // Russh expects the original transcript with one SSH string appended.
+        keys::ssh_key::Signature::try_from(signature)?.encode_prefixed(&mut message)?;
+        Ok(message)
+    }
 }
 
 async fn during_shutdown<T>(
@@ -698,7 +806,17 @@ async fn send_control_frame(stream: &mut (impl AsyncWrite + Unpin), payload: &[u
 
 #[cfg(test)]
 mod tests {
-    use super::helper_command;
+    use super::*;
+    use p256::{
+        ecdsa::{SigningKey, signature::Signer as _},
+        pkcs8::EncodePublicKey as _,
+    };
+    use russh::server;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        thread::{self, ThreadId},
+    };
+    use tokio::net::TcpListener;
 
     #[test]
     fn helper_uses_existing_session_mode_and_quotes_only_the_path() {
@@ -708,5 +826,177 @@ mod tests {
         );
         assert!(helper_command("relative/bkpr").is_err());
         assert!(helper_command("/no\nnewline").is_err());
+    }
+
+    #[test]
+    fn public_enrollment_line_preserves_the_p256_point() {
+        let signing_key = SigningKey::from_slice(&[1; 32]).unwrap();
+        let key = signing_key.verifying_key();
+        let spki = key.to_public_key_der().unwrap();
+        let line = openssh_public_key(spki.as_bytes()).unwrap();
+        assert!(line.starts_with("ecdsa-sha2-nistp256 "));
+        let decoded = keys::PublicKey::from_openssh(&line).unwrap();
+        assert_eq!(
+            decoded.key_data().ecdsa().unwrap().as_sec1_bytes(),
+            key.to_sec1_point(false).as_bytes()
+        );
+        assert!(openssh_public_key(&spki.as_bytes()[1..]).is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_host_accepts_the_external_p256_signature_packet() {
+        let (error, signer, verified) = attempt_secure_auth(SignatureKind::Valid, true).await;
+        // The server verifies the entire signed request before permitting a channel.
+        // This fixture deliberately provides no session channel or Bkpr helper.
+        assert_eq!(error.to_string(), "opening SSH exec channel");
+        assert_eq!(signer.loads.load(Relaxed), 1);
+        assert_eq!(signer.signatures.load(Relaxed), 1);
+        assert_eq!(verified, 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_mismatched_der_is_not_used_for_authentication() {
+        for (kind, expected) in [
+            (SignatureKind::Malformed, "decoding P-256 SSH signature DER"),
+            (
+                SignatureKind::WrongKey,
+                "SSH signature does not match the advertised P-256 identity",
+            ),
+        ] {
+            let (error, signer, verified) = attempt_secure_auth(kind, true).await;
+            assert!(error.chain().any(|cause| cause.to_string() == expected));
+            assert_eq!(signer.loads.load(Relaxed), 1);
+            assert_eq!(signer.signatures.load(Relaxed), 1);
+            assert_eq!(verified, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_host_pin_prevents_loading_or_signing_with_the_external_identity() {
+        let (error, signer, verified) = attempt_secure_auth(SignatureKind::Valid, false).await;
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string() == "SSH host key pin mismatch")
+        );
+        assert_eq!(signer.loads.load(Relaxed), 0);
+        assert_eq!(signer.signatures.load(Relaxed), 0);
+        assert_eq!(verified, 0);
+    }
+
+    enum SignatureKind {
+        Valid,
+        Malformed,
+        WrongKey,
+    }
+
+    struct TestSigner {
+        key: SigningKey,
+        kind: SignatureKind,
+        io_thread: ThreadId,
+        loads: AtomicUsize,
+        signatures: AtomicUsize,
+    }
+
+    impl SecureSigner for TestSigner {
+        fn public_key_spki_der(&self) -> Result<Vec<u8>> {
+            assert_ne!(thread::current().id(), self.io_thread);
+            self.loads.fetch_add(1, Relaxed);
+            Ok(self.key.verifying_key().to_public_key_der()?.into_vec())
+        }
+
+        fn sign_p256_der(&self, message: &[u8]) -> Result<Vec<u8>> {
+            assert_ne!(thread::current().id(), self.io_thread);
+            self.signatures.fetch_add(1, Relaxed);
+            let signature: Signature = match self.kind {
+                SignatureKind::Valid => self.key.try_sign(message)?,
+                SignatureKind::Malformed => return Ok(vec![0x30, 0x07, 0x02]),
+                SignatureKind::WrongKey => SigningKey::from_slice(&[2; 32])?.try_sign(message)?,
+            };
+            Ok(signature.to_der().as_bytes().to_vec())
+        }
+    }
+
+    struct AuthServer(Arc<AtomicUsize>);
+
+    impl server::Handler for AuthServer {
+        type Error = anyhow::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    async fn attempt_secure_auth(
+        kind: SignatureKind,
+        matching_pin: bool,
+    ) -> (anyhow::Error, Arc<TestSigner>, usize) {
+        let host_key = |seed| {
+            use keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+            keys::PrivateKey::new(
+                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+                "",
+            )
+            .unwrap()
+        };
+        let key = host_key(3);
+        let pin = if matching_pin {
+            key.public_key().clone()
+        } else {
+            host_key(4).public_key().clone()
+        };
+        let server_config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            address: listener.local_addr().unwrap(),
+            username: "fixture".into(),
+            remote_bkpr_bin: "/unused".into(),
+        };
+        let verified = Arc::new(AtomicUsize::new(0));
+        let handler = AuthServer(verified.clone());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(running) = server::run_stream(server_config, socket, handler).await {
+                let _ = running.await;
+            }
+        });
+        let signer = Arc::new(TestSigner {
+            key: SigningKey::from_slice(&[1; 32]).unwrap(),
+            kind,
+            io_thread: thread::current().id(),
+            loads: AtomicUsize::new(0),
+            signatures: AtomicUsize::new(0),
+        });
+        let hello = Hello {
+            session_name: "unused".into(),
+            native_family: PROTOCOL_VERSION,
+            required_capabilities: wire::SUPPORTED_CAPABILITIES,
+            connection_nonce: [0; remote_wire::NONCE_LEN],
+            forward_agent: false,
+        };
+        let deadline = Duration::from_secs(10);
+        let error = timeout(
+            deadline,
+            exchange(
+                &config,
+                &UserIdentity::SecureSigner(signer.clone()),
+                (config.remote_bkpr_bin.clone(), pin, hello),
+                None,
+                async |_, _| -> Result<()> { bail!("unexpected Bkpr helper execution") },
+            ),
+        )
+        .await
+        .unwrap()
+        .expect_err("fixture has no session channel");
+        timeout(deadline, server).await.unwrap().unwrap();
+        (error, signer, verified.load(Relaxed))
     }
 }
