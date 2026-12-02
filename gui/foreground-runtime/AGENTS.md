@@ -1,0 +1,5 @@
+# Foreground pane runtime
+
+`ForegroundRuntime` connects one Slint `Recording` global to `bkpr-foreground-transport` for Android and the Linux presentation lab. The host chooses whether it may attach; this crate never reconnects. `pause` on the event thread immediately invalidates the generation, drops pending projection and clears the terminal. The worker serializes teardown and the latest explicit replacement off-thread. Only successful current-generation projection can acknowledge an image or frame. Keep terminal input, size ownership, and platform-specific key operations out of this observer.
+
+Use the root `.#mobile` dev shell. Run the package tests with `--manifest-path gui/Cargo.toml -p bkpr-foreground-runtime` and the real SSH fixture described in `../foreground/AGENTS.md`; Linux does not verify Android lifecycle callbacks.

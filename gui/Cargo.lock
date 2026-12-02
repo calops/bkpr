@@ -522,10 +522,20 @@ name = "bkpr-foreground-pane"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bkpr-foreground-transport",
+ "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
  "clap",
  "serde_json",
+ "slint",
+]
+
+[[package]]
+name = "bkpr-foreground-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bkpr-foreground-transport",
+ "bkpr-mobile-preview",
  "slint",
  "tokio",
 ]
@@ -539,6 +549,7 @@ dependencies = [
  "clap",
  "futures",
  "getrandom 0.4.3",
+ "p256",
  "russh",
  "serde",
  "serde_json",
@@ -551,7 +562,12 @@ dependencies = [
 name = "bkpr-mobile-android"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
+ "jni 0.22.4",
+ "serde",
+ "serde_json",
  "slint",
 ]
 

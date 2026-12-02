@@ -463,13 +463,47 @@ export component AppWindow inherits Window {
 }
 
 export component ForegroundPane inherits Window {
+    in property <bool> manual-connection;
+    in property <bool> active;
+    in property <bool> can-connect: true;
+    in property <string> message: "Connecting to pane…";
+    in property <string> key-fingerprint;
+    in property <bool> key-busy;
+    in property <bool> key-error;
+    private property <bool> confirm-forget;
+    callback manage-key(bool);
+    callback toggle-connection();
     title: "Bkpr · Foreground pane";
     preferred-width: 430px;
     preferred-height: 840px;
     background: Theme.inset;
     if Recording.columns > 0: TerminalScene {}
     if Recording.columns == 0: Text {
-        text: "Connecting to pane…"; color: Theme.ink;
+        x: 16px; width: root.width - 32px;
+        text: root.message; color: Theme.ink; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
+    }
+    if root.manual-connection: GlassIconButton {
+        x: parent.width - self.width - 16px;
+        y: parent.height - self.height - 16px;
+        label: root.active ? "Disconnect" : root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
+             : root.key-fingerprint == "" ? "Create device key" : "Connect";
+        icon: @image-url("icons/server.svg");
+        enabled: !root.key-busy && (root.active || root.can-connect);
+        activated => {
+            root.confirm-forget = false;
+            if (!root.key-error && root.key-fingerprint != "") { root.toggle-connection(); }
+            else { root.manage-key(false); }
+        }
+    }
+    if root.manual-connection && !root.active && !root.key-busy && root.key-fingerprint != "": GlassIconButton {
+        x: 16px; y: parent.height - self.height - 16px;
+        label: root.confirm-forget ? "Confirm forget" : "Forget key";
+        icon: @image-url("icons/server.svg");
+        enabled: root.can-connect;
+        activated => {
+            if (root.confirm-forget) { root.manage-key(true); }
+            root.confirm-forget = !root.confirm-forget;
+        }
     }
 }

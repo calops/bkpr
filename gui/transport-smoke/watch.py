@@ -29,6 +29,52 @@ GRAPHIC = {
 WINDOW_TIMEOUT = 10
 
 
+def scene_pixels(pixels: bytes, width: int, height: int, grid: dict[str, int],
+                 stage: str, origin_y: float) -> dict | None:
+    if len(pixels) != width * height * 3:
+        raise RuntimeError("screenshot did not decode to its reported RGB dimensions")
+    cw = width / grid["cols"]
+    ch = cw * grid["cell_height"] / grid["cell_width"]
+    # Stay right of the text and off potentially rounded fractional cell edges.
+    columns = range(44, 72)
+    spans = [(math.ceil(cw * (col + 0.25)), math.floor(cw * (col + 0.75))) for col in columns]
+    stride = width * 3
+    left, right = spans[0][0], spans[-1][1]
+    crops = []
+    for rows, color in ((CHANGING_ROWS, COLORS[stage]), (ANCHOR_ROWS, COLORS["anchor"])):
+        colors = [bytes(color) * (end - start) for start, end in spans]
+        for row in rows:
+            top = math.ceil(origin_y + ch * (row + 0.25))
+            bottom = math.floor(origin_y + ch * (row + 0.75))
+            if not (0 <= left < right <= width and 0 <= top < bottom <= height
+                    and all(start < end for start, end in spans)):
+                raise RuntimeError("expected terminal band falls outside the lab surface")
+            if not all(pixels[y * stride + start * 3:y * stride + end * 3] == expected
+                       for y in range(top, bottom) for (start, end), expected in zip(spans, colors)):
+                return None
+            crops.append({"window_crop": [left, top, right - left, bottom - top], "native_row": row,
+                          "tested_columns": [columns.start, columns.stop], "rgb": color,
+                          "exact_pixels": (bottom - top) * sum(end - start for start, end in spans)})
+    graphics = []
+    cell_cols, cell_rows = GRAPHIC["cells"]
+    for position, (col, row) in GRAPHIC["anchors"].items():
+        # Check every pixel inside the known placement, excluding its rasterized edge.
+        x0, x1 = math.ceil(col * cw) + 1, math.floor((col + cell_cols) * cw) - 1
+        y0 = math.ceil(origin_y + row * ch) + 1
+        y1 = math.floor(origin_y + (row + cell_rows) * ch) - 1
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise RuntimeError("expected Kitty graphic falls outside the lab surface")
+        placed = position == stage
+        rgb = GRAPHIC["rgb"] if placed else GRAPHIC["background"]
+        expected = bytes(rgb) * (x1 - x0)
+        if not all(pixels[y * stride + x0 * 3:y * stride + x1 * 3] == expected for y in range(y0, y1)):
+            return None
+        graphics.append({"anchor_cell": [col, row], "content": "image" if placed else "cell background",
+                         "window_crop": [x0, y0, x1 - x0, y1 - y0], "rgb": rgb,
+                         "exact_pixels": (x1 - x0) * (y1 - y0)})
+    return {"crops": crops, "graphics": graphics}
+
+
 def delete_window(display_name: str, window: int, pid: int) -> None:
     from contextlib import closing
 
@@ -126,49 +172,13 @@ class NativeWindow:
                     or struct.unpack(">II", header[16:]) != (width, height)):
                 raise RuntimeError("native screenshot dimensions did not match xwininfo")
             pixels = self.command("magick", self.candidate, "-depth", 8, "rgb:-", deadline=limit).stdout
-            if len(pixels) != width * height * 3:
-                raise RuntimeError("native screenshot did not decode to its reported RGB dimensions")
-            cw = width / self.grid["cols"]
-            ch = cw * self.grid["cell_height"] / self.grid["cell_width"]
-            # Stay right of the text and off potentially rounded fractional cell edges.
-            columns = range(44, 72)
-            spans = [(math.ceil(cw * (col + 0.25)), math.floor(cw * (col + 0.75))) for col in columns]
-            stride = width * 3
-            left, right = spans[0][0], spans[-1][1]
-            crops = []
-            for rows, color in ((CHANGING_ROWS, COLORS[stage]), (ANCHOR_ROWS, COLORS["anchor"])):
-                colors = [bytes(color) * (end - start) for start, end in spans]
-                for row in rows:
-                    top, bottom = math.ceil(ch * (row + 0.25)), math.floor(ch * (row + 0.75))
-                    if not (0 <= left < right <= width and 0 <= top < bottom <= height
-                            and all(start < end for start, end in spans)):
-                        raise RuntimeError("expected terminal band falls outside the native lab window")
-                    if not all(pixels[y * stride + start * 3:y * stride + end * 3] == expected
-                               for y in range(top, bottom) for (start, end), expected in zip(spans, colors)):
-                        return None
-                    crops.append({"window_crop": [left, top, right - left, bottom - top], "native_row": row,
-                                  "tested_columns": [columns.start, columns.stop], "rgb": color,
-                                  "exact_pixels": (bottom - top) * sum(end - start for start, end in spans)})
-            graphics = []
-            cell_cols, cell_rows = GRAPHIC["cells"]
-            for position, (col, row) in GRAPHIC["anchors"].items():
-                # Check every pixel inside the known placement, excluding its rasterized edge.
-                x0, x1 = math.ceil(col * cw) + 1, math.floor((col + cell_cols) * cw) - 1
-                y0, y1 = math.ceil(row * ch) + 1, math.floor((row + cell_rows) * ch) - 1
-                if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
-                    raise RuntimeError("expected Kitty graphic falls outside the native lab window")
-                placed = position == stage
-                rgb = GRAPHIC["rgb"] if placed else GRAPHIC["background"]
-                expected = bytes(rgb) * (x1 - x0)
-                if not all(pixels[y * stride + x0 * 3:y * stride + x1 * 3] == expected for y in range(y0, y1)):
-                    return None
-                graphics.append({"anchor_cell": [col, row], "content": "image" if placed else "cell background",
-                                 "window_crop": [x0, y0, x1 - x0, y1 - y0], "rgb": rgb,
-                                 "exact_pixels": (x1 - x0) * (y1 - y0)})
+            match = scene_pixels(pixels, width, height, self.grid, stage, 0)
+            if match is None:
+                return None
             path = self.output / f"window-{stage}.png"
             shutil.copyfile(self.candidate, path)
             return {"window_id": window, **geometry, "png": path.name, "sha256": digest(path),
-                    "sampled_monotonic_ns": sampled_at, "crops": crops, "graphics": graphics}
+                    "sampled_monotonic_ns": sampled_at, **match}
 
         try:
             return self.await_window(client, sample, f"{stage} native truecolor bands and Kitty graphic", deadline)

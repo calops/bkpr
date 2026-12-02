@@ -22,7 +22,7 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 nix develop --impure
 
 Build `x86_64` instead for an existing x86-64 emulator. The APK and its private debug keystore go under `target/gui-android/`. Keep the keystore to reinstall with `adb install -r`; do not share it. The build does not install or launch the app. It can fetch developer dependencies on a cold build; the installed APK runs offline.
 
-The **Android preview** GitHub Actions check builds ARM64 on Linux with the runner's installed SDK. It verifies the debug signature, alignment, NativeActivity entrypoint and absence of requested Android permissions. Its `offline-preview-arm64-debug` artifact expires after three days. This check doesn't start an emulator or upload to Play.
+The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 debug APKs, verifies NativeActivity, signatures and permissions, then starts a disposable x86-64 API 35 emulator. The offline exercise captures navigation, replay, rotation, Back and Home/resume. APK artifacts are retained for three days; emulator screenshots and receipts for seven. It never uploads to Play.
 
 ## Verify on an owned device or emulator
 
@@ -53,3 +53,11 @@ When finished, remove only the preview from the selected test device:
 ```sh
 adb -s "$serial" uninstall dev.bkpr.preview
 ```
+
+## Read-only foreground SSH lab
+
+`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It never attaches automatically. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity; the lab exposes its OpenSSH **public** line in app-private `files/device.pub`. The authorized fixture installs only this public line in its own OpenSSH account. **Forget key** destroys this installation’s identity; it does not remove a public line from the remote host. This debug app is not a general host enrollment UI.
+
+The private emulator fixture provisions `files/config.json` (numeric endpoint, SSH username, exact remote `bkpr` binary), `files/host.pub` (out-of-band Ed25519 host pin), and `files/target.json` (`session`, `pane_id`). No identity file, SSH agent forwarding, password, intent credentials or trust-on-first-use. **Connect** follows the exact existing pane without taking size or input ownership. Disconnect, focus loss, surface loss and backgrounding revoke presentation and cancel SSH. Returning to the activity requires another tap.
+
+The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
