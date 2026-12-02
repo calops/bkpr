@@ -266,7 +266,15 @@ class AndroidLab:
         for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
             if replace:
                 key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
-            key("text", shlex.quote(value.replace(" ", "%s")))
+            if value == pin:
+                algorithm, encoded = pin.split(" ")
+                key("text", algorithm)
+                key("keyevent", "KEYCODE_SPACE")
+                key("text", encoded)
+                key("keyevent", "KEYCODE_MOVE_HOME")
+                self.save(prefix + "-public-pin", self.screenshot()[0])
+            else:
+                key("text", shlex.quote(value))
             key("keyevent", "KEYCODE_ENTER")
         # Enter on the pin field focuses the primary action; activate that same
         # visible control via keyboard, including when Android dismisses its IME.
