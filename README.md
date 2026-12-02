@@ -291,7 +291,13 @@ profiles are saved in preview memory but not queried. Each attached session list
 its host, waiting workspaces and unread notifications. Tap its name for its workspace
 list, or tap a workspace summary to open that list with its panes expanded.
 **New workspace** adds a named workspace with a sample shell to the current session.
-Back stays fixed while its view scrolls. The terminal is a sample transcript, not a live PTY.
+Back stays fixed while its view scrolls. Every pane opens the same **recorded**
+36×12 terminal frame, not a live PTY. Slint paints the engine's cell spans, styles,
+cursor and cropped Kitty image using bundled JetBrainsMono Nerd Font Mono.
+Resizing the preview scales that recorded grid; it does not reflow it or resize a remote pane.
+To regenerate the recording with the pinned native engine prepared, run
+`nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
+the checked-in scene and don't need Ghostty.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.

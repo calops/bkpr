@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
+mod recording;
 
 #[wasm_bindgen(js_namespace = ["window", "bkprPreviewBridge"])]
 extern "C" {
@@ -882,6 +883,12 @@ fn connect_comparison(app: &AppWindow) {
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsError> {
     let app = AppWindow::new()?;
+    let weak = app.as_weak();
+    app.on_prepare_recording(move || {
+        if let Some(app) = weak.upgrade() {
+            recording::install(app.global::<Recording>());
+        }
+    });
     install_fixtures(&app);
     install_session_summary(&app);
     let comparison = is_comparison();

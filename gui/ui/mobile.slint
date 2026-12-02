@@ -4,12 +4,14 @@ import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, Works
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
 import { TerminalScene } from "components/terminal-scene.slint";
+export { Recording, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
 import { HostCard } from "components/host-card.slint";
 import { NewWorkspacePage } from "components/new-workspace.slint";
 
 export component AppWindow inherits Window {
+    callback prepare-recording();
     title: "Bkpr · Mobile Design Preview";
     preferred-width: 430px;
     preferred-height: 840px;
@@ -309,12 +311,8 @@ export component AppWindow inherits Window {
             width: parent.width;
             height: parent.height;
             visible: root.selected-pane > root.desk-route && (root.showing-pane || root.navigation-progress > 0);
-            host: root.session.host;
             top-inset: back.y + back.height + 8px;
-            private property <[PaneFixture]> seeded: root.workspaces[root.selected-workspace].panes;
-            fresh: root.selected-pane >= self.seeded.length;
-            pane: self.fresh ? root.added-panes[root.selected-workspace][root.selected-pane - self.seeded.length]
-                             : self.seeded[max(0, root.selected-pane)];
+            changed visible => { if (self.visible) { root.prepare-recording(); } }
 
             back := BackButton {
                 label: "Back to workspaces";
