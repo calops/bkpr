@@ -30,6 +30,8 @@ Role MCP tools use the same managed launch authentication as channel tools. Nati
 
 `install/` describes native files and owned slots; maintained JSONC CST and `toml_edit` preserve unrelated syntax, while Saphyr only reads native Omp YAML policy. Use `url` for native file-URI resolution, not ad hoc escaping. Profile-scoped records bind executable/version and immutable asset hashes. Persistent commands carry `--installation` explicitly because native MCP clients may filter profile/XDG environment variables.
 
+Bulk updates enumerate and validate records and pending journals under the same per-harness lease as explicit writes. Rebuild native definitions at recorded paths, reject native file-selection drift, and never adopt unrecorded registrations.
+
 Omp's compiled legacy shim traverses relative imports, not `file:` re-exports; its discovery loader uses `pathdiff` so native package imports are rewritten. Keep the main-context binding guard. Parse TOML documents with `toml::from_str`; `Value::from_str` parses an individual value.
 
 The managed Omp extension owns its MCP child. Keep the tool catalog and execution in the Rust MCP server, and leave unrelated servers under Omp's configured host. Never accept another Omp process's daemon as proof of the caller's launch.

@@ -1,5 +1,7 @@
 //! OpenCode 2 native server/CLI plugins and dormant shared MCP configuration.
-use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
 use bkpr_protocol::HarnessKind;
 use serde_json::json;
 
@@ -93,13 +95,39 @@ pub(super) fn definition(paths: &Paths) -> Result<Definition> {
     } else {
         paths.env_path("OPENCODE_CONFIG_DIR", xdg.join("opencode"))?
     };
-    let server = if directory.join("opencode.jsonc").try_exists()? {
-        directory.join("opencode.jsonc")
-    } else if directory.join("opencode.json").try_exists()? {
-        directory.join("opencode.json")
+    definition_at(paths, &directory, server_config(&directory)?)
+}
+
+fn server_config(directory: &Path) -> Result<PathBuf> {
+    let jsonc = directory.join("opencode.jsonc");
+    let json = directory.join("opencode.json");
+    Ok(if jsonc.try_exists()? || !json.try_exists()? {
+        jsonc
     } else {
-        directory.join("opencode.jsonc")
-    };
+        json
+    })
+}
+
+/// Reuse the native server-file selector inside the recorded profile.
+pub(super) fn owned_definition(paths: &Paths, cli: &Path, server: &Path) -> Result<Definition> {
+    let directory = cli
+        .parent()
+        .context("missing OpenCode configuration directory")?;
+    ensure!(
+        cli == directory.join("cli.json") && server.parent() == Some(directory),
+        "unrecognized OpenCode profile paths"
+    );
+    let selected = server_config(directory)?;
+    ensure!(
+        selected == server,
+        "OpenCode now selects {}, not the owned file {}; resolve the native configuration selection before updating",
+        selected.display(),
+        server.display()
+    );
+    definition_at(paths, directory, selected)
+}
+
+fn definition_at(paths: &Paths, directory: &Path, server: PathBuf) -> Result<Definition> {
     let cli = directory.join("cli.json");
     let mut blockers = Vec::new();
     if !cli.try_exists()? && directory.join("tui.json").try_exists()? {
@@ -140,7 +168,7 @@ pub(super) fn definition(paths: &Paths) -> Result<Definition> {
         .to_string();
     let plugin = json!({ "package": package });
     let marker = "/bkpr/integrations/opencode/".to_owned();
-    blockers.extend(native_blockers(&directory, &marker)?);
+    blockers.extend(native_blockers(directory, &marker)?);
     let manifest = paths.manifest(HarnessKind::Opencode, &[server.as_path(), cli.as_path()]);
     let mut entries = vec![
         Entry::array(

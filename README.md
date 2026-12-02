@@ -154,7 +154,8 @@ bkpr install claude
 
 Antigravity (`agy`) requires installation. The other managed harnesses can use
 `bkpr run` without it. Run `bkpr install` on the machine and account that run
-the harness. It preserves unrelated settings. Claude and fresh managed Codex
+the harness. `bkpr install --update` updates all profiles with Bkpr ownership
+records without installing into new profiles. Claude and fresh managed Codex
 threads get named Bkpr collaboration defaults; native restrictions still apply.
 
 See the [harness reference](docs/reference.md#harness-capture) for recognized

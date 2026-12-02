@@ -27,7 +27,19 @@ fn native_home(paths: &Paths) -> Result<PathBuf> {
 
 /// Describe credential-free Codex MCP registration without native hook duplication.
 pub(super) fn definition(paths: &Paths) -> Result<Definition> {
-    let file = native_home(paths)?.join("config.toml");
+    definition_at(paths, native_home(paths)?.join("config.toml"))
+}
+
+/// Use the recorded canonical profile, never a new CODEX_HOME redirect.
+pub(super) fn owned_definition(paths: &Paths, file: &std::path::Path) -> Result<Definition> {
+    ensure!(
+        file.file_name().is_some_and(|name| name == "config.toml"),
+        "unrecognized Codex profile path"
+    );
+    definition_at(paths, file.to_owned())
+}
+
+fn definition_at(paths: &Paths, file: PathBuf) -> Result<Definition> {
     let manifest = paths.manifest(HarnessKind::Codex, &[&file]);
     let mut blockers = Vec::new();
     if let Some(bytes) = read_native(&file)? {

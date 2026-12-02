@@ -31,7 +31,11 @@ fn agent_directory(paths: &Paths) -> Result<std::path::PathBuf> {
 
 /// Plan Pi's native extension; MCP is registered only after managed activation.
 pub(super) fn definition(paths: &Paths) -> Result<Definition> {
-    let agent = agent_directory(paths)?;
+    definition_at(paths, &agent_directory(paths)?)
+}
+
+/// Plan the native extension at the recorded agent directory.
+pub(super) fn definition_at(paths: &Paths, agent: &std::path::Path) -> Result<Definition> {
     let bundle = Bundle::new(paths, HarnessKind::Pi, vec![
         Asset::borrowed("pi/index.ts", include_bytes!("../../../../../integration/pi/index.ts")),
         Asset::borrowed("shared/native.ts", include_bytes!("../../../../../integration/shared/native.ts")),
