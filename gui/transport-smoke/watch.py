@@ -37,16 +37,27 @@ def ocr_rows(data: bytes):
             if row["text"].strip()]
 
 
-def label_control(words, label, left=0, top=0):
+def label_control(words, label, left=0, top=0, *, beside=None):
+    if beside:
+        anchor = label_control(words, beside, left, top)
+        if anchor is None:
+            return None
+        _, y, _, h = anchor["text_bounds"]
+        words = [row for row in words if abs(top + int(row["top"]) + int(row["height"]) / 2 - (y + h / 2)) <= h]
     line_id = ("page_num", "block_num", "par_num", "line_num")
-    expected = label.casefold().split()
+    expected = "".join(label.casefold().split()).rstrip(".…")
     matches = []
     for _, group in groupby(words, key=lambda row: tuple(row[key] for key in line_id)):
         line = list(group)
-        for start in range(len(line) - len(expected) + 1):
-            run = line[start:start + len(expected)]
-            if [row["text"].strip().casefold() for row in run] == expected:
-                matches.append(run)
+        for start in range(len(line)):
+            text = ""
+            for end in range(start, len(line)):
+                text += line[end]["text"].strip().casefold().rstrip(".…")
+                if text == expected:
+                    matches.append(line[start:end + 1])
+                    break
+                if not expected.startswith(text):
+                    break
     if len(matches) != 1:
         return None
     boxes = [tuple(int(row[key]) for key in ("left", "top", "width", "height")) for row in matches[0]]
@@ -184,21 +195,46 @@ class NativeWindow:
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
 
-    def click_label(self, client, window, text, label, deadline):
+    def click_label(self, client, window, text, label, deadline, *, field=False, beside=None, bottom=False, form=False):
         def find(limit):
             self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
             data = ["--tessdata-dir", os.environ["TESSDATA_PREFIX"]] if os.environ.get("TESSDATA_PREFIX") else []
-            tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "11", "tsv",
+            tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "6" if form else "11", "tsv",
                                deadline=limit).stdout
-            return label_control(ocr_rows(tsv), text)
+            rows = ocr_rows(tsv)
+            if bottom:
+                with self.candidate.open("rb") as png:
+                    height = int.from_bytes(png.read(24)[20:24], "big")
+                rows = [r for r in rows if int(r["top"]) > height * 3 // 4]
+            return label_control(rows, text, beside=beside)
 
         try:
             control = self.await_window(client, find, text, deadline)
         finally:
             if self.candidate.exists():
                 shutil.copyfile(self.candidate, self.output / f"{label}.png")
-        self.command("xdotool", "mousemove", "--window", window, *control["tap"], "click", 1, deadline=deadline)
+        if field:
+            control["tap"][1] += 28
+        self.command("xdotool", "windowfocus", "--sync", window, "mousemove", "--window", window,
+                     *control["tap"], "click", 1, deadline=deadline)
         return control
+
+    def edit_host(self, client, window, config, pin, deadline, *, replace=False):
+        prefix = "replace" if replace else "create"
+        def press(*keys):
+            self.command("xdotool", "key", "--clearmodifiers", *keys, deadline=deadline)
+        self.click_label(client, window, "Edit host" if replace else "Set up host", prefix + "-start", deadline)
+        self.click_label(client, window, "IP address and port", prefix + "-form", deadline, field=True)
+        for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
+            press("ctrl+a")
+            self.command("xdotool", "type", "--clearmodifiers", "--delay", "1", "--", value, deadline=deadline)
+            press("Return")
+        # Enter in the pin field focuses the primary action; the next press activates it.
+        press("Return")
+        if replace:
+            self.click_label(client, window, "Keep editing", "replace-cancel", deadline, form=True)
+            press("Return")
+            self.click_label(client, window, "Replace", "replace-confirm", deadline, beside="Keep editing", form=True)
 
     def capture(self, client: subprocess.Popen, window: int, stage: str, deadline: float) -> dict:
         self.candidate.unlink(missing_ok=True)

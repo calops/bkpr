@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-foreground = ["dep:anyhow", "dep:bkpr-foreground-runtime", "dep:jni", "dep:serde_json", "bkpr-mobile-preview/foreground"]
+foreground = ["dep:anyhow", "dep:bkpr-foreground-runtime", "dep:jni", "bkpr-mobile-preview/foreground"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 bkpr-mobile-preview = { path = "../preview" }
@@ -16,5 +16,4 @@ slint = { version = "=1.19.1", default-features = false, features = ["backend-an
 anyhow = { version = "1", optional = true }
 bkpr-foreground-runtime = { path = "../foreground-runtime", optional = true }
 jni = { version = "=0.22.4", default-features = false, optional = true }
-serde_json = { version = "1", optional = true }
 

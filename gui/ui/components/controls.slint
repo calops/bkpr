@@ -31,18 +31,26 @@ export component FormField inherits VerticalLayout {
         border-width: 1px;
         border-color: root.editing ? Theme.accent : Theme.rule;
 
-        entry := TextInput {
-            x: 10px;
-            width: parent.width - 20px;
-            height: parent.height;
-            enabled: root.enabled;
-            single-line: true;
-            color: Theme.ink;
-            font-family: Theme.mono;
-            font-size: 15px;
-            vertical-alignment: center;
-            accessible-label: root.label;
-            accepted => { root.accepted(); }
+        Rectangle {
+            x: 10px; width: max(0px, parent.width - 20px);
+            height: parent.height; clip: true;
+            entry := TextInput {
+                private property <length> scroll-x;
+                x: -clamp(self.scroll-x, 0px, max(0px, self.width - parent.width));
+                width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                height: parent.height;
+                enabled: root.enabled;
+                single-line: true;
+                color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 15px;
+                vertical-alignment: center;
+                accessible-label: root.label;
+                cursor-position-changed(pos) => {
+                    self.scroll-x = clamp(-self.x, pos.x - parent.width + self.text-cursor-width, pos.x);
+                }
+                accepted => { root.accepted(); }
+            }
         }
     }
 }

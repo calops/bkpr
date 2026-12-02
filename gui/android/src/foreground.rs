@@ -1,6 +1,6 @@
 use crate::device_key::DeviceKeys;
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{EndpointRequest, HostPin, PaneBrowser};
+use bkpr_foreground_runtime::{EndpointRequest, HostProfile, PaneBrowser, SavedHost};
 use bkpr_mobile_preview::ForegroundPane;
 use slint::ComponentHandle as _;
 use slint::android::{
@@ -9,18 +9,20 @@ use slint::android::{
 };
 use std::{
     cell::{Cell, RefCell},
-    fs::{self, File},
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     thread,
 };
 
-fn load_endpoint(files: &Path, keys: &DeviceKeys, fingerprint: &str) -> Result<EndpointRequest> {
-    let config = serde_json::from_reader(
-        File::open(files.join("config.json")).context("No private SSH endpoint configured")?,
-    )
-    .context("Invalid SSH endpoint configuration")?;
+fn load_endpoint(
+    store: &SavedHost,
+    selected: HostProfile,
+    keys: &DeviceKeys,
+    fingerprint: &str,
+) -> Result<EndpointRequest> {
+    let (config, pin) = store.endpoint(selected)?;
     let key = keys.load()?.context("Device key no longer enrolled")?;
     ensure!(
         key.fingerprint() == fingerprint,
@@ -28,7 +30,7 @@ fn load_endpoint(files: &Path, keys: &DeviceKeys, fingerprint: &str) -> Result<E
     );
     Ok(EndpointRequest {
         config,
-        pin: HostPin::read(&files.join("host.pub"))?,
+        pin,
         identity: key.identity(),
     })
 }
@@ -39,7 +41,11 @@ enum KeyAction {
     Forget,
 }
 
-fn update_key(keys: &DeviceKeys, files: &Path, action: KeyAction) -> Result<Option<String>> {
+fn update_key(
+    keys: &DeviceKeys,
+    files: &Path,
+    action: KeyAction,
+) -> Result<Option<(String, String)>> {
     let key = match action {
         KeyAction::Load => keys.load()?,
         KeyAction::Create => Some(keys.generate()?),
@@ -53,7 +59,10 @@ fn update_key(keys: &DeviceKeys, files: &Path, action: KeyAction) -> Result<Opti
         let temporary = files.join("device.pub.new");
         fs::write(&temporary, key.public_line()).context("Could not export device public key")?;
         fs::rename(temporary, exported).context("Could not publish device public key")?;
-        Ok(Some(key.fingerprint().to_owned()))
+        Ok(Some((
+            key.fingerprint().to_owned(),
+            key.public_line().to_owned(),
+        )))
     } else {
         if let Err(error) = fs::remove_file(exported)
             && error.kind() != ErrorKind::NotFound
@@ -68,6 +77,7 @@ struct Host {
     view: ForegroundPane,
     browser: Rc<PaneBrowser>,
     files: PathBuf,
+    profile: SavedHost,
     keys: DeviceKeys,
     resumed: Cell<bool>,
     focused: Cell<bool>,
@@ -115,15 +125,18 @@ impl Host {
                 view.set_key_busy(false);
                 view.set_key_error(result.is_err());
                 match result {
-                    Ok(Some(fingerprint)) => {
+                    Ok(Some((fingerprint, line))) => {
+                        view.set_device_public_key(line.into());
                         view.set_message(slint::format!("Read-only foreground pane\nDevice key: {fingerprint}"));
                         view.set_key_fingerprint(fingerprint.into());
                     }
                     Ok(None) => {
+                        view.set_device_public_key("".into());
                         view.set_key_fingerprint("".into());
-                        view.set_message("Create a device key to identify this installation to the fixture host.".into());
+                        view.set_message("Create a device key, then authorize its public key on your SSH host.".into());
                     }
                     Err(error) => {
+                        view.set_device_public_key("".into());
                         view.set_key_fingerprint("".into());
                         view.set_message(slint::format!("Device key unavailable: {error:#}"));
                     }
@@ -149,11 +162,12 @@ impl Host {
         if self.view.get_key_busy() || self.view.get_key_error() {
             return;
         }
-        let files = self.files.clone();
+        let profile = self.profile.clone();
+        let selected = SavedHost::selection(&self.view);
         let keys = self.keys.clone();
         let fingerprint = self.view.get_key_fingerprint().to_string();
         self.browser
-            .connect(move || load_endpoint(&files, &keys, &fingerprint));
+            .connect(move || load_endpoint(&profile, selected?, &keys, &fingerprint));
     }
 }
 
@@ -172,6 +186,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
+    let profile = SavedHost::bind(&view, files.join("host-profile.json"));
     view.set_manual_connection(true);
     view.set_device_key_controls(true);
     view.set_can_connect(false);
@@ -180,6 +195,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
         view,
         browser,
         files,
+        profile,
         keys,
         resumed: Cell::new(false),
         focused: Cell::new(false),

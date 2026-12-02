@@ -36,6 +36,8 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 mod catalog;
 mod observer;
+mod profile;
+pub use profile::HostProfile;
 
 pub use catalog::{
     PaneCatalog, PaneEntry, SessionEntry, list_existing_panes, list_existing_sessions,
@@ -583,11 +585,16 @@ impl client::Handler for PinnedHost {
     }
 }
 
-fn exec_command(executable: &str, kind: ExecCommand) -> Result<String> {
+fn validate_remote_bkpr_bin(executable: &str) -> Result<()> {
     ensure!(
         Path::new(executable).is_absolute() && !executable.chars().any(char::is_control),
         "remote_bkpr_bin must be an absolute path without control characters"
     );
+    Ok(())
+}
+
+fn exec_command(executable: &str, kind: ExecCommand) -> Result<String> {
+    validate_remote_bkpr_bin(executable)?;
     // Match the native helper's POSIX single-quote convention. Session names
     // travel only in Hello, never in the remote shell command.
     let mut command = String::with_capacity(executable.len() + 31);

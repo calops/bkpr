@@ -1,5 +1,5 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, SceneScroll } from "components/controls.slint";
+import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
@@ -13,6 +13,8 @@ import { NewWorkspacePage } from "components/new-workspace.slint";
 
 import { ForegroundCatalog, CatalogItem } from "components/foreground-catalog.slint";
 export { CatalogItem } from "components/foreground-catalog.slint";
+import { HostProfilePage, HostDraft } from "components/host-profile.slint";
+export { HostDraft } from "components/host-profile.slint";
 
 component PhoneWindow inherits Window {
     out property <length> usable-width: max(0px, self.width - self.safe-area-insets.left - self.safe-area-insets.right);
@@ -486,6 +488,15 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> can-connect: true;
     in property <string> message: "Connecting to pane…";
     in property <string> key-fingerprint;
+    in property <string> device-public-key;
+    in property <bool> profile-controls;
+    in property <bool> profile-busy;
+    in-out property <bool> profile-open;
+    in property <HostDraft> profile-initial;
+    in property <string> profile-error;
+    callback edit-profile();
+    callback save-profile(HostDraft);
+    callback forget-profile();
     in property <string> catalog-heading;
     in property <[CatalogItem]> catalog-items;
     callback choose-item(string);
@@ -504,7 +515,7 @@ export component ForegroundPane inherits PhoneWindow {
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(event) => {
-            if (root.manual-connection && root.active && (event.text == Key.Back || event.text == Key.Escape)) {
+            if (!root.profile-open && root.manual-connection && root.active && (event.text == Key.Back || event.text == Key.Escape)) {
                 root.navigate-back();
                 return accept;
             }
@@ -520,25 +531,31 @@ export component ForegroundPane inherits PhoneWindow {
     if root.manual-connection && root.active: BackButton {
         label: "Back"; activated => { root.navigate-back(); }
     }
-    if Recording.columns == 0 && root.catalog-heading == "": Text {
+    if !root.profile-open && Recording.columns == 0 && root.catalog-heading == "": Text {
         x: 16px; width: root.usable-width - 32px;
-        text: root.message; color: Theme.ink; wrap: word-wrap;
+        text: (!root.active && root.profile-controls && root.profile-initial.address != ""
+            ? root.profile-initial.user + " @ " + root.profile-initial.address + "\n\n" : "")
+            + (!root.active && root.profile-error != "" ? root.profile-error : root.message);
+        color: Theme.ink; wrap: word-wrap;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if root.manual-connection: GlassIconButton {
+    if root.manual-connection && !root.profile-open: GlassIconButton {
         x: parent.width - self.width - 16px;
         y: parent.height - self.height - 16px;
         label: root.active ? "Disconnect" : root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
-             : root.device-key-controls && root.key-fingerprint == "" ? "Create device key" : "Connect";
+             : root.device-key-controls && root.key-fingerprint == "" ? "Create device key"
+             : root.profile-controls && root.profile-initial.address == "" ? "Set up host" : "Connect";
         icon: @image-url("icons/server.svg");
-        enabled: !root.key-busy && (root.active || root.can-connect);
+        enabled: !root.key-busy && !root.profile-busy && (root.active || root.can-connect);
         activated => {
             root.confirm-forget = false;
-            if (!root.device-key-controls || (!root.key-error && root.key-fingerprint != "")) { root.toggle-connection(); }
-            else { root.manage-key(false); }
+            if (root.active) { root.toggle-connection(); }
+            else if (root.device-key-controls && (root.key-error || root.key-fingerprint == "")) { root.manage-key(false); }
+            else if (root.profile-controls && root.profile-initial.address == "") { root.edit-profile(); }
+            else { root.toggle-connection(); }
         }
     }
-    if root.device-key-controls && !root.active && !root.key-busy && root.key-fingerprint != "": GlassIconButton {
+    if !root.profile-open && root.device-key-controls && !root.active && !root.key-busy && root.key-fingerprint != "": GlassIconButton {
         x: 16px; y: parent.height - self.height - 16px;
         label: root.confirm-forget ? "Confirm forget" : "Forget key";
         icon: @image-url("icons/server.svg");
@@ -547,5 +564,35 @@ export component ForegroundPane inherits PhoneWindow {
             if (root.confirm-forget) { root.manage-key(true); }
             root.confirm-forget = !root.confirm-forget;
         }
+    }
+    if root.profile-controls && !root.profile-open && !root.active && root.profile-initial.address != "": GlassIconButton {
+        x: parent.width - self.width - 16px; y: 16px;
+        label: "Edit host"; icon: @image-url("icons/settings.svg");
+        enabled: root.can-connect && !root.profile-busy;
+        activated => { root.edit-profile(); }
+    }
+    if !root.profile-open && !root.active && root.device-public-key != "": HorizontalLayout {
+        x: 16px; width: root.usable-width - 32px;
+        y: parent.height - self.height - 82px; height: 38px; spacing: 8px;
+        key-line := TextInput {
+            min-width: 0px; horizontal-stretch: 1;
+            read-only: true; single-line: true;
+            text: root.device-public-key;
+            accessible-label: "Device SSH public key";
+            color: Theme.secondary; font-family: Theme.mono;
+            vertical-alignment: center;
+        }
+        PillButton {
+            label: self.caption; caption: "Copy public key";
+            enabled: root.can-connect && !root.key-busy;
+            activated => { key-line.select-all(); key-line.copy(); }
+        }
+    }
+    if root.profile-open: HostProfilePage {
+        active: true; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
+        error-message: root.profile-error;
+        save(value) => { root.save-profile(value); }
+        forget => { root.forget-profile(); }
+        cancel => { root.profile-open = false; }
     }
 }

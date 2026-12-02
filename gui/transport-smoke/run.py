@@ -623,6 +623,10 @@ def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
     }
 
 
+def public_host_line(path: Path) -> str:
+    return " ".join(path.read_text().split()[:2])
+
+
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
                      user: str, entry: Path, watch_state, observe_scenes, detached_state) -> None:
@@ -696,7 +700,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
     config = {"address": f"10.0.2.2:{listener.getsockname()[1]}", "username": user, "remote_bkpr_bin": str(bkpr)}
     report["loopback_via"] = "10.0.2.2"
-    with android.staged(apk, config, (ssh_root / "wrong-host.pub").read_bytes()):
+    with android.installed_fixture(apk):
         android.launch()
         report["key_setup"] = setup = android.capture("android-key-setup", "Create device key",
                                                       time.monotonic() + COMMAND_TIMEOUT)
@@ -710,16 +714,18 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report["device_key"] = {"algorithm": public.split(b" ", 1)[0].decode(),
                                 "public_sha256": hashlib.sha256(public).hexdigest(),
                                 "create_tap_monotonic_ns": key_created_at, "private_key_file_absent": True}
+        android.edit_host(config, public_host_line(ssh_root / "wrong-host.pub"), replace=False)
         report["ready"] = ready = android.capture("android-ready", "Connect", time.monotonic() + COMMAND_TIMEOUT)
 
         def verify_device_identity():
             require(android.process() == app_pid and android.device_key() == public,
                     "the same Android app process did not retain the original device key")
 
-        connect_control = reject_wrong_pin(ready["control"])
+        reject_wrong_pin(ready["control"])
         verify_device_identity()
         require(watch_state(MARKER, 0, "before") == report["before_attach"], "wrong pin changed the private pane")
-        android.stage_file("host.pub", (ssh_root / "host.pub").read_bytes())
+        android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=True)
+        connect_control = android.capture("android-trust-replaced", "Connect", time.monotonic() + COMMAND_TIMEOUT)["control"]
 
         def home(_control):
             android.home()
@@ -911,26 +917,27 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                 exercise_catalog(owned, listener, bridge, sshd, bkpr, client, client_env, ssh_root,
                                  user, entry, session, before, owner_state, receipt)
             else:
-                config = root / "client.json"
-                write_json(config, {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user,
-                                    "remote_bkpr_bin": str(bkpr)})
-                argv = [client, "--config", config, "--private-key", ssh_root / "client", "--session", SESSION,
-                        "--pane", created["pane_id"], "--pin"]
-                code, stdout, stderr, log, _ = ssh_attempt(owned, listener, sshd, [*argv, ssh_root / "wrong-host.pub"],
-                                                           client_env, "wrong-pin")
-                require(code > 0 and not stdout.strip() and "SSH host key pin mismatch" in stderr,
-                        f"wrong host pin was not specifically refused (exit {code}): {stderr.strip()}")
-                require(not entry.exists() and "userauth-request" not in log and "Accepted publickey" not in log,
-                        "wrong host pin reached SSH user authentication or the helper")
-                receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+                details = {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user,
+                           "remote_bkpr_bin": str(bkpr)}
                 navigate = None
                 if watch_output is not None:
                     def navigate(process, deadline):
                         window_id = window.find(process, deadline)
                         controls = watch_receipt["catalog_controls"] = []
+                        window.edit_host(process, window_id, details, public_host_line(ssh_root / "wrong-host.pub"), deadline)
+                        require(not select.select([listener], [], [], 0)[0], "saving a host opened SSH")
+                        window.click_label(process, window_id, "Connect", "connect-wrong-host", deadline, bottom=True)
+                        log_path = root / "enrolled-wrong-host.sshd"
+                        rejected = start_sshd(owned, listener, sshd, "wrong host", log_path)
+                        rejected.wait(timeout=max(0, deadline - time.monotonic()))
+                        require("Remote protocol version" in log_path.read_text() and "userauth-request" not in log_path.read_text()
+                                and not entry.exists(), "saved wrong host reached SSH authentication")
+                        receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+                        window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
+                        require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
                         for label, route, caption in (("list-sessions", b"list", "Connect"),
                                                       ("list-panes", b"helper", SESSION)):
-                            controls.append(window.click_label(process, window_id, caption, label, deadline))
+                            controls.append(window.click_label(process, window_id, caption, label, deadline, bottom=route == b"list"))
                             entry.unlink(missing_ok=True)
                             server = start_sshd(owned, listener, sshd, label, root / f"{label}.sshd")
                             require(run_forced_helper(owned, bridge, bkpr, label, deadline,
@@ -939,9 +946,22 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                             server.wait(timeout=max(0, deadline - time.monotonic()))
                         controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
                         entry.unlink(missing_ok=True)
-                    argv = [client, "--config", config, "--private-key", ssh_root / "client", "--pin"]
+                    argv = [client, "--profile", root / "profile.json", "--private-key", ssh_root / "client"]
+                else:
+                    config = root / "client.json"
+                    write_json(config, details)
+                    base = [client, "--config", config, "--private-key", ssh_root / "client", "--session", SESSION,
+                            "--pane", created["pane_id"], "--pin"]
+                    code, stdout, stderr, log, _ = ssh_attempt(owned, listener, sshd, [*base, ssh_root / "wrong-host.pub"],
+                                                               client_env, "wrong-pin")
+                    require(code > 0 and not stdout.strip() and "SSH host key pin mismatch" in stderr,
+                            f"wrong host pin was not specifically refused (exit {code}): {stderr.strip()}")
+                    require(not entry.exists() and "userauth-request" not in log and "Accepted publickey" not in log,
+                            "wrong host pin reached SSH user authentication or the helper")
+                    receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+                    argv = [*base, ssh_root / "host.pub"]
                 code, stdout, stderr, log, helper_status = ssh_attempt(
-                    owned, listener, sshd, [*argv, ssh_root / "host.pub"],
+                    owned, listener, sshd, argv,
                     client_env, "correct-pin", bridge=(bridge, bkpr), observe=observe, navigate=navigate)
                 if code != 0:
                     helper_log = root / "correct-pin-helper.stderr"
