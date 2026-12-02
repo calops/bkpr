@@ -67,10 +67,9 @@ export component WorkspaceChat inherits Rectangle {
     }
     if root.channels-open: TouchArea { clicked => { root.channels-open = false; } }
     rail := GlassSurface {
-        width: min(292px, root.width - 28px); height: 44px;
-        x: (root.width - self.width) / 2;
+        x: back-button.x; width: root.width - 2 * self.x; height: back-button.height;
         y: back-button.y + back-button.height + 8px;
-        tint: Theme.card-face; tint-opacity: 1;
+        tint: Theme.card-face;
         Rectangle { border-radius: parent.border-radius; background: Theme.pill-tint; }
         property <length> inner: self.width - 6px;
         property <length> short-tab: self.inner * 0.235;
@@ -121,7 +120,6 @@ export component WorkspaceChat inherits Rectangle {
     breadcrumb := GlassSurface {
         x: back-button.x + back-button.width + 8px; y: back-button.y;
         width: crumbs.width + 26px; height: back-button.height;
-        tint-opacity: 0.97;
     }
     crumbs := HorizontalLayout {
         x: breadcrumb.x + 13px; y: breadcrumb.y; height: breadcrumb.height;

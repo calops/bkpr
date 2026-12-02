@@ -70,12 +70,11 @@ export component Panel inherits Rectangle {
 
 export component GlassSurface inherits Rectangle {
     in property <color> tint: Theme.canvas;
-    in property <float> tint-opacity: Theme.dark ? 0.68 : 0.73;
     in property <float> focus-rim-opacity: 0;
 
     border-radius: self.height / 2;
     backdrop-blur: 8px;
-    background: root.tint.with-alpha(root.tint-opacity);
+    background: root.tint.with-alpha(Theme.dark ? 0.68 : 0.73);
     border-width: 1px;
     border-color: root.focus-rim-opacity > 0
         ? Theme.accent.with-alpha(root.focus-rim-opacity)
