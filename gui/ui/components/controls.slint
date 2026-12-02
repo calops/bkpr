@@ -119,10 +119,11 @@ export component ButtonFace inherits Rectangle {
 export component PillButton inherits ActionSurface {
     in property <string> caption;
     in property <image> icon;
+    in property <bool> primary;
     preferred-width: face.preferred-width;
     height: 44px;
     border-radius: self.height / 2;
-    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; }
+    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; primary: root.primary; }
 }
 
 export component SceneScroll inherits Rectangle {

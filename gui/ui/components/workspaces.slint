@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, ButtonFace, Caps, Panel, PillButton } from "controls.slint";
+import { ActionSurface, Caps, Panel, PillButton } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
@@ -217,6 +217,7 @@ export component WorkspaceCard inherits Panel {
     callback new-agent();
     callback reveal(length, length);
 
+    private property <bool> expanded: false;
     private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
     private property <bool> narrow: root.width < 260px;
     private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
@@ -232,13 +233,15 @@ export component WorkspaceCard inherits Panel {
 
     group := VerticalLayout {
         padding: 3px;
-        chat-action := ActionSurface {
+        Rectangle {
             height: workspace-heading.preferred-height;
-            border-radius: Theme.card-radius - 3px;
-            enabled: root.enabled;
-            label: "Open chat for " + root.workspace.name + ", " + PaneStyle.host-label(root.workspace);
-            activated => { root.open-chat(); }
-            focused => { root.reveal(self.absolute-position.y, self.height); }
+            ActionSurface {
+                border-radius: Theme.card-radius - 3px;
+                enabled: root.enabled;
+                label: (root.expanded ? "Collapse " : "Expand ") + root.workspace.name;
+                activated => { root.expanded = !root.expanded; }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
 
             Image {
                 x: 9px;
@@ -286,8 +289,11 @@ export component WorkspaceCard inherits Panel {
                         }
                     }
 
-                    ButtonFace {
-                        width: self.preferred-width;
+                    chat-action := PillButton {
+                        label: "Open chat for " + root.workspace.name;
+                        enabled: root.enabled;
+                        activated => { root.open-chat(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
                         caption: "Open chat";
                         icon: @image-url("../icons/comment.svg");
                         primary: true;
@@ -307,7 +313,7 @@ export component WorkspaceCard inherits Panel {
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Caps {
-                        text: root.pane-count + (root.pane-count == 1 ? " pane" : " panes");
+                        text: root.pane-count + (root.pane-count == 1 ? " pane" : " panes") + (root.expanded ? " ▾" : " ▸");
                         font-size: 12px;
                         letter-spacing: 0px;
                         font-weight: 500;
@@ -330,8 +336,8 @@ export component WorkspaceCard inherits Panel {
             }
         }
 
-        Rectangle { height: 4px; }
-        for index in root.pane-count: PaneRow {
+        if root.expanded: Rectangle { height: 4px; }
+        for index in (root.expanded ? root.pane-count : 0): PaneRow {
             pane: index < root.workspace.panes.length ? root.workspace.panes[index]
                 : root.added-panes[index - root.workspace.panes.length];
             compact: root.compact;
@@ -342,6 +348,8 @@ export component WorkspaceCard inherits Panel {
         }
 
         HorizontalLayout {
+            visible: root.expanded;
+            height: root.expanded ? 53px : 0px;
             alignment: center;
             padding-top: 4px; padding-bottom: 5px;
             spacing: 8px;
