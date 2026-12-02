@@ -83,11 +83,11 @@ async function openPreview(page, viewport, url, mode, signal) {
     }
     assert(Number.isSafeInteger(lastIndex) && lastIndex >= fixtureEdges.length,
         `${preview.href}: replay bridge was not ready at index 0 with at least ${fixtureEdges.length} events`);
-    // Auto-open includes Slint's 220 ms route animation. Budget that animation
+    // Auto-open includes Slint's 300 ms route animation. Budget that animation
     // only at startup; normal transitions use frame opportunities, not a sleep.
     const actual = await evaluate(page, `(async () => {
         await document.fonts.ready;
-        const until = performance.now() + 250;
+        const until = performance.now() + 350;
         while (await (${nextFrame}) < until) {}
         ${doubleFrame}
         return { width: innerWidth, height: innerHeight, dpr: devicePixelRatio };

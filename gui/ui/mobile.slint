@@ -79,13 +79,13 @@ export component AppWindow inherits PhoneWindow {
     private property <int> new-workspace-route: root.sessions-route - 4;
     private property <bool> naming-workspace: root.view == root.new-workspace-route;
     private property <float> naming-progress: root.naming-workspace ? 1 : 0;
-    animate naming-progress { duration: Theme.navigation; easing: ease-out; }
+    animate naming-progress { duration: Theme.navigation; easing: Theme.travel; }
     private property <bool> configuring: root.view == root.host-route;
     private property <float> host-progress: root.configuring ? 1 : 0;
-    animate host-progress { duration: Theme.navigation; easing: ease-out; }
+    animate host-progress { duration: Theme.navigation; easing: Theme.travel; }
     private property <bool> attaching: root.view == root.attach-route;
     private property <float> attach-progress: root.attaching || root.configuring ? 1 : 0;
-    animate attach-progress { duration: Theme.navigation; easing: ease-out; }
+    animate attach-progress { duration: Theme.navigation; easing: Theme.travel; }
     private property <int> view: root.sessions-route;
     private property <bool> listing: root.view == root.sessions-route;
     private property <int> entry-workspace: -1;
@@ -108,7 +108,7 @@ export component AppWindow inherits PhoneWindow {
     in property <[int]> waiting;
     in property <[int]> unread;
     private property <float> list-progress: root.listing || root.attaching || root.configuring ? 0 : 1;
-    animate list-progress { duration: Theme.navigation; easing: ease-out; }
+    animate list-progress { duration: Theme.navigation; easing: Theme.travel; }
     // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
     private property <int> desk-route: -3;
     in property <[string]> channel-names;
@@ -120,7 +120,7 @@ export component AppWindow inherits PhoneWindow {
     private property <int> selected-workspace: 0;
     private property <int> selected-pane: -1;
     private property <float> navigation-progress: root.showing-pane || root.chatting ? 1 : 0;
-    animate navigation-progress { duration: Theme.navigation; easing: ease-in-out; }
+    animate navigation-progress { duration: Theme.navigation; easing: Theme.travel; }
 
     private property <ProjectFixture> mux-project: { name: "bkpr", accent: ProjectAccent.blue };
     private property <ProjectFixture> browser-project: { name: "kittybrowser", accent: ProjectAccent.violet };
@@ -372,7 +372,7 @@ export component AppWindow inherits PhoneWindow {
             changed visible => { if (self.visible) { root.show-recording(root.replay-index); } }
             Text {
                 x: 70px; y: 14px; height: 44px;
-                text: "Recorded pane · offline"; color: Recording.caret;
+                text: "Recorded pane · offline"; color: Theme.ink;
                 font-family: TerminalFont.family; font-size: 13px; vertical-alignment: center;
             }
 

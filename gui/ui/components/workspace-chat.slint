@@ -77,7 +77,7 @@ export component WorkspaceChat inherits Rectangle {
     private property <[SamplePost]> history: root.channel == 0 ? root.workspace.desk : root.channel == 1 ? root.workspace.team : [];
     in-out property <bool> channels-open;
     private property <float> menu-progress: root.channels-open ? 1 : 0;
-    animate menu-progress { duration: Theme.navigation; easing: ease-out; }
+    animate menu-progress { duration: Theme.navigation; easing: Theme.travel; }
     function show-latest() { thread.content-y = min(0px, thread.height - thread.content-height); }
     changed active => { root.channels-open = false; if (root.active) { root.show-latest(); } }
     changed channel => { if (root.active) { root.show-latest(); } }
@@ -124,7 +124,7 @@ export component WorkspaceChat inherits Rectangle {
             background: Theme.dark ? Theme.ink.mix(Theme.canvas, 0.32) : Theme.canvas;
             drop-shadow-offset-y: 1px; drop-shadow-blur: 3px;
             drop-shadow-color: black.with-alpha(Theme.dark ? 0.48 : 0.18);
-            animate x, width { duration: Theme.navigation; easing: ease-out; }
+            animate x, width { duration: Theme.navigation; easing: Theme.travel; }
         }
         HorizontalLayout {
             padding: 3px;
@@ -198,7 +198,7 @@ export component WorkspaceChat inherits Rectangle {
                         : send.action-hovered ? Theme.ink.mix(Theme.canvas, 0.82) : Theme.ink;
                     property <color> glyph: send.enabled ? Theme.canvas : Theme.muted;
                     property <color> rim: send.action-has-focus ? Theme.accent : transparent;
-                    animate face, glyph, rim { duration: Theme.feedback; easing: ease-out; }
+                    animate face, glyph, rim { duration: Theme.feedback; easing: Theme.response; }
                     background: self.face; border-width: 1px; border-color: self.rim;
                     Path {
                         width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
