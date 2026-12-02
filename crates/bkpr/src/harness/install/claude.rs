@@ -60,19 +60,23 @@ fn native_paths(paths: &Paths) -> Result<(PathBuf, PathBuf)> {
         paths.home.join(format!(".claude{suffix}.json"))
     };
     // Claude 2.1.322 still selects an existing writable or populated legacy file.
+    let global = legacy_global(&directory)?.unwrap_or(current);
+    Ok((directory.join("settings.json"), global))
+}
+
+fn legacy_global(directory: &Path) -> Result<Option<PathBuf>> {
     let legacy = directory.join(".config.json");
-    let global = match fs::metadata(&legacy) {
+    match fs::metadata(&legacy) {
         Ok(metadata)
             if metadata.is_file()
                 && (metadata.len() != 0 || metadata.permissions().mode() & 0o222 != 0) =>
         {
-            legacy
+            Ok(Some(legacy))
         }
-        Ok(_) => current,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => current,
-        Err(error) => return Err(error).context("inspect Claude legacy configuration"),
-    };
-    Ok((directory.join("settings.json"), global))
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("inspect Claude legacy configuration"),
+    }
 }
 
 fn read_settings(path: &Path) -> Result<Option<Value>> {
@@ -283,9 +287,54 @@ pub(super) fn launch_mcp(
     )
 }
 
+/// Reuse the native file selector without guessing the profile from the environment.
+pub(super) fn owned_definition(
+    paths: &Paths,
+    settings: &Path,
+    global: &Path,
+) -> Result<Definition> {
+    let directory = settings
+        .parent()
+        .context("missing Claude settings directory")?;
+    let name = global.file_name().and_then(|name| name.to_str());
+    ensure!(
+        settings == directory.join("settings.json")
+            && match name {
+                Some(".config.json") => global.parent() == Some(directory),
+                Some(".claude.json" | ".claude-custom-oauth.json") => {
+                    global.parent() == Some(directory)
+                        || global
+                            .parent()
+                            .is_some_and(|home| directory == home.join(".claude"))
+                }
+                _ => false,
+            },
+        "unrecognized Claude profile paths"
+    );
+    let legacy = legacy_global(directory)?;
+    ensure!(
+        if name == Some(".config.json") {
+            legacy.as_deref() == Some(global)
+        } else {
+            legacy.is_none()
+        },
+        "Claude no longer selects the owned file {}; resolve the native configuration selection before updating",
+        global.display()
+    );
+    definition_at(paths, settings.to_owned(), global.to_owned())
+}
+
 /// Describe credential-free native Claude registration for the current account.
 pub(super) fn definition(paths: &Paths) -> Result<Definition> {
     let (settings_file, global_file) = native_paths(paths)?;
+    definition_at(paths, settings_file, global_file)
+}
+
+fn definition_at(
+    paths: &Paths,
+    settings_file: PathBuf,
+    global_file: PathBuf,
+) -> Result<Definition> {
     let manifest = paths.manifest(HarnessKind::Claude, &[&settings_file, &global_file]);
     let mcp = registration(&paths.program, Some(&manifest))?;
     let native_command = command(&mcp);

@@ -1,5 +1,6 @@
 //! Explicit, profile-scoped native installation; launch authority is never persisted.
 mod agy;
+mod bulk;
 mod claude;
 mod codex;
 mod config;
@@ -70,11 +71,11 @@ pub(crate) fn command() -> clap::Command {
     use clap::{Arg, ArgAction, ArgGroup};
     clap::Command::new("install")
         .about("Install a supported harness's native Bkpr integration")
-        .long_about("Manage the current account/profile's native integration. Credentials remain launch-local. Installation does not grant tool approval or workspace trust. This command does not restart harnesses. Inspect and dry-run never write files.")
-        .arg(Arg::new("harness").required(true).value_parser(["claude", "codex", "omp", "pi", "opencode", "opencode2", "agy", "antigravity"]))
+        .long_about("Manage native integrations for this account. With no harness, --update updates only Bkpr-owned profiles with ownership records. To migrate a legacy Antigravity registration without an ownership record, use bkpr install agy --update explicitly. Credentials remain launch-local. Installation does not grant tool approval or workspace trust. This command does not restart harnesses. Inspect and dry-run never write files.")
+        .arg(Arg::new("harness").required_unless_present("update").value_parser(["claude", "codex", "omp", "pi", "opencode", "opencode2", "agy", "antigravity"]))
         .arg(Arg::new("inspect").long("inspect").action(ArgAction::SetTrue).help("Inspect configuration, ownership and known native policy restrictions"))
         .arg(Arg::new("dry-run").long("dry-run").action(ArgAction::SetTrue).help("Validate and show installation changes without writing"))
-        .arg(Arg::new("update").long("update").action(ArgAction::SetTrue).help("Update a previously owned integration without replacing foreign settings"))
+        .arg(Arg::new("update").long("update").action(ArgAction::SetTrue).help("Update the selected integration, or all owned profiles if no harness is given"))
         .arg(Arg::new("uninstall").long("uninstall").action(ArgAction::SetTrue).help("Remove this profile's owned integration, preserving unrelated settings"))
         .group(ArgGroup::new("operation").args(["inspect", "dry-run", "update", "uninstall"]).multiple(false))
         .arg(Arg::new("json").long("json").action(ArgAction::SetTrue).help("Print a structured installation report"))
@@ -113,12 +114,41 @@ struct Manifest {
 #[derive(Serialize)]
 struct Report {
     harness: HarnessKind,
-    status: String,
+    status: &'static str,
+    #[serde(serialize_with = "serialize_report_path")]
     installation: PathBuf,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    native_paths: Vec<PathBuf>,
     loaded: &'static str,
     changes: Vec<PathBuf>,
     blockers: Vec<String>,
     notes: Vec<String>,
+}
+
+fn serialize_report_path<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.display())
+}
+
+impl Report {
+    fn new(harness: HarnessKind, installation: PathBuf) -> Self {
+        Self {
+            harness,
+            status: "not_installed",
+            installation,
+            native_paths: Vec::new(),
+            loaded: "unknown",
+            changes: Vec::new(),
+            blockers: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.status, "blocked" | "conflict" | "incomplete" | "error")
+    }
 }
 struct Change {
     path: PathBuf,
@@ -137,6 +167,13 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
     }
+}
+
+fn install_lease(root: &Path) -> Result<Lease> {
+    directory(root, true)?;
+    let file = private_file(&root.join("install.lock"), true)?;
+    FileExt::lock_exclusive(&file)?;
+    Ok(Lease(file))
 }
 
 fn paths() -> Result<Paths> {
@@ -505,6 +542,27 @@ fn journal(path: &Path, kind: HarnessKind) -> Result<Option<Journal>> {
         }
     }
     Ok(result)
+}
+
+struct Ownership {
+    previous: Option<Manifest>,
+    pending: Option<Journal>,
+}
+
+impl Ownership {
+    fn read(path: &Path, kind: HarnessKind) -> Result<Self> {
+        Ok(Self {
+            previous: record(path, kind)?,
+            pending: journal(&path.with_file_name("pending.json"), kind)?,
+        })
+    }
+
+    fn latest(&self) -> Option<&Manifest> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.owners.last())
+            .or(self.previous.as_ref())
+    }
 }
 fn matches_file(file: &StoredFile) -> Result<bool> {
     let Some(bytes) = read(&file.path)? else {
@@ -1162,9 +1220,10 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
             return Ok(code);
         }
     };
-    let name = matches
-        .get_one::<String>("harness")
-        .context("missing native harness")?;
+    let json = matches.get_flag("json");
+    let Some(name) = matches.get_one::<String>("harness") else {
+        return bulk::run(json);
+    };
     let kind = match name.as_str() {
         "claude" => HarnessKind::Claude,
         "codex" => HarnessKind::Codex,
@@ -1185,51 +1244,64 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
     } else {
         Mode::Install
     };
-    let paths = paths()?;
-    let definition = definition(&paths, kind, &[], mode != Mode::Inspect)?;
-    let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
+    let report = maintain_selected(&paths()?, kind, mode)?;
+    print_report(&report, json, false)?;
+    Ok(i32::from(report.failed()))
+}
+
+fn maintain_selected(paths: &Paths, kind: HarnessKind, mode: Mode) -> Result<Report> {
+    let definition = definition(paths, kind, &[], mode != Mode::Inspect)?;
     let root = paths.data.join(kind.as_str());
+    let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
     let absent =
-        mode == Mode::Uninstall && !root.exists() && legacy_agy(&definition, &paths)?.is_none();
+        mode == Mode::Uninstall && !root.exists() && legacy_agy(&definition, paths)?.is_none();
     let _lock = if readonly || absent {
         None
     } else {
-        directory(&root, true)?;
-        let file = private_file(&root.join("install.lock"), true)?;
-        FileExt::lock_exclusive(&file)?;
-        Some(Lease(file))
+        Some(install_lease(&root)?)
     };
-    let manifest_path = location(&paths, &definition)?;
-    let mut report = Report {
-        harness: kind,
-        status: "not_installed".into(),
-        installation: manifest_path.clone(),
-        loaded: "unknown",
-        changes: Vec::new(),
-        blockers: definition.blockers.clone(),
-        notes: definition.notes.clone(),
-    };
+    let manifest = location(paths, &definition)?;
+    let mut report = Report::new(kind, manifest);
     if absent {
-        print_report(&report, matches.get_flag("json"))?;
-        return Ok(0);
+        report.blockers = definition.blockers;
+        report.notes = definition.notes;
+        return Ok(report);
     }
-    let previous = record(&manifest_path, kind)?;
-    let pending_path = manifest_path.with_file_name("pending.json");
-    let pending = journal(&pending_path, kind)?;
-    let interrupted = pending.is_some();
-    let legacy = if previous.is_none() && pending.is_none() {
-        legacy_agy(&definition, &paths)?
+    let ownership = Ownership::read(&report.installation, kind)?;
+    let legacy = if ownership.latest().is_none() {
+        legacy_agy(&definition, paths)?
     } else {
         None
     };
+    if maintain(paths, definition, mode, ownership, legacy, &mut report)? {
+        collect_bundles(paths, mode, &mut report);
+    }
+    Ok(report)
+}
+
+// Returns whether this operation should collect obsolete bundles while its lease is held.
+fn maintain(
+    paths: &Paths,
+    mut definition: Definition,
+    mode: Mode,
+    ownership: Ownership,
+    legacy: Option<Manifest>,
+    report: &mut Report,
+) -> Result<bool> {
+    let kind = definition.kind;
+    let readonly = matches!(mode, Mode::Inspect | Mode::DryRun);
+    let Ownership { previous, pending } = ownership;
+    let interrupted = pending.is_some();
+    let has_legacy = legacy.is_some();
     let owners = pending
-        .as_ref()
-        .map(|pending| pending.owners.clone())
-        .unwrap_or_else(|| previous.iter().chain(legacy.iter()).cloned().collect());
+        .map(|pending| pending.owners)
+        .unwrap_or_else(|| previous.iter().cloned().chain(legacy).collect());
+    report.blockers = std::mem::take(&mut definition.blockers);
+    report.notes = std::mem::take(&mut definition.notes);
     if interrupted {
         report.notes.push("A previous operation did not confirm its commit; use --update or --uninstall to repair exact owned values.".into());
     }
-    if legacy.is_some() {
+    if has_legacy {
         report.notes.push(
             "An exact legacy Bkpr AGY registration can be migrated to owned durable installation."
                 .into(),
@@ -1239,29 +1311,22 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
     {
         report.notes.push("Run bkpr install omp --update with this profile selected to migrate its Bkpr-owned MCP registration.".into());
     }
-    if mode != Mode::Uninstall && !definition.blockers.is_empty() {
-        report.status = "blocked".into();
-        print_report(&report, matches.get_flag("json"))?;
-        return Ok(1);
+    if mode != Mode::Uninstall && !report.blockers.is_empty() {
+        report.status = "blocked";
+        return Ok(false);
     }
     if mode == Mode::Uninstall && owners.is_empty() {
-        match gc::collect(&paths, kind, true) {
-            Ok(notes) => report.notes.extend(notes),
-            Err(_) => report.notes.push("Obsolete-bundle cleanup could not be completed safely; existing files were retained.".into()),
-        }
-        print_report(&report, matches.get_flag("json"))?;
-        return Ok(0);
+        return Ok(true);
     }
     if interrupted && !matches!(mode, Mode::Update | Mode::Uninstall | Mode::Inspect) {
         bail!("integration operation is incomplete; use --update or --uninstall");
     }
-    let plan = match plan(&definition, &paths, &owners, mode) {
+    let plan = match plan(&definition, paths, &owners, mode) {
         Ok(plan) => plan,
         Err(error) if mode == Mode::Inspect => {
-            report.status = "conflict".into();
+            report.status = "conflict";
             report.notes.push(format!("{error:#}"));
-            print_report(&report, matches.get_flag("json"))?;
-            return Ok(1);
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
@@ -1286,23 +1351,17 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
         "configured"
     } else {
         "update_required"
-    }
-    .into();
+    };
     if readonly {
-        print_report(&report, matches.get_flag("json"))?;
-        return Ok(i32::from(interrupted));
+        return Ok(false);
     }
-    if mode == Mode::Install
-        && !owners.is_empty()
-        && legacy.is_none()
-        && report.status != "configured"
-    {
+    if mode == Mode::Install && !owners.is_empty() && !has_legacy && report.status != "configured" {
         bail!("integration has changed; inspect it and use --update");
     }
     if mode == Mode::Install && report.status == "configured" {
-        print_report(&report, matches.get_flag("json"))?;
-        return Ok(0);
+        return Ok(false);
     }
+    let manifest_path = &report.installation;
     directory(
         manifest_path
             .parent()
@@ -1312,32 +1371,47 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<i32> {
     if mode != Mode::Uninstall {
         publish_bundle(&definition)?;
     }
-    commit(&plan, &manifest_path, mode == Mode::Uninstall)?;
+    commit(&plan, manifest_path, mode == Mode::Uninstall)?;
     if plan.retired_claude_approvals != 0 {
         report.notes.push(format!(
             "Removed {} legacy Claude allow rule(s) identified as Bkpr-owned.",
             plan.retired_claude_approvals
         ));
     }
-    match gc::collect(&paths, kind, mode == Mode::Uninstall) {
-        Ok(notes) => report.notes.extend(notes),
-        Err(_) => report.notes.push("Native commit succeeded; obsolete-bundle cleanup could not be completed safely. Existing files were retained.".into()),
+    if interrupted {
+        report
+            .notes
+            .push("The interrupted installation was repaired.".into());
     }
     report.status = if mode == Mode::Uninstall {
         "uninstalled"
     } else {
         "configured"
-    }
-    .into();
+    };
     report.notes.push("Native configuration changes are durable; already running harnesses were not restarted. No tool approval or workspace trust was granted.".into());
-    print_report(&report, matches.get_flag("json"))?;
-    Ok(0)
+    Ok(true)
 }
-fn print_report(report: &Report, json: bool) -> Result<()> {
+
+fn collect_bundles(paths: &Paths, mode: Mode, report: &mut Report) {
+    match gc::collect(paths, report.harness, mode == Mode::Uninstall) {
+        Ok(notes) => report.notes.extend(notes),
+        Err(_) => report.notes.push(
+            "Obsolete-bundle cleanup could not be completed safely; existing files were retained."
+                .into(),
+        ),
+    }
+}
+fn print_report(report: &Report, json: bool, show_profile: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string(report)?);
     } else {
         println!("{} integration: {}", report.harness.as_str(), report.status);
+        if show_profile {
+            println!("  Ownership: {}", report.installation.display());
+            for path in &report.native_paths {
+                println!("  Native: {}", path.display());
+            }
+        }
         for path in &report.changes {
             println!("  {}", path.display());
         }

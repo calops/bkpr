@@ -232,8 +232,17 @@ pub(super) fn definition(
     overlays: &[PathBuf],
     installing: bool,
 ) -> Result<Definition> {
-    let agent = agent_directory(paths)?;
-    let blockers = native_blockers(paths, &agent, overlays, installing)?;
+    definition_at(paths, &agent_directory(paths)?, overlays, installing)
+}
+
+/// Plan the native extension at the recorded agent directory, independent of OMP_PROFILE.
+pub(super) fn definition_at(
+    paths: &Paths,
+    agent: &Path,
+    overlays: &[PathBuf],
+    installing: bool,
+) -> Result<Definition> {
+    let blockers = native_blockers(paths, agent, overlays, installing)?;
     let mut assets: Vec<_> = crate::harness::omp::EXTENSION_FILES
         .iter()
         .map(|&(path, bytes)| Asset::borrowed(path, bytes))

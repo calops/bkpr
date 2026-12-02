@@ -1,12 +1,28 @@
 //! Native Antigravity MCP registration, preserving explicit disabled state.
+use std::path::{Path, PathBuf};
+
 use super::types::{Asset, Bundle, Definition, Entry, Format, Paths, Removal, read_native};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bkpr_protocol::HarnessKind;
 use serde_json::{Value, json};
 
+const NATIVE_CONFIG: &str = ".gemini/config/mcp_config.json";
+
 /// Describe the current account's credential-free native Antigravity registration.
 pub(super) fn definition(paths: &Paths) -> Result<Definition> {
-    let file = paths.home.join(".gemini/config/mcp_config.json");
+    definition_at(paths, paths.home.join(NATIVE_CONFIG))
+}
+
+/// Use the recorded native home rather than the current HOME override.
+pub(super) fn owned_definition(paths: &Paths, file: &Path) -> Result<Definition> {
+    ensure!(
+        file.ends_with(NATIVE_CONFIG),
+        "unrecognized Antigravity profile path"
+    );
+    definition_at(paths, file.to_owned())
+}
+
+fn definition_at(paths: &Paths, file: PathBuf) -> Result<Definition> {
     let manifest = paths.manifest(HarnessKind::Agy, &[&file]);
     let args = json!([
         "capture",

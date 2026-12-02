@@ -541,13 +541,14 @@ Claude, Codex, Omp, OpenCode 2, Pi and Antigravity have managed conversation ada
 ```sh
 bkpr install claude --dry-run
 bkpr install claude
+bkpr install --update
 ```
 
 | Option | Behavior |
 | --- | --- |
 | `--inspect` | Report configured ownership and known native restrictions; loaded state stays unknown. |
 | `--dry-run` | Validate and show installation changes without writing or starting a harness. |
-| `--update` | Update owned code/settings, preserving native preferences and unrelated configuration. |
+| `--update` | With a harness, update its selected profile. Without a harness, update all profiles recorded by Bkpr. |
 | `--uninstall` | Remove this profile's owned integration; unrelated servers, hooks and settings remain. |
 | `--json` | Return a structured report instead of human-readable output. |
 
@@ -564,6 +565,22 @@ that it can activate in every project. At launch the extension checks Omp’s
 effective MCP configuration for that directory. If another provider registers
 `bkpr`, the managed extension stays inactive; it does not replace that server.
 
+`bkpr install --update` uses the private ownership records in the current Bkpr
+data directory (`$XDG_DATA_HOME/bkpr/integrations`, defaulting to
+`~/.local/share/bkpr/integrations`). It uses the recorded native paths, even for
+profiles not selected in the current environment. It also recovers interrupted
+operations recorded in pending journals. It does not adopt unrecorded
+integrations or change foreign entries. A legacy Antigravity registration
+without an ownership record requires `bkpr install agy --update` once.
+
+Each profile is updated separately. If a record is unsafe, the harness no
+longer selects the same configuration file, or an owned entry was edited, the
+command reports that profile and continues. It exits nonzero if any profile
+failed; successful updates remain committed. No recorded profiles is a
+successful no-op. With no harness, `--json` prints one object with `reports`
+for profile results and `errors` for errors that prevented account-wide
+discovery.
+
 Installation stores code references and ownership records, never launch IDs,
 tokens, sockets, or live bindings. Managed launches supply private
 credentials separately. Outside a valid managed launch, installed extensions
@@ -574,10 +591,9 @@ installation does not adopt an unwrapped process: ordinary Bkpr wrappers or
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
 installations require explicit repair rather than duplicate injection.
-For each previously installed Omp profile, run `bkpr install omp --update`
-with the same profile or directory override before starting a managed Omp.
-For example, `OMP_PROFILE=work bkpr install omp --update` migrates `work`;
-an unqualified command selects the default profile if no override is set.
+Before starting a managed Omp with an older installed profile, run
+`bkpr install --update` to migrate all recorded profiles, or select just one
+with its original override (for example, `OMP_PROFILE=work bkpr install omp --update`).
 Restart/reload the native harness after changes. Native trust, authentication,
 disabled settings and tool approvals remain authoritative; Antigravity receiver
 bootstrap still requires its native command approval.
