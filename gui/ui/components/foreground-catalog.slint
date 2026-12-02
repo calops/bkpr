@@ -1,0 +1,33 @@
+import { ActionSurface, Panel, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct CatalogItem { id: string, title: string, detail: string, selectable: bool }
+
+export component ForegroundCatalog inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> empty-text;
+    in property <[CatalogItem]> items;
+    callback chosen(string);
+    spacing: 12px;
+    Text { text: root.heading; color: Theme.ink; font-family: Theme.mono; font-weight: 700; font-size: 24px; }
+    if root.items.length == 0: Text { text: root.empty-text; color: Theme.secondary; wrap: word-wrap; }
+    scroll := SceneScroll {
+        vertical-stretch: 1;
+        body-height: root.items.length * 69px;
+        clip: true;
+        for item[index] in root.items: Panel {
+            x: 4px; y: index * 69px + 3px; width: scroll.width - 8px; height: 60px;
+            ActionSurface {
+                enabled: item.selectable;
+                label: item.title + ", " + item.detail;
+                activated => { root.chosen(item.id); }
+                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                VerticalLayout {
+                    padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
+                    Text { text: item.title; color: item.selectable ? Theme.ink : Theme.muted; font-weight: 650; font-family: Theme.mono; overflow: elide; }
+                    Text { text: item.detail; color: Theme.secondary; font-size: 12px; overflow: elide; }
+                }
+            }
+        }
+    }
+}

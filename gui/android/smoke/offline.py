@@ -19,7 +19,7 @@ from pathlib import Path
 PACKAGE = "dev.bkpr.preview"
 ACTIVITY = f"{PACKAGE}/android.app.NativeActivity"
 ROTATION_SETTINGS = ("user_rotation", "accelerometer_rotation")
-SESSIONS = ("Sessions", "Workbench", "Build lab", "packaging", "No daemon connected")
+SESSIONS = ("Sessions", "devbox", "Workbench", "Manage sessions")
 PANE = "Recorded pane offline"
 COMMAND_ERRORS = (OSError, RuntimeError, subprocess.SubprocessError)
 
@@ -193,7 +193,7 @@ class Smoke:
                        *options, "tsv", data=data.getvalue())
         return Text(tsv, scale=scale, origin=origin)
 
-    def wait_screen(self, label, *visible, absent=(), frame=None, portrait=True, foreground=True):
+    def wait_screen(self, label, *visible, absent=(), frame=None, portrait=True, foreground=True, scroll=None):
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             if self.focused() is foreground:
@@ -219,6 +219,10 @@ class Smoke:
                         self.report["screens"][label] = {"size": shot.size, "counter": frame}
                         print(f"Observed {label} ({shot.width}x{shot.height})", flush=True)
                         return shot, text, counter
+                    if scroll:
+                        high, low = shot.height // 4, shot.height * 3 // 4
+                        start, end = (low, high) if scroll == "down" else (high, low)
+                        self.shell("input", "swipe", shot.width // 2, start, shot.width // 2, end, 180)
             time.sleep(min(0.25, max(0, deadline - time.monotonic())))
         raise RuntimeError(f"Timed out observing {label}: need {visible}, absent {absent}, "
                            f"counter {frame}; last OCR: {self.last_text!r}")
@@ -269,7 +273,9 @@ class Smoke:
         self.settings("put", "accelerometer_rotation", 0)
         self.settings("put", "user_rotation", 0)
         self.launch()
-        sessions = self.wait_screen("01-sessions", *SESSIONS)
+        self.wait_screen("01-sessions", *SESSIONS)
+        self.wait_screen("01-footer", "No daemon connected", "Manage sessions", scroll="down")
+        sessions = self.wait_screen("01-restored", *SESSIONS, scroll="up")
         pid = self.shell("pidof", PACKAGE).strip()
         require(pid.isdecimal(), "NativeActivity does not have a single running app process")
         self.report["pid"] = int(pid)

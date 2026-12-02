@@ -1,8 +1,7 @@
 use crate::device_key::DeviceKeys;
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{ForegroundRuntime, PaneRequest};
+use bkpr_foreground_runtime::{EndpointRequest, HostPin, PaneBrowser};
 use bkpr_mobile_preview::ForegroundPane;
-use serde::Deserialize;
 use slint::ComponentHandle as _;
 use slint::android::{
     AndroidApp,
@@ -17,18 +16,7 @@ use std::{
     thread,
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    session: String,
-    pane_id: String,
-}
-
-fn load_profile(files: &Path, keys: &DeviceKeys, fingerprint: &str) -> Result<PaneRequest> {
-    let target: Target = serde_json::from_reader(
-        File::open(files.join("target.json")).context("No private lab target configured")?,
-    )
-    .context("Invalid lab target")?;
+fn load_endpoint(files: &Path, keys: &DeviceKeys, fingerprint: &str) -> Result<EndpointRequest> {
     let config = serde_json::from_reader(
         File::open(files.join("config.json")).context("No private SSH endpoint configured")?,
     )
@@ -38,12 +26,10 @@ fn load_profile(files: &Path, keys: &DeviceKeys, fingerprint: &str) -> Result<Pa
         key.fingerprint() == fingerprint,
         "Device identity changed; reopen the lab before connecting"
     );
-    Ok(PaneRequest {
+    Ok(EndpointRequest {
         config,
-        pin: files.join("host.pub"),
+        pin: HostPin::read(&files.join("host.pub"))?,
         identity: key.identity(),
-        session: target.session,
-        pane: target.pane_id,
     })
 }
 
@@ -80,7 +66,7 @@ fn update_key(keys: &DeviceKeys, files: &Path, action: KeyAction) -> Result<Opti
 
 struct Host {
     view: ForegroundPane,
-    observer: RefCell<ForegroundRuntime>,
+    browser: Rc<PaneBrowser>,
     files: PathBuf,
     keys: DeviceKeys,
     resumed: Cell<bool>,
@@ -94,9 +80,7 @@ impl Host {
     }
 
     fn stop(&self) {
-        self.observer.borrow_mut().pause();
-        self.view.set_active(false);
-        self.view.set_message("Disconnected".into());
+        self.browser.disconnect();
     }
 
     fn event(&self, event: &PollEvent<'_>) {
@@ -162,29 +146,14 @@ impl Host {
         if !self.available() {
             return;
         }
-        let weak = self.view.as_weak();
+        if self.view.get_key_busy() || self.view.get_key_error() {
+            return;
+        }
         let files = self.files.clone();
         let keys = self.keys.clone();
         let fingerprint = self.view.get_key_fingerprint().to_string();
-        self.view.set_message("Connecting to pane…".into());
-        self.view.set_active(true);
-        let result = self.observer.borrow_mut().attach(
-            move || load_profile(&files, &keys, &fingerprint),
-            move |result| {
-                if let Some(view) = weak.upgrade() {
-                    view.set_active(false);
-                    view.set_message(match result {
-                        Ok(()) => "Pane closed".into(),
-                        Err(error) => slint::format!("Connection ended: {error:#}"),
-                    });
-                }
-            },
-        );
-        if let Err(error) = result {
-            self.view.set_active(false);
-            self.view
-                .set_message(slint::format!("Could not connect: {error:#}"));
-        }
+        self.browser
+            .connect(move || load_endpoint(&files, &keys, &fingerprint));
     }
 }
 
@@ -202,13 +171,14 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
-    let observer = ForegroundRuntime::new(&view).map_err(|error| error.to_string())?;
+    let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
     view.set_manual_connection(true);
+    view.set_device_key_controls(true);
     view.set_can_connect(false);
     view.set_message("Read-only foreground pane".into());
     let host = Rc::new(Host {
         view,
-        observer: RefCell::new(observer),
+        browser,
         files,
         keys,
         resumed: Cell::new(false),

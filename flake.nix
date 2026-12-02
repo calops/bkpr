@@ -167,12 +167,14 @@
               pkgs.xorg-server
               pkgs.xwininfo
               pkgs.xdotool
+              pkgs.tesseract.tesseractBase
               pkgs.openssh
               pkgs.util-linux
               (pkgs.python3.withPackages (ps: [ ps.python-xlib ]))
             ];
             CARGO_BUILD_JOBS = "8";
           } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            TESSDATA_PREFIX = "${pkgs.tesseract.override { enableLanguages = [ "eng" ]; }}/share/tessdata";
             NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr ]}";
           });
           harnesses = pkgs.mkShell {

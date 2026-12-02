@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+import io
+from itertools import groupby
 import math
 import os
 from pathlib import Path
@@ -27,6 +30,30 @@ GRAPHIC = {
     "background": (22, 41, 73),
 }
 WINDOW_TIMEOUT = 10
+
+
+def ocr_rows(data: bytes):
+    return [row for row in csv.DictReader(io.StringIO(data.decode()), delimiter="\t", quoting=csv.QUOTE_NONE)
+            if row["text"].strip()]
+
+
+def label_control(words, label, left=0, top=0):
+    line_id = ("page_num", "block_num", "par_num", "line_num")
+    expected = label.casefold().split()
+    matches = []
+    for _, group in groupby(words, key=lambda row: tuple(row[key] for key in line_id)):
+        line = list(group)
+        for start in range(len(line) - len(expected) + 1):
+            run = line[start:start + len(expected)]
+            if [row["text"].strip().casefold() for row in run] == expected:
+                matches.append(run)
+    if len(matches) != 1:
+        return None
+    boxes = [tuple(int(row[key]) for key in ("left", "top", "width", "height")) for row in matches[0]]
+    x0, y0 = left + min(x for x, _, _, _ in boxes), top + min(y for _, y, _, _ in boxes)
+    x1, y1 = left + max(x + w for x, _, w, _ in boxes), top + max(y + h for _, y, _, h in boxes)
+    return {"label": label, "text_bounds": [x0, y0, x1 - x0, y1 - y0], "tap": [(x0 + x1) // 2, (y0 + y1) // 2]}
+
 
 
 def scene_pixels(pixels: bytes, width: int, height: int, grid: dict[str, int],
@@ -156,6 +183,22 @@ class NativeWindow:
             raise RuntimeError(f"xwininfo did not report complete fixture window geometry: {info}")
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
+
+    def click_label(self, client, window, text, label, deadline):
+        def find(limit):
+            self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
+            data = ["--tessdata-dir", os.environ["TESSDATA_PREFIX"]] if os.environ.get("TESSDATA_PREFIX") else []
+            tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "11", "tsv",
+                               deadline=limit).stdout
+            return label_control(ocr_rows(tsv), text)
+
+        try:
+            control = self.await_window(client, find, text, deadline)
+        finally:
+            if self.candidate.exists():
+                shutil.copyfile(self.candidate, self.output / f"{label}.png")
+        self.command("xdotool", "mousemove", "--window", window, *control["tap"], "click", 1, deadline=deadline)
+        return control
 
     def capture(self, client: subprocess.Popen, window: int, stage: str, deadline: float) -> dict:
         self.candidate.unlink(missing_ok=True)
