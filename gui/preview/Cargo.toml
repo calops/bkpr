@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+bkpr-protocol = { path = "../../crates/bkpr-protocol" }
 slint = { version = "=1.19.1", default-features = false, features = ["backend-winit", "compat-1-18", "renderer-femtovg"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

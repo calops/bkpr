@@ -1,108 +1,86 @@
-import { Theme } from "theme.slint";
-import { Harness, PaneFixture } from "workspaces.slint";
+import { TerminalFont } from "terminal-font.slint";
 
-struct TranscriptRow {
-    content: string,
-    tint: color,
+export struct GridGlyph {
+    col: int, row: int, span: int, text: string,
+    ink: color, paper: color, line-color: color,
+    bold: bool, italic: bool, strike: bool, underline: bool, overline: bool,
 }
 
-component TranscriptBlock inherits Rectangle {
-    in property <[TranscriptRow]> rows;
-    out property <length> row-height: 19px;
+export struct GridImage {
+    pixels: image, x: int, y: int, w: int, h: int,
+    source-x: int, source-y: int, source-w: int, source-h: int,
+}
 
-    height: root.rows.length * root.row-height;
+export global Recording {
+    in property <[GridGlyph]> glyphs;
+    in property <[GridImage]> behind;
+    in property <[GridImage]> inline-images;
+    in property <[GridImage]> overlays;
+    in property <int> columns;
+    in property <int> rows;
+    in property <int> cell-width;
+    in property <int> cell-height;
+    in property <color> paper;
+    in property <color> caret;
+    in property <int> caret-col;
+    in property <int> caret-row;
+    in property <bool> caret-visible;
+    in property <string> caret-shape;
+}
 
-    for row[index] in root.rows: Text {
-        x: 0px;
-        y: index * root.row-height;
-        width: root.width;
-        height: root.row-height;
-        text: row.content;
-        color: row.tint;
-        font-family: Theme.mono;
-        font-size: 13px;
-        vertical-alignment: center;
-        wrap: no-wrap;
-        overflow: clip;
-    }
+component Placement inherits Image {
+    in property <GridImage> draw;
+    in property <length> unit;
+    x: draw.x * unit; y: draw.y * unit;
+    width: draw.w * unit; height: draw.h * unit;
+    source: draw.pixels;
+    source-clip-x: draw.source-x; source-clip-y: draw.source-y;
+    source-clip-width: draw.source-w; source-clip-height: draw.source-h;
+    image-fit: fill;
 }
 
 export component TerminalScene inherits Rectangle {
-    in property <PaneFixture> pane;
-    in property <string> host;
-    in property <bool> fresh;
     in property <length> top-inset;
-
-    private property <bool> release-sample: root.pane.project.name == "lab-notes";
-    private property <[TranscriptRow]> fresh-rows: [
-        { content: "# sample pane · offline", tint: Theme.muted },
-        { content: "", tint: Theme.ink },
-        { content: root.pane.directory, tint: Theme.secondary },
-        { content: root.pane.harness == Harness.shell ? root.host + " $ ▌"
-                 : root.pane.harness == Harness.codex ? ">_ OpenAI Codex" : "✻ Claude Code", tint: Theme.accent },
-    ];
-    private property <[TranscriptRow]> shell-rows: [
-        { content: "$ git log -3 --oneline", tint: Theme.ink },
-        { content: root.release-sample ? "f61b2de Update release notes" : "2c25a10 Refine pane layout", tint: Theme.secondary },
-        { content: root.release-sample ? "22c84aa Refresh checklist" : "dd64c3a Preserve pane focus", tint: Theme.secondary },
-        { content: root.release-sample ? "760a1f3 Add smoke notes" : "a260b4d Track workspace view", tint: Theme.secondary },
-        { content: "", tint: Theme.ink },
-        { content: root.host + " $ ▌", tint: Theme.green },
-    ];
-    private property <[TranscriptRow]> claude-rows: [
-        { content: "$ bkpr run claude", tint: Theme.ink },
-        { content: "✻ Claude Code", tint: Theme.info },
-        { content: "", tint: Theme.ink },
-        { content: "❯ Review native pane ownership.", tint: Theme.ink },
-        { content: "", tint: Theme.ink },
-        { content: "⏺ Read(crates/bkpr-core)", tint: Theme.green },
-        { content: "  ⎿ Read 3 files", tint: Theme.muted },
-        { content: "", tint: Theme.ink },
-        { content: "⏺ Pane lifetime belongs to", tint: Theme.ink },
-        { content: "  the daemon. Detaching leaves", tint: Theme.ink },
-        { content: "  the process running.", tint: Theme.ink },
-        { content: "", tint: Theme.ink },
-        { content: "❯ ▌", tint: Theme.info },
-    ];
-    private property <[TranscriptRow]> codex-rows: [
-        { content: "$ bkpr run codex", tint: Theme.ink },
-        { content: ">_ OpenAI Codex", tint: Theme.accent },
-        { content: "", tint: Theme.ink },
-        { content: "› Summarize this checkout.", tint: Theme.ink },
-        { content: "", tint: Theme.ink },
-        { content: "• Explored", tint: Theme.green },
-        { content: "  └ Read README.md", tint: Theme.muted },
-        { content: "", tint: Theme.ink },
-        { content: "• Project: " + root.pane.project.name, tint: Theme.ink },
-        { content: "  Branch: " + root.pane.branch, tint: Theme.ink },
-        { content: "", tint: Theme.ink },
-        { content: "› ▌", tint: Theme.accent },
-    ];
-
-    background: Theme.inset;
+    background: Recording.paper;
     clip: true;
-
-    Flickable {
-        content-width: self.width;
-        content-height: max(self.height, (root.fresh ? intro.y + intro.height : transcript.y + transcript.height) + 12px);
-        intro := TranscriptBlock {
-            x: 13px; y: root.top-inset;
-            width: root.width - self.x;
-            rows: root.fresh ? root.fresh-rows : [
-                { content: "# sample transcript · offline", tint: Theme.muted },
-                { content: "", tint: Theme.ink },
-                { content: "$ dirs", tint: Theme.ink },
-                { content: root.pane.directory, tint: Theme.secondary },
-                { content: "$ git branch --show-current", tint: Theme.ink },
-                { content: root.pane.branch, tint: Theme.green },
-            ];
+    Text {
+        x: 70px; y: 14px; height: 44px;
+        text: "Recorded pane · offline"; color: Recording.caret;
+        font-family: TerminalFont.family; font-size: 13px; vertical-alignment: center;
+    }
+    grid := Rectangle {
+        y: root.top-inset; width: root.width; height: Recording.rows * self.ch;
+        clip: true;
+        property <length> cw: self.width / max(1, Recording.columns);
+        property <length> unit: self.cw / max(1, Recording.cell-width);
+        property <length> ch: self.unit * Recording.cell-height;
+        for item in Recording.behind: Placement { draw: item; unit: grid.unit; }
+        for glyph in Recording.glyphs: Rectangle {
+            x: glyph.col * grid.cw; y: glyph.row * grid.ch;
+            width: glyph.span * grid.cw; height: grid.ch; background: glyph.paper;
         }
-        transcript := TranscriptBlock {
-            visible: !root.fresh;
-            x: intro.x; y: intro.y + intro.height + intro.row-height;
-            width: intro.width;
-            rows: root.pane.harness == Harness.shell ? root.shell-rows
-                : root.pane.harness == Harness.claude ? root.claude-rows : root.codex-rows;
+        for item in Recording.inline-images: Placement { draw: item; unit: grid.unit; }
+        for glyph in Recording.glyphs: Rectangle {
+            x: glyph.col * grid.cw; y: glyph.row * grid.ch;
+            width: glyph.span * grid.cw; height: grid.ch; clip: true;
+            Text {
+                text: glyph.text; font-family: TerminalFont.family;
+                font-weight: glyph.bold ? 700 : 400; font-italic: glyph.italic;
+                font-size: grid.ch * 0.79; color: glyph.ink;
+                vertical-alignment: center; horizontal-alignment: center; wrap: no-wrap;
+            }
+            if glyph.underline: Rectangle { y: grid.ch * 0.90; height: grid.unit; background: glyph.line-color; }
+            if glyph.strike: Rectangle { y: grid.ch / 2; height: grid.unit; background: glyph.ink; }
+            if glyph.overline: Rectangle { height: grid.unit; background: glyph.ink; }
+        }
+        for item in Recording.overlays: Placement { draw: item; unit: grid.unit; }
+        if Recording.caret-visible: Rectangle {
+            x: Recording.caret-col * grid.cw;
+            y: Recording.caret-row * grid.ch + (Recording.caret-shape == "underline" ? grid.ch - self.height : 0px);
+            width: Recording.caret-shape == "bar" ? grid.unit * 2 : grid.cw;
+            height: Recording.caret-shape == "underline" ? grid.unit * 2 : grid.ch;
+            background: Recording.caret-shape == "hollow" ? transparent : Recording.caret;
+            border-width: grid.unit; border-color: Recording.caret;
         }
     }
 }
