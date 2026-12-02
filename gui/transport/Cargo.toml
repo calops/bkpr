@@ -4,8 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[workspace]
-
 [dependencies]
 anyhow = "1"
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
@@ -19,5 +17,3 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 tokio-util = { version = "0.7", features = ["compat"] }
 yamux = "=0.14.1"
 
-[profile.dev]
-debug = 0

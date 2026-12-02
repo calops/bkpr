@@ -3,6 +3,8 @@ use crate::{GridGlyph, GridImage, GridRow};
 use bkpr_protocol::{
     Cell, ColorSource, CursorShape, Frame, ImageKey, ImageLayer, PixelFormat, Placement, Row,
 };
+#[cfg(any(feature = "foreground", test))]
+use bkpr_protocol::{IMAGE_MAX_BYTES, scene_wire::DecodedScene};
 use slint::{Color, Image, Model, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use std::{
     collections::{HashMap, HashSet},
@@ -22,6 +24,12 @@ impl Presenter {
         self.images.missing_resources(frame)
     }
 
+    /// Validate all remote resources before modifying the retained frame or models.
+    #[cfg(any(feature = "foreground", test))]
+    pub(super) fn validate_images(&self, update: &DecodedScene) -> Result<(), String> {
+        self.images.validate(update)
+    }
+
     /// Update the damaged row models and publish any changed draw list.
     pub(super) fn project(
         &mut self,
@@ -32,13 +40,34 @@ impl Presenter {
         rebind: bool,
         stats: &mut Stats,
     ) {
-        stats.invalidated_rows = self.update_rows(frame, old_rows);
-        if replaces_draws {
-            stats.uploaded_textures = self.images.update_draws(frame);
+        (stats.invalidated_rows, stats.uploaded_textures) =
+            self.update_models(frame, old_rows, replaces_draws);
+        self.publish(view, frame, rebind);
+        if rebind {
+            stats.invalidated_rows = frame.rows.len();
         }
+    }
+
+    /// Update the model backing stores without rebinding the view to them.
+    pub(super) fn update_models(
+        &mut self,
+        frame: &Frame,
+        old_rows: Option<&[*const Cell]>,
+        replaces_draws: bool,
+    ) -> (usize, usize) {
+        let rows = self.update_rows(frame, old_rows);
+        let textures = if replaces_draws {
+            self.images.update_draws(frame)
+        } else {
+            0
+        };
+        (rows, textures)
+    }
+
+    /// Publish metadata, binding the backing models on the first frame or a reference switch.
+    pub(super) fn publish(&self, view: &Recording<'_>, frame: &Frame, rebind: bool) {
         if rebind {
             self.rebind(view, frame);
-            stats.invalidated_rows = frame.rows.len();
         } else {
             publish_metadata(view, frame);
         }
@@ -156,10 +185,57 @@ fn project_row(row: &Row) -> GridRow {
 const RECENT_TEXTURES: usize = 8;
 const RECENT_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(any(feature = "foreground", test))]
+const ACTIVE_TEXTURES: usize = 1024;
+// Slint stores a decoded grayscale image as RGBA, up to 4x its canonical footprint.
+#[cfg(any(feature = "foreground", test))]
+const ACTIVE_BYTES: usize = 4 * IMAGE_MAX_BYTES;
+
 struct Texture {
     pixels: Image,
     bytes: usize,
     last_drawn: u64,
+    #[cfg(any(feature = "foreground", test))]
+    format: PixelFormat,
+}
+
+#[cfg(any(feature = "foreground", test))]
+impl Texture {
+    fn matches(&self, image: &bkpr_protocol::Image) -> bool {
+        let size = self.pixels.size();
+        if size.width != image.width || size.height != image.height || self.format != image.format {
+            return false;
+        }
+        match image.format {
+            PixelFormat::Rgb => self
+                .pixels
+                .to_rgb8()
+                .is_some_and(|pixels| pixels.as_bytes() == image.pixels.as_slice()),
+            PixelFormat::Rgba => self
+                .pixels
+                .to_rgba8()
+                .is_some_and(|pixels| pixels.as_bytes() == image.pixels.as_slice()),
+            PixelFormat::Gray | PixelFormat::GrayAlpha => {
+                let stride = image.format.bytes_per_pixel();
+                self.pixels.to_rgba8().is_some_and(|pixels| {
+                    pixels
+                        .as_slice()
+                        .iter()
+                        .copied()
+                        .eq(image.pixels.chunks_exact(stride).map(expand_gray))
+                })
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "foreground", test))]
+fn checked_texture_bytes(image: &bkpr_protocol::Image) -> Option<usize> {
+    let pixels = (image.width as usize).checked_mul(image.height as usize)?;
+    if pixels == 0 || pixels.checked_mul(image.format.bytes_per_pixel())? != image.pixels.len() {
+        return None;
+    }
+    pixels.checked_mul(texture_stride(image.format))
 }
 
 #[derive(Default)]
@@ -210,6 +286,82 @@ fn image_key(placement: &Placement) -> ImageKey {
 }
 
 impl Images {
+    #[cfg(any(feature = "foreground", test))]
+    fn validate(&self, update: &DecodedScene) -> Result<(), String> {
+        let mut incoming = HashMap::with_capacity(update.images().len());
+        for image in update.images() {
+            let key = image.key();
+            let bytes = checked_texture_bytes(image)
+                .ok_or_else(|| format!("invalid image buffer for {key:?}"))?;
+            if incoming
+                .insert(key, (image.width, image.height, bytes))
+                .is_some()
+            {
+                return Err(format!("duplicate image generation {key:?}"));
+            }
+            if let Some(texture) = self.textures.get(&key)
+                && !texture.matches(image)
+            {
+                return Err(format!("image generation {key:?} changed pixels or format"));
+            }
+        }
+
+        let mut active = HashSet::with_capacity(
+            update
+                .placements()
+                .len()
+                .min(incoming.len() + self.textures.len()),
+        );
+        let mut active_bytes = 0usize;
+        let size = update.size();
+        for placement in update.placements() {
+            let key = image_key(placement);
+            let (width, height, bytes) = if let Some(&extent) = incoming.get(&key) {
+                extent
+            } else if let Some(texture) = self.textures.get(&key) {
+                let size = texture.pixels.size();
+                (size.width, size.height, texture.bytes)
+            } else {
+                return Err(format!("missing image generation {key:?}"));
+            };
+            if placement.source_width == 0
+                || placement.source_height == 0
+                || u64::from(placement.source_x) + u64::from(placement.source_width)
+                    > u64::from(width)
+                || u64::from(placement.source_y) + u64::from(placement.source_height)
+                    > u64::from(height)
+            {
+                return Err(format!("source rectangle outside image {key:?}"));
+            }
+            if i32::try_from(placement.width).is_err()
+                || i32::try_from(placement.height).is_err()
+                || i32::try_from(pixel_anchor(
+                    placement.col,
+                    size.cell_width,
+                    placement.offset_x,
+                ))
+                .is_err()
+                || i32::try_from(pixel_anchor(
+                    placement.row,
+                    size.cell_height,
+                    placement.offset_y,
+                ))
+                .is_err()
+            {
+                return Err(format!(
+                    "image draw coordinates outside Slint range for {key:?}"
+                ));
+            }
+            if active.insert(key) {
+                active_bytes = active_bytes.saturating_add(bytes);
+                if active.len() > ACTIVE_TEXTURES || active_bytes > ACTIVE_BYTES {
+                    return Err("active image cache limit exceeded".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn missing_resources(&self, frame: &Frame) -> bool {
         let incoming: HashSet<_> = frame.images.iter().map(|image| image.key()).collect();
         frame
@@ -236,7 +388,7 @@ impl Images {
                 created += 1;
                 let pixels = incoming
                     .get(&key)
-                    .expect("bundled immutable image generation");
+                    .expect("validated immutable image generation");
                 make_texture(pixels)
             });
             texture.last_drawn = self.epoch;
@@ -314,49 +466,56 @@ impl Images {
 }
 
 fn anchor(cell: i32, size: u32, offset: u32) -> i32 {
-    clamp_int(i64::from(cell) * i64::from(size) + i64::from(offset))
+    clamp_int(pixel_anchor(cell, size, offset))
+}
+
+fn pixel_anchor(cell: i32, size: u32, offset: u32) -> i64 {
+    i64::from(cell) * i64::from(size) + i64::from(offset)
 }
 
 fn clamp_int(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+fn texture_stride(format: PixelFormat) -> usize {
+    if format == PixelFormat::Rgb { 3 } else { 4 }
+}
+
+fn expand_gray(src: &[u8]) -> Rgba8Pixel {
+    Rgba8Pixel::new(src[0], src[0], src[0], src.get(1).copied().unwrap_or(255))
+}
+
 fn make_texture(image: &bkpr_protocol::Image) -> Texture {
     let (w, h) = (image.width, image.height);
-    let pixels = match image.format {
-        PixelFormat::Rgb => Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
-            &image.pixels,
-            w,
-            h,
-        )),
-        PixelFormat::Rgba => Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            &image.pixels,
-            w,
-            h,
-        )),
-        PixelFormat::Gray | PixelFormat::GrayAlpha => {
-            let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-            let stride = image.format.bytes_per_pixel();
-            for (dst, src) in out
-                .make_mut_slice()
-                .iter_mut()
-                .zip(image.pixels.chunks_exact(stride))
-            {
-                *dst = Rgba8Pixel::new(src[0], src[0], src[0], src.get(1).copied().unwrap_or(255));
+    let pixels =
+        match image.format {
+            PixelFormat::Rgb => Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+                &image.pixels,
+                w,
+                h,
+            )),
+            PixelFormat::Rgba => Image::from_rgba8(
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&image.pixels, w, h),
+            ),
+            PixelFormat::Gray | PixelFormat::GrayAlpha => {
+                let mut out = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                let stride = image.format.bytes_per_pixel();
+                for (dst, src) in out
+                    .make_mut_slice()
+                    .iter_mut()
+                    .zip(image.pixels.chunks_exact(stride))
+                {
+                    *dst = expand_gray(src);
+                }
+                Image::from_rgba8(out)
             }
-            Image::from_rgba8(out)
-        }
-    };
+        };
     Texture {
         pixels,
-        bytes: w as usize
-            * h as usize
-            * if image.format == PixelFormat::Rgb {
-                3
-            } else {
-                4
-            },
+        bytes: w as usize * h as usize * texture_stride(image.format),
         last_drawn: 0,
+        #[cfg(any(feature = "foreground", test))]
+        format: image.format,
     }
 }
 

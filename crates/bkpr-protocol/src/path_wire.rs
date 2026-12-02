@@ -2,7 +2,6 @@
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
-    ser::SerializeStruct,
 };
 use std::{
     fmt,
@@ -93,6 +92,7 @@ impl Serialize for WirePath<'_> {
         }
         #[cfg(unix)]
         {
+            use serde::ser::SerializeStruct as _;
             use std::os::unix::ffi::OsStrExt;
             let mut object = serializer.serialize_struct("UnixPath", 1)?;
             object.serialize_field("unix_bytes", self.0.as_os_str().as_bytes())?;

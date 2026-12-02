@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[workspace]
+[features]
+foreground = []
 
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -23,11 +24,8 @@ wasm-bindgen = "=0.2.127"
 slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The native projection tests compile the same embedded SVGs without opening a window.
-slint = { version = "=1.19.1", default-features = false, features = ["renderer-femtovg"] }
+slint = { version = "=1.19.1", default-features = false, features = ["backend-winit-x11", "renderer-software"] }
 
 [build-dependencies]
 slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 
-[profile.dev]
-debug = 0

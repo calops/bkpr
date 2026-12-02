@@ -3,7 +3,8 @@ import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, Sc
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
-import { TerminalScene } from "components/terminal-scene.slint";
+import { Recording, TerminalScene } from "components/terminal-scene.slint";
+import { TerminalFont } from "components/terminal-font.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
@@ -321,6 +322,11 @@ export component AppWindow inherits Window {
             visible: root.selected-pane > root.desk-route && (root.showing-pane || root.navigation-progress > 0);
             top-inset: root.grid-inset;
             changed visible => { if (self.visible) { root.show-recording(root.replay-index); } }
+            Text {
+                x: 70px; y: 14px; height: 44px;
+                text: "Recorded pane · offline"; color: Recording.caret;
+                font-family: TerminalFont.family; font-size: 13px; vertical-alignment: center;
+            }
 
             back := BackButton {
                 label: "Back to workspaces";
@@ -434,5 +440,17 @@ export component AppWindow inherits Window {
             chosen(harness) => { root.launch(root.selected-workspace, harness); }
             dismissed => { root.navigate(root.selected-workspace, -1); }
         }
+    }
+}
+
+export component ForegroundPane inherits Window {
+    title: "Bkpr · Foreground pane";
+    preferred-width: 430px;
+    preferred-height: 840px;
+    background: Theme.inset;
+    if Recording.columns > 0: TerminalScene {}
+    if Recording.columns == 0: Text {
+        text: "Connecting to pane…"; color: Theme.ink;
+        horizontal-alignment: center; vertical-alignment: center;
     }
 }

@@ -22,6 +22,8 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 nix develop --impure
 
 Build `x86_64` instead for an existing x86-64 emulator. The APK and its private debug keystore go under `target/gui-android/`. Keep the keystore to reinstall with `adb install -r`; do not share it. The build does not install or launch the app. It can fetch developer dependencies on a cold build; the installed APK runs offline.
 
+The **Android preview** GitHub Actions check builds ARM64 on Linux with the runner's installed SDK. It verifies the debug signature, alignment, NativeActivity entrypoint and absence of requested Android permissions. Its `offline-preview-arm64-debug` artifact expires after three days. This check doesn't start an emulator or upload to Play.
+
 ## Verify on an owned device or emulator
 
 The preview requires Android 8 (API 26) or newer. Select the specific test device and its ABI. In the Nix shell:

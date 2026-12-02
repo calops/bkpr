@@ -4,8 +4,6 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[workspace]
-
 [lib]
 crate-type = ["cdylib"]
 
@@ -13,5 +11,3 @@ crate-type = ["cdylib"]
 bkpr-mobile-preview = { path = "../preview" }
 slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "compat-1-18"] }
 
-[profile.dev]
-debug = 0

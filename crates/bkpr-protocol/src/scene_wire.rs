@@ -1,7 +1,7 @@
 //! Binary full scenes and complete-row deltas with response-local style and hyperlink tables.
 //! Cell text boundaries and widths are preserved without Unicode re-segmentation.
 //! Consumers retain image generations separately; JSON conversion is diagnostic only.
-use crate::{Cell, Frame, Image, ImageKey, Row, Size};
+use crate::{Cell, Frame, Image, ImageKey, Placement, Row, Size};
 use anyhow::{Context, Result, ensure};
 use planus::{Builder, ReadAsRoot};
 use serde_json::Value;
@@ -304,6 +304,16 @@ pub struct DecodedScene {
     rows: Vec<(usize, Row)>,
 }
 impl DecodedScene {
+    /// Full viewport geometry, including for an update that replaces only changed rows.
+    pub fn size(&self) -> Size {
+        self.frame.size
+    }
+
+    /// Complete image placements for the target frame, including for a row delta.
+    pub fn placements(&self) -> &[Placement] {
+        &self.frame.placements
+    }
+
     /// Iterate image generations supplied by this update, excluding previously known resources.
     pub fn image_keys(&self) -> impl Iterator<Item = ImageKey> + '_ {
         self.frame.images.iter().map(|image| image.key())
