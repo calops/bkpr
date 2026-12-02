@@ -283,7 +283,10 @@ cache; Bkpr rebuilds it as needed.
 
 ## Mobile UI design preview
 
-Workspaces start collapsed. Tap a workspace to show or hide its panes, or
+The preview opens on **Sessions**. Each session lists its connection, waiting
+workspaces and unread notifications. Tap the session name for its workspace
+list, or tap a workspace summary to open that list with its panes expanded.
+Otherwise workspaces start collapsed. Tap a workspace to show or hide its panes, or
 choose **Open chat** without expanding it. Switch between `#desk` and `#team` above
 the history. Each keeps its own draft. The composer stays visible while you
 scroll. Tapping a pane opens its terminal instead. **New shell** and

@@ -23,8 +23,9 @@ export struct SamplePost { author: string, body: string, own: bool }
 
 export struct WorkspaceFixture {
     name: string,
-    host: string,
-    remote: bool,
+    session: int,
+    unread: int,
+    notification: string,
     projects: [ProjectFixture],
     panes: [PaneFixture],
     desk: [SamplePost],
@@ -48,10 +49,6 @@ export global PaneStyle {
 
     pure public function status-tint(status: PaneState) -> color {
         return status == PaneState.waiting ? Theme.amber : status == PaneState.running ? Theme.green : Theme.muted;
-    }
-
-    pure public function host-label(workspace: WorkspaceFixture) -> string {
-        return workspace.host + (workspace.remote ? " · SSH" : " · Local");
     }
 }
 
@@ -211,13 +208,13 @@ export component WorkspaceCard inherits Panel {
     in property <bool> compact;
     in property <bool> enabled: true;
     in property <int> restore-pane: -1;
+    in-out property <bool> expanded;
     callback open-pane(int);
     callback open-chat();
     callback new-shell();
     callback new-agent();
     callback reveal(length, length);
 
-    private property <bool> expanded: false;
     private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
     private property <bool> narrow: root.width < 260px;
     private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
@@ -245,7 +242,7 @@ export component WorkspaceCard inherits Panel {
 
             Image {
                 x: 9px;
-                y: root.compact ? 18px : 21px;
+                y: (root.compact ? 4px : 6px) + (heading-row.height - self.height) / 2;
                 source: @image-url("../../../crates/bkpr-client/assets/hive.svg");
                 colorize: Theme.secondary;
                 width: 17px;
@@ -256,37 +253,25 @@ export component WorkspaceCard inherits Panel {
             workspace-heading := VerticalLayout {
                 padding-left: root.narrow ? 30px : 34px;
                 padding-right: root.narrow ? 8px : 11px;
-                padding-top: root.compact ? 6px : 8px;
+                padding-top: root.compact ? 4px : 6px;
                 padding-bottom: 8px;
                 spacing: 4px;
 
-                HorizontalLayout {
-                    height: root.compact ? 41px : 45px;
+                heading-row := HorizontalLayout {
+                    height: 44px;
                     spacing: root.narrow ? 5px : 9px;
 
-                    VerticalLayout {
+                    Text {
+                        text: root.workspace.name;
+                        color: Theme.ink;
+                        font-family: Theme.mono;
+                        font-size: root.narrow ? 16px : 18px;
+                        font-weight: 750;
                         min-width: 0px;
                         horizontal-stretch: 1;
-                        spacing: 2px;
-                        alignment: center;
-
-                        Text {
-                            text: root.workspace.name;
-                            color: Theme.ink;
-                            font-family: Theme.mono;
-                            font-size: root.narrow ? 16px : 18px;
-                            font-weight: 750;
-                            overflow: elide;
-                            accessible-role: none;
-                        }
-                        Text {
-                            text: PaneStyle.host-label(root.workspace);
-                            color: Theme.muted;
-                            font-family: Theme.mono;
-                            font-size: root.narrow ? 11px : 12px;
-                            overflow: elide;
-                            accessible-role: none;
-                        }
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
                     }
 
                     chat-action := PillButton {
