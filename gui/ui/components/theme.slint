@@ -16,8 +16,8 @@ export global Theme {
     out property <color> muted: ink.mix(canvas, 0.74);
     out property <color> rule: ink.mix(canvas, 0.16);
     out property <color> pill-tint: ink.with-alpha(dark ? 0.075 : 0.06);
-    out property <color> hover: ink.mix(inset, 0.06);
-    out property <color> pressed: ink.mix(inset, 0.12);
+    out property <color> hover: ink.mix(inset, dark ? 0.18 : 0.06);
+    out property <color> pressed: ink.mix(inset, dark ? 0.25 : 0.12);
     out property <color> accent: dark ? #5fafd7 : #0087af;
     out property <color> info: dark ? #d7875f : #005f87;
     out property <color> green: dark ? #5faf00 : #008700;

@@ -21,16 +21,18 @@
         isComparison: () => Boolean(comparison),
         navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
         created: (...args) => comparison.changed(frame, "addSample", args),
+        workspace_created: (...args) => comparison.changed(frame, "addWorkspace", args),
         posted: (...args) => comparison.changed(frame, "addMessage", args),
         attachment_changed: (...args) => comparison.changed(frame, "setAttachment", args),
         configured: (...args) => comparison.changed(frame, "addHost", args),
-        ready(showView, addSample, addMessage, setAttachment, addHost) {
+        ready(showView, addSample, addMessage, setAttachment, addHost, addWorkspace) {
           queueMicrotask(() => {
             bridge.showView = showView;
             bridge.addSample = addSample;
             bridge.addMessage = addMessage;
             bridge.setAttachment = setAttachment;
             bridge.addHost = addHost;
+            bridge.addWorkspace = addWorkspace;
             comparison.ready(frame, bridge);
           });
         },

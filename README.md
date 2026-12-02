@@ -289,6 +289,8 @@ and port. Try `demo@lab.example.test` on port `22` for another fixture; other
 profiles are saved in preview memory but not queried. Each attached session lists
 its host, waiting workspaces and unread notifications. Tap its name for its workspace
 list, or tap a workspace summary to open that list with its panes expanded.
+**New workspace** adds a named workspace with a sample shell to the current session.
+Back stays fixed while its view scrolls. The terminal is a sample transcript, not a live PTY.
 Otherwise workspaces start collapsed. Tap a workspace to show or hide its panes, or
 choose **Open chat** without expanding it. Switch between `#desk` and `#team` above
 the history. Each keeps its own draft. The composer stays visible while you

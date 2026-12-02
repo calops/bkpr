@@ -31,6 +31,7 @@ export component TerminalScene inherits Rectangle {
     in property <PaneFixture> pane;
     in property <string> host;
     in property <bool> fresh;
+    in property <length> top-inset;
 
     private property <bool> release-sample: root.pane.project.name == "lab-notes";
     private property <[TranscriptRow]> fresh-rows: [
@@ -81,26 +82,27 @@ export component TerminalScene inherits Rectangle {
     background: Theme.inset;
     clip: true;
 
-    intro := TranscriptBlock {
-        x: 13px;
-        y: 12px;
-        width: root.width - self.x;
-        rows: root.fresh ? root.fresh-rows : [
-            { content: "# sample transcript · offline", tint: Theme.muted },
-            { content: "", tint: Theme.ink },
-            { content: "$ dirs", tint: Theme.ink },
-            { content: root.pane.directory, tint: Theme.secondary },
-            { content: "$ git branch --show-current", tint: Theme.ink },
-            { content: root.pane.branch, tint: Theme.green },
-        ];
-    }
-
-    TranscriptBlock {
-        visible: !root.fresh;
-        x: intro.x;
-        y: intro.y + intro.height + intro.row-height;
-        width: intro.width;
-        rows: root.pane.harness == Harness.shell ? root.shell-rows
-            : root.pane.harness == Harness.claude ? root.claude-rows : root.codex-rows;
+    Flickable {
+        content-width: self.width;
+        content-height: max(self.height, (root.fresh ? intro.y + intro.height : transcript.y + transcript.height) + 12px);
+        intro := TranscriptBlock {
+            x: 13px; y: root.top-inset;
+            width: root.width - self.x;
+            rows: root.fresh ? root.fresh-rows : [
+                { content: "# sample transcript · offline", tint: Theme.muted },
+                { content: "", tint: Theme.ink },
+                { content: "$ dirs", tint: Theme.ink },
+                { content: root.pane.directory, tint: Theme.secondary },
+                { content: "$ git branch --show-current", tint: Theme.ink },
+                { content: root.pane.branch, tint: Theme.green },
+            ];
+        }
+        transcript := TranscriptBlock {
+            visible: !root.fresh;
+            x: intro.x; y: intro.y + intro.height + intro.row-height;
+            width: intro.width;
+            rows: root.pane.harness == Harness.shell ? root.shell-rows
+                : root.pane.harness == Harness.claude ? root.claude-rows : root.codex-rows;
+        }
     }
 }

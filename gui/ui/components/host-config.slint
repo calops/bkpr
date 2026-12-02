@@ -1,4 +1,4 @@
-import { ActionSurface, BackArrow, Caps, Panel, PillButton, SceneScroll } from "controls.slint";
+import { BackButton, FormField, Panel, PillButton, SceneScroll } from "controls.slint";
 import { Theme } from "theme.slint";
 
 export struct RemoteHost {
@@ -8,41 +8,6 @@ export struct RemoteHost {
     sample: bool,
 }
 
-component HostField inherits VerticalLayout {
-    in property <string> label;
-    in property <bool> enabled;
-    in-out property <string> text <=> entry.text;
-    callback accepted();
-    callback focused();
-    private property <bool> editing: entry.has-focus;
-
-    public function focus-entry() { entry.focus(); }
-    changed editing => { if (root.editing) { root.focused(); } }
-
-    spacing: 5px;
-    Caps { text: root.label; accessible-role: none; }
-    Rectangle {
-        height: 44px;
-        background: Theme.canvas;
-        border-radius: Theme.tile-radius;
-        border-width: 1px;
-        border-color: root.editing ? Theme.accent : Theme.rule;
-
-        entry := TextInput {
-            x: 10px;
-            width: parent.width - 20px;
-            height: parent.height;
-            enabled: root.enabled;
-            single-line: true;
-            color: Theme.ink;
-            font-family: Theme.mono;
-            font-size: 15px;
-            vertical-alignment: center;
-            accessible-label: root.label;
-            accepted => { root.accepted(); }
-        }
-    }
-}
 
 export component ConnectHostPage inherits Rectangle {
     in property <bool> active;
@@ -96,15 +61,7 @@ export component ConnectHostPage inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 8px;
-                    ActionSurface {
-                        width: 44px;
-                        height: 44px;
-                        label: "Back";
-                        enabled: root.active;
-                        activated => { root.cancel(); }
-                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                        BackArrow {}
-                    }
+                    Rectangle { width: pinned-back.width; height: pinned-back.height; }
                     Text {
                         text: "Connect host";
                         color: Theme.ink;
@@ -129,19 +86,19 @@ export component ConnectHostPage inherits Rectangle {
                             wrap: word-wrap;
                         }
 
-                        hostname := HostField {
+                        hostname := FormField {
                             label: "Hostname";
                             enabled: root.active;
                             accepted => { username.focus-entry(); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
-                        username := HostField {
+                        username := FormField {
                             label: "Username";
                             enabled: root.active;
                             accepted => { port.focus-entry(); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
-                        port := HostField {
+                        port := FormField {
                             label: "Port";
                             enabled: root.active;
                             text: "22";
@@ -192,6 +149,10 @@ export component ConnectHostPage inherits Rectangle {
                     }
                 }
             }
+        }
+        pinned-back := BackButton {
+            page-offset: scroll.x; label: "Back to manage sessions";
+            enabled: root.active; activated => { root.cancel(); }
         }
     }
 }
