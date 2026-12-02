@@ -1,5 +1,5 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, BackArrow, GlassIconButton, HostLabel, SceneScroll } from "components/controls.slint";
+import { BackButton, GlassIconButton, HostLabel, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { WorkspaceChat } from "components/workspace-chat.slint";
@@ -7,6 +7,7 @@ import { TerminalScene } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
 import { HostCard } from "components/host-card.slint";
+import { NewWorkspacePage } from "components/new-workspace.slint";
 
 export component AppWindow inherits Window {
     title: "Bkpr · Mobile Design Preview";
@@ -24,6 +25,10 @@ export component AppWindow inherits Window {
     private property <int> workspace-entry: -6;
     private property <int> attach-route: -7;
     private property <int> host-route: -8;
+    private property <int> new-workspace-route: -9;
+    private property <bool> naming-workspace: root.view == root.new-workspace-route;
+    private property <float> naming-progress: root.naming-workspace ? 1 : 0;
+    animate naming-progress { duration: Theme.navigation; easing: ease-out; }
     private property <bool> configuring: root.view == root.host-route;
     private property <float> host-progress: root.configuring ? 1 : 0;
     animate host-progress { duration: Theme.navigation; easing: ease-out; }
@@ -35,7 +40,7 @@ export component AppWindow inherits Window {
     private property <int> entry-workspace: -1;
     private property <int> session-index: root.workspaces[root.selected-workspace].session;
     private property <SessionFixture> session: root.sessions[root.session-index];
-    out property <[SessionFixture]> sessions: [
+    in-out property <[SessionFixture]> sessions: [
         { name: "Workbench", host: "devbox", initially-attached: true },
         { name: "Build lab", host: "buildbox", initially-attached: true },
         { name: "Review", host: "devbox", initially-attached: false },
@@ -69,7 +74,7 @@ export component AppWindow inherits Window {
     private property <ProjectFixture> browser-project: { name: "kittybrowser", accent: ProjectAccent.violet };
     private property <ProjectFixture> notes-project: { name: "lab-notes", accent: ProjectAccent.green };
 
-    out property <[WorkspaceFixture]> workspaces: [
+    in-out property <[WorkspaceFixture]> workspaces: [
         {
             name: "bkpr",
             session: 0, unread: 2, notification: "Mobile design needs your review.",
@@ -128,11 +133,12 @@ export component AppWindow inherits Window {
     callback post-sample(int, int, string) -> bool;
     callback edit-draft(int, int, string);
     callback create-sample(int, Harness) -> int;
+    callback create-workspace(int, string) -> string;
     callback navigated(int, int);
 
     public function show-view(workspace: int, pane: int) {
         if (workspace < 0 || workspace >= root.workspaces.length) { return; }
-        if (pane < root.host-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
+        if (pane < root.new-workspace-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
         if (root.listing || pane == root.sessions-route || pane == root.workspace-entry) {
             root.entry-workspace = pane == root.workspace-entry ? workspace : -1;
             root.selected-pane = -1;
@@ -151,6 +157,7 @@ export component AppWindow inherits Window {
         if (root.picking-agent) { picker.focus-first(); }
         if (entering-chat) { chat.focus-back(); }
         if (root.configuring) { host-form.focus-first(); }
+        if (root.naming-workspace) { workspace-form.focus-name(); }
         if (returning-from-host) { connect-button.focus-action(); }
         else if (root.attaching) { attach-back.focus-action(); }
         if (cancelling-attach) { attach-button.focus-action(); }
@@ -231,17 +238,13 @@ export component AppWindow inherits Window {
                 padding-left: root.gutter;
                 padding-right: root.gutter;
                 padding-top: root.compact ? 11px : 19px;
-                padding-bottom: 16px;
+                padding-bottom: new-workspace-button.height + 30px;
                 spacing: root.compact ? 9px : 13px;
 
                 HorizontalLayout {
                     height: root.compact ? 43px : 53px;
                     spacing: 12px;
-                    ActionSurface {
-                        width: 44px; height: 44px; enabled: root.view == -1; label: "Back to sessions";
-                        activated => { root.navigate(root.selected-workspace, root.sessions-route); }
-                        BackArrow {}
-                    }
+                    Rectangle { width: session-back.width; }
                     Text {
                         text: root.session.name; min-width: 0px; overflow: elide;
                         color: Theme.ink;
@@ -254,9 +257,12 @@ export component AppWindow inherits Window {
                     HostLabel { host: root.session.host; }
                 }
 
-                for index in (root.listing ? [] : root.members[root.session-index]): WorkspaceCard {
+                for index in (root.listing || root.naming-workspace ? [] : root.members[root.session-index]): WorkspaceCard {
                     workspace: root.workspaces[index];
-                    init => { self.expanded = root.entry-workspace == index; if (self.expanded) { overview.reveal(self.absolute-position.y, 48px); } }
+                    init => {
+                        self.expanded = root.entry-workspace == index;
+                        if (self.expanded) { overview.reveal(self.absolute-position.y, overview.height - session-back.height); }
+                    }
                     compact: root.compact;
                     added-panes: root.added-panes[index];
                     private property <[string]> local-desk: root.posted-messages[index * 2];
@@ -281,6 +287,18 @@ export component AppWindow inherits Window {
                 }
             }
         }
+        session-back := BackButton {
+            page-offset: overview.x;
+            visible: overview.visible; enabled: root.view == -1; label: "Back to sessions";
+            activated => { root.navigate(root.selected-workspace, root.sessions-route); }
+        }
+        new-workspace-button := GlassIconButton {
+            x: overview.x + overview.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
+            visible: overview.visible; enabled: root.view == -1;
+            label: "New workspace"; icon: @image-url("icons/add.svg");
+            activated => { root.navigate(root.selected-workspace, root.new-workspace-route); }
+        }
 
         TerminalScene {
             x: (1 - root.navigation-progress) * parent.width;
@@ -289,21 +307,16 @@ export component AppWindow inherits Window {
             height: parent.height;
             visible: root.selected-pane > root.desk-route && (root.showing-pane || root.navigation-progress > 0);
             host: root.session.host;
+            top-inset: back.y + back.height + 8px;
             private property <[PaneFixture]> seeded: root.workspaces[root.selected-workspace].panes;
             fresh: root.selected-pane >= self.seeded.length;
             pane: self.fresh ? root.added-panes[root.selected-workspace][root.selected-pane - self.seeded.length]
                              : self.seeded[max(0, root.selected-pane)];
 
-            back := ActionSurface {
-                x: parent.width - self.width - 12px;
-                y: parent.height - self.height - 12px;
-                width: 48px;
-                height: 48px;
+            back := BackButton {
                 label: "Back to workspaces";
                 enabled: root.showing-pane;
-                beveled: true;
                 activated => { root.navigate(root.selected-workspace, -1); }
-                BackArrow {}
             }
         }
 
@@ -332,11 +345,7 @@ export component AppWindow inherits Window {
                 padding: root.gutter; padding-bottom: connect-button.height + 30px; spacing: 14px;
                 HorizontalLayout {
                     spacing: 10px;
-                    attach-back := ActionSurface {
-                        width: 44px; height: 44px; enabled: root.attaching; label: "Back to sessions";
-                        activated => { root.navigate(root.selected-workspace, root.sessions-route); }
-                        BackArrow {}
-                    }
+                    Rectangle { width: attach-back.width; height: attach-back.height; }
                     Text { text: "Manage sessions"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
                 }
                 Text { text: "Choose which sessions appear on your home screen. Detaching leaves them running."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
@@ -348,6 +357,11 @@ export component AppWindow inherits Window {
                 }
                 Text { text: "Sample hosts · No SSH connection is opened"; color: Theme.muted; font-size: 12px; }
             }
+        }
+        attach-back := BackButton {
+            page-offset: attach-page.x;
+            visible: attach-page.visible; enabled: root.attaching; label: "Back to sessions";
+            activated => { root.navigate(root.selected-workspace, root.sessions-route); }
         }
 
         connect-button := GlassIconButton {
@@ -366,6 +380,22 @@ export component AppWindow inherits Window {
             cancel => { root.navigate(root.selected-workspace, root.attach-route); }
             save(address, user, port) => { return root.configure-host(address, user, port); }
             saved => { root.navigate(root.selected-workspace, root.attach-route); }
+        }
+
+        workspace-form := NewWorkspacePage {
+            width: min(parent.width, 574px); height: parent.height;
+            x: (parent.width - self.width) / 2 + (1 - root.naming-progress) * parent.width;
+            visible: root.naming-progress > 0; active: root.naming-workspace;
+            session-name: root.session.name;
+            cancel => { root.navigate(root.selected-workspace, -1); }
+            create(name) => {
+                let error = root.create-workspace(root.session-index, name);
+                if (error == "") {
+                    let members = root.members[root.session-index];
+                    root.navigate(members[members.length - 1], root.workspace-entry);
+                }
+                return error;
+            }
         }
 
         picker := AgentPicker {

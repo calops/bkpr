@@ -1,18 +1,5 @@
 import { Theme } from "theme.slint";
 
-export component BackArrow inherits Rectangle {
-    Path {
-        width: 22px;
-        height: 22px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        stroke: Theme.ink;
-        stroke-width: 1.8px;
-        stroke-line-join: round;
-        stroke-line-cap: round;
-        commands: "M 20 12 H 4 M 11 5 L 4 12 L 11 19";
-    }
-}
 
 export component Caps inherits Text {
     font-family: Theme.mono;
@@ -22,6 +9,42 @@ export component Caps inherits Text {
     color: Theme.muted;
     vertical-alignment: center;
     overflow: elide;
+}
+
+export component FormField inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> enabled;
+    in-out property <string> text <=> entry.text;
+    callback accepted();
+    callback focused();
+    private property <bool> editing: entry.has-focus;
+
+    public function focus-entry() { entry.focus(); }
+    changed editing => { if (root.editing) { root.focused(); } }
+
+    spacing: 5px;
+    Caps { text: root.label; accessible-role: none; }
+    Rectangle {
+        height: 44px;
+        background: Theme.canvas;
+        border-radius: Theme.tile-radius;
+        border-width: 1px;
+        border-color: root.editing ? Theme.accent : Theme.rule;
+
+        entry := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            enabled: root.enabled;
+            single-line: true;
+            color: Theme.ink;
+            font-family: Theme.mono;
+            font-size: 15px;
+            vertical-alignment: center;
+            accessible-label: root.label;
+            accepted => { root.accepted(); }
+        }
+    }
 }
 
 export component HostLabel inherits HorizontalLayout {
@@ -74,7 +97,6 @@ export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
     in property <bool> selected: false;
-    in property <bool> beveled: false;
     out property <bool> action-has-focus: root.enabled && keys.has-focus;
     out property <bool> action-pressed: root.enabled && hit.pressed;
     out property <bool> action-hovered: root.enabled && hit.has-hover;
@@ -95,19 +117,6 @@ export component ActionSurface inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.activated(); } }
     forward-focus: keys;
 
-    if root.beveled: Rectangle {
-        x: 2px; y: hit.pressed ? 5px : 3px;
-        width: root.width - 4px; height: root.height - 8px;
-        border-radius: Theme.tile-radius;
-        border-width: 1px;
-        border-color: Theme.ink.with-alpha(0.14);
-        background: hit.pressed ? Theme.pressed : hit.has-hover ? Theme.hover : Theme.canvas;
-        drop-shadow-offset-x: hit.pressed ? 0px : 1px;
-        drop-shadow-offset-y: hit.pressed ? 0px : 2px;
-        drop-shadow-blur: hit.pressed ? 0px : 4px;
-        drop-shadow-color: black.with-alpha(Theme.dark ? 0.62 : 0.28);
-        animate background { duration: Theme.feedback; }
-    }
 
     @children
 
@@ -164,7 +173,8 @@ export component PillButton inherits ActionSurface {
 
 export component GlassIconButton inherits ActionSurface {
     in property <image> icon;
-    width: contents.preferred-width + 32px;
+    in property <bool> icon-only;
+    width: root.icon-only ? self.height : contents.preferred-width + 32px;
     height: 48px;
     border-width: 0px;
     border-color: transparent;
@@ -180,7 +190,7 @@ export component GlassIconButton inherits ActionSurface {
         alignment: center;
         spacing: 8px;
         Image { width: 18px; image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted; accessible-role: none; }
-        Text {
+        if !root.icon-only: Text {
             text: root.label;
             color: root.enabled ? Theme.ink : Theme.muted;
             font-size: 14px; font-weight: 600;
@@ -188,6 +198,14 @@ export component GlassIconButton inherits ActionSurface {
             accessible-role: none;
         }
     }
+}
+
+export component BackButton inherits GlassIconButton {
+    in property <length> page-offset;
+    x: self.page-offset + 14px; y: 14px;
+    icon: @image-url("../icons/arrow-left.svg");
+    icon-only: true;
+    height: 44px;
 }
 
 export component SceneScroll inherits Rectangle {

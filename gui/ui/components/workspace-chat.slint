@@ -1,4 +1,4 @@
-import { ActionSurface, BackArrow, GlassSurface } from "controls.slint";
+import { ActionSurface, BackButton, GlassSurface } from "controls.slint";
 import { SamplePost, WorkspaceFixture } from "workspaces.slint";
 import { Theme } from "theme.slint";
 
@@ -44,12 +44,8 @@ export component WorkspaceChat inherits Rectangle {
 
     VerticalLayout {
         HorizontalLayout {
-            height: 57px; padding-left: 6px; padding-right: 16px; spacing: 8px;
-            back-button := ActionSurface {
-                width: 44px; height: 44px; label: "Back to workspaces"; enabled: root.active;
-                activated => { root.back(); }
-                BackArrow {}
-            }
+            height: back-button.y * 2 + back-button.height;
+            padding-left: back-button.x + back-button.width + 10px; padding-right: 16px;
             VerticalLayout {
                 alignment: center; horizontal-stretch: 1;
                 Text { text: root.workspace.name; color: Theme.ink; font-weight: 700; font-size: 19px; overflow: elide; }
@@ -93,6 +89,10 @@ export component WorkspaceChat inherits Rectangle {
             }
         }
     }
+    back-button := BackButton {
+        label: "Back to workspaces"; enabled: root.active;
+        activated => { root.back(); }
+    }
 
     composer := GlassSurface {
         x: 12px; y: root.height - self.height - 12px;
@@ -114,16 +114,22 @@ export component WorkspaceChat inherits Rectangle {
             }
             send := ActionSurface {
                 width: 44px; label: "Send preview message"; enabled: root.active && entry.text != "";
-                border-radius: self.width / 2;
+                // Keep the touch target larger than the painted disc.
+                background: transparent; border-width: 0px;
                 activated => { root.post(entry.text); }
                 Rectangle {
                     width: 38px; height: 38px; border-radius: 19px;
-                    background: send.enabled ? Theme.ink : Theme.ink.with-alpha(0.08);
-                    animate background { duration: Theme.feedback; }
+                    property <color> face: !send.enabled ? Theme.ink.with-alpha(0.08)
+                        : send.action-pressed ? Theme.ink.mix(Theme.canvas, 0.68)
+                        : send.action-hovered ? Theme.ink.mix(Theme.canvas, 0.82) : Theme.ink;
+                    property <color> glyph: send.enabled ? Theme.canvas : Theme.muted;
+                    property <color> rim: send.action-has-focus ? Theme.accent : transparent;
+                    animate face, glyph, rim { duration: Theme.feedback; easing: ease-out; }
+                    background: self.face; border-width: 1px; border-color: self.rim;
                     Path {
                         width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
                         commands: "M12 20 V4 M5 11 L12 4 L19 11";
-                        stroke: send.enabled ? Theme.canvas : Theme.muted;
+                        stroke: parent.glyph;
                         stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
                     }
                 }

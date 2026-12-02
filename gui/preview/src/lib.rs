@@ -15,6 +15,8 @@ extern "C" {
 
     fn created(workspace: i32, pane: i32, harness: i32);
 
+    fn workspace_created(session: i32, workspace: i32, name: &str);
+
     fn posted(workspace: i32, channel: i32, row: i32, text: &str);
 
     fn attachment_changed(session: i32, attached: bool);
@@ -27,11 +29,139 @@ extern "C" {
         add_message: JsValue,
         set_attachment: JsValue,
         add_host: JsValue,
+        add_workspace: JsValue,
     );
 }
 
 const CHANNELS: i32 = 2;
 const INITIAL_HOSTS: [&str; 2] = ["devbox", "buildbox"];
+const EXTRA_HOSTS: [(&str, [(&str, &str); 2]); 6] = [
+    (
+        "arm-forge",
+        [("ARM runners", "runner"), ("Kernel experiments", "kernels")],
+    ),
+    (
+        "studio",
+        [("Design bench", "preview-kit"), ("Asset library", "assets")],
+    ),
+    (
+        "edge-gateway",
+        [
+            ("Edge services", "edge-agent"),
+            ("Failover drill", "failover"),
+        ],
+    ),
+    (
+        "docs-node",
+        [("Docs publishing", "handbook"), ("Translations", "locales")],
+    ),
+    (
+        "staging-east",
+        [("Integration", "stage-api"), ("Data refresh", "fixtures")],
+    ),
+    (
+        "vault-box",
+        [
+            ("Archive", "archive"),
+            ("Restore rehearsal", "backup-check"),
+        ],
+    ),
+];
+const WORKSPACE_LANES: [(&str, &str, &str); 7] = [
+    ("integration", "test", "Integration checks"),
+    ("startup", "perf", "Startup profiling"),
+    ("traces", "feat", "Trace review"),
+    ("migration", "feat", "Migration rehearsal"),
+    ("cleanup", "chore", "Maintenance sweep"),
+    ("compat", "fix", "Compatibility review"),
+    ("handoff", "docs", "Owner handoff"),
+];
+
+const DESK_EXCHANGES: [(&str, &str); 10] = [
+    (
+        "Where should I start?",
+        "The worktree already has the notes. Start with the short reproduction before changing anything.",
+    ),
+    (
+        "Is the baseline still clean?",
+        "Yes. I saved the baseline output separately so we can compare it with the next run.",
+    ),
+    (
+        "Try the narrow case first.",
+        "That was enough to reproduce the difference. Nothing outside this checkout was touched.",
+    ),
+    (
+        "Does it happen on a clean restart?",
+        "Only on the first attempt. The second pass is steady.",
+    ),
+    (
+        "What changed between those runs?",
+        "The opening sequence took a different path. The rest of the output lines up.",
+    ),
+    (
+        "Can we isolate that in a smaller check?",
+        "I have a two-step reproduction with the same result and less setup.",
+    ),
+    (
+        "Keep the old result around.",
+        "Both versions are in the scratch notes, marked before and after.",
+    ),
+    (
+        "Anything surprising in the rest of the log?",
+        "One warning was from the fixture, not the change. I recorded why it can be ignored here.",
+    ),
+    (
+        "Check the recovery path too.",
+        "It returns to the expected state without leaving anything running.",
+    ),
+    (
+        "Leave me a short review note.",
+        "The recap is ready. It links the exact check instead of the full transcript.",
+    ),
+];
+
+const TEAM_EXCHANGES: [(&str, &str); 10] = [
+    (
+        "Who has this one?",
+        "I can take the first pass. Leave the branch available until the handoff.",
+    ),
+    (
+        "Do you need a second host?",
+        "Not yet. I’ll ask for one once the local baseline is recorded.",
+    ),
+    (
+        "Please keep the notes together.",
+        "I moved the scratch details into the shared recap and left a link from the handoff.",
+    ),
+    (
+        "Any conflict with today’s release work?",
+        "No. This is separate from the release branch.",
+    ),
+    (
+        "Can review start in parallel?",
+        "Yes. The notes distinguish the ready part from the environment check still in progress.",
+    ),
+    (
+        "I’ve reserved a short review window.",
+        "Thanks. I’ll post the result before then and flag anything that needs a live look.",
+    ),
+    (
+        "Should we keep both comparisons?",
+        "Keep the shorter one in the recap. The full log can stay with the fixture.",
+    ),
+    (
+        "What should the next person verify?",
+        "Start with the listed revision and the single narrow case; the extra runs are optional.",
+    ),
+    (
+        "Is there anything to coordinate before sign-off?",
+        "Just check that the handoff names the owner and that the notes are readable off the host.",
+    ),
+    (
+        "I’ll leave this thread open for questions.",
+        "Good. Decisions go here; raw output can stay in the desk thread.",
+    ),
+];
 const SAMPLE_USER: &str = "demo";
 const SAMPLE_PORT: u16 = 22;
 
@@ -107,6 +237,282 @@ fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
+fn push_row<T>(model: &ModelRc<T>, value: T) {
+    model
+        .insert_row(model.row_count(), value)
+        .expect("preview model supports insertion");
+}
+
+fn append_workspace(
+    app: &AppWindow,
+    session: i32,
+    name: &str,
+    expected: Option<i32>,
+) -> Result<i32, &'static str> {
+    let session_index = usize::try_from(session).map_err(|_| "Session not found.")?;
+    let members = app
+        .get_members()
+        .row_data(session_index)
+        .ok_or("Session not found.")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a workspace name.");
+    }
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err("Use up to 64 characters, without control characters.");
+    }
+    let workspaces = app.get_workspaces();
+    if members.iter().any(|index| {
+        workspaces
+            .row_data(index as usize)
+            .is_some_and(|workspace| workspace.name.as_str() == name)
+    }) {
+        return Err("This session already has a workspace with that name.");
+    }
+    let pane = members
+        .row_data(0)
+        .and_then(|index| workspaces.row_data(index as usize))
+        .and_then(|workspace| workspace.panes.row_data(0))
+        .expect("every fixture session has an initial pane");
+    let workspace = append_row(&workspaces, 0, expected, |_| WorkspaceFixture {
+        name: name.into(),
+        session,
+        projects: rows(vec![pane.project.clone()]),
+        panes: rows(vec![PaneFixture {
+            title: "Workspace shell".into(),
+            harness: Harness::Shell,
+            status: PaneState::Idle,
+            ..pane
+        }]),
+        desk: rows(vec![SamplePost {
+            author: "You".into(),
+            body: slint::format!("Notes for {name} start here."),
+            own: true,
+        }]),
+        team: rows(vec![SamplePost {
+            author: "You".into(),
+            body: slint::format!("Use this thread to coordinate work in {name}."),
+            own: true,
+        }]),
+        ..WorkspaceFixture::default()
+    })
+    .ok_or("Unable to add this workspace.")?;
+    push_row(&app.get_states(), PaneState::Idle);
+    push_row(&app.get_added_panes(), rows(Vec::new()));
+    let messages = app.get_posted_messages();
+    let drafts = app.get_drafts();
+    for _ in 0..CHANNELS {
+        push_row(&messages, rows(Vec::new()));
+        push_row(&drafts, SharedString::default());
+    }
+    // Publish membership after all workspace-indexed models are ready.
+    push_row(&members, workspace);
+    Ok(workspace)
+}
+
+fn add_fixture_workspaces(
+    workspaces: &mut Vec<WorkspaceFixture>,
+    session: usize,
+    scope: &str,
+    project: &ProjectFixture,
+    seeded: usize,
+) {
+    for (lane, &(topic, branch_prefix, title)) in WORKSPACE_LANES.iter().enumerate().skip(seeded) {
+        let name = slint::format!("{scope}-{topic}");
+        let title: SharedString = title.into();
+        let status = if session == 0 || session % 5 != 0 {
+            match (session + lane) % 7 {
+                0 | 5 => PaneState::Waiting,
+                1..=3 => PaneState::Running,
+                _ => PaneState::Idle,
+            }
+        } else {
+            PaneState::Idle
+        };
+        let (unread, notification) = match status {
+            PaneState::Waiting => (2, slint::format!("{title} needs review.")),
+            PaneState::Running if lane % 3 == 0 => {
+                (1, slint::format!("{title}: first check passed."))
+            }
+            _ => (0, SharedString::default()),
+        };
+        let directory = slint::format!("~/worktrees/{name}");
+        let mut panes = vec![PaneFixture {
+            title,
+            project: project.clone(),
+            harness: [Harness::Codex, Harness::Claude][(session + lane) % 2],
+            status,
+            branch: slint::format!("{branch_prefix}/{name}"),
+            directory: directory.clone(),
+        }];
+        if lane % 3 != 1 {
+            panes.push(PaneFixture {
+                title: slint::format!("{scope} shell"),
+                project: project.clone(),
+                harness: Harness::Shell,
+                status: PaneState::Idle,
+                branch: panes[0].branch.clone(),
+                directory,
+            });
+        }
+        let mut projects = vec![project.clone()];
+        if lane == 6 {
+            let runbooks = ProjectFixture {
+                name: "runbooks".into(),
+                accent: ProjectAccent::Green,
+            };
+            panes.push(PaneFixture {
+                title: "Runbook update".into(),
+                project: runbooks.clone(),
+                harness: Harness::Claude,
+                status: PaneState::Idle,
+                branch: slint::format!("docs/{scope}-handoff"),
+                directory: "~/docs/runbooks".into(),
+            });
+            projects.push(runbooks);
+        }
+        workspaces.push(WorkspaceFixture {
+            name,
+            session: session as i32,
+            unread,
+            notification,
+            projects: rows(projects),
+            panes: rows(panes),
+            ..WorkspaceFixture::default()
+        });
+    }
+}
+
+fn add_fixture_session(
+    sessions: &mut Vec<SessionFixture>,
+    workspaces: &mut Vec<WorkspaceFixture>,
+    host: &str,
+    name: &str,
+    project_name: &str,
+    initially_attached: bool,
+) {
+    let session = sessions.len();
+    sessions.push(SessionFixture {
+        name: name.into(),
+        host: host.into(),
+        initially_attached,
+    });
+    let project = ProjectFixture {
+        name: project_name.into(),
+        accent: [
+            ProjectAccent::Blue,
+            ProjectAccent::Violet,
+            ProjectAccent::Green,
+        ][session % 3],
+    };
+    add_fixture_workspaces(workspaces, session, project_name, &project, 0);
+}
+
+fn fixture_history(
+    author: &SharedString,
+    opening: SharedString,
+    exchanges: &[(SharedString, SharedString)],
+    recent: &ModelRc<SamplePost>,
+    latest: impl FnOnce() -> SharedString,
+) -> ModelRc<SamplePost> {
+    let you = SharedString::from("You");
+    let mut posts = Vec::with_capacity(1 + 2 * exchanges.len() + recent.row_count().max(1));
+    posts.push(SamplePost {
+        author: you.clone(),
+        body: opening,
+        own: true,
+    });
+    for (question, answer) in exchanges {
+        posts.push(SamplePost {
+            author: you.clone(),
+            body: question.clone(),
+            own: true,
+        });
+        posts.push(SamplePost {
+            author: author.clone(),
+            body: answer.clone(),
+            own: false,
+        });
+    }
+    if recent.row_count() == 0 {
+        posts.push(SamplePost {
+            author: author.clone(),
+            body: latest(),
+            own: false,
+        });
+    } else {
+        posts.extend(recent.iter());
+    }
+    rows(posts)
+}
+
+fn install_fixtures(app: &AppWindow) {
+    let mut sessions: Vec<_> = app.get_sessions().iter().collect();
+    let mut workspaces: Vec<_> = app.get_workspaces().iter().collect();
+    // Keep the Slint seed rows at their existing indices for comparison navigation.
+    let seed_count = workspaces.len();
+    for (session, scope) in ["mux", "pkg", "review", "lab"].into_iter().enumerate() {
+        let mut owned = workspaces[..seed_count]
+            .iter()
+            .filter(|workspace| workspace.session == session as i32);
+        let project = owned
+            .next()
+            .and_then(|workspace| workspace.projects.row_data(0))
+            .expect("each seeded session has a primary project");
+        let seeded = 1 + owned.count();
+        add_fixture_workspaces(&mut workspaces, session, scope, &project, seeded);
+    }
+    add_fixture_session(
+        &mut sessions,
+        &mut workspaces,
+        "buildbox",
+        "Delivery",
+        "publisher",
+        true,
+    );
+    for (host, seats) in EXTRA_HOSTS {
+        for (seat, (name, project)) in seats.into_iter().enumerate() {
+            add_fixture_session(
+                &mut sessions,
+                &mut workspaces,
+                host,
+                name,
+                project,
+                seat == 0,
+            );
+        }
+    }
+
+    let shared_exchange = |(question, answer): (&str, &str)| (question.into(), answer.into());
+    let desk = DESK_EXCHANGES.map(shared_exchange);
+    let team = TEAM_EXCHANGES.map(shared_exchange);
+    let coordinators = ["Nora", "Mika", "Jules"].map(SharedString::from);
+    for workspace in &mut workspaces {
+        let pane = workspace.panes.row_data(0).expect("a seeded pane");
+        let name = &workspace.name;
+        workspace.desk = fixture_history(
+            &pane.title,
+            slint::format!("Let’s use this desk for {name}."),
+            &desk,
+            &workspace.desk,
+            || match pane.status {
+                PaneState::Waiting => slint::format!("{name} is ready for your review."),
+                PaneState::Running => slint::format!("Checks are running on {}.", pane.branch),
+                PaneState::Idle => slint::format!("{name} is parked. The worktree is clean."),
+            },
+        );
+        workspace.team = fixture_history(
+            &coordinators[workspace.session as usize % coordinators.len()],
+            slint::format!("Use this thread for the {name} handoff."),
+            &team,
+            &workspace.team,
+            || slint::format!("The handoff for {name} is in the workspace notes."),
+        );
+    }
+    app.set_sessions(rows(sessions));
+    app.set_workspaces(rows(workspaces));
+}
+
 fn install_session_summary(app: &AppWindow) {
     let count = app.get_sessions().row_count();
     let workspaces = app.get_workspaces();
@@ -153,19 +559,23 @@ fn install_hosts(app: &AppWindow) {
     ));
     app.set_attachment_flags(rows(flags));
 
-    let hosts = INITIAL_HOSTS.map(|address| RemoteHost {
-        address: address.into(),
-        user: SAMPLE_USER.into(),
-        port: i32::from(SAMPLE_PORT),
-        sample: true,
-    });
+    let hosts: Vec<_> = INITIAL_HOSTS
+        .into_iter()
+        .chain(EXTRA_HOSTS.map(|(host, _)| host))
+        .map(|address| RemoteHost {
+            address: address.into(),
+            user: SAMPLE_USER.into(),
+            port: i32::from(SAMPLE_PORT),
+            sample: true,
+        })
+        .collect();
     app.set_host_sessions(rows(
         hosts
             .iter()
             .map(|host| discovered_sessions(app, host))
             .collect(),
     ));
-    app.set_hosts(rows(Vec::from(hosts)));
+    app.set_hosts(rows(hosts));
 }
 
 fn discovered_sessions(app: &AppWindow, host: &RemoteHost) -> ModelRc<i32> {
@@ -250,9 +660,8 @@ fn configure_host(
         return Err("This host is already configured.");
     }
 
-    let sample = username == SAMPLE_USER
-        && port == SAMPLE_PORT
-        && (INITIAL_HOSTS.contains(&address.as_str()) || address.as_str() == "lab.example.test");
+    let sample =
+        username == SAMPLE_USER && port == SAMPLE_PORT && address.as_str() == "lab.example.test";
     let host = RemoteHost {
         address,
         user: user.into(),
@@ -344,6 +753,22 @@ fn install_local_actions(app: &AppWindow, comparison: bool) {
     ])));
 
     let weak = app.as_weak();
+    app.on_create_workspace(move |session, name| {
+        let Some(app) = weak.upgrade() else {
+            return "Preview unavailable.".into();
+        };
+        match append_workspace(&app, session, &name, None) {
+            Ok(workspace) => {
+                if comparison {
+                    workspace_created(session, workspace, name.trim());
+                }
+                SharedString::default()
+            }
+            Err(error) => error.into(),
+        }
+    });
+
+    let weak = app.as_weak();
     app.on_create_sample(move |workspace, harness| {
         let Some(pane) = weak
             .upgrade()
@@ -424,12 +849,21 @@ fn connect_comparison(app: &AppWindow) {
             }
         },
     );
+    let weak = app.as_weak();
+    let add_workspace = Closure::<dyn Fn(i32, i32, String)>::own_aborting(
+        move |session, workspace, name: String| {
+            if let Some(app) = weak.upgrade() {
+                let _ = append_workspace(&app, session, &name, Some(workspace));
+            }
+        },
+    );
     ready(
         show_view.into_js_value(),
         add_sample.into_js_value(),
         add_message.into_js_value(),
         set_attachment.into_js_value(),
         add_host.into_js_value(),
+        add_workspace.into_js_value(),
     );
 }
 
@@ -437,6 +871,7 @@ fn connect_comparison(app: &AppWindow) {
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsError> {
     let app = AppWindow::new()?;
+    install_fixtures(&app);
     install_session_summary(&app);
     let comparison = is_comparison();
     install_local_actions(&app, comparison);
