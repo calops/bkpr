@@ -66,12 +66,11 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     if root.channels-open: TouchArea { clicked => { root.channels-open = false; } }
-    rail := Rectangle {
+    rail := GlassSurface {
         width: min(292px, root.width - 28px); height: 44px;
         x: (root.width - self.width) / 2;
         y: back-button.y + back-button.height + 8px;
-        border-radius: self.height / 2;
-        background: Theme.card-face;
+        tint: Theme.card-face; tint-opacity: 1;
         Rectangle { border-radius: parent.border-radius; background: Theme.pill-tint; }
         property <length> inner: self.width - 6px;
         property <length> short-tab: self.inner * 0.235;
@@ -116,13 +115,16 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     back-button := BackButton {
-        surface-width: self.width + crumbs.width + 16px;
-        tint-opacity: 0.97;
         label: "Back to workspaces"; enabled: root.active;
         activated => { root.back(); }
     }
+    breadcrumb := GlassSurface {
+        x: back-button.x + back-button.width + 8px; y: back-button.y;
+        width: crumbs.width + 26px; height: back-button.height;
+        tint-opacity: 0.97;
+    }
     crumbs := HorizontalLayout {
-        x: back-button.x + back-button.width; y: back-button.y; height: back-button.height;
+        x: breadcrumb.x + 13px; y: breadcrumb.y; height: breadcrumb.height;
         spacing: 7px;
         property <length> available: root.width - self.x - 30px;
         width: min(self.available, session.preferred-width + separator.preferred-width + workspace-name.preferred-width + 2 * self.spacing);
