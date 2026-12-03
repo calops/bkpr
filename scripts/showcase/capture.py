@@ -48,6 +48,10 @@ FIXTURE_BROKER_TOOLS = {
 }
 
 
+def has_launch_card(screen: str, launch_id: str) -> bool:
+    return f"Launch ID: {launch_id}" in screen and "Worktree changes" in screen
+
+
 def objects(value):
     if isinstance(value, str):
         with contextlib.suppress(ValueError):
@@ -654,23 +658,26 @@ def capture_inside(args) -> None:
                     return content if predicate(content) else None
                 return changes.until(observe, label, timeout)
 
-        def click_cell(column, row):
+        def point_at_cell(column, row, *, click=False):
             identifier = json.loads(rc("ls"))[0]["platform_window_id"]
             geometry = owned.command([tools["xdotool"], "getwindowgeometry", "--shell", identifier]).stdout.decode()
             dimensions = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
             x = int(column * int(dimensions["WIDTH"]) / COLUMNS)
             y = int(row * int(dimensions["HEIGHT"]) / ROWS)
-            owned.command([tools["xdotool"], "mousemove", "--window", identifier, x, y, "click", "1"])
+            command = [tools["xdotool"], "mousemove", "--window", identifier, x, y]
+            if click:
+                command.extend(["click", "1", "mousemove", "--window", identifier,
+                                int(dimensions["WIDTH"]) - 20, int(dimensions["HEIGHT"]) - 40])
+            owned.command(command)
 
-        def select_window(name, predicate):
-            content = text_ready(
-                lambda text: any("─╴" in line[:35] and line[:35].rstrip().endswith(name)
-                                 for line in text.splitlines()),
-                f"Native sidebar window {name}")
-            row, line = next((row, line) for row, line in enumerate(content.splitlines())
-                             if "─╴" in line[:35] and line[:35].rstrip().endswith(name))
-            click_cell(line.index(name) + 1.5, row + 0.5)
-            return text_ready(predicate, f"Actual native {name} window content")
+        def matching_rows(text, title):
+            return [row for row, line in enumerate(text.splitlines()) if title in line[:38]]
+
+        def select_pane(title, predicate):
+            content = text_ready(lambda text: len(matching_rows(text, title)) == 1, f"Native sidebar pane {title}")
+            row, = matching_rows(content, title)
+            point_at_cell(19.5, row + 0.5, click=True)
+            return text_ready(predicate, f"Actual native {title} pane content")
 
         def retain_surface(basename, content):
             (evidence / f"{basename}.txt").write_text(content)
@@ -692,8 +699,8 @@ def capture_inside(args) -> None:
         text_ready(lambda text: "Unicode fixture: tests/unicode.txt" in text,
                    "Real repository shell on attached terminal before native agent startup")
         repositories_ready()
-        codex_content = select_window(
-            "Codex", lambda text: "OpenAI Codex" in text and "Stand by for patch review" in text)
+        codex_content = select_pane(
+            "Codex · patch review", lambda text: "OpenAI Codex" in text and "Stand by for patch review" in text)
         manifest["codex_surface"] = retain_surface("native-codex", codex_content)
         codex_binding = local.wait(lambda snapshot: managed_bindings(snapshot, ("codex",)),
                                    "Actual managed Codex native conversation binding")["codex"]
@@ -707,7 +714,7 @@ The Unicode review handoff is assigned to Claude and Pi.""")
         codex_content = text_ready(lambda text: "Standing by in the Codex window." in text,
                                    "Complete genuine Codex native response")
         manifest["codex_ready_surface"] = retain_surface("native-codex-ready", codex_content)
-        select_window("Agents", lambda text: "Unicode fixture: tests/unicode.txt" in text)
+        select_pane("Repository · working tree", lambda text: "Unicode fixture: tests/unicode.txt" in text)
 
         workspace = local.registry()["workspaces"][0]
         window = next(item for item in workspace["windows"] if item["name"] == "Agents")
@@ -738,7 +745,7 @@ The Unicode review handoff is assigned to Claude and Pi.""")
         manifest["claude_startup_surface"] = retain_surface(
             "native-claude-startup", rc("get-text", "--extent", "screen"))
         consent_surface = "native-claude-startup"
-        select_window("Claude · implement", claude_startup_ready)
+        select_pane("Claude · implement", claude_startup_ready)
         if any(phrase in claude_content for phrase in visual_phrases):
             if not re.search(r"❯\s*✔?\s*Dark mode\s", claude_content):
                 raise RuntimeError("Native Claude visual chooser does not have Dark mode selected")
@@ -911,13 +918,15 @@ The Unicode review handoff is assigned to Claude and Pi.""")
             while changes.wait(0.4):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Native terminal did not settle after completed conversation")
-        content = rc("get-text", "--extent", "screen")
+        row, = matching_rows(rc("get-text", "--extent", "screen"), "Codex · patch review")
+        point_at_cell(19.5, row + 0.5)
+        content = text_ready(lambda text: has_launch_card(text, codex_binding["launch_id"]),
+                             "Visible Codex sidebar hover card on final frame")
         (evidence / "screen.txt").write_text(content)
         listing = json.loads(rc("ls"))[0]
         grid = listing["tabs"][0]["windows"][0]
         if (grid["columns"], grid["lines"]) != (COLUMNS, ROWS):
             raise RuntimeError(f"Unexpected native terminal grid: {grid['columns']}x{grid['lines']}")
-        owned.command([tools["xdotool"], "mousemove", "--window", listing["platform_window_id"], "2350", "1450"])
         raw = evidence / "raw.png"
         owned.command([tools["import"], "-window", listing["platform_window_id"], raw])
         manifest["physicalization"] = physicalize(raw, evidence / "showcase.png")

@@ -2,6 +2,11 @@ name: Refresh README showcase
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to photograph (for example v0.12.0)
+        required: true
+        type: string
   release:
     types: [published]
   workflow_call:
@@ -24,8 +29,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-        with:
-          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.ref }}
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ github.token }}
@@ -39,9 +42,18 @@ jobs:
           skipPush: true
       - name: Resolve matching packaged executables
         id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
-          binaries=$(nix build --no-link --print-out-paths .#bkpr.binaries)
-          terminfo=$(nix build --no-link --print-out-paths .#bkpr.terminfo)
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          published=$(gh release view --json tagName,isDraft --jq 'select(.isDraft == false) | .tagName' -- "$RELEASE_TAG")
+          test "$published" = "$RELEASE_TAG"
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          revision=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          release="git+file://$GITHUB_WORKSPACE?rev=$revision&shallow=1"
+          binaries=$(nix build --no-link --print-out-paths "$release#bkpr.binaries")
+          terminfo=$(nix build --no-link --print-out-paths "$release#bkpr.terminfo")
           echo "path=$binaries" >> "$GITHUB_OUTPUT"
           echo "terminfo=$terminfo/share/terminfo" >> "$GITHUB_OUTPUT"
       - name: Capture the isolated scripted demo
