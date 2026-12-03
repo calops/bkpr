@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import re
 import selectors
+import shlex
 import signal
 import socket
 import stat
@@ -25,6 +26,7 @@ sys.path.insert(0, str(SCRIPT.parent))
 
 from run import (
     COMMAND_TIMEOUT,
+    SSH_TIMEOUT,
     MARKER,
     SESSION,
     STOP_SIGNALS,
@@ -41,11 +43,15 @@ from run import (
     require,
     spawn_sshd,
     start_daemon,
+    start_sshd,
     unprivileged_native,
 )
 from android import device_public_line, read_device_public_key, select_emulator
+from channels import append_post, channel_commands, channel_console, seed_history
 
 MAX_CONNECTIONS = 16
+CONTAINER_SCRIPT = f"/src/gui/transport-smoke/{SCRIPT.name}"
+APPEND_STATE = "append-chat.json"
 PANE = """
 import os
 from pathlib import Path
@@ -143,13 +149,68 @@ def serve_connections(owned: OwnedProcesses, listener: socket.socket, server: li
                     os.close(key.fd)
 
 
-def serve(pair: Path) -> None:
+def fixture_home() -> Path:
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
     require(Path("/.dockerenv").is_file() and int(status["CapEff"], 16) == 0
             and status["NoNewPrivs"].strip() == "1", "use the restricted private host container")
+    account = pwd.getpwnam("bkpr-fixture")
+    require((account.pw_uid, account.pw_gid) == (os.getuid(), os.getgid()),
+            "use the private container's dedicated fixture account")
+    return Path(account.pw_dir)
+
+
+def append_demo_message(text: str) -> None:
+    require(text.strip(), "provide a nonempty demo message")
+    state = json.loads((fixture_home() / APPEND_STATE).read_text())
+
+    def attempt(_label, source):
+        result = subprocess.run(state["argv"], cwd=state["env"]["HOME"], env=state["env"],
+                                stdin=source, capture_output=True, text=True, timeout=SSH_TIMEOUT)
+        require(result.returncode == 0, f"private chat console exited {result.returncode}: {result.stderr.strip()}")
+        return result.stdout
+
+    def commands(label, requests):
+        return channel_commands(attempt, label, state["session"], requests)
+
+    message = append_post(commands, state["channel"], text)
+    print(json.dumps({"channel": "#desk", "id": message["id"], "sequence": message["sequence"]}))
+
+
+def seed_demo_chat(owned, listener, server, bkpr, ssh, ssh_root, user, session, workspace):
+    env = private_env(owned.evidence / "chat-user")
+    argv = channel_console(bkpr, ssh, ssh_root, listener.getsockname()[1], user, session, env)
+
+    def attempt(label, source):
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
+            client = subprocess.Popen(argv, cwd=env["HOME"], env=env, stdin=source,
+                                      stdout=output, stderr=error, start_new_session=True)
+            owned.children.append((f"{label}-client", client))
+
+            def client_alive():
+                require(client.poll() is None, f"{label} exited before connecting to private SSH")
+
+            log = owned.evidence / f"{label}.sshd"
+            sshd = start_sshd(owned, listener, server, label, log, client_alive)
+            code = client.wait(timeout=SSH_TIMEOUT)
+            sshd.wait(timeout=SSH_TIMEOUT)
+            error.seek(0)
+            require(code == 0, f"{label} exited {code}: {error.read().decode(errors='replace')}; {log.read_text()}")
+            output.seek(0)
+            return output.read().decode()
+
+    def commands(label, requests):
+        return channel_commands(attempt, label, session, requests)
+
+    seeded, _, _ = seed_history(commands, workspace)
+    return seeded["last_sequence"], {"argv": argv, "env": env, "session": session, "channel": seeded["id"]}
+
+
+def serve(pair: Path) -> None:
+    home = fixture_home()
     public = device_public_line(sys.stdin.buffer.readline(513))
     tools = {name: unprivileged_native(path) for name, path in {
-        "python": sys.executable, "ssh-keygen": "/usr/bin/ssh-keygen", "sshd": "/usr/sbin/sshd",
+        "python": sys.executable, "ssh": "/usr/bin/ssh", "ssh-keygen": "/usr/bin/ssh-keygen",
+        "sshd": "/usr/sbin/sshd",
     }.items()}
 
     def stop(_signal, _frame):
@@ -171,28 +232,34 @@ def serve(pair: Path) -> None:
                 versions = pair_versions(owned, bkpr, bkprd, cwd)
                 ssh_root = root / "ssh"
                 ssh_root.mkdir(mode=0o700)
-                (ssh_root / "authorized_keys").write_bytes(b"restrict " + public + b"\n")
-                user, _, server = prepare_ssh(owned, tools, ssh_root, None, bkpr, file_key=False,
-                                              catalog=True, container=True)
+                user, _, server = prepare_ssh(owned, tools, ssh_root, None, bkpr, file_key=True,
+                                              catalog=True, container=True, device_public_key=public)
                 daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
                 pane_ready = root / "pane-ready"
                 defaults = {"argv": [str(tools["python"]), "-IS", "-c", PANE, str(pane_ready), MARKER],
                             "cwd": str(cwd), "home": str(cwd), "isolated_environment": True}
-                daemon_info, _, _, _, pane_birth, _ = create_fixture_workspace(
+                daemon_info, session, _, created, pane_birth, _ = create_fixture_workspace(
                     owned, bkpr, family, host, daemon, defaults, pane_ready,
                 )
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                     listener.bind(("127.0.0.1", 0))
                     listener.setblocking(False)
                     listener.listen(MAX_CONNECTIONS)
+                    count, append_state = seed_demo_chat(
+                        owned, listener, server, bkpr, tools["ssh"], ssh_root, user, session, created["workspace_id"],
+                    )
+                    pending = home / ".append-chat.tmp"
+                    pending.write_text(json.dumps(append_state))
+                    pending.replace(home / APPEND_STATE)
                     profile = {"address": f"10.0.2.2:{listener.getsockname()[1]}", "username": user,
                                "remote_bkpr_bin": str(bkpr), "public_host_key": public_host_line(ssh_root / "host.pub")}
                     details = json.dumps(profile, indent=2)
-                    (Path(pwd.getpwnam(user).pw_dir) / "profile.json").write_text(details + "\n")
+                    (home / "profile.json").write_text(details + "\n")
                     print(f"\nPrivate Android SSH host ready ({versions['bkpr']}).\n{details}\n\n"
                           "Enter these in Set up host (or Edit host if replacing a prior run), save,\n"
                           "then tap Connect yourself. Choose:\n"
                           f"  {SESSION} > {WORKSPACE} > {TITLE}\n"
+                          f"Open chat in {WORKSPACE} for {count} demo posts in #desk.\n"
                           "Ctrl+C stops only this private host.\n", flush=True)
                     try:
                         serve_connections(owned, listener, server, daemon.pid, pane_birth["pid"])
@@ -230,8 +297,11 @@ def launch(pair: Path, image: str, adb: str, port: int, serial: str, avd: str) -
     repo = SCRIPT.parents[2]
     for source in (SCRIPT.parent, repo / "scripts/showcase", pair):
         require("," not in str(source), "fixture bind mount paths cannot contain commas")
-    print(f"Starting disposable container {name}. If the runner is interrupted uncleanly,\n"
-          f"stop this exact fixture with: docker stop -t 25 {name}", flush=True)
+    append = ["docker", "--host", "unix:///var/run/docker.sock", "exec", name,
+              "/usr/bin/python3", "-I", CONTAINER_SCRIPT, "--append"]
+    print(f"Starting disposable container {name}. Once it is ready, append one demo post with:\n"
+          f"  {shlex.join(append)} 'New live demo message'\n"
+          f"If interrupted uncleanly, stop this exact fixture with: docker stop -t 25 {name}", flush=True)
     argv = [*command, "run", "--pull=never", "--rm", "--init", "--interactive", "--name", name,
             "--stop-timeout=25", "--sig-proxy=true", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--network=host", "--pids-limit=96", "--log-driver=none",
@@ -240,7 +310,7 @@ def launch(pair: Path, image: str, adb: str, port: int, serial: str, avd: str) -
             "--mount", f"type=bind,src={SCRIPT.parent},dst=/src/gui/transport-smoke,readonly",
             "--mount", f"type=bind,src={repo / 'scripts/showcase'},dst=/src/scripts/showcase,readonly",
             "--mount", f"type=bind,src={pair},dst=/lab/pair,readonly",
-            "--entrypoint", "/usr/bin/python3", image, "-I", f"/src/gui/transport-smoke/{SCRIPT.name}",
+            "--entrypoint", "/usr/bin/python3", image, "-I", CONTAINER_SCRIPT,
             "--serve", "--pair", "/lab/pair"]
     reader, writer = os.pipe()
     with os.fdopen(writer, "wb") as stream:
@@ -252,13 +322,15 @@ def launch(pair: Path, image: str, adb: str, port: int, serial: str, avd: str) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pair", required=True, type=Path, help="directory containing matching native bkpr and bkprd")
+    parser.add_argument("--pair", type=Path, help="directory containing matching native bkpr and bkprd")
     parser.add_argument("--image", default="bkpr-ssh-fixture:manual", help="existing local SSH fixture image")
     parser.add_argument("--adb", default="adb", help="native adb executable (default: find on PATH)")
     parser.add_argument("--adb-port", type=int, help="explicit private ADB server port")
     parser.add_argument("--serial", help="explicit private emulator serial")
     parser.add_argument("--avd", help="expected private AVD name")
-    parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--append", metavar="TEXT", help="append one message inside the running private fixture")
     args = parser.parse_args()
     if (sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid()
             or os.getgid() != os.getegid() or "SUDO_UID" in os.environ):
@@ -267,6 +339,11 @@ def main() -> None:
         parser.error("requires Linux pidfd support for owned-process cleanup")
     os.umask(0o077)
     try:
+        if args.append is not None:
+            append_demo_message(args.append)
+            return
+        if args.pair is None:
+            parser.error("pass --pair for the owned native binary pair")
         if args.serve:
             serve(args.pair)
         else:

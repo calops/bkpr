@@ -44,6 +44,16 @@ def label_control(words, label, left=0, top=0, *, beside=None):
             return None
         _, y, _, h = anchor["text_bounds"]
         words = [row for row in words if abs(top + int(row["top"]) + int(row["height"]) / 2 - (y + h / 2)) <= h]
+    matches = label_matches(words, label)
+    if len(matches) != 1:
+        return None
+    boxes = [tuple(int(row[key]) for key in ("left", "top", "width", "height")) for row in matches[0]]
+    x0, y0 = left + min(x for x, _, _, _ in boxes), top + min(y for _, y, _, _ in boxes)
+    x1, y1 = left + max(x + w for x, _, w, _ in boxes), top + max(y + h for _, y, _, h in boxes)
+    return {"label": label, "text_bounds": [x0, y0, x1 - x0, y1 - y0], "tap": [(x0 + x1) // 2, (y0 + y1) // 2]}
+
+
+def label_matches(words, label):
     line_id = ("page_num", "block_num", "par_num", "line_num")
     expected = "".join(label.casefold().split()).rstrip(".…")
     matches = []
@@ -58,12 +68,7 @@ def label_control(words, label, left=0, top=0, *, beside=None):
                     break
                 if not expected.startswith(text):
                     break
-    if len(matches) != 1:
-        return None
-    boxes = [tuple(int(row[key]) for key in ("left", "top", "width", "height")) for row in matches[0]]
-    x0, y0 = left + min(x for x, _, _, _ in boxes), top + min(y for _, y, _, _ in boxes)
-    x1, y1 = left + max(x + w for x, _, w, _ in boxes), top + max(y + h for _, y, _, h in boxes)
-    return {"label": label, "text_bounds": [x0, y0, x1 - x0, y1 - y0], "tap": [(x0 + x1) // 2, (y0 + y1) // 2]}
+    return matches
 
 
 
@@ -195,18 +200,31 @@ class NativeWindow:
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
 
-    def click_label(self, client, window, text, label, deadline, *, field=False, beside=None, bottom=False, form=False, observe_only=False):
+    def observe_label(self, client, window, text, label, deadline, *, absent=None, bottom=False):
+        observed = self.click_label(client, window, text, label, deadline,
+                                    absent=absent, bottom=bottom, observe_only=True)
+        path = self.output / f"{label}.png"
+        if absent is not None:
+            observed["excluded_text"] = absent
+        return {**observed, "png": path.name, "sha256": digest(path)}
+
+    def click_label(self, client, window, text, label, deadline, *,
+                    field=False, beside=None, bottom=False, form=False, observe_only=False, absent=None):
         def find(limit):
             self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
+            sampled_at = time.monotonic_ns()
             data = ["--tessdata-dir", os.environ["TESSDATA_PREFIX"]] if os.environ.get("TESSDATA_PREFIX") else []
             tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "6" if form else "11", "tsv",
                                deadline=limit).stdout
             rows = ocr_rows(tsv)
+            if absent is not None and label_matches(rows, absent):
+                return None
             if bottom:
                 with self.candidate.open("rb") as png:
                     height = int.from_bytes(png.read(24)[20:24], "big")
                 rows = [r for r in rows if int(r["top"]) > height * 3 // 4]
-            return label_control(rows, text, beside=beside)
+            if control := label_control(rows, text, beside=beside):
+                return {**control, "sampled_monotonic_ns": sampled_at}
 
         try:
             control = self.await_window(client, find, text, deadline)

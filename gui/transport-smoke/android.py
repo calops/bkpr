@@ -233,8 +233,9 @@ class AndroidLab:
         return ocr_rows(self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
                                      "--psm", "6" if form else "11", "tsv", data=image.getvalue()))
 
-    def button(self, screen: Image, label: str, *, row: bool, beside=None) -> dict | None:
-        left, top = (0, 0) if row else (screen.width // 2, screen.height * 3 // 4)
+    def button(self, screen: Image, label: str, *, row: bool, bottom: bool, beside=None) -> dict | None:
+        left = 0 if row else screen.width // 2
+        top = screen.height * 3 // 4 if bottom or not row else 0
         words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
         return label_control(words, label, left, top, beside=beside)
 
@@ -260,7 +261,8 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None, absent: str | None = None, row: bool = False, beside=None) -> dict:
+                *, message: str | None = None, absent: str | None = None,
+                row: bool = False, bottom: bool = False, beside=None) -> dict:
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -268,7 +270,9 @@ class AndroidLab:
                     raise RuntimeError("Expected the fixture emulator in portrait orientation")
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
-                if scene is not None and (stage or offline) and (control := self.button(screen, button, row=row, beside=beside)):
+                if scene is not None and (stage or offline) and (
+                        control := self.button(screen, button, row=row, bottom=bottom, beside=beside)
+                ):
                     text = self.screen_text(screen) if message or absent else ""
                     if ((message is None or message.casefold() in text)
                             and (absent is None or absent.casefold() not in text)):

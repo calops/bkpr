@@ -91,6 +91,8 @@ export component WorkspaceChat inherits Rectangle {
     in property <bool> has-older;
     in property <bool> has-newer;
     in property <bool> busy;
+    in property <bool> live;
+    out property <bool> follow-latest: true;
     in property <string> error-message;
     in property <string> channels-action-label;
     callback back();
@@ -111,7 +113,7 @@ export component WorkspaceChat inherits Rectangle {
         ? root.channels[root.channel].label : "";
     private property <int> tab-count: min(3, root.channels.length);
     private property <bool> channel-menu: root.channels.length > 3 || root.channels-action-label != "";
-    private property <bool> follow-latest: true;
+    private property <bool> at-bottom: thread.content-y <= thread.bottom + 1px;
     private property <length> applied-insertion;
     private property <int> applied-history-revision;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
@@ -129,7 +131,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     function scroll-by(delta: length) {
         thread.content-y = clamp(thread.content-y - delta, thread.bottom, 0px);
-        root.follow-latest = thread.content-y <= thread.bottom + 1px;
+        root.follow-latest = root.at-bottom;
     }
     changed active => {
         root.channels-open = false;
@@ -193,7 +195,8 @@ export component WorkspaceChat inherits Rectangle {
             accessible-label: "Channel messages";
             property <length> bottom: self.height - self.content-height;
             changed bottom => { if (root.active && root.follow-latest) { root.show-latest(); } }
-            flicked => { root.follow-latest = self.content-y <= self.bottom + 1px; }
+            changed content-y => { root.follow-latest = root.at-bottom; }
+            flicked => { root.follow-latest = root.at-bottom; }
 
             messages := Rectangle {
                 y: root.read-only ? 0px : rail.y + rail.height;
@@ -301,8 +304,9 @@ export component WorkspaceChat inherits Rectangle {
         VerticalLayout {
             padding: 4px;
             Caps {
-                text: root.error-message != "" ? root.error-message : root.busy ? "Read-only history · Loading…"
-                    : root.channel > 2 ? "Read-only history · " + root.channel-name : "Read-only history";
+                text: root.error-message != "" ? root.error-message
+                    : (root.live ? "Live · Read-only" : "Read-only history")
+                        + (root.busy ? " · Loading…" : root.channel > 2 ? " · " + root.channel-name : "");
                 height: 18px; horizontal-alignment: center; overflow: elide;
                 accessible-description: root.error-message;
                 accessible-live-region: polite;

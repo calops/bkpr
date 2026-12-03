@@ -2,6 +2,8 @@
 
 This crate owns Slint mobile models and scene projection in the separate `gui` Cargo workspace. The Wasm entrypoint serves the loopback browser comparison; the offline Android flavor calls the same application from NativeActivity. Keep the screen in `../ui/mobile.slint` and shared appearance and interaction components in `../ui/components`. Neither offline host establishes a daemon connection. The Linux `../foreground` and separate Android foreground labs use `../foreground-runtime` to connect the shared terminal surface to one real read-only SSH pane.
 
+The connected labs use the shared `WorkspaceChat` layout in read-only mode. Their live tail updates mutate existing row models; only a reader already at the bottom follows newly appended posts. Do not treat network updates like explicit Refresh or older-page prepends. Offline preview posts remain local fixture state.
+
 Use the root `.#mobile` dev shell and the Trunk command in the root README. Keep the Rust `wasm-bindgen` version matched to the shell's CLI. Verify changes in the rendered browser at a narrow viewport and exercise navigation, not just compilation.
 
 Use `Theme.curve` for UI transitions. `ActionSurface` owns hover and press interpolation; custom faces use its `interaction-color` rather than reading raw pointer state. Use `Theme.feedback` for controls and `Theme.navigation` for travel. Keep direct manipulation, text entry, terminal updates and disconnect revocation immediate; respect reduced motion.

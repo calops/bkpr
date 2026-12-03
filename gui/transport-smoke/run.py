@@ -33,8 +33,8 @@ served by its own loopback-only ADB on unused ports. Both HOME and
 ANDROID_USER_HOME must point to its private mode-0700 console home.
 
 The fixture freezes the supplied artifacts. Android generates its own SSH
-signing key and only its public key leaves the emulator. The fixture
-independently seeds and verifies unread chat before testing pane detach.
+signing key and only its public key leaves the emulator. Separate CLI
+attachments seed and publish chat; the live reader must not mark it read.
 The script installs and removes only the owned foreground package. Output
 contains acceptance metadata and screenshots, never credentials.
 On a host where sshd is outside PATH, pass --sshd /absolute/path/to/sshd.
@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Callable
+from contextlib import contextmanager
 import errno
 import fcntl
 from functools import partial
@@ -81,6 +82,10 @@ WORKSPACE = "Transport fixture"
 TITLE = "Daemon-owned SSH smoke pane"
 MARKER = "BKPR FOREGROUND SSH SMOKE READY"
 CHANGED_MARKER = "BKPR FOREGROUND SSH SMOKE CHANGED"
+LIVE_FIRST = "Incoming willow note"
+LIVE_SECOND = "Incoming spruce note"
+LIVE_STATUS = "Live"
+READ_ONLY_STATUS = "Read-only"
 SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
 SSH_TIMEOUT = 35
@@ -383,13 +388,16 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
 
 
 def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path | None,
-                bkpr: Path, *, file_key: bool, catalog: bool, container: bool):
-    require(handoff is not None or (container and not file_key),
+                bkpr: Path, *, file_key: bool, catalog: bool, container: bool,
+                device_public_key: bytes | None = None):
+    require(handoff is not None or (container and device_public_key is not None),
             "direct SSH execution requires the private container and a device key")
     for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc"):
         require(not os.path.lexists(path), f"refusing host-global {path}; use a disposable Linux host without it")
     key_names = ("host", "wrong-host", "client") if file_key else ("host", "wrong-host")
-    for name in key_names if handoff is not None else ("host",):
+    for name in key_names:
+        if name == "wrong-host" and handoff is None:
+            continue
         owned.command([tools["ssh-keygen"], "-q", "-t", "ed25519", "-N", "", "-C", name,
                        "-f", root / name], timeout=COMMAND_TIMEOUT, cwd=root, stdin=subprocess.DEVNULL)
 
@@ -430,6 +438,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bridge:
     bridge.settimeout({SSH_TIMEOUT})
     bridge.connect({str(handoff)!r})
     socket.send_fds(bridge, [route], [0, 1])
+    bridge.settimeout(None)
     status = bridge.recv(1)
 if not status:
     raise SystemExit('fixed helper supervisor closed without a status')
@@ -438,8 +447,11 @@ raise SystemExit(status[0])
     shell.write_text(f"#!{tools['python']} -IS\n" + shell_body)
     shell.chmod(0o500)
     authorized = root / "authorized_keys"
-    if file_key:
-        authorized.write_text("restrict " + (root / "client.pub").read_text())
+    with authorized.open("wb") as keys:
+        if file_key:
+            keys.write(b"restrict " + (root / "client.pub").read_bytes())
+        if device_public_key is not None:
+            keys.write(b"restrict " + device_public_key + b"\n")
     sshd_config = root / "sshd_config"
     sshd_config.write_text(f"""HostKey {root / 'host'}
 HostKeyAlgorithms ssh-ed25519
@@ -488,9 +500,9 @@ LogLevel {'ERROR' if handoff is None else 'DEBUG1'}
     return user, audit, list(map(str, command))
 
 
-def run_forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, label: str,
-                      deadline: float, abandoned: Callable[[], bool],
-                      observe: Callable[[subprocess.Popen, float], None] | None) -> int | None:
+@contextmanager
+def forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, label: str,
+                  deadline: float, abandoned: Callable[[], bool]):
     # A one-ID namespace sees root-owned ancestors as overflow UID. Run the
     # fixed argv under the original UID mapping, passing only SSH stdio.
     def accept():
@@ -501,6 +513,7 @@ def run_forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path
 
     conn, = wait_for(accept, "waiting for fixed SSH command", max(0, deadline - time.monotonic()))
     if conn is None:
+        yield None
         return None
     with conn:
         conn.settimeout(max(0, deadline - time.monotonic()))
@@ -527,11 +540,23 @@ def run_forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path
         finally:
             for fd in fds:
                 os.close(fd)
+        yield conn, helper
+
+
+def finish_helper(conn, helper, deadline):
+    status = helper.wait(timeout=max(0, deadline - time.monotonic()))
+    conn.sendall(bytes([status if status >= 0 else 128 - status]))
+    return status
+
+
+def run_forced_helper(owned, listener, bkpr, label, deadline, abandoned, observe):
+    with forced_helper(owned, listener, bkpr, label, deadline, abandoned) as active:
+        if active is None:
+            return None
+        conn, helper = active
         if observe is not None:
             observe(helper, deadline)
-        status = helper.wait(timeout=max(0, deadline - time.monotonic()))
-        conn.sendall(bytes([status if status >= 0 else 128 - status]))
-        return status
+        return finish_helper(conn, helper, deadline)
 
 
 def start_sshd(owned: OwnedProcesses, listener: socket.socket, server: list[str], label: str,
@@ -688,10 +713,73 @@ def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
     # A connection queued before or during this observation is itself a failure.
     # Do not accept it or start another server just to test for autoreconnect.
     started = time.monotonic_ns()
-    require(not select.select([listener], [], [], 2)[0], f"unsolicited Android SSH connection {stage}")
+    require(not select.select([listener], [], [], 2)[0], f"unsolicited foreground SSH connection {stage}")
     receipt.setdefault("no_unsolicited_ssh", {})[stage] = {
         "started_monotonic_ns": started, "ended_monotonic_ns": time.monotonic_ns(),
     }
+
+
+@contextmanager
+def chat_subscription(owned, listener, bridge, sshd, bkpr, entry, receipt, label, *, key=""):
+    entry.unlink(missing_ok=True)
+    log = owned.evidence / f"{label}.sshd"
+    server = start_sshd(owned, listener, sshd, label, log)
+    state = receipt.setdefault("chat_subscriptions", {})[label] = {
+        "sshd_process": tracked_process(owned, server, "chat sshd"),
+    }
+    deadline = time.monotonic() + SSH_TIMEOUT
+    with forced_helper(owned, bridge, bkpr, label, deadline, lambda: server.poll() is not None) as active:
+        require(active is not None and entry.is_file() and entry.read_bytes() == b"helper" and accepted_key(log, key),
+                f"{label} did not authenticate and enter the fixed native SSH helper")
+        conn, helper = active
+        state["helper_process"] = tracked_process(owned, helper, "chat native helper")
+
+        def require_live():
+            require(helper.poll() is None and server.poll() is None, f"{label} stopped before the foreground action")
+
+        require_live()
+        yield require_live
+        deadline = time.monotonic() + COMMAND_TIMEOUT
+        state["helper_exit"] = finish_helper(conn, helper, deadline)
+        state["sshd_exit"] = server.wait(timeout=max(0, deadline - time.monotonic()))
+        require(state["helper_exit"] == 0, f"{label} did not detach cleanly")
+        require_reaped(state["helper_process"], "chat native helper")
+        require_reaped(state["sshd_process"], "chat sshd")
+        state["reaped_monotonic_ns"] = time.monotonic_ns()
+
+
+def exercise_live_updates(listener, receipt, require_live, post, observe, to_start, to_end):
+    def publish(text):
+        require_live()
+        require(not select.select([listener], [], [], 0)[0], "unexpected SSH connection before live post")
+        requested = time.monotonic_ns()
+        message = post(text)
+        published = receipt.setdefault("live_posts", {})[text] = {
+            "id": message["id"], "sequence": message["sequence"],
+            "requested_monotonic_ns": requested, "committed_monotonic_ns": time.monotonic_ns(),
+        }
+        return published
+
+    baseline = observe("live-before-update", LATEST, absent=LIVE_FIRST, bottom=True)
+    first = publish(LIVE_FIRST)
+    first_seen = observe("live-at-bottom", LIVE_FIRST, bottom=True)
+    require(baseline["sampled_monotonic_ns"] < first["requested_monotonic_ns"]
+            <= first["committed_monotonic_ns"] < first_seen["sampled_monotonic_ns"],
+            "live post capture did not follow the original history and independent commit")
+
+    to_start()
+    anchor = observe("live-scrolled-away", NEXT, absent=LIVE_SECOND)
+    second = publish(LIVE_SECOND)
+    require(second["sequence"] == first["sequence"] + 1 and second["id"] != first["id"],
+            "fixture did not independently commit two different incoming posts")
+    require_quiet(listener, receipt, "after the second live post")
+    held = observe("live-held-anchor", NEXT, absent=LIVE_SECOND)
+    require(anchor["sampled_monotonic_ns"] < second["requested_monotonic_ns"]
+            <= second["committed_monotonic_ns"] < held["sampled_monotonic_ns"]
+            and held["text_bounds"] == anchor["text_bounds"], "incoming post moved the scrolled-away viewport")
+    to_end()
+    observe("live-after-end", LIVE_SECOND, bottom=True)
+    require_live()
 
 
 def public_host_line(path: Path) -> str:
@@ -700,7 +788,7 @@ def public_host_line(path: Path) -> str:
 
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
-                     user: str, entry: Path, watch_state, observe_scenes, detached_state, verify_chat) -> None:
+                     user: str, entry: Path, watch_state, observe_scenes, detached_state, post, verify_chat) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -725,43 +813,66 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report[label] = image = android.capture(label, text, time.monotonic() + COMMAND_TIMEOUT, row=row, **kwargs)
         return image
 
-    def request_from(control, *requests):
+    def request_from(control, step, route=b"helper"):
         triggered = android.tap(control)
-        checked = report.setdefault("ssh_requests", {})
-        for step, route in requests:
-            complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, step, route,
-                                 time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
-            checked[step] = {"tap_monotonic_ns": triggered, "route": route.decode("ascii")}
+        complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, step, route,
+                             time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+        report.setdefault("ssh_requests", {})[step] = {"tap_monotonic_ns": triggered, "route": route.decode("ascii")}
 
-    def discover(label, control, *, read_desk=False):
-        request_from(control, (label + "-list", b"list"))
+    def discover(label, control):
+        request_from(control, label + "-list", b"list")
         manage = find(label + "-host-session", SESSION)
         android.tap(manage["control"])
         android.key("BACK")
         find(label + "-sessions", "Manage sessions", row=False)
         session = find(label + "-attached-session", SESSION)
-        request_from(session["control"], (label + "-workspace", b"helper"))
-        if read_desk:
-            chat = find("android-open-chat", "Open chat")
-            request_from(chat["control"], ("android-channels", b"helper"), ("android-recent-history", b"helper"))
-            find("android-recent-history", "Older", message=LATEST, absent=OLDEST)
+        request_from(session["control"], label + "-workspace")
+
+    def read_chat():
+        chat = find("android-open-chat", "Open chat")
+        request_from(chat["control"], "android-channels")
+        with subscription("android-chat-live") as live:
+            find("android-recent-history", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
+                 message=LATEST, absent=OLDEST)
+            exercise_live_updates(listener, report, live, post, observe_message,
+                                  lambda: android.key("MOVE_HOME"), lambda: android.key("MOVE_END"))
             android.key("MOVE_HOME")
             recent_top = find("android-recent-top", "Older", message=NEXT, absent=OLDEST)
-            request_from(recent_top["control"], ("android-older-history", b"helper"))
-            anchor = find("android-older-anchor", "Read-only history", message=NEXT, absent=OLDEST)
+            request_from(recent_top["control"], "android-older-history")
+            anchor = find("android-older-anchor", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
+                          message=NEXT, absent=OLDEST)
             swiped_at = android.swipe_to_older(anchor)
             older = find("android-older-history", "Refresh", message=OLDEST)
             require(anchor["sampled_monotonic_ns"] < swiped_at < older["sampled_monotonic_ns"],
                     "the archived post was not captured after scrolling the prepended page")
             older["swipe_monotonic_ns"] = swiped_at
-            request_from(older["control"], ("android-refresh-history", b"helper"))
-            find("android-refreshed-history", "Refresh", message=LATEST, absent=OLDEST)
-            android.key("BACK")
-            find("android-back-workspace", "Open chat")
-            report["after_history"] = after_history = watch_state(MARKER, 0, "before")
-            verify_pane_unchanged(report["before_attach"], after_history, "chat history")
-            require_quiet(listener, report, "after chat history")
-            report["chat_reader"] = verify_chat()
+            live()
+            android.tap(older["control"])
+
+        with subscription("android-chat-refreshed") as live:
+            find("android-refreshed-history", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
+                 message=LIVE_SECOND, absent=OLDEST)
+            live()
+            background("chat_home_focus")
+        report["chat_background"] = android.save("android-chat-background", android.screenshot()[0])
+        require_quiet(listener, report, "after chat was backgrounded")
+        android.launch()
+        resumed = find("android-chat-resumed", "Connect", row=False, absent=SESSION.replace("-", " "))
+        require_quiet(listener, report, "after chat resume")
+        report["after_history"] = after_history = watch_state(MARKER, 0, "before")
+        verify_pane_unchanged(report["before_attach"], after_history, "chat history")
+        report["chat_reader"] = verify_chat()
+        return resumed["control"]
+
+    def subscription(label):
+        return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, report, label, key=device_fingerprint)
+
+    def observe_message(label, text, *, absent=None, bottom=False):
+        image = find(f"android-{label}", text, absent=absent, bottom=bottom)
+        image["text_bounds"] = image["control"]["text_bounds"]
+        return image
+
+    def choose_pane(label):
         workspace = find(label + "-workspace-card", WORKSPACE)
         android.tap(workspace["control"])
         return find(label + "-pane", TITLE)["control"]
@@ -832,14 +943,14 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=True)
         connect_control = find("android-trust-replaced", "Connect", row=False)["control"]
 
-        def home(_control):
+        def background(focus_key):
             android.key("HOME")
 
             def focus_left_app():
                 activity = android.focused_activity()
                 return activity if activity and activity != ACTIVITY else None
 
-            report["home_focus"] = wait_for(focus_left_app, "Home did not background the foreground activity")
+            report[focus_key] = wait_for(focus_left_app, "Home did not background the foreground activity")
 
         def first_watch(helper, deadline):
             def capture(stage, limit):
@@ -848,7 +959,11 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             observe_scenes(helper, deadline, capture)
             return report["updated_render"]["control"]
 
-        first = connect("android-connect", discover("catalog", connect_control, read_desk=True), home, first_watch)
+        discover("chat-catalog", connect_control)
+        connect_control = read_chat()
+        verify_device_identity()
+        discover("catalog", connect_control)
+        first = connect("android-connect", choose_pane("catalog"), lambda _: background("home_focus"), first_watch)
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
@@ -867,7 +982,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                     "second Connect did not obtain a fresh passive view of the same pane")
             return image["control"]
 
-        second = connect("android-reconnect", discover("fresh-catalog", resumed["control"]), android.tap, second_watch)
+        discover("fresh-catalog", resumed["control"])
+        second = connect("android-reconnect", choose_pane("fresh-catalog"), android.tap, second_watch)
         for field in ("sshd_process", "helper_process"):
             require(second[field] != first[field], f"second Connect reused the original {field}")
         find("android-disconnected", "Connect", row=False)
@@ -1026,13 +1142,13 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                     entry.unlink()
                     return output
 
-                verify_chat = history_fixture(
+                post, verify_chat = history_fixture(
                     bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, session,
                     created["workspace_id"], private_env(root / "chat-user"), console)
 
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 watch_state, observe_scenes, detached_state, verify_chat)
+                                 watch_state, observe_scenes, detached_state, post, verify_chat)
             elif catalog:
                 def owner_state() -> dict:
                     inventory = json.loads(owned.command([bkpr, "list"], timeout=COMMAND_TIMEOUT,
@@ -1082,9 +1198,9 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
                         require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
-                        def pick(caption, label, *, observe_only=False, bottom=False):
+                        def pick(caption, label, *, observe_only=False, bottom=False, beside=None):
                             control = window.click_label(process, window_id, caption, label, deadline,
-                                                         observe_only=observe_only, bottom=bottom)
+                                                         observe_only=observe_only, bottom=bottom, beside=beside)
                             if not observe_only:
                                 controls.append(control)
 
@@ -1103,21 +1219,39 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         receive("list-panes")
                         pick("Open chat", "open-chat")
                         receive("chat-channels")
-                        receive("chat-latest")
-                        pick(LATEST, "recent-history", observe_only=True)
-                        key("Home")
-                        pick(NEXT, "recent-top", observe_only=True)
-                        pick("Older", "choose-older")
-                        receive("chat-older")
-                        pick("Read-only history", "older-page-loaded", observe_only=True)
-                        key("Home")
-                        pick(OLDEST, "older-history", observe_only=True)
-                        pick("Refresh", "choose-refresh")
-                        receive("chat-refresh")
-                        pick(LATEST, "refreshed-history", observe_only=True)
-                        watch_receipt["after_history"] = after_history = watch_state(MARKER, 0, "before")
-                        verify_pane_unchanged(watch_receipt["before_attach"], after_history, "chat history")
-                        key("Escape")
+
+                        def subscription(label):
+                            return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, watch_receipt, label)
+
+                        def observe_message(label, text, *, absent=None, bottom=False):
+                            watch_receipt[label] = observed = window.observe_label(
+                                process, window_id, text, label, deadline, absent=absent, bottom=bottom)
+                            return observed
+
+                        with subscription("chat-live") as live:
+                            pick(LIVE_STATUS, "recent-history", observe_only=True, bottom=True, beside=READ_ONLY_STATUS)
+                            exercise_live_updates(listener, watch_receipt, live, post, observe_message,
+                                                  lambda: key("Home"), lambda: key("End"))
+                            key("Home")
+                            pick(NEXT, "recent-top", observe_only=True)
+                            pick("Older", "choose-older")
+                            receive("chat-older")
+                            pick(LIVE_STATUS, "older-page-loaded", observe_only=True, bottom=True,
+                                 beside=READ_ONLY_STATUS)
+                            key("Home")
+                            pick(OLDEST, "older-history", observe_only=True)
+                            live()
+                            pick("Refresh", "choose-refresh")
+
+                        with subscription("chat-refreshed") as live:
+                            pick(LIVE_STATUS, "refreshed-live", observe_only=True, bottom=True,
+                                 beside=READ_ONLY_STATUS)
+                            observe_message("refreshed-history", LIVE_SECOND, absent=OLDEST, bottom=True)
+                            watch_receipt["after_history"] = after_history = watch_state(MARKER, 0, "before")
+                            verify_pane_unchanged(watch_receipt["before_attach"], after_history, "chat history")
+                            live()
+                            key("Escape")
+                        require_quiet(listener, watch_receipt, "after leaving chat")
                         pick("Open chat", "back-to-workspace", observe_only=True)
                         pick(WORKSPACE, "expand-workspace")
                         controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
