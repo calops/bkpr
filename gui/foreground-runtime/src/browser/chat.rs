@@ -1,13 +1,15 @@
 use super::{Page, PaneBrowser};
 use bkpr_foreground_transport::{
-    ChannelEntry, ChannelPage, HistoryBound, MessageEntry, list_workspace_channels,
-    read_channel_history,
+    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, MessageEntry, list_workspace_channels,
+    read_channel_history, watch_channel,
 };
 use bkpr_mobile_preview::{ChannelChoice, ChatPage, ChatRow};
-use slint::{ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::{collections::VecDeque, rc::Rc, time::Duration};
 
 const HISTORY_PAGES: usize = 8;
+const LIVE_PAGE_ROWS: usize = 64;
+const LIVE_PAGE_BYTES: usize = 256 * 1024;
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -23,12 +25,14 @@ struct History {
     pages: VecDeque<Rows>,
     older: Option<u64>,
     newer: bool,
+    live_tail: u64,
 }
 
 struct Rows {
     first: u64,
     last: u64,
-    model: ModelRc<ChatRow>,
+    text_bytes: usize,
+    model: Rc<VecModel<ChatRow>>,
 }
 
 impl Rows {
@@ -36,31 +40,119 @@ impl Rows {
         let mut messages = messages.into_iter();
         let first = messages.next()?;
         let sequence = first.sequence;
-        let mut last = sequence;
-        let model = std::iter::once(first)
-            .chain(messages)
-            .map(|message| {
-                last = message.sequence;
-                ChatRow {
-                    author: message.author.into(),
-                    body: message.text.into(),
-                    attachments: message.attachments.join(", ").into(),
-                }
-            })
-            .collect::<Vec<_>>();
-        Some(Self {
+        let (remaining, _) = messages.size_hint();
+        let mut rows = Self {
             first: sequence,
-            last,
-            model: ModelRc::new(VecModel::from(model)),
-        })
+            last: sequence,
+            text_bytes: 0,
+            model: Rc::new(VecModel::from(Vec::with_capacity(remaining + 1))),
+        };
+        rows.extend(std::iter::once(first).chain(messages));
+        Some(rows)
+    }
+
+    fn extend(&mut self, messages: impl IntoIterator<Item = MessageEntry>) {
+        self.model.extend(messages.into_iter().map(|message| {
+            self.last = message.sequence;
+            self.text_bytes += message_bytes(&message);
+            ChatRow {
+                author: message.author.into(),
+                body: message.text.into(),
+                attachments: message.attachments.join(", ").into(),
+            }
+        }));
+    }
+
+    fn page(&self) -> ChatPage {
+        ChatPage {
+            rows: self.model.clone().into(),
+        }
     }
 }
 
+fn message_bytes(message: &MessageEntry) -> usize {
+    message.author.len()
+        + message.text.len()
+        + message
+            .attachments
+            .iter()
+            .map(|label| label.len() + 2)
+            .sum::<usize>()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveChange {
+    None,
+    Page,
+    Replace,
+}
+
+enum LiveBatch {
+    Delta { more: bool },
+    Snapshot { older: Option<u64> },
+}
+
 impl History {
+    fn last(&self) -> u64 {
+        self.pages.back().map_or(0, |rows| rows.last)
+    }
+
+    fn observe_live(&mut self, messages: &[MessageEntry]) {
+        if let Some(message) = messages.last() {
+            self.live_tail = self.live_tail.max(message.sequence);
+        }
+    }
+
+    fn apply_live(
+        &mut self,
+        messages: Vec<MessageEntry>,
+        batch: LiveBatch,
+        follows: bool,
+    ) -> LiveChange {
+        self.observe_live(&messages);
+        let last = self.last();
+        let start = messages.partition_point(|message| message.sequence <= last);
+        let newer = &messages[start..];
+        let Some(first) = newer.first() else {
+            return LiveChange::None;
+        };
+        if first.sequence != last.saturating_add(1) {
+            if (follows || self.pages.is_empty())
+                && let LiveBatch::Snapshot { older } = batch
+            {
+                self.update(HistoryBound::Latest, messages, older, false);
+                return LiveChange::Replace;
+            }
+            self.newer = true;
+            return LiveChange::None;
+        }
+        let change = if let Some(tail) = self.pages.back_mut()
+            && tail.model.row_count() + newer.len() <= LIVE_PAGE_ROWS
+            && tail.text_bytes + newer.iter().map(message_bytes).sum::<usize>() <= LIVE_PAGE_BYTES
+        {
+            tail.extend(messages.into_iter().skip(start));
+            LiveChange::None
+        } else if self.pages.len() == HISTORY_PAGES && !follows {
+            // Keep the whole reading window intact; Newer can cross the gap explicitly.
+            self.newer = true;
+            return LiveChange::None;
+        } else {
+            let replace = self.pages.len() == HISTORY_PAGES;
+            self.append(Rows::new(messages.into_iter().skip(start)));
+            if replace {
+                LiveChange::Replace
+            } else {
+                LiveChange::Page
+            }
+        };
+        self.newer =
+            matches!(batch, LiveBatch::Delta { more: true }) || self.last() < self.live_tail;
+        change
+    }
+
     fn bound(&self, direction: i32) -> Option<HistoryBound> {
         match direction {
             -1 => self.older.map(HistoryBound::Before),
-            0 => Some(HistoryBound::Latest),
             1 if self.newer => Some(HistoryBound::After(self.pages.back()?.last)),
             _ => None,
         }
@@ -104,11 +196,20 @@ impl History {
                     self.older = next_before;
                     self.pages.extend(Rows::new(messages));
                 }
-                self.newer = false;
+                self.newer = self.last() < self.live_tail;
             }
             HistoryBound::After(_) => {
-                self.append(Rows::new(messages));
-                self.newer = has_newer;
+                let last = self.last();
+                let superseded = messages
+                    .last()
+                    .is_some_and(|message| message.sequence < last);
+                self.append(Rows::new(
+                    messages
+                        .into_iter()
+                        .skip_while(|message| message.sequence <= last),
+                ));
+                self.newer = (if superseded { self.newer } else { has_newer })
+                    || self.last() < self.live_tail;
             }
         }
         false
@@ -163,8 +264,12 @@ impl PaneBrowser {
                 && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
             {
-                if direction == 0 && owner.view.get_chat_channel_id().is_empty() {
-                    owner.load_channels(true);
+                if direction == 0 {
+                    if owner.view.get_chat_channel_id().is_empty() {
+                        owner.load_channels(true);
+                    } else {
+                        owner.watch_history();
+                    }
                 } else {
                     owner.load_history(direction);
                 }
@@ -182,6 +287,7 @@ impl PaneBrowser {
         self.view.set_chat_history(Default::default());
         self.view.set_chat_inserted(Default::default());
         self.view.set_chat_busy(false);
+        self.view.set_chat_live(false);
         self.view.set_chat_error("".into());
         self.view.set_chat_channel_id("".into());
         self.view.set_chat_channel(-1);
@@ -227,25 +333,28 @@ impl PaneBrowser {
         self.view.set_chat_busy(true);
         self.view.set_chat_error("".into());
         let weak = Rc::downgrade(self);
-        let result = self.runtime.borrow_mut().lookup(
-            move || async move {
-                list_workspace_channels(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &panes.session,
-                    &panes.workspaces[workspace].workspace_id,
-                    after,
-                    LOOKUP_DEADLINE,
-                )
-                .await
-            },
-            move |result| {
-                if let Some(owner) = weak.upgrade() {
-                    owner.complete_channels(result, first, initial);
-                }
-            },
-        );
+        let operation = move || async move {
+            list_workspace_channels(
+                &endpoint.config,
+                &endpoint.pin,
+                &endpoint.identity,
+                &panes.session,
+                &panes.workspaces[workspace].workspace_id,
+                after,
+                LOOKUP_DEADLINE,
+            )
+            .await
+        };
+        let completed = move |result| {
+            if let Some(owner) = weak.upgrade() {
+                owner.complete_channels(result, first, initial);
+            }
+        };
+        let result = if initial {
+            self.runtime.borrow_mut().lookup(operation, completed)
+        } else {
+            self.runtime.borrow_mut().lookup_chat(operation, completed)
+        };
         if let Err(error) = result {
             self.complete_channels(Err(error), first, initial);
         }
@@ -355,7 +464,130 @@ impl PaneBrowser {
         self.view.set_chat_older(false);
         self.view.set_chat_newer(false);
         self.publish_channels();
-        self.load_history(0);
+        self.watch_history();
+    }
+
+    fn watch_history(self: &Rc<Self>) {
+        let selected = self.catalog.borrow().as_ref().and_then(|c| {
+            Some((
+                c.endpoint.clone(),
+                c.panes.clone()?,
+                c.chat.selected.clone()?,
+            ))
+        });
+        let Some((endpoint, panes, channel)) = selected else {
+            return;
+        };
+        let expected = channel.id.clone();
+        let finished = expected.clone();
+        self.view.set_chat_busy(true);
+        self.view.set_chat_live(false);
+        self.view.set_chat_error("".into());
+        let weak = Rc::downgrade(self);
+        let completion_owner = weak.clone();
+        let started = self.runtime.borrow_mut().watch_chat(
+            move |stop, updates| async move {
+                watch_channel(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    stop,
+                    updates,
+                )
+                .await
+            },
+            move |update| {
+                if let Some(owner) = weak.upgrade()
+                    && owner.is_channel(expected.as_ref())
+                {
+                    owner.apply_channel_update(update);
+                }
+            },
+            move |result| {
+                if let Some(owner) = completion_owner.upgrade()
+                    && owner.is_channel(finished.as_ref())
+                    && let Err(error) = result
+                {
+                    owner.watch_failed(error);
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.watch_failed(error);
+        }
+    }
+
+    fn is_channel(&self, id: &str) -> bool {
+        self.page.get() == Page::History
+            && self.view.get_can_connect()
+            && self.view.get_chat_channel_id().as_str() == id
+    }
+
+    fn watch_failed(&self, error: anyhow::Error) {
+        if !self.view.get_chat_live() {
+            self.view.set_chat_busy(false);
+        }
+        self.view.set_chat_live(false);
+        self.view
+            .set_chat_error(slint::format!("Live updates stopped: {error:#}"));
+    }
+
+    fn apply_channel_update(&self, update: ChannelUpdate) {
+        let mut borrowed = self.catalog.borrow_mut();
+        let Some(history) = borrowed.as_mut().map(|c| &mut c.chat.history) else {
+            return;
+        };
+        let (page, snapshot) = match update {
+            ChannelUpdate::Snapshot(page) => (page, true),
+            ChannelUpdate::Appended(page) => (page, false),
+            ChannelUpdate::Closed => {
+                self.runtime.borrow_mut().cancel_chat_lookup();
+                *history = History::default();
+                self.publish_history(history, false);
+                self.publish_history_controls(history);
+                self.view.set_chat_live(false);
+                self.view.set_chat_busy(false);
+                self.view
+                    .set_chat_error("Channel is no longer available.".into());
+                return;
+            }
+        };
+        if snapshot && !self.view.get_chat_live() {
+            history.observe_live(&page.messages);
+            history.update(HistoryBound::Latest, page.messages, page.next_before, false);
+            self.publish_history(history, false);
+            self.view.set_chat_live(true);
+            self.view.set_chat_busy(false);
+        } else {
+            let follows = !self.view.get_chat_busy() && self.view.get_chat_following_latest();
+            let batch = if snapshot {
+                LiveBatch::Snapshot {
+                    older: page.next_before,
+                }
+            } else {
+                LiveBatch::Delta {
+                    more: page.next_after.is_some(),
+                }
+            };
+            match history.apply_live(page.messages, batch, follows) {
+                LiveChange::None => (),
+                LiveChange::Page => {
+                    let model = self.view.get_chat_history();
+                    model
+                        .insert_row(model.row_count(), history.pages.back().unwrap().page())
+                        .expect("chat history model supports appending");
+                }
+                LiveChange::Replace => self.publish_history(history, false),
+            }
+        }
+        self.publish_history_controls(history);
+    }
+
+    fn publish_history_controls(&self, history: &History) {
+        self.view.set_chat_older(history.older.is_some());
+        self.view.set_chat_newer(history.newer);
     }
 
     fn load_history(self: &Rc<Self>, direction: i32) {
@@ -374,7 +606,7 @@ impl PaneBrowser {
         self.view.set_chat_busy(true);
         self.view.set_chat_error("".into());
         let weak = Rc::downgrade(self);
-        let result = self.runtime.borrow_mut().lookup(
+        let result = self.runtime.borrow_mut().lookup_chat(
             move || async move {
                 read_channel_history(
                     &endpoint.config,
@@ -389,18 +621,13 @@ impl PaneBrowser {
             },
             move |result| {
                 let Some(owner) = weak.upgrade() else { return };
+                if !owner.is_channel(expected.as_ref()) {
+                    return;
+                }
                 let mut borrowed = owner.catalog.borrow_mut();
                 let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
                     return;
                 };
-                if owner.page.get() != Page::History
-                    || chat
-                        .selected
-                        .as_ref()
-                        .is_none_or(|channel| channel.id != expected)
-                {
-                    return;
-                }
                 match result {
                     Ok(page) => {
                         let inserted = chat.history.update(
@@ -409,8 +636,7 @@ impl PaneBrowser {
                             page.next_before,
                             page.next_after.is_some(),
                         );
-                        owner.view.set_chat_older(chat.history.older.is_some());
-                        owner.view.set_chat_newer(chat.history.newer);
+                        owner.publish_history_controls(&chat.history);
                         if inserted || !matches!(bound, HistoryBound::Before(_)) {
                             owner.publish_history(&chat.history, inserted);
                         }
@@ -431,7 +657,7 @@ impl PaneBrowser {
 
     fn publish_history(&self, history: &History, inserted: bool) {
         self.view.set_chat_inserted(if inserted {
-            history.pages[0].model.clone()
+            history.pages[0].model.clone().into()
         } else {
             Default::default()
         });
@@ -440,9 +666,7 @@ impl PaneBrowser {
                 .pages
                 .iter()
                 .skip(usize::from(inserted))
-                .map(|rows| ChatPage {
-                    rows: rows.model.clone(),
-                })
+                .map(Rows::page)
                 .collect::<Vec<_>>(),
         )));
         self.view
@@ -468,7 +692,6 @@ fn ordered_channels(page: &ChannelPage) -> Vec<&ChannelEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::Model;
 
     fn messages(sequences: std::ops::RangeInclusive<u64>) -> Vec<MessageEntry> {
         sequences
@@ -535,5 +758,124 @@ mod tests {
             bodies(&history),
             ["11", "12", "13", "14", "15", "16", "17", "18", "19", "20"],
         );
+    }
+
+    #[test]
+    fn live_posts_extend_published_rows_without_replacing_the_history_window() {
+        let mut history = History::default();
+        history.update(HistoryBound::Latest, messages(5..=7), Some(5), false);
+        history.update(HistoryBound::Before(5), messages(2..=4), Some(2), true);
+        let latest = history.pages.back().unwrap().page().rows;
+        assert_eq!(
+            history.apply_live(messages(7..=8), LiveBatch::Delta { more: true }, false),
+            LiveChange::None,
+        );
+        assert_eq!(history.bound(1), Some(HistoryBound::After(8)));
+        assert_eq!(
+            history.apply_live(messages(9..=9), LiveBatch::Delta { more: false }, false),
+            LiveChange::None,
+        );
+        assert_eq!(
+            latest
+                .iter()
+                .map(|row| row.body.to_string())
+                .collect::<Vec<_>>(),
+            ["5", "6", "7", "8", "9"],
+        );
+        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn overflow_preserves_the_reading_window_until_newer_is_requested() {
+        let mut history = History::default();
+        let tail = LIVE_PAGE_ROWS as u64 + HISTORY_PAGES as u64;
+        let latest_first = HISTORY_PAGES as u64 + 1;
+        history.update(
+            HistoryBound::Latest,
+            messages(latest_first..=tail),
+            Some(latest_first),
+            false,
+        );
+        for sequence in (2..latest_first).rev() {
+            history.update(
+                HistoryBound::Before(sequence + 1),
+                messages(sequence..=sequence),
+                Some(sequence),
+                true,
+            );
+        }
+        let before = bodies(&history);
+        assert_eq!(
+            history.apply_live(
+                messages(tail + 1..=tail + 1),
+                LiveBatch::Delta { more: false },
+                false
+            ),
+            LiveChange::None,
+        );
+        assert_eq!(bodies(&history), before);
+        assert_eq!(history.bound(1), Some(HistoryBound::After(tail)));
+
+        assert_eq!(
+            history.apply_live(
+                messages(tail + 2..=tail + 2),
+                LiveBatch::Delta { more: false },
+                false
+            ),
+            LiveChange::None,
+        );
+        history.update(
+            HistoryBound::After(tail),
+            messages(tail + 1..=tail + 1),
+            Some(tail + 1),
+            false,
+        );
+        assert_eq!(history.bound(1), Some(HistoryBound::After(tail + 1)));
+        history.update(
+            HistoryBound::After(tail + 1),
+            messages(tail + 2..=tail + 2),
+            Some(tail + 2),
+            false,
+        );
+        assert_eq!(history.last(), tail + 2);
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn disjoint_live_snapshot_only_replaces_the_window_when_following() {
+        let mut history = History::default();
+        history.update(HistoryBound::Latest, messages(1..=3), None, false);
+        assert_eq!(
+            history.apply_live(
+                messages(8..=9),
+                LiveBatch::Snapshot { older: Some(8) },
+                false
+            ),
+            LiveChange::None,
+        );
+        assert_eq!(bodies(&history), ["1", "2", "3"]);
+        assert_eq!(history.bound(1), Some(HistoryBound::After(3)));
+        assert_eq!(
+            history.apply_live(
+                messages(8..=10),
+                LiveBatch::Snapshot { older: Some(8) },
+                true
+            ),
+            LiveChange::Replace,
+        );
+        assert_eq!(bodies(&history), ["8", "9", "10"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(8)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn a_page_requested_before_live_delivery_does_not_duplicate_rows() {
+        let mut history = History::default();
+        history.update(HistoryBound::Latest, messages(1..=3), None, false);
+        history.apply_live(messages(4..=5), LiveBatch::Delta { more: false }, true);
+        history.update(HistoryBound::After(3), messages(4..=6), Some(4), false);
+        assert_eq!(bodies(&history), ["1", "2", "3", "4", "5", "6"]);
     }
 }

@@ -1,4 +1,4 @@
-//! Foreground-only ownership of a native pane watch and its Slint projection.
+//! Foreground-only ownership of SSH requests, watches, and Slint projection.
 
 mod browser;
 mod settings;
@@ -6,12 +6,12 @@ pub use browser::PaneBrowser;
 pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
+use bkpr_foreground_transport::{
+    ChannelUpdate, PaneScene, list_existing_panes, list_existing_sessions, watch_existing,
+};
 pub use bkpr_foreground_transport::{
     Config, HostPin, HostProfile, PaneCatalog, SecureSigner, SessionEntry, UserIdentity,
     WatchSession, p256_public_key,
-};
-use bkpr_foreground_transport::{
-    PaneScene, list_existing_panes, list_existing_sessions, watch_existing,
 };
 use bkpr_mobile_preview::{PaneProjection, Recording};
 use slint::{ComponentHandle, Global, Weak};
@@ -59,6 +59,7 @@ pub struct ForegroundRuntime {
     view: Weak<Recording<'static>>,
     current: Option<Active>,
     worker: Worker,
+    chat_lookup: Option<ChatLookup>,
 }
 
 impl ForegroundRuntime {
@@ -75,6 +76,7 @@ impl ForegroundRuntime {
             view: <Recording<'_> as Global<'_, C>>::as_weak(&global),
             current: None,
             worker: Worker::new()?,
+            chat_lookup: None,
         })
     }
 
@@ -193,27 +195,70 @@ impl ForegroundRuntime {
         completed: impl FnOnce(Result<T>) + 'static,
     ) -> Result<()> {
         self.pause();
-        let (stop, closed) = oneshot::channel::<()>();
-        let (finished, result) = oneshot::channel::<Result<T>>();
+        self.current = Some(Active::Catalog {
+            _task: self.worker.lookup(operation, completed)?,
+        });
+        Ok(())
+    }
+
+    fn lookup_chat<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        self.cancel_chat_lookup();
+        if self.chat_lookup.is_none() {
+            self.chat_lookup = Some(ChatLookup {
+                task: None,
+                worker: Worker::new()?,
+            });
+        }
+        let lookup = self.chat_lookup.as_mut().expect("chat lookup worker");
+        lookup.task = Some(lookup.worker.lookup(operation, completed)?);
+        Ok(())
+    }
+
+    fn cancel_chat_lookup(&mut self) {
+        if let Some(lookup) = &mut self.chat_lookup {
+            lookup.task.take();
+            lookup.worker.clear_pending();
+        }
+    }
+
+    fn watch_chat<F: Future<Output = Result<()>>>(
+        &mut self,
+        operation: impl FnOnce(watch::Receiver<bool>, mpsc::Sender<ChannelUpdate>) -> F + Send + 'static,
+        mut updated: impl FnMut(ChannelUpdate) + 'static,
+        completed: impl FnOnce(Result<()>) + 'static,
+    ) -> Result<()> {
+        self.pause();
+        let (stop, closed) = watch::channel(false);
+        let (updates, mut inbox) = mpsc::channel(1);
+        let (finished, result) = oneshot::channel();
         let ui = slint::spawn_local(async move {
+            while let Some(update) = inbox.recv().await {
+                updated(update);
+            }
             completed(
                 result
                     .await
-                    .context("foreground catalog worker stopped")
+                    .context("foreground chat worker stopped")
                     .flatten(),
             );
         })?;
-        let active = Active::Catalog {
-            _task: CatalogTask {
-                _stop: stop,
-                ui: Some(ui),
-            },
+        let active = Active::Chat {
+            _task: ChatTask { stop, ui: Some(ui) },
         };
         self.worker.submit(move || {
-            let outcome = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                .map_err(anyhow::Error::from).and_then(|rt| rt.block_on(async move {
-                    tokio::select! { biased; _ = closed => Err(anyhow!("foreground catalog cancelled")), r = operation() => r }
-                }));
+            let outcome = if *closed.borrow() {
+                Ok(())
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|rt| rt.block_on(operation(closed, updates)))
+            };
             let _ = finished.send(outcome);
         })?;
         self.current = Some(active);
@@ -225,11 +270,10 @@ impl ForegroundRuntime {
     /// This does not wait for the worker. No further poll or retry is requested; the worker
     /// may still be performing the transport's bounded detach.
     pub fn pause(&mut self) {
-        if self.current.is_some() {
-            self.revoke();
-            if let Some(view) = self.view.upgrade() {
-                clear(view);
-            }
+        if self.revoke()
+            && let Some(view) = self.view.upgrade()
+        {
+            clear(view);
         }
     }
 
@@ -243,23 +287,34 @@ impl ForegroundRuntime {
             _ => None,
         };
         self.pause();
+        let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
         self.worker.join()?;
+        chat.transpose()?;
         outcome
             .and_then(|state| state.result.borrow_mut().try_recv().ok())
             .unwrap_or(Ok(()))
     }
 
-    fn revoke(&mut self) {
-        if let Some(current) = self.current.take() {
-            drop(current);
-            self.worker.clear_pending();
-        }
+    fn revoke(&mut self) -> bool {
+        self.cancel_chat_lookup();
+        let Some(current) = self.current.take() else {
+            return false;
+        };
+        drop(current);
+        self.worker.clear_pending();
+        true
     }
 }
 
 enum Active {
     Pane(Presentation),
     Catalog { _task: CatalogTask },
+    Chat { _task: ChatTask },
+}
+
+struct ChatLookup {
+    task: Option<CatalogTask>,
+    worker: Worker,
 }
 
 struct CatalogTask {
@@ -269,6 +324,20 @@ struct CatalogTask {
 
 impl Drop for CatalogTask {
     fn drop(&mut self) {
+        if let Some(ui) = self.ui.take() {
+            ui.abort();
+        }
+    }
+}
+
+struct ChatTask {
+    stop: watch::Sender<bool>,
+    ui: Option<slint::JoinHandle<()>>,
+}
+
+impl Drop for ChatTask {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
         if let Some(ui) = self.ui.take() {
             ui.abort();
         }
@@ -428,6 +497,44 @@ impl Worker {
             ready,
             thread,
         })
+    }
+
+    fn lookup<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<CatalogTask> {
+        let (stop, closed) = oneshot::channel::<()>();
+        let (finished, result) = oneshot::channel::<Result<T>>();
+        let ui = slint::spawn_local(async move {
+            completed(
+                result
+                    .await
+                    .context("foreground catalog worker stopped")
+                    .flatten(),
+            );
+        })?;
+        let task = CatalogTask {
+            _stop: stop,
+            ui: Some(ui),
+        };
+        self.submit(move || {
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        tokio::select! {
+                            biased;
+                            _ = closed => Err(anyhow!("foreground catalog cancelled")),
+                            result = operation() => result,
+                        }
+                    })
+                });
+            let _ = finished.send(outcome);
+        })?;
+        Ok(task)
     }
 
     fn submit(&self, work: impl FnOnce() + Send + 'static) -> Result<()> {

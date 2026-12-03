@@ -45,8 +45,8 @@ pub use catalog::{
     list_existing_sessions,
 };
 pub use chat::{
-    ChannelEntry, ChannelPage, HistoryBound, HistoryPage, MessageEntry, list_workspace_channels,
-    read_channel_history,
+    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MessageEntry,
+    list_workspace_channels, read_channel_history, watch_channel,
 };
 pub use observer::{PaneScene, WatchSession, watch_existing};
 

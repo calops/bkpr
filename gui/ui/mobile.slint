@@ -532,6 +532,8 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-older;
     in property <bool> chat-newer;
     in property <bool> chat-busy;
+    in property <bool> chat-live;
+    out property <bool> chat-following-latest: connected-chat.follow-latest;
     in property <string> chat-error;
     callback read-page(int);
     callback choose-chat-channel(string);
@@ -606,7 +608,7 @@ export component ForegroundPane inherits PhoneWindow {
         channels-action-label: root.chat-channels-action-label;
         history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
         has-older: root.chat-older; has-newer: root.chat-newer;
-        busy: root.chat-busy; error-message: root.chat-error;
+        busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
         back => { root.navigate-back(); }
         choose-channel(id) => { root.choose-chat-channel(id); }
         channels-action => { root.page-chat-channels(); }

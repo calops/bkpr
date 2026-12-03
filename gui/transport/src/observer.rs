@@ -1,6 +1,6 @@
 use super::{
-    Config, HostPin, MAX_ACK, NativeClient, NativeStream, SessionFence, UserIdentity,
-    control_payload, exchange, prepare, validate_identity,
+    Config, HostPin, MAX_ACK, NativeClient, NativeStream, PreparedNative, SessionFence,
+    UserIdentity, control_payload, exchange, prepare, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
@@ -74,7 +74,7 @@ pub async fn watch_existing(
     identity: &UserIdentity,
     session: impl Into<WatchSession>,
     pane_id: String,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     scenes: mpsc::Sender<PaneScene>,
 ) -> Result<()> {
     validate_identity(&pane_id, "pane ID")?;
@@ -85,10 +85,6 @@ pub async fn watch_existing(
     if *stop.borrow() || stop.has_changed().is_err() || scenes.is_closed() {
         return Ok(());
     }
-    let mut startup_stop = stop.clone();
-    let startup_scenes = scenes.clone();
-    let mut stopped = std::pin::pin!(watch_stopped(&mut startup_stop, &startup_scenes));
-    let (ready, active) = oneshot::channel();
     let mut session = session.into();
     let (name, fence) = match &mut session {
         WatchSession::Named(name) => (std::mem::take(name), None),
@@ -102,6 +98,23 @@ pub async fn watch_existing(
         ),
     };
     let prepared = prepare(config, pin, name, fence)?;
+    watch_registered(config, identity, prepared, stop, &scenes, async |client| {
+        observe(client, &pane_id, &scenes).await
+    })
+    .await
+}
+
+pub(super) async fn watch_registered<T: Send>(
+    config: &Config,
+    identity: &UserIdentity,
+    prepared: PreparedNative<'_>,
+    mut stop: watch::Receiver<bool>,
+    updates: &mpsc::Sender<T>,
+    work: impl AsyncFnOnce(&mut NativeClient<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut startup_stop = stop.clone();
+    let mut stopped = std::pin::pin!(watch_stopped(&mut startup_stop, updates));
+    let (ready, active) = oneshot::channel();
     let mut observing = std::pin::pin!(exchange(
         config,
         identity,
@@ -111,9 +124,9 @@ pub async fn watch_existing(
             let _ = ready.send(());
             tokio::select! {
                 biased;
-                _ = watch_stopped(&mut stop, &scenes) => Ok(()),
+                _ = watch_stopped(&mut stop, updates) => Ok(()),
                 result = native_detached(lifetime) => result,
-                result = observe(client, &pane_id, &scenes) => result,
+                result = work(client) => result,
             }
         },
     ));
@@ -136,10 +149,10 @@ pub async fn watch_existing(
     }
 }
 
-async fn watch_stopped(stop: &mut watch::Receiver<bool>, scenes: &mpsc::Sender<PaneScene>) {
+async fn watch_stopped<T>(stop: &mut watch::Receiver<bool>, updates: &mpsc::Sender<T>) {
     tokio::select! {
         _ = stop.wait_for(|requested| *requested) => {}
-        _ = scenes.closed() => {}
+        _ = updates.closed() => {}
     }
 }
 
