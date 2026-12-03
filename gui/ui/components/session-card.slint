@@ -7,14 +7,17 @@ export struct SessionFixture { name: string, host: string, initially-attached: b
 component SessionWorkspaceRow inherits ActionSurface {
     in property <WorkspaceFixture> workspace;
     in property <PaneState> state;
+    in property <bool> show-attention;
 
     private property <string> status: PaneStyle.status-name(root.state);
     private property <string> unread-label: root.workspace.unread + " unread";
     private property <color> status-ink: PaneStyle.status-tint(root.state);
 
     height: 49px;
-    label: "Open workspace " + root.workspace.name + ", " + root.status + ", " + root.unread-label
-        + (root.workspace.notification == "" ? "" : ", " + root.workspace.notification);
+    label: "Open workspace " + root.workspace.name + (root.show-attention
+        ? ", " + root.status + ", " + root.unread-label
+            + (root.workspace.notification == "" ? "" : ", " + root.workspace.notification)
+        : ", " + root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes"));
 
     VerticalLayout {
         padding-left: 12px;
@@ -38,7 +41,7 @@ component SessionWorkspaceRow inherits ActionSurface {
                 overflow: elide;
                 accessible-role: none;
             }
-            Rectangle {
+            if root.show-attention: Rectangle {
                 width: 5px;
                 Rectangle {
                     height: 5px;
@@ -46,7 +49,7 @@ component SessionWorkspaceRow inherits ActionSurface {
                     background: root.status-ink;
                 }
             }
-            Caps {
+            if root.show-attention: Caps {
                 text: root.status;
                 letter-spacing: 0px;
                 accessible-role: none;
@@ -58,7 +61,9 @@ component SessionWorkspaceRow inherits ActionSurface {
             spacing: 6px;
 
             Text {
-                text: root.workspace.notification == "" ? "No new notifications" : root.workspace.notification;
+                text: root.show-attention
+                    ? (root.workspace.notification == "" ? "No new notifications" : root.workspace.notification)
+                    : root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes");
                 color: Theme.muted;
                 font-size: 12px;
                 horizontal-stretch: 1;
@@ -67,7 +72,7 @@ component SessionWorkspaceRow inherits ActionSurface {
                 overflow: elide;
                 accessible-role: none;
             }
-            if root.workspace.unread > 0: Caps {
+            if root.show-attention && root.workspace.unread > 0: Caps {
                 text: root.unread-label;
                 letter-spacing: 0px;
                 color: root.workspace.unread > 0 ? (Theme.dark ? Theme.accent : Theme.info) : Theme.muted;
@@ -85,13 +90,15 @@ export component SessionCard inherits Panel {
     in property <bool> enabled: true;
     in property <int> waiting;
     in property <int> unread;
+    in property <bool> show-attention: true;
+    in property <string> status;
 
     callback open-session();
     callback open-workspace(int);
     callback reveal(length, length);
 
     private property <bool> has-attention: root.waiting > 0 || root.unread > 0;
-    private property <string> attention: !root.has-attention ? "All quiet"
+    private property <string> attention: !root.show-attention ? root.status : !root.has-attention ? "All quiet"
         : (root.waiting > 0 ? root.waiting + " waiting" : "")
         + (root.waiting > 0 && root.unread > 0 ? " · " : "")
         + (root.unread > 0 ? root.unread + " unread" : "");
@@ -108,7 +115,8 @@ export component SessionCard inherits Panel {
             height: 78px;
             border-radius: Theme.card-radius - 3px;
             enabled: root.enabled;
-            label: "Open session " + root.session.name + ", " + root.session.host + ", " + root.attention;
+            label: "Open session " + root.session.name + ", " + root.session.host
+                + (root.attention == "" ? "" : ", " + root.attention);
             activated => { root.open-session(); }
             focused => { root.reveal(self.absolute-position.y, self.height); }
 
@@ -156,7 +164,8 @@ export component SessionCard inherits Panel {
 
         for global-index in root.members: SessionWorkspaceRow {
             workspace: root.workspaces[global-index];
-            state: root.states[global-index];
+            show-attention: root.show-attention;
+            state: root.show-attention ? root.states[global-index] : PaneState.idle;
             enabled: root.enabled;
             activated => { root.open-workspace(global-index); }
             focused => { root.reveal(self.absolute-position.y, self.height); }

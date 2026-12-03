@@ -30,7 +30,7 @@ def history_fixture(bkpr, ssh, root, port, user, session, workspace, env, attemp
   GlobalKnownHostsFile /dev/null
   ClearAllForwardings yes
 """)
-    base = [bkpr, "remote", "--remote", alias, "--session", session, "--ssh-config", config,
+    base = [bkpr, "remote", "--remote", alias, "--session", session["name"], "--ssh-config", config,
             "--remote-bkpr-bin", bkpr, "connect"]
 
     def commands(label, requests):
@@ -39,14 +39,18 @@ def history_fixture(bkpr, ssh, root, port, user, session, workspace, env, attemp
         with data.open("rb") as source:
             output = attempt(label, base, env, source)
         connected, *replies = (json.loads(row) for row in output.splitlines())
-        if (connected.get("event") != "connected" or connected["session"]["name"] != session
+        if (connected.get("event") != "connected" or connected["session"] != session
                 or len(replies) != len(requests) or not all(r.get("ok") is True for r in replies)):
             raise RuntimeError(f"Registered fixture user did not complete {label}: {replies[-1:]}")
         return [r["result"] for r in replies]
 
     listing = {"method": "list", "workspace_id": workspace, "after": None, "limit": 32}
+
     def desk(reply):
-        return next(c for c in reply["channels"] if c["workspace_id"] == workspace and c["name"].lstrip("#") == "desk")
+        channel, = (c for c in reply["channels"]
+                    if c["workspace_id"] == workspace and c["name"].lstrip("#") == "desk")
+        return channel
+
     channel = desk(commands("chat-select", [listing])[0])
     bodies = [OLDEST, NEXT, *(f"Fixture note {i}" for i in range(3, 65)), LATEST]
     requests = [{"method": "post", "channel_id": channel["id"],
@@ -54,10 +58,19 @@ def history_fixture(bkpr, ssh, root, port, user, session, workspace, env, attemp
     *posted, baseline = commands("chat-seed", [*requests, listing])
     if [r["message"]["sequence"] for r in posted] != list(range(1, len(bodies) + 1)):
         raise RuntimeError("Private channel did not commit the expected post sequences")
-    original = desk(baseline)
+
+    def position(reply):
+        channel = desk(reply)
+        return {key: channel[key] for key in ("id", "last_sequence", "read_through", "unread_attention")}
+
+    before = position(baseline)
+    if not 0 <= before["read_through"] < before["last_sequence"] == len(bodies):
+        raise RuntimeError("Private channel did not start with unread posts")
+
     def verify():
-        after = desk(commands("chat-after-read", [listing])[0])
-        if after != original:
+        after = commands("chat-after-read", [listing])[0]
+        if after != baseline:
             raise RuntimeError("History navigation changed the authoritative channel state")
-        return {"channel": channel["id"], "last_sequence": after["last_sequence"], "read_through": after["read_through"]}
-    return channel["name"], verify
+        return {"before": before, "after": position(after)}
+
+    return verify

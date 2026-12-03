@@ -57,7 +57,7 @@ Append this callback after the two APK arguments in the launcher command:
   --avd bkpr-local' manual "$pair"
 ```
 
-Tap **Create device key** in **Bkpr Foreground Lab**. The launcher prints the endpoint, account, remote binary path and server public key. Enter those in **Set up host**, then tap **Connect**. Under **foreground-smoke → Transport fixture**, open **Workspace chat** or watch the daemon-owned terminal’s UTC clock. Closing the emulator also stops the private host.
+In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. The launcher prints the endpoint, account, remote binary path and server public key. Enter them in **Set up host**, tap **Connect**, and enable **foreground-smoke**. Go back to **Sessions**, open **foreground-smoke**, then **Open chat** on **Transport fixture**. To watch the daemon-owned terminal’s UTC clock instead, expand that workspace and select its pane. Closing the emulator also stops the private host.
 
 ### Stream the actual emulator to a browser
 
@@ -118,7 +118,7 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
 2. **Set up host** takes the numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. **Edit host** requires confirmation to replace or forget the profile. Forgetting a profile leaves the device key intact.
-3. **Connect** lists this host’s real sessions via `bkpr list`. Choose a session and workspace. Select a pane to watch its canonical scene, or **Workspace chat** to list channels and page through their history without marking anything read. Each visit freezes host trust and credentials. A replaced session or runtime fails closed. The observer never takes size or input ownership. Disconnect, focus loss, surface loss and backgrounding revoke presentation and cancel SSH. Returning to the activity requires another tap.
+3. In **Manage sessions**, **Connect** lists this host’s real sessions via `bkpr list`. Enable a session, return to **Sessions**, and open its card. **Open chat** shows the workspace’s real channels and read-only history; opening a channel does not mark it read. Expand a workspace to watch a pane without taking size or input ownership. Each visit freezes host trust and credentials. A replaced session or runtime fails closed. Disconnect, focus loss, surface loss and backgrounding revoke presentation and cancel SSH. Returning to the activity requires an explicit reconnect.
 
 The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
 
@@ -126,4 +126,4 @@ The connected exercise in `../transport-smoke/run.py` owns its private daemon, O
 
 The hosted runner keeps its user-namespace policy intact. The foreground controller, SSH server and native Bkpr pair run as a dedicated non-root account in a disposable, read-only container with all capabilities dropped. They share the runner’s network for the private ADB server and emulator loopback; the checkout scripts, APK, SDK tools and private emulator home are mounted read-only. No host account, SSH agent or Docker socket is mounted.
 
-The emulator checks that a fresh workspace's `#desk` opens with an empty history and no attached pane. It then uses Back to select a live terminal, backgrounds the app, and checks for a clean detach before an explicit reconnect.
+The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal, and that backgrounding a live terminal detaches it until explicit reconnect.
