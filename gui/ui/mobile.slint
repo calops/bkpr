@@ -509,13 +509,18 @@ export component ForegroundPane inherits PhoneWindow {
     in property <CatalogRoute> route;
     in property <CatalogSessions> catalog-sessions;
     in property <CatalogOverview> catalog-overview;
+    in property <[CatalogOverview]> catalog-summaries;
+    in property <string> catalog-status;
     in property <[int]> shown-sessions;
     in property <[bool]> attachment-flags;
-    in property <string> expand-workspace;
+    in property <[bool]> expanded-workspaces;
+    in-out property <string> locate-workspace;
+    in-out property <length> workspace-scroll;
     callback manage-sessions();
     callback toggle-session(string, bool);
     callback open-session(string, string);
     callback open-pane(string, string);
+    callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
     in property <bool> reading-chat;
     private property <float> chat-progress: root.reading-chat ? 1 : 0;
@@ -572,7 +577,9 @@ export component ForegroundPane inherits PhoneWindow {
         enabled: root.can-connect && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
         shown: root.shown-sessions; attachment-flags: root.attachment-flags;
-        expand-workspace: root.expand-workspace;
+        summaries: root.catalog-summaries; catalog-status: root.catalog-status;
+        expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
+        workspace-scroll <=> root.workspace-scroll;
         active: root.active; message: root.message;
         profile: root.profile-initial; profile-busy: root.profile-busy; profile-error: root.profile-error;
         device-key-controls: root.device-key-controls;
@@ -582,6 +589,7 @@ export component ForegroundPane inherits PhoneWindow {
         toggle-session(id, attached) => { root.toggle-session(id, attached); }
         open-session(id, workspace) => { root.open-session(id, workspace); }
         open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
+        toggle-workspace(id, expanded) => { root.toggle-workspace(id, expanded); }
         open-workspace-chat(id) => { root.open-workspace-chat(id); }
         toggle-connection => { root.toggle-connection(); }
         edit-profile => { root.edit-profile(); }

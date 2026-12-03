@@ -1,4 +1,4 @@
-import { ActionSurface, BackButton, Caps, GlassSurface } from "controls.slint";
+import { ActionSurface, BackButton, Caps, GlassIconButton, GlassSurface } from "controls.slint";
 import { SamplePost } from "workspaces.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
@@ -152,12 +152,11 @@ export component WorkspaceChat inherits Rectangle {
             thread.content-y = root.observed-scroll-y;
         }
     }
-    function apply-restored-anchor(settle: bool) {
+    function apply-restored-anchor() {
         if (!root.anchor-pending || !root.active || root.scroll-channel != root.channel-id
             || root.applied-history-revision != root.history-revision) { return; }
         let target = min(-root.restore-offset, thread.top);
         root.set-scroll-position(target);
-        if (settle || abs(thread.content-y - target) < 0.5px) { root.anchor-pending = false; }
     }
     function request-older() {
         if (root.can-load-older && root.near-top) {
@@ -179,14 +178,19 @@ export component WorkspaceChat inherits Rectangle {
         if (y != root.observed-scroll-y) {
             let towards-top = y > root.observed-scroll-y;
             root.observed-scroll-y = y;
-            if (!root.anchor-pending) { root.follow-latest = root.at-bottom; }
+            if (root.user-scrolling && !root.anchor-pending) { root.follow-latest = root.at-bottom; }
             if (root.user-scrolling && towards-top) { root.request-older(); }
+            if (root.user-scrolling && !towards-top && root.at-bottom) { root.request-newer(); }
         }
     }
     function show-latest() {
         root.anchor-pending = false;
         root.follow-latest = true;
         root.set-scroll-position(thread.bottom);
+    }
+    function jump-to-bottom() {
+        root.show-latest();
+        if (root.has-newer) { root.request-newer(); }
     }
     // Measure the prepended page itself so dropping a far tail does not affect the anchor.
     function apply-insertion() {
@@ -198,15 +202,16 @@ export component WorkspaceChat inherits Rectangle {
         root.set-scroll-position(thread.content-y - delta);
         root.follow-latest = root.at-bottom;
         if (delta < 0px) { root.request-older(); }
+        if (delta > 0px && root.at-bottom) { root.request-newer(); }
     }
     // The restored repeater's bounds may not exist when Rust publishes the model.
-    changed anchor-pending => { root.apply-restored-anchor(false); }
+    changed anchor-pending => { root.apply-restored-anchor(); }
     changed active => {
         root.channels-open = false;
         root.user-scrolling = false;
         if (root.active) {
             if (root.read-only) {
-                root.apply-restored-anchor(false);
+                root.apply-restored-anchor();
                 scroll-keys.focus();
             }
             else { root.show-latest(); }
@@ -245,7 +250,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     changed busy => {
         if (!root.busy) {
-            root.apply-restored-anchor(true);
+            root.apply-restored-anchor();
             root.loading-direction = 0;
             if (root.active && root.read-only && !root.channels-open) { scroll-keys.focus(); }
         }
@@ -265,8 +270,7 @@ export component WorkspaceChat inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.End) {
-                if (root.at-bottom && root.has-newer) { root.request-newer(); }
-                else { root.show-latest(); }
+                root.jump-to-bottom();
                 return accept;
             }
             if (event.text == Key.PageUp || event.text == Key.PageDown) {
@@ -280,9 +284,8 @@ export component WorkspaceChat inherits Rectangle {
             return reject;
         }
         thread := Flickable {
-            y: root.read-only ? status.y + status.height : 0px;
             width: root.width;
-            height: root.read-only ? max(0px, root.height - self.y) : root.height;
+            height: root.height;
             interactive: root.active && !root.channels-open;
             content-width: self.width;
             content-height: max(self.height - self.top, messages.y + messages.height);
@@ -293,7 +296,7 @@ export component WorkspaceChat inherits Rectangle {
             property <length> top: root.read-only && root.has-older ? -2px : 0px;
             property <length> bottom: self.height - self.content-height;
             changed bottom => {
-                if (root.anchor-pending) { root.apply-restored-anchor(false); }
+                if (root.anchor-pending) { root.apply-restored-anchor(); }
                 else if (root.active && root.follow-latest) { root.show-latest(); }
                 else if (self.content-y < self.bottom) { root.user-scrolling = false; }
             }
@@ -305,7 +308,7 @@ export component WorkspaceChat inherits Rectangle {
             }
 
             messages := Rectangle {
-                y: root.read-only ? 2px : rail.y + rail.height;
+                y: root.read-only ? status.y + status.height : rail.y + rail.height;
                 width: thread.width; height: rows.y + rows.height;
                 prefix := HistoryPosts {
                     x: 18px; y: 18px;
@@ -315,13 +318,13 @@ export component WorkspaceChat inherits Rectangle {
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
-                    padding: 18px; padding-bottom: root.read-only ? 18px : composer.height + 28px;
+                    padding: 18px; padding-bottom: composer.height + 28px;
                     spacing: 19px;
                     for page in root.history: HistoryPosts { rows: page.rows; }
                     for item in root.samples: Post { author: item.author; body: item.body; own: item.own; }
                     for text in root.posted: Post { author: "You"; body: text; own: true; }
                     if root.history.length == 0 && root.inserted.length == 0 && root.samples.length == 0
-                        && root.posted.length == 0 && !root.busy && root.error-message == "": Text {
+                        && root.posted.length == 0 && (!root.busy || root.cached || root.live) && root.error-message == "": Text {
                         text: root.channel-name == "" ? "No accessible channels in this workspace."
                             : "No messages in " + root.channel-name + " yet.";
                         color: Theme.muted; wrap: word-wrap;
@@ -330,12 +333,13 @@ export component WorkspaceChat inherits Rectangle {
             }
         }
     }
-    status := HorizontalLayout {
-        x: 16px; y: rail.y + rail.height; width: max(0px, root.width - 32px); height: 40px;
+    status := GlassSurface {
+        x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
+        width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
         visible: root.read-only;
-        spacing: 8px;
-        HorizontalLayout {
-            alignment: center; spacing: 8px; horizontal-stretch: 1;
+        status-items := HorizontalLayout {
+            x: 10px; width: parent.width - 20px; height: parent.height;
+            alignment: center; spacing: 8px;
             if root.active && root.busy && root.read-only: Spinner {
                 width: 16px; height: 16px;
                 indeterminate: true; accessible-role: none;
@@ -352,21 +356,30 @@ export component WorkspaceChat inherits Rectangle {
                 accessible-description: root.error-message;
                 accessible-live-region: polite;
             }
-        }
-        if root.read-only && !root.busy && (root.error-message != "" ? root.can-retry : root.has-newer): GlassSurface {
-            width: root.error-message != "" ? 68px : 132px; height: 36px;
-            ChannelTab {
-                label: root.error-message != "" ? "Retry" : "Newer messages";
-                accessible-label: root.error-message != "" ? "Retry channel history" : "Newer messages";
+            if !root.busy && root.error-message != "" && root.can-retry: ChannelTab {
+                width: 68px;
+                label: "Retry"; accessible-label: "Retry channel history";
                 enabled: root.active && !root.channels-open;
                 activated => {
-                    if (root.error-message != "") {
-                        scroll-keys.focus();
-                        root.retry();
-                    } else { root.request-newer(); }
+                    scroll-keys.focus();
+                    root.retry();
                 }
             }
         }
+    }
+    jump := GlassIconButton {
+        private property <bool> offered: root.active && !root.channels-open
+            && (!root.follow-latest || root.has-newer) && (thread.bottom < thread.top || root.has-newer);
+        private property <float> presence: self.offered ? 1 : 0;
+        animate presence { duration: Theme.feedback; easing: Theme.curve; }
+        x: composer.x + composer.width - self.width;
+        y: composer.y - self.height - 8px;
+        height: 44px; icon-only: true;
+        icon: @image-url("../icons/arrow-left.svg"); icon-rotation: -90deg;
+        label: "Jump to latest message";
+        opacity: self.presence; visible: self.presence > 0;
+        enabled: self.offered && !root.busy && (!root.has-newer || (root.live && root.error-message == ""));
+        activated => { scroll-keys.focus(); root.jump-to-bottom(); }
     }
     if root.channels-open: TouchArea { clicked => { root.channels-open = false; } }
     rail := GlassSurface {
@@ -442,7 +455,6 @@ export component WorkspaceChat inherits Rectangle {
     }
 
     composer := GlassSurface {
-        visible: !root.read-only;
         x: 12px; y: root.height - self.height - 12px;
         width: root.width - 2 * self.x; height: 56px;
         focus-rim-opacity: entry.has-focus ? 0.65 : 0;
@@ -450,7 +462,7 @@ export component WorkspaceChat inherits Rectangle {
             padding-left: 20px; padding-right: 6px; spacing: 6px;
             Rectangle {
                 horizontal-stretch: 1; min-width: 0px;
-                if entry.text == "": Text { width: parent.width; text: "Message " + root.channel-name; color: Theme.muted; font-size: 15px; vertical-alignment: center; }
+                if entry.text == "": Text { width: parent.width; text: root.read-only ? "Message " + root.channel-name + " (read-only)" : "Message " + root.channel-name; color: Theme.muted; font-size: 15px; vertical-alignment: center; }
                 entry := TextInput {
                     width: parent.width; height: parent.height;
                     enabled: root.active && !root.read-only; single-line: true; color: Theme.ink;

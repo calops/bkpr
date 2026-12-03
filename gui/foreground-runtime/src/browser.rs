@@ -1,7 +1,9 @@
 //! Foreground-only navigation of an authenticated SSH endpoint.
 
 mod chat;
-use super::{EndpointRequest, ForegroundRuntime, PaneCatalog, PaneRequest, SessionEntry};
+use super::{
+    AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneRequest, SessionEntry,
+};
 use anyhow::Result;
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ForegroundPane, PaneFixture, RemoteHost,
@@ -11,6 +13,7 @@ use chat::{Chat, RetainedChat};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
 };
@@ -28,13 +31,113 @@ enum Page {
     PausedPane,
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    Sessions,
+    Workspaces,
+}
+
+const RETAINED_SESSIONS: usize = 4;
+
+struct WorkspaceVisit {
+    panes: Arc<PaneCatalog>,
+    overview: CatalogOverview,
+    expanded: ModelRc<bool>,
+    scroll: f32,
+}
+
+impl WorkspaceVisit {
+    fn new(panes: PaneCatalog, previous: Option<&Self>) -> Self {
+        let expanded = match previous {
+            Some(previous) => previous.expansion_for(&panes),
+            None => rows(std::iter::repeat_n(false, panes.workspaces.len())),
+        };
+        Self {
+            overview: workspace_cards(&panes),
+            panes: Arc::new(panes),
+            expanded,
+            scroll: previous.map_or(0.0, |visit| visit.scroll),
+        }
+    }
+
+    fn expansion_for(&self, panes: &PaneCatalog) -> ModelRc<bool> {
+        if self
+            .panes
+            .workspaces
+            .iter()
+            .map(|workspace| &workspace.workspace_id)
+            .eq(panes
+                .workspaces
+                .iter()
+                .map(|workspace| &workspace.workspace_id))
+        {
+            return self.expanded.clone();
+        }
+        let expanded: HashSet<_> = self
+            .panes
+            .workspaces
+            .iter()
+            .zip(self.expanded.iter())
+            .filter_map(|(workspace, expanded)| expanded.then_some(&workspace.workspace_id))
+            .collect();
+        rows(
+            panes
+                .workspaces
+                .iter()
+                .map(|w| expanded.contains(&w.workspace_id)),
+        )
+    }
+
+    fn workspace_index(&self, id: &str) -> Option<usize> {
+        self.panes
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.workspace_id == id)
+    }
+}
+
+fn matches_session(panes: &PaneCatalog, entry: &SessionEntry) -> bool {
+    entry.running
+        && entry.session_id == panes.session.session_id
+        && entry.daemon_id.as_deref() == Some(panes.session.daemon_id.as_str())
+        && entry.name == panes.session.name
+}
+
 struct Catalog {
     endpoint: Arc<EndpointRequest>,
     sessions: Vec<SessionEntry>,
+    visits: VecDeque<WorkspaceVisit>,
     panes: Option<Arc<PaneCatalog>>,
     workspace: Option<usize>,
     chat: Chat,
     retained_chat: Option<RetainedChat>,
+}
+
+impl Catalog {
+    fn visit_index(&self, id: &str) -> Option<usize> {
+        self.visits
+            .iter()
+            .position(|visit| visit.panes.session.session_id == id)
+    }
+
+    fn select_panes(&mut self, panes: Option<Arc<PaneCatalog>>) {
+        if self.panes.as_ref().map(|previous| &previous.session)
+            != panes.as_ref().map(|new| &new.session)
+            || self.retained_chat.as_ref().is_some_and(|chat| {
+                panes.as_ref().is_none_or(|panes| {
+                    !panes
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.workspace_id == chat.workspace())
+                })
+            })
+        {
+            self.retained_chat = None;
+        }
+        self.panes = panes;
+        self.workspace = None;
+        self.chat = Chat::default();
+    }
 }
 
 fn rows<T: Clone + 'static>(values: impl Iterator<Item = T>) -> ModelRc<T> {
@@ -69,7 +172,6 @@ fn session_cards(endpoint: &EndpointRequest, sessions: &[SessionEntry]) -> Catal
 
 fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
     CatalogOverview {
-        session_id: panes.session.session_id.as_str().into(),
         session_name: panes.session.name.as_str().into(),
         rows: rows((0..panes.workspaces.len()).map(|index| index as i32)),
         workspace_ids: rows(
@@ -110,6 +212,7 @@ pub struct PaneBrowser {
     catalog: RefCell<Option<Catalog>>,
     selected_pane: RefCell<Option<SharedString>>,
     resume_chat: Cell<bool>,
+    refreshing: Cell<Option<Refresh>>,
     page: Cell<Page>,
 }
 
@@ -122,15 +225,13 @@ impl PaneBrowser {
             catalog: RefCell::new(None),
             selected_pane: RefCell::new(None),
             resume_chat: Cell::new(false),
+            refreshing: Cell::new(None),
             page: Cell::new(Page::Home),
         });
         let weak = Rc::downgrade(&owner);
         view.on_manage_sessions(move || {
-            if let Some(owner) = weak.upgrade()
-                && owner.page.get() == Page::Home
-                && owner.view.get_can_connect()
-            {
-                owner.show(Page::Manage);
+            if let Some(owner) = weak.upgrade() {
+                owner.manage_sessions();
             }
         });
         let weak = Rc::downgrade(&owner);
@@ -149,6 +250,12 @@ impl PaneBrowser {
         view.on_open_pane(move |workspace, pane| {
             if let Some(owner) = weak.upgrade() {
                 owner.open_pane(&workspace, pane);
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_toggle_workspace(move |id, expanded| {
+            if let Some(owner) = weak.upgrade() {
+                owner.toggle_workspace(&id, expanded);
             }
         });
         let weak = Rc::downgrade(&owner);
@@ -190,9 +297,14 @@ impl PaneBrowser {
                         .view
                         .set_attachment_flags(rows(std::iter::repeat_n(false, sessions.len())));
                     owner.view.set_shown_sessions(rows(std::iter::empty()));
+                    owner.view.set_catalog_summaries(rows(std::iter::repeat_n(
+                        CatalogOverview::default(),
+                        sessions.len(),
+                    )));
                     owner.catalog.replace(Some(Catalog {
                         endpoint,
                         sessions,
+                        visits: VecDeque::new(),
                         panes: None,
                         workspace: None,
                         chat: Chat::default(),
@@ -216,6 +328,7 @@ impl PaneBrowser {
             return;
         }
         self.runtime.borrow_mut().pause();
+        self.cancel_refresh();
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
             Page::LoadingChannels => self.pause_channel_catalog(),
@@ -262,13 +375,15 @@ impl PaneBrowser {
 
     fn reset(&self) {
         self.clear_reader();
+        self.refreshing.set(None);
         self.view.set_profile_open(false);
         self.catalog.take();
         self.view.set_shown_sessions(Default::default());
         self.view.set_catalog_sessions(Default::default());
-        self.view.set_catalog_overview(Default::default());
+        self.clear_overview();
+        self.view.set_catalog_summaries(Default::default());
+        self.view.set_catalog_status("".into());
         self.view.set_attachment_flags(Default::default());
-        self.view.set_expand_workspace("".into());
         self.view.set_active(false);
         self.show(Page::Manage);
     }
@@ -298,6 +413,112 @@ impl PaneBrowser {
         self.view.set_active(true);
         self.view.set_message(message.into());
         self.show(page);
+    }
+
+    fn manage_sessions(self: &Rc<Self>) {
+        if self.page.get() != Page::Home || !self.view.get_can_connect() {
+            return;
+        }
+        self.show(Page::Manage);
+        let endpoint = self.catalog.borrow().as_ref().map(|c| c.endpoint.clone());
+        let Some(endpoint) = endpoint else { return };
+        self.refreshing.set(Some(Refresh::Sessions));
+        self.view.set_catalog_status("Refreshing sessions…".into());
+        let weak = Rc::downgrade(self);
+        let started = self
+            .runtime
+            .borrow_mut()
+            .refresh_sessions(endpoint, move |result| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.refreshing.set(None);
+                    match result {
+                        Ok(sessions) => owner.apply_sessions(sessions),
+                        Err(error) => owner.catalog_failed(error),
+                    }
+                }
+            });
+        if let Err(error) = started {
+            self.refreshing.set(None);
+            self.catalog_failed(error);
+        }
+    }
+
+    fn apply_sessions(&self, sessions: Vec<SessionEntry>) {
+        self.view.set_catalog_status("".into());
+        let mut borrowed = self.catalog.borrow_mut();
+        let Some(c) = borrowed.as_mut() else { return };
+        if c.sessions == sessions {
+            return;
+        }
+        let indices: HashMap<_, _> = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.session_id.as_str(), index))
+            .collect();
+        let mut attached = vec![false; sessions.len()];
+        let shown = self.view.get_shown_sessions();
+        let shown = rows(shown.iter().filter_map(|index| {
+            let old = &c.sessions[index as usize];
+            let &index = indices.get(old.session_id.as_str())?;
+            if sessions[index] != *old {
+                return None;
+            }
+            attached[index] = true;
+            Some(index as i32)
+        }));
+        let still_known = |panes: &PaneCatalog| {
+            indices
+                .get(panes.session.session_id.as_str())
+                .is_some_and(|&index| matches_session(panes, &sessions[index]))
+        };
+        c.visits.retain(|visit| still_known(&visit.panes));
+        if c.panes.as_ref().is_some_and(|panes| !still_known(panes)) {
+            c.select_panes(None);
+            self.clear_overview();
+        }
+        let mut summaries = vec![CatalogOverview::default(); sessions.len()];
+        for visit in &c.visits {
+            let index = indices[visit.panes.session.session_id.as_str()];
+            summaries[index] = visit.overview.clone();
+        }
+        self.view
+            .set_catalog_sessions(session_cards(&c.endpoint, &sessions));
+        self.view
+            .set_attachment_flags(ModelRc::new(VecModel::from(attached)));
+        self.view
+            .set_catalog_summaries(ModelRc::new(VecModel::from(summaries)));
+        self.view.set_shown_sessions(shown);
+        c.sessions = sessions;
+    }
+
+    fn cancel_refresh(&self) {
+        let status = match self.refreshing.take() {
+            Some(Refresh::Sessions) => "Showing cached sessions",
+            Some(Refresh::Workspaces) => "Showing cached workspaces",
+            None => return,
+        };
+        self.view.set_catalog_status(status.into());
+    }
+
+    fn catalog_failed(&self, error: anyhow::Error) {
+        if error.is::<AuthorityChanged>() {
+            self.disconnect();
+            self.view
+                .set_message(slint::format!("Connection authority changed: {error:#}"));
+            return;
+        }
+        match self.page.get() {
+            Page::Manage => self
+                .view
+                .set_catalog_status("Couldn't refresh sessions · Showing cached results".into()),
+            Page::Workspaces => self
+                .view
+                .set_catalog_status("Couldn't refresh workspaces · Showing cached results".into()),
+            Page::FindingPanes => self
+                .view
+                .set_message(slint::format!("Couldn't read workspaces: {error:#}")),
+            _ => (),
+        }
     }
 
     fn toggle_session(&self, id: &str, shown: bool) {
@@ -332,13 +553,17 @@ impl PaneBrowser {
                 .expect("catalog session model supports removal");
         }
         flags.set_row_data(index, shown);
-        if !shown && c.panes.as_ref().is_some_and(|p| p.session.session_id == id) {
-            c.panes = None;
-            c.workspace = None;
-            c.chat = Chat::default();
-            c.retained_chat = None;
-            self.view.set_catalog_overview(Default::default());
-            self.view.set_expand_workspace("".into());
+        if !shown {
+            if let Some(visit) = c.visit_index(id) {
+                c.visits.remove(visit);
+                self.view
+                    .get_catalog_summaries()
+                    .set_row_data(index, CatalogOverview::default());
+            }
+            if c.panes.as_ref().is_some_and(|p| p.session.session_id == id) {
+                c.select_panes(None);
+                self.clear_overview();
+            }
         }
     }
 
@@ -347,64 +572,167 @@ impl PaneBrowser {
             return;
         }
         let flags = self.view.get_attachment_flags();
-        let selected = self.catalog.borrow().as_ref().and_then(|c| {
-            c.sessions
-                .iter()
-                .enumerate()
-                .find(|(index, s)| {
-                    s.running && s.session_id == id && flags.row_data(*index) == Some(true)
-                })
-                .map(|(_, s)| (c.endpoint.clone(), s.clone()))
-        });
-        let Some((endpoint, selected)) = selected else {
+        let mut borrowed = self.catalog.borrow_mut();
+        let Some(c) = borrowed.as_mut() else { return };
+        let Some((_, selected)) = c.sessions.iter().enumerate().find(|(index, session)| {
+            session.running && session.session_id == id && flags.row_data(*index) == Some(true)
+        }) else {
             return;
         };
-        self.set_loading(Page::FindingPanes, "Reading workspaces…");
+        let selected = selected.clone();
+        let endpoint = c.endpoint.clone();
+        let previous = c.visit_index(id).and_then(|index| c.visits.remove(index));
+        let warm = previous.as_ref().map(|visit| {
+            let panes = visit.panes.clone();
+            if !c.panes.as_ref().is_some_and(|p| Arc::ptr_eq(p, &panes)) {
+                self.publish_overview(visit);
+            }
+            self.view.set_workspace_scroll(visit.scroll);
+            panes
+        });
+        c.select_panes(warm.clone());
+        if let Some(visit) = previous {
+            c.visits.push_front(visit);
+        }
+        drop(borrowed);
+
+        self.view.set_locate_workspace("".into());
+        let requested_cached = if warm.is_some() {
+            self.refreshing.set(Some(Refresh::Workspaces));
+            self.view
+                .set_catalog_status("Refreshing workspaces…".into());
+            self.view.set_message("".into());
+            self.show(Page::Workspaces);
+            self.locate_workspace(&workspace)
+        } else {
+            self.clear_overview();
+            self.set_loading(Page::FindingPanes, "Reading workspaces…");
+            false
+        };
         let weak = Rc::downgrade(self);
         let started = self
             .runtime
             .borrow_mut()
-            .panes(endpoint, selected, move |result| {
-                let Some(owner) = weak.upgrade() else { return };
-                match result {
-                    Ok(panes) => {
-                        let exists = workspace.is_empty()
-                            || panes
-                                .workspaces
-                                .iter()
-                                .any(|w| w.workspace_id == workspace.as_str());
-                        owner
-                            .view
-                            .set_expand_workspace(if exists { workspace } else { "".into() });
-                        owner.view.set_catalog_overview(workspace_cards(&panes));
-                        if let Some(c) = owner.catalog.borrow_mut().as_mut() {
-                            if c.panes.as_ref().map(|previous| &previous.session)
-                                != Some(&panes.session)
-                                || c.retained_chat.as_ref().is_some_and(|chat| {
-                                    !panes
-                                        .workspaces
-                                        .iter()
-                                        .any(|workspace| workspace.workspace_id == chat.workspace())
-                                })
-                            {
-                                c.retained_chat = None;
-                            }
-                            c.panes = Some(Arc::new(panes));
-                            c.workspace = None;
-                            c.chat = Chat::default();
-                        }
-                        owner.view.set_message(if exists {
-                            "".into()
-                        } else {
-                            "That workspace is no longer available.".into()
-                        });
-                        owner.show(Page::Workspaces);
+            .panes(endpoint, selected, warm, move |result| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.refreshing.set(None);
+                    match result {
+                        Ok(panes) => owner.apply_workspaces(panes, workspace, requested_cached),
+                        Err(error) => owner.catalog_failed(error),
                     }
-                    Err(error) => owner.fail(error),
                 }
             });
         if let Err(error) = started {
-            self.fail(error);
+            self.refreshing.set(None);
+            self.catalog_failed(error);
+        }
+    }
+
+    fn apply_workspaces(
+        &self,
+        panes: PaneCatalog,
+        requested: SharedString,
+        requested_cached: bool,
+    ) {
+        let mut borrowed = self.catalog.borrow_mut();
+        let Some(c) = borrowed.as_mut() else { return };
+        let previous = c.visit_index(&panes.session.session_id);
+        let requested_exists = requested.is_empty()
+            || panes
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.workspace_id == requested.as_str());
+        let unchanged = previous.is_some_and(|index| *c.visits[index].panes == panes);
+        if !unchanged {
+            let previous = previous.and_then(|index| c.visits.remove(index));
+            let visit = WorkspaceVisit::new(panes, previous.as_ref());
+            c.select_panes(Some(visit.panes.clone()));
+            self.publish_overview(&visit);
+            let summaries = self.view.get_catalog_summaries();
+            if let Some(index) = c
+                .sessions
+                .iter()
+                .position(|session| matches_session(&visit.panes, session))
+            {
+                summaries.set_row_data(index, visit.overview.clone());
+            }
+            if c.visits.len() == RETAINED_SESSIONS
+                && let Some(evicted) = c.visits.pop_back()
+                && let Some(index) = c
+                    .sessions
+                    .iter()
+                    .position(|session| matches_session(&evicted.panes, session))
+            {
+                summaries.set_row_data(index, CatalogOverview::default());
+            }
+            c.visits.push_front(visit);
+        }
+        drop(borrowed);
+        self.view.set_catalog_status(if requested_exists {
+            "".into()
+        } else {
+            "That workspace is no longer available.".into()
+        });
+        if self.page.get() == Page::FindingPanes {
+            self.view.set_message("".into());
+            self.show(Page::Workspaces);
+        }
+        if !requested_exists {
+            self.view.set_locate_workspace("".into());
+        } else if !requested_cached {
+            self.locate_workspace(&requested);
+        }
+    }
+
+    fn publish_overview(&self, visit: &WorkspaceVisit) {
+        self.view.set_catalog_overview(visit.overview.clone());
+        self.view.set_expanded_workspaces(visit.expanded.clone());
+    }
+
+    fn clear_overview(&self) {
+        self.view.set_catalog_overview(Default::default());
+        self.view.set_expanded_workspaces(Default::default());
+        self.view.set_workspace_scroll(0.0);
+        self.view.set_locate_workspace("".into());
+    }
+
+    fn locate_workspace(&self, id: &SharedString) -> bool {
+        if id.is_empty() || !self.set_workspace_expanded(id, true) {
+            return false;
+        }
+        self.view.set_locate_workspace(id.clone());
+        true
+    }
+
+    fn toggle_workspace(&self, id: &str, expanded: bool) {
+        if self.page.get() == Page::Workspaces && self.view.get_can_connect() {
+            self.view.set_locate_workspace("".into());
+            self.set_workspace_expanded(id, expanded);
+        }
+    }
+
+    fn set_workspace_expanded(&self, id: &str, expanded: bool) -> bool {
+        let borrowed = self.catalog.borrow();
+        let Some(visit) = borrowed.as_ref().and_then(|c| c.visits.front()) else {
+            return false;
+        };
+        let Some(index) = visit.workspace_index(id) else {
+            return false;
+        };
+        if visit.expanded.row_data(index) != Some(expanded) {
+            visit.expanded.set_row_data(index, expanded);
+        }
+        true
+    }
+
+    fn save_workspace_scroll(&self) {
+        if let Some(visit) = self
+            .catalog
+            .borrow_mut()
+            .as_mut()
+            .and_then(|c| c.visits.front_mut())
+        {
+            visit.scroll = self.view.get_workspace_scroll();
         }
     }
 
@@ -427,6 +755,11 @@ impl PaneBrowser {
             c.workspace = Some(index);
             c.chat = Chat::default();
         }
+        if self.refreshing.get().is_some() {
+            self.runtime.borrow_mut().pause();
+            self.cancel_refresh();
+        }
+        self.view.set_locate_workspace("".into());
         true
     }
 
@@ -509,7 +842,13 @@ impl PaneBrowser {
     fn back(&self) {
         match self.page.get() {
             Page::Home => (),
-            Page::Manage => self.show(Page::Home),
+            Page::Manage => {
+                if self.refreshing.take().is_some() {
+                    self.runtime.borrow_mut().pause();
+                }
+                self.view.set_catalog_status("".into());
+                self.show(Page::Home);
+            }
             Page::FindingSessions => {
                 self.disconnect();
                 self.show(Page::Home);
@@ -520,6 +859,12 @@ impl PaneBrowser {
                 self.show(Page::Home);
             }
             Page::Workspaces => {
+                self.save_workspace_scroll();
+                if self.refreshing.take().is_some() {
+                    self.runtime.borrow_mut().pause();
+                }
+                self.view.set_locate_workspace("".into());
+                self.view.set_catalog_status("".into());
                 self.view.set_message("".into());
                 self.show(Page::Home);
             }

@@ -23,9 +23,13 @@ export component HostProfilePage inherits Rectangle {
     private property <bool> available: root.active && !root.busy;
     private property <ProfileConfirmation> confirmation;
     private property <bool> editing: root.confirmation == ProfileConfirmation.none;
+    private property <bool> focus-on-open;
 
     public function focus-first() {
-        if (root.available && root.editing) { address.focus-entry(); }
+        if (root.focus-on-open && root.available && root.editing) {
+            root.focus-on-open = false;
+            address.focus-entry();
+        }
     }
 
     function load-draft() {
@@ -56,11 +60,15 @@ export component HostProfilePage inherits Rectangle {
 
     init => { root.load-draft(); }
     changed active => {
+        root.focus-on-open = root.active;
         if (root.active) { root.load-draft(); root.focus-first(); }
         else { root.confirmation = ProfileConfirmation.none; }
     }
     changed initial => { if (root.active) { root.load-draft(); } }
-    changed busy => { if (root.busy) { root.confirmation = ProfileConfirmation.none; } }
+    changed busy => {
+        if (root.busy) { root.confirmation = ProfileConfirmation.none; }
+        else { root.focus-first(); }
+    }
     changed error-message => {
         if (root.active && root.error-message != "") { scroll.scroll-by(-scroll.body-height); }
     }
@@ -120,6 +128,13 @@ export component HostProfilePage inherits Rectangle {
                             color: Theme.secondary;
                             font-size: 14px;
                             wrap: word-wrap;
+                        }
+                        Text {
+                            height: 18px;
+                            text: root.busy ? "Checking saved profile…" : "";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            accessible-live-region: polite;
                         }
 
                         address := FormField {

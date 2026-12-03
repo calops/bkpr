@@ -157,21 +157,31 @@ impl ForegroundRuntime {
         self.lookup(
             move || async move {
                 let e = Arc::new(endpoint()?);
-                let entries =
-                    list_existing_sessions(&e.config, &e.pin, &e.identity, Duration::from_secs(30))
-                        .await?;
+                let entries = read_sessions(&e).await?;
                 Ok((e, entries))
             },
             completed,
         )
     }
 
+    fn refresh_sessions(
+        &mut self,
+        endpoint: Arc<EndpointRequest>,
+        completed: impl FnOnce(Result<Vec<SessionEntry>>) + 'static,
+    ) -> Result<()> {
+        self.lookup(
+            move || async move { read_sessions(&endpoint).await },
+            completed,
+        )
+    }
+
     /// Inspect one selected session's live pane catalog without attaching a pane view.
-    /// Refuses a replaced host or session; `pause` prevents a late result reaching the UI.
+    /// A refresh also requires the prior runtime instance. `pause` prevents a late result reaching the UI.
     pub fn panes(
         &mut self,
         endpoint: Arc<EndpointRequest>,
         session: SessionEntry,
+        previous: Option<Arc<PaneCatalog>>,
         completed: impl FnOnce(Result<PaneCatalog>) + 'static,
     ) -> Result<()> {
         self.lookup(
@@ -181,6 +191,9 @@ impl ForegroundRuntime {
                     &endpoint.pin,
                     &endpoint.identity,
                     &session,
+                    previous
+                        .as_ref()
+                        .map(|catalog| catalog.session.session_instance_id.as_str()),
                     Duration::from_secs(30),
                 )
                 .await
@@ -304,6 +317,16 @@ impl ForegroundRuntime {
         self.worker.clear_pending();
         true
     }
+}
+
+async fn read_sessions(endpoint: &EndpointRequest) -> Result<Vec<SessionEntry>> {
+    list_existing_sessions(
+        &endpoint.config,
+        &endpoint.pin,
+        &endpoint.identity,
+        Duration::from_secs(30),
+    )
+    .await
 }
 
 enum Active {

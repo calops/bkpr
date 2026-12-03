@@ -214,6 +214,8 @@ export component WorkspaceCard inherits Panel {
     in property <[string]> pane-windows;
     in property <int> restore-pane: -1;
     in-out property <bool> expanded;
+    callback toggle-expanded();
+    toggle-expanded => { root.expanded = !root.expanded; }
     callback open-pane(int);
     callback open-chat();
     callback new-shell();
@@ -241,7 +243,7 @@ export component WorkspaceCard inherits Panel {
                 border-radius: Theme.card-radius - 3px;
                 enabled: root.enabled;
                 label: (root.expanded ? "Collapse " : "Expand ") + root.workspace.name;
-                activated => { root.expanded = !root.expanded; }
+                activated => { root.toggle-expanded(); }
                 focused => { root.reveal(self.absolute-position.y, self.height); }
             }
 

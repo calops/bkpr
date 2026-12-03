@@ -67,7 +67,8 @@ async fn main() -> Result<()> {
                     .context("missing expected daemon ID")?,
             ),
         };
-        let panes = list_existing_panes(&config, &pin, &identity, &selected, deadline).await?;
+        let panes =
+            list_existing_panes(&config, &pin, &identity, &selected, None, deadline).await?;
         print_json(&panes)
     } else {
         let inspection = inspect_existing(

@@ -189,6 +189,7 @@ export component PillButton inherits ActionSurface {
 export component GlassIconButton inherits ActionSurface {
     in property <image> icon;
     in property <bool> icon-only;
+    in property <angle> icon-rotation;
     width: root.icon-only ? self.height : 2 * self.inset + glyph.width + self.gap + caption.preferred-width;
     private property <length> inset: 16px;
     private property <length> gap: 8px;
@@ -206,6 +207,7 @@ export component GlassIconButton inherits ActionSurface {
         x: root.icon-only ? (root.width - self.width) / 2 : root.inset;
         width: 18px; height: parent.height;
         image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted;
+        transform-rotation: root.icon-rotation;
         accessible-role: none;
     }
     caption := Text {
@@ -230,6 +232,7 @@ export component BackButton inherits GlassIconButton {
 export component SceneScroll inherits Rectangle {
     in property <length> body-height;
     in property <bool> enabled: true;
+    in-out property <length> scroll-y <=> viewport.content-y;
 
     public function scroll-by(delta: length) {
         viewport.content-y = clamp(viewport.content-y - delta, -root.overflow-height, 0px);

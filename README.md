@@ -314,7 +314,7 @@ in PaperColor Light and Dark. Both reload when you edit the Slint components in 
 The [motion check](gui/preview/verify/replay.mjs) compares the rendered grid at
 three widths against independently captured full frames. The [Android host](gui/android/)
 packages this same offline UI. The separate [foreground lab](gui/android/README.md#read-only-foreground-ssh-lab)
-uses pinned SSH: choose a session and workspace, then open a pane to watch its output or **Workspace chat** to browse real channel history. Neither path sends input or takes size ownership. The channel reader opens the latest page and offers manual refresh, older and newer pages; reading does not clear unread state.
+uses pinned SSH: choose a session and workspace, then open a pane to watch its output or **Workspace chat** to read its live history. The chat opens at the latest message. Scroll up to read older posts without losing your place, or tap the down arrow above the composer to follow the tail again. The connected composer is read-only. Neither view sends input, changes pane size or marks messages read.
 The [Linux host](gui/foreground/) exercises that same chooser and renderer on a workstation.
 See the [delivery plan](gui/implementation-plan.md) for Android lifecycle, chat and notification acceptance.
 

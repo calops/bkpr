@@ -9,9 +9,9 @@ and util-linux with unprivileged user/mount namespace support):
       --out target/smoke/foreground-ssh
 
 Pass --watch with a built bkpr-foreground-pane as --client to check live
-Slint presentation, scroll-to-load, cached chat return, Kitty image motion
-and window-close detach in Xvfb (Linux only). Watch mode also needs xdotool,
-xwininfo, ImageMagick 7 (magick), python-xlib and Pillow.
+Slint presentation, retained workspace and chat views, scroll-to-load, Kitty
+image motion and window-close detach in Xvfb (Linux only). Watch mode also
+needs xdotool, xwininfo, ImageMagick 7 (magick), python-xlib and Pillow.
 
 Pass --catalog with the built bkpr-foreground-transport CLI and a native
 Bkpr v0.12.0 pair to check metadata-only discovery against the same private
@@ -79,6 +79,13 @@ from watch import ANCHOR_ROWS, CHANGING_ROWS, COLORS, GRAPHIC, NativeWindow
 
 SESSION = "foreground-smoke"
 WORKSPACE = "Transport fixture"
+SECOND_SESSION = "alternate"
+SECOND_WORKSPACE = "Lemon observatory"
+WORKSPACE_ANCHOR = "Copper navigation"
+WORKSPACE_BEFORE = "Amber ledger"
+WORKSPACE_AFTER = "Silver ledger"
+READING_WORKSPACES = "Reading workspaces"
+REFRESHING_WORKSPACES = "Refreshing workspaces"
 TITLE = "Daemon-owned SSH smoke pane"
 MARKER = "BKPR FOREGROUND SSH SMOKE READY"
 CHANGED_MARKER = "BKPR FOREGROUND SSH SMOKE CHANGED"
@@ -86,11 +93,14 @@ LIVE_FIRST = "Incoming willow note"
 LIVE_SECOND = "Incoming spruce note"
 LIVE_RETURN = "Welcome rowan note"
 LIVE_REFOCUS = "Returning aspen note"
+LIVE_AFTER_JUMP = "Following linden note"
 LIVE_STATUS = "Live"
 READ_ONLY_STATUS = "Read-only"
 LOADING_OLDER = "Loading older messages"
+LOADING_CHAT = "Loading messages"
+EMPTY_TEAM = "No messages in #team yet"
 RESYNCING_CHAT = "Resyncing cached messages"
-OBSOLETE_CHAT_CONTROLS = ("Older", "Refresh")
+OBSOLETE_CHAT_CONTROLS = ("Older", "Refresh", "Newer messages")
 SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
 SSH_TIMEOUT = 35
@@ -374,9 +384,11 @@ def require_reaped(identity: dict, label: str) -> None:
     require(not current or current["birth"] != identity["birth"], f"{label} was not reaped")
 
 
-def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
+def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixture_workspaces=()) -> dict:
     registry = inspect["registry"]
-    workspace, = registry["workspaces"]
+    require(len(registry["workspaces"]) == len(fixture_workspaces) + 1,
+            "unexpected number of native fixture workspaces")
+    workspace, = (entry for entry in registry["workspaces"] if entry["id"] not in fixture_workspaces)
     window, = workspace["windows"]
     pane, = registry["panes"]
     pane_id = created["pane_id"]
@@ -714,6 +726,95 @@ def exercise_catalog(owned: OwnedProcesses, listener: socket.socket, bridge: soc
                           "wrong_session_id_refused": True, "owner_unchanged": True, "owner": before}
 
 
+def require_queued_ssh(listener: socket.socket, label: str) -> int:
+    require(select.select([listener], [], [], COMMAND_TIMEOUT)[0], f"{label} did not queue an SSH connection")
+    return time.monotonic_ns()
+
+
+def exercise_workspace_return(listener, receipt, enter, back, scroll, observe, receive, rename):
+    a_rows = (WORKSPACE, WORKSPACE_ANCHOR, WORKSPACE_BEFORE, WORKSPACE_AFTER)
+    states = receipt["workspace_refresh"] = {}
+
+    def open_session(tag, session):
+        require(not select.select([listener], [], [], 0)[0], f"unsolicited SSH before {tag}")
+        if states:
+            home = observe(f"{tag}-home", "Manage sessions", bottom=True)
+            scroll(home, session == SECOND_SESSION)
+        activated = enter(tag, session)
+        states[tag] = {
+            "session_name": session, "tap_monotonic_ns": activated,
+            "queued_monotonic_ns": require_queued_ssh(listener, tag),
+        }
+
+    def release(tag, held):
+        state = states[tag]
+        released = time.monotonic_ns()
+        require(state["tap_monotonic_ns"] < state["queued_monotonic_ns"] < held["sampled_monotonic_ns"] < released,
+                f"{tag} was not captured while SSH was held")
+        require(select.select([listener], [], [], 0)[0], f"{tag} lost its held SSH connection")
+        state.update(held=held, released_monotonic_ns=released)
+        receive(tag)
+        state["authenticated_request_completed_monotonic_ns"] = time.monotonic_ns()
+
+    def compare(before, after, phase):
+        require(before["text_bounds"] == after["text_bounds"],
+                f"{phase} moved the workspace anchor: {before['text_bounds']} -> {after['text_bounds']}")
+
+    open_session("workspace-first", SESSION)
+    loading = observe("workspace-first-cold", READING_WORKSPACES, absent=(*a_rows, SECOND_WORKSPACE))
+    release("workspace-first", loading)
+    top = observe("workspace-first-top", WORKSPACE, absent=(WORKSPACE_ANCHOR, SECOND_WORKSPACE))
+    scroll(top, True)
+    anchor = observe("workspace-before-back", WORKSPACE_ANCHOR,
+                     present=(WORKSPACE_BEFORE,), absent=(WORKSPACE, WORKSPACE_AFTER, SECOND_WORKSPACE))
+    left = anchor["text_bounds"][0]
+    back()
+
+    open_session("workspace-warm", SESSION)
+    states["rename"] = rename()
+    before_reply = observe("workspace-warm-held", WORKSPACE_ANCHOR, text_left=left,
+                           present=(WORKSPACE_BEFORE, REFRESHING_WORKSPACES),
+                           absent=(WORKSPACE, WORKSPACE_AFTER, SECOND_WORKSPACE))
+    compare(anchor, before_reply, "reopening the first workspace list")
+    release("workspace-warm", before_reply)
+    after_reply = observe("workspace-warm-updated", WORKSPACE_ANCHOR, text_left=left, present=(WORKSPACE_AFTER,),
+                          absent=(WORKSPACE, WORKSPACE_BEFORE, SECOND_WORKSPACE, REFRESHING_WORKSPACES))
+    compare(anchor, after_reply, "applying refreshed workspace metadata")
+    back()
+
+    open_session("workspace-other", SECOND_SESSION)
+    cold = observe("workspace-other-cold", READING_WORKSPACES, absent=(*a_rows, SECOND_WORKSPACE))
+    release("workspace-other", cold)
+    other = observe("workspace-other-result", SECOND_WORKSPACE, absent=a_rows)
+    back()
+
+    open_session("workspace-original", SESSION)
+    original = observe("workspace-original-held", WORKSPACE_ANCHOR, text_left=left,
+                       present=(WORKSPACE_AFTER, REFRESHING_WORKSPACES),
+                       absent=(WORKSPACE, WORKSPACE_BEFORE, SECOND_WORKSPACE))
+    compare(after_reply, original, "returning from a different session")
+    release("workspace-original", original)
+    settled = observe("workspace-original-result", WORKSPACE_ANCHOR, text_left=left, present=(WORKSPACE_AFTER,),
+                      absent=(WORKSPACE, WORKSPACE_BEFORE, SECOND_WORKSPACE, REFRESHING_WORKSPACES))
+    compare(anchor, settled, "returning from a different session after refresh")
+    back()
+
+    open_session("workspace-other-revisit", SECOND_SESSION)
+    retained = observe("workspace-other-held", SECOND_WORKSPACE, text_left=other["text_bounds"][0],
+                       present=(REFRESHING_WORKSPACES,), absent=a_rows)
+    compare(other, retained, "reopening the other workspace list")
+    release("workspace-other-revisit", retained)
+    back()
+
+    open_session("workspace-for-chat", SESSION)
+    final = observe("workspace-for-chat-held", WORKSPACE_ANCHOR, text_left=left,
+                    present=(REFRESHING_WORKSPACES,), absent=(SECOND_WORKSPACE,))
+    compare(anchor, final, "returning to the first list")
+    release("workspace-for-chat", final)
+    scroll(final, False)
+    observe("workspace-back-at-top", WORKSPACE, absent=(WORKSPACE_ANCHOR, SECOND_WORKSPACE))
+
+
 def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
     # A connection queued before or during this observation is itself a failure.
     # Do not accept it or start another server just to test for autoreconnect.
@@ -816,7 +917,7 @@ def exercise_scroll_history(listener, receipt, output, require_live, receive, ob
     to_end()
 
 
-def exercise_live_updates(listener, receipt, require_live, post, observe, to_start, to_end):
+def exercise_live_updates(listener, receipt, require_live, post, observe, to_start, go_latest):
     baseline = observe("live-before-update", LATEST, absent=(LIVE_FIRST,), bottom=True)
     require_live()
     first = publish_chat_post(listener, receipt, post, LIVE_FIRST)
@@ -837,9 +938,59 @@ def exercise_live_updates(listener, receipt, require_live, post, observe, to_sta
             <= second["committed_monotonic_ns"] < held["sampled_monotonic_ns"],
             "held live post capture did not follow the independent commit")
     require_chat_anchor(anchor, held, "incoming post")
-    to_end()
+    go_latest(held)
     observe("live-after-end", LIVE_SECOND, bottom=True)
     require_live()
+
+
+@contextmanager
+def exercise_chat_tabs(listener, receipt, anchor, switched, tap_tab, observe, subscription):
+    states = receipt["chat_tab_cache"] = {}
+    desk_only = (READING_ANCHOR, OLDEST, LIVE_SECOND)
+
+    def held(label, triggered, caption, **kwargs):
+        queued = require_queued_ssh(listener, label)
+        frame = observe(label, caption, **kwargs)
+        release = time.monotonic_ns()
+        require(triggered < queued < frame["sampled_monotonic_ns"] < release,
+                f"{label} was not observed before the SSH watch was admitted")
+        require(select.select([listener], [], [], 0)[0], f"{label} lost its held SSH watch")
+        states[label] = {"tap_monotonic_ns": triggered, "queued_monotonic_ns": queued,
+                         "held": frame, "released_monotonic_ns": release}
+        return frame
+
+    held("chat-team-cold", switched, LOADING_CHAT, absent=(*desk_only, EMPTY_TEAM))
+    with subscription("chat-team-watch") as team:
+        observe("chat-team-empty", EMPTY_TEAM, absent=desk_only, present=(LIVE_STATUS,))
+        team()
+        switched = tap_tab("#desk", "chat-switch-to-desk")
+
+    def desk_cached(label, trigger):
+        cached = held(label, trigger, READING_ANCHOR, text_left=anchor["text_bounds"][0],
+                      present=(RESYNCING_CHAT,), absent=(EMPTY_TEAM, OLDEST, LIVE_SECOND, *OBSOLETE_CHAT_CONTROLS))
+        require_chat_anchor(anchor, cached, label)
+
+    desk_cached("chat-desk-tab-held", switched)
+    with subscription("chat-desk-tab-watch") as desk:
+        restored = observe("chat-desk-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM,),
+                           present=(LIVE_STATUS,), text_left=anchor["text_bounds"][0])
+        require_chat_anchor(anchor, restored, "desk tab resync")
+        desk()
+        switched = tap_tab("#team", "chat-switch-to-team-again")
+
+    held("chat-team-tab-held", switched, EMPTY_TEAM, present=(RESYNCING_CHAT,), absent=desk_only)
+    with subscription("chat-team-tab-watch") as team:
+        observe("chat-team-tab-resynced", EMPTY_TEAM, present=(LIVE_STATUS,), absent=desk_only)
+        team()
+        switched = tap_tab("#desk", "chat-switch-to-desk-again")
+
+    desk_cached("chat-desk-second-tab-held", switched)
+    with subscription("chat-desk-second-tab-watch") as desk:
+        restored = observe("chat-desk-second-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM,),
+                           present=(LIVE_STATUS,), text_left=anchor["text_bounds"][0])
+        require_chat_anchor(anchor, restored, "desk tab second resync")
+        desk()
+        yield desk
 
 
 @contextmanager
@@ -876,7 +1027,8 @@ def public_host_line(path: Path) -> str:
 
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
-                     user: str, entry: Path, watch_state, observe_scenes, detached_state, post, verify_chat) -> None:
+                     user: str, entry: Path, watch_state, observe_scenes, detached_state, post, verify_chat,
+                     rename_workspace) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -901,28 +1053,50 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report[label] = image = android.capture(label, text, time.monotonic() + COMMAND_TIMEOUT, row=row, **kwargs)
         return image
 
+    def receive(label, route=b"helper"):
+        complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, label, route,
+                             time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+
     def request_from(control, step, route=b"helper"):
         triggered = android.tap(control)
-        complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, step, route,
-                             time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+        receive(step, route)
         report.setdefault("ssh_requests", {})[step] = {"tap_monotonic_ns": triggered, "route": route.decode("ascii")}
 
-    def discover(label, control):
+    def discover(label, control, *, prove_cache=False):
         request_from(control, label + "-list", b"list")
-        manage = find(label + "-host-session", SESSION)
-        android.tap(manage["control"])
+        for name in (SESSION, SECOND_SESSION) if prove_cache else (SESSION,):
+            manage = find(f"{label}-host-{name}", name)
+            android.tap(manage["control"])
         if android.keyboard_visible():
             android.key("BACK")
             wait_for(lambda: not android.keyboard_visible(), "Android keyboard dismissal")
         android.key("BACK")
         find(label + "-sessions", "Manage sessions", row=False)
+        if prove_cache:
+            def enter(tag, name):
+                session = find(f"{tag}-session", name, present=("Manage sessions",))
+                return android.tap(session["control"])
+
+            def scroll(frame, toward_end):
+                width, height = frame["size"]
+                high, low = (width // 2, height // 4), (width // 2, height * 3 // 4)
+                start, end = (low, high) if toward_end else (high, low)
+                for _ in range(3):
+                    android.swipe("scroll workspace catalog", start, end)
+
+            exercise_workspace_return(listener, report, enter, lambda: android.key("BACK"),
+                                      scroll, observe_message, receive, rename_workspace)
+            return
         session = find(label + "-attached-session", SESSION)
         request_from(session["control"], label + "-workspace")
 
     def read_chat():
+        from PIL import Image, ImageChops
+
+        composer_label = "Message #desk (read-only)"
+
         def receive_older(label):
-            complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, f"android-{label}", b"helper",
-                                 time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+            receive(f"android-{label}")
 
         def scroll_older(frame):
             width, height = frame["size"]
@@ -935,23 +1109,63 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def to_end():
             android.key("MOVE_END")
 
+        def tap_tab(tab, label):
+            return android.tap(find(f"android-{label}", tab)["control"])
+
+        def jump_to_latest(_held):
+            scale = android.display_scale()
+            status = observe_message("top-bleed-before", LIVE_STATUS, beside=READ_ONLY_STATUS)
+            for _ in range(3):
+                android.key("DPAD_DOWN")
+            moved = observe_message("top-bleed-after", LIVE_STATUS, beside=READ_ONLY_STATUS)
+            require(status["text_bounds"] == moved["text_bounds"], "scroll moved the floating live indicator")
+            # The strip left of the status pill straddles the bottom of the floating channel rail.
+            status_y = status["text_bounds"][1]
+            clip = tuple(round(value) for value in (16 * scale, status_y - 36 * scale,
+                                                    88 * scale, status_y + 7 * scale))
+            with (Image.open(android.output / status["png"]) as before,
+                  Image.open(android.output / moved["png"]) as after):
+                difference = ImageChops.difference(before.crop(clip).convert("RGB"), after.crop(clip).convert("RGB"))
+            require(difference.getbbox(), "message pixels did not scroll through the floating chat control band")
+            report["chat_full_bleed"] = {"crop": clip, "difference_bounds": difference.getbbox(),
+                                         "before_png": status["png"], "after_png": moved["png"]}
+            composer = observe_message("chat-jump-offered", composer_label, bottom=True,
+                                       absent=(LIVE_SECOND, *OBSOLETE_CHAT_CONTROLS))
+            report["chat_jump"] = android.tap_chat_jump(composer, scale)
+
         def hold_anchor(label, away_from):
             to_start()
             for _ in range(3):
                 android.key("DPAD_DOWN")
             return observe_message(label, READING_ANCHOR, absent=(OLDEST, away_from))
 
-        chat = find("android-open-chat", "Open chat")
+        chat = find("android-open-chat", "Open chat", beside=WORKSPACE)
         request_from(chat["control"], "android-channels")
         with subscription("android-chat-live") as live:
+            observe_message("chat-cold-at-latest", LATEST, bottom=True, absent=(OLDEST, READING_ANCHOR),
+                            present=(composer_label, LIVE_STATUS))
+            composer = find("android-chat-read-only-composer", composer_label, bottom=True)
+            tapped = android.tap(composer["control"])
+            require(not android.keyboard_visible(), "tapping the read-only composer opened the keyboard")
+            report["chat_read_only_composer"] = {"tap_monotonic_ns": tapped, "keyboard_opened": False}
             exercise_scroll_history(listener, report, android.output, live, receive_older, observe_message,
                                     scroll_older, to_start, to_end)
-            exercise_live_updates(listener, report, live, post, observe_message, to_start, to_end)
-            anchor = hold_anchor("chat-before-back", LIVE_SECOND)
+            exercise_live_updates(listener, report, live, post, observe_message, to_start, jump_to_latest)
+            incoming = publish_chat_post(listener, report, post, LIVE_AFTER_JUMP)
+            followed = observe_message("chat-follow-after-jump", LIVE_AFTER_JUMP, bottom=True,
+                                       present=(composer_label, LIVE_STATUS))
+            require(report["chat_jump"]["tap_monotonic_ns"] < report["android-live-after-end"]["sampled_monotonic_ns"]
+                    < incoming["requested_monotonic_ns"] <= incoming["committed_monotonic_ns"]
+                    < followed["sampled_monotonic_ns"], "the chat did not jump to latest and follow a new live post")
+            anchor = hold_anchor("chat-before-back", LIVE_AFTER_JUMP)
+            live()
+            switched = tap_tab("#team", "chat-switch-to-team")
+
+        with exercise_chat_tabs(listener, report, anchor, switched, tap_tab, observe_message, subscription) as live:
             live()
             android.key("BACK")
 
-        reopen = find("android-reopen-chat", "Open chat")
+        reopen = find("android-reopen-chat", "Open chat", beside=WORKSPACE)
         with exercise_chat_return("chat-reopen", listener, report, anchor, post, LIVE_RETURN,
                                   observe_message, lambda: android.tap(reopen["control"]), subscription, to_end) as live:
             shaded_anchor = hold_anchor("chat-before-shade", LIVE_RETURN)
@@ -966,7 +1180,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         require_quiet(listener, report, "after chat was backgrounded")
         android.launch()
         resumed = find("android-chat-resumed", "Connect", row=False, bottom=False,
-                       absent=(SESSION.replace("-", " "), READING_ANCHOR, LIVE_REFOCUS))
+                       absent=(SESSION.replace("-", " "), SECOND_WORKSPACE, WORKSPACE_ANCHOR,
+                               READING_ANCHOR, LIVE_REFOCUS))
         require_quiet(listener, report, "after chat resume")
         report["after_history"] = after_history = watch_state(MARKER, 0, "before")
         verify_pane_unchanged(report["before_attach"], after_history, "chat history")
@@ -976,8 +1191,9 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     def subscription(label):
         return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, report, label, key=device_fingerprint)
 
-    def observe_message(label, text, *, absent=(), bottom=False, beside=None, text_left=None):
-        image = find(f"android-{label}", text, absent=absent, bottom=bottom, beside=beside, text_left=text_left)
+    def observe_message(label, text, *, absent=(), present=(), bottom=False, beside=None, text_left=None):
+        image = find(f"android-{label}", text, absent=absent, present=present, bottom=bottom,
+                     beside=beside, text_left=text_left)
         image["text_bounds"] = image["control"]["text_bounds"]
         return image
 
@@ -1103,7 +1319,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             observe_scenes(helper, deadline, capture, probe=verify_drag)
             return report["updated_render"]["control"]
 
-        discover("chat-catalog", connect_control)
+        discover("chat-catalog", connect_control, prove_cache=True)
         connect_control = read_chat()
         verify_device_identity()
         discover("catalog", connect_control)
@@ -1184,6 +1400,36 @@ def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, hos
     )
 
 
+def prepare_workspace_views(owned, bkpr, family, host, endpoint, defaults, receipt):
+    def create(socket, name):
+        return request(owned, bkpr, family, socket, "workspace_create", name=name, initial=None)["workspace_id"]
+
+    opened = request(owned, bkpr, family, host, "session_open", name=SECOND_SESSION, defaults=defaults, initial=None)
+    other_endpoint = host.parent / hashlib.sha256(SECOND_SESSION.encode()).hexdigest() / "s"
+    require(Path(opened["socket"]) == other_endpoint and other_endpoint.is_socket(),
+            "unexpected alternate session endpoint outside the fixture")
+    other = create(other_endpoint, SECOND_WORKSPACE)
+    names = [*(f"Fixture workspace {number}" for number in range(1, 13)), WORKSPACE_BEFORE, WORKSPACE_ANCHOR]
+    workspace_ids = {name: create(endpoint, name) for name in names}
+    receipt["workspace_fixture"] = {
+        "additional_workspaces": workspace_ids, "other_session": opened["session"], "other_workspace_id": other,
+    }
+
+    def rename():
+        workspace_id = workspace_ids[WORKSPACE_BEFORE]
+        before = request(owned, bkpr, family, endpoint, "inspect")
+        previous, = (w for w in before["registry"]["workspaces"] if w["id"] == workspace_id)
+        changed = request(owned, bkpr, family, endpoint, "workspace_rename",
+                          workspace_id=workspace_id, expected_revision=previous["revision"], name=WORKSPACE_AFTER)
+        updated, = (w for w in changed["registry"]["workspaces"] if w["id"] == workspace_id)
+        require(previous["name"] == WORKSPACE_BEFORE and updated["name"] == WORKSPACE_AFTER,
+                "fixture did not independently commit the workspace rename")
+        return {"workspace_id": workspace_id, "before": previous["name"], "after": updated["name"],
+                "committed_monotonic_ns": time.monotonic_ns()}
+
+    return frozenset(workspace_ids.values()), rename
+
+
 def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, client: Path,
         root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool,
         container: bool) -> None:
@@ -1215,8 +1461,11 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     )
     pid = pane_birth["pid"]
     observe = None
+    fixture_workspaces = ()
     if watching:
         watch_receipt = android.receipt if android else {"display": "isolated Xvfb, Linux"}
+        fixture_workspaces, rename_workspace = prepare_workspace_views(
+            owned, bkpr, family, host, endpoint, defaults, watch_receipt)
 
         def watch_state(marker: str, view_count: int, stage: str) -> dict | None:
             return pane_watch_state(owned, bkpr, family, endpoint, created["pane_id"],
@@ -1308,7 +1557,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
 
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 watch_state, observe_scenes, detached_state, post, verify_chat)
+                                 watch_state, observe_scenes, detached_state, post, verify_chat, rename_workspace)
             elif catalog:
                 def owner_state() -> dict:
                     inventory = json.loads(owned.command([bkpr, "list"], timeout=COMMAND_TIMEOUT,
@@ -1358,9 +1607,10 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
                         require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
-                        def pick(caption, label, *, observe_only=False, bottom=False, beside=None):
+                        def pick(caption, label, *, observe_only=False, bottom=False, beside=None, present=()):
                             control = window.click_label(process, window_id, caption, label, deadline,
-                                                         observe_only=observe_only, bottom=bottom, beside=beside)
+                                                         observe_only=observe_only, bottom=bottom,
+                                                         beside=beside, present=present)
                             if not observe_only:
                                 controls.append(control)
                             return control
@@ -1373,44 +1623,61 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
 
                         pick("Connect", "discover-host", bottom=True)
                         receive("list-sessions", b"list")
-                        pick(SESSION, "enable-session")
+                        for name in (SESSION, SECOND_SESSION):
+                            pick(name, f"enable-{name}")
                         key("Escape")
                         pick("Manage sessions", "back-to-sessions", observe_only=True, bottom=True)
-                        pick(SESSION, "choose-session")
-                        receive("list-panes")
-                        pick("Open chat", "open-chat")
-                        receive("chat-channels")
 
                         def subscription(label):
                             return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, watch_receipt, label)
 
-                        def observe_message(label, text, *, absent=(), bottom=False, beside=None, text_left=None):
+                        def observe_message(label, text, *, absent=(), present=(), bottom=False,
+                                            beside=None, text_left=None):
                             watch_receipt[label] = observed = window.observe_label(
-                                process, window_id, text, label, deadline, absent=absent, bottom=bottom,
-                                beside=beside, text_left=text_left)
+                                process, window_id, text, label, deadline, absent=absent, present=present,
+                                bottom=bottom, beside=beside, text_left=text_left)
                             return observed
 
                         width, height = window.geometry(window_id, deadline)["size"]
 
-                        def scroll_older(_frame):
+                        def scroll(direction, count):
                             triggered = time.monotonic_ns()
                             window.command("xdotool", "mousemove", "--window", window_id, width // 2, height // 2,
-                                           "click", "--repeat", 12, 4, deadline=deadline)
+                                           "click", "--repeat", count, direction, deadline=deadline)
                             return triggered
+
+                        exercise_workspace_return(
+                            listener, watch_receipt,
+                            lambda tag, name: pick(name, tag, present=("Manage sessions",))["tap_monotonic_ns"],
+                            partial(key, "Escape"), lambda _frame, toward_end: scroll(5 if toward_end else 4, 30),
+                            observe_message, receive, rename_workspace)
+                        pick("Open chat", "open-chat", beside=WORKSPACE)
+                        receive("chat-channels")
+
+                        def scroll_older(_frame):
+                            return scroll(4, 12)
 
                         to_start, to_end = partial(key, "Home"), partial(key, "End")
                         with subscription("chat-live") as live:
                             exercise_scroll_history(listener, watch_receipt, watch_output, live, receive,
                                                     observe_message, scroll_older, to_start, to_end)
-                            exercise_live_updates(listener, watch_receipt, live, post, observe_message, to_start, to_end)
+                            exercise_live_updates(listener, watch_receipt, live, post, observe_message, to_start,
+                                                  lambda _frame: to_end())
                             to_start()
                             for _ in range(3):
                                 key("Down")
                             anchor = observe_message("chat-before-back", READING_ANCHOR, absent=(OLDEST, LIVE_SECOND))
                             live()
+                            switched = pick("#team", "chat-switch-to-team")["tap_monotonic_ns"]
+
+                        with exercise_chat_tabs(
+                            listener, watch_receipt, anchor, switched,
+                            lambda tab, label: pick(tab, label)["tap_monotonic_ns"], observe_message, subscription,
+                        ) as live:
+                            live()
                             key("Escape")
 
-                        reopen = pick("Open chat", "back-to-workspace", observe_only=True)
+                        reopen = pick("Open chat", "back-to-workspace", observe_only=True, beside=WORKSPACE)
                         with exercise_chat_return("chat-reopen", listener, watch_receipt, anchor, post, LIVE_RETURN,
                                                   observe_message, lambda: window.tap(reopen, window_id, deadline),
                                                   subscription, to_end) as live:
@@ -1419,7 +1686,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                             live()
                             key("Escape")
                         require_quiet(listener, watch_receipt, "after leaving chat")
-                        pick("Open chat", "back-to-workspace", observe_only=True)
+                        pick("Open chat", "back-to-workspace", observe_only=True, beside=WORKSPACE)
                         pick(WORKSPACE, "expand-workspace")
                         controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
                         entry.unlink(missing_ok=True)
@@ -1472,7 +1739,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                 and sample[0].rstrip() == MARKER, "remote scene did not contain the fixture PTY's printed marker")
         success["scene"] = scene
     if not catalog:
-        require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd)) == before,
+        require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd),
+                               fixture_workspaces=fixture_workspaces) == before,
                 "detach changed native pane metadata or layout")
         require((after := process_identity(pid)) and after["birth"] == pane_birth["birth"]
                 and after["state"] not in ("Z", "X") and daemon.poll() is None,

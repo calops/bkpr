@@ -27,6 +27,10 @@ AVD = "bkpr-ci"
 DEVICE_KEY_TYPE = b"ecdsa-sha2-nistp256"
 
 
+def normalized_text(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
 def select_emulator(command, server: tuple, serial: str, avd_name: str) -> tuple[tuple, dict]:
     devices = command("list transports", *server, "devices", "-l").decode().splitlines()[1:]
     entries = [line.split() for line in devices if line.strip()]
@@ -251,9 +255,32 @@ class AndroidLab:
         words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
         return label_control(words, label, left, top, beside=beside)
 
+    def display_scale(self) -> float:
+        density = self.shell("read fixture display density", "wm", "density")
+        values = re.findall(r"(?m)^(?:Physical|Override) density: (\d+)$", density)
+        if not values:
+            raise RuntimeError("Android did not report a display density")
+        return int(values[-1]) / 160
+
+    def tap_chat_jump(self, composer: dict, scale: float) -> dict:
+        _, top, _, height = composer["text_bounds"]
+        x = round(composer["size"][0] - 34 * scale)
+        y = round(top + height / 2 - 58 * scale)
+        half = round(10 * scale)
+        crop = (x - half, y - half, x + half, y + half)
+        with self.image.open(self.output / composer["png"]) as screenshot:
+            glyph = screenshot.crop(crop).convert("L")
+        background = glyph.getpixel((0, 0))
+        ink = glyph.point(lambda sample: 255 if abs(sample - background) >= 70 else 0)
+        bounds = ink.getbbox()
+        if bounds is None or min(bounds[2] - bounds[0], bounds[3] - bounds[1]) < 8 * scale:
+            raise RuntimeError(f"No rendered jump arrow above the read-only composer in {composer['png']}: {crop}")
+        return {"glyph_crop": crop, "ink_bounds": bounds,
+                "tap_monotonic_ns": self.tap({"label": "Jump to latest message", "tap": (x, y)})}
+
     def screen_text(self, screen: Image) -> str:
         words = " ".join(row["text"] for row in self.words(screen))
-        return " ".join(re.findall(r"[a-z0-9]+", words.casefold()))
+        return normalized_text(words)
 
     def terminal(self, screen: Image, stage: str) -> dict | None:
         # Android adds a top system inset. Recover it from the unchanging band at a known column,
@@ -273,8 +300,11 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None, absent: tuple[str, ...] = (),
+                *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
                 row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None) -> dict:
+        expected = normalized_text(message) if message is not None else None
+        required_text = tuple(map(normalized_text, present))
+        excluded_text = tuple(map(normalized_text, absent))
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -286,12 +316,15 @@ class AndroidLab:
                         (control := self.button(screen, button, row=row, bottom=bottom, beside=beside))
                         and (text_left is None or control["text_bounds"][0] == text_left)
                 ):
-                    text = self.screen_text(screen) if message or absent else ""
-                    if ((message is None or message.casefold() in text)
-                            and all(excluded.casefold() not in text for excluded in absent)):
+                    text = self.screen_text(screen) if message or absent or present else ""
+                    if ((expected is None or expected in text)
+                            and all(required in text for required in required_text)
+                            and all(excluded not in text for excluded in excluded_text)):
                         evidence = {}
                         if message is not None:
                             evidence["visible_text"] = message
+                        if present:
+                            evidence["required_text"] = present
                         if absent:
                             evidence["excluded_text"] = absent
                         return {**self.save(label, png), "size": list(screen.size), "control": control,
