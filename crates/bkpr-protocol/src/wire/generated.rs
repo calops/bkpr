@@ -104019,7 +104019,9 @@ pub struct ChannelMessageSummary{
         /// The field `source` in the table `ChannelMessageSummary`
         pub source: ::core::option::Option<::planus::alloc::boxed::Box<self::ChannelSource>>,
         /// The field `role` in the table `ChannelMessageSummary`
-        pub role: ::core::option::Option<::planus::alloc::boxed::Box<self::RoleAttribution>>,}
+        pub role: ::core::option::Option<::planus::alloc::boxed::Box<self::RoleAttribution>>,
+        /// The field `coordinator_addressee` in the table `ChannelMessageSummary`
+        pub coordinator_addressee: ::core::option::Option<::planus::alloc::boxed::Box<self::ChannelParticipant>>,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -104037,6 +104039,7 @@ impl ::core::default::Default for ChannelMessageSummary {
         mention_spans: ::core::default::Default::default(),
         source: ::core::default::Default::default(),
         role: ::core::default::Default::default(),
+        coordinator_addressee: ::core::default::Default::default(),
         
         }
     }
@@ -104064,14 +104067,15 @@ impl ChannelMessageSummary {
         field_mention_spans: impl ::planus::WriteAsOptional<::planus::Offset<[::planus::Offset<self::ChannelResolvedMentionSpan>]>>,
         field_source: impl ::planus::WriteAsOptional<::planus::Offset<self::ChannelSource>>,
         field_role: impl ::planus::WriteAsOptional<::planus::Offset<self::RoleAttribution>>,
+        field_coordinator_addressee: impl ::planus::WriteAsOptional<::planus::Offset<self::ChannelParticipant>>,
         
-    ) -> ::planus::Offset<Self> {let prepared_id = field_id.prepare(builder);let prepared_sequence = field_sequence.prepare(builder, &0);let prepared_author = field_author.prepare(builder);let prepared_posted_at_ms = field_posted_at_ms.prepare(builder, &0);let prepared_intent = field_intent.prepare(builder, &self::PostIntent::Note);let prepared_mentions = field_mentions.prepare(builder);let prepared_reply_to = field_reply_to.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_mention_spans = field_mention_spans.prepare(builder);let prepared_source = field_source.prepare(builder);let prepared_role = field_role.prepare(builder);
+    ) -> ::planus::Offset<Self> {let prepared_id = field_id.prepare(builder);let prepared_sequence = field_sequence.prepare(builder, &0);let prepared_author = field_author.prepare(builder);let prepared_posted_at_ms = field_posted_at_ms.prepare(builder, &0);let prepared_intent = field_intent.prepare(builder, &self::PostIntent::Note);let prepared_mentions = field_mentions.prepare(builder);let prepared_reply_to = field_reply_to.prepare(builder);let prepared_attachments = field_attachments.prepare(builder);let prepared_mention_spans = field_mention_spans.prepare(builder);let prepared_source = field_source.prepare(builder);let prepared_role = field_role.prepare(builder);let prepared_coordinator_addressee = field_coordinator_addressee.prepare(builder);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<26> = ::core::default::Default::default();
-        if prepared_sequence.is_some() {table_writer.write_entry::<u64>(1);}if prepared_posted_at_ms.is_some() {table_writer.write_entry::<u64>(3);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<self::ChannelParticipant>>(2);table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(5);if prepared_reply_to.is_some() {table_writer.write_entry::<::planus::Offset<str>>(6);}table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(7);if prepared_mention_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelResolvedMentionSpan>]>>(8);}if prepared_source.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelSource>>(9);}if prepared_role.is_some() {table_writer.write_entry::<::planus::Offset<self::RoleAttribution>>(10);}if prepared_intent.is_some() {table_writer.write_entry::<self::PostIntent>(4);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<28> = ::core::default::Default::default();
+        if prepared_sequence.is_some() {table_writer.write_entry::<u64>(1);}if prepared_posted_at_ms.is_some() {table_writer.write_entry::<u64>(3);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<self::ChannelParticipant>>(2);table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(5);if prepared_reply_to.is_some() {table_writer.write_entry::<::planus::Offset<str>>(6);}table_writer.write_entry::<::planus::Offset<[::planus::Offset<str>]>>(7);if prepared_mention_spans.is_some() {table_writer.write_entry::<::planus::Offset<[::planus::Offset<self::ChannelResolvedMentionSpan>]>>(8);}if prepared_source.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelSource>>(9);}if prepared_role.is_some() {table_writer.write_entry::<::planus::Offset<self::RoleAttribution>>(10);}if prepared_coordinator_addressee.is_some() {table_writer.write_entry::<::planus::Offset<self::ChannelParticipant>>(11);}if prepared_intent.is_some() {table_writer.write_entry::<self::PostIntent>(4);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_sequence) = prepared_sequence {object_writer.write::<_, _, 8>(&prepared_sequence);}if let ::core::option::Option::Some(prepared_posted_at_ms) = prepared_posted_at_ms {object_writer.write::<_, _, 8>(&prepared_posted_at_ms);}object_writer.write::<_, _, 4>(&prepared_id);object_writer.write::<_, _, 4>(&prepared_author);object_writer.write::<_, _, 4>(&prepared_mentions);if let ::core::option::Option::Some(prepared_reply_to) = prepared_reply_to {object_writer.write::<_, _, 4>(&prepared_reply_to);}object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_mention_spans) = prepared_mention_spans {object_writer.write::<_, _, 4>(&prepared_mention_spans);}if let ::core::option::Option::Some(prepared_source) = prepared_source {object_writer.write::<_, _, 4>(&prepared_source);}if let ::core::option::Option::Some(prepared_role) = prepared_role {object_writer.write::<_, _, 4>(&prepared_role);}if let ::core::option::Option::Some(prepared_intent) = prepared_intent {object_writer.write::<_, _, 1>(&prepared_intent);}
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_sequence) = prepared_sequence {object_writer.write::<_, _, 8>(&prepared_sequence);}if let ::core::option::Option::Some(prepared_posted_at_ms) = prepared_posted_at_ms {object_writer.write::<_, _, 8>(&prepared_posted_at_ms);}object_writer.write::<_, _, 4>(&prepared_id);object_writer.write::<_, _, 4>(&prepared_author);object_writer.write::<_, _, 4>(&prepared_mentions);if let ::core::option::Option::Some(prepared_reply_to) = prepared_reply_to {object_writer.write::<_, _, 4>(&prepared_reply_to);}object_writer.write::<_, _, 4>(&prepared_attachments);if let ::core::option::Option::Some(prepared_mention_spans) = prepared_mention_spans {object_writer.write::<_, _, 4>(&prepared_mention_spans);}if let ::core::option::Option::Some(prepared_source) = prepared_source {object_writer.write::<_, _, 4>(&prepared_source);}if let ::core::option::Option::Some(prepared_role) = prepared_role {object_writer.write::<_, _, 4>(&prepared_role);}if let ::core::option::Option::Some(prepared_coordinator_addressee) = prepared_coordinator_addressee {object_writer.write::<_, _, 4>(&prepared_coordinator_addressee);}if let ::core::option::Option::Some(prepared_intent) = prepared_intent {object_writer.write::<_, _, 1>(&prepared_intent);}
                 
             });
         }builder.current_offset()
@@ -104144,6 +104148,10 @@ impl ::planus::WriteAsOffset<ChannelMessageSummary> for ChannelMessageSummary {
         
             
             &self.role,
+            
+        
+            
+            &self.coordinator_addressee,
             
         
         )
@@ -105226,6 +105234,182 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+> ChannelMessageSummaryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+    )
+>
+{
+    /// Setter for the [`coordinator_addressee` field](ChannelMessageSummary#structfield.coordinator_addressee).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn coordinator_addressee<T11>(self, value: T11) -> ChannelMessageSummaryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+        T6,
+    
+        T7,
+    
+        T8,
+    
+        T9,
+    
+        T10,
+    
+        T11,
+    
+    )>
+    where T11: ::planus::WriteAsOptional<::planus::Offset<self::ChannelParticipant>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+        ) = self.0;ChannelMessageSummaryBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+                v5,
+            
+                v6,
+            
+                v7,
+            
+                v8,
+            
+                v9,
+            
+                v10,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`coordinator_addressee` field](ChannelMessageSummary#structfield.coordinator_addressee) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn coordinator_addressee_as_null(self) -> ChannelMessageSummaryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+            T5,
+        
+            T6,
+        
+            T7,
+        
+            T8,
+        
+            T9,
+        
+            T10,
+        
+        (),
+    )>
+    {
+        self.coordinator_addressee(())
+    }
+    
+}
+
 
 
 impl<
@@ -105252,6 +105436,8 @@ impl<
     
         T10,
     
+        T11,
+    
 > ChannelMessageSummaryBuilder<(
     
         T0,
@@ -105275,6 +105461,8 @@ impl<
         T9,
     
         T10,
+    
+        T11,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [ChannelMessageSummary].
@@ -105310,6 +105498,8 @@ impl<
     
         T10: ::planus::WriteAsOptional<::planus::Offset<self::RoleAttribution>>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::ChannelParticipant>>,
+    
 > ::planus::WriteAs<::planus::Offset<ChannelMessageSummary>> for ChannelMessageSummaryBuilder<(
     
         T0,
@@ -105333,6 +105523,8 @@ impl<
         T9,
     
         T10,
+    
+        T11,
     
 )> {
     type Prepared = ::planus::Offset<ChannelMessageSummary>;
@@ -105367,6 +105559,8 @@ impl<
     
         T10: ::planus::WriteAsOptional<::planus::Offset<self::RoleAttribution>>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::ChannelParticipant>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<ChannelMessageSummary>> for ChannelMessageSummaryBuilder<(
     
         T0,
@@ -105390,6 +105584,8 @@ impl<
         T9,
     
         T10,
+    
+        T11,
     
 )> {
     type Prepared = ::planus::Offset<ChannelMessageSummary>;
@@ -105424,6 +105620,8 @@ impl<
     
         T10: ::planus::WriteAsOptional<::planus::Offset<self::RoleAttribution>>,
     
+        T11: ::planus::WriteAsOptional<::planus::Offset<self::ChannelParticipant>>,
+    
 > ::planus::WriteAsOffset<ChannelMessageSummary> for ChannelMessageSummaryBuilder<(
     
         T0,
@@ -105447,6 +105645,8 @@ impl<
         T9,
     
         T10,
+    
+        T11,
     
 )> {
     #[inline]
@@ -105476,6 +105676,8 @@ impl<
             
                 v10,
             
+                v11,
+            
         ) = &self.0;ChannelMessageSummary::create(
             builder,
             
@@ -105500,6 +105702,8 @@ impl<
                 v9,
             
                 v10,
+            
+                v11,
             
         )
     }
@@ -105657,6 +105861,19 @@ impl<'a> ChannelMessageSummaryRef<'a> {
             
         }
     
+        /// Getter for the [`coordinator_addressee` field](ChannelMessageSummary#structfield.coordinator_addressee).
+        #[inline]
+        pub fn coordinator_addressee(&self) -> ::planus::Result<::core::option::Option<self::ChannelParticipantRef<'a>>> {
+            
+            
+              
+              self.0.access(11, "ChannelMessageSummary", "coordinator_addressee")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for ChannelMessageSummaryRef<'a> {
@@ -105670,6 +105887,8 @@ impl<'a> ::core::fmt::Debug for ChannelMessageSummaryRef<'a> {
                 f.field("source", &field_source);
             }if let ::core::option::Option::Some(field_role) = self.role().transpose() {
                 f.field("role", &field_role);
+            }if let ::core::option::Option::Some(field_coordinator_addressee) = self.coordinator_addressee().transpose() {
+                f.field("coordinator_addressee", &field_coordinator_addressee);
             }
         f.finish()
     }
@@ -105700,6 +105919,12 @@ impl<'a> ::core::convert::TryFrom<ChannelMessageSummaryRef<'a>> for ChannelMessa
                             ,role: 
                                 if let ::core::option::Option::Some(role) = value.role()? {
                                     ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(role)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,coordinator_addressee: 
+                                if let ::core::option::Option::Some(coordinator_addressee) = value.coordinator_addressee()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(coordinator_addressee)?))
                                 } else {
                                     ::core::option::Option::None
                                 }
@@ -105773,7 +105998,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageSummaryRef<'a> {
 /// The table `ChannelChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:976`
+/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:977`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -106186,7 +106411,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelChangeRef<'a> {
 /// The table `AttachmentFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:977`
+/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:978`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107032,7 +107257,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileRef<'a> {
 /// The table `AttachmentDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:985`
+/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:986`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107809,7 +108034,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentDescriptorRef<'a> {
 /// The table `ChannelMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:992`
+/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:993`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108417,7 +108642,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageRef<'a> {
 /// The table `ChannelResponseListed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:998`
+/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:999`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108823,7 +109048,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseListedRef<'a> {
 /// The table `ChannelResponseMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1002`
+/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1003`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109229,7 +109454,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMembersRef<'a> {
 /// The table `ChannelResponseChannel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1006`
+/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1007`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109534,7 +109759,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChannelRef<'a> {
 /// The table `ChannelResponsePosted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1007`
+/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1008`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110170,7 +110395,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponsePostedRef<'a> {
 /// The table `ChannelResponseHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1013`
+/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1014`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110801,7 +111026,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseHistoryRef<'a> {
 /// The table `ChannelResponseMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1019`
+/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1020`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111106,7 +111331,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMessageRef<'a> {
 /// The table `ChannelResponseReadPosition` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1022`
+/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1023`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111422,7 +111647,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseReadPositionRef<'a> {
 /// The table `ChannelResponseChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1023`
+/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1024`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112041,7 +112266,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChangesRef<'a> {
 /// The table `ChannelResponseAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1029`
+/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1030`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112445,7 +112670,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentThumbnailRef<'a> 
 /// The table `ChannelResponseAttachmentUploaded` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1033`
+/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1034`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112750,7 +112975,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentUploadedRef<'a> {
 /// The table `ChannelResponseAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1034`
+/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1035`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113139,7 +113364,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentRef<'a> {
 /// The table `ChannelResponseAttachmentResolved` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1038`
+/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1039`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113444,7 +113669,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentResolvedRef<'a> {
 /// The table `ChannelResponseArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1039`
+/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1040`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113850,7 +114075,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseArchivedWorkspacesRef<'a> {
 /// The table `ChannelResponseExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1043`
+/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1044`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114256,7 +114481,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseExplicitMembersRef<'a> {
 /// The table `ChannelCatalogUpsert` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1047`
+/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1048`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114561,7 +114786,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogUpsertRef<'a> {
 /// The table `ChannelCatalogWorkspaceClosed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1051`
+/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1052`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114866,7 +115091,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogWorkspaceClosedRef<'a> {
 /// The union `ChannelCatalogChangeBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1052`
+/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1053`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -115051,7 +115276,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelCatalogChangeBodyRef<'a> {
 /// The table `ChannelCatalogChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1053`
+/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1054`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115346,7 +115571,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogChangeRef<'a> {
 /// The table `ChannelResponseCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1054`
+/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1055`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115852,7 +116077,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogSnapshotRef<'a> {
 /// The table `ChannelResponseCatalogChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1059`
+/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1060`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116350,7 +116575,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogChangesRef<'a> {
 /// The table `ChannelResponseCatalogReset` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1064`
+/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1065`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116576,7 +116801,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogResetRef<'a> {
 /// The table `ChannelRosterEntry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1065`
+/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1066`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117103,7 +117328,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRosterEntryRef<'a> {
 /// The table `ChannelResponseUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1070`
+/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1071`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117509,7 +117734,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseUserRosterRef<'a> {
 /// The union `ChannelResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1074`
+/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1075`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -118382,7 +118607,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelResponseRef<'a> {
 /// The table `ChannelPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1094`
+/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1095`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118677,7 +118902,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPayloadRef<'a> {
 /// The table `RoleAttribution` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1095`
+/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1096`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119077,7 +119302,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleAttributionRef<'a> {
 /// The table `RoleThread` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1096`
+/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1097`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119490,7 +119715,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleThreadRef<'a> {
 /// The table `RoleGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1097`
+/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1098`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120648,7 +120873,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleGrantRef<'a> {
 /// The table `RoleApproval` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1107`
+/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1108`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -121999,7 +122224,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleApprovalRef<'a> {
 /// The table `RoleResponseActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1118`
+/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1119`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122225,7 +122450,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseActivityRef<'a> {
 /// The table `RoleResponseSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1119`
+/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1120`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122719,7 +122944,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseSnapshotRef<'a> {
 /// The table `RoleResponseUpdated` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1124`
+/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1125`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -123043,7 +123268,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseUpdatedRef<'a> {
 /// The union `RoleResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1125`
+/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1126`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -123271,7 +123496,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleResponseRef<'a> {
 /// The table `RolePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1126`
+/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1127`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -123566,7 +123791,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RolePayloadRef<'a> {
 /// The union `Payload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1127`
+/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1128`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -123880,7 +124105,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PayloadRef<'a> {
 /// The table `Request` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1128`
+/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1129`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -124269,7 +124494,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestRef<'a> {
 /// The table `OptionalPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1129`
+/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1130`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -124564,7 +124789,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPayloadRef<'a> {
 /// The table `OptionalFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1130`
+/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1131`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -124859,7 +125084,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalFailureRef<'a> {
 /// The table `Response` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1131`
+/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1132`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -125655,7 +125880,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ResponseRef<'a> {
 /// The table `ChannelMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1133`
+/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1134`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126162,7 +126387,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionSpanRef<'a> {
 /// The table `ChannelResolvedMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1138`
+/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1139`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

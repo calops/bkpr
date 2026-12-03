@@ -1048,6 +1048,7 @@ fn write_message(
         valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
     }
     value.validate_mention_spans(text)?;
+    validate_coordinator_addressee(value)?;
     let id = write_text(b, value.id.as_ref(), budget)?;
     let author = write_participant(b, &value.author, budget, depth + 1)?;
     let mentions = write_ids(b, &value.mentions, budget)?;
@@ -1073,6 +1074,11 @@ fn write_message(
         role.is_none() || value.author.kind == ParticipantKind::Agent,
         "user posts cannot carry role attribution"
     );
+    let coordinator_addressee = value
+        .coordinator_addressee
+        .as_ref()
+        .map(|holder| write_participant(b, holder, budget, depth + 1))
+        .transpose()?;
     Ok(g::ChannelMessageSummary::create(
         b,
         id,
@@ -1086,6 +1092,7 @@ fn write_message(
         mention_spans,
         source,
         role,
+        coordinator_addressee,
     ))
 }
 
@@ -1127,13 +1134,30 @@ fn read_message(
             .unwrap_or_default(),
         source: read_source(v.source()?, budget, depth + 1)?,
         role: read_attribution(v.role()?, budget, depth + 1)?,
+        coordinator_addressee: v
+            .coordinator_addressee()?
+            .map(|holder| read_participant(holder, budget, depth + 1))
+            .transpose()?,
     };
     ensure!(
         message.role.is_none() || message.author.kind == ParticipantKind::Agent,
         "user posts cannot carry role attribution"
     );
     message.validate_mention_spans(text)?;
+    validate_coordinator_addressee(&message)?;
     Ok(message)
+}
+
+fn validate_coordinator_addressee(message: &MessageSummary) -> Result<()> {
+    ensure!(
+        message.coordinator_addressee.as_ref().is_none_or(|holder| {
+            holder.kind == ParticipantKind::Agent
+                && holder.id != message.author.id
+                && message.mentions.contains(&holder.id)
+        }),
+        "coordinator addressee must be an addressed agent other than the author"
+    );
+    Ok(())
 }
 
 fn write_renderable_message(

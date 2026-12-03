@@ -2629,13 +2629,21 @@ fn paint_history(
                     if n != 0 {
                         label.push_str(", ");
                     }
-                    let name = entries
-                        .iter()
-                        .find(|entry| entry.message.message.author.id == *id)
-                        .map_or(id.as_ref(), |entry| {
-                            entry.message.message.author.display_name.as_str()
-                        });
-                    label.push_str(&safe_text(name));
+                    if let Some(coordinator) =
+                        meta.coordinator_addressee.as_ref().filter(|p| p.id == *id)
+                    {
+                        label.push_str("@coordinator (");
+                        label.push_str(&safe_text(&coordinator.display_name));
+                        label.push(')');
+                    } else {
+                        let name = entries
+                            .iter()
+                            .find(|entry| entry.message.message.author.id == *id)
+                            .map_or(id.as_ref(), |entry| {
+                                entry.message.message.author.display_name.as_str()
+                            });
+                        label.push_str(&safe_text(name));
+                    }
                     if text_width(&label) > usize::from(width) {
                         break;
                     }
@@ -2953,6 +2961,7 @@ mod tests {
                     intent: PostIntent::Note,
                     mentions: Vec::new(),
                     mention_spans: Vec::new(),
+                    coordinator_addressee: None,
                     reply_to: None,
                     attachments: attachments.iter().map(|file| file.id.clone()).collect(),
                     source: None,
@@ -3601,6 +3610,7 @@ mod tests {
                         intent: PostIntent::Note,
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
+                        coordinator_addressee: None,
                         reply_to: None,
                         attachments: ids.into(),
                         source: None,
@@ -3974,26 +3984,30 @@ mod tests {
     #[test]
     fn historical_coordinator_addressee_paints_with_or_without_a_body_mention() {
         let mut chat = Chat::default();
-        open_channel(&mut chat, 3);
-        let coordinator = agent("Historical coordinator").participant;
-        let user = Participant {
-            id: ParticipantId("user".into()),
-            kind: ParticipantKind::User,
-            display_name: "User".into(),
+        open_channel(&mut chat, 2);
+        let coordinator = Participant {
+            id: ParticipantId("opaque-holder-id".into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Historical coordinator".into(),
         };
         let mention_text = "@coordinator";
-        let entry = |sequence, author, text: &str, mentions, mention_spans| {
+        let entry = |sequence, text: &str, mention_spans| {
             Entry::new(
                 CopyAction::Save,
                 ChannelMessage {
                     message: MessageSummary {
                         id: MessageId(format!("message-{sequence}")),
                         sequence,
-                        author,
+                        author: Participant {
+                            id: ParticipantId("user".into()),
+                            kind: ParticipantKind::User,
+                            display_name: "User".into(),
+                        },
                         posted_at_ms: 0,
                         intent: PostIntent::Note,
-                        mentions,
+                        mentions: vec![coordinator.id.clone()],
                         mention_spans,
+                        coordinator_addressee: Some(coordinator.clone()),
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,
@@ -4015,28 +4029,26 @@ mod tests {
         active.members.ready = true;
         active.history.loaded = true;
         active.history.entries = [
-            entry(1, coordinator.clone(), "Earlier note", vec![], vec![]),
+            entry(1, "Implicit target", vec![]),
             entry(
                 2,
-                user.clone(),
-                "Implicit target",
-                vec![coordinator.id.clone()],
-                vec![],
-            ),
-            entry(
-                3,
-                user,
                 "@coordinator Explicit target",
-                vec![coordinator.id.clone()],
                 vec![ChannelResolvedMentionSpan {
                     start: 0,
                     end: mention_text.len() as u32,
-                    participant: coordinator,
+                    participant: coordinator.clone(),
                 }],
             ),
         ]
         .into();
-        paint_thread(&mut chat, size(), &Theme::default());
+        paint_thread(
+            &mut chat,
+            Size {
+                cols: 140,
+                ..size()
+            },
+            &Theme::default(),
+        );
         let history = chat.paint.history;
         let (_, gutter) = history_columns(history.width);
         let left = usize::from(history.x + gutter);
@@ -4055,7 +4067,7 @@ mod tests {
             .collect();
         let mut addressed = rows
             .windows(2)
-            .filter(|pair| pair[0].contains("@ Addressed: Historical coordinator"))
+            .filter(|pair| pair[0].contains("@ Addressed: @coordinator (Historical coordinator)"))
             .map(|pair| pair[1].trim());
         assert_eq!(addressed.next(), Some("Implicit target"));
         assert_eq!(addressed.next(), Some("@coordinator Explicit target"));
@@ -4359,6 +4371,7 @@ mod tests {
                         intent: PostIntent::Note,
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
+                        coordinator_addressee: None,
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,

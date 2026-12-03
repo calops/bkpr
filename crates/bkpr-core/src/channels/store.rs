@@ -1458,17 +1458,17 @@ impl Store {
         } else {
             None
         };
-        let recipients = if let Some((entry, _)) = &implicit {
+        let (recipients, automatic_addressee) = if let Some((entry, _)) = &implicit {
             if can_mention(&entry.actor) {
                 post.mentions.push(entry.actor.id.clone());
                 addressed_agent = true;
-                std::slice::from_ref(entry)
+                (std::slice::from_ref(entry), Some(&entry.actor))
             } else {
                 // A live tenure outside explicit membership is not vacant.
-                &[]
+                (&[][..], None)
             }
         } else {
-            recipients
+            (recipients, None)
         };
         let mut wakes = Vec::new();
         if may_wake {
@@ -1526,19 +1526,30 @@ impl Store {
         // All tenure changes use this store slot; the binding guard also pins
         // selected live launch/binding until the post and its wakes commit.
         // A rebind may change the holder's participant ID without ending the tenure.
-        if let Some(expected) = coordinator_grant_id {
-            ensure!(
-                self.role_grant(&channel.workspace_id).is_some_and(|grant| {
-                    grant.role == WorkspaceRole::Coordinator
-                        && grant.id == *expected
-                        && bindings
-                            .into_iter()
-                            .flatten()
-                            .any(|binding| binding.launch_id == grant.holder.launch_id)
-                }),
-                "selected @coordinator grant changed or ended; select @coordinator again; nothing was posted"
-            );
+        let coordinator_addressee = if let Some(expected) = coordinator_grant_id {
+            const STALE_COORDINATOR: &str =
+                "selected @coordinator grant changed or ended; select @coordinator again; nothing was posted";
+            let grant = self
+                .role_grant(&channel.workspace_id)
+                .filter(|grant| grant.role == WorkspaceRole::Coordinator && grant.id == *expected)
+                .context(STALE_COORDINATOR)?;
+            let binding = bindings
+                .into_iter()
+                .flatten()
+                .find(|binding| binding.launch_id == grant.holder.launch_id)
+                .context(STALE_COORDINATOR)?;
+            Some(
+                user_mention(
+                    &authority,
+                    &binding.participant_id,
+                    std::slice::from_ref(binding),
+                )
+                .context(STALE_COORDINATOR)?,
+            )
+        } else {
+            automatic_addressee
         }
+        .cloned();
         let grant = if channel.role_thread || authority.actor.kind == ParticipantKind::Agent {
             channel
                 .delegation_workspace(&authority, routes.workspace)
@@ -1600,6 +1611,7 @@ impl Store {
             intent: post.intent,
             mentions: post.mentions,
             mention_spans,
+            coordinator_addressee,
             reply_to: post.reply_to,
             attachments: post.attachments,
             source: post.source,

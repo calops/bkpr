@@ -972,6 +972,7 @@ table ChannelMessageSummary {
   mention_spans:[ChannelResolvedMentionSpan];
   source:ChannelSource;
   role:RoleAttribution;
+  coordinator_addressee:ChannelParticipant;
 }
 table ChannelChange { sequence:ulong; kind:ChannelChangeKind; }
 table AttachmentFile {

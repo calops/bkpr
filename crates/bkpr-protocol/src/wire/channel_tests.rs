@@ -63,6 +63,7 @@ fn message() -> MessageSummary {
         mention_spans: Vec::new(),
         source: None,
         role: None,
+        coordinator_addressee: None,
     }
 }
 
@@ -1536,6 +1537,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         None::<Offset<[Offset<g::ChannelResolvedMentionSpan>]>>,
         None::<Offset<g::ChannelSource>>,
         None::<Offset<g::RoleAttribution>>,
+        None::<Offset<g::ChannelParticipant>>,
     );
     let descriptor = native_descriptor(&mut b, &row.attachments[0]);
     let attachments = b.create_vector([descriptor]);
@@ -1653,6 +1655,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         None::<Offset<[Offset<g::ChannelResolvedMentionSpan>]>>,
         Some(source),
         None::<Offset<g::RoleAttribution>>,
+        None::<Offset<g::ChannelParticipant>>,
     );
     let text = b.create_string(&message.text);
     let attachments = b.create_vector([] as [Offset<g::AttachmentDescriptor>; 0]);
@@ -1842,9 +1845,54 @@ fn empty_mention_spans_preserve_legacy_json_and_retry_bytes() {
 
     let legacy = serde_json::to_value(message()).unwrap();
     assert!(legacy.get("mention_spans").is_none());
+    assert!(legacy.get("coordinator_addressee").is_none());
     assert_eq!(
         serde_json::from_value::<MessageSummary>(legacy).unwrap(),
         message()
+    );
+}
+
+#[test]
+fn coordinator_addressee_round_trips_as_bounded_display_metadata() {
+    let mut message = renderable_message();
+    let before = message.content_bytes();
+    let holder = Participant {
+        id: message.message.mentions[0].clone(),
+        kind: ParticipantKind::Agent,
+        display_name: "Stéphanie".into(),
+    };
+    let snapshot_bytes = holder.id.as_ref().len() + holder.display_name.len();
+    message.message.coordinator_addressee = Some(holder);
+    assert_eq!(message.content_bytes() - before, snapshot_bytes);
+
+    let json = serde_json::to_value(&message.message).unwrap();
+    assert_eq!(
+        json["coordinator_addressee"],
+        json!({"id":"stable-agent","kind":"agent","display_name":"Stéphanie"})
+    );
+    assert_eq!(
+        serde_json::from_value::<MessageSummary>(json).unwrap(),
+        message.message
+    );
+
+    let mut codec = Codec::new();
+    let response = reply(ChannelResponse::Message {
+        message: message.clone(),
+    });
+    let encoded = codec.encode_response(&response).unwrap();
+    let decoded = decode_response(encoded).unwrap();
+    assert!(
+        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if actual == message)
+    );
+
+    message.message.mentions.clear();
+    let invalid = reply(ChannelResponse::Message { message });
+    assert!(
+        codec
+            .encode_response(&invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("coordinator addressee must be an addressed agent")
     );
 }
 
@@ -1958,6 +2006,7 @@ fn native_summary_checks_spans_against_body_only_when_present() {
             Some(spans),
             None::<Offset<g::ChannelSource>>,
             None::<Offset<g::RoleAttribution>>,
+            None::<Offset<g::ChannelParticipant>>,
         );
         let response = if let Some(text) = text {
             let text = b.create_string(text);

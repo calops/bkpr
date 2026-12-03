@@ -667,6 +667,10 @@ pub struct MessageSummary {
     /// Server-stamped historical authorship, independent of current delegation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<crate::roles::RoleAttribution>,
+    /// Display snapshot of the Coordinator addressed at commit, implicitly or by role alias.
+    /// The agent's ID must also appear in `mentions`; this field grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_addressee: Option<Participant>,
 }
 
 impl MessageSummary {
@@ -727,6 +731,9 @@ impl ChannelMessage {
                 .role
                 .as_ref()
                 .map_or(0, |role| role.grant_id.0.len())
+            + message.coordinator_addressee.as_ref().map_or(0, |holder| {
+                holder.id.as_ref().len() + holder.display_name.len()
+            })
             + self.current_delegation.as_ref().map_or(0, |id| id.0.len())
             + message
                 .attachments

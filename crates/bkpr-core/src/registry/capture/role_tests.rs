@@ -330,6 +330,7 @@ fn coordinator_alias_fences_tenure_without_changing_named_mentions_or_retries() 
         }
     };
     let addressed = |request, expected: &ChannelMentionBinding| {
+        let alias = matches!(&request, ChannelRequest::PostUserWithCoordinator { .. });
         let response = channel_request(request).unwrap();
         let ChannelResponse::Posted {
             message,
@@ -342,6 +343,13 @@ fn coordinator_alias_fences_tenure_without_changing_named_mentions_or_retries() 
         assert_eq!(
             message.mentions,
             std::slice::from_ref(&expected.participant_id)
+        );
+        assert_eq!(
+            message
+                .coordinator_addressee
+                .as_ref()
+                .map(|actor| &actor.id),
+            alias.then_some(&expected.participant_id)
         );
         response
     };
@@ -480,6 +488,13 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
         message
     };
 
+    send(
+        &registry,
+        Operation::PaneRename {
+            pane_id: first.grant.pane_id.clone(),
+            title: "Initial coordinator".into(),
+        },
+    );
     user(&registry, &client, set(&workspace, Some(&first))).unwrap();
     settle_role(&first, &first_receiver, "granted");
     let body = "Original note with literal @coordinator";
@@ -497,8 +512,25 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     let admitted = posted(receipt.clone());
     assert_eq!(admitted.mentions, [user_id, binding(&first).participant_id]);
     assert!(admitted.mention_spans.is_empty());
+    let addressee = admitted.coordinator_addressee.as_ref().unwrap();
+    assert_eq!(addressee.id, binding(&first).participant_id);
+    assert_eq!(addressee.display_name, "Initial coordinator");
     claim_addressed(&first, &first_receiver, &admitted.id);
     assert!(subscribe(&registry, &second, &second_receiver).is_null());
+    send(
+        &registry,
+        Operation::PaneRename {
+            pane_id: first.grant.pane_id.clone(),
+            title: "Renamed coordinator".into(),
+        },
+    );
+    let named_holder = posted(request(mention_as_user(
+        desk,
+        "Ordinary name for the current holder",
+        binding(&first),
+    )));
+    assert!(named_holder.coordinator_addressee.is_none());
+    claim_addressed(&first, &first_receiver, &named_holder.id);
 
     let explicit = posted(request(mention_as_user(
         desk,
@@ -507,6 +539,7 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     )));
     assert_eq!(explicit.mentions, [binding(&second).participant_id]);
     assert_eq!(explicit.mention_spans.len(), 1);
+    assert!(explicit.coordinator_addressee.is_none());
     claim_addressed(&second, &second_receiver, &explicit.id);
     assert!(subscribe(&registry, &first, &first_receiver).is_null());
 
@@ -526,7 +559,7 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     assert_eq!(current.mentions, [binding(&rebound).participant_id]);
     claim_addressed(&rebound, &rebound_receiver, &current.id);
     assert_eq!(request(original), receipt);
-    let ChannelResponse::Message { message } = request(ChannelRequest::Read {
+    let ChannelResponse::Message { mut message } = request(ChannelRequest::Read {
         channel_id: desk.clone(),
         message_id: admitted.id.clone(),
         supports_file_attachments: true,
@@ -535,6 +568,17 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     };
     assert_eq!(message.text, body);
     assert_eq!(message.message, admitted);
+    let content_bytes = message.content_bytes();
+    let addressee = message.message.coordinator_addressee.take().unwrap();
+    assert_eq!(
+        content_bytes - message.content_bytes(),
+        addressee.id.as_ref().len() + addressee.display_name.len()
+    );
+    let compact = agent_channel(&registry, &first, history(desk)).unwrap();
+    assert_eq!(
+        compact["messages"][0]["coordinator_addressee"]["display_name"],
+        "Initial coordinator"
+    );
     let ChannelResponse::History { messages, .. } = request(history(desk)) else {
         panic!("expected channel history");
     };
@@ -543,7 +587,7 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
             .into_iter()
             .map(|message| message.message)
             .collect::<Vec<_>>(),
-        [admitted, explicit, replacement, current]
+        [admitted, named_holder, explicit, replacement, current]
     );
 }
 
@@ -576,14 +620,16 @@ fn coordinator_first_broadcasts_on_vacancy_but_not_around_explicit_membership() 
     };
     assert!(matches!(
         request(post(&restricted.id, "No holder in workspace", PostIntent::Note)),
-        ChannelResponse::Posted { message, wake_count: 1, .. } if message.mentions.is_empty()
+        ChannelResponse::Posted { message, wake_count: 1, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
     ));
     user(&registry, &client, set(&workspace, Some(&first))).unwrap();
     let excluded = post(&restricted.id, "Holder outside channel", PostIntent::Note);
     let receipt = request(excluded.clone());
     assert!(matches!(
         &receipt,
-        ChannelResponse::Posted { message, wake_count: 0, .. } if message.mentions.is_empty()
+        ChannelResponse::Posted { message, wake_count: 0, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
     ));
     assert!(channel(&registry, Some(&first), history(&restricted.id)).is_err());
     assert!(matches!(

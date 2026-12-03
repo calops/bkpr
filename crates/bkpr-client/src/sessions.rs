@@ -3149,6 +3149,7 @@ mod tests {
                                 reply_to: None,
                                 attachments: Vec::new(),
                                 mention_spans: Vec::new(),
+                                coordinator_addressee: None,
                                 source: None,
                                 role: None,
                             },

@@ -1532,7 +1532,8 @@ as the agent's nickname. Identical pasted text or code does not inherit that col
 The mention picker shows wake scope when space permits. A new `#desk` uses
 **Coordinator first** for user posts: select agents to address them directly,
 or send without selecting anyone to address the current coordinator. The
-thread shows who was addressed. With no coordinator, the post broadcasts.
+**Addressed** line shows `@coordinator` and the holder's name at send time,
+even if they haven't spoken in the thread. With no coordinator, the post broadcasts.
 In `#team`, unaddressed posts still wake all eligible agents except the author.
 Use **+ New channel** below the channel list or press Ctrl-n to open the create
 dialog. Use **Settings** or Alt-e to edit wake policy, attention or membership.
