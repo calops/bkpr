@@ -16,8 +16,8 @@ pub struct Policy {
     pub dismiss_on_escape: bool,
     /// Allows an outside press to request dismissal of a modal layer.
     pub dismiss_on_outside: bool,
-    /// Paint above ordinary modal layers without changing keyboard ownership.
-    pub above_modal: bool,
+    /// Paint a nonmodal companion beneath ordinary overlays.
+    pub companion: bool,
 }
 impl Policy {
     /// Pointer-targetable layer without keyboard ownership or dismissal.
@@ -26,7 +26,7 @@ impl Policy {
         pointer: true,
         dismiss_on_escape: false,
         dismiss_on_outside: false,
-        above_modal: false,
+        companion: false,
     };
     /// Modal layer dismissible by Escape or an outside press.
     pub const MODAL: Self = Self {
@@ -34,19 +34,19 @@ impl Policy {
         pointer: true,
         dismiss_on_escape: true,
         dismiss_on_outside: true,
-        above_modal: false,
+        companion: false,
     };
-    /// Passive companion drawn above modals while keeping their keyboard ownership.
+    /// Passive companion covered by both passive and modal overlays.
     pub const COMPANION: Self = Self {
-        above_modal: true,
+        companion: true,
         ..Self::PASSIVE
     };
 
     fn rank(self) -> u8 {
-        if self.above_modal {
+        if self.modal {
             2
         } else {
-            u8::from(self.modal)
+            u8::from(!self.companion)
         }
     }
 }
@@ -354,25 +354,23 @@ mod tests {
     }
 
     #[test]
-    fn foreground_companion_remains_visible_without_claiming_modal_keys() {
+    fn overlapping_overlays_cover_companions_regardless_of_insertion_order() {
         let mut stack = OverlayStack::default();
-        stack.present("guide", placement(), Policy::COMPANION, None);
+        stack.present("details", placement(), Policy::PASSIVE, None);
         stack.present("form", placement(), Policy::MODAL, Some("pane"));
-        assert_eq!(stack.layers().last().unwrap().id, "guide");
+        stack.present("guide", placement(), Policy::COMPANION, None);
+        assert_eq!(stack.layers().last().unwrap().id, "form");
         assert_eq!(stack.keyboard_owner(), Some("form"));
         assert_eq!(stack.escape_target(), Some("form"));
         assert_eq!(
             stack.route_pointer(3, 3, PointerPhase::Wheel, MouseButton::WheelDown),
             PointerRoute::Target {
-                id: "guide",
+                id: "form",
                 content: true
             }
         );
-        stack.present("guide", placement(), Policy::PASSIVE, None);
-        assert_eq!(stack.layers().last().unwrap().id, "form");
-        stack.present("guide", placement(), Policy::COMPANION, None);
-        assert_eq!(stack.layers().last().unwrap().id, "guide");
         assert_eq!(stack.remove("form"), Some("pane"));
+        assert_eq!(stack.layers().last().unwrap().id, "details");
         assert_eq!(stack.keyboard_owner(), None);
     }
     #[test]

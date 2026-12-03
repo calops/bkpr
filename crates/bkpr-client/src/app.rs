@@ -7019,17 +7019,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 image_surface.frame.images.clear();
                 image_surface.frame.placements.clear();
             }
-            let guide_rect = app.guide_geometry(size).filter(|guide| {
-                !role_open
-                    || placement.is_none_or(|(modal, _)| {
-                        guide.x + guide.width <= modal.x
-                            || modal.x + modal.width <= guide.x
-                            || guide.y + guide.height <= modal.y
-                            || modal.y + modal.height <= guide.y
-                    })
-            });
             let mut guide_draw_rect = None;
-            if let Some(rect) = guide_rect {
+            if let Some(rect) = app.guide_geometry(size) {
                 let accent = app.guide_accent();
                 crate::appearance::update_guide_theme(&mut guide_theme, ui_colors, accent);
                 graphics.retain_decoration_sources(&mut guide_effects);
@@ -7140,11 +7131,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.overlays.present(
                     "ui:guide",
                     OverlayPlacement::framed(rect, size),
-                    if app.sidebar_menu.is_some() || app.chat.editor_open() {
-                        OverlayPolicy::PASSIVE
-                    } else {
-                        OverlayPolicy::COMPANION
-                    },
+                    OverlayPolicy::COMPANION,
                     None,
                 );
             } else {
