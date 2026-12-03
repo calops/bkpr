@@ -654,24 +654,25 @@ def capture_inside(args) -> None:
                     return content if predicate(content) else None
                 return changes.until(observe, label, timeout)
 
-        def click_cell(column, row):
+        def point_at_cell(column, row, *, click=False):
             identifier = json.loads(rc("ls"))[0]["platform_window_id"]
             geometry = owned.command([tools["xdotool"], "getwindowgeometry", "--shell", identifier]).stdout.decode()
             dimensions = dict(line.split("=", 1) for line in geometry.splitlines() if "=" in line)
             x = int(column * int(dimensions["WIDTH"]) / COLUMNS)
             y = int(row * int(dimensions["HEIGHT"]) / ROWS)
-            # Move into the pane so the sidebar hover card cannot cover the target content.
-            owned.command([tools["xdotool"], "mousemove", "--window", identifier, x, y, "click", "1",
-                           "mousemove", "--window", identifier, int(dimensions["WIDTH"]) - 20,
-                           int(dimensions["HEIGHT"]) - 40])
+            command = [tools["xdotool"], "mousemove", "--window", identifier, x, y]
+            if click:
+                command.extend(["click", "1", "mousemove", "--window", identifier,
+                                int(dimensions["WIDTH"]) - 20, int(dimensions["HEIGHT"]) - 40])
+            owned.command(command)
+
+        def matching_rows(text, title):
+            return [row for row, line in enumerate(text.splitlines()) if title in line[:38]]
 
         def select_pane(title, predicate):
-            def matching_rows(text):
-                return [row for row, line in enumerate(text.splitlines()) if title in line[:38]]
-
-            content = text_ready(lambda text: len(matching_rows(text)) == 1, f"Native sidebar pane {title}")
-            row, = matching_rows(content)
-            click_cell(19.5, row + 0.5)
+            content = text_ready(lambda text: len(matching_rows(text, title)) == 1, f"Native sidebar pane {title}")
+            row, = matching_rows(content, title)
+            point_at_cell(19.5, row + 0.5, click=True)
             return text_ready(predicate, f"Actual native {title} pane content")
 
         def retain_surface(basename, content):
@@ -913,13 +914,15 @@ The Unicode review handoff is assigned to Claude and Pi.""")
             while changes.wait(0.4):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Native terminal did not settle after completed conversation")
-        content = rc("get-text", "--extent", "screen")
+        row, = matching_rows(rc("get-text", "--extent", "screen"), "Codex · patch review")
+        point_at_cell(19.5, row + 0.5)
+        content = text_ready(lambda text: "Launch ID:" in text and "Worktree changes" in text,
+                             "Visible Codex sidebar hover card on final frame")
         (evidence / "screen.txt").write_text(content)
         listing = json.loads(rc("ls"))[0]
         grid = listing["tabs"][0]["windows"][0]
         if (grid["columns"], grid["lines"]) != (COLUMNS, ROWS):
             raise RuntimeError(f"Unexpected native terminal grid: {grid['columns']}x{grid['lines']}")
-        owned.command([tools["xdotool"], "mousemove", "--window", listing["platform_window_id"], "2350", "1450"])
         raw = evidence / "raw.png"
         owned.command([tools["import"], "-window", listing["platform_window_id"], raw])
         manifest["physicalization"] = physicalize(raw, evidence / "showcase.png")
