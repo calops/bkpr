@@ -1,3 +1,4 @@
+use crate::appearance::Region;
 use crate::metadata::ProjectSpan;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
@@ -6346,7 +6347,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let observed_ansi = previewing_inferred
                 .then(|| crate::themes::observed_ansi(&app.colors))
                 .flatten();
-            crate::appearance::update_region_theme(&mut popover_theme, ui_colors, None);
+            crate::appearance::update_region_theme(&mut popover_theme, ui_colors, Region::Panel);
             // One presentation lock; input and Coordinator callbacks run only after release.
             let mut tree = shared_tree.lock().unwrap();
             let sidebar = screen_geometry(size, tree.preferred_columns).0;
@@ -6509,7 +6510,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     u32::from(row) + 1,
                 );
             }
-            crate::appearance::update_region_theme(&mut notice_theme, ui_colors, Some(1));
+            crate::appearance::update_region_theme(&mut notice_theme, ui_colors, Region::Error);
             let has_session_notice = if rects.is_empty()
                 && let Some(text) = tree
                     .session(active_owner)
@@ -6579,6 +6580,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             } else {
                 placement.and_then(|(outer, _)| app.picker_sections(outer.size(size)))
             };
+            let picker_body = if app.finder.is_some() {
+                Region::Finder
+            } else {
+                Region::Panel
+            };
             let mut form_region = None;
             let mut modal_graphical = false;
             let mut channel_choice_rect = None;
@@ -6598,7 +6604,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         absolute(card),
                         absolute(body),
                         1 + index as u32 * 1024,
-                        (index == 0).then_some(6),
+                        picker_body.card(index),
                     );
                 }
                 modal_graphical = ready;
@@ -6613,21 +6619,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 && outer.width >= 40
                 && outer.height >= 8
             {
-                let accent = match &form.kind {
-                    _ if form.error.is_some() => Some(1),
+                let region = match &form.kind {
+                    _ if form.error.is_some() => Region::Error,
                     FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane => {
-                        Some(3)
+                        Region::Rename
                     }
-                    FormKind::CreateWorkspace | FormKind::CreateWindow => Some(4),
+                    FormKind::CreateWorkspace | FormKind::CreateWindow => Region::Create,
                     FormKind::TerminatePane
                     | FormKind::CloseWorkspace
                     | FormKind::CloseWindow
-                    | FormKind::StopSession(_) => Some(1),
-                    _ => None,
+                    | FormKind::StopSession(_) => Region::Error,
+                    _ => Region::Panel,
                 };
-                form_region = Some(accent);
+                form_region = Some(region);
                 modal_graphical =
-                    graphics.decorate_region(&mut window_effects, outer, inner, 1, accent);
+                    graphics.decorate_region(&mut window_effects, outer, inner, 1, region);
                 if !modal_graphical {
                     window_effects.images.clear();
                     window_effects.placements.clear();
@@ -6679,10 +6685,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             &[inner],
                         );
                 }
-                let form_palette = if let Some(accent) =
-                    form_region.filter(|_| region_graphical || !modal_graphical)
+                let form_palette = if let Some(region) = form_region
+                    .filter(|_| region_graphical || !modal_graphical)
+                    .or_else(|| compact_finder.map(|_| Region::Finder))
                 {
-                    crate::appearance::update_region_theme(&mut form_theme, ui_colors, accent);
+                    crate::appearance::update_region_theme(&mut form_theme, ui_colors, region);
                     &form_theme
                 } else {
                     &theme
@@ -6690,7 +6697,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 if !modal_graphical {
                     let backdrop = theme.background(Role::Panel, false);
                     let card_backgrounds = picker_cards.as_ref().map(|layout| {
-                        crate::appearance::picker_backgrounds(ui_colors, layout, true)
+                        crate::appearance::picker_backgrounds(ui_colors, picker_body, layout, true)
                     });
                     let fills = card_backgrounds.map_or_else(
                         || [form_palette.background(Role::Panel, false); 3],
@@ -6795,10 +6802,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     );
                 } else if let Some(finder) = &mut app.finder {
                     finder.paint(&mut popup_surface, local);
-                    finder.apply_theme(&mut popup_surface, &theme, ui_colors, &project_palette);
+                    finder.apply_theme(
+                        &mut popup_surface,
+                        form_palette,
+                        ui_colors,
+                        &project_palette,
+                    );
                     finder.paint_buttons(
                         &mut popup_surface.frame,
-                        &theme,
+                        form_palette,
                         pointer,
                         graphics.button_painter(true),
                     );
@@ -6833,13 +6845,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let mut sidebar_menu_graphical = false;
             if let Some(placement) = menu_placement {
-                crate::appearance::update_region_theme(&mut menu_theme, ui_colors, None);
+                crate::appearance::update_region_theme(&mut menu_theme, ui_colors, Region::Panel);
                 sidebar_menu_graphical = graphics.decorate_region(
                     &mut sidebar_menu_effects,
                     placement.outer,
                     placement.content,
                     1,
-                    None,
+                    Region::Panel,
                 );
                 let rim = if sidebar_menu_graphical {
                     window::PopupRim::Outline

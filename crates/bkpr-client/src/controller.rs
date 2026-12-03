@@ -5006,7 +5006,11 @@ mod tests {
         let mut theme = Theme::default();
         let mut raised = Theme::default();
         crate::appearance::update_theme(&mut theme, &host);
-        crate::appearance::update_region_theme(&mut raised, &host, None);
+        crate::appearance::update_region_theme(
+            &mut raised,
+            &host,
+            crate::appearance::Region::Panel,
+        );
         let raised_bg = raised.background(Role::Panel, false);
         assert_ne!(raised_bg, theme.background(Role::Base, false));
         for (visible, keyboard) in [(true, false), (true, true), (false, false)] {

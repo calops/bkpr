@@ -5,6 +5,7 @@
 //! MIT license notice applies. Projection, identity, and retained painting here
 //! use only current supplied protocol facts, including forge, CI and tickets.
 
+use crate::appearance::Region;
 use bkpr_protocol::{
     Cursor, CursorShape, KeyAction, KeyEvent, PaneSnapshot, PaneStatus, RegistrySnapshot, Size,
 };
@@ -1173,7 +1174,7 @@ impl Finder {
                 let input = self.layout(surface.frame.size).input;
                 let tint = BackgroundSpan {
                     rect: input,
-                    background: crate::appearance::region_background(host, Some(6)).map_or(
+                    background: Region::Search.background(host).map_or(
                         bkpr_protocol::ColorSource::Default,
                         bkpr_protocol::ColorSource::Rgb,
                     ),
@@ -1190,7 +1191,7 @@ impl Finder {
                     },
                 ]
             },
-            |layout| crate::appearance::picker_backgrounds(host, &layout, false),
+            |layout| crate::appearance::picker_backgrounds(host, Region::Finder, &layout, false),
         );
         self.foregrounds.clear();
         let muted = theme.ink(Role::Muted, false);
