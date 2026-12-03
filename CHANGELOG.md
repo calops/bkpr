@@ -3,6 +3,7 @@
 ### Features
 
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
+* **tui:** plain borders are softer. Popups with a distinct background use the fill instead of a second outline ([#147](https://github.com/calops/bkpr/issues/147)).
 
 ### Bug Fixes
 

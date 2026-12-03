@@ -1907,7 +1907,7 @@ pub(crate) fn theme_tree_chrome(
                             ..span.rect
                         },
                         role: if span.role == Role::Border && focused {
-                            Role::Accent
+                            Role::FocusedBorder
                         } else {
                             span.role
                         },

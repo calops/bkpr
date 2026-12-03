@@ -692,7 +692,8 @@ can inspect but never resume.
 
 Recovery, pane Finder and theme selection share floating search/results cards,
 with a separate details card where needed and a tinted query area. Plain
-rendering keeps the same layout with rounded Unicode borders. Shortcuts stay in
+rendering keeps the same layout. A card with a distinct fill needs no outline;
+otherwise it keeps its rounded Unicode border. Shortcuts stay in
 the bottom-left key hint popup, above the active overlay, and follow its current
 focus and available actions rather than repeating inside the dialog.
 
@@ -1340,8 +1341,8 @@ slots stay muted. Branches and tree guides remain neutral; selected tree context
 and semantic status/count colors retain their own styling.
 
 `Ctrl-b g` switches decorative chrome between fancy and rounded text rendering.
-Plain pane borders have rounded corners and join at split intersections. The
-focused pane keeps its own outline without junctions. Plain hints stay inside
+Plain pane borders use a subdued ink and join at split intersections. The
+focused pane keeps its accent and rounded outline without junctions. Plain hints stay inside
 the sidebar, and pane titles are shown in the sidebar rather than on the frame.
 Fancy panes reserve one extra column on each side of terminal content where
 there's room. Switching to plain chrome gives those columns back to the pane.

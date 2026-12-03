@@ -1,6 +1,9 @@
 //! Anchored action menus with shared paint and hit geometry.
 use crate::{
-    Rect, Role, RoleSpan, SurfaceContent, Theme, UiSurface, overlay::Placement, text_width, window,
+    Rect, Role, RoleSpan, SurfaceContent, Theme, UiSurface,
+    overlay::Placement,
+    text_width,
+    window::{self, PopupRim},
 };
 use bkpr_protocol::{Frame, Size};
 
@@ -21,7 +24,7 @@ pub struct ContextMenu<T> {
     items: Vec<Item<T>>,
     selected: usize,
     pressed: Option<usize>,
-    surface: Option<UiSurface>,
+    surface: Option<(PopupRim, UiSurface)>,
 }
 
 impl<T> ContextMenu<T> {
@@ -106,9 +109,9 @@ impl<T> ContextMenu<T> {
             .filter(|&row| row < self.items.len())
     }
 
-    /// Paint rounded fallback borders, full-width selection and a hidden cursor
-    /// anchored to the selected row. Pass the outer size of the placement.
-    pub fn paint(&mut self, size: Size, theme: &Theme) {
+    /// Paint the rim and full-width selection, with a hidden cursor anchored
+    /// to the selected row. Pass the outer size of the placement.
+    pub fn paint(&mut self, size: Size, theme: &Theme, rim: PopupRim) {
         let body = window::content(size);
         let row = |index: usize| Rect {
             y: body.y + index as u16,
@@ -118,10 +121,13 @@ impl<T> ContextMenu<T> {
         let needs_layout = self
             .surface
             .as_ref()
-            .is_none_or(|surface| surface.frame.size != size);
-        let surface = self.surface.get_or_insert_with(|| UiSurface::new(size));
+            .is_none_or(|(painted_rim, surface)| *painted_rim != rim || surface.frame.size != size);
+        let (painted_rim, surface) = self
+            .surface
+            .get_or_insert_with(|| (rim, UiSurface::new(size)));
         if needs_layout {
-            let mut lines = window::border_rows(size, "", window::Border::Rounded);
+            *painted_rim = rim;
+            let mut lines = rim.rows(size, "");
             lines.extend(
                 self.items
                     .iter()
@@ -163,12 +169,12 @@ impl<T> ContextMenu<T> {
 
     /// The last painted frame, or `None` until the menu is first painted.
     pub fn frame(&self) -> Option<&Frame> {
-        self.surface.as_ref().map(|surface| &surface.frame)
+        self.surface.as_ref().map(|(_, surface)| &surface.frame)
     }
 }
 
 /// Cell projection for a painted menu. Ready graphical chrome replaces the
-/// outer rim; otherwise the rounded Unicode border stays visible.
+/// outer rim; otherwise the full painted rectangle stays visible.
 pub fn content(size: Size, decorated: bool) -> SurfaceContent {
     if decorated {
         SurfaceContent::CellsClipped(window::content(size))
@@ -180,6 +186,45 @@ pub fn content(size: Size, decorated: bool) -> SurfaceContent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rim_changes_preserve_labels_and_action_coordinates() {
+        let screen = Size {
+            cols: 40,
+            rows: 16,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut menu = ContextMenu::new(
+            (4, 5),
+            0,
+            vec![Item {
+                action: "close",
+                label: "Close",
+                icon: "",
+            }],
+        );
+        let placement = menu.placement(screen).unwrap();
+        let size = placement.outer.size(screen);
+        let body = placement.content;
+        let theme = Theme::default();
+        for (rim, corner) in [
+            (PopupRim::Outline, "╭"),
+            (PopupRim::Fill, " "),
+            (PopupRim::Outline, "╭"),
+        ] {
+            menu.paint(size, &theme, rim);
+            let frame = menu.frame().unwrap();
+            assert_eq!(frame.rows[0].cells[0].text, corner);
+            let label: String = frame.rows[1].cells[1..6]
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect();
+            assert_eq!(label, "Close");
+            menu.press(body, body.x, body.y);
+            assert_eq!(menu.release(body, body.x, body.y), Some(&"close"));
+        }
+    }
 
     #[test]
     fn releasing_on_another_row_does_not_activate_either_action() {

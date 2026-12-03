@@ -337,19 +337,10 @@ impl Finder {
         FinderLayout::new(size, self.compact)
     }
 
-    /// Connect compact content separators to the parent's rounded outer frame.
-    pub(crate) fn decorate_fallback(&self, frame: &mut bkpr_protocol::Frame) {
-        let content = bkpr_tui_framework::window::content(frame.size);
-        let layout = self.layout(Size {
-            cols: content.width,
-            rows: content.height,
-            ..frame.size
-        });
-        bkpr_tui_framework::window::connect_separators(
-            frame,
-            content,
-            [layout.search_rule, layout.body_rule].into_iter().flatten(),
-        );
+    /// Compact separators in the same local coordinates as the painted body.
+    pub(crate) fn compact_rules(&self, size: Size) -> [Option<Rect>; 2] {
+        let layout = self.layout(size);
+        [layout.search_rule, layout.body_rule]
     }
 
     pub fn target(&self, result: &FinderResult) -> Option<&FinderTarget> {

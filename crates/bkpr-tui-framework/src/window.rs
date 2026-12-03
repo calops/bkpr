@@ -1,7 +1,8 @@
 //! Terminal-default, cell-based decorations for existing local scene frames.
 //! No terminal output or graphics capabilities are assumed here.
 use crate::{Rect, Role, RoleSpan, text};
-use bkpr_protocol::{Frame, Size, Style};
+use bkpr_protocol::{ColorSource, Frame, Size, Style};
+use palette::{FromColor, Oklab, Srgb};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Local text rectangle, content, and selection flag for surface painting.
@@ -23,6 +24,47 @@ impl Border {
             Self::Plain => ('┌', '┐', '└', '┘'),
             Self::Rounded => ('╭', '╮', '╰', '╯'),
         }
+    }
+}
+
+/// Plain popup framing. Both treatments reserve the same rim cells for padding and titles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopupRim {
+    /// Delimit the popup with a rounded Unicode outline.
+    #[default]
+    Outline,
+    /// Let the popup's background delimit the surface.
+    Fill,
+}
+
+impl PopupRim {
+    /// Use the fill only when both colors are known and perceptibly different.
+    pub fn between(fill: ColorSource, backdrop: ColorSource) -> Self {
+        let (ColorSource::Rgb(fill), ColorSource::Rgb(backdrop)) = (fill, backdrop) else {
+            return Self::Outline;
+        };
+        if fill == backdrop {
+            return Self::Outline;
+        }
+        let lab = |rgb| Oklab::from_color(Srgb::from(rgb).into_format::<f32>());
+        let (a, b) = (lab(fill), lab(backdrop));
+        if (a.l - b.l).powi(2) + (a.a - b.a).powi(2) + (a.b - b.b).powi(2) >= 0.04_f32.powi(2) {
+            Self::Fill
+        } else {
+            Self::Outline
+        }
+    }
+
+    /// Paint only the rim and its optional title, without moving the content area.
+    pub fn rows(self, size: Size, title: &str) -> Vec<TextLine> {
+        let mut rows = Vec::new();
+        if size.cols >= 3 && size.rows >= 3 {
+            if self == Self::Outline {
+                return border_rows(size, title, Border::Rounded);
+            }
+            append_title(&mut rows, size, title);
+        }
+        rows
     }
 }
 
@@ -356,11 +398,23 @@ pub fn border_rows(size: Size, title: &str, border: Border) -> Vec<TextLine> {
         add(0, y, 1, "│".into());
         add(size.cols - 1, y, 1, "│".into());
     }
-    let title = fit(title, size.cols - 2);
-    if !title.is_empty() {
-        add(1, 0, size.cols - 2, title);
-    }
+    append_title(&mut rows, size, title);
     rows
+}
+
+fn append_title(rows: &mut Vec<TextLine>, size: Size, title: &str) {
+    if !title.is_empty() {
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            width: size.cols - 2,
+            height: 1,
+        };
+        let title = fit(title, rect.width);
+        if !title.is_empty() {
+            rows.push((rect, title, false));
+        }
+    }
 }
 
 /// Append rounded borders for tiled windows whose perimeters share cells.
@@ -449,27 +503,40 @@ pub fn decorate(frame: &mut Frame, title: &str, border: Border) -> Rect {
     content(frame.size)
 }
 
-/// Extend content-local separator rules through a surrounding single-cell frame.
-/// Horizontal and vertical intersections use connected Unicode junctions.
-pub fn connect_separators(frame: &mut Frame, content: Rect, rules: impl IntoIterator<Item = Rect>) {
-    if content.x == 0 || content.y == 0 {
-        return;
-    }
-    let left = content.x - 1;
-    let right = content.x + content.width;
-    let bottom = content.y + content.height;
-    for rule in rules {
-        if rule.height == 1 && rule.width > 1 {
-            let y = content.y + rule.y;
-            text(frame, left, y, "├", false);
-            text(frame, right, y, "┤", false);
-        } else if rule.width == 1 && rule.height > 0 {
-            let x = content.x + rule.x;
-            let top = content.y + rule.y;
-            text(frame, x, top.saturating_sub(1), "┬", false);
-            text(frame, x, bottom, "┴", false);
-        }
-    }
+/// Yield junction glyphs to layer over a surrounding single-cell outline.
+/// `rules` are content-local; tiny windows without a rim yield no rows.
+pub fn separator_rows(
+    content: Rect,
+    rules: impl IntoIterator<Item = Rect>,
+) -> impl Iterator<Item = TextLine> {
+    rules
+        .into_iter()
+        .filter(move |_| content.x != 0 && content.y != 0)
+        .flat_map(move |rule| {
+            let junctions = if rule.height == 1 && rule.width > 1 {
+                let y = content.y + rule.y;
+                Some([(content.x - 1, y, "├"), (content.x + content.width, y, "┤")])
+            } else if rule.width == 1 && rule.height > 0 {
+                let x = content.x + rule.x;
+                let top = content.y + rule.y;
+                Some([(x, top - 1, "┬"), (x, content.y + content.height, "┴")])
+            } else {
+                None
+            };
+            junctions.into_iter().flatten()
+        })
+        .map(|(x, y, glyph)| {
+            (
+                Rect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                },
+                glyph.to_owned(),
+                false,
+            )
+        })
 }
 
 /// Paint connected, single-cell edge strips into an existing root-sized frame.
@@ -568,6 +635,21 @@ fn edge_glyph(connections: u8, fallback: char) -> char {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn popup_keeps_a_visible_edge_when_the_fill_cannot_separate_it() {
+        let fill = ColorSource::Rgb([32; 3]);
+        let size = size(12, 4);
+        for backdrop in [ColorSource::Default, ColorSource::Rgb([33; 3])] {
+            let rows = PopupRim::between(fill, backdrop).rows(size, "Menu");
+            assert!(rows.iter().any(|(_, text, _)| text.starts_with('╭')));
+        }
+        let rows = PopupRim::between(fill, ColorSource::Rgb([72; 3])).rows(size, "Menu");
+        let [(title, text, _)] = rows.as_slice() else {
+            panic!("the title should be the only glyphs on the rim");
+        };
+        assert_eq!((title.x, title.y, text.as_str()), (1, 0, "Menu"));
+    }
+
     #[test]
     fn tiled_borders_join_in_all_directions_without_overwriting_focus() {
         let size = Size {
@@ -715,8 +797,8 @@ mod tests {
             cell_width: 9,
             cell_height: 18,
         };
-        let mut frame = crate::UiSurface::new(size).frame;
-        let content = decorate(&mut frame, "", Border::Rounded);
+        let mut surface = crate::UiSurface::new(size);
+        let content = content(size);
         let horizontal = Rect {
             x: 0,
             y: 2,
@@ -729,24 +811,31 @@ mod tests {
             width: 1,
             height: content.height - 3,
         };
-        crate::text(
-            &mut frame,
-            content.x,
-            content.y + horizontal.y,
-            &"─".repeat(usize::from(horizontal.width)),
+        let mut rows = PopupRim::Outline.rows(size, "");
+        rows.push((
+            Rect {
+                x: content.x,
+                y: content.y + horizontal.y,
+                ..horizontal
+            },
+            "─".repeat(usize::from(horizontal.width)),
             false,
-        );
-        for y in vertical.y..vertical.y + vertical.height {
-            crate::text(
-                &mut frame,
-                content.x + vertical.x,
-                content.y + y,
-                "│",
+        ));
+        rows.extend((vertical.y..vertical.y + vertical.height).map(|y| {
+            (
+                Rect {
+                    x: content.x + vertical.x,
+                    y: content.y + y,
+                    height: 1,
+                    ..vertical
+                },
+                "│".to_owned(),
                 false,
-            );
-        }
-        connect_separators(&mut frame, content, [horizontal, vertical]);
-        let glyph = |x: usize, y: usize| frame.rows[y].cells[x].text.as_str();
+            )
+        }));
+        rows.extend(separator_rows(content, [horizontal, vertical]));
+        surface.paint(size, rows, None);
+        let glyph = |x: usize, y: usize| surface.frame.rows[y].cells[x].text.as_str();
         assert_eq!(glyph(0, 0), "╭");
         assert_eq!(glyph(21, 0), "╮");
         assert_eq!(glyph(0, 9), "╰");
@@ -756,6 +845,10 @@ mod tests {
         assert_eq!(glyph(9, 3), "┬");
         assert_eq!(glyph(9, 9), "┴");
         assert!((1..21).all(|x| glyph(x, 3) == if x == 9 { "┬" } else { "─" }));
+
+        surface.paint(size, PopupRim::Outline.rows(size, ""), None);
+        assert_eq!(surface.frame.rows[3].cells[0].text, "│");
+        assert_eq!(surface.frame.rows[9].cells[9].text, "─");
     }
 
     use super::*;

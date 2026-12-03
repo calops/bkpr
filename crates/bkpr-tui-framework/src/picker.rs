@@ -114,12 +114,13 @@ impl PickerLayout {
         &self.cards[..self.count]
     }
 
-    /// Rounded Unicode border rows for these exact outer rectangles.
-    pub fn border_rows(&self) -> Vec<window::TextLine> {
+    /// Rim rows in Search, Results, Details order, with invariant card geometry.
+    pub fn rim_rows(&self, rims: [window::PopupRim; 3]) -> Vec<window::TextLine> {
         self.cards()
             .iter()
-            .flat_map(|(outer, _)| {
-                window::border_rows(
+            .zip(rims)
+            .flat_map(|((outer, _), rim)| {
+                rim.rows(
                     Size {
                         cols: outer.width,
                         rows: outer.height,
@@ -127,7 +128,6 @@ impl PickerLayout {
                         cell_height: 0,
                     },
                     "",
-                    window::Border::Rounded,
                 )
                 .into_iter()
                 .map(|(mut rect, text, selected)| {
@@ -139,11 +139,13 @@ impl PickerLayout {
             .collect()
     }
 
-    /// Border-only semantic roles, leaving content styling to the caller.
-    pub fn border_spans(&self) -> Vec<RoleSpan> {
+    /// Border roles for outlined cards, leaving fill-only cards unstyled.
+    pub fn rim_spans(&self, rims: [window::PopupRim; 3]) -> Vec<RoleSpan> {
         self.cards()
             .iter()
-            .flat_map(|(outer, _)| {
+            .zip(rims)
+            .filter(|&(_, rim)| rim == window::PopupRim::Outline)
+            .flat_map(|((outer, _), _)| {
                 window::theme_spans(Size {
                     cols: outer.width,
                     rows: outer.height,
@@ -163,7 +165,7 @@ impl PickerLayout {
 
     /// Paint rounded borders without disturbing content, resources or the caret.
     pub fn decorate(&self, frame: &mut Frame) {
-        for (rect, label, selected) in self.border_rows() {
+        for (rect, label, selected) in self.rim_rows([window::PopupRim::Outline; 3]) {
             crate::text(frame, rect.x, rect.y, &label, selected);
         }
     }
@@ -228,7 +230,7 @@ mod tests {
                     assert!(content.x > outer.x && content.y > outer.y);
                     assert!(content.x + content.width < outer.x + outer.width);
                     assert!(content.y + content.height < outer.y + outer.height);
-                    let rows = layout.border_rows();
+                    let rows = layout.rim_rows([window::PopupRim::Outline; 3]);
                     assert!(rows.iter().any(|(rect, text, _)| rect.x == outer.x
                         && rect.y == outer.y
                         && text.starts_with('╭')
@@ -266,6 +268,38 @@ mod tests {
                 true
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn fill_only_cards_omit_both_rim_glyphs_and_roles() {
+        let layout = PickerLayout::new(
+            Size {
+                cols: 84,
+                rows: 14,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            true,
+        )
+        .unwrap();
+        let rims = [
+            window::PopupRim::Fill,
+            window::PopupRim::Outline,
+            window::PopupRim::Fill,
+        ];
+        let results = layout.cards()[1].0;
+        let rows = layout.rim_rows(rims);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|(rect, _, _)| results.contains(rect.x, rect.y))
+        );
+        assert!(
+            layout
+                .rim_spans(rims)
+                .iter()
+                .all(|span| results.contains(span.rect.x, span.rect.y))
         );
     }
 }

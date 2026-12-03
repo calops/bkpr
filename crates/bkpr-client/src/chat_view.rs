@@ -313,7 +313,7 @@ pub(super) struct Paint {
     picker_menu: Option<DropdownLayout>,
     picker_popup: UiSurface,
     picker_face: Option<(ButtonState, bool)>,
-    picker_feedback: Option<(bool, Option<usize>)>,
+    picker_feedback: Option<(window::PopupRim, Option<usize>)>,
     hovered_channel: Option<ChannelId>,
     row_highlights: [Option<Rect>; 2],
     inlays: Vec<(Rect, Rect, Option<u8>)>,
@@ -1107,7 +1107,7 @@ impl Chat {
             popup.frame.images.clear();
             popup.frame.placements.clear();
             let body = layout.bounds();
-            let rim = outer != body
+            let graphical = outer != body
                 && graphics.decorate_window_in_clipped(
                     &mut popup.frame,
                     Rect {
@@ -1123,6 +1123,22 @@ impl Chat {
                         ..body
                     }],
                 );
+            let rim = if graphical {
+                window::PopupRim::Fill
+            } else {
+                let [neutral, composer, _] = paint.key.expect("painted chat").backgrounds;
+                let backdrop = paint
+                    .inlays
+                    .iter()
+                    .find(|&&(_, card, _)| {
+                        card.contains(outer.x, outer.y)
+                            && card.contains(outer.x + outer.width - 1, outer.y + outer.height - 1)
+                    })
+                    .map_or(ColorSource::Default, |&(_, _, accent)| {
+                        if accent.is_some() { composer } else { neutral }
+                    });
+                window::PopupRim::between(theme.background(Role::Panel, false), backdrop)
+            };
             if paint.picker_feedback != Some((rim, hover)) {
                 if let Some(choices) = picker
                     .choices(active, &self.candidates)
@@ -3789,6 +3805,45 @@ mod tests {
             Effect::Submit(_, super::super::Job::Role(bkpr_protocol::roles::RoleRequest::Set { target, .. }))
                 if target == chosen.binding
         ));
+    }
+
+    #[test]
+    fn plain_coordinator_picker_uses_card_contrast_without_moving_choice_hits() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.set_roles_enabled(true);
+        chat.select(Chat::vacant_id());
+        let mut frontend = AttachmentPaint::new(Size {
+            cols: 40,
+            rows: 12,
+            ..size()
+        });
+        frontend.graphics.set_enabled(false);
+        frontend.paint(&mut chat);
+        chat.key(&key("Enter"), false);
+        frontend.paint(&mut chat);
+        let job = roster_job(&mut chat, None, None);
+        finish_roster(&mut chat, &job, vec![agent("candidate")], None);
+        frontend.paint(&mut chat);
+
+        let option = |chat: &Chat| {
+            chat.paint
+                .hits
+                .iter()
+                .find_map(|&(rect, hit)| (hit == Hit::PickerOption(0)).then_some(rect))
+                .unwrap()
+        };
+        let hit = option(&chat);
+        let (outer, frame) = chat.picker_surface().unwrap();
+        assert_eq!(frame.rows[0].cells[0].text, " ");
+        assert!(frame.placements.is_empty());
+
+        frontend.theme = Theme::default();
+        frontend.paint(&mut chat);
+        let (outline, frame) = chat.picker_surface().unwrap();
+        assert_eq!(frame.rows[0].cells[0].text, "╭");
+        assert_eq!(outline, outer);
+        assert_eq!(option(&chat), hit);
     }
 
     #[test]

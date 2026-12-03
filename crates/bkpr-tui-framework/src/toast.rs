@@ -64,7 +64,7 @@ pub struct ToastCard {
     deadline: Instant,
     rows: Vec<String>,
     spans: [RoleSpan; 6],
-    painted: Option<(Size, bool)>,
+    painted: Option<(Size, window::PopupRim)>,
     painted_buttons: Option<[State; 2]>,
 }
 
@@ -315,11 +315,13 @@ impl ToastStack {
     /// graphical material policy and reports whether decoration is ready for
     /// this card. Paint all cells for plain cards; for graphical cards submit
     /// only local `body` cells alongside the caller's shared decoration frame.
+    /// `plain_rim` describes the card when graphical decoration is unavailable.
     pub fn paint(
         &mut self,
         screen: Size,
         layout: ToastLayout,
         theme: &Theme,
+        plain_rim: window::PopupRim,
         mut graphical: impl FnMut(usize, Rect, Rect) -> bool,
     ) {
         if self.layout != Some((screen, layout)) {
@@ -334,12 +336,13 @@ impl ToastStack {
             // Tiny surfaces have no framing cells to replace with graphics.
             card.graphical =
                 size.cols >= 3 && size.rows >= 3 && graphical(card.slot, card.outer, card.body);
-            if card.painted != Some((size, card.graphical)) {
-                let mut lines = if card.graphical {
-                    Vec::new()
-                } else {
-                    window::border_rows(size, "", window::Border::Rounded)
-                };
+            let rim = if card.graphical {
+                window::PopupRim::Fill
+            } else {
+                plain_rim
+            };
+            if card.painted != Some((size, rim)) {
+                let mut lines = rim.rows(size, "");
                 let body = window::content(size);
                 let text_width = text_width(body.width, card.dismiss.width);
                 for (row, text) in card.rows.iter().enumerate() {
@@ -366,10 +369,15 @@ impl ToastStack {
                     },
                     role: card.message_role,
                 };
-                card.painted = Some((size, card.graphical));
+                card.painted = Some((size, rim));
                 card.painted_buttons = None;
             }
-            let theme_changed = card.surface.apply_theme(theme, Role::Panel, &card.spans);
+            let spans = if rim == window::PopupRim::Outline {
+                &card.spans[..]
+            } else {
+                &card.spans[5..]
+            };
+            let theme_changed = card.surface.apply_theme(theme, Role::Panel, spans);
             let states = button_states(card, self.pointer, self.capture);
             if !theme_changed && card.painted_buttons == Some(states) {
                 continue;
@@ -677,7 +685,13 @@ mod tests {
     }
 
     fn paint(stack: &mut ToastStack) {
-        stack.paint(screen(80, 24), layout(), &Theme::default(), |_, _, _| false);
+        stack.paint(
+            screen(80, 24),
+            layout(),
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
     }
 
     #[test]
@@ -990,7 +1004,13 @@ mod tests {
                     Duration::from_secs(5),
                 );
                 let size = screen(cols, rows);
-                stack.paint(size, layout(), &Theme::default(), |_, _, _| true);
+                stack.paint(
+                    size,
+                    layout(),
+                    &Theme::default(),
+                    window::PopupRim::Outline,
+                    |_, _, _| true,
+                );
                 if cols == 0 || rows == 0 {
                     assert_eq!(stack.cards().count(), 0);
                     continue;
@@ -1016,11 +1036,32 @@ mod tests {
         let mut stack = ToastStack::default();
         stack.push("notice", now, Duration::from_secs(5));
         let theme = Theme::default();
-        stack.paint(screen(80, 24), layout(), &theme, |_, _, _| true);
+        let size = screen(80, 24);
+        stack.paint(
+            size,
+            layout(),
+            &theme,
+            window::PopupRim::Outline,
+            |_, _, _| true,
+        );
         let card = stack.cards().next().unwrap();
         assert!(card.graphical);
         assert_eq!(card.surface.frame.rows[0].cells[0].text, " ");
-        stack.paint(screen(80, 24), layout(), &theme, |_, _, _| false);
+        let geometry = (card.outer, card.body, card.dismiss);
+        stack.paint(size, layout(), &theme, window::PopupRim::Fill, |_, _, _| {
+            false
+        });
+        let card = stack.cards().next().unwrap();
+        assert!(!card.graphical);
+        assert_eq!(card.surface.frame.rows[0].cells[0].text, " ");
+        assert_eq!((card.outer, card.body, card.dismiss), geometry);
+        stack.paint(
+            size,
+            layout(),
+            &theme,
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
         let card = stack.cards().next().unwrap();
         assert!(!card.graphical);
         assert_eq!(card.surface.frame.rows[0].cells[0].text, "╭");
@@ -1048,6 +1089,7 @@ mod action_tests {
                 max_lines: 3,
             },
             &Theme::default(),
+            window::PopupRim::Outline,
             |_, _, _| false,
         );
     }

@@ -173,10 +173,11 @@ pub(crate) fn joined_surface(
         },
     })
 }
-const ROLES: [Role; 15] = [
+const ROLES: [Role; Role::COUNT] = [
     Role::Base,
     Role::Panel,
     Role::Border,
+    Role::FocusedBorder,
     Role::Muted,
     Role::Title,
     Role::Selected,
@@ -205,9 +206,9 @@ pub(crate) fn hover_background(theme: &Theme, surface: ColorSource) -> ColorSour
 
 struct Recipe<'a> {
     evidence: &'a ColorProbe,
-    styles: [Style; 15],
-    selected: [Style; 15],
-    panels: [Style; 15],
+    styles: [Style; Role::COUNT],
+    selected: [Style; Role::COUNT],
+    panels: [Style; Role::COUNT],
 }
 impl Recipe<'_> {
     fn defaults(&self) -> ([u8; 3], [u8; 3]) {
@@ -232,6 +233,7 @@ impl Recipe<'_> {
         self.styles[Role::Selected as usize].inverse = true;
         self.styles[Role::Hover as usize].underline = 1;
         for (role, index) in [
+            (Role::FocusedBorder, 4),
             (Role::Accent, 4),
             (Role::Success, 2),
             (Role::Warning, 3),
@@ -265,7 +267,7 @@ impl Recipe<'_> {
             }
             self.styles[Role::Panel as usize].background = bg;
             self.styles[Role::Panel as usize].background_source = ColorSource::Rgb(bg);
-            for (role, percent) in [(Role::Muted, 65), (Role::Border, 65), (Role::Title, 88)] {
+            for (role, percent) in [(Role::Muted, 65), (Role::Border, 30), (Role::Title, 88)] {
                 let color = blend(fg, surface, percent);
                 let style = &mut self.styles[role as usize];
                 style.foreground = color;
@@ -297,6 +299,11 @@ impl Recipe<'_> {
                     style.foreground_source = ColorSource::Rgb(color);
                 }
             }
+            let accent = self.evidence.palette.get(&4).copied().unwrap_or(fg);
+            let ink = blend(blend(accent, fg, 70), surface, 58);
+            let focused = &mut self.styles[Role::FocusedBorder as usize];
+            focused.foreground = ink;
+            focused.foreground_source = ColorSource::Rgb(ink);
         }
         self.selected = self.styles.clone();
         for role in ROLES {
