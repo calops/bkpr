@@ -9,6 +9,7 @@ import uuid
 OLDEST = "Archived maple note"
 NEXT = "Earlier birch note"
 LATEST = "Recent cedar note"
+READING_ANCHOR = "Midstream alder note"
 
 
 def channel_console(bkpr, ssh, root, port, user, session, env):
@@ -72,7 +73,8 @@ def seed_history(commands, workspace):
         return channel
 
     channel = desk(commands("chat-select", [listing])[0])
-    bodies = [OLDEST, NEXT, *(f"Fixture note {i}" for i in range(3, 65)), LATEST]
+    bodies = [OLDEST, NEXT, *(f"Fixture note {i}" for i in range(3, 6)), READING_ANCHOR,
+              *(f"Fixture note {i}" for i in range(7, 65)), LATEST]
     requests = [post_request(channel["id"], f"fixture-{i}", text) for i, text in enumerate(bodies, 1)]
     *posted, baseline = commands("chat-seed", [*requests, listing])
     if [r["message"]["sequence"] for r in posted] != list(range(1, len(bodies) + 1)):

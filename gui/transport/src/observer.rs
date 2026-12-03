@@ -1,6 +1,6 @@
 use super::{
-    Config, HostPin, MAX_ACK, NativeClient, NativeStream, PreparedNative, SessionFence,
-    UserIdentity, control_payload, exchange, prepare, validate_identity,
+    AuthorityChanged, Config, HostPin, MAX_ACK, NativeClient, NativeStream, PreparedNative,
+    SessionFence, UserIdentity, control_payload, exchange, prepare, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
@@ -170,7 +170,8 @@ async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
         event.event == "client_detached",
         "unexpected native watch lifetime event"
     );
-    bail!("native watch detached: {}", event.reason)
+    Err(anyhow::anyhow!("native watch detached: {}", event.reason)
+        .context(AuthorityChanged("native attachment was revoked")))
 }
 
 async fn observe(

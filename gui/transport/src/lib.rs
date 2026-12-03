@@ -21,7 +21,7 @@ use std::{
     future::Future,
     net::{Shutdown, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::Poll,
     time::Duration,
 };
@@ -86,12 +86,58 @@ impl HostPin {
 }
 
 /// Explicit SSH user credentials, used only after verification of the pinned host.
-pub enum UserIdentity {
-    /// Path to an unencrypted Ed25519 OpenSSH private key.
+pub struct UserIdentity {
+    key: UserKey,
+    expected: OnceLock<keys::PublicKey>,
+}
+
+enum UserKey {
     Ed25519File(PathBuf),
-    /// Non-exportable P-256 identity; no private key bytes enter the transport.
     SecureSigner(Arc<dyn SecureSigner>),
 }
+
+impl UserIdentity {
+    /// Use an unencrypted Ed25519 OpenSSH private key. The first public key
+    /// loaded after host verification is bound for the lifetime of this identity.
+    pub fn ed25519_file(path: PathBuf) -> Self {
+        Self {
+            key: UserKey::Ed25519File(path),
+            expected: OnceLock::new(),
+        }
+    }
+
+    /// Use a non-exportable P-256 signer. Bind its first verified public key.
+    pub fn secure_signer(signer: Arc<dyn SecureSigner>) -> Self {
+        Self {
+            key: UserKey::SecureSigner(signer),
+            expected: OnceLock::new(),
+        }
+    }
+
+    fn check(&self, key: &keys::PublicKey) -> Result<()> {
+        let expected = self.expected.get_or_init(|| key.clone());
+        ensure!(
+            expected.key_data() == key.key_data(),
+            AuthorityChanged("SSH user key changed")
+        );
+        Ok(())
+    }
+}
+
+/// The previously selected transport identity or native scope is no longer authorized.
+#[derive(Debug)]
+pub struct AuthorityChanged(
+    /// Short diagnostic describing which authority check failed.
+    pub &'static str,
+);
+
+impl std::fmt::Display for AuthorityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AuthorityChanged {}
 
 /// Synchronous access to one non-exportable P-256 identity.
 ///
@@ -208,12 +254,12 @@ impl SessionFence<'_> {
     fn check(&self, session: &SessionInfo) -> Result<()> {
         ensure!(
             session.session_id == self.session_id && session.daemon_id == self.daemon_id,
-            "selected session identity changed"
+            AuthorityChanged("selected session identity changed")
         );
         ensure!(
             self.session_instance_id
                 .is_none_or(|instance| session.session_instance_id == instance),
-            "selected session instance changed"
+            AuthorityChanged("selected session instance changed")
         );
         Ok(())
     }
@@ -438,14 +484,15 @@ async fn authenticate(
     username: &str,
     identity: &UserIdentity,
 ) -> Result<()> {
-    let authenticated = match identity {
-        UserIdentity::Ed25519File(path) => {
-            let private_key =
-                keys::load_secret_key(path, None).context("reading explicit SSH private key")?;
+    let authenticated = match &identity.key {
+        UserKey::Ed25519File(path) => {
+            let private_key = keys::load_secret_key(path, None)
+                .context(AuthorityChanged("reading explicit SSH private key"))?;
             ensure!(
                 private_key.algorithm() == keys::Algorithm::Ed25519,
-                "SSH private key must be Ed25519"
+                AuthorityChanged("SSH private key must be Ed25519")
             );
+            identity.check(private_key.public_key())?;
             ssh.authenticate_publickey(
                 username,
                 keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None),
@@ -453,17 +500,18 @@ async fn authenticate(
             .await
             .context("authenticating with the explicit SSH private key")?
         }
-        UserIdentity::SecureSigner(secure) => {
+        UserKey::SecureSigner(secure) => {
             let provider = Arc::clone(secure);
             let key = tokio::task::spawn_blocking(move || {
                 let spki = provider
                     .public_key_spki_der()
-                    .context("loading secure SSH identity")?;
+                    .context(AuthorityChanged("loading secure SSH identity"))?;
                 p256_verifying_key(&spki)
             })
             .await
             .context("loading SSH user public key on the blocking worker")??;
             let public_key = p256_ssh_key(&key);
+            identity.check(&public_key)?;
             let mut signer = P256SshSigner { secure, key };
             // Russh's hash argument selects RSA variants; nistp256 fixes SHA-256.
             ssh.authenticate_publickey_with(username, public_key, None, &mut signer)
@@ -473,7 +521,7 @@ async fn authenticate(
     };
     ensure!(
         authenticated.success(),
-        "SSH public-key authentication rejected"
+        AuthorityChanged("SSH public-key authentication rejected")
     );
     Ok(())
 }
@@ -545,7 +593,7 @@ impl client::Handler for PinnedHost {
     async fn check_server_key(&mut self, received: &keys::PublicKeyOrCertificate) -> Result<bool> {
         ensure!(
             matches!(received, keys::PublicKeyOrCertificate::PublicKey { key, .. } if key.key_data().ed25519() == Some(&self.pin.0)),
-            "SSH host key pin mismatch"
+            AuthorityChanged("SSH host key pin mismatch")
         );
         Ok(true)
     }
@@ -680,13 +728,22 @@ async fn with_registration<T>(
         .context("reading Bkpr Welcome")?
     {
         Control::Welcome(welcome) => welcome,
-        Control::Failure(failure) => bail!("remote helper rejected session: {}", failure.message),
+        Control::Failure(failure) => {
+            let error = anyhow::anyhow!("remote helper rejected session: {}", failure.message);
+            return Err(if fence.is_some() {
+                error.context(AuthorityChanged("selected session is unavailable"))
+            } else {
+                error
+            });
+        }
         _ => bail!("remote helper did not return Welcome"),
     };
     let Control::Hello(hello) = hello else {
         unreachable!()
     };
-    welcome.validate_for(&hello)?;
+    welcome.validate_for(&hello).context(AuthorityChanged(
+        "remote helper did not confirm the requested session",
+    ))?;
     let session = &welcome.session;
     if let Some(fence) = fence {
         fence.check(session)?;
@@ -713,7 +770,7 @@ async fn with_registration<T>(
         .context("decoding native registration")?;
         ensure!(
             registered.session == *session,
-            "native session changed during registration"
+            AuthorityChanged("native session changed during registration")
         );
         let authority = registered.client;
         ensure!(
@@ -888,11 +945,22 @@ async fn native_request(
     let mut payload = vec![0; length];
     stream.read_exact(&mut payload).await?;
     let response = wire::decode_response_owned(payload)?;
-    ensure!(
-        response.ok,
-        "native request failed: {:?}",
-        response.error.as_deref().unwrap_or("no diagnostic")
-    );
+    if !response.ok {
+        let error = anyhow::anyhow!(
+            "native request failed: {:?}",
+            response.error.as_deref().unwrap_or("no diagnostic")
+        );
+        return Err(
+            if matches!(
+                response.failure,
+                Some(bkpr_protocol::RequestFailure::Busy { .. })
+            ) {
+                error
+            } else {
+                error.context(AuthorityChanged("native request was rejected"))
+            },
+        );
+    }
     ensure!(
         response.error.is_none() && response.failure.is_none(),
         "contradictory native success receipt"
@@ -1149,6 +1217,29 @@ mod tests {
         assert_eq!(verified, 0);
     }
 
+    #[test]
+    fn replacing_an_ssh_key_cannot_change_the_identity_of_a_connected_visit() {
+        let key = ed25519_test_key(3);
+        let replacement = ed25519_test_key(4);
+        let identity = UserIdentity::ed25519_file(PathBuf::from("fixture-key"));
+        identity.check(key.public_key()).unwrap();
+        let failure = identity.check(replacement.public_key()).unwrap_err();
+        assert!(failure.is::<AuthorityChanged>());
+        identity.check(key.public_key()).unwrap();
+
+        let fresh = UserIdentity::ed25519_file(PathBuf::from("fixture-key"));
+        fresh.check(replacement.public_key()).unwrap();
+    }
+
+    fn ed25519_test_key(seed: u8) -> keys::PrivateKey {
+        use keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+        keys::PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+            "",
+        )
+        .unwrap()
+    }
+
     enum SignatureKind {
         Valid,
         Malformed,
@@ -1201,19 +1292,11 @@ mod tests {
         kind: SignatureKind,
         matching_pin: bool,
     ) -> (anyhow::Error, Arc<TestSigner>, usize) {
-        let host_key = |seed| {
-            use keys::ssh_key::private::{Ed25519Keypair, KeypairData};
-            keys::PrivateKey::new(
-                KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
-                "",
-            )
-            .unwrap()
-        };
-        let key = host_key(3);
+        let key = ed25519_test_key(3);
         let pin = if matching_pin {
             key.public_key().clone()
         } else {
-            host_key(4).public_key().clone()
+            ed25519_test_key(4).public_key().clone()
         };
         let server_config = Arc::new(server::Config {
             keys: vec![key],
@@ -1252,7 +1335,7 @@ mod tests {
             deadline,
             exchange(
                 &config,
-                &UserIdentity::SecureSigner(signer.clone()),
+                &UserIdentity::secure_signer(signer.clone()),
                 PreparedNative {
                     exec: prepare_exec(
                         &config,

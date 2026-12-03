@@ -1,6 +1,7 @@
 import { ActionSurface, BackButton, Caps, GlassSurface } from "controls.slint";
 import { SamplePost } from "workspaces.slint";
 import { Theme } from "theme.slint";
+import { Spinner } from "std-widgets.slint";
 
 export struct ChannelChoice { id: string, label: string }
 export struct ChatRow { author: string, body: string, attachments: string }
@@ -92,7 +93,10 @@ export component WorkspaceChat inherits Rectangle {
     in property <bool> has-newer;
     in property <bool> busy;
     in property <bool> live;
+    in property <bool> cached;
+    in property <bool> can-retry;
     out property <bool> follow-latest: true;
+    out property <length> anchor: root.anchor-pending ? root.restore-offset : max(0px, -thread.content-y);
     in property <string> error-message;
     in property <string> channels-action-label;
     callback back();
@@ -101,12 +105,21 @@ export component WorkspaceChat inherits Rectangle {
     callback post(string);
     callback older();
     callback newer();
-    callback refresh();
+    callback retry();
     callback channels-action();
     public function focus-back() { back-button.focus-action(); }
     public function go-back() {
         if (root.channels-open) { root.channels-open = false; }
         else { root.back(); }
+    }
+    public function restore-anchor(offset: length, following: bool) {
+        root.scroll-channel = root.channel-id;
+        root.applied-history-revision = root.history-revision;
+        root.applied-insertion = root.insertion-height;
+        root.follow-latest = following;
+        root.restore-offset = offset;
+        root.anchor-pending = !following;
+        if (following) { root.show-latest(); }
     }
 
     private property <string> channel-name: root.channel >= 0 && root.channel < root.channels.length
@@ -114,33 +127,102 @@ export component WorkspaceChat inherits Rectangle {
     private property <int> tab-count: min(3, root.channels.length);
     private property <bool> channel-menu: root.channels.length > 3 || root.channels-action-label != "";
     private property <bool> at-bottom: thread.content-y <= thread.bottom + 1px;
+    private property <bool> can-page: root.active && root.read-only && !root.channels-open
+        && !root.busy && root.error-message == "";
+    private property <bool> can-load-older: root.can-page && root.has-older;
+    private property <bool> near-top: thread.content-y >= -64px;
+    private property <bool> user-scrolling;
+    private property <length> observed-scroll-y;
+    private property <string> scroll-channel;
+    private property <bool> anchor-pending;
+    private property <length> restore-offset;
+    private property <int> loading-direction;
     private property <length> applied-insertion;
     private property <int> applied-history-revision;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
     in-out property <bool> channels-open;
     private property <float> menu-progress: root.channels-open ? 1 : 0;
     animate menu-progress { duration: Theme.navigation; easing: Theme.curve; }
+    function set-scroll-position(y: length) {
+        root.user-scrolling = false;
+        root.observed-scroll-y = clamp(y, thread.bottom, thread.top);
+        if (root.read-only) {
+            thread.scroll-to({ x: 0px, y: -root.observed-scroll-y }, ScrollBehavior.instant);
+        } else {
+            thread.content-y = root.observed-scroll-y;
+        }
+    }
+    function apply-restored-anchor(settle: bool) {
+        if (!root.anchor-pending || !root.active || root.scroll-channel != root.channel-id
+            || root.applied-history-revision != root.history-revision) { return; }
+        let target = min(-root.restore-offset, thread.top);
+        root.set-scroll-position(target);
+        if (settle || abs(thread.content-y - target) < 0.5px) { root.anchor-pending = false; }
+    }
+    function request-older() {
+        if (root.can-load-older && root.near-top) {
+            root.follow-latest = false;
+            root.loading-direction = -1;
+            root.older();
+        }
+    }
+    function request-newer() {
+        if (root.can-page && root.has-newer) {
+            root.anchor-pending = false;
+            root.loading-direction = 1;
+            scroll-keys.focus();
+            root.newer();
+        }
+    }
+    function observe-scroll() {
+        let y = max(thread.bottom, thread.content-y);
+        if (y != root.observed-scroll-y) {
+            let towards-top = y > root.observed-scroll-y;
+            root.observed-scroll-y = y;
+            if (!root.anchor-pending) { root.follow-latest = root.at-bottom; }
+            if (root.user-scrolling && towards-top) { root.request-older(); }
+        }
+    }
     function show-latest() {
+        root.anchor-pending = false;
         root.follow-latest = true;
-        thread.content-y = thread.bottom;
+        root.set-scroll-position(thread.bottom);
     }
     // Measure the prepended page itself so dropping a far tail does not affect the anchor.
     function apply-insertion() {
-        thread.content-y = clamp(thread.content-y + root.applied-insertion - root.insertion-height, thread.bottom, 0px);
+        root.set-scroll-position(thread.content-y + root.applied-insertion - root.insertion-height);
         root.applied-insertion = root.insertion-height;
     }
     function scroll-by(delta: length) {
-        thread.content-y = clamp(thread.content-y - delta, thread.bottom, 0px);
+        root.anchor-pending = false;
+        root.set-scroll-position(thread.content-y - delta);
         root.follow-latest = root.at-bottom;
+        if (delta < 0px) { root.request-older(); }
     }
+    // The restored repeater's bounds may not exist when Rust publishes the model.
+    changed anchor-pending => { root.apply-restored-anchor(false); }
     changed active => {
         root.channels-open = false;
-        if (root.active) { root.show-latest(); }
+        root.user-scrolling = false;
+        if (root.active) {
+            if (root.read-only) {
+                root.apply-restored-anchor(false);
+                scroll-keys.focus();
+            }
+            else { root.show-latest(); }
+        } else if (root.read-only) { root.set-scroll-position(thread.content-y); }
     }
     changed channel => { if (root.active && !root.read-only) { root.show-latest(); } }
-    changed channel-id => { if (root.active && root.read-only) { root.show-latest(); } }
+    changed channel-id => {
+        if (root.scroll-channel != root.channel-id) {
+            root.scroll-channel = root.channel-id;
+            root.show-latest();
+        }
+    }
     changed channels => { menu.content-y = 0px; }
     changed history-revision => {
+        if (root.applied-history-revision == root.history-revision) { return; }
+        root.anchor-pending = false;
         root.applied-history-revision = root.history-revision;
         root.applied-insertion = 0px;
         if (root.inserted.length > 0) {
@@ -155,7 +237,19 @@ export component WorkspaceChat inherits Rectangle {
             root.apply-insertion();
         }
     }
-    changed busy => { if (root.active && root.read-only && !root.busy) { scroll-keys.focus(); } }
+    changed can-load-older => {
+        if (root.can-load-older && !root.anchor-pending
+            && root.applied-history-revision == root.history-revision && thread.content-y > thread.top) {
+            root.set-scroll-position(thread.content-y);
+        }
+    }
+    changed busy => {
+        if (!root.busy) {
+            root.apply-restored-anchor(true);
+            root.loading-direction = 0;
+            if (root.active && root.read-only && !root.channels-open) { scroll-keys.focus(); }
+        }
+    }
 
     background: Theme.card-face;
     clip: true;
@@ -171,7 +265,8 @@ export component WorkspaceChat inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.End) {
-                root.show-latest();
+                if (root.at-bottom && root.has-newer) { root.request-newer(); }
+                else { root.show-latest(); }
                 return accept;
             }
             if (event.text == Key.PageUp || event.text == Key.PageDown) {
@@ -185,21 +280,32 @@ export component WorkspaceChat inherits Rectangle {
             return reject;
         }
         thread := Flickable {
-            y: root.read-only ? rail.y + rail.height + 4px : 0px;
+            y: root.read-only ? status.y + status.height : 0px;
             width: root.width;
-            height: root.read-only ? max(0px, actions.y - self.y - 6px) : root.height;
+            height: root.read-only ? max(0px, root.height - self.y) : root.height;
             interactive: root.active && !root.channels-open;
             content-width: self.width;
-            content-height: max(self.height, messages.y + messages.height);
+            content-height: max(self.height - self.top, messages.y + messages.height);
             accessible-role: region;
             accessible-label: "Channel messages";
+            accessible-description: root.has-older ? "Scroll up to load older messages" : "";
+            // Leave a little native travel at the top so a clamped drag still reports upward motion.
+            property <length> top: root.read-only && root.has-older ? -2px : 0px;
             property <length> bottom: self.height - self.content-height;
-            changed bottom => { if (root.active && root.follow-latest) { root.show-latest(); } }
-            changed content-y => { root.follow-latest = root.at-bottom; }
-            flicked => { root.follow-latest = root.at-bottom; }
+            changed bottom => {
+                if (root.anchor-pending) { root.apply-restored-anchor(false); }
+                else if (root.active && root.follow-latest) { root.show-latest(); }
+                else if (self.content-y < self.bottom) { root.user-scrolling = false; }
+            }
+            changed content-y => { root.observe-scroll(); }
+            flicked => {
+                root.anchor-pending = false;
+                root.user-scrolling = true;
+                root.observe-scroll();
+            }
 
             messages := Rectangle {
-                y: root.read-only ? 0px : rail.y + rail.height;
+                y: root.read-only ? 2px : rail.y + rail.height;
                 width: thread.width; height: rows.y + rows.height;
                 prefix := HistoryPosts {
                     x: 18px; y: 18px;
@@ -220,6 +326,44 @@ export component WorkspaceChat inherits Rectangle {
                             : "No messages in " + root.channel-name + " yet.";
                         color: Theme.muted; wrap: word-wrap;
                     }
+                }
+            }
+        }
+    }
+    status := HorizontalLayout {
+        x: 16px; y: rail.y + rail.height; width: max(0px, root.width - 32px); height: 40px;
+        visible: root.read-only;
+        spacing: 8px;
+        HorizontalLayout {
+            alignment: center; spacing: 8px; horizontal-stretch: 1;
+            if root.active && root.busy && root.read-only: Spinner {
+                width: 16px; height: 16px;
+                indeterminate: true; accessible-role: none;
+            }
+            Caps {
+                text: root.busy
+                    ? (root.loading-direction < 0 ? "Loading older messages…"
+                        : root.loading-direction > 0 ? "Loading newer messages…"
+                        : root.cached ? "Resyncing cached messages…" : "Loading messages…")
+                    : root.error-message != "" ? root.error-message
+                    : root.live ? "Live · Read-only"
+                    : root.cached ? "Cached · Not live" : "Read-only history";
+                min-width: 0px; horizontal-alignment: center;
+                accessible-description: root.error-message;
+                accessible-live-region: polite;
+            }
+        }
+        if root.read-only && !root.busy && (root.error-message != "" ? root.can-retry : root.has-newer): GlassSurface {
+            width: root.error-message != "" ? 68px : 132px; height: 36px;
+            ChannelTab {
+                label: root.error-message != "" ? "Retry" : "Newer messages";
+                accessible-label: root.error-message != "" ? "Retry channel history" : "Newer messages";
+                enabled: root.active && !root.channels-open;
+                activated => {
+                    if (root.error-message != "") {
+                        scroll-keys.focus();
+                        root.retry();
+                    } else { root.request-newer(); }
                 }
             }
         }
@@ -262,7 +406,7 @@ export component WorkspaceChat inherits Rectangle {
     menu := Flickable {
         x: rail.x + rail.width - self.width; y: rail.y + rail.height + 5px;
         width: min(root.read-only ? 200px : 144px, rail.width);
-        height: min(items.height, max(0px, (root.read-only ? actions.y : composer.y) - self.y - 6px)) * root.menu-progress;
+        height: min(items.height, max(0px, (root.read-only ? root.height : composer.y) - self.y - 6px)) * root.menu-progress;
         opacity: root.menu-progress; visible: root.menu-progress > 0;
         interactive: root.channels-open;
         content-width: self.width; content-height: max(self.height, items.height);
@@ -295,39 +439,6 @@ export component WorkspaceChat inherits Rectangle {
         width: root.width - self.x - back-button.x; height: back-button.height;
         session-name: root.session-name;
         workspace-name: root.workspace-name;
-    }
-
-    actions := GlassSurface {
-        visible: root.read-only;
-        x: 12px; y: root.height - self.height - 12px;
-        width: max(0px, root.width - 2 * self.x); height: 72px;
-        VerticalLayout {
-            padding: 4px;
-            Caps {
-                text: root.error-message != "" ? root.error-message
-                    : (root.live ? "Live · Read-only" : "Read-only history")
-                        + (root.busy ? " · Loading…" : root.channel > 2 ? " · " + root.channel-name : "");
-                height: 18px; horizontal-alignment: center; overflow: elide;
-                accessible-description: root.error-message;
-                accessible-live-region: polite;
-            }
-            HorizontalLayout {
-                for direction in [-1, 0, 1]: ChannelTab {
-                    visible: direction < 0 ? root.has-older : direction > 0 ? root.has-newer : root.channel >= 0 || root.error-message != "";
-                    width: self.visible ? parent.width / max(1, (root.has-older ? 1 : 0) + (root.has-newer ? 1 : 0)
-                        + (root.channel >= 0 || root.error-message != "" ? 1 : 0)) : 0px;
-                    enabled: root.active && root.read-only && !root.busy && self.visible;
-                    selected: self.enabled;
-                    label: direction < 0 ? "Older" : direction > 0 ? "Newer" : "Refresh";
-                    accessible-label: direction < 0 ? "Older messages" : direction > 0 ? "Newer messages" : "Refresh latest history";
-                    activated => {
-                        if (direction < 0) { root.older(); }
-                        else if (direction > 0) { root.newer(); }
-                        else { root.refresh(); }
-                    }
-                }
-            }
-        }
     }
 
     composer := GlassSurface {

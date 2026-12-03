@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, ensure};
-use bkpr_foreground_runtime::{SecureSigner, UserIdentity, p256_public_key};
+use bkpr_foreground_runtime::{AuthorityChanged, SecureSigner, UserIdentity, p256_public_key};
 use jni::{
     Env, JValue, jni_sig, jni_str,
     objects::{JByteArray, JObject, JString},
@@ -138,7 +138,7 @@ impl DeviceKey {
 
     /// Make a transport identity without opening the keystore or signing on this thread.
     pub(super) fn identity(&self) -> UserIdentity {
-        UserIdentity::SecureSigner(self.signer.clone())
+        UserIdentity::secure_signer(self.signer.clone())
     }
 }
 
@@ -156,11 +156,11 @@ impl SecureSigner for DeviceSigner {
         self.keys.with_store(
             "Sign SSH challenge with Android device key",
             |env, store, alias| {
-                let private_key =
-                    private_key(env, store, alias)?.context("Android device key was forgotten")?;
+                let private_key = private_key(env, store, alias)?
+                    .context(AuthorityChanged("Android device key was forgotten"))?;
                 ensure!(
                     public_key_spki(env, store, alias)? == self.spki,
-                    "Android device key changed"
+                    AuthorityChanged("Android device key changed")
                 );
                 let algorithm = env.new_string("SHA256withECDSA")?;
                 let signature = env

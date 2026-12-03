@@ -1,4 +1,4 @@
-use super::{Page, PaneBrowser};
+use super::{Catalog, Page, PaneBrowser};
 use bkpr_foreground_transport::{
     ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, MessageEntry, list_workspace_channels,
     read_channel_history, watch_channel,
@@ -14,10 +14,85 @@ const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Chat {
-    channels: Option<ChannelPage>,
+    channels: Option<Rc<ChannelPage>>,
     first_channels: bool,
     selected: Option<ChannelEntry>,
     history: History,
+    watching: bool,
+    retry: Option<Retry>,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    y: f32,
+    follows: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Retry {
+    Channels { initial: bool },
+    Watch,
+    History(i32),
+}
+
+pub(super) struct RetainedChat {
+    channels: Option<Rc<ChannelPage>>,
+    first_channels: bool,
+    channel: ChannelEntry,
+    history: History,
+    anchor: Anchor,
+}
+
+impl Catalog {
+    fn retain_chat(&mut self, anchor: Anchor) {
+        let Some(channel) = self.chat.selected.as_ref() else {
+            return;
+        };
+        if self.chat.history.pages.is_empty() {
+            return;
+        }
+        self.retained_chat = Some(RetainedChat {
+            channels: self.chat.channels.clone(),
+            first_channels: self.chat.first_channels,
+            channel: channel.clone(),
+            history: std::mem::take(&mut self.chat.history),
+            anchor,
+        });
+    }
+
+    fn take_retained_chat(
+        &mut self,
+        matches: impl FnOnce(&ChannelEntry) -> bool,
+    ) -> Option<RetainedChat> {
+        if self
+            .retained_chat
+            .as_ref()
+            .is_some_and(|c| matches(&c.channel))
+        {
+            self.retained_chat.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl RetainedChat {
+    fn into_chat(self) -> (Chat, Anchor) {
+        (
+            Chat {
+                channels: self.channels,
+                first_channels: self.first_channels,
+                selected: Some(self.channel),
+                history: self.history,
+                ..Chat::default()
+            },
+            self.anchor,
+        )
+    }
+
+    pub(super) fn workspace(&self) -> &str {
+        &self.channel.workspace_id
+    }
 }
 
 #[derive(Default)]
@@ -264,20 +339,71 @@ impl PaneBrowser {
                 && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
             {
-                if direction == 0 {
-                    if owner.view.get_chat_channel_id().is_empty() {
-                        owner.load_channels(true);
-                    } else {
-                        owner.watch_history();
-                    }
-                } else {
-                    owner.load_history(direction);
+                owner.load_history(direction);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_retry_chat(move || {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && !owner.view.get_chat_busy()
+                && owner.page.get() == Page::History
+            {
+                let retry = owner.catalog.borrow().as_ref().and_then(|c| c.chat.retry);
+                match retry {
+                    Some(Retry::Channels { initial }) => owner.load_channels(initial),
+                    Some(Retry::Watch) => owner.watch_history(),
+                    Some(Retry::History(direction)) => owner.load_history(direction),
+                    None => (),
                 }
             }
         });
     }
 
+    fn reader_anchor(&self) -> Anchor {
+        Anchor {
+            y: self.view.get_chat_anchor(),
+            follows: self.view.get_chat_following_latest(),
+        }
+    }
+
+    pub(super) fn retain_reader(&self) {
+        let anchor = self.reader_anchor();
+        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+            catalog.retain_chat(anchor);
+        }
+    }
+
+    pub(super) fn pause_reader_watch(&self) -> bool {
+        let mut borrowed = self.catalog.borrow_mut();
+        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+            return false;
+        };
+        self.view.set_chat_busy(false);
+        self.view.set_chat_live(false);
+        self.view.set_chat_cached(!chat.history.pages.is_empty());
+        std::mem::take(&mut chat.watching)
+    }
+
+    pub(super) fn pause_channel_catalog(&self) {
+        self.page.set(Page::History);
+        self.view.set_chat_busy(false);
+        self.set_chat_error(
+            Some(Retry::Channels { initial: true }),
+            "Channel lookup paused.".into(),
+        );
+    }
+
+    fn set_chat_error(&self, retry: Option<Retry>, message: slint::SharedString) {
+        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+            catalog.chat.retry = retry;
+        }
+        self.view.set_chat_error(message);
+        self.view.set_chat_can_retry(retry.is_some());
+    }
+
     pub(super) fn clear_reader(&self) {
+        self.resume_chat.set(false);
         if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
             catalog.chat = Chat::default();
         }
@@ -288,7 +414,8 @@ impl PaneBrowser {
         self.view.set_chat_inserted(Default::default());
         self.view.set_chat_busy(false);
         self.view.set_chat_live(false);
-        self.view.set_chat_error("".into());
+        self.view.set_chat_cached(false);
+        self.set_chat_error(None, "".into());
         self.view.set_chat_channel_id("".into());
         self.view.set_chat_channel(-1);
         self.view.set_chat_session("".into());
@@ -304,14 +431,28 @@ impl PaneBrowser {
             Some((
                 panes.session.name.as_str().into(),
                 workspace.workspace_name.as_str().into(),
+                workspace.workspace_id.clone(),
             ))
         });
-        let Some((session, workspace)) = names else {
+        let Some((session, workspace, workspace_id)) = names else {
             return;
         };
         self.clear_reader();
         self.view.set_chat_session(session);
         self.view.set_chat_workspace(workspace);
+        let restored = self.catalog.borrow_mut().as_mut().and_then(|c| {
+            let (chat, anchor) = c
+                .take_retained_chat(|channel| channel.workspace_id == workspace_id)?
+                .into_chat();
+            c.chat = chat;
+            Some(anchor)
+        });
+        if let Some(anchor) = restored {
+            self.page.set(Page::History);
+            self.view.set_reading_chat(true);
+            self.show_channel(Some(anchor));
+            return;
+        }
         self.set_loading(Page::LoadingChannels, "Reading workspace channels…");
         self.view.set_reading_chat(true);
         self.load_channels(true);
@@ -331,7 +472,7 @@ impl PaneBrowser {
         };
         let first = after.is_none();
         self.view.set_chat_busy(true);
-        self.view.set_chat_error("".into());
+        self.set_chat_error(None, "".into());
         let weak = Rc::downgrade(self);
         let operation = move || async move {
             list_workspace_channels(
@@ -382,7 +523,7 @@ impl PaneBrowser {
                     None
                 };
                 if let Some(c) = self.catalog.borrow_mut().as_mut() {
-                    c.chat.channels = Some(page);
+                    c.chat.channels = Some(Rc::new(page));
                     c.chat.first_channels = first;
                 }
                 self.publish_channels();
@@ -390,9 +531,9 @@ impl PaneBrowser {
                     self.open_channel(id.as_ref());
                 }
             }
-            Err(error) => self
-                .view
-                .set_chat_error(slint::format!("Channels unavailable: {error:#}")),
+            Err(error) => {
+                self.chat_failed(error, Retry::Channels { initial }, "Channels unavailable")
+            }
         }
     }
 
@@ -436,11 +577,13 @@ impl PaneBrowser {
     }
 
     fn open_channel(self: &Rc<Self>, id: &str) {
-        {
+        let anchor = self.reader_anchor();
+        let restored_anchor = {
             let mut borrowed = self.catalog.borrow_mut();
-            let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+            let Some(catalog) = borrowed.as_mut() else {
                 return;
             };
+            let chat = &catalog.chat;
             if chat
                 .selected
                 .as_ref()
@@ -452,22 +595,49 @@ impl PaneBrowser {
                 page.channels
                     .iter()
                     .find(|channel| channel.id.as_ref() == id)
+                    .cloned()
             }) else {
                 return;
             };
-            chat.selected = Some(selected.clone());
-            chat.history = History::default();
+            let retained = catalog.take_retained_chat(|channel| {
+                channel.id == selected.id && channel.workspace_id == selected.workspace_id
+            });
+            catalog.retain_chat(anchor);
+            let chat = &mut catalog.chat;
+            chat.selected = Some(selected);
+            if let Some(retained) = retained {
+                chat.history = retained.history;
+                Some(retained.anchor)
+            } else {
+                chat.history = History::default();
+                None
+            }
+        };
+        self.show_channel(restored_anchor);
+    }
+
+    fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
+        {
+            let borrowed = self.catalog.borrow();
+            let Some(chat) = borrowed.as_ref().map(|c| &c.chat) else {
+                return;
+            };
+            let Some(channel) = &chat.selected else {
+                return;
+            };
+            self.view.set_chat_channel_id(channel.id.as_ref().into());
+            self.publish_history(&chat.history, false);
+            self.publish_history_controls(&chat.history);
         }
-        self.view.set_chat_channel_id(id.into());
-        self.view.set_chat_history(Default::default());
-        self.view.set_chat_inserted(Default::default());
-        self.view.set_chat_older(false);
-        self.view.set_chat_newer(false);
+        if let Some(anchor) = anchor {
+            self.view
+                .invoke_restore_chat_anchor(anchor.y, anchor.follows);
+        }
         self.publish_channels();
         self.watch_history();
     }
 
-    fn watch_history(self: &Rc<Self>) {
+    pub(super) fn watch_history(self: &Rc<Self>) {
         let selected = self.catalog.borrow().as_ref().and_then(|c| {
             Some((
                 c.endpoint.clone(),
@@ -482,7 +652,12 @@ impl PaneBrowser {
         let finished = expected.clone();
         self.view.set_chat_busy(true);
         self.view.set_chat_live(false);
-        self.view.set_chat_error("".into());
+        self.set_chat_error(None, "".into());
+        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+            catalog.chat.watching = true;
+            self.view
+                .set_chat_cached(!catalog.chat.history.pages.is_empty());
+        }
         let weak = Rc::downgrade(self);
         let completion_owner = weak.clone();
         let started = self.runtime.borrow_mut().watch_chat(
@@ -526,42 +701,69 @@ impl PaneBrowser {
     }
 
     fn watch_failed(&self, error: anyhow::Error) {
-        if !self.view.get_chat_live() {
-            self.view.set_chat_busy(false);
-        }
+        let cached = {
+            let mut borrowed = self.catalog.borrow_mut();
+            let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+                return;
+            };
+            if !std::mem::take(&mut chat.watching) {
+                return;
+            }
+            !chat.history.pages.is_empty()
+        };
+        self.runtime.borrow_mut().cancel_chat_lookup();
+        self.view.set_chat_busy(false);
+        self.view.set_chat_cached(cached);
         self.view.set_chat_live(false);
-        self.view
-            .set_chat_error(slint::format!("Live updates stopped: {error:#}"));
+        self.chat_failed(error, Retry::Watch, "Live updates stopped");
+    }
+
+    fn chat_failed(&self, error: anyhow::Error, retry: Retry, context: &str) {
+        if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
+            self.disconnect();
+            self.view
+                .set_message(slint::format!("Connection authority changed: {error:#}"));
+        } else {
+            self.set_chat_error(Some(retry), slint::format!("{context}: {error:#}"));
+        }
     }
 
     fn apply_channel_update(&self, update: ChannelUpdate) {
         let mut borrowed = self.catalog.borrow_mut();
-        let Some(history) = borrowed.as_mut().map(|c| &mut c.chat.history) else {
+        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
             return;
         };
+        let history = &mut chat.history;
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
             ChannelUpdate::Appended(page) => (page, false),
             ChannelUpdate::Closed => {
+                chat.watching = false;
+                chat.retry = None;
                 self.runtime.borrow_mut().cancel_chat_lookup();
                 *history = History::default();
                 self.publish_history(history, false);
                 self.publish_history_controls(history);
                 self.view.set_chat_live(false);
+                self.view.set_chat_cached(false);
+                self.view.set_chat_can_retry(false);
                 self.view.set_chat_busy(false);
                 self.view
                     .set_chat_error("Channel is no longer available.".into());
                 return;
             }
         };
-        if snapshot && !self.view.get_chat_live() {
+        let opening = snapshot && !self.view.get_chat_live();
+        if opening && history.pages.is_empty() {
             history.observe_live(&page.messages);
             history.update(HistoryBound::Latest, page.messages, page.next_before, false);
             self.publish_history(history, false);
-            self.view.set_chat_live(true);
-            self.view.set_chat_busy(false);
+        } else if snapshot && page.messages.is_empty() {
+            *history = History::default();
+            self.publish_history(history, false);
         } else {
-            let follows = !self.view.get_chat_busy() && self.view.get_chat_following_latest();
+            let follows =
+                (opening || !self.view.get_chat_busy()) && self.view.get_chat_following_latest();
             let batch = if snapshot {
                 LiveBatch::Snapshot {
                     older: page.next_before,
@@ -582,6 +784,11 @@ impl PaneBrowser {
                 LiveChange::Replace => self.publish_history(history, false),
             }
         }
+        if opening {
+            self.view.set_chat_cached(false);
+            self.view.set_chat_live(true);
+            self.view.set_chat_busy(false);
+        }
         self.publish_history_controls(history);
     }
 
@@ -591,6 +798,9 @@ impl PaneBrowser {
     }
 
     fn load_history(self: &Rc<Self>, direction: i32) {
+        if !self.view.get_chat_live() {
+            return;
+        }
         let selected = self.catalog.borrow().as_ref().and_then(|c| {
             Some((
                 c.endpoint.clone(),
@@ -604,7 +814,7 @@ impl PaneBrowser {
         };
         let expected = channel.id.clone();
         self.view.set_chat_busy(true);
-        self.view.set_chat_error("".into());
+        self.set_chat_error(None, "".into());
         let weak = Rc::downgrade(self);
         let result = self.runtime.borrow_mut().lookup_chat(
             move || async move {
@@ -624,12 +834,13 @@ impl PaneBrowser {
                 if !owner.is_channel(expected.as_ref()) {
                     return;
                 }
-                let mut borrowed = owner.catalog.borrow_mut();
-                let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
-                    return;
-                };
+                owner.view.set_chat_busy(false);
                 match result {
                     Ok(page) => {
+                        let mut borrowed = owner.catalog.borrow_mut();
+                        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+                            return;
+                        };
                         let inserted = chat.history.update(
                             bound,
                             page.messages,
@@ -641,17 +852,15 @@ impl PaneBrowser {
                             owner.publish_history(&chat.history, inserted);
                         }
                     }
-                    Err(error) => owner
-                        .view
-                        .set_chat_error(slint::format!("History unavailable: {error:#}")),
+                    Err(error) => {
+                        owner.chat_failed(error, Retry::History(direction), "History unavailable")
+                    }
                 }
-                owner.view.set_chat_busy(false);
             },
         );
         if let Err(error) = result {
             self.view.set_chat_busy(false);
-            self.view
-                .set_chat_error(slint::format!("History unavailable: {error:#}"));
+            self.chat_failed(error, Retry::History(direction), "History unavailable");
         }
     }
 
@@ -867,6 +1076,29 @@ mod tests {
         );
         assert_eq!(bodies(&history), ["8", "9", "10"]);
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(8)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn reconnect_merges_an_overlapping_snapshot_without_replacing_cached_rows() {
+        let mut history = History::default();
+        history.update(HistoryBound::Latest, messages(6..=8), Some(6), false);
+        history.update(HistoryBound::Before(6), messages(3..=5), Some(3), true);
+        let cached_head = history.pages.front().unwrap().model.clone();
+        assert_eq!(
+            history.apply_live(
+                messages(7..=10),
+                LiveBatch::Snapshot { older: Some(7) },
+                false,
+            ),
+            LiveChange::None,
+        );
+        assert!(Rc::ptr_eq(
+            &cached_head,
+            &history.pages.front().unwrap().model
+        ));
+        assert_eq!(bodies(&history), ["3", "4", "5", "6", "7", "8", "9", "10"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(3)));
         assert_eq!(history.bound(1), None);
     }
 

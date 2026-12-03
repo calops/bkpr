@@ -30,7 +30,7 @@ fn endpoint(profile: HostProfile, identity: PathBuf) -> EndpointRequest {
     EndpointRequest {
         config,
         pin,
-        identity: UserIdentity::Ed25519File(identity),
+        identity: UserIdentity::ed25519_file(identity),
     }
 }
 
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
                 } else {
                     let store = store.clone();
                     let selection = SavedHost::selection(&view);
-                    let identity = UserIdentity::Ed25519File(private_key.clone());
+                    let identity = UserIdentity::ed25519_file(private_key.clone());
                     chooser.connect(move || {
                         let (config, pin) = store.endpoint(selection?)?;
                         Ok(EndpointRequest {

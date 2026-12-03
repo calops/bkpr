@@ -94,20 +94,42 @@ impl Host {
     }
 
     fn event(&self, event: &PollEvent<'_>) {
-        match event {
-            PollEvent::Main(MainEvent::Resume { .. }) => self.resumed.set(true),
-            PollEvent::Main(MainEvent::GainedFocus) => self.focused.set(true),
-            PollEvent::Main(MainEvent::LostFocus) => self.focused.set(false),
-            PollEvent::Main(MainEvent::Pause | MainEvent::Stop | MainEvent::Destroy) => {
-                self.resumed.set(false)
+        let was_available = self.available();
+        let suspend = match event {
+            PollEvent::Main(MainEvent::Resume { .. }) => {
+                self.resumed.set(true);
+                false
             }
-            PollEvent::Main(MainEvent::InitWindow { .. }) => self.surface.set(true),
-            PollEvent::Main(MainEvent::TerminateWindow { .. }) => self.surface.set(false),
+            PollEvent::Main(MainEvent::GainedFocus) => {
+                self.focused.set(true);
+                false
+            }
+            PollEvent::Main(MainEvent::LostFocus) => {
+                self.focused.set(false);
+                false
+            }
+            PollEvent::Main(MainEvent::Pause | MainEvent::Stop | MainEvent::Destroy) => {
+                self.resumed.set(false);
+                true
+            }
+            PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                self.surface.set(true);
+                false
+            }
+            PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                self.surface.set(false);
+                true
+            }
             _ => return,
-        }
-        self.view.set_can_connect(self.available());
-        if !self.available() && self.view.get_active() {
-            self.stop();
+        };
+        let available = self.available();
+        self.view.set_can_connect(available);
+        if suspend {
+            self.browser.suspend();
+        } else if was_available && !available {
+            self.browser.pause_focus();
+        } else if !was_available && available {
+            self.browser.resume_focus();
         }
     }
 

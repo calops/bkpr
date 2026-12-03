@@ -6,12 +6,12 @@ pub use browser::PaneBrowser;
 pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
+pub use bkpr_foreground_transport::{
+    AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, SecureSigner, SessionEntry,
+    UserIdentity, WatchSession, p256_public_key,
+};
 use bkpr_foreground_transport::{
     ChannelUpdate, PaneScene, list_existing_panes, list_existing_sessions, watch_existing,
-};
-pub use bkpr_foreground_transport::{
-    Config, HostPin, HostProfile, PaneCatalog, SecureSigner, SessionEntry, UserIdentity,
-    WatchSession, p256_public_key,
 };
 use bkpr_mobile_preview::{PaneProjection, Recording};
 use slint::{ComponentHandle, Global, Weak};

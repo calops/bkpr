@@ -183,6 +183,18 @@ class AndroidLab:
         match = re.search(r"(?m)^\s*mCurrentFocus=Window\{\S+ u0 (\S+)\}", output)
         return match[1] if match else None
 
+    def top_resumed_activity(self) -> str | None:
+        output = self.shell("read resumed activity", "dumpsys", "activity", "activities")
+        match = re.search(r"(?m)^\s*topResumedActivity=ActivityRecord\{\S+ u0 (\S+)", output)
+        return match[1] if match else None
+
+    def keyboard_visible(self) -> bool:
+        output = self.shell("read keyboard visibility", "dumpsys", "input_method")
+        match = re.search(r"(?m)^\s*mInputShown=(true|false)$", output)
+        if match is None:
+            raise RuntimeError("The Android input method did not report keyboard visibility")
+        return match[1] == "true"
+
     def process(self) -> int:
         pids = self.shell("read foreground app PID", "pidof", PACKAGE).split()
         if len(pids) != 1 or not pids[0].isdecimal():
@@ -202,13 +214,11 @@ class AndroidLab:
             raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
         self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
 
-    def swipe_to_older(self, frame: dict) -> int:
+    def swipe(self, label: str, start: tuple[int, int], end: tuple[int, int]) -> int:
         if self.focused_activity() != ACTIVITY:
             raise RuntimeError("Refusing to swipe an unfocused foreground fixture")
-        width, height = frame["size"]
-        x = width // 2
         triggered = time.monotonic_ns()
-        self.shell("show older chat messages", "input", "swipe", x, height * 2 // 5, x, height * 4 // 5, 600)
+        self.shell(label, "input", "swipe", *start, *end, 600)
         return triggered
 
     def screenshot(self) -> tuple[bytes, Image, int]:
@@ -233,9 +243,11 @@ class AndroidLab:
         return ocr_rows(self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
                                      "--psm", "6" if form else "11", "tsv", data=image.getvalue()))
 
-    def button(self, screen: Image, label: str, *, row: bool, bottom: bool, beside=None) -> dict | None:
+    def button(self, screen: Image, label: str, *, row: bool, bottom: bool | None, beside=None) -> dict | None:
         left = 0 if row else screen.width // 2
-        top = screen.height * 3 // 4 if bottom or not row else 0
+        if bottom is None:
+            bottom = not row
+        top = screen.height * 3 // 4 if bottom else 0
         words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
         return label_control(words, label, left, top, beside=beside)
 
@@ -261,8 +273,8 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None, absent: str | None = None,
-                row: bool = False, bottom: bool = False, beside=None) -> dict:
+                *, message: str | None = None, absent: tuple[str, ...] = (),
+                row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None) -> dict:
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -271,15 +283,16 @@ class AndroidLab:
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
                 if scene is not None and (stage or offline) and (
-                        control := self.button(screen, button, row=row, bottom=bottom, beside=beside)
+                        (control := self.button(screen, button, row=row, bottom=bottom, beside=beside))
+                        and (text_left is None or control["text_bounds"][0] == text_left)
                 ):
                     text = self.screen_text(screen) if message or absent else ""
                     if ((message is None or message.casefold() in text)
-                            and (absent is None or absent.casefold() not in text)):
+                            and all(excluded.casefold() not in text for excluded in absent)):
                         evidence = {}
                         if message is not None:
                             evidence["visible_text"] = message
-                        if absent is not None:
+                        if absent:
                             evidence["excluded_text"] = absent
                         return {**self.save(label, png), "size": list(screen.size), "control": control,
                                 "sampled_monotonic_ns": sampled_at, **scene, **evidence}
