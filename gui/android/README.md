@@ -59,6 +59,29 @@ Append this callback after the two APK arguments in the launcher command:
 
 Tap **Create device key** in **Bkpr Foreground Lab**. The launcher prints the endpoint, account, remote binary path and server public key. Enter those in **Set up host**, then tap **Connect**. Under **foreground-smoke → Transport fixture**, open **Workspace chat** or watch the daemon-owned terminal’s UTC clock. Closing the emulator also stops the private host.
 
+### Stream the actual emulator to a browser
+
+On x86-64 Linux with read/write access to `/dev/kvm`, the stream launcher runs the same disposable emulator on a private X display, so it doesn't need a host X11 or Xwayland session. It serves noVNC on loopback only. This is the interactive Android app, not the Slint browser preview.
+
+After accepting the same Android SDK terms, run from the checkout:
+
+```sh
+stream_dir=$(mktemp -d)
+printf 'Stream directory: %s\n' "$stream_dir"
+BKPR_STREAM_DIR="$stream_dir" NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+  nix develop --impure .#mobile-android-stream -c bash gui/android/smoke/stream-emulator.sh \
+  path/to/bkpr-mobile-preview-x86_64-debug.apk
+```
+
+Keep the launcher running. Once it is ready, open the URL from `url` in that directory in a standard browser on the same host. Enter the session password from `password` when prompted. To open it in a terminal pane instead, install [KittyBrowser](https://github.com/graiz/kittybrowser) (`kb`) separately; it is not included in the shell. Run this in the desired pane, using the printed directory:
+
+```sh
+stream_dir=/path/to/printed/stream/directory
+kb "$(cat "$stream_dir/url")"
+```
+
+To try the foreground SSH lab over the stream, add the foreground APK as a second argument and append the same optional `--` host callback shown above. Stop the launcher with **Ctrl+C** to shut down the stream and discard the private device, then `rmdir "$stream_dir"` to remove the empty directory. Do not expose the loopback service or share its session password.
+
 ## Verify on an owned device or emulator
 
 The preview requires Android 8 (API 26) or newer. Select the specific test device and its ABI. In the Nix shell:
