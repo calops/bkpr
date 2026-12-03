@@ -1,4 +1,4 @@
-import { BackButton, GlassIconButton, HostLabel, PillButton, SceneScroll } from "controls.slint";
+import { BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "controls.slint";
 import { HostCard } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
@@ -17,7 +17,6 @@ export struct CatalogSessions {
 }
 
 export struct CatalogOverview {
-    session-id: string,
     session-name: string,
     workspace-ids: [string],
     workspaces: [WorkspaceFixture],
@@ -47,13 +46,28 @@ component CatalogHeader inherits HorizontalLayout {
     }
 }
 
+component CatalogStatus inherits GlassSurface {
+    in property <string> message;
+    visible: root.message != "";
+    height: status.preferred-height + 16px;
+    status := Text {
+        x: 12px; width: max(0px, parent.width - 24px); height: parent.height;
+        text: root.message; color: Theme.ink; font-size: 13px;
+        wrap: word-wrap; vertical-alignment: center;
+    }
+}
+
 export component ForegroundCatalog inherits Rectangle {
     in property <CatalogRoute> route;
     in property <CatalogSessions> sessions;
     in property <CatalogOverview> overview;
+    in property <[CatalogOverview]> summaries;
     in property <[int]> shown;
     in property <[bool]> attachment-flags;
-    in property <string> expand-workspace;
+    in property <[bool]> expanded-workspaces;
+    in-out property <string> locate-workspace;
+    in-out property <length> workspace-scroll;
+    in property <string> catalog-status;
     in property <bool> enabled;
     in property <bool> active;
     in property <string> message;
@@ -69,6 +83,7 @@ export component ForegroundCatalog inherits Rectangle {
     callback toggle-session(string, bool);
     callback open-session(string, string);
     callback open-pane(string, string);
+    callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
     callback toggle-connection();
     callback edit-profile();
@@ -87,7 +102,6 @@ export component ForegroundCatalog inherits Rectangle {
     animate manage-progress, workspace-progress { duration: Theme.navigation; easing: Theme.curve; }
     changed enabled => { if (!root.enabled) { root.confirm-forget = false; } }
     changed managing => { root.confirm-forget = false; }
-    changed opening => { if (root.opening) { workspace-list.scroll-to-edge(false); } }
 
     session-list := SceneScroll {
         x: (parent.width - self.width) / 2 - max(root.manage-progress, root.workspace-progress) * parent.width;
@@ -105,13 +119,13 @@ export component ForegroundCatalog inherits Rectangle {
                 color: Theme.secondary; font-size: 15px; wrap: word-wrap;
             }
             for index in root.shown: SessionCard {
-                private property <bool> cached: root.overview.session-id == root.sessions.ids[index];
+                private property <CatalogOverview> summary: root.summaries[index];
                 session: root.sessions.sessions[index];
-                workspaces: root.overview.workspaces; members: self.cached ? root.overview.rows : [];
+                workspaces: self.summary.workspaces; members: self.summary.rows;
                 show-attention: false; status: "Running";
                 enabled: session-list.enabled;
                 open-session => { root.open-session(root.sessions.ids[index], ""); }
-                open-workspace(workspace) => { root.open-session(root.sessions.ids[index], root.overview.workspace-ids[workspace]); }
+                open-workspace(workspace) => { root.open-session(root.sessions.ids[index], self.summary.workspace-ids[workspace]); }
                 reveal(y, height) => { session-list.reveal(y, height); }
             }
         }
@@ -215,6 +229,12 @@ export component ForegroundCatalog inherits Rectangle {
             else { root.toggle-connection(); }
         }
     }
+    if root.managing: CatalogStatus {
+        x: manage.x + root.gutter;
+        y: parent.height - self.height - 16px;
+        width: min(390px, max(0px, primary.x - self.x - 12px));
+        message: root.catalog-status;
+    }
 
     workspace-list := SceneScroll {
         x: (parent.width - self.width) / 2 + (1 - root.workspace-progress) * parent.width;
@@ -223,6 +243,8 @@ export component ForegroundCatalog inherits Rectangle {
         enabled: root.browsing && root.enabled;
         background: Theme.backdrop; clip: true;
         body-height: workspaces.preferred-height;
+        scroll-y <=> root.workspace-scroll;
+        changed body-height => { self.scroll-by(0px); }
         workspaces := VerticalLayout {
             y: 0px; width: workspace-list.width; height: self.preferred-height;
             padding: root.gutter; spacing: 13px;
@@ -238,12 +260,11 @@ export component ForegroundCatalog inherits Rectangle {
             }
             for entry[index] in root.overview.workspaces: WorkspaceCard {
                 private property <string> workspace-id: root.overview.workspace-ids[index];
-                private property <bool> locating: workspace-list.enabled && root.expand-workspace == self.workspace-id;
-                private property <bool> located;
+                private property <bool> locating: workspace-list.enabled && root.locate-workspace == self.workspace-id;
                 function locate-on-entry() {
-                    if (self.locating && !self.located) {
-                        self.located = true;
+                    if (self.locating) {
                         self.focus-heading();
+                        root.locate-workspace = "";
                     }
                 }
                 init => { self.locate-on-entry(); }
@@ -252,7 +273,8 @@ export component ForegroundCatalog inherits Rectangle {
                 workspace: entry; pane-windows: root.overview.pane-windows[index];
                 enabled: workspace-list.enabled;
                 read-only: true; compact: root.height < 630px;
-                expanded: root.expand-workspace == self.workspace-id;
+                expanded: root.expanded-workspaces[index];
+                toggle-expanded => { root.toggle-workspace(self.workspace-id, !self.expanded); }
                 open-chat => { root.open-workspace-chat(self.workspace-id); }
                 open-pane(pane) => { root.open-pane(self.workspace-id, root.overview.pane-ids[index][pane]); }
                 reveal(y, height) => { workspace-list.reveal(y, height); }
@@ -263,5 +285,11 @@ export component ForegroundCatalog inherits Rectangle {
         page-offset: workspace-list.x;
         visible: workspace-list.visible; enabled: (root.browsing || root.opening) && root.enabled;
         label: "Back to sessions"; activated => { root.back(); }
+    }
+    if root.browsing: CatalogStatus {
+        x: workspace-list.x + root.gutter;
+        y: parent.height - self.height - 16px;
+        width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));
+        message: root.catalog-status;
     }
 }

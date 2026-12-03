@@ -42,6 +42,7 @@ impl SavedHost {
             if let Some(view) = weak.upgrade()
                 && view.get_can_connect()
                 && !view.get_active()
+                && !view.get_profile_open()
                 && view.get_route() == CatalogRoute::Manage
             {
                 store.run(&view, After::Open, HostProfile::load);
@@ -111,6 +112,9 @@ impl SavedHost {
         }
         view.set_profile_busy(true);
         view.set_profile_error("".into());
+        if matches!(after, After::Open) {
+            view.set_profile_open(true);
+        }
         let weak = view.as_weak();
         let path = self.0.clone();
         let started = thread::Builder::new()
@@ -118,17 +122,15 @@ impl SavedHost {
             .spawn(move || {
                 let result = perform(&path);
                 let _ = weak.upgrade_in_event_loop(move |view| {
-                    view.set_profile_busy(false);
                     match result {
                         Ok(profile) => {
-                            view.set_profile_initial(
-                                profile.as_ref().map(draft).unwrap_or_default(),
-                            );
-                            view.set_profile_open(
-                                matches!(after, After::Open)
-                                    && view.get_route() == CatalogRoute::Manage
-                                    && view.get_can_connect(),
-                            );
+                            let next = profile.as_ref().map(draft).unwrap_or_default();
+                            if view.get_profile_initial() != next {
+                                view.set_profile_initial(next);
+                            }
+                            if matches!(after, After::Saved | After::Forgotten) {
+                                view.set_profile_open(false);
+                            }
                             match after {
                                 After::Saved => {
                                     view.set_message("Host saved. Connect when ready.".into())
@@ -140,12 +142,20 @@ impl SavedHost {
                             }
                         }
                         Err(error) => {
+                            if matches!(after, After::Open) {
+                                // Keep the saved card visible, but do not edit an unverified profile.
+                                view.set_profile_open(false);
+                            }
                             view.set_profile_error(slint::format!("Host settings: {error:#}"))
                         }
                     }
+                    view.set_profile_busy(false);
                 });
             });
         if let Err(error) = started {
+            if matches!(after, After::Open) {
+                view.set_profile_open(false);
+            }
             view.set_profile_busy(false);
             view.set_profile_error(slint::format!("Could not open host settings: {error}"));
         }

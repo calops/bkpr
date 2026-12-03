@@ -13,7 +13,8 @@ use p256::{
     pkcs8::DecodePublicKey as _,
 };
 use russh::{
-    Channel, ChannelId, ChannelMsg, Disconnect, Sig, client, keys, keys::ssh_encoding::Encode as _,
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, Sig, client, keys,
+    keys::ssh_encoding::Encode as _,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -378,6 +379,16 @@ async fn open_exec(
     let mut channel = ssh
         .channel_open_session()
         .await
+        .map_err(|error| {
+            if matches!(
+                error,
+                russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)
+            ) {
+                anyhow::Error::new(error).context(AuthorityChanged("SSH exec channel rejected"))
+            } else {
+                anyhow::Error::new(error)
+            }
+        })
         .context("opening SSH exec channel")?;
     channel
         .exec(true, command)
@@ -389,7 +400,9 @@ async fn open_exec(
             // OpenSSH can expand the newly opened channel's send window
             // while processing the exec request, before its reply.
             Some(ChannelMsg::WindowAdjusted { .. }) => {}
-            Some(ChannelMsg::Failure) => bail!("SSH server rejected {} exec", kind.label()),
+            Some(ChannelMsg::Failure) => {
+                return Err(AuthorityChanged("SSH exec request rejected").into());
+            }
             None | Some(ChannelMsg::Close | ChannelMsg::Eof) => {
                 bail!("SSH channel closed before {} exec reply", kind.label())
             }
@@ -506,7 +519,7 @@ async fn authenticate(
                 let spki = provider
                     .public_key_spki_der()
                     .context(AuthorityChanged("loading secure SSH identity"))?;
-                p256_verifying_key(&spki)
+                p256_verifying_key(&spki).context(AuthorityChanged("invalid secure SSH identity"))
             })
             .await
             .context("loading SSH user public key on the blocking worker")??;
@@ -544,15 +557,18 @@ impl russh::Signer for P256SshSigner<'_> {
         let (mut message, der) = tokio::task::spawn_blocking(move || {
             let der = secure
                 .sign_p256_der(&message)
-                .context("signing SSH user authentication")?;
+                .context(AuthorityChanged("signing SSH user authentication"))?;
             Ok::<_, anyhow::Error>((message, der))
         })
         .await
         .context("signing SSH user authentication on the blocking worker")??;
-        let signature = Signature::from_der(&der).context("decoding P-256 SSH signature DER")?;
+        let signature = Signature::from_der(&der)
+            .context(AuthorityChanged("decoding P-256 SSH signature DER"))?;
         self.key
             .verify(&message, &signature)
-            .context("SSH signature does not match the advertised P-256 identity")?;
+            .context(AuthorityChanged(
+                "SSH signature does not match the advertised P-256 identity",
+            ))?;
         // Russh expects the original transcript with one SSH string appended.
         keys::ssh_key::Signature::try_from(signature)?.encode_prefixed(&mut message)?;
         Ok(message)
@@ -1116,6 +1132,7 @@ mod tests {
             let Err(error) = result else {
                 panic!("stale selection registered");
             };
+            assert!(error.is::<AuthorityChanged>());
             assert_eq!(error.to_string(), diagnostic);
         }
     }
@@ -1197,6 +1214,7 @@ mod tests {
             ),
         ] {
             let (error, signer, verified) = attempt_secure_auth(kind, true).await;
+            assert!(error.is::<AuthorityChanged>());
             assert!(error.chain().any(|cause| cause.to_string() == expected));
             assert_eq!(signer.loads.load(Relaxed), 1);
             assert_eq!(signer.signatures.load(Relaxed), 1);
@@ -1207,6 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_host_pin_prevents_loading_or_signing_with_the_external_identity() {
         let (error, signer, verified) = attempt_secure_auth(SignatureKind::Valid, false).await;
+        assert!(error.is::<AuthorityChanged>());
         assert!(
             error
                 .chain()

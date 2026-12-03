@@ -122,16 +122,18 @@ pub async fn list_existing_sessions(
 
 /// List running, workspace-owned panes in one explicitly selected live session.
 ///
-/// Before any registry read, requires the selected session's stable ID and live
-/// daemon ID to match. The result carries the actual runtime identity for the
-/// subsequent watch. This reads registry metadata only, without attaching a pane
-/// view or reading terminal content. The deadline covers connect through detach;
+/// Checks the selected session's stable ID and live daemon ID before registry
+/// access, plus `instance` when refreshing a prior result. The result carries
+/// the actual runtime identity for the subsequent watch. This reads registry
+/// metadata only, without attaching a pane or reading terminal content.
+/// The deadline covers connect through detach;
 /// timeout, error or cancellation closes the connection without retry.
 pub async fn list_existing_panes(
     config: &Config,
     pin: &HostPin,
     identity: &UserIdentity,
     selected_session: &SessionEntry,
+    instance: Option<&str>,
     deadline: Duration,
 ) -> Result<PaneCatalog> {
     ensure!(selected_session.running, "selected session is not running");
@@ -146,7 +148,7 @@ pub async fn list_existing_panes(
         Some(SessionFence {
             session_id: &selected_session.session_id,
             daemon_id,
-            session_instance_id: None,
+            session_instance_id: instance,
         }),
     )?;
     let (session, workspaces) = timeout(

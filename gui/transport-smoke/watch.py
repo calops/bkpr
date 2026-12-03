@@ -200,16 +200,20 @@ class NativeWindow:
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
 
-    def observe_label(self, client, window, text, label, deadline, *, absent=(), bottom=False, beside=None, text_left=None):
+    def observe_label(self, client, window, text, label, deadline, *,
+                      absent=(), present=(), bottom=False, beside=None, text_left=None):
         observed = self.click_label(client, window, text, label, deadline, observe_only=True,
-                                    absent=absent, bottom=bottom, beside=beside, text_left=text_left)
+                                    absent=absent, present=present, bottom=bottom, beside=beside, text_left=text_left)
         path = self.output / f"{label}.png"
         if absent:
             observed["excluded_text"] = absent
+        if present:
+            observed["required_text"] = present
         return {**observed, "png": path.name, "sha256": digest(path)}
 
     def click_label(self, client, window, text, label, deadline, *,
-                    field=False, beside=None, bottom=False, form=False, observe_only=False, absent=(), text_left=None):
+                    field=False, beside=None, bottom=False, form=False, observe_only=False,
+                    absent=(), present=(), text_left=None):
         def find(limit):
             self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
             sampled_at = time.monotonic_ns()
@@ -218,6 +222,8 @@ class NativeWindow:
                                deadline=limit).stdout
             rows = ocr_rows(tsv)
             if any(label_matches(rows, label) for label in absent):
+                return None
+            if not all(label_matches(rows, label) for label in present):
                 return None
             if bottom:
                 with self.candidate.open("rb") as png:
