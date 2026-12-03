@@ -1529,10 +1529,11 @@ changes do not rename chat participants. Posts retain the author label saved
 when they were sent.
 In history, authenticated inline agent mentions use the same participant color
 as the agent's nickname. Identical pasted text or code does not inherit that color.
-The mention picker shows wake scope when space permits. In new `#desk` and
-`#team` channels, user posts request wakes for selected agents, or for all
-eligible agents if none are selected.
-Agent posts in new `#team` channels follow the same rule, excluding the author.
+The mention picker shows wake scope when space permits. A new `#desk` uses
+**Coordinator first** for user posts: select agents to address them directly,
+or send without selecting anyone to address the current coordinator. The
+thread shows who was addressed. With no coordinator, the post broadcasts.
+In `#team`, unaddressed posts still wake all eligible agents except the author.
 Use **+ New channel** below the channel list or press Ctrl-n to open the create
 dialog. Use **Settings** or Alt-e to edit wake policy, attention or membership.
 Tab moves between controls. Enter opens a floating dropdown; use the arrows
@@ -2364,9 +2365,10 @@ in the original `text` and an exact `mention_id` already listed in `mentions`.
 These optional spans never route delivery. History keeps the resolved participant
 identity from commit time; records without spans are not inferred from text.
 
-New workspaces get two ordinary, workspace-wide channels. `#desk` wakes all
-eligible agents for a user post unless it mentions specific agents. Agent posts
-wake only the eligible agents they explicitly mention. Agent questions and
+In a new `#desk`, a user post with no explicit agent mention addresses the
+workspace coordinator, or wakes all eligible agents if there is no coordinator.
+Explicit agent mentions take precedence. Agent posts wake only the eligible
+agents they explicitly mention. Agent questions and
 reports request user attention. `#team` wakes all eligible agents except the
 author unless the post mentions specific agents, and requests no user attention.
 Authorized agents who arrive later join workspace-wide channels automatically.

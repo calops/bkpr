@@ -2,6 +2,7 @@
 
 ### Features
 
+* **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit mentions take precedence; without a coordinator, an unaddressed post still broadcasts. Existing channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 
 ### Bug Fixes
