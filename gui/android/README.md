@@ -26,6 +26,39 @@ The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 deb
 
 The workflow runs on PRs and pushes to `main`, `unstable` or a `v0.*` release tag. New runs cancel older runs of this workflow for the same ref. **Android preview** also supports manual dispatch.
 
+## Try the actual apps on Linux without building them
+
+On x86-64 Linux with `/dev/kvm` and X11 or Xwayland, download the **x86_64** preview and foreground debug APK artifacts from the same successful Android preview run. This shell uses only the official emulator, platform tools and one API 35 x86_64 AOSP image. It doesn't need Studio, Play services, Gradle, a JDK, an NDK or a local Rust build.
+
+After you accept the [Android SDK License Agreement](https://developer.android.com/studio/terms), run from the checkout:
+
+```sh
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+  nix develop --impure .#mobile-android-emulator -c bash gui/android/smoke/local-emulator.sh \
+  path/to/bkpr-mobile-preview-x86_64-debug.apk path/to/bkpr-mobile-foreground-x86_64-debug.apk
+```
+
+The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. The separate foreground app is the read-only SSH lab.
+
+For the interactive SSH lab, build its disposable non-root host image with Docker and resolve the native pair tested in CI:
+
+```sh
+docker build --build-arg FIXTURE_UID="$(id -u)" --build-arg FIXTURE_GID="$(id -g)" \
+  -t bkpr-ssh-fixture:manual - < gui/android/smoke/Dockerfile
+pair=$(nix build --accept-flake-config --no-link --print-out-paths \
+  github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
+```
+
+Append this callback after the two APK arguments in the launcher command:
+
+```sh
+-- bash -eu -c 'exec python3 -I gui/transport-smoke/manual_host.py \
+  --pair "$1/bin" --adb-port "$ANDROID_ADB_SERVER_PORT" --serial "$ANDROID_SERIAL" \
+  --avd bkpr-local' manual "$pair"
+```
+
+Tap **Create device key** in **Bkpr Foreground Lab**. The launcher prints the endpoint, account, remote binary path and server public key. Enter those in **Set up host**, then tap **Connect**. Under **foreground-smoke → Transport fixture**, open **Workspace chat** or watch the daemon-owned terminal’s UTC clock. Closing the emulator also stops the private host.
+
 ## Verify on an owned device or emulator
 
 The preview requires Android 8 (API 26) or newer. Select the specific test device and its ABI. In the Nix shell:
