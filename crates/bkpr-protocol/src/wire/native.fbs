@@ -550,7 +550,10 @@ union ChannelRequest {
   ChannelRequestReadFile,
   ChannelRequestGetAttachmentThumbnail
 }
-table OperationChannels { request:ChannelRequest (required); }
+table OperationChannels {
+  request:ChannelRequest (required);
+  supports_coordinator_first:bool;
+}
 enum WorkspaceRole:ubyte { Coordinator = 1 }
 enum RoleOrigin:ubyte { Approval = 1, Command = 2 }
 table RoleRequestActivity { eligible:bool; }

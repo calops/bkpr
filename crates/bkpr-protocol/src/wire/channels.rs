@@ -45,6 +45,36 @@ wire_enum!(ChannelChangeKind {
     ReadPosition
 });
 
+pub(super) fn read_operation(
+    value: g::OperationChannelsRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<ChannelRequest> {
+    let request = value.request()?;
+    if !value.supports_coordinator_first()? {
+        use g::ChannelRequestRef as R;
+        let requires_support = match request {
+            R::ChannelRequestList(_)
+            | R::ChannelRequestCatalogSnapshot(_)
+            | R::ChannelRequestCatalogSubscribe(_)
+            | R::ChannelRequestSetSettings(_)
+            | R::ChannelRequestSetMembership(_)
+            | R::ChannelRequestInviteUser(_) => true,
+            R::ChannelRequestCreate(create) => {
+                let settings = create.settings()?;
+                settings.user_wake()? == g::WakePolicy::CoordinatorFirst
+                    || settings.agent_wake()? == g::WakePolicy::CoordinatorFirst
+            }
+            _ => false,
+        };
+        ensure!(
+            !requires_support,
+            "upgrade the Bkpr client for Coordinator first channel settings"
+        );
+    }
+    read_request(request, budget, depth)
+}
+
 pub(super) fn write_request(
     b: &mut Builder,
     request: &ChannelRequest,
@@ -1910,7 +1940,7 @@ mod file_request_tests {
         );
         let begin = g::ChannelRequestBeginFile::create(&mut b, channel, key, spec);
         let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
-        let channels = g::OperationChannels::create(&mut b, request);
+        let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
         assert!(decode_request(b.finish(root, None)).is_err());

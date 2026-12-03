@@ -2372,14 +2372,21 @@ Explicit agent mentions take precedence. Agent posts wake only the eligible
 agents they explicitly mention. Agent questions and
 reports request user attention. `#team` wakes all eligible agents except the
 author unless the post mentions specific agents, and requests no user attention.
-Any channel can use **Coordinator first**. If the coordinator isn't a member of
-an explicit-membership channel, an unaddressed post stays in that channel and
-wakes nobody; mention a member to wake them directly.
+You can select **Coordinator first** on ordinary channels, including `#desk`
+and `#team`; direct messages and the managed coordinator channel have fixed
+settings. If the role is held but its holder has no active conversation or
+isn't a member of this channel, an unaddressed post stays in history and wakes
+nobody. Mention a channel member to wake them directly.
 Authorized agents who arrive later join workspace-wide channels automatically.
 The session user can change these settings; reopening or repairing a workspace
 creates only missing presets. If channel storage is unavailable, the workspace
 can still open and run panes; listing or creating channels retries provisioning
 and reports any remaining storage error.
+
+Upgrade `bkpr` on the client as well as `bkprd` on the session host for
+**Coordinator first**. A newer daemon asks older clients to upgrade before
+serving the channel catalog or applying settings changes, even if none of the
+channels currently use the new policy. Pane operations aren't affected.
 
 An agent resumes its explicit memberships only when the backend's reserved
 native recovery verifies the same saved participant in the same workspace.

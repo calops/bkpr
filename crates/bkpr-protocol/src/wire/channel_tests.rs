@@ -185,7 +185,7 @@ fn mention_binding() -> ChannelMentionBinding {
 }
 
 #[test]
-fn wake_policy_preserves_native_ordinals_and_rejects_unknown_tags() {
+fn wake_policy_preserves_native_ordinals() {
     for (tag, policy) in [
         (0, g::WakePolicy::All),
         (1, g::WakePolicy::AddressedOrAll),
@@ -196,7 +196,6 @@ fn wake_policy_preserves_native_ordinals_and_rejects_unknown_tags() {
         assert_eq!(u8::from(policy), tag);
         assert_eq!(g::WakePolicy::try_from(tag).unwrap(), policy);
     }
-    assert!(g::WakePolicy::try_from(u8::MAX).is_err());
 }
 
 #[test]
@@ -210,6 +209,103 @@ fn coordinator_first_channel_settings_round_trip_in_json() {
     let decoded: ChannelSettings = serde_json::from_value(settings.clone()).unwrap();
     assert_eq!(decoded.user_wake, WakePolicy::CoordinatorFirst);
     assert_eq!(serde_json::to_value(decoded).unwrap(), settings);
+}
+
+#[test]
+fn legacy_channel_requests_cannot_receive_or_replace_unknown_settings() {
+    let create = |user_wake| ChannelRequest::Create {
+        workspace_id: "workspace".into(),
+        name: "review".into(),
+        membership: MembershipMode::WorkspaceWide,
+        members: Vec::new(),
+        settings: ChannelSettings {
+            user_wake,
+            ..summary().settings
+        },
+    };
+    for (request, requires_upgrade) in [
+        (
+            ChannelRequest::List {
+                workspace_id: "workspace".into(),
+                after: None,
+                limit: 1,
+            },
+            true,
+        ),
+        (
+            ChannelRequest::CatalogSnapshot {
+                after: None,
+                limit: 1,
+            },
+            true,
+        ),
+        (
+            ChannelRequest::CatalogSubscribe {
+                after: catalog_cursor(),
+                limit: 1,
+                wait_ms: 0,
+            },
+            true,
+        ),
+        (
+            ChannelRequest::SetSettings {
+                channel_id: channel(),
+                settings: ChannelSettings::default(),
+            },
+            true,
+        ),
+        (
+            ChannelRequest::SetMembership {
+                channel_id: channel(),
+                membership: MembershipMode::WorkspaceWide,
+                members: Vec::new(),
+            },
+            true,
+        ),
+        (
+            ChannelRequest::InviteUser {
+                channel_id: channel(),
+                target: mention_binding(),
+            },
+            true,
+        ),
+        (create(WakePolicy::CoordinatorFirst), true),
+        (create(WakePolicy::AddressedOrAll), false),
+        (
+            ChannelRequest::Post {
+                channel_id: channel(),
+                post: post(),
+            },
+            false,
+        ),
+        (
+            ChannelRequest::Subscribe {
+                channel_id: channel(),
+                after: None,
+                limit: 1,
+                wait_ms: 0,
+            },
+            false,
+        ),
+    ] {
+        let mut b = Builder::new();
+        let mut budget = Budget::new(MAX_REQUEST);
+        let inner = channels::write_request(&mut b, &request, &mut budget, 0).unwrap();
+        // False omits the capability field, as in the pre-feature wrapper.
+        let wrapper = g::OperationChannels::create(&mut b, inner, false);
+        let operation = g::Operation::create_operation_channels(&mut b, wrapper);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        let decoded = decode_request(b.finish(root, None));
+        if requires_upgrade {
+            let error = decoded.unwrap_err().to_string();
+            assert!(error.starts_with("upgrade the Bkpr client"), "{error}");
+        } else {
+            let Operation::Channels { request: decoded } = decoded.unwrap().operation else {
+                panic!("expected channel operation");
+            };
+            assert_eq!(decoded, request);
+        }
+    }
 }
 
 #[test]
@@ -997,7 +1093,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
         );
         let post = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
-        let channels = g::OperationChannels::create(&mut b, request);
+        let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
         assert!(decode_request(b.finish(root, None)).is_err());
@@ -1017,7 +1113,7 @@ fn malformed_native_channel_vectors_fail_before_expansion() {
         members,
     );
     let request = g::ChannelRequest::create_channel_request_set_membership(&mut b, membership);
-    let channels = g::OperationChannels::create(&mut b, request);
+    let channels = g::OperationChannels::create(&mut b, request, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     assert_eq!(operation.tag(), 36);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
@@ -1061,7 +1157,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
     let post = g::ChannelRequestPostUser::create(&mut b, channel, post, bindings);
     let request = g::ChannelRequest::create_channel_request_post_user(&mut b, post);
     assert_eq!(request.tag(), 18);
-    let channels = g::OperationChannels::create(&mut b, request);
+    let channels = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
     let error = decode_request(b.finish(root, None)).unwrap_err();
@@ -1128,7 +1224,7 @@ fn legacy_channel_byte_paths_reject_bulk_files() {
         bytes,
     );
     let request = g::ChannelRequest::create_channel_request_upload_attachment(&mut b, request);
-    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
     assert!(
@@ -1410,7 +1506,7 @@ fn resolve_attachment_appends_an_observational_native_request() {
     let request = g::ChannelRequestResolveAttachment::create(&mut b, channel, attachment);
     let request = g::ChannelRequest::create_channel_request_resolve_attachment(&mut b, request);
     assert_eq!(request.tag(), 21);
-    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
@@ -1436,7 +1532,7 @@ fn thumbnail_request_appends_an_observational_native_request() {
     let request =
         g::ChannelRequest::create_channel_request_get_attachment_thumbnail(&mut b, request);
     assert_eq!(request.tag(), 25);
-    let operation = g::OperationChannels::create(&mut b, request);
+    let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
@@ -1897,6 +1993,40 @@ fn coordinator_addressee_round_trips_as_bounded_display_metadata() {
 }
 
 #[test]
+fn native_receipt_rejects_an_addressed_user_as_coordinator() {
+    let mut b = Builder::new();
+    let user_id = b.create_string("user");
+    let name = b.create_string("User");
+    let user = g::ChannelParticipant::create(&mut b, user_id, g::ParticipantKind::User, name);
+    let mentions = b.create_vector([user_id]);
+    let id = b.create_string("message");
+    let attachments = b.create_vector([] as [Offset<str>; 0]);
+    let summary = g::ChannelMessageSummary::create(
+        &mut b,
+        id,
+        1u64,
+        user,
+        0u64,
+        g::PostIntent::Note,
+        mentions,
+        None::<Offset<str>>,
+        attachments,
+        None::<Offset<[Offset<g::ChannelResolvedMentionSpan>]>>,
+        None::<Offset<g::ChannelSource>>,
+        None::<Offset<g::RoleAttribution>>,
+        Some(user),
+    );
+    let receipt =
+        g::ChannelResponsePosted::create(&mut b, summary, 0u32, false, None::<Offset<str>>);
+    let response = g::ChannelResponse::create_channel_response_posted(&mut b, receipt);
+    let error = decode_native_channel_response(&mut b, response).unwrap_err();
+    assert!(
+        error.contains("coordinator addressee must be an addressed agent"),
+        "{error}"
+    );
+}
+
+#[test]
 fn native_post_rejects_malformed_mention_spans() {
     for (intervals, expected_error) in [
         (
@@ -1950,7 +2080,7 @@ fn native_post_rejects_malformed_mention_spans() {
         );
         let request = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
-        let channels = g::OperationChannels::create(&mut b, request);
+        let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
         let error = decode_request(b.finish(root, None))

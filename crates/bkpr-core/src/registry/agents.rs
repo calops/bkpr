@@ -642,7 +642,7 @@ impl Registry {
         let workspace_open = workspace_exists(&state, workspace);
         let writable = workspace_open && !state.closing_workspaces.contains(workspace);
         if caller.is_none()
-            && (!with_roster || !workspace_open || matches!(roster, RosterScope::Tenure(None)))
+            && (!with_roster || !workspace_open || matches!(roster, RosterScope::WithoutAgents))
         {
             return Ok(ChannelAuthority {
                 actor: self.channel_user(),
@@ -684,7 +684,7 @@ impl Registry {
                     if launch.channel_participant.as_ref() == Some(&actor.id) {
                         return None;
                     }
-                    if let RosterScope::Tenure(Some(holder)) = roster
+                    if let RosterScope::Tenure(holder) = roster
                         && launch.grant.launch_id != holder
                     {
                         return None;
@@ -700,10 +700,12 @@ impl Registry {
                         participants
                             .extend(state.record.registry.panes.iter().filter_map(selection));
                     }
+                    RosterScope::WithoutAgents => {}
                     RosterScope::Tenure(holder) => {
                         participants.extend(
-                            holder
-                                .and_then(|id| captures.launches.get(id))
+                            captures
+                                .launches
+                                .get(holder)
                                 .and_then(|launch| channel_pane(&state, &launch.grant.pane_id))
                                 .and_then(selection),
                         );
