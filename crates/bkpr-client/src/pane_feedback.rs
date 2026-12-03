@@ -144,7 +144,7 @@ impl NoticeCard {
                     ..body
                 },
                 base,
-                Some(1),
+                crate::appearance::Region::Error,
             );
         let mut spans = window::theme_spans(size);
         if !framed {

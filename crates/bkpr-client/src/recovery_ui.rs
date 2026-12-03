@@ -175,9 +175,9 @@ impl State {
             |layout| layout.details,
         );
         let local = view.list_rect.size(size);
-        let backgrounds = sections
-            .as_ref()
-            .map(|layout| crate::appearance::picker_backgrounds(host, layout, false));
+        let backgrounds = sections.as_ref().map(|layout| {
+            crate::appearance::picker_backgrounds(host, Region::Panel, layout, false)
+        });
         if let Some(picker) = &mut view.picker {
             picker.list.set_title(&view.owner_label);
             picker.prepare_rows(local);
@@ -185,7 +185,8 @@ impl State {
             picker.row_foregrounds(local, theme, &mut view.foregrounds);
             let compact_background = [BackgroundSpan {
                 rect: picker.list.content_layout(local).input,
-                background: crate::appearance::region_background(host, Some(6))
+                background: Region::Search
+                    .background(host)
                     .map_or(ColorSource::Default, ColorSource::Rgb),
             }];
             picker.list.apply_theme(
@@ -296,7 +297,8 @@ impl State {
                 width: local.cols,
                 height: local.rows,
             },
-            background: crate::appearance::region_background(host, None)
+            background: Region::Panel
+                .background(host)
                 .map_or(ColorSource::Default, ColorSource::Rgb),
         }];
         let painted = DetailsPaint {

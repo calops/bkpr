@@ -1191,7 +1191,12 @@ impl Editor {
                         &[layout.bounds()],
                     )
                 });
-            menu.paint_popup(choices, layout, value, (active, hover), theme, graphical);
+            let rim = if graphical {
+                window::PopupRim::Fill
+            } else {
+                window::PopupRim::Outline
+            };
+            menu.paint_popup(choices, layout, value, (active, hover), theme, rim);
             outer
         });
         surface.paint(size, lines, cursor);

@@ -142,8 +142,8 @@ impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
 
     /// Paint the popup in its own outer-local surface, with no visible cursor.
     /// Seed the surface with the host cell metrics and compose it at
-    /// [`Layout::outer`]. Only omit the Unicode rim when a graphical one is
-    /// placed. A visible hovered choice takes precedence over the active choice.
+    /// [`Layout::outer`]. Use a fill-only rim for a contrasting panel or a
+    /// placed graphical rim. A hovered choice takes precedence over the active choice.
     pub fn paint_popup(
         &self,
         surface: &mut UiSurface,
@@ -151,7 +151,7 @@ impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
         value: T,
         selection: (usize, Option<usize>),
         theme: &Theme,
-        graphical: bool,
+        rim: window::PopupRim,
     ) {
         let (active, hover) = selection;
         let size = layout.outer.size(surface.frame.size);
@@ -163,11 +163,7 @@ impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
             },
             ..layout
         };
-        let mut lines = if graphical {
-            Vec::new()
-        } else {
-            window::border_rows(size, "", window::Border::Rounded)
-        };
+        let mut lines = rim.rows(size, "");
         lines.extend(
             local
                 .indices()
@@ -186,7 +182,11 @@ impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
         surface.apply_theme(
             theme,
             Role::Panel,
-            if graphical { &spans[..1] } else { &spans },
+            if rim == window::PopupRim::Outline {
+                &spans
+            } else {
+                &spans[..1]
+            },
         );
     }
 }
@@ -405,10 +405,24 @@ mod tests {
         });
         let mut surface = UiSurface::new(size);
         let theme = Theme::default();
-        OPTIONS.paint_popup(&mut surface, layout, Choice::Some, (1, None), &theme, false);
+        OPTIONS.paint_popup(
+            &mut surface,
+            layout,
+            Choice::Some,
+            (1, None),
+            &theme,
+            window::PopupRim::Outline,
+        );
         assert_eq!(surface.frame.rows[0].cells[0].text, "╭");
         assert_eq!(surface.frame.rows[2].cells[1].text, "•");
-        OPTIONS.paint_popup(&mut surface, layout, Choice::Some, (1, None), &theme, true);
+        OPTIONS.paint_popup(
+            &mut surface,
+            layout,
+            Choice::Some,
+            (1, None),
+            &theme,
+            window::PopupRim::Fill,
+        );
         assert_eq!(surface.frame.rows[0].cells[0].text, " ");
         assert_eq!(surface.frame.rows[2].cells[1].text, "•");
         assert!(!surface.frame.cursor.visible);

@@ -46,6 +46,13 @@ pub enum Role {
     BrightAccent,
     /// Emphasized informational accent.
     BrightInfo,
+    /// Outline of the surface that owns focus.
+    FocusedBorder,
+}
+
+impl Role {
+    /// Number of semantic styles in each palette table.
+    pub const COUNT: usize = Self::FocusedBorder as usize + 1;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,11 +66,11 @@ struct Evidence {
 /// Complete resolved style tables, supplied by the application policy.
 pub struct ThemeStyles {
     /// Ordinary-surface styles, indexed by `Role as usize`.
-    pub base: [Style; 15],
+    pub base: [Style; Role::COUNT],
     /// Selection styles, indexed by `Role as usize`.
-    pub selected: [Style; 15],
+    pub selected: [Style; Role::COUNT],
     /// Panel-surface styles, indexed by `Role as usize`.
-    pub panel: [Style; 15],
+    pub panel: [Style; Role::COUNT],
 }
 
 /// Retained application-supplied styles keyed by observed color evidence and policy.
@@ -71,9 +78,9 @@ pub struct ThemeStyles {
 pub struct Theme {
     evidence: Evidence,
     policy_key: u64,
-    styles: [Style; 15],
-    selected: [Style; 15],
-    panels: [Style; 15],
+    styles: [Style; Role::COUNT],
+    selected: [Style; Role::COUNT],
+    panels: [Style; Role::COUNT],
     revision: u64,
     icon_inks: Mutex<IconInks>,
 }

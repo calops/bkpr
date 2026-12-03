@@ -1,5 +1,6 @@
 //! Bkpr's embedded decorative artwork. Generic preparation and scene resources
 //! belong to the terminal UI framework; this wrapper owns only marker policy.
+use crate::appearance::Region;
 use bkpr_protocol::{ColorSource, Frame, ImageKey, Size};
 use bkpr_tui_framework::{
     ColorProbe, Rect,
@@ -207,8 +208,8 @@ impl ChromeGraphics {
                         .unwrap_or(popup.background),
                     ..popup
                 };
-                let region = |accent| DecorationStyle {
-                    background: crate::appearance::region_background(host, accent)
+                let region = |region: Region| DecorationStyle {
+                    background: region.background(host)
                         .unwrap_or(popup.background),
                     ..popup
                 };
@@ -245,12 +246,12 @@ impl ChromeGraphics {
                     guide(None),
                     guide(Some(4)),
                     guide(Some(3)),
-                    region(None),
-                    region(Some(6)),
-                    region(Some(1)),
-                    region(Some(2)),
-                    region(Some(3)),
-                    region(Some(4)),
+                    region(Region::Panel),
+                    region(Region::Search),
+                    region(Region::Error),
+                    region(Region::Finder),
+                    region(Region::Rename),
+                    region(Region::Create),
                     sidebar_edge,
                     chat_pane(neutral),
                     chat_pane(cyan),
@@ -611,14 +612,9 @@ impl ChromeGraphics {
         card: Rect,
         text_body: Rect,
         base: u32,
-        accent: Option<u8>,
+        region: Region,
     ) -> bool {
-        let index = match accent {
-            None => 5,
-            Some(6) => 6,
-            Some(index @ 1..=4) => 6 + usize::from(index),
-            _ => return false,
-        };
+        let index = 5 + region as usize;
         if !self.0.is_enabled()
             || text_body.width == 0
             || text_body.height == 0

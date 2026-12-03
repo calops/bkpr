@@ -9,10 +9,11 @@ use bkpr_tui_framework::button::State as ButtonState;
 use bkpr_tui_framework::overlay::Placement;
 use bkpr_tui_framework::{
     ForegroundSpan, Rect, Role, RoleSpan, Theme, UiSurface,
-    window::{self, Border},
+    window::{self, PopupRim},
 };
 
 pub const SURFACE_ID: &str = "ui:tooltip";
+pub(crate) const TITLE: &str = " Details ";
 
 pub struct Content {
     rows: Vec<Paragraph>,
@@ -340,7 +341,7 @@ pub struct Popover {
     buttons: Vec<(Rect, metadata::ButtonAction)>,
     links: Vec<(u16, u16, u16, String)>,
     refresh_pending: Option<(crate::tree::Owner, CiRefreshTarget)>,
-    graphical: bool,
+    rim: Option<PopupRim>,
 }
 impl Popover {
     pub fn new(screen: Size) -> Self {
@@ -359,17 +360,18 @@ impl Popover {
             roles: Vec::new(),
             projects: Vec::new(),
             foregrounds: Vec::new(),
-            graphical: false,
+            rim: Some(PopupRim::Outline),
             buttons: Vec::new(),
             links: Vec::new(),
             refresh_pending: None,
         }
     }
-    pub(crate) fn set_graphical(&mut self, graphical: bool) -> bool {
-        if self.graphical == graphical {
+    /// Select the plain rim, or omit it when the joined material owns the edges.
+    pub(crate) fn set_rim(&mut self, rim: Option<PopupRim>) -> bool {
+        if self.rim == rim {
             return false;
         }
-        self.graphical = graphical;
+        self.rim = rim;
         self.paint_key = None;
         true
     }
@@ -633,11 +635,7 @@ impl Popover {
         let body_height = usize::from(inner.height).saturating_sub(usize::from(footer));
         self.max_scroll = wrapped.len().saturating_sub(body_height);
         self.scroll = self.scroll.min(self.max_scroll);
-        let mut lines = if self.graphical {
-            Vec::new()
-        } else {
-            window::border_rows(local, " Details ", Border::Rounded)
-        };
+        let mut lines = self.rim.map_or_else(Vec::new, |rim| rim.rows(local, TITLE));
         self.roles = window::theme_spans(local).to_vec();
         self.projects.clear();
         self.buttons.clear();
@@ -647,7 +645,7 @@ impl Popover {
                 rect: Rect {
                     x: 1,
                     y: 0,
-                    width: 9.min(local.cols - 2),
+                    width: (TITLE.len() as u16).min(local.cols - 2),
                     height: 1,
                 },
                 role: Role::Title,
@@ -929,8 +927,8 @@ impl Popover {
             self.refresh_pending = None;
         }
     }
-    /// Screen-space opaque text body; the logical frame retains its complete
-    /// outer rounded border for the plain fallback.
+    /// Screen-space opaque text body, leaving the rim and side padding free
+    /// for the joined graphical contour.
     pub(crate) fn body_rect(&self) -> Option<Rect> {
         let outer = self.rect?;
         let inner = content_rect(self.surface.frame.size);
@@ -1670,7 +1668,7 @@ mod tests {
         assert!(outer.y > 3 || outer.y + outer.height <= 3);
     }
     #[test]
-    fn graphical_padding_is_blank_and_rounded_fallback_returns_without_content_change() {
+    fn rim_changes_preserve_content_and_plain_title() {
         let registry = registry();
         let target = SidebarTarget::Pane {
             workspace: "work".into(),
@@ -1684,8 +1682,13 @@ mod tests {
         };
         let mut popup = Popover::new(screen);
         let mut original_content = None;
-        for graphical in [false, true, false] {
-            popup.set_graphical(graphical);
+        for rim in [
+            Some(PopupRim::Outline),
+            Some(PopupRim::Fill),
+            None,
+            Some(PopupRim::Outline),
+        ] {
+            popup.set_rim(rim);
             popup
                 .paint_owned(
                     Source {
@@ -1705,13 +1708,27 @@ mod tests {
                 .unwrap();
             let frame = &popup.surface.frame;
             let top = &frame.rows[0].cells;
-            if graphical {
-                assert!(top.iter().all(|cell| cell.text == " "));
-                assert!(frame.rows.iter().all(|row| row.cells[0].text == " "));
-            } else {
+            if rim == Some(PopupRim::Outline) {
                 assert_eq!(top[0].text, "╭");
                 assert_eq!(top.last().unwrap().text, "╮");
                 assert_eq!(frame.rows.last().unwrap().cells[0].text, "╰");
+            } else {
+                assert!(frame.rows.iter().all(|row| row.cells[0].text == " "));
+                assert!(
+                    frame
+                        .rows
+                        .last()
+                        .unwrap()
+                        .cells
+                        .iter()
+                        .all(|cell| cell.text == " ")
+                );
+            }
+            if rim.is_some() {
+                let title: String = top[1..10].iter().map(|cell| cell.text.as_str()).collect();
+                assert_eq!(title, " Details ");
+            } else {
+                assert!(top.iter().all(|cell| cell.text == " "));
             }
             let content = frame.rows[1..frame.rows.len() - 1]
                 .iter()

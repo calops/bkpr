@@ -173,10 +173,11 @@ pub(crate) fn joined_surface(
         },
     })
 }
-const ROLES: [Role; 15] = [
+const ROLES: [Role; Role::COUNT] = [
     Role::Base,
     Role::Panel,
     Role::Border,
+    Role::FocusedBorder,
     Role::Muted,
     Role::Title,
     Role::Selected,
@@ -205,9 +206,9 @@ pub(crate) fn hover_background(theme: &Theme, surface: ColorSource) -> ColorSour
 
 struct Recipe<'a> {
     evidence: &'a ColorProbe,
-    styles: [Style; 15],
-    selected: [Style; 15],
-    panels: [Style; 15],
+    styles: [Style; Role::COUNT],
+    selected: [Style; Role::COUNT],
+    panels: [Style; Role::COUNT],
 }
 impl Recipe<'_> {
     fn defaults(&self) -> ([u8; 3], [u8; 3]) {
@@ -232,6 +233,7 @@ impl Recipe<'_> {
         self.styles[Role::Selected as usize].inverse = true;
         self.styles[Role::Hover as usize].underline = 1;
         for (role, index) in [
+            (Role::FocusedBorder, 4),
             (Role::Accent, 4),
             (Role::Success, 2),
             (Role::Warning, 3),
@@ -265,7 +267,7 @@ impl Recipe<'_> {
             }
             self.styles[Role::Panel as usize].background = bg;
             self.styles[Role::Panel as usize].background_source = ColorSource::Rgb(bg);
-            for (role, percent) in [(Role::Muted, 65), (Role::Border, 65), (Role::Title, 88)] {
+            for (role, percent) in [(Role::Muted, 65), (Role::Border, 30), (Role::Title, 88)] {
                 let color = blend(fg, surface, percent);
                 let style = &mut self.styles[role as usize];
                 style.foreground = color;
@@ -297,6 +299,11 @@ impl Recipe<'_> {
                     style.foreground_source = ColorSource::Rgb(color);
                 }
             }
+            let accent = self.evidence.palette.get(&4).copied().unwrap_or(fg);
+            let ink = blend(blend(accent, fg, 70), surface, 58);
+            let focused = &mut self.styles[Role::FocusedBorder as usize];
+            focused.foreground = ink;
+            focused.foreground_source = ColorSource::Rgb(ink);
         }
         self.selected = self.styles.clone();
         for role in ROLES {
@@ -356,52 +363,85 @@ pub(crate) fn update_guide_theme(theme: &mut Theme, host: &ColorProbe, accent: O
     )
 }
 
-pub(crate) fn update_region_theme(
-    theme: &mut Theme,
-    host: &ColorProbe,
-    accent: Option<u8>,
-) -> bool {
-    theme.update(
-        host,
-        accent.map_or(256, |index| 257 + u64::from(index)),
-        |evidence| {
-            let mut styles = theme_styles(evidence);
-            if let Some(background) = region_background(evidence, accent) {
-                for table in [&mut styles.base, &mut styles.panel] {
-                    for role in ROLES {
-                        if !matches!(role, Role::Selected | Role::Hover) {
-                            let style = &mut table[role as usize];
-                            style.background = background;
-                            style.background_source = ColorSource::Rgb(background);
-                        }
+/// Bkpr popup faces shared by terminal cells and cached chrome materials.
+#[derive(Clone, Copy)]
+pub(crate) enum Region {
+    /// Neutral raised panel.
+    Panel,
+    /// Cyan-tinted query field.
+    Search,
+    /// Destructive action or failure.
+    Error,
+    /// Darkened pane finder body.
+    Finder,
+    /// Rename form.
+    Rename,
+    /// Creation form.
+    Create,
+}
+
+impl Region {
+    /// Choose a card's face for either its rim or its content.
+    pub(crate) fn card(self, index: usize) -> Self {
+        if index == 0 { Self::Search } else { self }
+    }
+
+    /// Resolve the face from the active palette, or retain native colors without RGB evidence.
+    pub(crate) fn background(self, host: &ColorProbe) -> Option<[u8; 3]> {
+        if !host.truecolor {
+            return None;
+        }
+        let background = host.background?;
+        let accent = match self {
+            Self::Finder => {
+                // Near black there isn't room for a distinct darker face.
+                let shade = if background.into_iter().all(|c| c < 12) {
+                    background.map(|c| c + 16)
+                } else {
+                    background.map(|c| c.saturating_sub(16))
+                };
+                return Some(shade);
+            }
+            Self::Panel => None,
+            Self::Search => Some(6),
+            Self::Error => Some(1),
+            Self::Rename => Some(3),
+            Self::Create => Some(4),
+        };
+        let foreground = host.foreground?;
+        let lifted = std::array::from_fn(|channel| {
+            encoded(linear(background[channel]) * 0.94 + linear(foreground[channel]) * 0.06)
+        });
+        Some(
+            accent
+                .and_then(|index| host.palette.get(&index))
+                .map_or(lifted, |&color| mode_tint(lifted, color, 0.65)),
+        )
+    }
+}
+
+pub(crate) fn update_region_theme(theme: &mut Theme, host: &ColorProbe, region: Region) -> bool {
+    theme.update(host, 256 + region as u64, |evidence| {
+        let mut styles = theme_styles(evidence);
+        if let Some(background) = region.background(evidence) {
+            for table in [&mut styles.base, &mut styles.panel] {
+                for role in ROLES {
+                    if !matches!(role, Role::Selected | Role::Hover) {
+                        let style = &mut table[role as usize];
+                        style.background = background;
+                        style.background_source = ColorSource::Rgb(background);
                     }
                 }
             }
-            styles
-        },
-    )
+        }
+        styles
+    })
 }
 
-/// Raised region centers follow the fork's linear-light lift and stronger tint.
-pub(crate) fn region_background(host: &ColorProbe, accent: Option<u8>) -> Option<[u8; 3]> {
-    if !host.truecolor {
-        return None;
-    }
-    let background = host.background?;
-    let foreground = host.foreground?;
-    let lifted = std::array::from_fn(|channel| {
-        encoded(linear(background[channel]) * 0.94 + linear(foreground[channel]) * 0.06)
-    });
-    Some(
-        accent
-            .and_then(|index| host.palette.get(&usize::from(index)))
-            .map_or(lifted, |&color| mode_tint(lifted, color, 0.65)),
-    )
-}
-
-/// Bkpr picker cards share one raised base, with a cyan-tinted search section.
+/// Section fills over either the card frames or their inset text bodies.
 pub(crate) fn picker_backgrounds(
     host: &ColorProbe,
+    body: Region,
     layout: &bkpr_tui_framework::picker::PickerLayout,
     framed: bool,
 ) -> [bkpr_tui_framework::BackgroundSpan; 3] {
@@ -415,7 +455,9 @@ pub(crate) fn picker_backgrounds(
                     if framed { outer } else { body }
                 },
             ),
-        background: region_background(host, (index == 0).then_some(6))
+        background: body
+            .card(index)
+            .background(host)
             .map_or(ColorSource::Default, ColorSource::Rgb),
     })
 }

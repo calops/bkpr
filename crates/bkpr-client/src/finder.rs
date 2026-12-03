@@ -5,6 +5,7 @@
 //! MIT license notice applies. Projection, identity, and retained painting here
 //! use only current supplied protocol facts, including forge, CI and tickets.
 
+use crate::appearance::Region;
 use bkpr_protocol::{
     Cursor, CursorShape, KeyAction, KeyEvent, PaneSnapshot, PaneStatus, RegistrySnapshot, Size,
 };
@@ -337,19 +338,10 @@ impl Finder {
         FinderLayout::new(size, self.compact)
     }
 
-    /// Connect compact content separators to the parent's rounded outer frame.
-    pub(crate) fn decorate_fallback(&self, frame: &mut bkpr_protocol::Frame) {
-        let content = bkpr_tui_framework::window::content(frame.size);
-        let layout = self.layout(Size {
-            cols: content.width,
-            rows: content.height,
-            ..frame.size
-        });
-        bkpr_tui_framework::window::connect_separators(
-            frame,
-            content,
-            [layout.search_rule, layout.body_rule].into_iter().flatten(),
-        );
+    /// Compact separators in the same local coordinates as the painted body.
+    pub(crate) fn compact_rules(&self, size: Size) -> [Option<Rect>; 2] {
+        let layout = self.layout(size);
+        [layout.search_rule, layout.body_rule]
     }
 
     pub fn target(&self, result: &FinderResult) -> Option<&FinderTarget> {
@@ -1182,7 +1174,7 @@ impl Finder {
                 let input = self.layout(surface.frame.size).input;
                 let tint = BackgroundSpan {
                     rect: input,
-                    background: crate::appearance::region_background(host, Some(6)).map_or(
+                    background: Region::Search.background(host).map_or(
                         bkpr_protocol::ColorSource::Default,
                         bkpr_protocol::ColorSource::Rgb,
                     ),
@@ -1199,7 +1191,7 @@ impl Finder {
                     },
                 ]
             },
-            |layout| crate::appearance::picker_backgrounds(host, &layout, false),
+            |layout| crate::appearance::picker_backgrounds(host, Region::Finder, &layout, false),
         );
         self.foregrounds.clear();
         let muted = theme.ink(Role::Muted, false);

@@ -127,12 +127,25 @@ fn intersects(a: Rect, b: Rect) -> bool {
         && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
 }
 
+#[path = "popup_perimeter.rs"]
+mod popup_perimeter;
+
 /// Cell opacity and image participation for a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SurfaceContent {
     /// Opaque cells and image placements from the frame.
     #[default]
     All,
+    /// Opaque popup with a rounded outline. Omit the outline when the composed
+    /// backgrounds around its exposed edges distinguish its fill.
+    AdaptivePopup {
+        /// Explicit popup background; unknown colors retain the outline.
+        fill: ColorSource,
+        /// Columns reserved for the title after the top-left corner.
+        title_cols: u16,
+        /// Screen cells intentionally joined to the popup, excluded from comparison.
+        attachment: Option<Rect>,
+    },
     /// Opaque cells only, covering the entire surface rectangle.
     Cells,
     /// Opaque cells inside a source-local, half-open clip. The surface origin
@@ -237,7 +250,7 @@ impl<'a> Surface<'a> {
     fn cell_rect(&self) -> Option<Rect> {
         match self.content {
             SurfaceContent::Graphics => None,
-            SurfaceContent::All | SurfaceContent::Cells => Some(self.rect),
+            SurfaceContent::All | SurfaceContent::AdaptivePopup { .. } | SurfaceContent::Cells => Some(self.rect),
             SurfaceContent::CellsClipped(clip)
             | SurfaceContent::CellsWithUnderlay(clip)
             | SurfaceContent::Annotation(clip) => {
@@ -586,18 +599,7 @@ fn clip_projections(
             output.push(p);
             continue;
         }
-        let x = p.col * size.cell_width + p.offset_x;
-        let y = p.row * size.cell_height + p.offset_y;
-        let (width, height) = if let Some(k) = p.derived {
-            (k.visible.width, k.visible.height)
-        } else if let Some((c, r)) = p.cells {
-            (
-                c * size.cell_width - p.offset_x,
-                r * size.cell_height - p.offset_y,
-            )
-        } else {
-            (p.source.width, p.source.height)
-        };
+        let geometry::Rect { x, y, width, height } = p.pixel_bounds(size);
         let left = x.max(cover.x);
         let top = y.max(cover.y);
         let right = (x + width).min(cover.x + cover.width);
@@ -943,7 +945,7 @@ fn compose_cells(
     });
     // Kitty draws below-background images only through cells left on the
     // physical default background, so such panes cannot carry a card color.
-    let native_background = (surface.content == SurfaceContent::All
+    let native_background = (matches!(surface.content, SurfaceContent::All | SurfaceContent::AdaptivePopup { .. })
         && surface
             .frame
             .placements
@@ -1648,6 +1650,9 @@ impl Renderer {
                 },
             )?;
         }
+        for (index, surface) in scene.surfaces.iter().enumerate() {
+            popup_perimeter::adapt(canvas, surface, &self.visible[index], &prepared.placements, host);
+        }
         self.aliases.retain(|key, _| retained.contains(key));
         // Rebuild visible resource requirements after layer clipping. The renderer
         // may retain bounded inactive projections only while their source survives.
@@ -1770,6 +1775,37 @@ mod scene_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stationary_popup_regains_its_outline_when_one_visible_neighbor_changes() {
+        let size = Size { cols: 12, rows: 5, cell_width: 8, cell_height: 16 };
+        let area = Rect { x: 0, y: 0, width: 12, height: 5 };
+        let card = Rect { x: 2, y: 1, width: 7, height: 3 };
+        let fill = ColorSource::Rgb([120; 3]);
+        let mut pane = blank(size);
+        let mut popup = crate::UiSurface::new(card.size(size));
+        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), "│"), None);
+        popup.frame.background = [120; 3];
+        let host = ColorProbe { truecolor: true, background: Some(pane.background), ..Default::default() };
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        for (inverse, corner) in [(false, " "), (true, "╭"), (false, " ")] {
+            let neighbor = &mut pane.rows[2].cells[9].style;
+            neighbor.foreground_source = fill;
+            neighbor.inverse = inverse;
+            let scene = Scene { size, surfaces: vec![
+                Surface { id: "pane", rect: area, frame: &pane, palette: None, content: SurfaceContent::All,
+                    selection: &[], search: &[], focused: true, faint: false },
+                Surface { id: "popup", rect: card, frame: &popup.frame, palette: None,
+                    content: SurfaceContent::AdaptivePopup { fill, title_cols: 1, attachment: None },
+                    selection: &[], search: &[], focused: false, faint: false },
+            ] };
+            renderer.render(&mut Vec::new(), &scene, &host, &mut terminal).unwrap();
+            let cells = &renderer.canvas.as_ref().unwrap().rows[1].cells;
+            assert_eq!(cells[2].text, corner);
+            assert_eq!(cells[3].text, "│");
         }
     }
 

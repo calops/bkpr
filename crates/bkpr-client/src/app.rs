@@ -1,3 +1,4 @@
+use crate::appearance::Region;
 use crate::metadata::ProjectSpan;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
@@ -1470,6 +1471,39 @@ impl App {
             | crate::keyguide::Context::History
             | crate::keyguide::Context::Search => Some(3),
             _ => None,
+        }
+    }
+
+    fn popup_rim(&self, fill: ColorSource, backdrop: ColorSource) -> window::PopupRim {
+        use window::PopupRim;
+        // Keep the existing fallback while fancy material is in flight.
+        if self.chrome_graphics_enabled && self.fancy_chrome_available {
+            return PopupRim::Outline;
+        }
+        let backdrop = if backdrop == ColorSource::Default {
+            self.colors.background.map_or(backdrop, ColorSource::Rgb)
+        } else {
+            backdrop
+        };
+        PopupRim::between(fill, backdrop)
+    }
+
+    fn sidebar_menu_rim(
+        &self,
+        outer: Rect,
+        divider: u16,
+        fill: ColorSource,
+        sidebar: ColorSource,
+        pane: ColorSource,
+    ) -> window::PopupRim {
+        use window::PopupRim;
+        if outer.x < divider && self.popup_rim(fill, sidebar) == PopupRim::Outline {
+            return PopupRim::Outline;
+        }
+        if outer.x.saturating_add(outer.width) > divider {
+            self.popup_rim(fill, pane)
+        } else {
+            PopupRim::Fill
         }
     }
 
@@ -6313,7 +6347,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let observed_ansi = previewing_inferred
                 .then(|| crate::themes::observed_ansi(&app.colors))
                 .flatten();
-            crate::appearance::update_region_theme(&mut popover_theme, ui_colors, None);
+            crate::appearance::update_region_theme(&mut popover_theme, ui_colors, Region::Panel);
             // One presentation lock; input and Coordinator callbacks run only after release.
             let mut tree = shared_tree.lock().unwrap();
             let sidebar = screen_geometry(size, tree.preferred_columns).0;
@@ -6476,7 +6510,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     u32::from(row) + 1,
                 );
             }
-            crate::appearance::update_region_theme(&mut notice_theme, ui_colors, Some(1));
+            crate::appearance::update_region_theme(&mut notice_theme, ui_colors, Region::Error);
             let has_session_notice = if rects.is_empty()
                 && let Some(text) = tree
                     .session(active_owner)
@@ -6546,6 +6580,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             } else {
                 placement.and_then(|(outer, _)| app.picker_sections(outer.size(size)))
             };
+            let picker_body = if app.finder.is_some() {
+                Region::Finder
+            } else {
+                Region::Panel
+            };
             let mut form_region = None;
             let mut modal_graphical = false;
             let mut channel_choice_rect = None;
@@ -6565,7 +6604,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         absolute(card),
                         absolute(body),
                         1 + index as u32 * 1024,
-                        (index == 0).then_some(6),
+                        picker_body.card(index),
                     );
                 }
                 modal_graphical = ready;
@@ -6580,22 +6619,22 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 && outer.width >= 40
                 && outer.height >= 8
             {
-                let accent = match &form.kind {
-                    _ if form.error.is_some() => Some(1),
+                let region = match &form.kind {
+                    _ if form.error.is_some() => Region::Error,
                     FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane => {
-                        Some(3)
+                        Region::Rename
                     }
-                    FormKind::CreateWorkspace | FormKind::CreateWindow => Some(4),
+                    FormKind::CreateWorkspace | FormKind::CreateWindow => Region::Create,
                     FormKind::TerminatePane
                     | FormKind::CloseWorkspace
                     | FormKind::CloseWindow
-                    | FormKind::StopSession(_) => Some(1),
-                    _ => None,
+                    | FormKind::StopSession(_) => Region::Error,
+                    _ => Region::Panel,
                 };
-                if graphics.decorate_region(&mut window_effects, outer, inner, 1, accent) {
-                    form_region = Some(accent);
-                    modal_graphical = true;
-                } else {
+                form_region = Some(region);
+                modal_graphical =
+                    graphics.decorate_region(&mut window_effects, outer, inner, 1, region);
+                if !modal_graphical {
                     window_effects.images.clear();
                     window_effects.placements.clear();
                 }
@@ -6629,23 +6668,79 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             popup_surface.frame.images.clear();
             popup_surface.frame.placements.clear();
             if let Some((outer, inner)) = placement {
-                let local = Size {
-                    cols: outer.width,
-                    rows: outer.height,
-                    ..size
+                let local = outer.size(size);
+                let compact_finder = app
+                    .finder
+                    .as_ref()
+                    .filter(|_| !consent_open && picker_cards.is_none());
+                let region_graphical = modal_graphical;
+                if !modal_graphical && picker_cards.is_none() && compact_finder.is_none() {
+                    modal_graphical = local.cols >= 3
+                        && local.rows >= 3
+                        && graphics.decorate_window_in_clipped(
+                            &mut window_effects,
+                            outer,
+                            true,
+                            1,
+                            &[inner],
+                        );
+                }
+                let form_palette = if let Some(region) = form_region
+                    .filter(|_| region_graphical || !modal_graphical)
+                    .or_else(|| compact_finder.map(|_| Region::Finder))
+                {
+                    crate::appearance::update_region_theme(&mut form_theme, ui_colors, region);
+                    &form_theme
+                } else {
+                    &theme
                 };
-                let border_key = (local, picker_cards.clone());
-                if window_size.as_ref() != Some(&border_key) {
-                    let rows = picker_cards.as_ref().map_or_else(
-                        || window::border_rows(local, "", window::Border::Rounded),
-                        |layout| layout.border_rows(),
+                if !modal_graphical {
+                    let backdrop = theme.background(Role::Panel, false);
+                    let card_backgrounds = picker_cards.as_ref().map(|layout| {
+                        crate::appearance::picker_backgrounds(ui_colors, picker_body, layout, true)
+                    });
+                    let fills = card_backgrounds.map_or_else(
+                        || [form_palette.background(Role::Panel, false); 3],
+                        |spans| spans.map(|span| span.background),
                     );
-                    window_roles = picker_cards.as_ref().map_or_else(
-                        || window::theme_spans(local).to_vec(),
-                        |layout| layout.border_spans(),
+                    let rules = compact_finder
+                        .map_or([None; 2], |finder| finder.compact_rules(inner.size(size)));
+                    let border_key = (
+                        local,
+                        picker_cards.clone(),
+                        fills,
+                        backdrop,
+                        app.colors.background,
+                        app.chrome_graphics_enabled && app.fancy_chrome_available,
+                        rules,
                     );
-                    window_surface.paint(local, rows, None);
-                    window_size = Some(border_key);
+                    if window_size.as_ref() != Some(&border_key) {
+                        let rims = fills.map(|fill| app.popup_rim(fill, backdrop));
+                        let (mut rows, roles) = if let Some(layout) = &picker_cards {
+                            layout.decoration(rims, fills)
+                        } else {
+                            let roles = if rims[0] == window::PopupRim::Outline {
+                                window::theme_spans(local).to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            (rims[0].rows(local, ""), roles)
+                        };
+                        rows.extend(window::separator_rows(
+                            window::content(local),
+                            rules.into_iter().flatten(),
+                        ));
+                        window_roles = roles;
+                        window_surface.paint(local, rows, None);
+                        window_size = Some(border_key);
+                    }
+                    window_surface.apply_theme_with_colors(
+                        form_palette,
+                        Role::Panel,
+                        &window_roles,
+                        &[],
+                        card_backgrounds.as_ref().map_or(&[], |spans| &spans[..]),
+                    );
                 }
                 let local = inner.size(size);
                 let pointer = app.button_pointer.and_then(|(id, (x, y))| {
@@ -6707,10 +6802,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     );
                 } else if let Some(finder) = &mut app.finder {
                     finder.paint(&mut popup_surface, local);
-                    finder.apply_theme(&mut popup_surface, &theme, ui_colors, &project_palette);
+                    finder.apply_theme(
+                        &mut popup_surface,
+                        form_palette,
+                        ui_colors,
+                        &project_palette,
+                    );
                     finder.paint_buttons(
                         &mut popup_surface.frame,
-                        &theme,
+                        form_palette,
                         pointer,
                         graphics.button_painter(true),
                     );
@@ -6733,40 +6833,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     );
                 } else if let Some(form) = &app.state.form {
                     modal(&mut popup_surface, local, form, &app.registry);
-                    let form_palette = if let Some(accent) = form_region {
-                        crate::appearance::update_region_theme(&mut form_theme, ui_colors, accent);
-                        &form_theme
-                    } else {
-                        &theme
-                    };
                     theme_modal(&mut popup_surface, form_palette, form);
-                }
-                let card_backgrounds = picker_cards
-                    .as_ref()
-                    .map(|layout| crate::appearance::picker_backgrounds(ui_colors, layout, true));
-                window_surface.apply_theme_with_colors(
-                    &theme,
-                    Role::Panel,
-                    &window_roles,
-                    &[],
-                    card_backgrounds.as_ref().map_or(&[], |spans| &spans[..]),
-                );
-                window_surface.frame.images.clear();
-                window_surface.frame.placements.clear();
-                if !consent_open
-                    && let Some(finder) = &app.finder
-                    && picker_cards.is_none()
-                {
-                    finder.decorate_fallback(&mut window_surface.frame);
-                } else if picker_cards.is_none() && form_region.is_none() {
-                    modal_graphical = raised_material(
-                        &graphics,
-                        &mut window_surface.frame,
-                        &mut window_effects,
-                        outer,
-                        1,
-                        None,
-                    );
                 }
             }
             let menu_placement = if placement.is_none() && app.diagnostic_view.is_none() {
@@ -6777,16 +6844,31 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 None
             };
             let mut sidebar_menu_graphical = false;
-            if let Some((menu, placement)) = app.sidebar_menu.as_mut().zip(menu_placement) {
-                crate::appearance::update_region_theme(&mut menu_theme, ui_colors, None);
-                menu.widget.paint(placement.outer.size(size), &menu_theme);
+            if let Some(placement) = menu_placement {
+                crate::appearance::update_region_theme(&mut menu_theme, ui_colors, Region::Panel);
                 sidebar_menu_graphical = graphics.decorate_region(
                     &mut sidebar_menu_effects,
                     placement.outer,
                     placement.content,
                     1,
-                    None,
+                    Region::Panel,
                 );
+                let rim = if sidebar_menu_graphical {
+                    window::PopupRim::Outline
+                } else {
+                    app.sidebar_menu_rim(
+                        placement.outer,
+                        sidebar.x.saturating_add(sidebar.width),
+                        menu_theme.background(Role::Panel, false),
+                        theme.background(Role::Base, false),
+                        theme.background(Role::Panel, false),
+                    )
+                };
+                app.sidebar_menu
+                    .as_mut()
+                    .expect("placed sidebar menu")
+                    .widget
+                    .paint(placement.outer.size(size), &menu_theme, rim);
                 app.overlays
                     .present(SIDEBAR_MENU, placement, OverlayPolicy::MODAL, None);
             } else if app.sidebar_menu.is_some() {
@@ -6854,9 +6936,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             );
             let mut popover_graphical = false;
             if let Some(rect) = tooltip {
-                app.popover.apply_theme(&popover_theme, &project_palette);
-                app.popover.surface.frame.images.clear();
-                app.popover.surface.frame.placements.clear();
                 if let Some((body, item)) = app.popover.body_rect().zip(item_band) {
                     let glyphs = Rect {
                         x: item.x.saturating_add(1),
@@ -6872,7 +6951,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     popover_graphical = graphics.joined_ready()
                         && graphics.decorate_joined(&mut popover_effects, 1, &[body, glyphs]);
                 }
-                if app.popover.set_graphical(popover_graphical) {
+                let rim = (!popover_graphical).then_some(window::PopupRim::Outline);
+                if app.popover.set_rim(rim) {
                     app.popover.paint_tree(
                         &tree,
                         tooltip_target,
@@ -6880,8 +6960,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         sidebar.width,
                         size,
                     );
-                    app.popover.apply_theme(&popover_theme, &project_palette);
                 }
+                app.popover.apply_theme(&popover_theme, &project_palette);
+                app.popover.surface.frame.images.clear();
+                app.popover.surface.frame.placements.clear();
                 let pointer = app
                     .button_pointer
                     .and_then(|(id, point)| (id == crate::popover::SURFACE_ID).then_some(point));
@@ -6937,17 +7019,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 image_surface.frame.images.clear();
                 image_surface.frame.placements.clear();
             }
-            let guide_rect = app.guide_geometry(size).filter(|guide| {
-                !role_open
-                    || placement.is_none_or(|(modal, _)| {
-                        guide.x + guide.width <= modal.x
-                            || modal.x + modal.width <= guide.x
-                            || guide.y + guide.height <= modal.y
-                            || modal.y + modal.height <= guide.y
-                    })
-            });
             let mut guide_draw_rect = None;
-            if let Some(rect) = guide_rect {
+            if let Some(rect) = app.guide_geometry(size) {
+                let accent = app.guide_accent();
+                crate::appearance::update_guide_theme(&mut guide_theme, ui_colors, accent);
                 graphics.retain_decoration_sources(&mut guide_effects);
                 let body = Rect {
                     x: rect.x + 2,
@@ -6956,19 +7031,29 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     height: rect.height.saturating_sub(2),
                 };
                 let rich = rect.width >= 8
-                    && graphics.decorate_guide(
-                        &mut guide_effects,
-                        rect,
-                        body,
-                        1,
-                        app.guide_accent(),
-                    );
+                    && graphics.decorate_guide(&mut guide_effects, rect, body, 1, accent);
                 let draw_rect = if rich { body } else { rect };
                 guide_draw_rect = Some(draw_rect);
                 let local = draw_rect.size(size);
-                let key = (app.guide.key, local, rich);
+                let colors = (!rich).then(|| {
+                    (
+                        guide_theme.background(Role::Panel, false),
+                        theme.background(Role::Base, false),
+                    )
+                });
+                let key = (
+                    app.guide.key,
+                    local,
+                    colors,
+                    app.colors.background,
+                    app.chrome_graphics_enabled && app.fancy_chrome_available,
+                );
                 if guide_painted != Some(key) {
-                    let (mut rows, content) = if rich {
+                    let rim = colors.map(|(fill, backdrop)| app.popup_rim(fill, backdrop));
+                    let title = app.guide_context().title();
+                    let (mut rows, content) = if let Some(rim) = rim {
+                        (rim.rows(local, title), window::content(local))
+                    } else {
                         (
                             Vec::new(),
                             Rect {
@@ -6977,15 +7062,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 width: local.cols,
                                 height: local.rows,
                             },
-                        )
-                    } else {
-                        (
-                            window::border_rows(
-                                local,
-                                app.guide_context().title(),
-                                window::Border::Rounded,
-                            ),
-                            window::content(local),
                         )
                     };
                     guide_roles.clear();
@@ -6996,10 +7072,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 rect: Rect {
                                     x: 1,
                                     y: 0,
-                                    width: (unicode_width::UnicodeWidthStr::width(
-                                        app.guide_context().title(),
-                                    ) as u16)
-                                        .min(local.cols - 2),
+                                    width: (text_width(title) as u16).min(local.cols - 2),
                                     height: 1,
                                 },
                                 role: Role::Title,
@@ -7052,22 +7125,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     guide_surface.paint(local, rows, None);
                     guide_painted = Some(key);
                 }
-                crate::appearance::update_guide_theme(
-                    &mut guide_theme,
-                    ui_colors,
-                    app.guide_accent(),
-                );
                 guide_surface.apply_theme(&guide_theme, Role::Panel, &guide_roles);
                 guide_surface.frame.images.clear();
                 guide_surface.frame.placements.clear();
                 app.overlays.present(
                     "ui:guide",
                     OverlayPlacement::framed(rect, size),
-                    if app.sidebar_menu.is_some() || app.chat.editor_open() {
-                        OverlayPolicy::PASSIVE
-                    } else {
-                        OverlayPolicy::COMPANION
-                    },
+                    OverlayPolicy::COMPANION,
                     None,
                 );
             } else {
@@ -7114,6 +7178,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     max_lines: 5,
                 },
                 &toast_theme,
+                window::PopupRim::Outline,
                 |slot, outer, body| {
                     outer.width >= 3
                         && outer.height >= 3
@@ -7839,7 +7904,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             crate::popover::SURFACE_ID => (
                                 &app.popover.surface.frame,
                                 layer.placement.outer,
-                                SurfaceContent::All,
+                                if app.chrome_graphics_enabled && app.fancy_chrome_available {
+                                    SurfaceContent::All
+                                } else {
+                                    SurfaceContent::AdaptivePopup {
+                                        fill: popover_theme.background(Role::Panel, false),
+                                        title_cols: crate::popover::TITLE.len() as u16,
+                                        attachment: item_band,
+                                    }
+                                },
                             ),
                             "ui:guide" => (
                                 &guide_surface.frame,
@@ -9541,6 +9614,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn sidebar_menu_fill_contrasts_with_both_sides_when_crossing_the_divider() {
+        use window::PopupRim;
+        let (mut app, _) = fixture();
+        app.chrome_graphics_enabled = false;
+        let sidebar = ColorSource::Rgb([5; 3]);
+        let pane = ColorSource::Rgb([180; 3]);
+        let outer = Rect {
+            x: 10,
+            y: 3,
+            width: 10,
+            height: 6,
+        };
+        let divider = 20;
+        let crossed = Rect { x: 15, ..outer };
+        let in_pane = Rect { x: 20, ..outer };
+        assert_eq!(
+            app.sidebar_menu_rim(outer, divider, pane, sidebar, pane),
+            PopupRim::Fill
+        );
+        assert_eq!(
+            app.sidebar_menu_rim(in_pane, divider, sidebar, sidebar, pane),
+            PopupRim::Fill
+        );
+        assert_eq!(
+            app.sidebar_menu_rim(crossed, divider, pane, sidebar, pane),
+            PopupRim::Outline
+        );
+        assert_eq!(
+            app.sidebar_menu_rim(crossed, divider, sidebar, sidebar, pane),
+            PopupRim::Outline
+        );
+        assert_eq!(
+            app.sidebar_menu_rim(crossed, divider, sidebar, pane, ColorSource::Default),
+            PopupRim::Outline
+        );
+    }
+
+    #[test]
     fn picker_guide_stays_visible_and_drops_submit_when_search_has_no_result() {
         let (mut app, received) = fixture();
         let size = Size {
@@ -10589,6 +10700,7 @@ pub(super) mod tests {
                 max_lines: 5,
             },
             &Theme::default(),
+            window::PopupRim::Outline,
             |_, _, _| false,
         );
     }

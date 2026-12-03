@@ -25,12 +25,13 @@ impl Picker {
         });
         self.list.paint(surface, size);
         let sections = bkpr_tui_framework::picker::PickerLayout::new(size, false);
-        let backgrounds = sections
-            .as_ref()
-            .map(|layout| crate::appearance::picker_backgrounds(host, layout, false));
+        let backgrounds = sections.as_ref().map(|layout| {
+            crate::appearance::picker_backgrounds(host, Region::Panel, layout, false)
+        });
         let compact = [BackgroundSpan {
             rect: self.list.content_layout(size).input,
-            background: crate::appearance::region_background(host, Some(6))
+            background: Region::Search
+                .background(host)
                 .map_or(ColorSource::Default, ColorSource::Rgb),
         }];
         self.list.apply_theme(

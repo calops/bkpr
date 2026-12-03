@@ -58,6 +58,26 @@ pub(super) struct Projection {
     /// Nonzero physical placement identity within the prepared frame.
     pub placement_id: usize,
 }
+impl Projection {
+    pub(super) fn pixel_bounds(&self, size: Size) -> Rect {
+        let (width, height) = if let Some(key) = self.derived {
+            (key.visible.width, key.visible.height)
+        } else if let Some((cols, rows)) = self.cells {
+            (
+                cols * size.cell_width - self.offset_x,
+                rows * size.cell_height - self.offset_y,
+            )
+        } else {
+            (self.source.width, self.source.height)
+        };
+        Rect {
+            x: self.col * size.cell_width + self.offset_x,
+            y: self.row * size.cell_height + self.offset_y,
+            width,
+            height,
+        }
+    }
+}
 /// Borrowed image resources and visible placement requirements for one output update.
 pub(super) struct Prepared<'a> {
     /// Source images indexed by the keys used by placements and derived rasters.
