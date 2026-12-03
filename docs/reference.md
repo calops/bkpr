@@ -2172,9 +2172,12 @@ readiness, native wake, post, read and processed acknowledgement evidence, raw
 and composed images, and owned process cleanup.
 
 The [showcase workflow](../.github/workflows/showcase.yml) runs after release
-publication, checks out that release's tag, and deploys the image to
-`https://calops.github.io/bkpr/showcase.png`. The README embeds this stable URL;
-the latest deployment replaces the hosted image. Manual dispatch also deploys.
+publication, photographs the binaries from that release's tag, and deploys the
+image to `https://calops.github.io/bkpr/showcase.png`. To replace the hosted
+image after fixing the capture script, run
+`gh workflow run showcase.yml --ref main -f release_tag=v0.12.0` with the
+published tag you want to photograph. This uses the controller on `main`
+without moving the tag or republishing the release.
 The existing publication graph calls it directly because releases made with
 `GITHUB_TOKEN` do not trigger another workflow's `release` event. Releases
 published separately use the `release: published` trigger.

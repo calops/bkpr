@@ -2,6 +2,11 @@ name: Refresh README showcase
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to photograph (for example v0.12.0)
+        required: true
+        type: string
   release:
     types: [published]
   workflow_call:
@@ -25,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.release_tag || github.event.release.tag_name || github.ref }}
+          fetch-depth: 0
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ github.token }}
@@ -39,9 +44,13 @@ jobs:
           skipPush: true
       - name: Resolve matching packaged executables
         id: package
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
-          binaries=$(nix build --no-link --print-out-paths .#bkpr.binaries)
-          terminfo=$(nix build --no-link --print-out-paths .#bkpr.terminfo)
+          revision=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          release="git+file://$GITHUB_WORKSPACE?rev=$revision"
+          binaries=$(nix build --no-link --print-out-paths "$release#bkpr.binaries")
+          terminfo=$(nix build --no-link --print-out-paths "$release#bkpr.terminfo")
           echo "path=$binaries" >> "$GITHUB_OUTPUT"
           echo "terminfo=$terminfo/share/terminfo" >> "$GITHUB_OUTPUT"
       - name: Capture the isolated scripted demo
