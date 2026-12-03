@@ -377,11 +377,14 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
     return {"workspace": workspace, "pane": expected}
 
 
-def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path, bkpr: Path,
-                *, file_key: bool, catalog: bool, container: bool):
+def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path | None,
+                bkpr: Path, *, file_key: bool, catalog: bool, container: bool):
+    require(handoff is not None or (container and not file_key),
+            "direct SSH execution requires the private container and a device key")
     for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc"):
         require(not os.path.lexists(path), f"refusing host-global {path}; use a disposable Linux host without it")
-    for name in ("host", "wrong-host", "client") if file_key else ("host", "wrong-host"):
+    key_names = ("host", "wrong-host", "client") if file_key else ("host", "wrong-host")
+    for name in key_names if handoff is not None else ("host",):
         owned.command([tools["ssh-keygen"], "-q", "-t", "ed25519", "-N", "", "-C", name,
                        "-f", root / name], timeout=COMMAND_TIMEOUT, cwd=root, stdin=subprocess.DEVNULL)
 
@@ -394,18 +397,28 @@ def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, hando
     if file_key and catalog:
         # The released user console uses the same fixed helper without an `exec` prefix.
         commands[f"{executable} __remote-helper --stdio"] = b"helper"
-    shell.write_text(f"#!{tools['python']} -IS\n" + f"""
+    shell_body = f"""
 import os
-from pathlib import Path
-import socket
 import sys
 
 if sys.argv[1:] != ['-c', 'bkpr-fixture-helper']:
     raise SystemExit('only the fixed Bkpr fixture entrypoint is permitted')
-# sshd supplies the request as data; only the fixed route crosses the bridge.
+# Treat the requested command as data, never as shell input.
 route = {commands!r}.get(os.environ.get('SSH_ORIGINAL_COMMAND'))
 if route is None:
     raise SystemExit('SSH original command is not on the Bkpr fixture allowlist')
+"""
+    if handoff is None:
+        shell_body += f"""
+argv = {str(bkpr)!r}, *{FIXED_SSH_ARGV!r}[route]
+os.chdir({owned.env['HOME']!r})
+os.execve(argv[0], argv, {owned.env!r})
+"""
+    else:
+        shell_body += f"""
+from pathlib import Path
+import socket
+
 with Path({str(audit)!r}).open('xb') as entry:
     entry.write(route)
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bridge:
@@ -416,7 +429,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bridge:
 if not status:
     raise SystemExit('fixed helper supervisor closed without a status')
 raise SystemExit(status[0])
-""")
+"""
+    shell.write_text(f"#!{tools['python']} -IS\n" + shell_body)
     shell.chmod(0o500)
     authorized = root / "authorized_keys"
     if file_key:
@@ -440,7 +454,7 @@ UseDNS no
 PrintMotd no
 LoginGraceTime 12
 ForceCommand bkpr-fixture-helper
-LogLevel DEBUG1
+LogLevel {'ERROR' if handoff is None else 'DEBUG1'}
 """)
     server = [tools["sshd"], "-i", "-e", "-f", sshd_config]
     if container:
@@ -531,12 +545,16 @@ def start_sshd(owned: OwnedProcesses, listener: socket.socket, server: list[str]
 
     with wait_for(accept, f"{label} client connection") as conn, log_path.open("wb") as log:
         conn.setblocking(True)
-        # Inetd consumes the already-bound connection; only the controller can admit it.
-        sshd = subprocess.Popen(server, cwd=owned.env["HOME"], env=owned.env, start_new_session=True,
-                                stdin=conn, stdout=conn, stderr=log)
+        sshd = spawn_sshd(owned, conn, server, log)
         owned.children.append((f"{label}-sshd", sshd))
         owned.discover()
     return sshd
+
+
+def spawn_sshd(owned: OwnedProcesses, conn: socket.socket, server: list[str], log) -> subprocess.Popen:
+    # Inetd consumes the already-bound connection; only the controller can admit it.
+    return subprocess.Popen(server, cwd=owned.env["HOME"], env=owned.env, start_new_session=True,
+                            stdin=conn, stdout=conn, stderr=log)
 
 
 def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list[str], argv: list,
@@ -815,37 +833,18 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         verify_device_identity()
 
 
-def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, client: Path,
-        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool,
-        container: bool) -> None:
-    cwd = Path(owned.env["HOME"])
-    watching = watch_output is not None or android is not None
+def pair_versions(owned: OwnedProcesses, bkpr: Path, bkprd: Path, cwd: Path) -> dict[str, str]:
     versions = {exe.name: owned.command([exe, "--version"], timeout=COMMAND_TIMEOUT, cwd=cwd,
                                         stdin=subprocess.DEVNULL).stdout.decode().strip()
                 for exe in (bkpr, bkprd)}
-    version = versions["bkpr"].split()[-1]
-    require(version == versions["bkprd"].split()[-1], "Bkpr pair version mismatch")
-    if catalog:
-        require(version == "0.12.0", "--catalog requires the native Bkpr v0.12.0 pair")
-    receipt["binaries"] = {exe.name: {"sha256": digest(exe), "version": versions.get(exe.name)}
-                           for exe in (bkpr, bkprd, client, tools["sshd"])}
-    ssh_root = root / "ssh"
-    ssh_root.mkdir(mode=0o700)
-    handoff = ssh_root / "stdio.sock"
-    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=android is None,
-                                    catalog=catalog or watching, container=container)
-    daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
+    require(versions["bkpr"].split()[-1] == versions["bkprd"].split()[-1], "Bkpr pair version mismatch")
+    return versions
+
+
+def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, host: Path,
+                             daemon: subprocess.Popen, defaults: dict, pane_ready: Path):
     daemon_info = request(owned, bkpr, family, host, "daemon_info")["daemon"]
     require(daemon_info["pid"] == daemon.pid, "private host socket did not identify the owned daemon")
-    pane_ready = root / "pane-ready"
-    defaults = {"argv": [str(tools["python"]), "-IS", "-c", PANE, str(pane_ready), MARKER],
-                "cwd": str(cwd), "home": str(cwd), "isolated_environment": True}
-    if watching:
-        advance = root / "pane-advance"
-        os.mkfifo(advance, 0o600)
-        defaults["argv"].extend((str(advance), json.dumps(
-            [list(CHANGING_ROWS), list(ANCHOR_ROWS), COLORS, CHANGED_MARKER, GRAPHIC],
-        )))
     opened = request(owned, bkpr, family, host, "session_open", name=SESSION, defaults=defaults, initial=None)
     endpoint = Path(opened["socket"])
     expected_socket = host.parent / hashlib.sha256(SESSION.encode()).hexdigest() / "s"
@@ -861,7 +860,42 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     pane_birth = process_identity(pid)
     require(pane_birth and owned.births.get(pid) == pane_birth["birth"] and pane_birth["state"] not in ("Z", "X"),
             "PTY application is not a live owned process")
-    before = stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd))
+    inspect = request(owned, bkpr, family, endpoint, "inspect")
+    return daemon_info, session, endpoint, created, pane_birth, stable_inspect(
+        inspect, created, Path(defaults["cwd"]), defaults["home"],
+    )
+
+
+def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, client: Path,
+        root: Path, receipt: dict, watch_output: Path | None, android: AndroidLab | None, *, catalog: bool,
+        container: bool) -> None:
+    cwd = Path(owned.env["HOME"])
+    watching = watch_output is not None or android is not None
+    versions = pair_versions(owned, bkpr, bkprd, cwd)
+    version = versions["bkpr"].split()[-1]
+    if catalog:
+        require(version == "0.12.0", "--catalog requires the native Bkpr v0.12.0 pair")
+    receipt["binaries"] = {exe.name: {"sha256": digest(exe), "version": versions.get(exe.name)}
+                           for exe in (bkpr, bkprd, client, tools["sshd"])}
+    ssh_root = root / "ssh"
+    ssh_root.mkdir(mode=0o700)
+    handoff = ssh_root / "stdio.sock"
+    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=android is None,
+                                    catalog=catalog or watching, container=container)
+    daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
+    pane_ready = root / "pane-ready"
+    defaults = {"argv": [str(tools["python"]), "-IS", "-c", PANE, str(pane_ready), MARKER],
+                "cwd": str(cwd), "home": str(cwd), "isolated_environment": True}
+    if watching:
+        advance = root / "pane-advance"
+        os.mkfifo(advance, 0o600)
+        defaults["argv"].extend((str(advance), json.dumps(
+            [list(CHANGING_ROWS), list(ANCHOR_ROWS), COLORS, CHANGED_MARKER, GRAPHIC],
+        )))
+    daemon_info, session, endpoint, created, pane_birth, before = create_fixture_workspace(
+        owned, bkpr, family, host, daemon, defaults, pane_ready,
+    )
+    pid = pane_birth["pid"]
     observe = None
     if watching:
         watch_receipt = android.receipt if android else {"display": "isolated Xvfb, Linux"}

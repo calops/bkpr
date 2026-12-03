@@ -27,6 +27,58 @@ AVD = "bkpr-ci"
 DEVICE_KEY_TYPE = b"ecdsa-sha2-nistp256"
 
 
+def select_emulator(command, server: tuple, serial: str, avd_name: str) -> tuple[tuple, dict]:
+    devices = command("list transports", *server, "devices", "-l").decode().splitlines()[1:]
+    entries = [line.split() for line in devices if line.strip()]
+    if len(entries) != 1 or entries[0][:2] != [serial, "device"]:
+        raise RuntimeError("ADB server must contain only the selected online emulator")
+    transport = next((field.partition(":")[2] for field in entries[0] if field.startswith("transport_id:")), "")
+    if not transport.isascii() or not transport.isdecimal():
+        raise RuntimeError("Selected emulator did not have an ADB transport ID")
+    adb = (*server, "-t", transport)
+    if command("check transport serial", *adb, "get-serialno").strip() != serial.encode():
+        raise RuntimeError("ADB serial changed during fixture selection")
+    avd = command("read AVD identity", *server, "-s", serial, "emu", "avd", "name").decode().splitlines()
+    if [line.strip() for line in avd] != [avd_name, "OK"]:
+        raise RuntimeError("ADB transport is not the selected private AVD")
+
+    def shell(*args: str) -> str:
+        return command("check emulator readiness", *adb, "shell", "-T", *args).decode().strip()
+
+    if shell("getprop", "ro.kernel.qemu") != "1" and shell("getprop", "ro.boot.qemu") != "1":
+        raise RuntimeError("Selected transport is not an emulator")
+    if shell("getprop", "sys.boot_completed") != "1" or shell("am", "get-current-user") != "0":
+        raise RuntimeError("Fixture requires a booted emulator running as Android user 0")
+    return adb, {"serial": serial, "avd": avd_name, "transport_id": int(transport),
+                 "sdk": shell("getprop", "ro.build.version.sdk")}
+
+
+def device_public_line(public: bytes) -> bytes:
+    fields = public.split()
+    if len(public) > 512 or len(public.splitlines()) != 1 or len(fields) != 2 or fields[0] != DEVICE_KEY_TYPE:
+        raise RuntimeError("Device did not export one OpenSSH ECDSA P-256 public key line")
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except ValueError as error:
+        raise RuntimeError("Device public key did not contain valid base64") from error
+    prefix = b"".join(struct.pack(">I", len(field)) + field for field in (DEVICE_KEY_TYPE, b"nistp256"))
+    prefix += struct.pack(">I", 65)
+    if (len(blob) != len(prefix) + 65 or not blob.startswith(prefix + b"\x04")
+            or base64.b64encode(blob) != fields[1]):
+        raise RuntimeError("Device public key did not encode an uncompressed SSH P-256 point")
+    return b" ".join(fields)
+
+
+def read_device_public_key(shell) -> bytes | None:
+    script = """
+        test ! -e files/identity && test ! -L files/identity && test ! -L files/device.pub || exit 1
+        if test -f files/device.pub; then head -c 513 files/device.pub; fi
+    """
+    public = shell("verify no private file key and read exported device public key",
+                   "run-as", PACKAGE, "sh", "-c", shlex.quote(script)).encode()
+    return device_public_line(public) if public else None
+
+
 class AndroidLab:
     def __init__(self, adb: Path, aapt2: Path, ocr: Path, port: int, env: dict[str, str],
                  output: Path, grid: dict[str, int], receipt: dict):
@@ -59,25 +111,8 @@ class AndroidLab:
         return self.command(label, *self.adb, "shell", "-T", *map(str, args), **kwargs).decode().strip()
 
     def verify_emulator(self) -> None:
-        devices = self.command("list transports", *self.adb_server, "devices", "-l").decode().splitlines()[1:]
-        entries = [line.split() for line in devices if line.strip()]
-        if len(entries) != 1 or entries[0][:2] != [SERIAL, "device"]:
-            raise RuntimeError("ADB server must contain only the online fixture emulator")
-        transport = next((field.partition(":")[2] for field in entries[0] if field.startswith("transport_id:")), "")
-        avd = self.command("read AVD identity", *self.adb, "emu", "avd", "name").decode().splitlines()
-        if not transport.isdecimal() or [line.strip() for line in avd] != [AVD, "OK"]:
-            raise RuntimeError("ADB transport is not the owned bkpr-ci AVD")
-        self.adb = (*self.adb_server, "-t", transport)
-        if self.command("check transport serial", *self.adb, "get-serialno").strip() != SERIAL.encode():
-            raise RuntimeError("ADB serial changed during fixture selection")
-        qemu = self.shell("check emulator property", "getprop", "ro.kernel.qemu")
-        if qemu != "1" and self.shell("check boot emulator property", "getprop", "ro.boot.qemu") != "1":
-            raise RuntimeError("Selected transport is not an emulator")
-        if (self.shell("check boot completion", "getprop", "sys.boot_completed") != "1"
-                or self.shell("check Android user", "am", "get-current-user") != "0"):
-            raise RuntimeError("Fixture requires a booted emulator running as Android user 0")
-        self.receipt.update(serial=SERIAL, avd=AVD, transport_id=int(transport),
-                            sdk=self.shell("read API", "getprop", "ro.build.version.sdk"))
+        self.adb, identity = select_emulator(self.command, self.adb_server, SERIAL, AVD)
+        self.receipt.update(identity)
 
     def check_apk(self, apk: Path) -> None:
         permissions = self.command("inspect APK permissions", self.aapt2, "dump", "permissions", apk).decode()
@@ -97,27 +132,7 @@ class AndroidLab:
         return f"package:{PACKAGE}" in packages.splitlines()
 
     def device_key(self) -> bytes | None:
-        script = """
-            test ! -e files/identity && test ! -L files/identity && test ! -L files/device.pub || exit 1
-            if test -f files/device.pub; then head -c 513 files/device.pub; fi
-        """
-        public = self.shell("verify no private file key and read exported device public key",
-                            "run-as", PACKAGE, "sh", "-c", shlex.quote(script)).encode()
-        if not public:
-            return None
-        fields = public.split()
-        if len(public) > 512 or len(public.splitlines()) != 1 or len(fields) != 2 or fields[0] != DEVICE_KEY_TYPE:
-            raise RuntimeError("Device did not export one OpenSSH ECDSA P-256 public key line")
-        try:
-            blob = base64.b64decode(fields[1], validate=True)
-        except ValueError as error:
-            raise RuntimeError("Device public key did not contain valid base64") from error
-        prefix = b"".join(struct.pack(">I", len(field)) + field for field in (DEVICE_KEY_TYPE, b"nistp256"))
-        prefix += struct.pack(">I", 65)
-        if (len(blob) != len(prefix) + 65 or not blob.startswith(prefix + b"\x04")
-                or base64.b64encode(blob) != fields[1]):
-            raise RuntimeError("Device public key did not encode an uncompressed SSH P-256 point")
-        return b" ".join(fields)
+        return read_device_public_key(self.shell)
 
     @contextmanager
     def installed_fixture(self, apk: Path):
