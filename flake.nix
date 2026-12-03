@@ -219,6 +219,35 @@
                 BKPR_ANDROID_EMULATOR_SDK = "${sdk}";
               }
             );
+          mobile-android-stream =
+            let
+              emulator = self.devShells.${system}.mobile-android-emulator;
+              viewer = pkgs.runCommand "bkpr-emulator-novnc" { } ''
+                mkdir "$out"
+                ln -s ${pkgs.novnc}/share/webapps/novnc/* "$out/"
+                echo '{}' > "$out/defaults.json"
+                echo '{}' > "$out/mandatory.json"
+              '';
+            in
+            pkgs.mkShellNoCC (
+              {
+                name = "bkpr-mobile-android-stream";
+                inputsFrom = [ emulator ];
+                packages = [
+                  pkgs.tigervnc
+                  pkgs.xauth
+                  pkgs.xdpyinfo
+                  pkgs.xdotool
+                  pkgs.xrandr
+                  pkgs.libxcvt
+                  pkgs.python3Packages.websockify
+                ];
+                BKPR_ANDROID_NOVNC_WEB_ROOT = "${viewer}";
+              }
+              // pkgs.lib.optionalAttrs (emulator ? BKPR_ANDROID_EMULATOR_SDK) {
+                inherit (emulator) BKPR_ANDROID_EMULATOR_SDK;
+              }
+            );
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           showcase = pkgs.mkShell {
