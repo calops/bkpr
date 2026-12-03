@@ -1,7 +1,7 @@
 //! Palette-independent section geometry for floating search pickers.
 
-use crate::{Rect, RoleSpan, window};
-use bkpr_protocol::{Frame, Size};
+use crate::{Rect, Role, RoleSpan, window};
+use bkpr_protocol::{ColorSource, Frame, Size};
 
 /// Shared search, results and optional details card geometry, in overlay cells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,8 +114,7 @@ impl PickerLayout {
         &self.cards[..self.count]
     }
 
-    /// Rim rows in Search, Results, Details order, with invariant card geometry.
-    pub fn rim_rows(&self, rims: [window::PopupRim; 3]) -> Vec<window::TextLine> {
+    fn rim_rows(&self, rims: [window::PopupRim; 3]) -> Vec<window::TextLine> {
         self.cards()
             .iter()
             .zip(rims)
@@ -139,8 +138,7 @@ impl PickerLayout {
             .collect()
     }
 
-    /// Border roles for outlined cards, leaving fill-only cards unstyled.
-    pub fn rim_spans(&self, rims: [window::PopupRim; 3]) -> Vec<RoleSpan> {
+    fn rim_spans(&self, rims: [window::PopupRim; 3]) -> Vec<RoleSpan> {
         self.cards()
             .iter()
             .zip(rims)
@@ -161,6 +159,70 @@ impl PickerLayout {
                 })
             })
             .collect()
+    }
+
+    /// Paint plain card rims and a single separator where adjoining fill-only
+    /// cards can't be distinguished by color. Content and hit bounds don't move.
+    pub fn decoration(
+        &self,
+        rims: [window::PopupRim; 3],
+        fills: [ColorSource; 3],
+    ) -> (Vec<window::TextLine>, Vec<RoleSpan>) {
+        let mut rows = self.rim_rows(rims);
+        let mut spans = self.rim_spans(rims);
+        let needs_rule = |a: usize, b: usize| {
+            rims[a] == window::PopupRim::Fill
+                && rims[b] == window::PopupRim::Fill
+                && window::PopupRim::between(fills[a], fills[b]) == window::PopupRim::Outline
+        };
+        let results = self.cards[1].0;
+        let details = self.cards[2].0;
+        let side_by_side = self.count == 3 && results.y == details.y;
+        let above_results = needs_rule(0, 1);
+        let above_details = if side_by_side {
+            needs_rule(0, 2)
+        } else {
+            self.count == 3 && needs_rule(1, 2)
+        };
+        for (area, draw) in [(results, above_results), (details, above_details)] {
+            if draw {
+                let rule = Rect { height: 1, ..area };
+                rows.push((rule, "─".repeat(usize::from(rule.width)), false));
+                spans.push(RoleSpan {
+                    rect: rule,
+                    role: Role::Border,
+                });
+            }
+        }
+        if side_by_side && needs_rule(1, 2) {
+            let rule = Rect {
+                width: 1,
+                ..details
+            };
+            spans.push(RoleSpan {
+                rect: rule,
+                role: Role::Border,
+            });
+            let junction = match (above_results, above_details) {
+                (true, true) => "┬",
+                (true, false) => "╮",
+                (false, true) => "╭",
+                (false, false) => "│",
+            };
+            rows.extend((rule.y..rule.y + rule.height).map(|y| {
+                let glyph = if y == rule.y { junction } else { "│" };
+                (
+                    Rect {
+                        y,
+                        height: 1,
+                        ..rule
+                    },
+                    glyph.into(),
+                    false,
+                )
+            }));
+        }
+        (rows, spans)
     }
 
     /// Paint rounded borders without disturbing content, resources or the caret.
@@ -269,6 +331,50 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn matching_cards_share_one_rule_without_framing_the_search_input() {
+        let body = ColorSource::Rgb([60; 3]);
+        let fills = [ColorSource::Rgb([120; 3]), body, body];
+        for cols in [64, 96] {
+            let size = Size {
+                cols,
+                rows: 22,
+                cell_width: 8,
+                cell_height: 16,
+            };
+            let layout = PickerLayout::new(size, true).unwrap();
+            let details = layout.cards()[2].0;
+            let (rows, roles) = layout.decoration([window::PopupRim::Fill; 3], fills);
+            let vertical = details.x != 0;
+            let rule = if vertical {
+                Rect {
+                    width: 1,
+                    ..details
+                }
+            } else {
+                Rect {
+                    height: 1,
+                    ..details
+                }
+            };
+            assert_eq!(
+                roles,
+                [RoleSpan {
+                    rect: rule,
+                    role: Role::Border
+                }]
+            );
+            assert_eq!(rows.len(), usize::from(rule.height));
+            for (offset, (line, glyphs, _)) in rows.iter().enumerate() {
+                assert_eq!((line.x, line.y), (rule.x, rule.y + offset as u16));
+                assert_eq!(
+                    glyphs,
+                    &(if vertical { "│" } else { "─" }).repeat(usize::from(rule.width))
+                );
+            }
+        }
     }
 
     #[test]

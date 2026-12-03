@@ -149,22 +149,23 @@ impl<T> ContextMenu<T> {
         }
         surface.frame.cursor.x = body.x;
         surface.frame.cursor.y = row(self.selected).y;
-        let [panel, top, bottom, left, right] = window::theme_spans(size);
-        surface.apply_theme(
-            theme,
-            Role::Panel,
-            &[
-                panel,
-                top,
-                bottom,
-                left,
-                right,
-                RoleSpan {
-                    rect: row(self.selected),
-                    role: Role::Selected,
-                },
-            ],
-        );
+        let [_, top, bottom, left, right] = window::theme_spans(size);
+        let spans = [
+            top,
+            bottom,
+            left,
+            right,
+            RoleSpan {
+                rect: row(self.selected),
+                role: Role::Selected,
+            },
+        ];
+        let roles = if rim == PopupRim::Outline {
+            &spans[..]
+        } else {
+            &spans[4..]
+        };
+        surface.apply_theme(theme, Role::Panel, roles);
     }
 
     /// The last painted frame, or `None` until the menu is first painted.
@@ -207,7 +208,17 @@ mod tests {
         let placement = menu.placement(screen).unwrap();
         let size = placement.outer.size(screen);
         let body = placement.content;
-        let theme = Theme::default();
+        let mut theme = Theme::default();
+        theme.update(&crate::ColorProbe::default(), 0, |_| {
+            let styles = std::array::from_fn(|_| crate::default_style());
+            let mut panel = styles.clone();
+            panel[Role::Border as usize].background = [80, 90, 100];
+            crate::ThemeStyles {
+                base: styles.clone(),
+                selected: styles,
+                panel,
+            }
+        });
         for (rim, corner) in [
             (PopupRim::Outline, "╭"),
             (PopupRim::Fill, " "),
@@ -216,6 +227,15 @@ mod tests {
             menu.paint(size, &theme, rim);
             let frame = menu.frame().unwrap();
             assert_eq!(frame.rows[0].cells[0].text, corner);
+            let role = if rim == PopupRim::Outline {
+                Role::Border
+            } else {
+                Role::Panel
+            };
+            assert_eq!(
+                frame.rows[0].cells[0].style.background,
+                theme.panel_style(role).background
+            );
             let label: String = frame.rows[1].cells[1..6]
                 .iter()
                 .map(|cell| cell.text.as_str())

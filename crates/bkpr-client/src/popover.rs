@@ -13,6 +13,7 @@ use bkpr_tui_framework::{
 };
 
 pub const SURFACE_ID: &str = "ui:tooltip";
+pub(crate) const TITLE: &str = " Details ";
 
 pub struct Content {
     rows: Vec<Paragraph>,
@@ -634,9 +635,7 @@ impl Popover {
         let body_height = usize::from(inner.height).saturating_sub(usize::from(footer));
         self.max_scroll = wrapped.len().saturating_sub(body_height);
         self.scroll = self.scroll.min(self.max_scroll);
-        let mut lines = self
-            .rim
-            .map_or_else(Vec::new, |rim| rim.rows(local, " Details "));
+        let mut lines = self.rim.map_or_else(Vec::new, |rim| rim.rows(local, TITLE));
         self.roles = window::theme_spans(local).to_vec();
         self.projects.clear();
         self.buttons.clear();
@@ -646,7 +645,7 @@ impl Popover {
                 rect: Rect {
                     x: 1,
                     y: 0,
-                    width: 9.min(local.cols - 2),
+                    width: (TITLE.len() as u16).min(local.cols - 2),
                     height: 1,
                 },
                 role: Role::Title,

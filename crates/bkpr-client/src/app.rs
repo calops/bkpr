@@ -6692,35 +6692,38 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     let card_backgrounds = picker_cards.as_ref().map(|layout| {
                         crate::appearance::picker_backgrounds(ui_colors, layout, true)
                     });
-                    let rims = card_backgrounds.map_or_else(
-                        || {
-                            [app.popup_rim(form_palette.background(Role::Panel, false), backdrop);
-                                3]
-                        },
-                        |spans| spans.map(|span| app.popup_rim(span.background, backdrop)),
+                    let fills = card_backgrounds.map_or_else(
+                        || [form_palette.background(Role::Panel, false); 3],
+                        |spans| spans.map(|span| span.background),
                     );
                     let rules = compact_finder
                         .map_or([None; 2], |finder| finder.compact_rules(inner.size(size)));
-                    let border_key = (local, picker_cards.clone(), rims, rules);
+                    let border_key = (
+                        local,
+                        picker_cards.clone(),
+                        fills,
+                        backdrop,
+                        app.colors.background,
+                        app.chrome_graphics_enabled && app.fancy_chrome_available,
+                        rules,
+                    );
                     if window_size.as_ref() != Some(&border_key) {
-                        let mut rows = picker_cards.as_ref().map_or_else(
-                            || rims[0].rows(local, ""),
-                            |layout| layout.rim_rows(rims),
-                        );
+                        let rims = fills.map(|fill| app.popup_rim(fill, backdrop));
+                        let (mut rows, roles) = if let Some(layout) = &picker_cards {
+                            layout.decoration(rims, fills)
+                        } else {
+                            let roles = if rims[0] == window::PopupRim::Outline {
+                                window::theme_spans(local).to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            (rims[0].rows(local, ""), roles)
+                        };
                         rows.extend(window::separator_rows(
                             window::content(local),
                             rules.into_iter().flatten(),
                         ));
-                        window_roles = picker_cards.as_ref().map_or_else(
-                            || {
-                                if rims[0] == window::PopupRim::Outline {
-                                    window::theme_spans(local).to_vec()
-                                } else {
-                                    Vec::new()
-                                }
-                            },
-                            |layout| layout.rim_spans(rims),
-                        );
+                        window_roles = roles;
                         window_surface.paint(local, rows, None);
                         window_size = Some(border_key);
                     }
@@ -6936,12 +6939,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     popover_graphical = graphics.joined_ready()
                         && graphics.decorate_joined(&mut popover_effects, 1, &[body, glyphs]);
                 }
-                let rim = (!popover_graphical).then(|| {
-                    app.popup_rim(
-                        popover_theme.background(Role::Panel, false),
-                        theme.background(Role::Panel, false),
-                    )
-                });
+                let rim = (!popover_graphical).then_some(window::PopupRim::Outline);
                 if app.popover.set_rim(rim) {
                     app.popover.paint_tree(
                         &tree,
@@ -7034,14 +7032,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let draw_rect = if rich { body } else { rect };
                 guide_draw_rect = Some(draw_rect);
                 let local = draw_rect.size(size);
-                let rim = (!rich).then(|| {
-                    app.popup_rim(
+                let colors = (!rich).then(|| {
+                    (
                         guide_theme.background(Role::Panel, false),
                         theme.background(Role::Base, false),
                     )
                 });
-                let key = (app.guide.key, local, rim);
+                let key = (
+                    app.guide.key,
+                    local,
+                    colors,
+                    app.colors.background,
+                    app.chrome_graphics_enabled && app.fancy_chrome_available,
+                );
                 if guide_painted != Some(key) {
+                    let rim = colors.map(|(fill, backdrop)| app.popup_rim(fill, backdrop));
                     let title = app.guide_context().title();
                     let (mut rows, content) = if let Some(rim) = rim {
                         (rim.rows(local, title), window::content(local))
@@ -7900,7 +7905,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             crate::popover::SURFACE_ID => (
                                 &app.popover.surface.frame,
                                 layer.placement.outer,
-                                SurfaceContent::All,
+                                if app.chrome_graphics_enabled && app.fancy_chrome_available {
+                                    SurfaceContent::All
+                                } else {
+                                    SurfaceContent::AdaptivePopup {
+                                        fill: popover_theme.background(Role::Panel, false),
+                                        title_cols: crate::popover::TITLE.len() as u16,
+                                        attachment: item_band,
+                                    }
+                                },
                             ),
                             "ui:guide" => (
                                 &guide_surface.frame,
