@@ -29,8 +29,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ github.token }}
@@ -45,10 +43,15 @@ jobs:
       - name: Resolve matching packaged executables
         id: package
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
-          revision=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
-          release="git+file://$GITHUB_WORKSPACE?rev=$revision"
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          published=$(gh release view --json tagName,isDraft --jq 'select(.isDraft == false) | .tagName' -- "$RELEASE_TAG")
+          test "$published" = "$RELEASE_TAG"
+          git fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          revision=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          release="git+file://$GITHUB_WORKSPACE?rev=$revision&shallow=1"
           binaries=$(nix build --no-link --print-out-paths "$release#bkpr.binaries")
           terminfo=$(nix build --no-link --print-out-paths "$release#bkpr.terminfo")
           echo "path=$binaries" >> "$GITHUB_OUTPUT"

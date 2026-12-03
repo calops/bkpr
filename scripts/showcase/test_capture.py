@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from capture import FIXTURE_BROKER_TOOLS, broker_conversation, client_command, field, ensure_success, graphics_readiness, is_fixture_broker_dialog, is_fixture_key_prompt, is_fixture_project_prompt, is_security_notice, managed_bindings, Host, Session
+from capture import has_launch_card
 from runtime import Changes, private_environment, native
 from provider import FIXTURE_API_KEY
 
@@ -48,6 +49,11 @@ class BrokerScenario:
 
 
 class CaptureTests(unittest.TestCase):
+    def test_hover_card_must_identify_the_requested_launch(self):
+        screen = "Claude and Codex\nLaunch ID: claude-id   Copy\nWorktree changes"
+        self.assertFalse(has_launch_card(screen, "codex-id"))
+        self.assertTrue(has_launch_card(screen, "claude-id"))
+
     def test_rich_readiness_requires_host_reply_and_complete_placed_frame(self):
         output = (b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=0;AAAAAA==\x1b\\"
                   b"\x1b[3;2H\x1b_Ga=p,i=7,p=1,q=1\x1b\\"

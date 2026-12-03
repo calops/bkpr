@@ -2177,7 +2177,9 @@ image to `https://calops.github.io/bkpr/showcase.png`. To replace the hosted
 image after fixing the capture script, run
 `gh workflow run showcase.yml --ref main -f release_tag=v0.12.0` with the
 published tag you want to photograph. This uses the controller on `main`
-without moving the tag or republishing the release.
+without moving the tag or republishing the release. The controller must support
+the target release's sidebar and broker API; this one uses channel tools that
+are absent from v0.11.0.
 The existing publication graph calls it directly because releases made with
 `GITHUB_TOKEN` do not trigger another workflow's `release` event. Releases
 published separately use the `release: published` trigger.

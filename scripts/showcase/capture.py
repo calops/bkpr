@@ -48,6 +48,10 @@ FIXTURE_BROKER_TOOLS = {
 }
 
 
+def has_launch_card(screen: str, launch_id: str) -> bool:
+    return f"Launch ID: {launch_id}" in screen and "Worktree changes" in screen
+
+
 def objects(value):
     if isinstance(value, str):
         with contextlib.suppress(ValueError):
@@ -916,7 +920,7 @@ The Unicode review handoff is assigned to Claude and Pi.""")
                     raise TimeoutError("Native terminal did not settle after completed conversation")
         row, = matching_rows(rc("get-text", "--extent", "screen"), "Codex · patch review")
         point_at_cell(19.5, row + 0.5)
-        content = text_ready(lambda text: "Launch ID:" in text and "Worktree changes" in text,
+        content = text_ready(lambda text: has_launch_card(text, codex_binding["launch_id"]),
                              "Visible Codex sidebar hover card on final frame")
         (evidence / "screen.txt").write_text(content)
         listing = json.loads(rc("ls"))[0]
