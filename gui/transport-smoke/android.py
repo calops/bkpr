@@ -81,7 +81,7 @@ def read_device_public_key(shell) -> bytes | None:
 
 class AndroidLab:
     def __init__(self, adb: Path, aapt2: Path, ocr: Path, port: int, env: dict[str, str],
-                 output: Path, grid: dict[str, int], receipt: dict):
+                 output: Path, grid: dict[str, int], receipt: dict, *, serial: str, local: bool):
         try:
             from PIL import Image, ImageOps
         except ImportError as error:
@@ -90,7 +90,8 @@ class AndroidLab:
         self.image = Image
         self.image_ops = ImageOps
         self.adb_server = (adb, "-H", "127.0.0.1", "-P", str(port))
-        self.adb = (*self.adb_server, "-s", SERIAL)
+        self.serial = serial
+        self.local = local
         self.aapt2 = aapt2
         self.ocr = ocr
         self.env = env
@@ -111,7 +112,13 @@ class AndroidLab:
         return self.command(label, *self.adb, "shell", "-T", *map(str, args), **kwargs).decode().strip()
 
     def verify_emulator(self) -> None:
-        self.adb, identity = select_emulator(self.command, self.adb_server, SERIAL, AVD)
+        self.adb, identity = select_emulator(self.command, self.adb_server, self.serial, AVD)
+        if self.local:
+            packages = self.shell("check pristine local AVD", "pm", "list", "packages", "-u", "--user", 0)
+            if identity["sdk"] != "35" or any(pkg in packages.splitlines() for pkg in (
+                    "package:dev.bkpr.preview", f"package:{PACKAGE}",
+            )):
+                raise RuntimeError("Local fixture requires a pristine API 35 bkpr-ci AVD")
         self.receipt.update(identity)
 
     def check_apk(self, apk: Path) -> None:
@@ -190,10 +197,19 @@ class AndroidLab:
         self.shell(f"tap {control['label']}", "input", "tap", x, y)
         return triggered
 
-    def home(self) -> None:
+    def key(self, name: str) -> None:
         if self.focused_activity() != ACTIVITY:
-            raise RuntimeError("Refusing to send Home outside the foreground fixture")
-        self.shell("send Home", "input", "keyevent", "KEYCODE_HOME")
+            raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
+        self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
+
+    def swipe_to_older(self, frame: dict) -> int:
+        if self.focused_activity() != ACTIVITY:
+            raise RuntimeError("Refusing to swipe an unfocused foreground fixture")
+        width, height = frame["size"]
+        x = width // 2
+        triggered = time.monotonic_ns()
+        self.shell("show older chat messages", "input", "swipe", x, height * 2 // 5, x, height * 4 // 5, 600)
+        return triggered
 
     def screenshot(self) -> tuple[bytes, Image, int]:
         png = self.command("capture screen", *self.adb, "exec-out", "screencap", "-p")
@@ -222,10 +238,9 @@ class AndroidLab:
         words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
         return label_control(words, label, left, top, beside=beside)
 
-    def message_visible(self, screen: Image, message: str) -> bool:
-        center = screen.crop((0, screen.height // 4, screen.width, screen.height * 3 // 4))
-        words = " ".join(row["text"] for row in self.words(center))
-        return message.casefold() in " ".join(re.findall(r"[a-z0-9]+", words.casefold()))
+    def screen_text(self, screen: Image) -> str:
+        words = " ".join(row["text"] for row in self.words(screen))
+        return " ".join(re.findall(r"[a-z0-9]+", words.casefold()))
 
     def terminal(self, screen: Image, stage: str) -> dict | None:
         # Android adds a top system inset. Recover it from the unchanging band at a known column,
@@ -245,7 +260,7 @@ class AndroidLab:
         return None
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
-                *, message: str | None = None, row: bool = False, beside=None) -> dict:
+                *, message: str | None = None, absent: str | None = None, row: bool = False, beside=None) -> dict:
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
@@ -254,10 +269,16 @@ class AndroidLab:
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
                 if scene is not None and (stage or offline) and (control := self.button(screen, button, row=row, beside=beside)):
-                    if message and not self.message_visible(screen, message):
-                        continue
-                    return {**self.save(label, png), "size": list(screen.size), "control": control,
-                            "sampled_monotonic_ns": sampled_at, **scene}
+                    text = self.screen_text(screen) if message or absent else ""
+                    if ((message is None or message.casefold() in text)
+                            and (absent is None or absent.casefold() not in text)):
+                        evidence = {}
+                        if message is not None:
+                            evidence["visible_text"] = message
+                        if absent is not None:
+                            evidence["excluded_text"] = absent
+                        return {**self.save(label, png), "size": list(screen.size), "control": control,
+                                "sampled_monotonic_ns": sampled_at, **scene, **evidence}
             time.sleep(max(0, min(0.1, deadline - time.monotonic())))
         detail = message or stage or "no live scene"
         raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")

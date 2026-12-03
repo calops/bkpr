@@ -28,10 +28,15 @@ Tesseract required):
   python3 -I gui/transport-smoke/run.py --pair target/debug \
       --android-apk PATH --serial emulator-5556 --out target/smoke/android-ssh
 
+For local runs, add --local-emulator and select a freshly booted bkpr-ci AVD
+served by its own loopback-only ADB on unused ports. Both HOME and
+ANDROID_USER_HOME must point to its private mode-0700 console home.
+
 The fixture freezes the supplied artifacts. Android generates its own SSH
-signing key and only its public key is authorized in the fixture. The script
-only installs the foreground package on the owned emulator and removes it
-afterward. Output contains acceptance metadata and screenshots, never keys.
+signing key and only its public key leaves the emulator. The fixture
+independently seeds and verifies unread chat before testing pane detach.
+The script installs and removes only the owned foreground package. Output
+contains acceptance metadata and screenshots, never credentials.
 On a host where sshd is outside PATH, pass --sshd /absolute/path/to/sshd.
 """
 
@@ -48,6 +53,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import select
 import shutil
 import signal
@@ -338,13 +344,12 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
                       "placement": placement}}
 
 
-def verify_history_observer(receipt, watch_state):
-    before = receipt["before_attach"]
-    after = receipt["after_history"] = watch_state(MARKER, 0, "before")
-    require(after is not None, "canonical terminal content disappeared during chat history")
+def verify_pane_unchanged(before, after, phase):
+    require(after is not None, f"canonical terminal content disappeared during {phase}")
     # The pane inspection revision is not a view lease or a frame-content identity.
-    changed = [key for key in before if key != "scene_revision" and before[key] != after[key]]
-    require(not changed, f"chat history changed canonical pane fields: {changed}")
+    changed = {key: (value, after[key]) for key, value in before.items()
+               if key != "scene_revision" and value != after[key]}
+    require(not changed, f"{phase} changed canonical pane fields: {changed}")
 
 
 def tracked_process(owned: OwnedProcesses, process: subprocess.Popen, label: str) -> dict:
@@ -597,6 +602,21 @@ def ssh_attempt(owned: OwnedProcesses, ssh_listener: socket.socket, server: list
     return code, stdout.read_text(), stderr.read_text(), log, helper_status
 
 
+def complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, label, route, deadline, *, key=""):
+    entry.unlink(missing_ok=True)
+    log_path = owned.evidence / f"{label}.sshd"
+    server = start_sshd(owned, listener, sshd, label, log_path)
+    status = run_forced_helper(owned, bridge, bkpr, label, deadline, lambda: server.poll() is not None, None)
+    server.wait(timeout=max(0, deadline - time.monotonic()))
+    require(status == 0 and entry.is_file() and entry.read_bytes() == route and accepted_key(log_path, key),
+            f"{label} did not complete the exact authenticated native request")
+
+
+def accepted_key(log: Path, fingerprint: str = "") -> bool:
+    return any("Accepted publickey" in line and fingerprint in line
+               for line in log.read_text(errors="replace").splitlines())
+
+
 def exercise_catalog(owned: OwnedProcesses, listener: socket.socket, bridge: socket.socket, sshd: list[str],
                      bkpr: Path, client: Path, client_env: dict[str, str], ssh_root: Path, user: str,
                      entry: Path, session: dict, metadata: dict, owner_state: Callable[[], dict],
@@ -680,7 +700,7 @@ def public_host_line(path: Path) -> str:
 
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
-                     user: str, entry: Path, watch_state, observe_scenes, detached_state) -> None:
+                     user: str, entry: Path, watch_state, observe_scenes, detached_state, verify_chat) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -700,36 +720,51 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                                   message="ssh host key pin mismatch")
         report["wrong_pin"] = {**receipt, "tap_monotonic_ns": tap, "sshd_process": server_identity,
                                "sshd_exit": code, "refused": True, "authenticated": False, "helper_entered": False}
-        return receipt["control"]
 
-    def open_remote(step, control, route, expected):
-        entry.unlink(missing_ok=True)
-        android.tap(control)
-        deadline = time.monotonic() + SSH_TIMEOUT
-        log_path = owned.evidence / f"{step}.sshd"
-        server = start_sshd(owned, listener, sshd, step, log_path)
-        status = run_forced_helper(owned, bridge, bkpr, step, deadline, lambda: server.poll() is not None, None)
-        server.wait(timeout=max(0, deadline - time.monotonic()))
-        require(status == 0 and entry.read_bytes() == route and "Accepted publickey" in log_path.read_text(),
-                f"{step} did not complete the selected native request")
-        report[step] = observed = android.capture(step, expected, deadline, row=True)
-        require_quiet(listener, report, f"after {step}")
-        return observed["control"]
+    def find(label, text, *, row=True, **kwargs):
+        report[label] = image = android.capture(label, text, time.monotonic() + COMMAND_TIMEOUT, row=row, **kwargs)
+        return image
+
+    def request_from(control, *requests):
+        triggered = android.tap(control)
+        checked = report.setdefault("ssh_requests", {})
+        for step, route in requests:
+            complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, step, route,
+                                 time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+            checked[step] = {"tap_monotonic_ns": triggered, "route": route.decode("ascii")}
 
     def discover(label, control, *, read_desk=False):
-        control = open_remote(label + "-list", control, b"list", SESSION)
-        control = open_remote(label + "-workspace", control, b"helper", WORKSPACE)
-        android.tap(control)
+        request_from(control, (label + "-list", b"list"))
+        manage = find(label + "-host-session", SESSION)
+        android.tap(manage["control"])
+        android.key("BACK")
+        find(label + "-sessions", "Manage sessions", row=False)
+        session = find(label + "-attached-session", SESSION)
+        request_from(session["control"], (label + "-workspace", b"helper"))
         if read_desk:
-            chat = android.capture("open-chat", "Workspace chat", time.monotonic() + COMMAND_TIMEOUT, row=True)
-            desk = open_remote("android-channels", chat["control"], b"helper", "#desk")
-            open_remote("android-desk-history", desk, b"helper", "No messages on this page")
-            verify_history_observer(report, watch_state)
-            for step, expected in (("channels", "Workspace chat"), ("panes", TITLE)):
-                require(android.focused_activity() == ACTIVITY, "refusing Back outside the foreground fixture")
-                android.shell("back from channel reader", "input", "keyevent", "KEYCODE_BACK")
-                android.capture("android-back-" + step, expected, time.monotonic() + COMMAND_TIMEOUT, row=True)
-        return android.capture(label + "-pane", TITLE, time.monotonic() + COMMAND_TIMEOUT, row=True)["control"]
+            chat = find("android-open-chat", "Open chat")
+            request_from(chat["control"], ("android-channels", b"helper"), ("android-recent-history", b"helper"))
+            find("android-recent-history", "Older", message=LATEST, absent=OLDEST)
+            android.key("MOVE_HOME")
+            recent_top = find("android-recent-top", "Older", message=NEXT, absent=OLDEST)
+            request_from(recent_top["control"], ("android-older-history", b"helper"))
+            anchor = find("android-older-anchor", "Read-only history", message=NEXT, absent=OLDEST)
+            swiped_at = android.swipe_to_older(anchor)
+            older = find("android-older-history", "Refresh", message=OLDEST)
+            require(anchor["sampled_monotonic_ns"] < swiped_at < older["sampled_monotonic_ns"],
+                    "the archived post was not captured after scrolling the prepended page")
+            older["swipe_monotonic_ns"] = swiped_at
+            request_from(older["control"], ("android-refresh-history", b"helper"))
+            find("android-refreshed-history", "Refresh", message=LATEST, absent=OLDEST)
+            android.key("BACK")
+            find("android-back-workspace", "Open chat")
+            report["after_history"] = after_history = watch_state(MARKER, 0, "before")
+            verify_pane_unchanged(report["before_attach"], after_history, "chat history")
+            require_quiet(listener, report, "after chat history")
+            report["chat_reader"] = verify_chat()
+        workspace = find(label + "-workspace-card", WORKSPACE)
+        android.tap(workspace["control"])
+        return find(label + "-pane", TITLE)["control"]
 
     def connect(label, control, stop, observe):
         require_quiet(listener, report, f"before {label}")
@@ -742,9 +777,9 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         def watch(helper, limit):
             attachment["helper_process"] = tracked_process(owned, helper, "Android native helper")
-            relay = log_path.read_text(errors="replace")
-            require(entry.is_file() and "Accepted publickey" in relay,
-                    f"{label} did not authenticate and enter the fixed native SSH helper")
+            require(entry.is_file() and entry.read_bytes() == b"helper"
+                    and accepted_key(log_path, device_fingerprint),
+                    f"{label} did not authenticate the device key and enter the fixed native SSH helper")
             attachment["authenticated"] = True
             disconnect = observe(helper, limit)
             require(server.poll() is None and helper.poll() is None, f"{label} ended before the stop action")
@@ -765,20 +800,26 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     report["loopback_via"] = "10.0.2.2"
     with android.installed_fixture(apk):
         android.launch()
-        report["key_setup"] = setup = android.capture("android-key-setup", "Create device key",
-                                                      time.monotonic() + COMMAND_TIMEOUT)
+        manage = find("android-sessions", "Manage sessions", row=False)
+        require_quiet(listener, report, "before opening Manage sessions")
+        android.tap(manage["control"])
+        setup = find("android-key-setup", "Create device key")
         report["android_pid"] = app_pid = android.process()
         require(android.device_key() is None, "fresh package generated a key without an explicit request")
-        require(watch_state(MARKER, 0, "before") == report["before_attach"], "app startup changed the private pane")
+        report["after_startup"] = after_startup = watch_state(MARKER, 0, "before")
+        verify_pane_unchanged(report["before_attach"], after_startup, "app startup")
         require_quiet(listener, report, "before key creation")
         key_created_at = android.tap(setup["control"])
         public = wait_for(android.device_key, "AndroidKeyStore public key export")
-        (ssh_root / "authorized_keys").write_bytes(b"restrict " + public + b"\n")
+        fingerprint = hashlib.sha256(base64.b64decode(public.split()[1], validate=True)).digest()
+        device_fingerprint = "SHA256:" + base64.b64encode(fingerprint).decode().rstrip("=")
+        with (ssh_root / "authorized_keys").open("ab") as authorized:
+            authorized.write(b"restrict " + public + b"\n")
         report["device_key"] = {"algorithm": public.split(b" ", 1)[0].decode(),
                                 "public_sha256": hashlib.sha256(public).hexdigest(),
                                 "create_tap_monotonic_ns": key_created_at, "private_key_file_absent": True}
         android.edit_host(config, public_host_line(ssh_root / "wrong-host.pub"), replace=False)
-        report["ready"] = ready = android.capture("android-ready", "Connect", time.monotonic() + COMMAND_TIMEOUT)
+        ready = find("android-ready", "Connect", row=False)
 
         def verify_device_identity():
             require(android.process() == app_pid and android.device_key() == public,
@@ -786,12 +827,13 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         reject_wrong_pin(ready["control"])
         verify_device_identity()
-        require(watch_state(MARKER, 0, "before") == report["before_attach"], "wrong pin changed the private pane")
+        report["after_wrong_pin"] = after_wrong_pin = watch_state(MARKER, 0, "before")
+        verify_pane_unchanged(report["before_attach"], after_wrong_pin, "wrong-pin Connect")
         android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=True)
-        connect_control = android.capture("android-trust-replaced", "Connect", time.monotonic() + COMMAND_TIMEOUT)["control"]
+        connect_control = find("android-trust-replaced", "Connect", row=False)["control"]
 
         def home(_control):
-            android.home()
+            android.key("HOME")
 
             def focus_left_app():
                 activity = android.focused_activity()
@@ -811,9 +853,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
         android.launch()
-        report["resumed"] = resumed = android.capture("android-resumed", "Connect", time.monotonic() + COMMAND_TIMEOUT)
+        resumed = find("android-resumed", "Connect", row=False, absent=SESSION.replace("-", " "))
         verify_device_identity()
-        require(detached_state() == first["after_detach"], "Android resume changed the detached native pane")
+        report["after_resume"] = after_resume = detached_state()
+        verify_pane_unchanged(first["after_detach"], after_resume, "Android resume")
 
         def second_watch(_helper, deadline):
             report["reconnected_render"] = image = android.capture("android-reconnected", "Disconnect", deadline, "after")
@@ -827,9 +870,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         second = connect("android-reconnect", discover("fresh-catalog", resumed["control"]), android.tap, second_watch)
         for field in ("sshd_process", "helper_process"):
             require(second[field] != first[field], f"second Connect reused the original {field}")
-        report["disconnected"] = android.capture("android-disconnected", "Connect", time.monotonic() + COMMAND_TIMEOUT)
+        find("android-disconnected", "Connect", row=False)
         require_quiet(listener, report, "after Disconnect")
-        require(detached_state() == second["after_detach"], "explicit Disconnect changed the detached native pane")
+        report["after_disconnect"] = after_disconnect = detached_state()
+        verify_pane_unchanged(second["after_detach"], after_disconnect, "explicit Disconnect")
         verify_device_identity()
 
 
@@ -880,7 +924,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     ssh_root = root / "ssh"
     ssh_root.mkdir(mode=0o700)
     handoff = ssh_root / "stdio.sock"
-    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=android is None,
+    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=True,
                                     catalog=catalog or watching, container=container)
     daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
     pane_ready = root / "pane-ready"
@@ -965,9 +1009,30 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
             bridge.bind(str(handoff))
             bridge.listen(1)
             bridge.setblocking(False)
+            if watching:
+                def console(label, argv, env, source):
+                    entry.unlink(missing_ok=True)
+                    code, output, error, _, status = ssh_attempt(owned, listener, sshd, argv, env, label,
+                                                                source=source, bridge=(bridge, bkpr))
+                    diagnostic = owned.evidence / f"{label}-helper.stderr"
+                    # The released console closes SSH after its last reply rather than sending a mux FIN.
+                    console_eof = status == 1 and diagnostic.is_file() and diagnostic.read_text().strip() in {
+                        "Error: remote multiplexed connection reached EOF", "Error: remote transport closed"}
+                    require(code == 0 and (status == 0 or console_eof) and entry.is_file()
+                            and entry.read_bytes() == b"helper",
+                            f"{label}: console exit {code}, helper exit {status}: {error}; "
+                            f"{read_tail(diagnostic) if diagnostic.is_file() else 'no helper'}; "
+                            f"last reply: {output[-512:]}")
+                    entry.unlink()
+                    return output
+
+                verify_chat = history_fixture(
+                    bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, session,
+                    created["workspace_id"], private_env(root / "chat-user"), console)
+
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 watch_state, observe_scenes, detached_state)
+                                 watch_state, observe_scenes, detached_state, verify_chat)
             elif catalog:
                 def owner_state() -> dict:
                     inventory = json.loads(owned.command([bkpr, "list"], timeout=COMMAND_TIMEOUT,
@@ -1001,26 +1066,11 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                            "remote_bkpr_bin": str(bkpr)}
                 navigate = None
                 if watch_output is not None:
-                    def console(label, argv, env, source):
-                        entry.unlink(missing_ok=True)
-                        code, output, error, _, status = ssh_attempt(owned, listener, sshd, argv, env, label,
-                                                                    source=source, bridge=(bridge, bkpr))
-                        diagnostic = owned.evidence / f"{label}-helper.stderr"
-                        # The released console closes SSH after its last reply rather than sending a mux FIN.
-                        console_eof = status == 1 and diagnostic.is_file() and diagnostic.read_text().strip() in {
-                            "Error: remote multiplexed connection reached EOF", "Error: remote transport closed"}
-                        require(code == 0 and (status == 0 or console_eof),
-                                f"{label}: console exit {code}, helper exit {status}: {error}; "
-                                f"{read_tail(diagnostic) if diagnostic.is_file() else 'no helper'}; "
-                                f"last reply: {output[-512:]}")
-                        entry.unlink()
-                        return output
-                    channel, verify_chat = history_fixture(
-                        bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, SESSION,
-                        created["workspace_id"], private_env(root / "chat-user"), console)
                     def navigate(process, deadline):
                         window_id = window.find(process, deadline)
                         controls = watch_receipt["catalog_controls"] = []
+                        controls.append(window.click_label(process, window_id, "Manage sessions",
+                                                           "open-manage-sessions", deadline, bottom=True))
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "wrong-host.pub"), deadline)
                         require(not select.select([listener], [], [], 0)[0], "saving a host opened SSH")
                         window.click_label(process, window_id, "Connect", "connect-wrong-host", deadline, bottom=True)
@@ -1032,28 +1082,44 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
                         require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
-                        def request(label, route, caption, *, bottom=False):
-                            controls.append(window.click_label(process, window_id, caption, "select-" + label, deadline, bottom=bottom))
-                            entry.unlink(missing_ok=True)
-                            server = start_sshd(owned, listener, sshd, label, root / f"{label}.sshd")
-                            require(run_forced_helper(owned, bridge, bkpr, label, deadline,
-                                                      lambda: server.poll() is not None, None) == 0
-                                    and entry.read_bytes() == route, f"GUI {label} did not complete")
-                            server.wait(timeout=max(0, deadline - time.monotonic()))
-                        request("list-sessions", b"list", "Connect", bottom=True)
-                        window.click_label(process, window_id, "Disconnect", "catalog-disconnect", deadline,
-                                           bottom=True, form=True, observe_only=True)
-                        request("list-panes", b"helper", SESSION)
-                        controls.append(window.click_label(process, window_id, WORKSPACE, "choose-workspace", deadline))
-                        request("chat-channels", b"helper", "Workspace chat")
-                        for label, caption, marker in (("chat-latest", channel, LATEST), ("chat-older", "Older", OLDEST),
-                                                       ("chat-newer", "Newer", NEXT), ("chat-refresh", "Refresh", LATEST)):
-                            request(label, b"helper", caption, bottom=label != "chat-latest")
-                            window.click_label(process, window_id, marker, label, deadline, observe_only=True)
-                        verify_history_observer(watch_receipt, watch_state)
-                        window.command("xdotool", "key", "Escape", deadline=deadline)
-                        window.click_label(process, window_id, "Workspace chat", "back-to-channels", deadline, observe_only=True)
-                        window.command("xdotool", "key", "Escape", deadline=deadline)
+                        def pick(caption, label, *, observe_only=False, bottom=False):
+                            control = window.click_label(process, window_id, caption, label, deadline,
+                                                         observe_only=observe_only, bottom=bottom)
+                            if not observe_only:
+                                controls.append(control)
+
+                        def receive(label, route=b"helper"):
+                            complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, label, route, deadline)
+
+                        def key(name):
+                            window.command("xdotool", "key", name, deadline=deadline)
+
+                        pick("Connect", "discover-host", bottom=True)
+                        receive("list-sessions", b"list")
+                        pick(SESSION, "enable-session")
+                        key("Escape")
+                        pick("Manage sessions", "back-to-sessions", observe_only=True, bottom=True)
+                        pick(SESSION, "choose-session")
+                        receive("list-panes")
+                        pick("Open chat", "open-chat")
+                        receive("chat-channels")
+                        receive("chat-latest")
+                        pick(LATEST, "recent-history", observe_only=True)
+                        key("Home")
+                        pick(NEXT, "recent-top", observe_only=True)
+                        pick("Older", "choose-older")
+                        receive("chat-older")
+                        pick("Read-only history", "older-page-loaded", observe_only=True)
+                        key("Home")
+                        pick(OLDEST, "older-history", observe_only=True)
+                        pick("Refresh", "choose-refresh")
+                        receive("chat-refresh")
+                        pick(LATEST, "refreshed-history", observe_only=True)
+                        watch_receipt["after_history"] = after_history = watch_state(MARKER, 0, "before")
+                        verify_pane_unchanged(watch_receipt["before_attach"], after_history, "chat history")
+                        key("Escape")
+                        pick("Open chat", "back-to-workspace", observe_only=True)
+                        pick(WORKSPACE, "expand-workspace")
                         controls.append(window.click_label(process, window_id, TITLE, "choose-pane", deadline))
                         entry.unlink(missing_ok=True)
                     argv = [client, "--profile", root / "profile.json", "--private-key", ssh_root / "client"]
@@ -1132,22 +1198,33 @@ def main() -> None:
     mode.add_argument("--watch", action="store_true", help="exercise the Slint lab in an isolated Xvfb")
     mode.add_argument("--catalog", action="store_true", help="exercise CLI-only SSH session and pane discovery")
     parser.add_argument("--serial", help=f"explicit Android fixture serial ({SERIAL})")
+    parser.add_argument("--local-emulator", action="store_true", help="admit a pristine locally owned bkpr-ci AVD")
     parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable (default: find sshd on PATH)")
     parser.add_argument("--container-fixture", action="store_true", help="use the disposable image's dedicated SSH account")
     parser.add_argument("--out", type=Path, required=True, help="new directory for acceptance.json and cleanup.json")
     args = parser.parse_args()
     adb_port = None
     if args.android_apk is not None:
-        if args.watch or args.catalog or args.serial != SERIAL:
-            parser.error(f"--android-apk requires --serial {SERIAL} and is incompatible with --watch and --catalog")
+        if args.watch or args.catalog:
+            parser.error("--android-apk is incompatible with --watch and --catalog")
+        if args.local_emulator:
+            serial = re.fullmatch(r"emulator-([1-9][0-9]{3,4})", args.serial or "")
+            if not serial or int(serial[1]) not in range(5554, 5683, 2):
+                parser.error("--local-emulator requires an explicit even emulator console serial")
+        elif args.serial != SERIAL:
+            parser.error(f"--android-apk on CI requires --serial {SERIAL}")
         raw_port = os.environ.get("ANDROID_ADB_SERVER_PORT", "")
         if not raw_port.isascii() or not raw_port.isdecimal() or len(raw_port) > 5:
             parser.error("set ANDROID_ADB_SERVER_PORT to the private ADB server port")
         adb_port = int(raw_port)
         if not 1024 <= adb_port <= 65535 or adb_port == 5037:
             parser.error("set ANDROID_ADB_SERVER_PORT to a nondefault, unprivileged private port")
-    elif args.serial is not None:
-        parser.error("--serial requires --android-apk")
+        if args.local_emulator:
+            console_port = int(serial[1])
+            if adb_port in (console_port, console_port + 1):
+                parser.error("ADB and emulator console ports must be different")
+    elif args.serial is not None or args.local_emulator:
+        parser.error("--serial and --local-emulator require --android-apk")
     if (sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid()
             or os.getgid() != os.getegid() or "SUDO_UID" in os.environ):
         parser.error("requires the current unprivileged Linux user (no root, sudo or set-ID)")
@@ -1162,7 +1239,9 @@ def main() -> None:
     tools["sshd"] = unprivileged_native(args.sshd)
     tools["python"] = unprivileged_native(sys.executable)
     if args.watch:
-        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract", "ssh"))
+        tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract"))
+    if args.watch or adb_port is not None:
+        tools["ssh"] = unprivileged_native("ssh")
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     out = args.out.resolve()
     receipt: dict = {"accepted": False}
@@ -1185,12 +1264,25 @@ def main() -> None:
                 sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
                 aapt2 = shutil.which("aapt2") or (Path(sdk) / "build-tools/35.0.0/aapt2" if sdk else "aapt2")
                 android_home = Path(os.environ["ANDROID_USER_HOME"]).resolve(strict=True)
-                run_root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-                require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-                        and android_home.parent.parent == run_root
-                        and android_home.parent.name.startswith("bkpr-emulator.")
-                        and android_home.name == "android" and Path.home().resolve() == android_home,
-                        "connected smoke requires the hosted emulator's private console home")
+                if args.local_emulator:
+                    token = (android_home / ".emulator_console_auth_token").lstat()
+                    home = android_home.stat()
+                    require(Path.home().resolve() == android_home
+                            and android_home != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+                            and stat.S_ISDIR(home.st_mode) and home.st_uid == os.getuid() and not home.st_mode & 0o077
+                            and stat.S_ISREG(token.st_mode) and token.st_uid == os.getuid()
+                            and not token.st_mode & 0o077 and token.st_size > 0,
+                            "local smoke requires its own private console home and emulator auth token")
+                    # Connecting by explicit port must not start a replacement ADB server.
+                    with socket.create_connection(("127.0.0.1", adb_port), timeout=1):
+                        pass
+                else:
+                    run_root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+                    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                            and android_home.parent.parent == run_root
+                            and android_home.parent.name.startswith("bkpr-emulator.")
+                            and android_home.name == "android" and Path.home().resolve() == android_home,
+                            "connected smoke requires the hosted emulator's private console home")
                 adb_env = {name: os.environ[name] for name in (
                     "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME", "ANDROID_AVD_HOME",
                     "LD_LIBRARY_PATH", "TESSDATA_PREFIX",
@@ -1198,7 +1290,7 @@ def main() -> None:
                 adb_env.update(HOME=str(android_home), LANG="C")
                 android = AndroidLab(unprivileged_native("adb"), unprivileged_native(aapt2),
                                      unprivileged_native("tesseract"), adb_port, adb_env, out, SIZE,
-                                     receipt.setdefault("android", {}))
+                                     receipt.setdefault("android", {}), serial=args.serial, local=args.local_emulator)
             else:
                 client_name = "bkpr-foreground-pane" if args.watch else "bkpr-foreground-transport"
                 client = freeze(args.client, bin_dir / client_name)

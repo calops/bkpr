@@ -1,6 +1,6 @@
 use super::{Config, HostPin, HostProfile};
 use anyhow::{Context, Result, ensure};
-use bkpr_mobile_preview::{ForegroundPane, HostDraft};
+use bkpr_mobile_preview::{CatalogRoute, ForegroundPane, HostDraft};
 use slint::ComponentHandle;
 use std::{
     path::{Path, PathBuf},
@@ -37,12 +37,12 @@ impl SavedHost {
     /// Bind one window to a file in a caller-owned private directory. Initial load only reads local state.
     pub fn bind(view: &ForegroundPane, path: PathBuf) -> Self {
         let owner = Self(path.into());
-        view.set_profile_controls(true);
         let (weak, store) = (view.as_weak(), owner.clone());
         view.on_edit_profile(move || {
             if let Some(view) = weak.upgrade()
                 && view.get_can_connect()
                 && !view.get_active()
+                && view.get_route() == CatalogRoute::Manage
             {
                 store.run(&view, After::Open, HostProfile::load);
             }
@@ -124,7 +124,11 @@ impl SavedHost {
                             view.set_profile_initial(
                                 profile.as_ref().map(draft).unwrap_or_default(),
                             );
-                            view.set_profile_open(matches!(after, After::Open));
+                            view.set_profile_open(
+                                matches!(after, After::Open)
+                                    && view.get_route() == CatalogRoute::Manage
+                                    && view.get_can_connect(),
+                            );
                             match after {
                                 After::Saved => {
                                     view.set_message("Host saved. Connect when ready.".into())

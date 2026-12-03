@@ -2,7 +2,8 @@ import { Theme } from "components/theme.slint";
 import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
-import { WorkspaceChat } from "components/workspace-chat.slint";
+import { WorkspaceChat, ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
+export { ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalFont } from "components/terminal-font.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
@@ -11,12 +12,11 @@ import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
 import { HostCard } from "components/host-card.slint";
 import { NewWorkspacePage } from "components/new-workspace.slint";
 
-import { ForegroundCatalog, CatalogItem } from "components/foreground-catalog.slint";
-export { CatalogItem } from "components/foreground-catalog.slint";
+import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions } from "components/foreground-catalog.slint";
+export { CatalogOverview, CatalogRoute, CatalogSessions } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
-import { ChannelReader, ChatRow } from "components/channel-reader.slint";
-export { ChatRow } from "components/channel-reader.slint";
+import { ChannelReader } from "components/channel-reader.slint";
 
 component PhoneWindow inherits Window {
     in property <bool> handle-back;
@@ -72,7 +72,7 @@ export component AppWindow inherits PhoneWindow {
     private property <bool> compact: root.usable-height < 630px;
     private property <length> gutter: root.usable-width < 345px ? 13px : root.usable-width < 500px ? 18px : 24px;
     // Chat routes occupy one slot per channel directly below desk-route.
-    private property <int> sessions-route: root.desk-route - root.channel-names.length;
+    private property <int> sessions-route: root.desk-route - root.channels.length;
     private property <int> workspace-entry: root.sessions-route - 1;
     private property <int> attach-route: root.sessions-route - 2;
     private property <int> host-route: root.sessions-route - 3;
@@ -107,10 +107,10 @@ export component AppWindow inherits PhoneWindow {
     private property <float> list-progress: root.listing || root.attaching || root.configuring ? 0 : 1;
     // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
     private property <int> desk-route: -3;
-    in property <[string]> channel-names;
+    in property <[ChannelChoice]> channels;
     private property <bool> chatting: root.view <= root.desk-route && root.view > root.sessions-route;
-    private property <int> channel: clamp(root.desk-route - root.selected-pane, 0, max(0, root.channel-names.length - 1));
-    private property <int> thread-index: root.channel-names.length * root.selected-workspace + root.channel;
+    private property <int> channel: clamp(root.desk-route - root.selected-pane, 0, max(0, root.channels.length - 1));
+    private property <int> thread-index: root.channels.length * root.selected-workspace + root.channel;
     private property <bool> showing-pane: root.view >= 0;
     private property <bool> picking-agent: root.view == -2;
     private property <int> selected-workspace: 0;
@@ -404,10 +404,12 @@ export component AppWindow inherits PhoneWindow {
             width: parent.width; height: parent.height;
             visible: root.selected-pane <= root.desk-route && (root.chatting || root.navigation-progress > 0);
             active: root.chatting;
-            workspace: root.workspaces[root.selected-workspace];
+            property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
+            workspace-name: self.workspace.name;
+            samples: root.channel == 0 ? self.workspace.desk : root.channel == 1 ? self.workspace.team : [];
             session-name: root.session.name;
             channel: root.channel;
-            channel-names: root.channel-names;
+            channels: root.channels;
             draft: root.drafts[root.thread-index];
             posted: root.posted-messages[root.thread-index];
             back => { root.go-back(); }
@@ -497,7 +499,6 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> message: "Connecting to pane…";
     in property <string> key-fingerprint;
     in property <string> device-public-key;
-    in property <bool> profile-controls;
     in property <bool> profile-busy;
     in-out property <bool> profile-open;
     in property <HostDraft> profile-initial;
@@ -505,133 +506,119 @@ export component ForegroundPane inherits PhoneWindow {
     callback edit-profile();
     callback save-profile(HostDraft);
     callback forget-profile();
-    in property <string> catalog-heading;
-    in property <[CatalogItem]> catalog-items;
-    in property <string> catalog-action-label;
-    callback catalog-action();
+    in property <CatalogRoute> route;
+    in property <CatalogSessions> catalog-sessions;
+    in property <CatalogOverview> catalog-overview;
+    in property <[int]> shown-sessions;
+    in property <[bool]> attachment-flags;
+    in property <string> expand-workspace;
+    callback manage-sessions();
+    callback toggle-session(string, bool);
+    callback open-session(string, string);
+    callback open-pane(string, string);
+    callback open-workspace-chat(string);
     in property <bool> reading-chat;
+    private property <float> chat-progress: root.reading-chat ? 1 : 0;
+    animate chat-progress { duration: Theme.navigation; easing: Theme.curve; }
     in property <string> chat-session;
     in property <string> chat-workspace;
-    in property <string> chat-name;
-    in property <[ChatRow]> chat-rows;
+    in property <string> chat-channel-id;
+    in property <int> chat-channel: -1;
+    in property <[ChannelChoice]> chat-channels;
+    in property <string> chat-channels-action-label;
+    in property <[ChatPage]> chat-history;
+    in property <[ChatRow]> chat-inserted;
+    in property <int> chat-history-revision;
     in property <bool> chat-older;
     in property <bool> chat-newer;
     in property <bool> chat-busy;
     in property <string> chat-error;
     callback read-page(int);
-    callback choose-item(string);
+    callback choose-chat-channel(string);
+    callback page-chat-channels();
     callback navigate-back();
     in property <bool> key-busy;
     in property <bool> key-error;
-    private property <bool> confirm-forget;
-    private property <bool> show-public-key: !root.active && root.device-public-key != "";
+    private property <bool> watching: root.route == CatalogRoute.pane;
+    private property <float> profile-progress: root.profile-open ? 1 : 0;
+    animate profile-progress { duration: Theme.navigation; easing: Theme.curve; }
     callback manage-key(bool);
-    changed can-connect => { if (!root.can-connect) { root.confirm-forget = false; } }
     callback toggle-connection();
     title: "Bkpr · Foreground pane";
     preferred-width: 430px;
     preferred-height: 840px;
     background: Theme.inset;
     if Recording.columns > 0: TerminalScene {}
-    handle-back: root.manual-connection && root.active && !root.profile-open;
-    commit-back => { root.navigate-back(); }
-    changed catalog-heading => { if (root.catalog-heading != "") { root.focus-navigation(); } }
-    if root.manual-connection && root.catalog-heading != "": ForegroundCatalog {
-        x: 16px; width: max(0px, root.usable-width - 32px);
-        y: 66px; height: max(0px, root.usable-height - self.y - 74px);
-        heading: root.catalog-heading; empty-text: root.message; items: root.catalog-items;
-        action-label: root.catalog-action-label; action => { root.catalog-action(); }
-        chosen(id) => { root.choose-item(id); }
+    handle-back: root.manual-connection && root.route != CatalogRoute.sessions && !root.profile-open;
+    commit-back => {
+        if (root.reading-chat) { connected-chat.go-back(); }
+        else { root.navigate-back(); }
     }
-    if root.manual-connection && root.active && !root.reading-chat: BackButton {
-        label: "Back"; activated => { root.navigate-back(); }
+    changed route => { if (!root.profile-open) { root.focus-navigation(); } }
+    changed profile-open => { if (!root.profile-open) { root.focus-navigation(); } }
+    if root.manual-connection: ForegroundCatalog {
+        width: root.usable-width; height: root.usable-height;
+        visible: !root.watching;
+        enabled: root.can-connect && !root.profile-open && !root.reading-chat && !root.watching;
+        route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
+        shown: root.shown-sessions; attachment-flags: root.attachment-flags;
+        expand-workspace: root.expand-workspace;
+        active: root.active; message: root.message;
+        profile: root.profile-initial; profile-busy: root.profile-busy; profile-error: root.profile-error;
+        device-key-controls: root.device-key-controls;
+        key-busy: root.key-busy; key-error: root.key-error;
+        key-fingerprint: root.key-fingerprint; device-public-key: root.device-public-key;
+        manage-sessions => { root.manage-sessions(); }
+        toggle-session(id, attached) => { root.toggle-session(id, attached); }
+        open-session(id, workspace) => { root.open-session(id, workspace); }
+        open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
+        open-workspace-chat(id) => { root.open-workspace-chat(id); }
+        toggle-connection => { root.toggle-connection(); }
+        edit-profile => { root.edit-profile(); }
+        manage-key(forget) => { root.manage-key(forget); }
+        back => { root.navigate-back(); }
     }
-    if !root.reading-chat && !root.profile-open && Recording.columns == 0 && root.catalog-heading == "": Text {
-        x: 16px; width: max(0px, root.usable-width - 32px);
-        text: (!root.active && root.profile-controls && root.profile-initial.address != ""
-            ? root.profile-initial.user + " @ " + root.profile-initial.address + "\n\n" : "")
-            + (!root.active && root.profile-error != "" ? root.profile-error : root.message);
-        color: Theme.ink; wrap: word-wrap;
-        horizontal-alignment: center; vertical-alignment: center;
-    }
-    if root.manual-connection && root.active && !root.reading-chat && !root.profile-open: GlassIconButton {
-        x: max(0px, root.usable-width - self.width - 16px);
-        y: max(0px, root.usable-height - self.height - 16px);
-        label: "Disconnect"; icon: @image-url("icons/server.svg");
-        activated => { root.toggle-connection(); }
-    }
-    if root.manual-connection && !root.active && !root.profile-open && !root.reading-chat: Rectangle {
-        private property <length> row-gap: 8px;
-        private property <length> key-row-height: 44px;
-        private property <bool> stack-actions: forget.visible && primary.width + forget.width + self.row-gap > self.width;
-
-        // PhoneWindow inserts this into the safe area, but explicit parent bindings here see the full window.
-        x: 16px; width: max(0px, root.usable-width - 2 * self.x);
-        y: max(0px, root.usable-height - self.height - 16px);
-        height: primary.height + (self.stack-actions ? forget.height + self.row-gap : 0px)
-            + (root.show-public-key ? self.key-row-height + self.row-gap : 0px);
-
-        primary := GlassIconButton {
-            x: max(0px, parent.width - self.width);
-            y: parent.height - self.height;
-            label: root.key-busy ? "Opening key…" : root.key-error ? "Reload key"
-                 : root.device-key-controls && root.key-fingerprint == "" ? "Create device key"
-                 : root.profile-controls && root.profile-initial.address == "" ? "Set up host" : "Connect";
-            icon: @image-url("icons/server.svg");
-            enabled: !root.key-busy && !root.profile-busy && root.can-connect;
-            activated => {
-                root.confirm-forget = false;
-                if (root.device-key-controls && (root.key-error || root.key-fingerprint == "")) { root.manage-key(false); }
-                else if (root.profile-controls && root.profile-initial.address == "") { root.edit-profile(); }
-                else { root.toggle-connection(); }
-            }
+    if root.watching || !root.manual-connection: Rectangle {
+        width: root.usable-width; height: root.usable-height;
+        if Recording.columns == 0: Text {
+            x: 16px; width: max(0px, parent.width - 32px); height: parent.height;
+            text: root.message; color: Theme.ink; wrap: word-wrap;
+            horizontal-alignment: center; vertical-alignment: center;
         }
-        forget := GlassIconButton {
-            visible: root.device-key-controls && !root.key-busy && root.key-fingerprint != "";
-            x: 0px; y: parent.height - self.height - (parent.stack-actions ? primary.height + parent.row-gap : 0px);
-            label: root.confirm-forget ? "Confirm forget" : "Forget key";
-            icon: @image-url("icons/server.svg");
-            enabled: root.can-connect;
-            activated => {
-                if (root.confirm-forget) { root.manage-key(true); }
-                root.confirm-forget = !root.confirm-forget;
-            }
+        if root.manual-connection: BackButton {
+            label: "Back to workspaces"; enabled: root.can-connect;
+            activated => { root.navigate-back(); }
         }
-        if root.show-public-key: HorizontalLayout {
-            y: 0px; height: parent.key-row-height; spacing: parent.row-gap;
-            key-line := TextInput {
-                min-width: 0px; horizontal-stretch: 1;
-                read-only: true; single-line: true;
-                text: root.device-public-key;
-                accessible-label: "Device SSH public key";
-                color: Theme.secondary; font-family: Theme.mono;
-                vertical-alignment: center;
-            }
-            PillButton {
-                label: self.caption; caption: "Copy public key";
-                enabled: root.can-connect && !root.key-busy;
-                activated => { key-line.select-all(); key-line.copy(); }
-            }
+        if root.manual-connection: GlassIconButton {
+            x: max(0px, parent.width - self.width - 16px);
+            y: max(0px, parent.height - self.height - 16px);
+            label: "Disconnect"; icon: @image-url("icons/server.svg"); enabled: root.can-connect;
+            activated => { root.toggle-connection(); }
         }
     }
-    if root.profile-controls && !root.profile-open && !root.active && root.profile-initial.address != "": GlassIconButton {
-        x: max(0px, root.usable-width - self.width - 16px); y: 16px;
-        label: "Edit host"; icon: @image-url("icons/settings.svg");
-        enabled: root.can-connect && !root.profile-busy;
-        activated => { root.edit-profile(); }
-    }
-    if root.reading-chat: ChannelReader {
+    connected-chat := ChannelReader {
+        x: (1 - root.chat-progress) * root.usable-width;
+        width: root.usable-width; height: root.usable-height;
+        visible: root.chat-progress > 0;
+        active: root.reading-chat;
         session-name: root.chat-session; workspace-name: root.chat-workspace;
-        channel-name: root.chat-name; messages: root.chat-rows;
+        channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
+        channels-action-label: root.chat-channels-action-label;
+        history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
         has-older: root.chat-older; has-newer: root.chat-newer;
         busy: root.chat-busy; error-message: root.chat-error;
         back => { root.navigate-back(); }
+        choose-channel(id) => { root.choose-chat-channel(id); }
+        channels-action => { root.page-chat-channels(); }
         older => { root.read-page(-1); }
         newer => { root.read-page(1); }
         refresh => { root.read-page(0); }
     }
-    if root.profile-open: HostProfilePage {
-        active: true; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
+    HostProfilePage {
+        x: (1 - root.profile-progress) * root.usable-width;
+        width: root.usable-width; height: root.usable-height;
+        visible: root.profile-progress > 0;
+        active: root.profile-open; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
         error-message: root.profile-error;
         save(value) => { root.save-profile(value); }
         forget => { root.forget-profile(); }

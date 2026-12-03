@@ -9,6 +9,9 @@ export component HostCard inherits Panel {
     in property <[SessionFixture]> sessions;
     in property <[bool]> attachment-flags;
     in property <bool> active;
+    in property <[bool]> running;
+    in property <bool> live;
+    in property <string> empty-text: root.host.sample ? "No sessions on this host" : "Configured · not queried in this preview";
     callback toggle(int, bool);
     callback reveal(length, length);
     preferred-height: contents.preferred-height;
@@ -18,13 +21,14 @@ export component HostCard inherits Panel {
         HorizontalLayout {
             height: 46px; spacing: 8px; padding-left: 10px; padding-right: 10px;
             HostLabel { host: root.host.address; horizontal-stretch: 1; min-width: 0px; }
-            Text { text: root.host.user + " · " + root.host.port; font-family: Theme.mono; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+            Text { text: root.host.user + (root.host.port > 0 ? " · " + root.host.port : ""); font-family: Theme.mono; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
         }
         CardDivider {}
         for index in root.available: ActionSurface {
-            enabled: root.active; height: 48px;
+            enabled: root.active && (!root.live || root.running[index]); height: 48px;
             private property <bool> attached: root.attachment-flags[index];
-            label: root.sessions[index].name + " on " + root.host.address;
+            label: root.sessions[index].name + " on " + root.host.address
+                + (root.live ? (root.running[index] ? ", running" : ", stopped") : "");
             accessible-role: checkbox;
             accessible-checkable: true;
             accessible-checked: self.attached;
@@ -32,7 +36,11 @@ export component HostCard inherits Panel {
             focused => { root.reveal(self.absolute-position.y, self.height); }
             HorizontalLayout {
                 padding-left: 12px; padding-right: 12px; spacing: 8px;
-                Text { text: root.sessions[index].name; color: Theme.ink; font-size: 16px; font-weight: 650; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+                Text { text: root.sessions[index].name; color: root.live && !root.running[index] ? Theme.muted : Theme.ink; font-size: 16px; font-weight: 650; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+                if root.live: Text {
+                    text: root.running[index] ? "Running" : "Stopped";
+                    color: Theme.muted; font-size: 12px; vertical-alignment: center; accessible-role: none;
+                }
                 Rectangle {
                     width: 42px;
                     track := Rectangle {
@@ -49,9 +57,9 @@ export component HostCard inherits Panel {
                 }
             }
         }
-        if root.available.length == 0: HorizontalLayout {
+        if root.available.length == 0 && root.empty-text != "": HorizontalLayout {
             padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
-            Text { text: root.host.sample ? "No sessions on this host" : "Configured · not queried in this preview"; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+            Text { text: root.empty-text; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
         }
     }
 }
