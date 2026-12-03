@@ -366,6 +366,7 @@ fn v9(root: &Path, snapshot: &Value) -> ChannelId {
         intent: PostIntent::Note,
         mentions: Vec::new(),
         mention_spans: Vec::new(),
+        coordinator_addressee: None,
         reply_to: None,
         attachments: Vec::new(),
         source: None,

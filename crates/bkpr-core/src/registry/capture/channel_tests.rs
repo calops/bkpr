@@ -1278,10 +1278,10 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
         )
         .unwrap();
     let defaults: ChannelSettings = serde_json::from_str(&persisted_settings).unwrap();
-    assert_eq!(defaults.user_wake, WakePolicy::AddressedOrAll);
+    assert_eq!(defaults.user_wake, WakePolicy::CoordinatorFirst);
     assert_eq!(defaults.agent_wake, WakePolicy::AddressedOnly);
     let custom = ChannelSettings {
-        user_wake: WakePolicy::None,
+        user_wake: WakePolicy::AddressedOrAll,
         agent_wake: WakePolicy::None,
         ..defaults
     };

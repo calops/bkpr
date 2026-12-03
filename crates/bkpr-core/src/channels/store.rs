@@ -1,6 +1,6 @@
 use super::{
-    ChannelAccessLost, ChannelAuthority, ChannelRoutes, STALE_USER_MENTION, WakeTarget,
-    WorkspaceParticipant,
+    ChannelAccessLost, ChannelAuthority, ChannelRoutes, RosterScope, STALE_USER_MENTION,
+    WakeTarget, WorkspaceParticipant,
     artifacts::{Artifacts, DiskVolume},
     thumbnail,
 };
@@ -64,7 +64,7 @@ const PRESETS: [(&str, ChannelSettings); 2] = [
     (
         "#desk",
         ChannelSettings {
-            user_wake: WakePolicy::AddressedOrAll,
+            user_wake: WakePolicy::CoordinatorFirst,
             agent_wake: WakePolicy::AddressedOnly,
             attention_questions: true,
             attention_reports: true,
@@ -588,7 +588,7 @@ impl Store {
                 let mut grant = self.active_role_grant(&workspace_id);
                 let (authority, members) = if let Some(id) = &channel_id {
                     let (channel, mut authority) =
-                        self.access_with_roster(id, &admit, routes.workspace)?;
+                        self.access_with_roster(id, &admit, routes.workspace, false)?;
                     ensure!(channel.workspace_id == workspace_id, ChannelAccessLost);
                     let members = if channel.role_thread {
                         grant = grant.filter(|grant| grant.channel_id == *id);
@@ -655,7 +655,9 @@ impl Store {
             }
             ChannelRequest::Post { channel_id, post } => {
                 let channel_id =
-                    match self.resolve_builtin(&channel_id, routes.workspace, &workspace_admit)? {
+                    match self.resolve_builtin(&channel_id, routes.workspace, &|ws| {
+                        admit(ws, RosterScope::WithoutAgents)
+                    })? {
                         Some(id) => {
                             selector = Some(channel_id);
                             id
@@ -682,7 +684,14 @@ impl Store {
             | ChannelRequest::GetAttachment { channel_id, .. } => channel_id,
             _ => unreachable!("workspace and subscription routes are handled separately"),
         };
-        let (channel, authority) = self.access_with_roster(channel_id, &admit, routes.workspace)?;
+        let posting = matches!(
+            &request,
+            ChannelRequest::Post { .. }
+                | ChannelRequest::PostUser { .. }
+                | ChannelRequest::PostUserWithCoordinator { .. }
+        );
+        let (channel, authority) =
+            self.access_with_roster(channel_id, &admit, routes.workspace, posting)?;
         match &request {
             ChannelRequest::ListExplicitMembers { .. }
             | ChannelRequest::SetSettings { .. }
@@ -775,6 +784,7 @@ impl Store {
                     post,
                     authority,
                     retire,
+                    &admit,
                     routes,
                     attention_origin,
                     (&channel_id, &fingerprint, bindings),
@@ -886,7 +896,12 @@ impl Store {
         admit: &impl Fn(&str) -> Result<ChannelAuthority>,
         caller_workspace: Option<&str>,
     ) -> Result<(StoredChannel, ChannelAuthority)> {
-        self.access_with_roster(id, &|workspace, _| admit(workspace), caller_workspace)
+        self.access_with_roster(
+            id,
+            &|workspace, _| admit(workspace),
+            caller_workspace,
+            false,
+        )
     }
 
     fn access_with_roster(
@@ -894,6 +909,7 @@ impl Store {
         id: &ChannelId,
         admit: &impl Fn(&str, super::RosterScope<'_>) -> Result<ChannelAuthority>,
         caller_workspace: Option<&str>,
+        posting: bool,
     ) -> Result<(StoredChannel, ChannelAuthority)> {
         let channel = self
             .connection
@@ -920,9 +936,13 @@ impl Store {
             .then(|| self.active_role_thread(&channel.workspace_id, id))
             .flatten();
         let roster = if channel.role_thread {
-            super::RosterScope::Tenure(grant.map(|grant| grant.holder.launch_id.as_str()))
+            grant.map_or(RosterScope::WithoutAgents, |grant| {
+                RosterScope::Tenure(&grant.holder.launch_id)
+            })
+        } else if posting && channel.coordinator_first(caller_workspace.is_some()) {
+            RosterScope::WithoutAgents
         } else {
-            super::RosterScope::Workspace
+            RosterScope::Workspace
         };
         let mut authority = workspace_authority(workspace, &|workspace| admit(workspace, roster))?;
         if authority.actor.kind == ParticipantKind::Agent {
@@ -1314,6 +1334,7 @@ impl Store {
         mut post: ChannelPost,
         authority: ChannelAuthority,
         retire: impl FnOnce(&mut Self, &str) -> Result<bool>,
+        admit: &dyn Fn(&str, super::RosterScope<'_>) -> Result<ChannelAuthority>,
         routes: ChannelRoutes<'_>,
         attention_origin: Option<&str>,
         (id, fingerprint, bindings): (&ChannelId, &[u8], Option<&[ChannelMentionBinding]>),
@@ -1340,6 +1361,16 @@ impl Store {
             );
         }
         let mut authority = authority;
+        if channel.coordinator_first(routes.workspace.is_some())
+            && post.mentions.iter().any(|id| {
+                !authority
+                    .roster()
+                    .any(|actor| actor.kind == ParticipantKind::User && actor.id == *id)
+            })
+        {
+            authority = admit(&channel.workspace_id, RosterScope::Workspace)?;
+            require_write(&authority)?;
+        }
         let direct_members = if channel.direct && selected_direct.is_none() {
             let pair = self.direct_pair(id)?.context(ChannelAccessLost)?;
             let peer = pair
@@ -1369,10 +1400,12 @@ impl Store {
                 },
             ),
         };
-        let may_wake = !recipients.is_empty()
-            && policy != WakePolicy::None
+        let may_wake = policy != WakePolicy::None
             && (policy != WakePolicy::AddressedOnly || !post.mentions.is_empty());
-        let shared_members = if !channel.direct && (may_wake || !post.mentions.is_empty()) {
+        let shared_members = if !channel.direct
+            && (!post.mentions.is_empty()
+                || may_wake && (policy == WakePolicy::CoordinatorFirst || !recipients.is_empty()))
+        {
             self.members_if_explicit(id, &channel)?
         } else {
             None
@@ -1430,8 +1463,9 @@ impl Store {
                     .clone(),
             })
             .collect();
+        let automatic = policy == WakePolicy::CoordinatorFirst && !addressed_agent;
         let mut wakes = Vec::new();
-        if may_wake {
+        if may_wake && !automatic {
             for entry in recipients {
                 let Some(launch) = entry.launch_id.as_deref() else {
                     continue;
@@ -1446,7 +1480,9 @@ impl Store {
                 let addressed = post.mentions.contains(&target.id);
                 if match policy {
                     WakePolicy::All => true,
-                    WakePolicy::AddressedOrAll => !addressed_agent || addressed,
+                    WakePolicy::AddressedOrAll | WakePolicy::CoordinatorFirst => {
+                        !addressed_agent || addressed
+                    }
                     WakePolicy::AddressedOnly => addressed,
                     WakePolicy::None => false,
                 } {
@@ -1467,36 +1503,98 @@ impl Store {
         let posted_at_ms = unix_time_ms()?;
         // A post admitted before workspace closure still owes the host its immutable
         // attention event. Only the live agent wake is conditional on continued access.
-        let pending_wakes =
-            !wakes.is_empty() && (channel.direct || !retire(self, &channel.workspace_id)?);
-        if pending_wakes {
-            self.reclaim_wake_capacity(wakes.len(), routes.binding_live)?;
+        let enqueue_wakes = (automatic || !wakes.is_empty())
+            && (channel.direct || !retire(self, &channel.workspace_id)?);
+        let available = if enqueue_wakes {
+            self.wake_capacity()?
+        } else {
+            MAX_PENDING
+        };
+        if !automatic && wakes.len() > available {
+            ensure!(
+                wakes.len() <= self.reclaim_wake_capacity(routes.binding_live)?,
+                "channel notification capacity exceeded"
+            );
         }
         if attention {
             self.reserve_attention(posted_at_ms)?;
         }
-        // The store slot serializes channel membership. Final admission checks the
-        // selected live bindings after any maintenance, before the post transaction.
-        let _binding_guard = bindings
-            .filter(|bindings| !bindings.is_empty())
-            .map(|bindings| (routes.fence_user_mentions)(&channel.workspace_id, bindings))
-            .transpose()?;
+        let automatic_recipients;
+        let automatic_addressee;
+        let binding_guard = if automatic {
+            let mut capacity = available;
+            let mut reclaimed = false;
+            let (entries, targeted, guard) = loop {
+                let guard = (routes.fence_user_mentions)(&channel.workspace_id, &[])?;
+                let (entries, targeted) = self.coordinator_recipients(
+                    &channel.workspace_id,
+                    &authority.actor,
+                    explicit_members,
+                    admit,
+                )?;
+                if entries.len() <= capacity {
+                    break (entries, targeted, guard);
+                }
+                ensure!(
+                    !reclaimed && enqueue_wakes && entries.len() <= MAX_PENDING,
+                    "channel notification capacity exceeded"
+                );
+                // Queue maintenance may inspect registry state and write SQLite. Do not
+                // pin bindings across it, and sample the route again after reclaiming.
+                drop(guard);
+                capacity = self.reclaim_wake_capacity(routes.binding_live)?;
+                reclaimed = true;
+            };
+            automatic_recipients = entries;
+            automatic_addressee = automatic_recipients
+                .first()
+                .filter(|_| targeted)
+                .map(|entry| &entry.actor);
+            if let Some(addressee) = automatic_addressee {
+                post.mentions.push(addressee.id.clone());
+            }
+            wakes.extend(automatic_recipients.iter().map(|entry| WakeTarget {
+                launch: entry.launch_id.as_deref().expect("eligible agent launch"),
+                binding: entry.binding_revision,
+                participant: entry.actor.id.as_ref(),
+                addressed: targeted,
+            }));
+            Some(guard)
+        } else {
+            automatic_addressee = None;
+            bindings
+                .filter(|bindings| !bindings.is_empty())
+                .map(|bindings| (routes.fence_user_mentions)(&channel.workspace_id, bindings))
+                .transpose()?
+        };
+        let pending_wakes = enqueue_wakes && !wakes.is_empty();
         // All tenure changes use this store slot; the binding guard also pins
         // selected live launch/binding until the post and its wakes commit.
         // A rebind may change the holder's participant ID without ending the tenure.
-        if let Some(expected) = coordinator_grant_id {
-            ensure!(
-                self.role_grant(&channel.workspace_id).is_some_and(|grant| {
-                    grant.role == WorkspaceRole::Coordinator
-                        && grant.id == *expected
-                        && bindings
-                            .into_iter()
-                            .flatten()
-                            .any(|binding| binding.launch_id == grant.holder.launch_id)
-                }),
-                "selected @coordinator grant changed or ended; select @coordinator again; nothing was posted"
-            );
+        let coordinator_addressee = if let Some(expected) = coordinator_grant_id {
+            const STALE_COORDINATOR: &str =
+                "selected @coordinator grant changed or ended; select @coordinator again; nothing was posted";
+            let grant = self
+                .role_grant(&channel.workspace_id)
+                .filter(|grant| grant.role == WorkspaceRole::Coordinator && grant.id == *expected)
+                .context(STALE_COORDINATOR)?;
+            let binding = bindings
+                .into_iter()
+                .flatten()
+                .find(|binding| binding.launch_id == grant.holder.launch_id)
+                .context(STALE_COORDINATOR)?;
+            Some(
+                user_mention(
+                    &authority,
+                    &binding.participant_id,
+                    std::slice::from_ref(binding),
+                )
+                .context(STALE_COORDINATOR)?,
+            )
+        } else {
+            automatic_addressee
         }
+        .cloned();
         let grant = if channel.role_thread || authority.actor.kind == ParticipantKind::Agent {
             channel
                 .delegation_workspace(&authority, routes.workspace)
@@ -1558,6 +1656,7 @@ impl Store {
             intent: post.intent,
             mentions: post.mentions,
             mention_spans,
+            coordinator_addressee,
             reply_to: post.reply_to,
             attachments: post.attachments,
             source: post.source,
@@ -1615,6 +1714,7 @@ impl Store {
         if pending_wakes {
             (routes.publish)(&wakes);
         }
+        drop(binding_guard);
         Ok((
             ChannelResponse::Posted {
                 channel_id: Some(id.clone()),
@@ -1624,6 +1724,41 @@ impl Store {
             },
             true,
         ))
+    }
+
+    fn coordinator_recipients(
+        &self,
+        workspace: &str,
+        author: &Participant,
+        members: Option<&[ParticipantId]>,
+        admit: &dyn Fn(&str, RosterScope<'_>) -> Result<ChannelAuthority>,
+    ) -> Result<(Vec<WorkspaceParticipant>, bool)> {
+        let eligible = |entry: &WorkspaceParticipant| {
+            entry.actor.kind == ParticipantKind::Agent
+                && entry.actor.id != author.id
+                && entry.launch_id.is_some()
+                && member(&entry.actor, members)
+        };
+        // The channel writer pins tenure and membership; the agent writer pins
+        // bindings. Lack of a recipient does not establish that tenure has ended.
+        if let Some(grant) = self
+            .role_grant(workspace)
+            .filter(|grant| grant.role == WorkspaceRole::Coordinator)
+        {
+            let mut current = admit(workspace, RosterScope::Tenure(&grant.holder.launch_id))?;
+            require_write(&current)?;
+            current.participants.retain(|entry| {
+                role_threads::matches_holder(grant, &entry.actor, entry.launch_id.as_deref())
+            });
+            if !current.participants.is_empty() || self.active_role_grant(workspace).is_some() {
+                current.participants.retain(eligible);
+                return Ok((current.participants, true));
+            }
+        }
+        let mut current = admit(workspace, RosterScope::Workspace)?;
+        require_write(&current)?;
+        current.participants.retain(eligible);
+        Ok((current.participants, false))
     }
 
     fn retry_post(
@@ -1719,6 +1854,7 @@ impl Store {
             post,
             authority,
             |_, _| Ok(false),
+            &|_, _| unreachable!("direct channels do not use coordinator routing"),
             routes,
             None,
             (&id, &fingerprint, None),
@@ -1839,7 +1975,8 @@ impl Store {
                 admit(workspace, super::RosterScope::Workspace)
             })?
             .unwrap_or(channel_id);
-        let (channel, authority) = self.access_with_roster(&channel_id, admit, caller_workspace)?;
+        let (channel, authority) =
+            self.access_with_roster(&channel_id, admit, caller_workspace, false)?;
         channel.require_shared()?;
         let grant = channel
             .delegation_workspace(&authority, caller_workspace)
@@ -2568,6 +2705,15 @@ impl StoredChannel {
                 archived,
             }),
         }
+    }
+
+    fn coordinator_first(&self, agent: bool) -> bool {
+        let policy = if agent {
+            self.settings.agent_wake
+        } else {
+            self.settings.user_wake
+        };
+        !self.direct && !self.role_thread && policy == WakePolicy::CoordinatorFirst
     }
 
     fn require_shared(&self) -> Result<()> {

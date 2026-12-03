@@ -388,7 +388,9 @@ impl Draft {
         Some(match policy {
             WakePolicy::None => "No wake",
             WakePolicy::All => "Wakes all eligible",
-            WakePolicy::AddressedOnly | WakePolicy::AddressedOrAll => "Wakes selected agents",
+            WakePolicy::AddressedOnly
+            | WakePolicy::AddressedOrAll
+            | WakePolicy::CoordinatorFirst => "Wakes selected agents",
         })
     }
 
@@ -700,7 +702,11 @@ mod tests {
             draft.completion_wake_preview(WakePolicy::All),
             Some("Wakes all eligible")
         );
-        for policy in [WakePolicy::AddressedOnly, WakePolicy::AddressedOrAll] {
+        for policy in [
+            WakePolicy::AddressedOnly,
+            WakePolicy::AddressedOrAll,
+            WakePolicy::CoordinatorFirst,
+        ] {
             assert_eq!(
                 draft.completion_wake_preview(policy),
                 Some("Wakes selected agents")

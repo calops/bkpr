@@ -403,6 +403,7 @@ fn archive_post(
         intent: PostIntent::Note,
         mentions: Vec::new(),
         mention_spans: Vec::new(),
+        coordinator_addressee: None,
         reply_to: None,
         attachments: Vec::new(),
         source: None,

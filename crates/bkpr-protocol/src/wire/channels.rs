@@ -28,7 +28,8 @@ wire_enum!(WakePolicy {
     All,
     AddressedOrAll,
     AddressedOnly,
-    None
+    None,
+    CoordinatorFirst
 });
 wire_enum!(ParticipantKind { User, Agent });
 wire_enum!(PostIntent {
@@ -43,6 +44,36 @@ wire_enum!(ChannelChangeKind {
     Membership,
     ReadPosition
 });
+
+pub(super) fn read_operation(
+    value: g::OperationChannelsRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<ChannelRequest> {
+    let request = value.request()?;
+    if !value.supports_coordinator_first()? {
+        use g::ChannelRequestRef as R;
+        let requires_support = match request {
+            R::ChannelRequestList(_)
+            | R::ChannelRequestCatalogSnapshot(_)
+            | R::ChannelRequestCatalogSubscribe(_)
+            | R::ChannelRequestSetSettings(_)
+            | R::ChannelRequestSetMembership(_)
+            | R::ChannelRequestInviteUser(_) => true,
+            R::ChannelRequestCreate(create) => {
+                let settings = create.settings()?;
+                settings.user_wake()? == g::WakePolicy::CoordinatorFirst
+                    || settings.agent_wake()? == g::WakePolicy::CoordinatorFirst
+            }
+            _ => false,
+        };
+        ensure!(
+            !requires_support,
+            "upgrade the Bkpr client for Coordinator first channel settings"
+        );
+    }
+    read_request(request, budget, depth)
+}
 
 pub(super) fn write_request(
     b: &mut Builder,
@@ -1047,6 +1078,7 @@ fn write_message(
         valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
     }
     value.validate_mention_spans(text)?;
+    validate_coordinator_addressee(value)?;
     let id = write_text(b, value.id.as_ref(), budget)?;
     let author = write_participant(b, &value.author, budget, depth + 1)?;
     let mentions = write_ids(b, &value.mentions, budget)?;
@@ -1072,6 +1104,11 @@ fn write_message(
         role.is_none() || value.author.kind == ParticipantKind::Agent,
         "user posts cannot carry role attribution"
     );
+    let coordinator_addressee = value
+        .coordinator_addressee
+        .as_ref()
+        .map(|holder| write_participant(b, holder, budget, depth + 1))
+        .transpose()?;
     Ok(g::ChannelMessageSummary::create(
         b,
         id,
@@ -1085,6 +1122,7 @@ fn write_message(
         mention_spans,
         source,
         role,
+        coordinator_addressee,
     ))
 }
 
@@ -1126,13 +1164,30 @@ fn read_message(
             .unwrap_or_default(),
         source: read_source(v.source()?, budget, depth + 1)?,
         role: read_attribution(v.role()?, budget, depth + 1)?,
+        coordinator_addressee: v
+            .coordinator_addressee()?
+            .map(|holder| read_participant(holder, budget, depth + 1))
+            .transpose()?,
     };
     ensure!(
         message.role.is_none() || message.author.kind == ParticipantKind::Agent,
         "user posts cannot carry role attribution"
     );
     message.validate_mention_spans(text)?;
+    validate_coordinator_addressee(&message)?;
     Ok(message)
+}
+
+fn validate_coordinator_addressee(message: &MessageSummary) -> Result<()> {
+    ensure!(
+        message.coordinator_addressee.as_ref().is_none_or(|holder| {
+            holder.kind == ParticipantKind::Agent
+                && holder.id != message.author.id
+                && message.mentions.contains(&holder.id)
+        }),
+        "coordinator addressee must be an addressed agent other than the author"
+    );
+    Ok(())
 }
 
 fn write_renderable_message(
@@ -1885,7 +1940,7 @@ mod file_request_tests {
         );
         let begin = g::ChannelRequestBeginFile::create(&mut b, channel, key, spec);
         let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
-        let channels = g::OperationChannels::create(&mut b, request);
+        let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
         assert!(decode_request(b.finish(root, None)).is_err());

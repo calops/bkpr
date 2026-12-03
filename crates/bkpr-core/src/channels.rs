@@ -120,8 +120,10 @@ pub(crate) type UserMentionFence<'a> =
 pub(crate) enum RosterScope<'a> {
     /// Use the request's usual workspace roster policy.
     Workspace,
-    /// Include the session user and only this tenure's live holder, if any.
-    Tenure(Option<&'a str>),
+    /// Include the session user but do not collect agent recipients.
+    WithoutAgents,
+    /// Include the session user and only this tenure's live, bound holder, if any.
+    Tenure(&'a str),
 }
 
 /// Channel storage and bounded subscription admission for one exclusively leased session.

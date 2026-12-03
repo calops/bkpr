@@ -69,23 +69,25 @@ impl WakeItem {
     }
 }
 
+fn available_wake_capacity(connection: &rusqlite::Connection) -> Result<usize> {
+    let occupied: usize = connection.query_row(
+        "SELECT (SELECT count(*) FROM notification_work WHERE pending=1 AND launch_id IS NOT NULL)
+           + (SELECT COALESCE(sum(pending_count),0) FROM channel_batches WHERE outcome IS NULL AND revoked=0)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(MAX_PENDING.saturating_sub(occupied))
+}
+
 impl Store {
+    pub(super) fn wake_capacity(&self) -> Result<usize> {
+        available_wake_capacity(&self.connection)
+    }
+
     pub(super) fn reclaim_wake_capacity(
         &mut self,
-        needed: usize,
         binding_live: &dyn Fn(&str, u64) -> bool,
-    ) -> Result<()> {
-        let count = |connection: &rusqlite::Connection| -> rusqlite::Result<usize> {
-            connection.query_row(
-                "SELECT (SELECT count(*) FROM notification_work WHERE pending=1 AND launch_id IS NOT NULL)
-                   + (SELECT COALESCE(sum(pending_count),0) FROM channel_batches WHERE outcome IS NULL AND revoked=0)",
-                [],
-                |row| row.get(0),
-            )
-        };
-        if needed <= MAX_PENDING.saturating_sub(count(&self.connection)?) {
-            return Ok(());
-        }
+    ) -> Result<usize> {
         self.report_role_archives()?;
         let tx = self.connection.transaction()?;
         tx.execute(
@@ -118,13 +120,9 @@ impl Store {
                 batches.execute(params![entry.0, entry.1])?;
             }
         }
-        let available = MAX_PENDING.saturating_sub(count(&tx)?);
+        let available = available_wake_capacity(&tx)?;
         tx.commit()?;
-        ensure!(
-            needed <= available,
-            "channel notification capacity exceeded"
-        );
-        Ok(())
+        Ok(available)
     }
 
     /// Claims the oldest pending channel, superseding only earlier unrevoked work.

@@ -49,7 +49,7 @@ pub(super) fn write_operation(
         }
         Operation::Channels { request } => {
             let request = super::channels::write_request(builder, request, budget, depth + 1)?;
-            let offset = g::OperationChannels::create(builder, request);
+            let offset = g::OperationChannels::create(builder, request, true);
             g::Operation::create_operation_channels(builder, offset)
         }
         Operation::Roles { request } => {
@@ -610,7 +610,7 @@ pub(super) fn read_operation(
             request: super::notifications::read_request(value.request()?, budget, depth + 1)?,
         },
         g::OperationRef::OperationChannels(value) => Operation::Channels {
-            request: super::channels::read_request(value.request()?, budget, depth + 1)?,
+            request: super::channels::read_operation(value, budget, depth + 1)?,
         },
         g::OperationRef::OperationRoles(value) => Operation::Roles {
             request: super::roles::read_request(value.request()?, budget, depth + 1)?,

@@ -362,7 +362,7 @@ table OperationNotifications {
 }
 // Session-local channels, independent of the remote attachment envelope.
 enum MembershipMode : ubyte { Explicit, WorkspaceWide }
-enum WakePolicy : ubyte { All, AddressedOrAll, AddressedOnly, None }
+enum WakePolicy : ubyte { All, AddressedOrAll, AddressedOnly, None, CoordinatorFirst }
 enum ParticipantKind : ubyte { User, Agent }
 enum PostIntent : ubyte { Note, Question, Report }
 enum AttachmentMediaType : ubyte { Png, File }
@@ -550,7 +550,10 @@ union ChannelRequest {
   ChannelRequestReadFile,
   ChannelRequestGetAttachmentThumbnail
 }
-table OperationChannels { request:ChannelRequest (required); }
+table OperationChannels {
+  request:ChannelRequest (required);
+  supports_coordinator_first:bool;
+}
 enum WorkspaceRole:ubyte { Coordinator = 1 }
 enum RoleOrigin:ubyte { Approval = 1, Command = 2 }
 table RoleRequestActivity { eligible:bool; }
@@ -972,6 +975,7 @@ table ChannelMessageSummary {
   mention_spans:[ChannelResolvedMentionSpan];
   source:ChannelSource;
   role:RoleAttribution;
+  coordinator_addressee:ChannelParticipant;
 }
 table ChannelChange { sequence:ulong; kind:ChannelChangeKind; }
 table AttachmentFile {

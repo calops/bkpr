@@ -91,6 +91,62 @@ fn switch_conversation(registry: &Registry, launch: &Launch) -> Launch {
     after
 }
 
+fn desk_channel(registry: &Registry, workspace: &str) -> ChannelId {
+    let ChannelResponse::Listed { channels, .. } = channel(
+        registry,
+        None,
+        ChannelRequest::List {
+            workspace_id: workspace.into(),
+            after: None,
+            limit: 8,
+        },
+    )
+    .unwrap() else {
+        panic!("expected workspace channels");
+    };
+    channels
+        .into_iter()
+        .find(|channel| channel.name == "#desk")
+        .unwrap()
+        .id
+}
+
+fn post_at_coordinator_fence<T>(
+    registry: &Registry,
+    request: ChannelRequest,
+    change: impl FnOnce(&Registry) -> T,
+) -> (ChannelResponse, T) {
+    let change = std::cell::Cell::new(Some(change));
+    let result = std::cell::Cell::new(None);
+    let (response, _) = registry
+        .inner
+        .channels
+        .request_routed(
+            request,
+            |ws, roster| registry.channel_authority_projected(ws, None, true, roster, &|| true),
+            |_| true,
+            || false,
+            crate::channels::ChannelRoutes {
+                workspace: None,
+                exact_mentions: None,
+                publish: &|targets| registry.inner.agents.publish_channel_work(targets),
+                binding_live: &|id, generation| registry.channel_binding_live(id, generation),
+                direct_peer: &|_| unreachable!("not a direct channel"),
+                fence_user_mentions: &|ws, bindings| {
+                    if let Some(change) = change.take() {
+                        result.set(Some(change(registry)));
+                    }
+                    registry.fence_user_mentions(ws, bindings)
+                },
+            },
+        )
+        .unwrap();
+    (
+        response,
+        result.into_inner().expect("post never fenced its route"),
+    )
+}
+
 fn set(workspace: &str, launch: Option<&Launch>) -> RoleRequest {
     RoleRequest::Set {
         workspace_id: workspace.into(),
@@ -330,6 +386,7 @@ fn coordinator_alias_fences_tenure_without_changing_named_mentions_or_retries() 
         }
     };
     let addressed = |request, expected: &ChannelMentionBinding| {
+        let alias = matches!(&request, ChannelRequest::PostUserWithCoordinator { .. });
         let response = channel_request(request).unwrap();
         let ChannelResponse::Posted {
             message,
@@ -342,6 +399,13 @@ fn coordinator_alias_fences_tenure_without_changing_named_mentions_or_retries() 
         assert_eq!(
             message.mentions,
             std::slice::from_ref(&expected.participant_id)
+        );
+        assert_eq!(
+            message
+                .coordinator_addressee
+                .as_ref()
+                .map(|actor| &actor.id),
+            alias.then_some(&expected.participant_id)
         );
         response
     };
@@ -431,6 +495,359 @@ fn coordinator_alias_fences_tenure_without_changing_named_mentions_or_retries() 
             "literal @coordinator"
         ]
     );
+}
+
+#[test]
+fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let request = |request| channel(&registry, None, request).unwrap();
+    let desk = &desk_channel(&registry, &workspace);
+    let first_receiver = receiver(&registry, &first);
+    let second_receiver = receiver(&registry, &second);
+    let settle_role = |launch, receiver: &str, change: &str| {
+        let wake = subscribe(&registry, launch, receiver);
+        assert_eq!(wake["role_wake"]["change"], change);
+        assert_eq!(
+            settle_wake(&registry, launch, receiver, &wake)["recorded"],
+            true
+        );
+    };
+    let claim_addressed = |launch, receiver: &str, message: &MessageId| {
+        let wake = subscribe(&registry, launch, receiver);
+        assert_eq!(wake["channel_wake"]["addressed_message_id"], message.0);
+        assert_eq!(wake["channel_wake"]["pending_count"], 1);
+        assert_eq!(
+            settle_wake(&registry, launch, receiver, &wake)["recorded"],
+            true
+        );
+    };
+    let posted = |response| {
+        let ChannelResponse::Posted {
+            message,
+            wake_count: 1,
+            ..
+        } = response
+        else {
+            panic!("expected a single wake: {response:?}");
+        };
+        message
+    };
+
+    send(
+        &registry,
+        Operation::PaneRename {
+            pane_id: first.grant.pane_id.clone(),
+            title: "Initial coordinator".into(),
+        },
+    );
+    user(&registry, &client, set(&workspace, Some(&first))).unwrap();
+    settle_role(&first, &first_receiver, "granted");
+    let body = "Original note with literal @coordinator";
+    let mut original = post(desk, body, PostIntent::Note);
+    let ChannelRequest::Post { post: draft, .. } = &mut original else {
+        unreachable!();
+    };
+    let user_id = registry
+        .channel_authority(&workspace, None, false, &|| true)
+        .unwrap()
+        .actor
+        .id;
+    draft.mentions.push(user_id.clone());
+    let receipt = request(original.clone());
+    let admitted = posted(receipt.clone());
+    assert_eq!(admitted.mentions, [user_id, binding(&first).participant_id]);
+    assert!(admitted.mention_spans.is_empty());
+    let addressee = admitted.coordinator_addressee.as_ref().unwrap();
+    assert_eq!(addressee.id, binding(&first).participant_id);
+    assert_eq!(addressee.display_name, "Initial coordinator");
+    claim_addressed(&first, &first_receiver, &admitted.id);
+    assert!(subscribe(&registry, &second, &second_receiver).is_null());
+    send(
+        &registry,
+        Operation::PaneRename {
+            pane_id: first.grant.pane_id.clone(),
+            title: "Renamed coordinator".into(),
+        },
+    );
+    let named_holder = posted(request(mention_as_user(
+        desk,
+        "Ordinary name for the current holder",
+        binding(&first),
+    )));
+    assert!(named_holder.coordinator_addressee.is_none());
+    claim_addressed(&first, &first_receiver, &named_holder.id);
+
+    let explicit = posted(request(mention_as_user(
+        desk,
+        "Explicit override @Same label",
+        binding(&second),
+    )));
+    assert_eq!(explicit.mentions, [binding(&second).participant_id]);
+    assert_eq!(explicit.mention_spans.len(), 1);
+    assert!(explicit.coordinator_addressee.is_none());
+    claim_addressed(&second, &second_receiver, &explicit.id);
+    assert!(subscribe(&registry, &first, &first_receiver).is_null());
+
+    user(&registry, &client, set(&workspace, Some(&second))).unwrap();
+    settle_role(&first, &first_receiver, "revoked");
+    settle_role(&second, &second_receiver, "granted");
+    assert_eq!(request(original.clone()), receipt);
+    assert!(subscribe(&registry, &first, &first_receiver).is_null());
+    assert!(subscribe(&registry, &second, &second_receiver).is_null());
+    let replacement = posted(request(post(desk, "After replacement", PostIntent::Note)));
+    assert_eq!(replacement.mentions, [binding(&second).participant_id]);
+    claim_addressed(&second, &second_receiver, &replacement.id);
+
+    let previous = second.clone();
+    let (response, rebound) = post_at_coordinator_fence(
+        &registry,
+        post(desk, "Rebind during post admission", PostIntent::Note),
+        move |registry| switch_conversation(registry, &previous),
+    );
+    let rebound_receiver = receiver(&registry, &rebound);
+    let current = posted(response);
+    let rebound_id = binding(&rebound).participant_id;
+    assert_eq!(
+        current.coordinator_addressee.as_ref().unwrap().id,
+        rebound_id
+    );
+    assert_eq!(current.mentions, [rebound_id]);
+    claim_addressed(&rebound, &rebound_receiver, &current.id);
+    assert!(subscribe(&registry, &first, &first_receiver).is_null());
+    assert_eq!(request(original), receipt);
+    let ChannelResponse::Message { mut message } = request(ChannelRequest::Read {
+        channel_id: desk.clone(),
+        message_id: admitted.id.clone(),
+        supports_file_attachments: true,
+    }) else {
+        panic!("expected an exact message read");
+    };
+    assert_eq!(message.text, body);
+    assert_eq!(message.message, admitted);
+    let content_bytes = message.content_bytes();
+    let addressee = message.message.coordinator_addressee.take().unwrap();
+    assert_eq!(
+        content_bytes - message.content_bytes(),
+        addressee.id.as_ref().len() + addressee.display_name.len()
+    );
+    let compact = agent_channel(&registry, &first, history(desk)).unwrap();
+    assert_eq!(
+        compact["messages"][0]["coordinator_addressee"]["display_name"],
+        "Initial coordinator"
+    );
+    let ChannelResponse::History { messages, .. } = request(history(desk)) else {
+        panic!("expected channel history");
+    };
+    assert_eq!(
+        messages
+            .into_iter()
+            .map(|message| message.message)
+            .collect::<Vec<_>>(),
+        [admitted, named_holder, explicit, replacement, current]
+    );
+}
+
+#[test]
+fn coordinator_unbound_during_post_admission_does_not_broadcast() {
+    let root = private_root();
+    let (registry, _server, holder, peer) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let desk = desk_channel(&registry, &workspace);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let tenure = grant(user(&registry, &client, set(&workspace, Some(&holder))).unwrap());
+    let peer_receiver = receiver(&registry, &peer);
+
+    let request = post(&desk, "Unbind during post admission", PostIntent::Note);
+    let (receipt, ()) = post_at_coordinator_fence(&registry, request.clone(), move |registry| {
+        let response = launch_request(
+            registry,
+            &holder,
+            Operation::HarnessEvent {
+                launch_id: holder.grant.launch_id.clone(),
+                token: holder.grant.token.clone(),
+                event: CaptureEvent::Unbind {
+                    expected_revision: holder.binding_generation,
+                    conversation: holder.managed.conversation.clone(),
+                },
+            },
+        )
+        .unwrap()
+        .into_json()
+        .unwrap();
+        assert_eq!(response["accepted"], true);
+        assert!(response["binding"]["conversation"].is_null());
+        let captures = registry.inner.captures.lock().unwrap();
+        assert!(captures.launches[&holder.grant.launch_id].channel_launch_alive());
+    });
+    assert_eq!(snapshot(&registry, &client).0, [tenure]);
+    assert!(matches!(
+        &receipt,
+        ChannelResponse::Posted { message, wake_count: 0, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
+    ));
+    assert_eq!(channel(&registry, None, request).unwrap(), receipt);
+    assert!(subscribe(&registry, &peer, &peer_receiver).is_null());
+}
+
+#[test]
+fn coordinator_exit_during_post_admission_broadcasts_to_fresh_binding_and_pins_receipt() {
+    let root = private_root();
+    let (registry, _server, holder, peer) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let desk = desk_channel(&registry, &workspace);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    user(&registry, &client, set(&workspace, Some(&holder))).unwrap();
+
+    let request = post(&desk, "Exit during post admission", PostIntent::Note);
+    let (receipt, peer) = post_at_coordinator_fence(&registry, request.clone(), move |registry| {
+        let peer = switch_conversation(registry, &peer);
+        let process = crate::harness_process::process(holder.root.pid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(process.identity, holder.root.identity);
+        assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+        let lifetime = holder.channel_lifetime.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lifetime.is_alive() {
+            assert!(
+                Instant::now() < deadline,
+                "fixture Coordinator did not exit"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        peer
+    });
+    let ChannelResponse::Posted {
+        message,
+        wake_count: 1,
+        ..
+    } = &receipt
+    else {
+        panic!("expected a wake for the surviving peer: {receipt:?}");
+    };
+    assert!(message.mentions.is_empty());
+    assert!(message.coordinator_addressee.is_none());
+
+    let peer_receiver = receiver(&registry, &peer);
+    let wake = subscribe(&registry, &peer, &peer_receiver);
+    let pointer = &wake["channel_wake"];
+    assert_eq!(pointer["channel_id"], desk.0);
+    assert_eq!(pointer["pending_count"], 1);
+    assert!(pointer.get("addressed_message_id").is_none());
+    let items = agent(
+        &registry,
+        &peer,
+        AgentRequest::ChannelWake {
+            batch_id: pointer["batch_id"].as_str().unwrap().into(),
+            max_body_bytes: None,
+            include_source: false,
+        },
+    );
+    assert_eq!(items["messages"][0]["id"], message.id.0);
+    assert_eq!(items["messages"][0]["addressed"], false);
+    assert_eq!(
+        settle_wake(&registry, &peer, &peer_receiver, &wake)["recorded"],
+        true
+    );
+
+    user(&registry, &client, set(&workspace, Some(&peer))).unwrap();
+    let role_wake = subscribe(&registry, &peer, &peer_receiver);
+    assert_eq!(role_wake["role_wake"]["change"], "granted");
+    assert_eq!(
+        settle_wake(&registry, &peer, &peer_receiver, &role_wake)["recorded"],
+        true
+    );
+    assert_eq!(channel(&registry, None, request).unwrap(), receipt);
+    assert!(subscribe(&registry, &peer, &peer_receiver).is_null());
+}
+
+#[test]
+fn coordinator_first_broadcasts_on_vacancy_but_not_around_explicit_membership() {
+    use bkpr_protocol::channels::{ChannelSettings, WakePolicy};
+
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let request = |request| channel(&registry, None, request).unwrap();
+    let second_id = binding(&second).participant_id;
+    let ChannelResponse::Channel {
+        channel: restricted,
+    } = request(ChannelRequest::Create {
+        workspace_id: workspace.clone(),
+        name: "restricted".into(),
+        membership: MembershipMode::Explicit,
+        members: vec![second_id.clone()],
+        settings: ChannelSettings {
+            user_wake: WakePolicy::CoordinatorFirst,
+            agent_wake: WakePolicy::CoordinatorFirst,
+            ..ChannelSettings::default()
+        },
+    })
+    else {
+        panic!("expected created channel");
+    };
+    assert!(matches!(
+        request(post(&restricted.id, "No holder in workspace", PostIntent::Note)),
+        ChannelResponse::Posted { message, wake_count: 1, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
+    ));
+    user(&registry, &client, set(&workspace, Some(&first))).unwrap();
+    let excluded = post(&restricted.id, "Holder outside channel", PostIntent::Note);
+    let receipt = request(excluded.clone());
+    assert!(matches!(
+        &receipt,
+        ChannelResponse::Posted { message, wake_count: 0, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
+    ));
+    assert!(channel(&registry, Some(&first), history(&restricted.id)).is_err());
+    assert!(matches!(
+        request(mention_as_user(&restricted.id, "Named member", binding(&second))),
+        ChannelResponse::Posted { message, wake_count: 1, .. } if message.mentions == [second_id.clone()]
+    ));
+
+    let first_id = binding(&first).participant_id;
+    request(ChannelRequest::SetMembership {
+        channel_id: restricted.id.clone(),
+        membership: MembershipMode::Explicit,
+        members: vec![first_id.clone(), second_id],
+    });
+    assert_eq!(request(excluded), receipt);
+    assert!(matches!(
+        channel(
+            &registry,
+            Some(&second),
+            post(
+                &restricted.id,
+                "Agent with custom wake policy",
+                PostIntent::Note,
+            ),
+        )
+        .unwrap(),
+        ChannelResponse::Posted { message, wake_count: 1, .. } if message.mentions == [first_id]
+    ));
+    assert!(matches!(
+        channel(
+            &registry,
+            Some(&first),
+            post(&restricted.id, "Holder note", PostIntent::Note),
+        )
+        .unwrap(),
+        ChannelResponse::Posted { message, wake_count: 0, .. }
+            if message.mentions.is_empty() && message.coordinator_addressee.is_none()
+    ));
+    user(&registry, &client, set(&workspace, None)).unwrap();
+    assert!(matches!(
+        request(post(&restricted.id, "Vacant with both members", PostIntent::Note)),
+        ChannelResponse::Posted { message, wake_count: 2, .. } if message.mentions.is_empty()
+    ));
 }
 
 #[test]

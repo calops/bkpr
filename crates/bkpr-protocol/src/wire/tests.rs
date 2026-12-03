@@ -1475,6 +1475,46 @@ fn indirect(bytes: &[u8], field: usize) -> usize {
 }
 
 #[test]
+fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
+    let mut b = Builder::new();
+    let channel = b.create_string("channel");
+    let settings = g::ChannelSettings::create(
+        &mut b,
+        g::WakePolicy::CoordinatorFirst,
+        g::WakePolicy::AddressedOnly,
+        false,
+        false,
+    );
+    let update = g::ChannelRequestSetSettings::create(&mut b, channel, settings);
+    let request = g::ChannelRequest::create_channel_request_set_settings(&mut b, update);
+    let channels = g::OperationChannels::create(&mut b, request, true);
+    let operation = g::Operation::create_operation_channels(&mut b, channels);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let body = b.finish(root, None);
+    let (_, operation) = root_field(body, 2);
+    let (_, request) = table_field(body, indirect(body, operation), 1);
+    let (_, settings) = table_field(body, indirect(body, request), 1);
+    let settings = indirect(body, settings);
+    let mut frame = encode_frame(Kind::Request, body).unwrap();
+    assert!(decode_request(body).is_ok());
+
+    for (slot, valid_tag) in [(0, 4), (1, 2)] {
+        let (_, tag) = table_field(body, settings, slot);
+        assert_eq!(frame[HEADER_LEN + tag], valid_tag);
+        frame[HEADER_LEN + tag] = u8::MAX;
+        let payload = read_frame(&mut frame.as_slice(), Kind::Request, MAX_REQUEST).unwrap();
+        let error = decode_request(&payload).unwrap_err();
+        let planus = error.downcast_ref::<planus::Error>().unwrap();
+        assert!(matches!(
+            planus.error_kind,
+            planus::errors::ErrorKind::UnknownEnumTag { source }
+                if source.tag == i128::from(u8::MAX)
+        ));
+        frame[HEADER_LEN + tag] = valid_tag;
+    }
+}
+
+#[test]
 fn family_eleven_retired_agent_message_tags_fail_closed() {
     use crate::channels::{ChannelId, MessageId};
 

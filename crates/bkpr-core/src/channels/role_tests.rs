@@ -74,6 +74,61 @@ fn claim_for(
 }
 
 #[test]
+fn occupied_coordinator_route_does_not_collect_workspace_roster() {
+    use super::super::{ChannelRoutes, RosterScope};
+
+    let f = Fixture::new();
+    let channel = f.wide(ChannelSettings {
+        user_wake: WakePolicy::CoordinatorFirst,
+        ..ChannelSettings::default()
+    });
+    install(&f, &grant(&f.a, "launch-a", "one")).unwrap();
+    let admissions = Cell::new(0);
+    let fence = std::sync::Mutex::new(());
+    let (receipt, _) = f
+        .engine
+        .request_routed(
+            send(&channel, post("unaddressed note")),
+            |workspace, scope| {
+                let admission = admissions.get();
+                admissions.set(admission + 1);
+                let mut authority = f.authority(&f.user, workspace)?;
+                match (admission, scope) {
+                    (0, RosterScope::WithoutAgents) => {
+                        authority
+                            .participants
+                            .retain(|entry| entry.launch_id.is_none());
+                    }
+                    (1, RosterScope::Tenure("launch-a")) => {
+                        authority.participants.retain(|entry| {
+                            entry.launch_id.as_deref().is_none_or(|id| id == "launch-a")
+                        })
+                    }
+                    _ => panic!("occupied route must only ask for the caller and exact holder"),
+                }
+                Ok(authority)
+            },
+            |_| true,
+            || false,
+            ChannelRoutes {
+                workspace: None,
+                exact_mentions: None,
+                publish: &|_| {},
+                binding_live: &|_, _| true,
+                direct_peer: &|_| Ok(None),
+                fence_user_mentions: &|_, _| Ok(fence.lock().unwrap()),
+            },
+        )
+        .unwrap();
+    assert_eq!(admissions.get(), 2);
+    assert!(matches!(
+        receipt,
+        ChannelResponse::Posted { message, wake_count: 1, .. }
+            if message.mentions == [f.a.id.clone()]
+    ));
+}
+
+#[test]
 fn each_private_tenure_follows_its_exact_launch_and_then_is_user_only() {
     let f = Fixture::new();
     f.engine
