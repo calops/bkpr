@@ -38788,11 +38788,14 @@ unsafe impl ::planus::VectorWrite<MembershipMode> for MembershipMode {
         /// The variant `None` in the enum `WakePolicy`
         None = 3,
     
+        /// The variant `CoordinatorFirst` in the enum `WakePolicy`
+        CoordinatorFirst = 4,
+    
 }
 
 impl WakePolicy {
     /// Array containing all valid variants of WakePolicy
-    pub const ENUM_VALUES: [Self; 4] = [Self::All,Self::AddressedOrAll,Self::AddressedOnly,Self::None,];
+    pub const ENUM_VALUES: [Self; 5] = [Self::All,Self::AddressedOrAll,Self::AddressedOnly,Self::None,Self::CoordinatorFirst,];
 }
 
 impl ::core::convert::TryFrom<u8> for WakePolicy {
@@ -38805,6 +38808,7 @@ impl ::core::convert::TryFrom<u8> for WakePolicy {
             1 => ::core::result::Result::Ok(WakePolicy::AddressedOrAll),
             2 => ::core::result::Result::Ok(WakePolicy::AddressedOnly),
             3 => ::core::result::Result::Ok(WakePolicy::None),
+            4 => ::core::result::Result::Ok(WakePolicy::CoordinatorFirst),
             
 
             _ => ::core::result::Result::Err(::planus::errors::UnknownEnumTagKind { tag: value as i128 }),

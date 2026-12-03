@@ -184,6 +184,34 @@ fn mention_binding() -> ChannelMentionBinding {
 }
 
 #[test]
+fn wake_policy_preserves_native_ordinals_and_rejects_unknown_tags() {
+    for (tag, policy) in [
+        (0, g::WakePolicy::All),
+        (1, g::WakePolicy::AddressedOrAll),
+        (2, g::WakePolicy::AddressedOnly),
+        (3, g::WakePolicy::None),
+        (4, g::WakePolicy::CoordinatorFirst),
+    ] {
+        assert_eq!(u8::from(policy), tag);
+        assert_eq!(g::WakePolicy::try_from(tag).unwrap(), policy);
+    }
+    assert!(g::WakePolicy::try_from(u8::MAX).is_err());
+}
+
+#[test]
+fn coordinator_first_channel_settings_round_trip_in_json() {
+    let settings = json!({
+        "user_wake": "coordinator_first",
+        "agent_wake": "addressed_only",
+        "attention_questions": true,
+        "attention_reports": false
+    });
+    let decoded: ChannelSettings = serde_json::from_value(settings.clone()).unwrap();
+    assert_eq!(decoded.user_wake, WakePolicy::CoordinatorFirst);
+    assert_eq!(serde_json::to_value(decoded).unwrap(), settings);
+}
+
+#[test]
 fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
     let mut codec = Codec::new();
     let authority = ClientAuthority {
@@ -234,6 +262,14 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             membership: MembershipMode::Explicit,
             members: vec![participant().id],
             settings: summary().settings,
+        },
+        ChannelRequest::SetSettings {
+            channel_id: channel(),
+            settings: ChannelSettings {
+                user_wake: WakePolicy::CoordinatorFirst,
+                agent_wake: WakePolicy::CoordinatorFirst,
+                ..ChannelSettings::default()
+            },
         },
         ChannelRequest::SetSettings {
             channel_id: channel(),
@@ -529,9 +565,11 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
         .mention_spans
         .push(resolved_span(0, 7));
     annotated_message.message.source = Some(source());
+    let mut coordinator_first = summary();
+    coordinator_first.settings.user_wake = WakePolicy::CoordinatorFirst;
     for response in [
         ChannelResponse::Listed {
-            channels: vec![summary()],
+            channels: vec![coordinator_first],
             next_after: Some(channel()),
         },
         ChannelResponse::ArchivedWorkspaces {

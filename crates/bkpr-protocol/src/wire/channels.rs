@@ -28,7 +28,8 @@ wire_enum!(WakePolicy {
     All,
     AddressedOrAll,
     AddressedOnly,
-    None
+    None,
+    CoordinatorFirst
 });
 wire_enum!(ParticipantKind { User, Agent });
 wire_enum!(PostIntent {

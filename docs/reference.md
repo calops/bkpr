@@ -2371,6 +2371,9 @@ Explicit agent mentions take precedence. Agent posts wake only the eligible
 agents they explicitly mention. Agent questions and
 reports request user attention. `#team` wakes all eligible agents except the
 author unless the post mentions specific agents, and requests no user attention.
+Any channel can use **Coordinator first**. If the coordinator isn't a member of
+an explicit-membership channel, an unaddressed post stays in that channel and
+wakes nobody; mention a member to wake them directly.
 Authorized agents who arrive later join workspace-wide channels automatically.
 The session user can change these settings; reopening or repairing a workspace
 creates only missing presets. If channel storage is unavailable, the workspace

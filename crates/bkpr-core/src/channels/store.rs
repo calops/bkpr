@@ -64,7 +64,7 @@ const PRESETS: [(&str, ChannelSettings); 2] = [
     (
         "#desk",
         ChannelSettings {
-            user_wake: WakePolicy::AddressedOrAll,
+            user_wake: WakePolicy::CoordinatorFirst,
             agent_wake: WakePolicy::AddressedOnly,
             attention_questions: true,
             attention_reports: true,
@@ -775,6 +775,7 @@ impl Store {
                     post,
                     authority,
                     retire,
+                    &admit,
                     routes,
                     attention_origin,
                     (&channel_id, &fingerprint, bindings),
@@ -1314,6 +1315,7 @@ impl Store {
         mut post: ChannelPost,
         authority: ChannelAuthority,
         retire: impl FnOnce(&mut Self, &str) -> Result<bool>,
+        admit: &dyn Fn(&str, super::RosterScope<'_>) -> Result<ChannelAuthority>,
         routes: ChannelRoutes<'_>,
         attention_origin: Option<&str>,
         (id, fingerprint, bindings): (&ChannelId, &[u8], Option<&[ChannelMentionBinding]>),
@@ -1369,7 +1371,14 @@ impl Store {
                 },
             ),
         };
-        let may_wake = !recipients.is_empty()
+        let coordinator_grant = (policy == WakePolicy::CoordinatorFirst)
+            .then(|| self.role_grant(&channel.workspace_id))
+            .flatten()
+            .filter(|grant| {
+                grant.role == WorkspaceRole::Coordinator
+                    && authority.launch_id.as_deref() != Some(grant.holder.launch_id.as_str())
+            });
+        let may_wake = (!recipients.is_empty() || coordinator_grant.is_some())
             && policy != WakePolicy::None
             && (policy != WakePolicy::AddressedOnly || !post.mentions.is_empty());
         let shared_members = if !channel.direct && (may_wake || !post.mentions.is_empty()) {
@@ -1430,6 +1439,37 @@ impl Store {
                     .clone(),
             })
             .collect();
+        // The channel writer pins tenure and membership. Sample the holder's
+        // current binding under the same registry fence used for named targets.
+        let implicit = if !addressed_agent && let Some(grant) = coordinator_grant {
+            let guard = (routes.fence_user_mentions)(&channel.workspace_id, &[])?;
+            let current = admit(
+                &channel.workspace_id,
+                super::RosterScope::Tenure(Some(&grant.holder.launch_id)),
+            )?;
+            require_write(&current)?;
+            current
+                .participants
+                .into_iter()
+                .find(|entry| {
+                    role_threads::matches_holder(grant, &entry.actor, entry.launch_id.as_deref())
+                })
+                .map(|entry| (entry, guard))
+        } else {
+            None
+        };
+        let recipients = if let Some((entry, _)) = &implicit {
+            if can_mention(&entry.actor) {
+                post.mentions.push(entry.actor.id.clone());
+                addressed_agent = true;
+                std::slice::from_ref(entry)
+            } else {
+                // A live tenure outside explicit membership is not vacant.
+                &[]
+            }
+        } else {
+            recipients
+        };
         let mut wakes = Vec::new();
         if may_wake {
             for entry in recipients {
@@ -1446,7 +1486,9 @@ impl Store {
                 let addressed = post.mentions.contains(&target.id);
                 if match policy {
                     WakePolicy::All => true,
-                    WakePolicy::AddressedOrAll => !addressed_agent || addressed,
+                    WakePolicy::AddressedOrAll | WakePolicy::CoordinatorFirst => {
+                        !addressed_agent || addressed
+                    }
                     WakePolicy::AddressedOnly => addressed,
                     WakePolicy::None => false,
                 } {
@@ -1475,8 +1517,8 @@ impl Store {
         if attention {
             self.reserve_attention(posted_at_ms)?;
         }
-        // The store slot serializes channel membership. Final admission checks the
-        // selected live bindings after any maintenance, before the post transaction.
+        // The store slot serializes channel membership. Final admission checks
+        // caller-selected live bindings after maintenance, before the post transaction.
         let _binding_guard = bindings
             .filter(|bindings| !bindings.is_empty())
             .map(|bindings| (routes.fence_user_mentions)(&channel.workspace_id, bindings))
@@ -1719,6 +1761,7 @@ impl Store {
             post,
             authority,
             |_, _| Ok(false),
+            &|_, _| unreachable!("direct channels do not use coordinator routing"),
             routes,
             None,
             (&id, &fingerprint, None),

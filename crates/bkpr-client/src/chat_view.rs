@@ -3972,6 +3972,97 @@ mod tests {
     }
 
     #[test]
+    fn historical_coordinator_addressee_paints_with_or_without_a_body_mention() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 3);
+        let coordinator = agent("Historical coordinator").participant;
+        let user = Participant {
+            id: ParticipantId("user".into()),
+            kind: ParticipantKind::User,
+            display_name: "User".into(),
+        };
+        let mention_text = "@coordinator";
+        let entry = |sequence, author, text: &str, mentions, mention_spans| {
+            Entry::new(
+                CopyAction::Save,
+                ChannelMessage {
+                    message: MessageSummary {
+                        id: MessageId(format!("message-{sequence}")),
+                        sequence,
+                        author,
+                        posted_at_ms: 0,
+                        intent: PostIntent::Note,
+                        mentions,
+                        mention_spans,
+                        reply_to: None,
+                        attachments: Vec::new(),
+                        source: None,
+                        role: None,
+                    },
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    current_delegation: None,
+                },
+            )
+        };
+        let active = chat.active.as_mut().unwrap();
+        let mut replacement = agent("New coordinator");
+        replacement.role = Some(bkpr_protocol::roles::RoleAttribution {
+            role: bkpr_protocol::roles::WorkspaceRole::Coordinator,
+            grant_id: bkpr_protocol::roles::RoleGrantId("new-tenure".into()),
+        });
+        active.members.entries = vec![replacement];
+        active.members.ready = true;
+        active.history.loaded = true;
+        active.history.entries = [
+            entry(1, coordinator.clone(), "Earlier note", vec![], vec![]),
+            entry(
+                2,
+                user.clone(),
+                "Implicit target",
+                vec![coordinator.id.clone()],
+                vec![],
+            ),
+            entry(
+                3,
+                user,
+                "@coordinator Explicit target",
+                vec![coordinator.id.clone()],
+                vec![ChannelResolvedMentionSpan {
+                    start: 0,
+                    end: mention_text.len() as u32,
+                    participant: coordinator,
+                }],
+            ),
+        ]
+        .into();
+        paint_thread(&mut chat, size(), &Theme::default());
+        let history = chat.paint.history;
+        let (_, gutter) = history_columns(history.width);
+        let left = usize::from(history.x + gutter);
+        let right = usize::from(history.x + history.width);
+        let rows: Vec<String> = chat
+            .surface()
+            .frame
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells[left..right]
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect()
+            })
+            .collect();
+        let mut addressed = rows
+            .windows(2)
+            .filter(|pair| pair[0].contains("@ Addressed: Historical coordinator"))
+            .map(|pair| pair[1].trim());
+        assert_eq!(addressed.next(), Some("Implicit target"));
+        assert_eq!(addressed.next(), Some("@coordinator Explicit target"));
+        assert_eq!(addressed.next(), None);
+    }
+
+    #[test]
     fn three_aligned_channel_cards_keep_controls_reachable() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);

@@ -117,6 +117,12 @@ pub enum WakePolicy {
     AddressedOnly,
     /// Retain the post without requesting agent wakes.
     None,
+    /// Request wakes for explicitly addressed eligible agents.
+    /// Without an agent mention, wake the current eligible Coordinator in the
+    /// channel, or broadcast within the channel if no Coordinator is available.
+    /// An available Coordinator outside an explicit channel's membership does
+    /// not receive an implicit wake or cause a broadcast.
+    CoordinatorFirst,
 }
 
 /// Per-author routing and user attention policy for an ordinary channel.
@@ -646,7 +652,7 @@ pub struct MessageSummary {
     pub posted_at_ms: u64,
     /// Semantic attention signal on the post.
     pub intent: PostIntent,
-    /// Resolved stable workspace participant references.
+    /// Stable participant IDs addressed at commit, including an implicit Coordinator.
     pub mentions: Vec<ParticipantId>,
     /// Optional reply target in the same channel.
     pub reply_to: Option<MessageId>,

@@ -150,6 +150,10 @@ const WAKE: Dropdown<'_, Choice> = Dropdown::new(&[
     (Choice::Wake(WakePolicy::All), "All"),
     (Choice::Wake(WakePolicy::AddressedOrAll), "Mentions or all"),
     (Choice::Wake(WakePolicy::AddressedOnly), "Mentions only"),
+    (
+        Choice::Wake(WakePolicy::CoordinatorFirst),
+        "Coordinator first",
+    ),
     (Choice::Wake(WakePolicy::None), "None"),
 ]);
 const MEMBERSHIP: Dropdown<'_, Choice> = Dropdown::new(&[
@@ -1549,6 +1553,30 @@ mod tests {
         editor.finish(EditorResult::Applied(&summary(MembershipMode::Explicit)));
         assert!(matches!(
             enter(&mut editor, Field::Create),
+            EditorAction::None
+        ));
+    }
+
+    #[test]
+    fn manage_selects_and_saves_coordinator_first_without_changing_agent_wake() {
+        let mut channel = summary(MembershipMode::WorkspaceWide);
+        channel.settings.user_wake = WakePolicy::AddressedOnly;
+        channel.settings.agent_wake = WakePolicy::AddressedOrAll;
+        let mut editor = Editor::manage(&channel).unwrap();
+        choose(&mut editor, Field::UserWake, 1);
+        let EditorAction::Submit(ChannelRequest::SetSettings { settings, .. }) =
+            enter(&mut editor, Field::SaveSettings)
+        else {
+            panic!("expected a wake policy change");
+        };
+        assert_eq!(settings.user_wake, WakePolicy::CoordinatorFirst);
+        assert_eq!(settings.agent_wake, channel.settings.agent_wake);
+        channel.settings = settings;
+
+        let mut reopened = Editor::manage(&channel).unwrap();
+        choose(&mut reopened, Field::UserWake, 0);
+        assert!(matches!(
+            enter(&mut reopened, Field::SaveSettings),
             EditorAction::None
         ));
     }
