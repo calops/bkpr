@@ -200,16 +200,16 @@ class NativeWindow:
         left, top, width, height, depth = (int(match[1]) for match in matches)
         return {"position": [left, top], "size": [width, height], "depth": depth, "map_state": "IsViewable"}
 
-    def observe_label(self, client, window, text, label, deadline, *, absent=None, bottom=False):
-        observed = self.click_label(client, window, text, label, deadline,
-                                    absent=absent, bottom=bottom, observe_only=True)
+    def observe_label(self, client, window, text, label, deadline, *, absent=(), bottom=False, beside=None, text_left=None):
+        observed = self.click_label(client, window, text, label, deadline, observe_only=True,
+                                    absent=absent, bottom=bottom, beside=beside, text_left=text_left)
         path = self.output / f"{label}.png"
-        if absent is not None:
+        if absent:
             observed["excluded_text"] = absent
         return {**observed, "png": path.name, "sha256": digest(path)}
 
     def click_label(self, client, window, text, label, deadline, *,
-                    field=False, beside=None, bottom=False, form=False, observe_only=False, absent=None):
+                    field=False, beside=None, bottom=False, form=False, observe_only=False, absent=(), text_left=None):
         def find(limit):
             self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
             sampled_at = time.monotonic_ns()
@@ -217,13 +217,14 @@ class NativeWindow:
             tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "6" if form else "11", "tsv",
                                deadline=limit).stdout
             rows = ocr_rows(tsv)
-            if absent is not None and label_matches(rows, absent):
+            if any(label_matches(rows, label) for label in absent):
                 return None
             if bottom:
                 with self.candidate.open("rb") as png:
                     height = int.from_bytes(png.read(24)[20:24], "big")
                 rows = [r for r in rows if int(r["top"]) > height * 3 // 4]
-            if control := label_control(rows, text, beside=beside):
+            if (control := label_control(rows, text, beside=beside)) and (
+                    text_left is None or control["text_bounds"][0] == text_left):
                 return {**control, "sampled_monotonic_ns": sampled_at}
 
         try:
@@ -235,9 +236,13 @@ class NativeWindow:
             return control
         if field:
             control["tap"][1] += 28
+        return {**control, "tap_monotonic_ns": self.tap(control, window, deadline)}
+
+    def tap(self, control, window, deadline):
+        triggered = time.monotonic_ns()
         self.command("xdotool", "windowfocus", "--sync", window, "mousemove", "--window", window,
                      *control["tap"], "click", 1, deadline=deadline)
-        return control
+        return triggered
 
     def edit_host(self, client, window, config, pin, deadline, *, replace=False):
         prefix = "replace" if replace else "create"

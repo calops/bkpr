@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
     )
     .context("decoding foreground transport config")?;
     let pin = HostPin::read(&args.pin)?;
-    let identity = UserIdentity::Ed25519File(args.private_key);
+    let identity = UserIdentity::ed25519_file(args.private_key);
     let deadline = Duration::from_secs(30);
     if args.list_sessions {
         let sessions = list_existing_sessions(&config, &pin, &identity, deadline).await?;

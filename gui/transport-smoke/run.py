@@ -9,9 +9,9 @@ and util-linux with unprivileged user/mount namespace support):
       --out target/smoke/foreground-ssh
 
 Pass --watch with a built bkpr-foreground-pane as --client to check live
-Slint presentation, Kitty image motion, and window-close detach in Xvfb
-(Linux only). Watch mode also needs xdotool, xwininfo, ImageMagick 7 (magick),
-and python-xlib.
+Slint presentation, scroll-to-load, cached chat return, Kitty image motion
+and window-close detach in Xvfb (Linux only). Watch mode also needs xdotool,
+xwininfo, ImageMagick 7 (magick), python-xlib and Pillow.
 
 Pass --catalog with the built bkpr-foreground-transport CLI and a native
 Bkpr v0.12.0 pair to check metadata-only discovery against the same private
@@ -73,7 +73,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/showcase")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from android import ACTIVITY, SERIAL, AndroidLab
-from channels import LATEST, NEXT, OLDEST, history_fixture
+from channels import LATEST, NEXT, OLDEST, READING_ANCHOR, history_fixture
 from runtime import OwnedProcesses, digest, native, process_identity, write_json
 from watch import ANCHOR_ROWS, CHANGING_ROWS, COLORS, GRAPHIC, NativeWindow
 
@@ -84,8 +84,13 @@ MARKER = "BKPR FOREGROUND SSH SMOKE READY"
 CHANGED_MARKER = "BKPR FOREGROUND SSH SMOKE CHANGED"
 LIVE_FIRST = "Incoming willow note"
 LIVE_SECOND = "Incoming spruce note"
+LIVE_RETURN = "Welcome rowan note"
+LIVE_REFOCUS = "Returning aspen note"
 LIVE_STATUS = "Live"
 READ_ONLY_STATUS = "Read-only"
+LOADING_OLDER = "Loading older messages"
+RESYNCING_CHAT = "Resyncing cached messages"
+OBSOLETE_CHAT_CONTROLS = ("Older", "Refresh")
 SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
 SSH_TIMEOUT = 35
@@ -748,38 +753,121 @@ def chat_subscription(owned, listener, bridge, sshd, bkpr, entry, receipt, label
         state["reaped_monotonic_ns"] = time.monotonic_ns()
 
 
-def exercise_live_updates(listener, receipt, require_live, post, observe, to_start, to_end):
-    def publish(text):
-        require_live()
-        require(not select.select([listener], [], [], 0)[0], "unexpected SSH connection before live post")
-        requested = time.monotonic_ns()
-        message = post(text)
-        published = receipt.setdefault("live_posts", {})[text] = {
-            "id": message["id"], "sequence": message["sequence"],
-            "requested_monotonic_ns": requested, "committed_monotonic_ns": time.monotonic_ns(),
-        }
-        return published
+def publish_chat_post(listener, receipt, post, text):
+    require(not select.select([listener], [], [], 0)[0], "unexpected SSH connection before fixture post")
+    requested = time.monotonic_ns()
+    message = post(text)
+    published = receipt.setdefault("live_posts", {})[text] = {
+        "id": message["id"], "sequence": message["sequence"],
+        "requested_monotonic_ns": requested, "committed_monotonic_ns": time.monotonic_ns(),
+    }
+    return published
 
-    baseline = observe("live-before-update", LATEST, absent=LIVE_FIRST, bottom=True)
-    first = publish(LIVE_FIRST)
+
+def require_chat_anchor(before, after, phase):
+    require(before["text_bounds"][1] == after["text_bounds"][1],
+            f"{phase} moved the scrolled-away viewport: {before['text_bounds']} -> {after['text_bounds']}")
+
+
+def verify_loading_spinner(output, observe, loading):
+    from PIL import Image
+
+    left, top, _, height = loading["text_bounds"]
+    # Crop the spinner beside the caption, excluding both the caption and transcript.
+    crop = (max(0, left - 6 * height), max(0, top - height), left, top + 2 * height)
+
+    def pixels(frame):
+        with Image.open(output / frame["png"]) as image:
+            return image.crop(crop).convert("RGB").tobytes()
+
+    before = pixels(loading)
+    for sample in range(1, 4):
+        frame = observe(f"loading-older-motion-{sample}", LOADING_OLDER, absent=(OLDEST, "Refresh"))
+        if frame["text_bounds"] == loading["text_bounds"] and pixels(frame) != before:
+            return {"crop": crop, "before_png": loading["png"], "after_png": frame["png"]}
+    raise RuntimeError("The older-history spinner did not visibly animate during the held request")
+
+
+def exercise_scroll_history(listener, receipt, output, require_live, receive, observe, scroll, to_start, to_end):
+    recent = observe("recent-history", LATEST, absent=(OLDEST, *OBSOLETE_CHAT_CONTROLS), bottom=True)
+    observe("recent-live", LIVE_STATUS, beside=READ_ONLY_STATUS)
+    require_quiet(listener, receipt, "before scrolling for older messages")
+    gestures = receipt["history_scroll_monotonic_ns"] = []
+    for _ in range(16):
+        require_live()
+        gestures.append(scroll(recent))
+        if select.select([listener], [], [], 0.15)[0]:
+            break
+    else:
+        raise RuntimeError("Scrolling to the start did not request older history")
+
+    # Keep the new socket queued so loading and its reading anchor are observable.
+    spinner = observe("loading-older", LOADING_OLDER, absent=(OLDEST, "Refresh"))
+    receipt["history_loading_spinner"] = verify_loading_spinner(output, observe, spinner)
+    anchor = observe("older-anchor", READING_ANCHOR, absent=(OLDEST,))
+    require(recent["sampled_monotonic_ns"] < gestures[0] <= gestures[-1] < spinner["sampled_monotonic_ns"],
+            "older history did not enter its loading state after scrolling")
+    receive("chat-older")
+    require_live()
+    held = observe("older-anchor-held", READING_ANCHOR, absent=(LOADING_OLDER, *OBSOLETE_CHAT_CONTROLS))
+    require_chat_anchor(anchor, held, "prepending older messages")
+    to_start()
+    observe("older-history", OLDEST, absent=OBSOLETE_CHAT_CONTROLS)
+    to_end()
+
+
+def exercise_live_updates(listener, receipt, require_live, post, observe, to_start, to_end):
+    baseline = observe("live-before-update", LATEST, absent=(LIVE_FIRST,), bottom=True)
+    require_live()
+    first = publish_chat_post(listener, receipt, post, LIVE_FIRST)
     first_seen = observe("live-at-bottom", LIVE_FIRST, bottom=True)
     require(baseline["sampled_monotonic_ns"] < first["requested_monotonic_ns"]
             <= first["committed_monotonic_ns"] < first_seen["sampled_monotonic_ns"],
             "live post capture did not follow the original history and independent commit")
 
     to_start()
-    anchor = observe("live-scrolled-away", NEXT, absent=LIVE_SECOND)
-    second = publish(LIVE_SECOND)
+    anchor = observe("live-scrolled-away", NEXT, absent=(LIVE_SECOND,))
+    require_live()
+    second = publish_chat_post(listener, receipt, post, LIVE_SECOND)
     require(second["sequence"] == first["sequence"] + 1 and second["id"] != first["id"],
             "fixture did not independently commit two different incoming posts")
     require_quiet(listener, receipt, "after the second live post")
-    held = observe("live-held-anchor", NEXT, absent=LIVE_SECOND)
+    held = observe("live-held-anchor", NEXT, absent=(LIVE_SECOND,))
     require(anchor["sampled_monotonic_ns"] < second["requested_monotonic_ns"]
-            <= second["committed_monotonic_ns"] < held["sampled_monotonic_ns"]
-            and held["text_bounds"] == anchor["text_bounds"], "incoming post moved the scrolled-away viewport")
+            <= second["committed_monotonic_ns"] < held["sampled_monotonic_ns"],
+            "held live post capture did not follow the independent commit")
+    require_chat_anchor(anchor, held, "incoming post")
     to_end()
     observe("live-after-end", LIVE_SECOND, bottom=True)
     require_live()
+
+
+@contextmanager
+def exercise_chat_return(label, listener, receipt, anchor, post, text, observe, refocus, subscription, to_end):
+    require_quiet(listener, receipt, f"before {label}")
+    incoming = publish_chat_post(listener, receipt, post, text)
+    refocused = refocus()
+    require(select.select([listener], [], [], COMMAND_TIMEOUT)[0], f"{label} did not start a new SSH watch")
+    excluded = (text, *OBSOLETE_CHAT_CONTROLS)
+    opening = observe(f"{label}-cached-opening", READING_ANCHOR, absent=excluded)
+    cached = observe(f"{label}-cached-anchor", READING_ANCHOR, absent=excluded, text_left=anchor["text_bounds"][0])
+    require(anchor["sampled_monotonic_ns"] < incoming["requested_monotonic_ns"]
+            <= incoming["committed_monotonic_ns"] < refocused < cached["sampled_monotonic_ns"],
+            f"{label} did not render the cached anchor before readmitting SSH")
+    require_chat_anchor(anchor, cached, label)
+    observe(f"{label}-resyncing-cache", RESYNCING_CHAT, absent=(text, LIVE_STATUS, *OBSOLETE_CHAT_CONTROLS))
+    receipt.setdefault("chat_cache_returns", {})[label] = {
+        "refocus_monotonic_ns": refocused, "opening_anchor_y": opening["text_bounds"][1],
+    }
+
+    with subscription(f"{label}-watch") as live:
+        observe(f"{label}-live", LIVE_STATUS, beside=READ_ONLY_STATUS, absent=OBSOLETE_CHAT_CONTROLS)
+        held = observe(f"{label}-resynced-anchor", READING_ANCHOR, absent=(text,))
+        require_chat_anchor(anchor, held, f"{label} resync")
+        to_end()
+        observe(f"{label}-resynced-tail", text, bottom=True)
+        live()
+        yield live
 
 
 def public_host_line(path: Path) -> str:
@@ -823,41 +911,62 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         request_from(control, label + "-list", b"list")
         manage = find(label + "-host-session", SESSION)
         android.tap(manage["control"])
+        if android.keyboard_visible():
+            android.key("BACK")
+            wait_for(lambda: not android.keyboard_visible(), "Android keyboard dismissal")
         android.key("BACK")
         find(label + "-sessions", "Manage sessions", row=False)
         session = find(label + "-attached-session", SESSION)
         request_from(session["control"], label + "-workspace")
 
     def read_chat():
+        def receive_older(label):
+            complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, f"android-{label}", b"helper",
+                                 time.monotonic() + SSH_TIMEOUT, key=device_fingerprint)
+
+        def scroll_older(frame):
+            width, height = frame["size"]
+            return android.swipe("scroll chat toward older messages",
+                                 (width // 2, height * 2 // 5), (width // 2, height * 4 // 5))
+
+        def to_start():
+            android.key("MOVE_HOME")
+
+        def to_end():
+            android.key("MOVE_END")
+
+        def hold_anchor(label, away_from):
+            to_start()
+            for _ in range(3):
+                android.key("DPAD_DOWN")
+            return observe_message(label, READING_ANCHOR, absent=(OLDEST, away_from))
+
         chat = find("android-open-chat", "Open chat")
         request_from(chat["control"], "android-channels")
         with subscription("android-chat-live") as live:
-            find("android-recent-history", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
-                 message=LATEST, absent=OLDEST)
-            exercise_live_updates(listener, report, live, post, observe_message,
-                                  lambda: android.key("MOVE_HOME"), lambda: android.key("MOVE_END"))
-            android.key("MOVE_HOME")
-            recent_top = find("android-recent-top", "Older", message=NEXT, absent=OLDEST)
-            request_from(recent_top["control"], "android-older-history")
-            anchor = find("android-older-anchor", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
-                          message=NEXT, absent=OLDEST)
-            swiped_at = android.swipe_to_older(anchor)
-            older = find("android-older-history", "Refresh", message=OLDEST)
-            require(anchor["sampled_monotonic_ns"] < swiped_at < older["sampled_monotonic_ns"],
-                    "the archived post was not captured after scrolling the prepended page")
-            older["swipe_monotonic_ns"] = swiped_at
+            exercise_scroll_history(listener, report, android.output, live, receive_older, observe_message,
+                                    scroll_older, to_start, to_end)
+            exercise_live_updates(listener, report, live, post, observe_message, to_start, to_end)
+            anchor = hold_anchor("chat-before-back", LIVE_SECOND)
             live()
-            android.tap(older["control"])
+            android.key("BACK")
 
-        with subscription("android-chat-refreshed") as live:
-            find("android-refreshed-history", LIVE_STATUS, bottom=True, beside=READ_ONLY_STATUS,
-                 message=LIVE_SECOND, absent=OLDEST)
+        reopen = find("android-reopen-chat", "Open chat")
+        with exercise_chat_return("chat-reopen", listener, report, anchor, post, LIVE_RETURN,
+                                  observe_message, lambda: android.tap(reopen["control"]), subscription, to_end) as live:
+            shaded_anchor = hold_anchor("chat-before-shade", LIVE_RETURN)
+            live()
+            open_shade("chat_shade_focus")
+
+        with exercise_chat_return("chat-refocus", listener, report, shaded_anchor, post, LIVE_REFOCUS,
+                                  observe_message, close_shade, subscription, to_end) as live:
             live()
             background("chat_home_focus")
         report["chat_background"] = android.save("android-chat-background", android.screenshot()[0])
         require_quiet(listener, report, "after chat was backgrounded")
         android.launch()
-        resumed = find("android-chat-resumed", "Connect", row=False, absent=SESSION.replace("-", " "))
+        resumed = find("android-chat-resumed", "Connect", row=False, bottom=False,
+                       absent=(SESSION.replace("-", " "), READING_ANCHOR, LIVE_REFOCUS))
         require_quiet(listener, report, "after chat resume")
         report["after_history"] = after_history = watch_state(MARKER, 0, "before")
         verify_pane_unchanged(report["before_attach"], after_history, "chat history")
@@ -867,8 +976,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     def subscription(label):
         return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, report, label, key=device_fingerprint)
 
-    def observe_message(label, text, *, absent=None, bottom=False):
-        image = find(f"android-{label}", text, absent=absent, bottom=bottom)
+    def observe_message(label, text, *, absent=(), bottom=False, beside=None, text_left=None):
+        image = find(f"android-{label}", text, absent=absent, bottom=bottom, beside=beside, text_left=text_left)
         image["text_bounds"] = image["control"]["text_bounds"]
         return image
 
@@ -952,41 +1061,90 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
             report[focus_key] = wait_for(focus_left_app, "Home did not background the foreground activity")
 
+        def open_shade(focus_key):
+            require(android.focused_activity() == ACTIVITY, "NotificationShade must open from the foreground activity")
+            android.shell("expand the fixture notification shade", "cmd", "statusbar", "expand-notifications")
+            focus = wait_for(lambda: (focus := android.focused_activity()) and "NotificationShade" in focus and focus,
+                             "fixture NotificationShade focus")
+            resumed = android.top_resumed_activity()
+            require(resumed == ACTIVITY, "opening the notification shade did not leave the original activity resumed")
+            report[focus_key] = {"focused": focus, "top_resumed": resumed}
+
+        def close_shade():
+            require((focus := android.focused_activity()) and "NotificationShade" in focus,
+                    "refusing to dismiss anything but the fixture NotificationShade")
+            triggered = time.monotonic_ns()
+            android.shell("collapse the fixture notification shade", "cmd", "statusbar", "collapse")
+            wait_for(lambda: android.focused_activity() == ACTIVITY, "same foreground activity after NotificationShade")
+            verify_device_identity()
+            return triggered
+
         def first_watch(helper, deadline):
             def capture(stage, limit):
                 return android.capture(f"android-{stage}", "Disconnect", limit, stage)
 
-            observe_scenes(helper, deadline, capture)
+            def verify_drag(frame, attached):
+                width, _ = frame["size"]
+                row_height = width * SIZE["cell_height"] / (SIZE["cols"] * SIZE["cell_width"])
+                origin = frame["grid_origin_y"]
+                high, low = ((width // 2, round(origin + row * row_height)) for row in (6, 19))
+                drags = report["pane_drags"] = {}
+                for label, start, end in (("pane-drag-up", low, high), ("pane-drag-down", high, low)):
+                    triggered = android.swipe(label, start, end)
+                    rendered = android.capture(f"android-{label}", "Disconnect", deadline, "before")
+                    unchanged = watch_state(MARKER, 1, "before")
+                    verify_pane_unchanged(attached, unchanged, label)
+                    require(helper.poll() is None and rendered["sampled_monotonic_ns"] > triggered,
+                            f"{label} closed the original native helper")
+                    drags[label] = {"from": start, "to": end, "gesture_monotonic_ns": triggered,
+                                    "render": rendered, "state": unchanged}
+                require_quiet(listener, report, "after interior pane drags")
+
+            observe_scenes(helper, deadline, capture, probe=verify_drag)
             return report["updated_render"]["control"]
 
         discover("chat-catalog", connect_control)
         connect_control = read_chat()
         verify_device_identity()
         discover("catalog", connect_control)
-        first = connect("android-connect", choose_pane("catalog"), lambda _: background("home_focus"), first_watch)
+        first = connect("android-connect", choose_pane("catalog"), lambda _: open_shade("pane_shade_focus"), first_watch)
+        require_quiet(listener, report, "while the pane notification shade is open")
+        close_shade()
+        paused = find("android-shade-paused-pane", "Resume watching")
+        require_quiet(listener, report, "after pane notification shade dismissal")
+        report["after_pane_refocus"] = after_refocus = detached_state()
+        verify_pane_unchanged(first["after_detach"], after_refocus, "pane notification shade dismissal")
+
+        def renewed_watch(label, previous):
+            def watch(_helper, deadline):
+                report[label + "_render"] = image = android.capture(f"android-{label}", "Disconnect", deadline, "after")
+                report[label + "_state"] = renewed = watch_state(CHANGED_MARKER, 1, "after")
+                require(renewed and renewed["views"][0]["id"] != previous["views"][0]["id"]
+                        and renewed["pane_process"] == previous["pane_process"]
+                        and renewed["pty_geometry"] == previous["pty_geometry"]
+                        and renewed["kitty"] == previous["kitty"],
+                        f"{label} did not obtain a fresh passive view of the same pane")
+                return image["control"]
+            return watch
+
+        resumed_pane = connect("android-resume-watching", paused["control"], lambda _: background("home_focus"),
+                               renewed_watch("resumed_pane", report["connected_changed"]))
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
         android.launch()
-        resumed = find("android-resumed", "Connect", row=False, absent=SESSION.replace("-", " "))
+        resumed = find("android-resumed", "Connect", row=False, bottom=False, absent=(SESSION.replace("-", " "),))
         verify_device_identity()
         report["after_resume"] = after_resume = detached_state()
-        verify_pane_unchanged(first["after_detach"], after_resume, "Android resume")
-
-        def second_watch(_helper, deadline):
-            report["reconnected_render"] = image = android.capture("android-reconnected", "Disconnect", deadline, "after")
-            report["reconnected_state"] = renewed = watch_state(CHANGED_MARKER, 1, "after")
-            previous = report["connected_changed"]
-            require(renewed and renewed["views"][0]["id"] != previous["views"][0]["id"]
-                    and renewed["pty_geometry"] == previous["pty_geometry"] and renewed["kitty"] == previous["kitty"],
-                    "second Connect did not obtain a fresh passive view of the same pane")
-            return image["control"]
+        verify_pane_unchanged(resumed_pane["after_detach"], after_resume, "Android resume")
 
         discover("fresh-catalog", resumed["control"])
-        second = connect("android-reconnect", choose_pane("fresh-catalog"), android.tap, second_watch)
+        second = connect("android-reconnect", choose_pane("fresh-catalog"), android.tap,
+                         renewed_watch("reconnected", report["resumed_pane_state"]))
         for field in ("sshd_process", "helper_process"):
-            require(second[field] != first[field], f"second Connect reused the original {field}")
-        find("android-disconnected", "Connect", row=False)
+            require(len({(watch[field]["pid"], watch[field]["birth"]) for watch in (first, resumed_pane, second)}) == 3,
+                    f"pane watches reused {field}")
+        find("android-disconnected", "Connect", row=False, bottom=False)
         require_quiet(listener, report, "after Disconnect")
         report["after_disconnect"] = after_disconnect = detached_state()
         verify_pane_unchanged(second["after_detach"], after_disconnect, "explicit Disconnect")
@@ -1067,13 +1225,15 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         watch_receipt["before_attach"] = initial = wait_for(
             lambda: watch_state(MARKER, 0, "before"), "initial native scene")
 
-        def observe_scenes(helper, deadline, capture):
+        def observe_scenes(helper, deadline, capture, *, probe=None):
             watch_receipt["initial_render"] = before_frame = capture("before", deadline)
             watch_receipt["connected_initial"] = attached = watch_state(MARKER, 1, "before")
             require(attached is not None and attached["pty_geometry"] == initial["pty_geometry"],
                     "initial observer frame did not map to the original PTY")
             require(attached["kitty"] == initial["kitty"], "observer changed the initial native Kitty resource")
             require(helper.poll() is None, "native helper closed before the off-band PTY change")
+            if probe is not None:
+                probe(before_frame, attached)
             fd = os.open(advance, os.O_WRONLY | os.O_NONBLOCK)
             try:
                 triggered_at = time.monotonic_ns()
@@ -1203,6 +1363,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                                          observe_only=observe_only, bottom=bottom, beside=beside)
                             if not observe_only:
                                 controls.append(control)
+                            return control
 
                         def receive(label, route=b"helper"):
                             complete_ssh_request(owned, listener, bridge, sshd, bkpr, entry, label, route, deadline)
@@ -1223,30 +1384,36 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         def subscription(label):
                             return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, watch_receipt, label)
 
-                        def observe_message(label, text, *, absent=None, bottom=False):
+                        def observe_message(label, text, *, absent=(), bottom=False, beside=None, text_left=None):
                             watch_receipt[label] = observed = window.observe_label(
-                                process, window_id, text, label, deadline, absent=absent, bottom=bottom)
+                                process, window_id, text, label, deadline, absent=absent, bottom=bottom,
+                                beside=beside, text_left=text_left)
                             return observed
 
-                        with subscription("chat-live") as live:
-                            pick(LIVE_STATUS, "recent-history", observe_only=True, bottom=True, beside=READ_ONLY_STATUS)
-                            exercise_live_updates(listener, watch_receipt, live, post, observe_message,
-                                                  lambda: key("Home"), lambda: key("End"))
-                            key("Home")
-                            pick(NEXT, "recent-top", observe_only=True)
-                            pick("Older", "choose-older")
-                            receive("chat-older")
-                            pick(LIVE_STATUS, "older-page-loaded", observe_only=True, bottom=True,
-                                 beside=READ_ONLY_STATUS)
-                            key("Home")
-                            pick(OLDEST, "older-history", observe_only=True)
-                            live()
-                            pick("Refresh", "choose-refresh")
+                        width, height = window.geometry(window_id, deadline)["size"]
 
-                        with subscription("chat-refreshed") as live:
-                            pick(LIVE_STATUS, "refreshed-live", observe_only=True, bottom=True,
-                                 beside=READ_ONLY_STATUS)
-                            observe_message("refreshed-history", LIVE_SECOND, absent=OLDEST, bottom=True)
+                        def scroll_older(_frame):
+                            triggered = time.monotonic_ns()
+                            window.command("xdotool", "mousemove", "--window", window_id, width // 2, height // 2,
+                                           "click", "--repeat", 12, 4, deadline=deadline)
+                            return triggered
+
+                        to_start, to_end = partial(key, "Home"), partial(key, "End")
+                        with subscription("chat-live") as live:
+                            exercise_scroll_history(listener, watch_receipt, watch_output, live, receive,
+                                                    observe_message, scroll_older, to_start, to_end)
+                            exercise_live_updates(listener, watch_receipt, live, post, observe_message, to_start, to_end)
+                            to_start()
+                            for _ in range(3):
+                                key("Down")
+                            anchor = observe_message("chat-before-back", READING_ANCHOR, absent=(OLDEST, LIVE_SECOND))
+                            live()
+                            key("Escape")
+
+                        reopen = pick("Open chat", "back-to-workspace", observe_only=True)
+                        with exercise_chat_return("chat-reopen", listener, watch_receipt, anchor, post, LIVE_RETURN,
+                                                  observe_message, lambda: window.tap(reopen, window_id, deadline),
+                                                  subscription, to_end) as live:
                             watch_receipt["after_history"] = after_history = watch_state(MARKER, 0, "before")
                             verify_pane_unchanged(watch_receipt["before_attach"], after_history, "chat history")
                             live()

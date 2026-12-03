@@ -533,12 +533,20 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-newer;
     in property <bool> chat-busy;
     in property <bool> chat-live;
+    in property <bool> chat-cached;
+    in property <bool> chat-can-retry;
     out property <bool> chat-following-latest: connected-chat.follow-latest;
+    out property <length> chat-anchor: connected-chat.anchor;
     in property <string> chat-error;
     callback read-page(int);
+    callback retry-chat();
+    callback restore-chat-anchor(length, bool);
+    restore-chat-anchor(offset, following) => { connected-chat.restore-anchor(offset, following); }
     callback choose-chat-channel(string);
     callback page-chat-channels();
     callback navigate-back();
+    in property <bool> pane-paused;
+    callback resume-pane();
     in property <bool> key-busy;
     in property <bool> key-error;
     private property <bool> watching: root.route == CatalogRoute.pane;
@@ -582,10 +590,23 @@ export component ForegroundPane inherits PhoneWindow {
     }
     if root.watching || !root.manual-connection: Rectangle {
         width: root.usable-width; height: root.usable-height;
-        if Recording.columns == 0: Text {
-            x: 16px; width: max(0px, parent.width - 32px); height: parent.height;
-            text: root.message; color: Theme.ink; wrap: word-wrap;
-            horizontal-alignment: center; vertical-alignment: center;
+        if Recording.columns == 0: VerticalLayout {
+            x: 16px; width: max(0px, parent.width - 32px);
+            y: max(0px, (parent.height - self.height) / 2);
+            height: self.preferred-height;
+            spacing: 12px;
+            Text {
+                text: root.message; color: Theme.ink; wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+            if root.pane-paused: HorizontalLayout {
+                alignment: center;
+                PillButton {
+                    caption: "Resume watching"; label: self.caption;
+                    enabled: root.can-connect;
+                    activated => { root.resume-pane(); }
+                }
+            }
         }
         if root.manual-connection: BackButton {
             label: "Back to workspaces"; enabled: root.can-connect;
@@ -602,19 +623,20 @@ export component ForegroundPane inherits PhoneWindow {
         x: (1 - root.chat-progress) * root.usable-width;
         width: root.usable-width; height: root.usable-height;
         visible: root.chat-progress > 0;
-        active: root.reading-chat;
+        active: root.reading-chat && root.can-connect;
         session-name: root.chat-session; workspace-name: root.chat-workspace;
         channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
         channels-action-label: root.chat-channels-action-label;
         history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
         has-older: root.chat-older; has-newer: root.chat-newer;
         busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
+        cached: root.chat-cached; can-retry: root.chat-can-retry;
         back => { root.navigate-back(); }
         choose-channel(id) => { root.choose-chat-channel(id); }
         channels-action => { root.page-chat-channels(); }
         older => { root.read-page(-1); }
         newer => { root.read-page(1); }
-        refresh => { root.read-page(0); }
+        retry => { root.retry-chat(); }
     }
     HostProfilePage {
         x: (1 - root.profile-progress) * root.usable-width;

@@ -7,7 +7,7 @@ use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ForegroundPane, PaneFixture, RemoteHost,
     SessionFixture, WorkspaceFixture,
 };
-use chat::Chat;
+use chat::{Chat, RetainedChat};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -25,6 +25,7 @@ enum Page {
     LoadingChannels,
     History,
     Watching,
+    PausedPane,
 }
 
 struct Catalog {
@@ -33,6 +34,7 @@ struct Catalog {
     panes: Option<Arc<PaneCatalog>>,
     workspace: Option<usize>,
     chat: Chat,
+    retained_chat: Option<RetainedChat>,
 }
 
 fn rows<T: Clone + 'static>(values: impl Iterator<Item = T>) -> ModelRc<T> {
@@ -101,11 +103,13 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
 
 /// Live session and pane chooser for one foreground Slint window. Selections carry
 /// opaque backend IDs; labels and row positions never identify an attachment.
-/// The host must call `disconnect` when the window is no longer eligible.
+/// The host must revoke this visit on background or surface loss.
 pub struct PaneBrowser {
     view: ForegroundPane,
     runtime: RefCell<ForegroundRuntime>,
     catalog: RefCell<Option<Catalog>>,
+    selected_pane: RefCell<Option<SharedString>>,
+    resume_chat: Cell<bool>,
     page: Cell<Page>,
 }
 
@@ -116,6 +120,8 @@ impl PaneBrowser {
             view: view.clone_strong(),
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
             catalog: RefCell::new(None),
+            selected_pane: RefCell::new(None),
+            resume_chat: Cell::new(false),
             page: Cell::new(Page::Home),
         });
         let weak = Rc::downgrade(&owner);
@@ -142,7 +148,13 @@ impl PaneBrowser {
         let weak = Rc::downgrade(&owner);
         view.on_open_pane(move |workspace, pane| {
             if let Some(owner) = weak.upgrade() {
-                owner.open_pane(&workspace, &pane);
+                owner.open_pane(&workspace, pane);
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_resume_pane(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.resume_pane();
             }
         });
         let weak = Rc::downgrade(&owner);
@@ -184,6 +196,7 @@ impl PaneBrowser {
                         panes: None,
                         workspace: None,
                         chat: Chat::default(),
+                        retained_chat: None,
                     }));
                     owner.view.set_message("".into());
                     owner.show(Page::Manage);
@@ -193,6 +206,43 @@ impl PaneBrowser {
         });
         if let Err(error) = started {
             self.fail(error);
+        }
+    }
+
+    /// Cancel I/O when the current surface temporarily loses focus. Only a
+    /// previously selected chat is eligible for automatic foreground resync.
+    pub fn pause_focus(&self) {
+        if self.pause_pane_focus() {
+            return;
+        }
+        self.runtime.borrow_mut().pause();
+        match self.page.get() {
+            Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
+            Page::LoadingChannels => self.pause_channel_catalog(),
+            Page::FindingPanes => self.back(),
+            Page::FindingSessions => self.disconnect(),
+            _ => (),
+        }
+    }
+
+    /// Resync the same visible chat after transient focus loss on the same
+    /// foreground surface. No terminal view or other lookup is resumed.
+    pub fn resume_focus(self: &Rc<Self>) {
+        if self.resume_chat.replace(false)
+            && self.view.get_can_connect()
+            && self.page.get() == Page::History
+        {
+            self.watch_history();
+        }
+    }
+
+    /// End the foreground visit on actual background or surface loss.
+    /// An already disconnected window keeps its current navigation route.
+    pub fn suspend(&self) {
+        if self.view.get_active() || self.catalog.borrow().is_some() {
+            self.disconnect();
+        } else {
+            self.view.set_profile_open(false);
         }
     }
 
@@ -231,12 +281,16 @@ impl PaneBrowser {
 
     fn show(&self, page: Page) {
         self.page.set(page);
+        if !matches!(page, Page::Watching | Page::PausedPane) {
+            self.selected_pane.take();
+        }
+        self.view.set_pane_paused(page == Page::PausedPane);
         self.view.set_route(match page {
             Page::Home => CatalogRoute::Sessions,
             Page::Manage | Page::FindingSessions => CatalogRoute::Manage,
             Page::FindingPanes => CatalogRoute::OpeningSession,
             Page::Workspaces | Page::LoadingChannels | Page::History => CatalogRoute::Workspaces,
-            Page::Watching => CatalogRoute::Pane,
+            Page::Watching | Page::PausedPane => CatalogRoute::Pane,
         });
     }
 
@@ -282,6 +336,7 @@ impl PaneBrowser {
             c.panes = None;
             c.workspace = None;
             c.chat = Chat::default();
+            c.retained_chat = None;
             self.view.set_catalog_overview(Default::default());
             self.view.set_expand_workspace("".into());
         }
@@ -323,6 +378,17 @@ impl PaneBrowser {
                             .set_expand_workspace(if exists { workspace } else { "".into() });
                         owner.view.set_catalog_overview(workspace_cards(&panes));
                         if let Some(c) = owner.catalog.borrow_mut().as_mut() {
+                            if c.panes.as_ref().map(|previous| &previous.session)
+                                != Some(&panes.session)
+                                || c.retained_chat.as_ref().is_some_and(|chat| {
+                                    !panes
+                                        .workspaces
+                                        .iter()
+                                        .any(|workspace| workspace.workspace_id == chat.workspace())
+                                })
+                            {
+                                c.retained_chat = None;
+                            }
                             c.panes = Some(Arc::new(panes));
                             c.workspace = None;
                             c.chat = Chat::default();
@@ -364,25 +430,62 @@ impl PaneBrowser {
         true
     }
 
-    fn open_pane(self: &Rc<Self>, workspace: &str, id: &str) {
+    fn open_pane(self: &Rc<Self>, workspace: &str, id: SharedString) {
         if !self.select_workspace(workspace) {
             return;
         }
-        let selected = self.catalog.borrow().as_ref().and_then(|c| {
-            let panes = c.panes.as_ref()?;
-            let pane = panes
-                .workspaces
-                .get(c.workspace?)?
-                .panes
-                .iter()
-                .find(|p| p.pane_id == id)?;
-            Some(PaneRequest {
-                endpoint: c.endpoint.clone(),
-                session: panes.session.clone().into(),
-                pane: pane.pane_id.clone(),
-            })
-        });
-        let Some(pane) = selected else { return };
+        let Some(pane) = self.pane_request(id.as_str()) else {
+            return;
+        };
+        self.selected_pane.replace(Some(id));
+        self.watch_pane(pane);
+    }
+
+    fn pane_request(&self, id: &str) -> Option<PaneRequest> {
+        let catalog = self.catalog.borrow();
+        let catalog = catalog.as_ref()?;
+        let panes = catalog.panes.as_ref()?;
+        let pane = panes
+            .workspaces
+            .get(catalog.workspace?)?
+            .panes
+            .iter()
+            .find(|pane| pane.pane_id == id)?;
+        Some(PaneRequest {
+            endpoint: catalog.endpoint.clone(),
+            session: panes.session.clone().into(),
+            pane: pane.pane_id.clone(),
+        })
+    }
+
+    fn pause_pane_focus(&self) -> bool {
+        match self.page.get() {
+            Page::Watching => {
+                self.runtime.borrow_mut().pause();
+                self.view.set_message("Pane watching paused.".into());
+                self.show(Page::PausedPane);
+                true
+            }
+            Page::PausedPane => true,
+            _ => false,
+        }
+    }
+
+    fn resume_pane(self: &Rc<Self>) {
+        if self.page.get() != Page::PausedPane || !self.view.get_can_connect() {
+            return;
+        }
+        let pane = self
+            .selected_pane
+            .borrow()
+            .as_ref()
+            .and_then(|id| self.pane_request(id.as_str()));
+        if let Some(pane) = pane {
+            self.watch_pane(pane);
+        }
+    }
+
+    fn watch_pane(self: &Rc<Self>, pane: PaneRequest) {
         self.set_loading(Page::Watching, "Opening pane…");
         let weak = Rc::downgrade(self);
         let started = self.runtime.borrow_mut().attach(
@@ -420,8 +523,11 @@ impl PaneBrowser {
                 self.view.set_message("".into());
                 self.show(Page::Home);
             }
-            Page::LoadingChannels | Page::History | Page::Watching => {
+            Page::LoadingChannels | Page::History | Page::Watching | Page::PausedPane => {
                 self.runtime.borrow_mut().pause();
+                if self.page.get() == Page::History {
+                    self.retain_reader();
+                }
                 self.clear_reader();
                 self.view.set_message("".into());
                 self.show(Page::Workspaces);
