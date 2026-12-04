@@ -2,7 +2,8 @@
 
 mod chat;
 use super::{
-    AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneRequest, SessionEntry,
+    AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneInput, PaneRequest,
+    SessionEntry,
 };
 use anyhow::Result;
 use bkpr_mobile_preview::{
@@ -144,6 +145,12 @@ impl Catalog {
     }
 }
 
+struct Breadcrumbs {
+    session: SharedString,
+    workspace: SharedString,
+    pane: SharedString,
+}
+
 fn rows<T: Clone + 'static>(values: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(values.collect::<Vec<_>>()))
 }
@@ -215,6 +222,7 @@ pub struct PaneBrowser {
     runtime: RefCell<ForegroundRuntime>,
     catalog: RefCell<Option<Catalog>>,
     selected_pane: RefCell<Option<SharedString>>,
+    terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
     refreshing: Cell<Option<Refresh>>,
     page: Cell<Page>,
@@ -228,6 +236,7 @@ impl PaneBrowser {
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
             catalog: RefCell::new(None),
             selected_pane: RefCell::new(None),
+            terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
             refreshing: Cell::new(None),
             page: Cell::new(Page::Home),
@@ -267,6 +276,29 @@ impl PaneBrowser {
         view.on_resume_pane(move || {
             if let Some(owner) = weak.upgrade() {
                 owner.resume_pane();
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_set_terminal_input(move |enable| {
+            if let Some(owner) = weak.upgrade()
+                && owner.terminal_available()
+                && let Some(input) = owner.runtime.borrow().pane_input()
+            {
+                input.toggle(enable);
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_text(move |text| {
+            if !text.is_empty()
+                && let Some(owner) = weak.upgrade()
+            {
+                owner.write_terminal(PaneInput::Text(text.to_string()));
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_enter(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.write_terminal(PaneInput::Enter);
             }
         });
         let weak = Rc::downgrade(&owner);
@@ -324,6 +356,29 @@ impl PaneBrowser {
         });
         if let Err(error) = started {
             self.fail(error);
+        }
+    }
+
+    /// Report foreground window focus from the native host. Losing focus revokes
+    /// terminal input immediately; gaining it never restores the old grant.
+    pub fn set_terminal_foreground(&self, foreground: bool) {
+        self.terminal_foreground.set(foreground);
+        if let Some(input) = self.runtime.borrow().pane_input() {
+            input.set_foreground(foreground);
+        }
+    }
+
+    fn terminal_available(&self) -> bool {
+        self.page.get() == Page::Watching
+            && self.view.get_can_connect()
+            && self.terminal_foreground.get()
+    }
+
+    fn write_terminal(&self, command: PaneInput) {
+        if self.terminal_available()
+            && let Some(input) = self.runtime.borrow().pane_input()
+        {
+            input.write(command);
         }
     }
 
@@ -405,6 +460,9 @@ impl PaneBrowser {
         self.page.set(page);
         if !matches!(page, Page::Watching | Page::PausedPane) {
             self.selected_pane.take();
+            self.view.set_pane_session("".into());
+            self.view.set_pane_workspace("".into());
+            self.view.set_pane_name("".into());
         }
         self.view.set_pane_paused(page == Page::PausedPane);
         self.view.set_route(match page {
@@ -779,28 +837,31 @@ impl PaneBrowser {
         if !self.select_workspace(workspace) {
             return;
         }
-        let Some(pane) = self.pane_request(id.as_str()) else {
+        let Some((pane, breadcrumbs)) = self.pane_request(id.as_str()) else {
             return;
         };
         self.selected_pane.replace(Some(id));
-        self.watch_pane(pane);
+        self.watch_pane(pane, breadcrumbs);
     }
 
-    fn pane_request(&self, id: &str) -> Option<PaneRequest> {
+    fn pane_request(&self, id: &str) -> Option<(PaneRequest, Breadcrumbs)> {
         let catalog = self.catalog.borrow();
         let catalog = catalog.as_ref()?;
         let panes = catalog.panes.as_ref()?;
-        let pane = panes
-            .workspaces
-            .get(catalog.workspace?)?
-            .panes
-            .iter()
-            .find(|pane| pane.pane_id == id)?;
-        Some(PaneRequest {
-            endpoint: catalog.endpoint.clone(),
-            session: panes.session.clone().into(),
-            pane: pane.pane_id.clone(),
-        })
+        let workspace = panes.workspaces.get(catalog.workspace?)?;
+        let pane = workspace.panes.iter().find(|pane| pane.pane_id == id)?;
+        Some((
+            PaneRequest {
+                endpoint: catalog.endpoint.clone(),
+                session: panes.session.clone().into(),
+                pane: pane.pane_id.clone(),
+            },
+            Breadcrumbs {
+                session: panes.session.name.as_str().into(),
+                workspace: workspace.workspace_name.as_str().into(),
+                pane: pane.title.as_str().into(),
+            },
+        ))
     }
 
     fn pause_pane_focus(&self) -> bool {
@@ -825,24 +886,36 @@ impl PaneBrowser {
             .borrow()
             .as_ref()
             .and_then(|id| self.pane_request(id.as_str()));
-        if let Some(pane) = pane {
-            self.watch_pane(pane);
+        if let Some((pane, breadcrumbs)) = pane {
+            self.watch_pane(pane, breadcrumbs);
         }
     }
 
-    fn watch_pane(self: &Rc<Self>, pane: PaneRequest) {
+    fn watch_pane(self: &Rc<Self>, pane: PaneRequest, breadcrumbs: Breadcrumbs) {
         self.set_loading(Page::Watching, "Opening pane…");
+        self.view.set_pane_session(breadcrumbs.session);
+        self.view.set_pane_workspace(breadcrumbs.workspace);
+        self.view.set_pane_name(breadcrumbs.pane);
         let weak = Rc::downgrade(self);
-        let started = self.runtime.borrow_mut().attach(
-            move || Ok(pane),
+        let started = self.runtime.borrow_mut().attach_controlled(
+            &self.view,
+            pane,
+            self.terminal_foreground.get(),
             move |result| {
                 let Some(owner) = weak.upgrade() else { return };
+                let notice = owner.view.get_terminal_input_status();
                 match result {
                     Err(error) => owner.fail(error),
                     Ok(()) => {
                         owner.reset();
                         owner.view.set_message("Pane closed.".into());
                     }
+                }
+                if !notice.is_empty() {
+                    let message = owner.view.get_message();
+                    owner
+                        .view
+                        .set_message(slint::format!("{message}\n{notice}"));
                 }
             },
         );

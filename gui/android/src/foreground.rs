@@ -123,6 +123,7 @@ impl Host {
             _ => return,
         };
         let available = self.available();
+        self.browser.set_terminal_foreground(available);
         self.view.set_can_connect(available);
         if suspend {
             self.browser.suspend();
@@ -149,7 +150,7 @@ impl Host {
                 match result {
                     Ok(Some((fingerprint, line))) => {
                         view.set_device_public_key(line.into());
-                        view.set_message(slint::format!("Read-only foreground pane\nDevice key: {fingerprint}"));
+                        view.set_message(slint::format!("Foreground pane browser\nDevice key: {fingerprint}"));
                         view.set_key_fingerprint(fingerprint.into());
                     }
                     Ok(None) => {
@@ -212,7 +213,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     view.set_manual_connection(true);
     view.set_device_key_controls(true);
     view.set_can_connect(false);
-    view.set_message("Read-only foreground pane".into());
+    view.set_message("Foreground pane browser".into());
     let host = Rc::new(Host {
         view,
         browser,

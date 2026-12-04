@@ -6,10 +6,11 @@ use bkpr_foreground_runtime::{
 use bkpr_mobile_preview::ForegroundPane;
 use clap::Parser;
 use slint::ComponentHandle as _;
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 #[derive(Parser)]
-#[command(about = "Observe one existing pane over pinned SSH without input or sizing rights")]
+#[command(about = "Browse live panes over pinned SSH without taking over their size")]
 struct Args {
     /// SSH host profile in an existing private directory. The chooser can create it.
     #[arg(long)]
@@ -39,6 +40,15 @@ fn main() -> Result<()> {
     let window = ForegroundPane::new()?;
     let Some((session, pane)) = args.session.take().zip(args.pane.take()) else {
         let chooser = PaneBrowser::bind(&window)?;
+        let focused = Rc::downgrade(&chooser);
+        window.window().on_winit_window_event(move |_, event| {
+            if let WindowEvent::Focused(foreground) = event
+                && let Some(chooser) = focused.upgrade()
+            {
+                chooser.set_terminal_foreground(*foreground);
+            }
+            EventResult::Propagate
+        });
         let store = SavedHost::bind(&window, args.profile);
         window.set_manual_connection(true);
         window.set_message("Browse this host’s existing sessions and panes.".into());

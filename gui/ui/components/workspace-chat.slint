@@ -37,25 +37,39 @@ component HistoryPosts inherits VerticalLayout {
 export component WorkspaceBreadcrumb inherits GlassSurface {
     in property <string> session-name;
     in property <string> workspace-name;
+    in property <string> pane-name;
 
-    crumbs := HorizontalLayout {
-        x: 13px; height: root.height;
-        spacing: 7px;
-        property <length> available: max(0px, root.width - self.x - 16px);
-        width: min(self.available, session.preferred-width + separator.preferred-width + workspace.preferred-width + 2 * self.spacing);
+    property <bool> has-pane: root.pane-name != "";
+    property <length> inner-width: max(0px, root.width - 29px);
+    crumbs := Rectangle {
+        x: 13px; y: root.has-pane ? 3px : 0px;
+        width: root.inner-width; height: root.has-pane ? root.height / 2 - 3px : root.height;
+        property <length> gap: 6px;
+        property <length> name-room: max(0px, self.width - separator.width - 2 * self.gap);
         session := Text {
-            text: root.session-name; color: Theme.muted; font-size: 13px;
-            width: min(self.preferred-width, max(0px, crumbs.width - separator.preferred-width - 2 * crumbs.spacing - min(workspace.preferred-width, crumbs.available * 0.68)));
+            x: 0px; y: 0px; height: parent.height;
+            text: root.session-name; color: Theme.muted; font-size: root.has-pane ? 12px : 13px;
+            width: min(self.preferred-width, max(crumbs.name-room * 0.46, crumbs.name-room - workspace.preferred-width));
             overflow: elide; vertical-alignment: center;
         }
         separator := Text {
+            x: session.width + crumbs.gap; y: 0px; height: parent.height;
             text: "›"; width: self.preferred-width; color: Theme.muted;
             vertical-alignment: center; accessible-role: none;
         }
         workspace := Text {
-            text: root.workspace-name; color: Theme.ink; font-family: Theme.mono; font-weight: 700;
-            font-size: 14px; min-width: 0px; overflow: elide; vertical-alignment: center;
+            x: separator.x + separator.width + crumbs.gap; y: 0px; height: parent.height;
+            text: root.workspace-name; color: root.has-pane ? Theme.muted : Theme.ink;
+            font-family: Theme.mono; font-weight: root.has-pane ? 400 : 700;
+            font-size: root.has-pane ? 12px : 14px;
+            width: max(0px, crumbs.width - self.x);
+            overflow: elide; vertical-alignment: center;
         }
+    }
+    if root.has-pane: Text {
+        x: crumbs.x; y: root.height / 2; width: root.inner-width; height: root.height / 2 - 3px;
+        text: root.pane-name; color: Theme.ink; font-family: Theme.mono; font-weight: 700;
+        font-size: 14px; overflow: elide; vertical-alignment: center;
     }
 }
 

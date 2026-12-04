@@ -1,10 +1,11 @@
+use super::pane_input::{PaneInputReceiver, pane_view_spec};
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, NativeClient, NativeStream, PreparedNative,
     SessionFence, UserIdentity, control_payload, exchange, prepare, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, SessionInfo, Size, ViewSpec,
+    ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, SessionInfo, Size,
     scene_wire,
     wire::{self, Kind},
 };
@@ -77,6 +78,59 @@ pub async fn watch_existing(
     stop: watch::Receiver<bool>,
     scenes: mpsc::Sender<PaneScene>,
 ) -> Result<()> {
+    watch_pane(
+        config,
+        pin,
+        identity,
+        session.into(),
+        pane_id,
+        stop,
+        scenes,
+        None,
+    )
+    .await
+}
+
+/// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
+///
+/// The watch attaches read-only first. An explicit Enable on `commands` can grant input
+/// for that view only, without clipboard or sizing authority. Stop, failed projection,
+/// or lost attachment revokes the grant and cancels pending commands without replay.
+#[allow(clippy::too_many_arguments)]
+pub async fn watch_existing_with_input(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: SessionInfo,
+    pane_id: String,
+    stop: watch::Receiver<bool>,
+    scenes: mpsc::Sender<PaneScene>,
+    commands: PaneInputReceiver,
+) -> Result<()> {
+    watch_pane(
+        config,
+        pin,
+        identity,
+        session.into(),
+        pane_id,
+        stop,
+        scenes,
+        Some(commands),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_pane(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    mut session: WatchSession,
+    pane_id: String,
+    stop: watch::Receiver<bool>,
+    scenes: mpsc::Sender<PaneScene>,
+    commands: Option<PaneInputReceiver>,
+) -> Result<()> {
     validate_identity(&pane_id, "pane ID")?;
     ensure!(
         scenes.max_capacity() == 1,
@@ -85,7 +139,6 @@ pub async fn watch_existing(
     if *stop.borrow() || stop.has_changed().is_err() || scenes.is_closed() {
         return Ok(());
     }
-    let mut session = session.into();
     let (name, fence) = match &mut session {
         WatchSession::Named(name) => (std::mem::take(name), None),
         WatchSession::Exact(session) => (
@@ -98,9 +151,15 @@ pub async fn watch_existing(
         ),
     };
     let prepared = prepare(config, pin, name, fence)?;
-    watch_registered(config, identity, prepared, stop, &scenes, async |client| {
-        observe(client, &pane_id, &scenes).await
-    })
+    let scenes = &scenes;
+    watch_registered(
+        config,
+        identity,
+        prepared,
+        stop,
+        scenes,
+        async move |client| observe(client, &pane_id, scenes, commands).await,
+    )
     .await
 }
 
@@ -178,21 +237,10 @@ async fn observe(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     scenes: &mpsc::Sender<PaneScene>,
+    commands: Option<PaneInputReceiver>,
 ) -> Result<()> {
     let attach = PaneRequest::Attach {
-        spec: ViewSpec {
-            // The wire requires a valid size; a noninteractive view never leases it.
-            size: Size {
-                rows: 24,
-                cols: 80,
-                cell_width: 8,
-                cell_height: 16,
-            },
-            visible: true,
-            interactive: false,
-            input: false,
-            clipboard: false,
-        },
+        spec: pane_view_spec(false),
     };
     let receipt = control_payload(
         timeout(WATCH_IO_TIMEOUT, client.pane(pane_id, attach, MAX_ACK))
@@ -210,11 +258,39 @@ async fn observe(
         .context("native attach omitted view ID")?
         .to_owned();
     drop(receipt);
+    let Some(commands) = commands else {
+        return poll_scenes(client, pane_id, &view_id, scenes, None).await;
+    };
+    let running = commands.running.clone();
+    let input_client = client.fork();
+    let mut observing = std::pin::pin!(poll_scenes(
+        client,
+        pane_id,
+        &view_id,
+        scenes,
+        Some(&running)
+    ));
+    tokio::select! {
+        biased;
+        result = &mut observing => result,
+        result = commands.run(input_client, pane_id, &view_id) => {
+            result?;
+            observing.await
+        }
+    }
+}
 
+async fn poll_scenes(
+    client: &mut NativeClient<'_>,
+    pane_id: &str,
+    view_id: &str,
+    scenes: &mpsc::Sender<PaneScene>,
+    running: Option<&watch::Sender<bool>>,
+) -> Result<()> {
     let mut poll = Operation::Pane {
         pane_id: pane_id.to_owned(),
         request: PaneRequest::Poll {
-            view_id,
+            view_id: view_id.to_owned(),
             after: 0,
             frame_after: 0,
             resources: Vec::new(),
@@ -226,6 +302,7 @@ async fn observe(
     };
 
     let mut cursor = PaneCursor::default();
+    let mut published_running = false;
     let mut pending = HashSet::new();
     loop {
         // Reserve before polling: a queued scene plus an in-flight reply would
@@ -238,6 +315,13 @@ async fn observe(
             .context("native pane poll deadline expired")?
             .context("polling native pane")?;
         let (scene, lifecycle) = cursor.accept(pane_id, payload)?;
+        if published_running
+            && !cursor.running
+            && let Some(running) = running
+        {
+            running.send_replace(false);
+            published_running = false;
+        }
         let Operation::Pane {
             request:
                 PaneRequest::Poll {
@@ -261,6 +345,14 @@ async fn observe(
             PaneLifecycle::Live => {}
             PaneLifecycle::Finished => return Ok(()),
             PaneLifecycle::Fault(error) => bail!("native pane fault: {error}"),
+        }
+        if !published_running
+            && cursor.running
+            && cursor.frame != 0
+            && let Some(running) = running
+        {
+            running.send_replace(true);
+            published_running = true;
         }
         *after = cursor.event;
         *frame_after = cursor.frame;
@@ -306,6 +398,7 @@ struct PaneCursor {
     snapshot: u64,
     event: u64,
     size: Option<Size>,
+    running: bool,
 }
 
 enum PaneLifecycle {
@@ -356,6 +449,7 @@ impl PaneCursor {
             ),
             _ => bail!("unknown native pane lifecycle"),
         };
+        self.running = metadata["lifecycle"].as_str() == Some("running");
         let update = if let Some(bytes) = reply.scene {
             let scene = scene_wire::decode(&bytes).context("decoding canonical pane update")?;
             ensure!(

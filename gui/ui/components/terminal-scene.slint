@@ -48,11 +48,13 @@ component Placement inherits Image {
 }
 
 export component TerminalScene inherits Rectangle {
-    in property <length> top-inset;
     background: Theme.inset;
     clip: true;
     grid := Rectangle {
-        y: root.top-inset; width: root.width; height: Recording.rows * self.ch;
+        x: 0px; y: 0px;
+        width: min(root.width, root.height * Recording.columns * Recording.cell-width
+            / max(1, Recording.rows * Recording.cell-height));
+        height: Recording.rows * self.ch;
         clip: true;
         property <length> cw: self.width / max(1, Recording.columns);
         property <length> unit: self.cw / max(1, Recording.cell-width);
