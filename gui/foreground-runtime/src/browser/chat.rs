@@ -1,9 +1,12 @@
+mod composer;
+
 use super::{Catalog, Page, PaneBrowser};
 use bkpr_foreground_transport::{
     ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, MessageEntry, list_workspace_channels,
     read_channel_history, watch_channel,
 };
 use bkpr_mobile_preview::{ChannelChoice, ChatPage, ChatRow};
+pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
 use std::{collections::VecDeque, rc::Rc, time::Duration};
 
@@ -412,6 +415,7 @@ impl PaneBrowser {
                 }
             }
         });
+        Self::bind_composer(owner);
     }
 
     fn reader_anchor(&self) -> Anchor {
@@ -430,13 +434,14 @@ impl PaneBrowser {
 
     pub(super) fn pause_reader_watch(&self) -> bool {
         let mut borrowed = self.catalog.borrow_mut();
-        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+        let Some(catalog) = borrowed.as_mut() else {
             return false;
         };
         self.view.set_chat_busy(false);
         self.view.set_chat_live(false);
-        self.view.set_chat_cached(chat.history.loaded);
-        std::mem::take(&mut chat.watching)
+        self.view.set_chat_cached(catalog.chat.history.loaded);
+        self.publish_composer(catalog);
+        std::mem::take(&mut catalog.chat.watching)
     }
 
     pub(super) fn pause_channel_catalog(&self) {
@@ -457,6 +462,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn clear_reader(&self) {
+        self.cancel_post();
         self.resume_chat.set(false);
         if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
             catalog.chat = Chat::default();
@@ -468,6 +474,11 @@ impl PaneBrowser {
         self.view.set_chat_inserted(Default::default());
         self.view.set_chat_busy(false);
         self.view.set_chat_live(false);
+        self.view.set_chat_writable(false);
+        self.view.invoke_restore_chat_draft(Default::default());
+        self.view.set_chat_post_status(Default::default());
+        self.view.set_chat_can_send(false);
+        self.view.set_chat_can_discard(false);
         self.view.set_chat_cached(false);
         self.set_chat_error(None, "".into());
         self.view.set_chat_channel_id("".into());
@@ -691,15 +702,17 @@ impl PaneBrowser {
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
         {
             let borrowed = self.catalog.borrow();
-            let Some(chat) = borrowed.as_ref().map(|c| &c.chat) else {
+            let Some(catalog) = borrowed.as_ref() else {
                 return;
             };
+            let chat = &catalog.chat;
             let Some(channel) = &chat.selected else {
                 return;
             };
             self.view.set_chat_channel_id(channel.id.as_ref().into());
             self.publish_history(&chat.history, false);
             self.publish_history_controls(&chat.history);
+            self.restore_composer_text(catalog);
         }
         if let Some(anchor) = anchor {
             self.view
@@ -727,6 +740,7 @@ impl PaneBrowser {
         if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
             catalog.chat.watching = true;
             self.view.set_chat_cached(catalog.chat.history.loaded);
+            self.publish_composer(catalog);
         }
         self.view.set_chat_busy(true);
         let weak = Rc::downgrade(self);
@@ -786,6 +800,9 @@ impl PaneBrowser {
         self.view.set_chat_busy(false);
         self.view.set_chat_cached(cached);
         self.view.set_chat_live(false);
+        if let Some(catalog) = self.catalog.borrow().as_ref() {
+            self.publish_composer(catalog);
+        }
         self.chat_failed(error, Retry::Watch, "Live updates stopped");
     }
 
@@ -801,9 +818,10 @@ impl PaneBrowser {
 
     fn apply_channel_update(&self, update: ChannelUpdate) {
         let mut borrowed = self.catalog.borrow_mut();
-        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+        let Some(catalog) = borrowed.as_mut() else {
             return;
         };
+        let chat = &mut catalog.chat;
         let history = &mut chat.history;
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
@@ -811,21 +829,28 @@ impl PaneBrowser {
             ChannelUpdate::Closed => {
                 chat.watching = false;
                 chat.retry = None;
-                if let Some(closed) = chat.selected.take()
-                    && let Some(channels) = chat.channels.as_mut()
-                {
-                    channels
-                        .first
-                        .channels
-                        .retain(|channel| channel.id != closed.id);
-                    if let Some(page) = channels.page.as_mut() {
-                        page.channels.retain(|channel| channel.id != closed.id);
+                if let Some(closed) = chat.selected.take() {
+                    if let Some(panes) = catalog.panes.as_deref()
+                        && catalog.composer.close(panes, &closed)
+                    {
+                        self.runtime.borrow_mut().cancel_chat_post();
+                    }
+                    if let Some(channels) = chat.channels.as_mut() {
+                        channels
+                            .first
+                            .channels
+                            .retain(|channel| channel.id != closed.id);
+                        if let Some(page) = channels.page.as_mut() {
+                            page.channels.retain(|channel| channel.id != closed.id);
+                        }
                     }
                 }
                 self.runtime.borrow_mut().cancel_chat_lookup();
                 *history = History::default();
                 self.publish_history(history, false);
                 self.publish_history_controls(history);
+                self.restore_composer_text(catalog);
+                self.publish_composer(catalog);
                 drop(borrowed);
                 self.view.set_chat_channel_id("".into());
                 self.publish_channels();
@@ -868,12 +893,13 @@ impl PaneBrowser {
                 LiveChange::Replace => self.publish_history(history, false),
             }
         }
+        self.publish_history_controls(history);
         if opening {
             self.view.set_chat_cached(false);
             self.view.set_chat_live(true);
             self.view.set_chat_busy(false);
+            self.publish_composer(catalog);
         }
-        self.publish_history_controls(history);
     }
 
     fn publish_history_controls(&self, history: &History) {

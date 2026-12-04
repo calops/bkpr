@@ -45,7 +45,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
 from functools import partial
@@ -53,6 +53,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
 import pwd
 import re
 import select
@@ -73,7 +74,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/showcase")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from android import ACTIVITY, SERIAL, AndroidLab
-from channels import LATEST, NEXT, OLDEST, READING_ANCHOR, history_fixture
+from channels import DIRECT_AGENT, DIRECT_TEXT, LATEST, NEXT, OLDEST, READING_ANCHOR, forward_until_post, history_fixture
 from runtime import OwnedProcesses, digest, native, process_identity, write_json
 from watch import ANCHOR_ROWS, CHANGING_ROWS, COLORS, GRAPHIC, NativeWindow
 
@@ -93,13 +94,14 @@ LIVE_FIRST = "Incoming willow note"
 LIVE_SECOND = "Incoming spruce note"
 LIVE_RETURN = "Welcome rowan note"
 LIVE_REFOCUS = "Returning aspen note"
+ANDROID_POSTS = ("Android amber quiet", "Android violet quiet")
 LIVE_AFTER_JUMP = "Following linden note"
 LIVE_STATUS = "Live"
 READ_ONLY_STATUS = "Read-only"
-LOADING_OLDER = "Loading older messages"
-LOADING_CHAT = "Loading messages"
+LOADING_OLDER = "Loading older messages…"
+LOADING_CHAT = "Loading messages…"
 EMPTY_TEAM = "No messages in #team yet"
-RESYNCING_CHAT = "Resyncing cached messages"
+RESYNCING_CHAT = "Resyncing cached messages…"
 OBSOLETE_CHAT_CONTROLS = ("Older", "Refresh", "Newer messages")
 SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
@@ -384,13 +386,19 @@ def require_reaped(identity: dict, label: str) -> None:
     require(not current or current["birth"] != identity["birth"], f"{label} was not reaped")
 
 
-def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixture_workspaces=()) -> dict:
+def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixture_workspaces=(),
+                   retired_fixture_panes=()) -> dict:
     registry = inspect["registry"]
     require(len(registry["workspaces"]) == len(fixture_workspaces) + 1,
             "unexpected number of native fixture workspaces")
     workspace, = (entry for entry in registry["workspaces"] if entry["id"] not in fixture_workspaces)
     window, = workspace["windows"]
-    pane, = registry["panes"]
+    panes = registry["panes"]
+    retired = [item for item in panes if item["id"] in retired_fixture_panes]
+    require(len(retired) == len(retired_fixture_panes)
+            and all(item["status"] == "exited" and item["window_id"] is None for item in retired),
+            "a temporary direct fixture pane retained a live window")
+    pane, = (item for item in panes if item["id"] not in retired_fixture_panes)
     pane_id = created["pane_id"]
     require(workspace["id"] == created["workspace_id"] and workspace["name"] == WORKSPACE,
             "inspect did not return the fixture workspace")
@@ -519,7 +527,7 @@ LogLevel {'ERROR' if handoff is None else 'DEBUG1'}
 
 @contextmanager
 def forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, label: str,
-                  deadline: float, abandoned: Callable[[], bool]):
+                  deadline: float, abandoned: Callable[[], bool], *, hold_reply=None):
     # A one-ID namespace sees root-owned ancestors as overflow UID. Run the
     # fixed argv under the original UID mapping, passing only SSH stdio.
     def accept():
@@ -532,7 +540,7 @@ def forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, la
     if conn is None:
         yield None
         return None
-    with conn:
+    with conn, ExitStack() as stack:
         conn.settimeout(max(0, deadline - time.monotonic()))
         pid, uid, gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         owned.discover()
@@ -548,12 +556,23 @@ def forced_helper(owned: OwnedProcesses, listener: socket.socket, bkpr: Path, la
             for fd in fds:
                 mode = os.fstat(fd).st_mode
                 require(stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode), "SSH handed off unrelated descriptors")
+            if hold_reply is None:
+                source, output = fds
+            else:
+                client, native = socket.socketpair()
+                stack.enter_context(client)
+                stack.enter_context(native)
+                source = output = native
             with (owned.evidence / f"{label}-helper.stderr").open("xb") as err:
                 helper = subprocess.Popen([bkpr, *argv], cwd=owned.env["HOME"],
                                           env=owned.env, start_new_session=True,
-                                          stdin=fds[0], stdout=fds[1], stderr=err)
+                                          stdin=source, stdout=output, stderr=err)
                 owned.children.append((f"native-{message.decode('ascii')}", helper))
                 owned.discover()
+            if hold_reply is not None:
+                native.close()
+                hold_reply(*fds, client, helper, deadline)
+                client.shutdown(socket.SHUT_RDWR)
         finally:
             for fd in fds:
                 os.close(fd)
@@ -891,7 +910,7 @@ def verify_loading_spinner(output, observe, loading):
 
 def exercise_scroll_history(listener, receipt, output, require_live, receive, observe, scroll, to_start, to_end):
     recent = observe("recent-history", LATEST, absent=(OLDEST, *OBSOLETE_CHAT_CONTROLS), bottom=True)
-    observe("recent-live", LIVE_STATUS, beside=READ_ONLY_STATUS)
+    observe("recent-live", LIVE_STATUS)
     require_quiet(listener, receipt, "before scrolling for older messages")
     gestures = receipt["history_scroll_monotonic_ns"] = []
     for _ in range(16):
@@ -1012,7 +1031,7 @@ def exercise_chat_return(label, listener, receipt, anchor, post, text, observe, 
     }
 
     with subscription(f"{label}-watch") as live:
-        observe(f"{label}-live", LIVE_STATUS, beside=READ_ONLY_STATUS, absent=OBSOLETE_CHAT_CONTROLS)
+        observe(f"{label}-live", LIVE_STATUS, absent=OBSOLETE_CHAT_CONTROLS)
         held = observe(f"{label}-resynced-anchor", READING_ANCHOR, absent=(text,))
         require_chat_anchor(anchor, held, f"{label} resync")
         to_end()
@@ -1028,7 +1047,7 @@ def public_host_line(path: Path) -> str:
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
                      user: str, entry: Path, watch_state, observe_scenes, detached_state, post, verify_chat,
-                     rename_workspace) -> None:
+                     rename_workspace, observe_post, direct) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -1093,7 +1112,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     def read_chat():
         from PIL import Image, ImageChops
 
-        composer_label = "Message #desk (read-only)"
+        composer_label = "Message #desk"
 
         def receive_older(label):
             receive(f"android-{label}")
@@ -1114,10 +1133,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         def jump_to_latest(_held):
             scale = android.display_scale()
-            status = observe_message("top-bleed-before", LIVE_STATUS, beside=READ_ONLY_STATUS)
+            status = observe_message("top-bleed-before", LIVE_STATUS)
             for _ in range(3):
                 android.key("DPAD_DOWN")
-            moved = observe_message("top-bleed-after", LIVE_STATUS, beside=READ_ONLY_STATUS)
+            moved = observe_message("top-bleed-after", LIVE_STATUS)
             require(status["text_bounds"] == moved["text_bounds"], "scroll moved the floating live indicator")
             # The strip left of the status pill straddles the bottom of the floating channel rail.
             status_y = status["text_bounds"][1]
@@ -1144,10 +1163,6 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         with subscription("android-chat-live") as live:
             observe_message("chat-cold-at-latest", LATEST, bottom=True, absent=(OLDEST, READING_ANCHOR),
                             present=(composer_label, LIVE_STATUS))
-            composer = find("android-chat-read-only-composer", composer_label, bottom=True)
-            tapped = android.tap(composer["control"])
-            require(not android.keyboard_visible(), "tapping the read-only composer opened the keyboard")
-            report["chat_read_only_composer"] = {"tap_monotonic_ns": tapped, "keyboard_opened": False}
             exercise_scroll_history(listener, report, android.output, live, receive_older, observe_message,
                                     scroll_older, to_start, to_end)
             exercise_live_updates(listener, report, live, post, observe_message, to_start, jump_to_latest)
@@ -1188,12 +1203,168 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report["chat_reader"] = verify_chat()
         return resumed["control"]
 
+    def write_chat():
+        accepted_text, interrupted_text = ANDROID_POSTS
+        desk_draft, _, composing_word = accepted_text.rpartition(" ")
+        interrupted_draft = interrupted_text.rpartition(" ")[0]
+        team_draft = "Unsent team draft"
+        desk_hint, team_hint = "Message #desk", "Message #team"
+        proof = report["chat_writer"] = {}
+        scale = android.display_scale()
+
+        def capture(label, text, **kwargs):
+            return observe_message(f"post-{label}", text, **kwargs)
+
+        def raised_composer(label, idle, text, latest):
+            x, y, width, height = idle["text_bounds"]
+            android.tap({**idle["control"], "tap": (x + width + round(14 * scale), y + height // 2)})
+            wait_for(android.keyboard_visible, f"{label} visible IME")
+            return capture(f"{label}-ime", text, present=(latest,),
+                           text_above=idle["text_bounds"][1] - round(60 * scale))
+
+        def type_draft(label, hint, text, latest):
+            idle = capture(f"{label}-before-ime", hint, bottom=True)
+            raised = raised_composer(label, idle, hint, latest)
+            android.type_chat(raised, text + " ", scale)
+            draft = capture(f"{label}-typed", text, present=(latest,), text_above=idle["text_bounds"][1])
+            require(android.keyboard_visible(), "the IME closed while typing into the composer")
+            proof[f"{label}_ime"] = {"closed": idle, "open": raised, "typed": draft}
+            return draft
+
+        def compose_final_word(label, draft, full_text, latest):
+            base, _, word = full_text.rpartition(" ")
+            require(word == composing_word, "expected the same composing word in both fixture posts")
+            android.type_chat(draft, word, scale)
+            # LatinIME uses reverse-video for the preedit; OCR reads its same word in the suggestion bar.
+            return capture(f"{label}-composing", base, present=(word, latest),
+                           text_above=draft["text_bounds"][1] + round(8 * scale))
+
+        def hide_keyboard(label, marker, tab, *, absent=()):
+            android.key("BACK")
+            wait_for(lambda: not android.keyboard_visible(), f"{label} Back hides the IME")
+            capture(label, marker.rpartition(" ")[0], present=(marker, tab, LIVE_STATUS),
+                    absent=absent)
+
+        def tap_tab(tab, label):
+            return android.tap(capture(label, tab)["control"])
+
+        def open_chat(label, *, discovery):
+            target = find(label, "Open chat", beside=WORKSPACE)["control"]
+            if discovery:
+                request_from(target, label + "-catalog")
+            else:
+                android.tap(target)
+
+        open_chat("android-write-chat", discovery=True)
+        with subscription("android-post-desk-initial"):
+            type_draft("desk", desk_hint, desk_draft, LIVE_REFOCUS)
+            hide_keyboard("desk-first-back", desk_draft, "#desk", absent=(team_draft,))
+            android.key("BACK")
+
+        find("android-post-desk-second-back", "Open chat", beside=WORKSPACE)
+        require_quiet(listener, report, "after both Android Back actions")
+        open_chat("android-post-reopen", discovery=False)
+        with subscription("android-post-desk-reopened"):
+            capture("desk-draft-reopened", desk_draft, present=(LIVE_STATUS,), bottom=True)
+            tap_tab("#team", "choose-team")
+        with subscription("android-post-team-initial"):
+            capture("team-empty", EMPTY_TEAM, absent=(desk_draft,), present=(LIVE_STATUS,))
+            type_draft("team", team_hint, team_draft, EMPTY_TEAM)
+            hide_keyboard("team-first-back", team_draft, "#team", absent=(desk_draft,))
+            tap_tab("#desk", "choose-desk")
+        with subscription("android-post-desk-tab"):
+            capture("desk-draft-restored", desk_draft, absent=(team_draft,), present=(LIVE_STATUS,), bottom=True)
+            tap_tab("#team", "choose-team-again")
+        with subscription("android-post-team-return"):
+            capture("team-draft-restored", "Unsent team", absent=(desk_draft,), present=(team_draft, LIVE_STATUS))
+            tap_tab("#desk", "choose-desk-again")
+        with subscription("android-post-desk-send") as live:
+            idle = capture("desk-ready-to-send", desk_draft, present=(LIVE_STATUS,), bottom=True)
+            draft = raised_composer("desk-send", idle, desk_draft, LIVE_REFOCUS)
+            draft = compose_final_word("desk-send", draft, accepted_text, LIVE_REFOCUS)
+            proof["accepted_tap_monotonic_ns"] = android.tap_chat_send(draft, scale)
+            receive("android-submit-post")
+            capture("accepted-status", "Message sent")
+            rendered = capture("accepted-timeline", accepted_text, present=(desk_hint, LIVE_STATUS))
+            android.require_single_line(rendered, accepted_text)
+            proof["accepted"] = observe_post(accepted_text)
+            require(proof["accepted"], "successful Android send did not durably commit")
+
+            if android.keyboard_visible():
+                android.key("BACK")
+                wait_for(lambda: not android.keyboard_visible(), "hide IME before composing another post")
+            draft = type_draft("interrupted", desk_hint, interrupted_draft, accepted_text)
+            draft = compose_final_word("interrupted", draft, interrupted_text, accepted_text)
+            label = "android-interrupt-post-after-commit"
+            proof["interrupted_tap_monotonic_ns"] = android.tap_chat_send(draft, scale)
+            entry.unlink(missing_ok=True)
+            log = owned.evidence / f"{label}.sshd"
+            server = start_sshd(owned, listener, sshd, label, log)
+            server_identity = tracked_process(owned, server, "Android post sshd")
+
+            def hold(source, output, client, helper, deadline):
+                proof["interrupted_helper"] = tracked_process(owned, helper, "Android post native helper")
+                require(entry.is_file() and entry.read_bytes() == b"helper" and accepted_key(log, device_fingerprint),
+                        "the interrupted post did not enter the authenticated native helper")
+                proof["interrupted_request_monotonic_ns"] = forward_until_post(
+                    source, output, client, interrupted_text, deadline)
+                proof["interrupted"] = wait_for(lambda: observe_post(interrupted_text), "durable interrupted post")
+                require(select.select([client], [], [], COMMAND_TIMEOUT)[0], "no native reply to interrupt")
+                withheld = client.recv(64 * 1024)
+                require(withheld, "the native helper did not produce an unforwarded reply")
+                proof["unforwarded_reply_bytes"] = len(withheld)
+                proof["post_stream_interrupted_monotonic_ns"] = time.monotonic_ns()
+
+            deadline = time.monotonic() + SSH_TIMEOUT
+            with forced_helper(owned, bridge, bkpr, label, deadline, lambda: server.poll() is not None,
+                               hold_reply=hold) as active:
+                require(active is not None, "interrupted post did not open a native helper")
+                conn, helper = active
+                proof["interrupted_helper_exit"] = finish_helper(conn, helper, deadline)
+            server.wait(timeout=max(0, deadline - time.monotonic()))
+            require_reaped(proof["interrupted_helper"], "interrupted native helper")
+            require_reaped(server_identity, "interrupted sshd")
+            live()
+            capture("delivery-unknown", "Delivery unconfirmed", present=("Not retried", "Discard draft"))
+            require_quiet(listener, report, "after the Android post receipt was interrupted")
+            discard = capture("discard-unknown-draft", "Discard draft")["control"]
+            android.tap(discard)
+            rendered = capture("interrupted-timeline", interrupted_text,
+                               present=(desk_hint, LIVE_STATUS), absent=("Delivery unconfirmed",))
+            android.require_single_line(rendered, accepted_text)
+            android.require_single_line(rendered, interrupted_text)
+            if android.keyboard_visible():
+                android.key("BACK")
+                wait_for(lambda: not android.keyboard_visible(), "hide IME before leaving posted thread")
+            tap_tab("DM:", "choose-direct")
+
+        with subscription("android-post-direct") as live:
+            capture("direct-live", LIVE_STATUS, beside=READ_ONLY_STATUS, present=(DIRECT_TEXT,))
+            disabled = capture("direct-disabled-composer", "Message", bottom=True,
+                               present=(DIRECT_TEXT, READ_ONLY_STATUS), absent=ANDROID_POSTS)
+            proof["direct"] = {**direct, "composer": disabled,
+                               "input_tap_monotonic_ns": android.tap(disabled["control"])}
+            android.tap_chat_send(disabled, scale)
+            require_quiet(listener, report, "after tapping disabled direct input and Send")
+            require(not android.keyboard_visible(), "a direct thread exposed editable input")
+            capture("direct-after-disabled-controls", DIRECT_TEXT, present=(READ_ONLY_STATUS,))
+            live()
+            android.key("BACK")
+
+        find("android-post-final-back", "Open chat", beside=WORKSPACE)
+        require_quiet(listener, report, "after leaving the interrupted Android thread")
+        require(observe_post(accepted_text) == proof["accepted"]
+                and observe_post(interrupted_text) == proof["interrupted"],
+                "Android posting or interruption changed the durable message identities")
+        proof["unread_unchanged"] = verify_chat()
+
     def subscription(label):
         return chat_subscription(owned, listener, bridge, sshd, bkpr, entry, report, label, key=device_fingerprint)
 
-    def observe_message(label, text, *, absent=(), present=(), bottom=False, beside=None, text_left=None):
+    def observe_message(label, text, *, absent=(), present=(), bottom=False, beside=None, text_left=None,
+                        text_above=None):
         image = find(f"android-{label}", text, absent=absent, present=present, bottom=bottom,
-                     beside=beside, text_left=text_left)
+                     beside=beside, text_left=text_left, text_above=text_above)
         image["text_bounds"] = image["control"]["text_bounds"]
         return image
 
@@ -1323,6 +1494,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         connect_control = read_chat()
         verify_device_identity()
         discover("catalog", connect_control)
+        write_chat()
         first = connect("android-connect", choose_pane("catalog"), lambda _: open_shade("pane_shade_focus"), first_watch)
         require_quiet(listener, report, "while the pane notification shade is open")
         close_shade()
@@ -1366,6 +1538,64 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         verify_pane_unchanged(second["after_detach"], after_disconnect, "explicit Disconnect")
         verify_device_identity()
 
+def verify_native_chat(owned, bkpr, output, texts):
+    """Navigate the actual native frontend and retain what it wrote to its private PTY."""
+    master, slave = pty.openpty()
+    transcript = bytearray()
+    # Strip only framing/control sequences when looking for emitted cell text.
+    controls = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[P_][^\x1b]*\x1b\\|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+    def claim_tty():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    def capture_until(required, *, start=0, plain=True):
+        deadline = time.monotonic() + COMMAND_TIMEOUT
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([master], [], [], remaining)[0]:
+                break
+            try:
+                chunk = os.read(master, 64 * 1024)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+            transcript.extend(chunk)
+            emitted = controls.sub(b"", transcript[start:]) if plain else transcript[start:]
+            if all(text.encode() in emitted for text in required):
+                return
+        raise RuntimeError(f"The native TUI did not display {', '.join(required)}")
+
+    def send(keys):
+        require(os.write(master, keys) == len(keys), "short write to owned native TUI")
+
+    try:
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 140, 0, 0))
+            tui = subprocess.Popen(
+                [bkpr, "tui", "--session", SESSION, "--read-only"], stdin=slave, stdout=slave, stderr=slave,
+                cwd=owned.env["HOME"], env={**owned.env, "TERM": "xterm-256color"},
+                start_new_session=True, preexec_fn=claim_tty,
+            )
+            owned.children.append(("native-chat-tui", tui))
+            owned.discover()
+            identity = tracked_process(owned, tui, "native chat TUI")
+        finally:
+            os.close(slave)
+        capture_until((WORKSPACE,))
+        opening = len(transcript)
+        send(b"\x00S\x1b[B\r")  # Sidebar, exact session root, first workspace, open chat.
+        capture_until(("#desk", *texts), start=opening)
+        send(b"\x02d")  # Detach the frontend, never close the fixture session.
+        capture_until(("\x1b[?1049l",), start=len(transcript), plain=False)
+        require(tui.wait(timeout=COMMAND_TIMEOUT) == 0, "native chat TUI did not detach normally")
+        require_reaped(identity, "native chat TUI")
+    finally:
+        os.close(master)
+        (output / "native-chat.tty").write_bytes(transcript)
+    return {"process": identity, "rows": 36, "cols": 140,
+            "capture": "native-chat.tty", "sha256": digest(output / "native-chat.tty"), "visible_posts": texts}
+
+
 
 def pair_versions(owned: OwnedProcesses, bkpr: Path, bkprd: Path, cwd: Path) -> dict[str, str]:
     versions = {exe.name: owned.command([exe, "--version"], timeout=COMMAND_TIMEOUT, cwd=cwd,
@@ -1398,6 +1628,44 @@ def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, hos
     return daemon_info, session, endpoint, created, pane_birth, stable_inspect(
         inspect, created, Path(defaults["cwd"]), defaults["home"],
     )
+
+
+def seed_direct_thread(owned, tools, bkpr, family, endpoint, workspace, defaults, root):
+    root.mkdir(mode=0o700)
+    runner = freeze(tools["sh"], root / "omp")
+    setup = root / "agent.py"
+    setup.write_text(DIRECT_AGENT)
+    wrapper = Path(owned.env["PATH"]) / "omp"
+    wrapper.write_text(f'#!{runner}\n"{tools["python"]}" -I -S "{setup}" "{DIRECT_TEXT}"\n')
+    wrapper.chmod(0o500)
+    homes = [root / label for label in ("Violet", "Amber")]
+    windows = []
+    for home in homes:
+        home.mkdir(mode=0o700)
+        registry = request(owned, bkpr, family, endpoint, "inspect")["registry"]
+        current, = (item for item in registry["workspaces"] if item["id"] == workspace)
+        opened = request(owned, bkpr, family, endpoint, "window_create", workspace_id=workspace,
+                expected_revision=current["revision"], name=home.name, spec={
+                    **defaults, "argv": [str(bkpr), "run", "omp"], "home": str(home), "cwd": str(home),
+                    "title": home.name, "size": SIZE,
+                })
+        windows.append((opened["window_id"], opened["pane_id"]))
+
+    def posted():
+        for home in homes:
+            if (failed := home / "failed").is_file():
+                raise RuntimeError(f"Native direct fixture agent {home.name} failed: {failed.read_text()}")
+        result = homes[1] / "post"
+        return json.loads(result.read_text()) if result.is_file() else None
+
+    receipt = wait_for(posted, "authenticated Omp fixture direct post")
+    for window, _ in windows:
+        snapshot = request(owned, bkpr, family, endpoint, "inspect")
+        current, = (item for item in snapshot["registry"]["workspaces"] if item["id"] == workspace)
+        exact, = (item for item in current["windows"] if item["id"] == window)
+        request(owned, bkpr, family, endpoint, "window_close", workspace_id=workspace,
+                window_id=window, expected_revision=exact["revision"])
+    return receipt, request(owned, bkpr, family, endpoint, "inspect"), tuple(pane for _, pane in windows)
 
 
 def prepare_workspace_views(owned, bkpr, family, host, endpoint, defaults, receipt):
@@ -1459,6 +1727,12 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     daemon_info, session, endpoint, created, pane_birth, before = create_fixture_workspace(
         owned, bkpr, family, host, daemon, defaults, pane_ready,
     )
+    direct_receipt = None
+    retired_direct_panes = ()
+    if android is not None:
+        direct_receipt, snapshot, retired_direct_panes = seed_direct_thread(
+            owned, tools, bkpr, family, endpoint, created["workspace_id"], defaults, root / "direct")
+        before = stable_inspect(snapshot, created, cwd, owned.env["HOME"], retired_fixture_panes=retired_direct_panes)
     pid = pane_birth["pid"]
     observe = None
     fixture_workspaces = ()
@@ -1551,13 +1825,15 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                     entry.unlink()
                     return output
 
-                post, verify_chat = history_fixture(
+                post, verify_chat, observe_post, direct = history_fixture(
                     bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, session,
-                    created["workspace_id"], private_env(root / "chat-user"), console)
+                    created["workspace_id"], private_env(root / "chat-user"), console, direct_receipt=direct_receipt)
 
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 watch_state, observe_scenes, detached_state, post, verify_chat, rename_workspace)
+                                 watch_state, observe_scenes, detached_state, post, verify_chat, rename_workspace,
+                                 observe_post, direct)
+                android.receipt["native_chat"] = verify_native_chat(owned, bkpr, android.output, ANDROID_POSTS)
             elif catalog:
                 def owner_state() -> dict:
                     inventory = json.loads(owned.command([bkpr, "list"], timeout=COMMAND_TIMEOUT,
@@ -1740,7 +2016,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         success["scene"] = scene
     if not catalog:
         require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd),
-                               fixture_workspaces=fixture_workspaces) == before,
+                               fixture_workspaces=fixture_workspaces,
+                               retired_fixture_panes=retired_direct_panes) == before,
                 "detach changed native pane metadata or layout")
         require((after := process_identity(pid)) and after["birth"] == pane_birth["birth"]
                 and after["state"] not in ("Z", "X") and daemon.poll() is None,
@@ -1811,6 +2088,8 @@ def main() -> None:
         tools.update((name, unprivileged_native(name)) for name in ("Xvfb", "xdotool", "xwininfo", "magick", "tesseract"))
     if args.watch or adb_port is not None:
         tools["ssh"] = unprivileged_native("ssh")
+    if adb_port is not None:
+        tools["sh"] = unprivileged_native("sh")
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     out = args.out.resolve()
     receipt: dict = {"accepted": False}

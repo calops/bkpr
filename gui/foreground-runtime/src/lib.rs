@@ -59,7 +59,8 @@ pub struct ForegroundRuntime {
     view: Weak<Recording<'static>>,
     current: Option<Active>,
     worker: Worker,
-    chat_lookup: Option<ChatLookup>,
+    chat_lookup: Option<FiniteWork>,
+    chat_post: Option<FiniteWork>,
 }
 
 impl ForegroundRuntime {
@@ -77,6 +78,7 @@ impl ForegroundRuntime {
             current: None,
             worker: Worker::new()?,
             chat_lookup: None,
+            chat_post: None,
         })
     }
 
@@ -219,23 +221,23 @@ impl ForegroundRuntime {
         operation: impl FnOnce() -> F + Send + 'static,
         completed: impl FnOnce(Result<T>) + 'static,
     ) -> Result<()> {
-        self.cancel_chat_lookup();
-        if self.chat_lookup.is_none() {
-            self.chat_lookup = Some(ChatLookup {
-                task: None,
-                worker: Worker::new()?,
-            });
-        }
-        let lookup = self.chat_lookup.as_mut().expect("chat lookup worker");
-        lookup.task = Some(lookup.worker.lookup(operation, completed)?);
-        Ok(())
+        FiniteWork::start(&mut self.chat_lookup, operation, completed)
     }
 
     fn cancel_chat_lookup(&mut self) {
-        if let Some(lookup) = &mut self.chat_lookup {
-            lookup.task.take();
-            lookup.worker.clear_pending();
-        }
+        FiniteWork::cancel(&mut self.chat_lookup);
+    }
+
+    fn start_chat_post<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        FiniteWork::start(&mut self.chat_post, operation, completed)
+    }
+
+    fn cancel_chat_post(&mut self) {
+        FiniteWork::cancel(&mut self.chat_post);
     }
 
     fn watch_chat<F: Future<Output = Result<()>>>(
@@ -300,9 +302,12 @@ impl ForegroundRuntime {
             _ => None,
         };
         self.pause();
+        self.cancel_chat_post();
         let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
+        let post = self.chat_post.map(|post| post.worker.join());
         self.worker.join()?;
         chat.transpose()?;
+        post.transpose()?;
         outcome
             .and_then(|state| state.result.borrow_mut().try_recv().ok())
             .unwrap_or(Ok(()))
@@ -335,9 +340,35 @@ enum Active {
     Chat { _task: ChatTask },
 }
 
-struct ChatLookup {
+struct FiniteWork {
     task: Option<CatalogTask>,
     worker: Worker,
+}
+
+impl FiniteWork {
+    fn start<T: Send + 'static, F: Future<Output = Result<T>>>(
+        slot: &mut Option<Self>,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        Self::cancel(slot);
+        if slot.is_none() {
+            *slot = Some(Self {
+                task: None,
+                worker: Worker::new()?,
+            });
+        }
+        let work = slot.as_mut().expect("finite foreground worker");
+        work.task = Some(work.worker.lookup(operation, completed)?);
+        Ok(())
+    }
+
+    fn cancel(slot: &mut Option<Self>) {
+        if let Some(work) = slot {
+            work.task.take();
+            work.worker.clear_pending();
+        }
+    }
 }
 
 struct CatalogTask {

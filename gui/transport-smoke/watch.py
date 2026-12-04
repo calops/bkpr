@@ -63,7 +63,8 @@ def label_matches(words, label):
             text = ""
             for end in range(start, len(line)):
                 text += line[end]["text"].strip().casefold().rstrip(".…")
-                if text == expected:
+                # At native phone width Tesseract can read the trailing ellipsis as a dash.
+                if text == expected or (label.endswith("…") and text.removesuffix("-") == expected):
                     matches.append(line[start:end + 1])
                     break
                 if not expected.startswith(text):

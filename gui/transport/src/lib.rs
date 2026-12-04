@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    ClientAuthority, Operation, PROTOCOL_VERSION, PaneRequest, Payload, Request, SessionInfo, Size,
+    ClientAuthority, Operation, PROTOCOL_VERSION, PaneRequest, Payload, Request, Response,
+    SessionInfo, Size,
     remote_wire::{self, Control, Hello, Welcome},
     scene_wire,
     wire::{self, Kind},
@@ -46,8 +47,9 @@ pub use catalog::{
     list_existing_sessions,
 };
 pub use chat::{
-    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MessageEntry,
-    list_workspace_channels, read_channel_history, watch_channel,
+    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MAX_POST_BYTES,
+    MessageEntry, PostOutcome, list_workspace_channels, new_post_key, post_channel,
+    read_channel_history, watch_channel,
 };
 pub use observer::{PaneScene, WatchSession, watch_existing};
 
@@ -920,13 +922,23 @@ struct NativeClient<'a> {
 
 impl NativeClient<'_> {
     async fn request(&mut self, operation: &Operation, limit: usize) -> Result<Payload> {
+        native_payload(self.request_response(operation, limit, || {}).await?)
+    }
+
+    async fn request_response(
+        &mut self,
+        operation: &Operation,
+        limit: usize,
+        before_write: impl FnOnce(),
+    ) -> Result<Response> {
         let mut stream = open_stream(self.opens).await?.compat();
-        native_request(
+        native_response(
             &mut stream,
             self.codec
                 .encode_client_request(&self.authority, operation)?,
             &mut self.framed,
             limit,
+            before_write,
         )
         .await
     }
@@ -949,9 +961,20 @@ async fn native_request(
     framed: &mut Vec<u8>,
     limit: usize,
 ) -> Result<Payload> {
+    native_payload(native_response(stream, payload, framed, limit, || {}).await?)
+}
+
+async fn native_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    payload: &[u8],
+    framed: &mut Vec<u8>,
+    limit: usize,
+    before_write: impl FnOnce(),
+) -> Result<Response> {
     framed.clear();
     framed.try_reserve_exact(wire::HEADER_LEN + payload.len())?;
     wire::write_frame(framed, Kind::Request, payload)?;
+    before_write();
     stream.write_all(framed).await?;
     stream.flush().await?;
     // Do not half-close a native request: the helper interprets request EOF as cancellation.
@@ -960,7 +983,10 @@ async fn native_request(
     let length = wire::frame_payload_len(&header, Kind::Response, limit)?;
     let mut payload = vec![0; length];
     stream.read_exact(&mut payload).await?;
-    let response = wire::decode_response_owned(payload)?;
+    wire::decode_response_owned(payload)
+}
+
+fn native_payload(response: Response) -> Result<Payload> {
     if !response.ok {
         let error = anyhow::anyhow!(
             "native request failed: {:?}",
@@ -1074,6 +1100,28 @@ mod tests {
         );
         assert!(exec_command("relative/bkpr", ExecCommand::List).is_err());
         assert!(exec_command("/no\nnewline", ExecCommand::List).is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_is_possible_even_if_the_request_stream_fails_mid_write() {
+        let (mut client, mut peer) = tokio::io::duplex(1);
+        let mut codec = wire::Codec::new();
+        let request = codec
+            .encode_request(&Request::new(Operation::Inspect))
+            .unwrap();
+        let mut framed = Vec::new();
+        let mut dispatch_possible = false;
+        let (response, ()) = tokio::join!(
+            native_response(&mut client, request, &mut framed, MAX_ACK, || {
+                dispatch_possible = true;
+            }),
+            async move {
+                assert_eq!(peer.read_u8().await.unwrap(), b'B');
+                drop(peer);
+            }
+        );
+        assert!(response.is_err());
+        assert!(dispatch_possible);
     }
 
     #[tokio::test]

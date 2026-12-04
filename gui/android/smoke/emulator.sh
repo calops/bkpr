@@ -48,5 +48,6 @@ done
 "$adb" -s "$ANDROID_SERIAL" shell wm density 420
 "$adb" -s "$ANDROID_SERIAL" shell input keyevent KEYCODE_WAKEUP
 "$adb" -s "$ANDROID_SERIAL" shell wm dismiss-keyguard
+"$adb" -s "$ANDROID_SERIAL" shell settings put secure show_ime_with_hard_keyboard 1
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 "$@"

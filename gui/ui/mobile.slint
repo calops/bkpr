@@ -16,7 +16,6 @@ import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions } fro
 export { CatalogOverview, CatalogRoute, CatalogSessions } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
-import { ChannelReader } from "components/channel-reader.slint";
 
 component PhoneWindow inherits Window {
     in property <bool> handle-back;
@@ -414,7 +413,10 @@ export component AppWindow inherits PhoneWindow {
             posted: root.posted-messages[root.thread-index];
             back => { root.go-back(); }
             select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
-            edit-draft(text) => { root.edit-draft(root.selected-workspace, root.channel, text); }
+            edit-draft(text) => {
+                root.edit-draft(root.selected-workspace, root.channel, text);
+                return text;
+            }
             post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
         }
 
@@ -540,11 +542,22 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-live;
     in property <bool> chat-cached;
     in property <bool> chat-can-retry;
+    in property <bool> chat-writable;
+    in property <bool> chat-draft-editable;
+    in property <bool> chat-can-send;
+    in property <bool> native-focus-commits-preedit;
+    in property <bool> chat-can-discard;
+    in property <string> chat-post-status;
     out property <bool> chat-following-latest: connected-chat.follow-latest;
     out property <length> chat-anchor: connected-chat.anchor;
     in property <string> chat-error;
     callback read-page(int);
     callback retry-chat();
+    callback edit-chat-draft(string, string) -> string;
+    callback restore-chat-draft(string);
+    restore-chat-draft(text) => { connected-chat.replace-draft(text); }
+    callback submit-chat-post(string);
+    callback discard-chat-draft(string);
     callback restore-chat-anchor(length, bool);
     restore-chat-anchor(offset, following) => { connected-chat.restore-anchor(offset, following); }
     callback choose-chat-channel(string);
@@ -627,11 +640,15 @@ export component ForegroundPane inherits PhoneWindow {
             activated => { root.toggle-connection(); }
         }
     }
-    connected-chat := ChannelReader {
+    connected-chat := WorkspaceChat {
         x: (1 - root.chat-progress) * root.usable-width;
         width: root.usable-width; height: root.usable-height;
         visible: root.chat-progress > 0;
         active: root.reading-chat && root.can-connect;
+        connected: true; writable: root.chat-writable;
+        draft-editable: root.chat-draft-editable;
+        native-focus-commits-preedit: root.native-focus-commits-preedit;
+        can-send: root.chat-can-send; can-discard: root.chat-can-discard; post-status: root.chat-post-status;
         session-name: root.chat-session; workspace-name: root.chat-workspace;
         channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
         channels-action-label: root.chat-channels-action-label;
@@ -640,7 +657,10 @@ export component ForegroundPane inherits PhoneWindow {
         busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
         cached: root.chat-cached; can-retry: root.chat-can-retry;
         back => { root.navigate-back(); }
-        choose-channel(id) => { root.choose-chat-channel(id); }
+        select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
+        edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }
+        post(text) => { root.submit-chat-post(root.chat-channel-id); }
+        discard-draft => { root.discard-chat-draft(root.chat-channel-id); }
         channels-action => { root.page-chat-channels(); }
         older => { root.read-page(-1); }
         newer => { root.read-page(1); }

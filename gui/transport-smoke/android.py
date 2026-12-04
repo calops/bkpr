@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING
 
 from runtime import digest
-from watch import ANCHOR_ROWS, COLORS, label_control, ocr_rows, scene_pixels
+from watch import ANCHOR_ROWS, COLORS, label_control, label_matches, ocr_rows, scene_pixels
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -218,6 +218,33 @@ class AndroidLab:
             raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
         self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
 
+    def type_chat(self, frame: dict, text: str, scale: float) -> None:
+        ime = self.shell("identify the fixture keyboard", "settings", "get", "secure", "default_input_method")
+        if ime != "com.android.inputmethod.latin/.LatinIME" or not self.keyboard_visible():
+            raise RuntimeError(f"Expected the API 35 fixture Latin keyboard, got {ime!r}")
+        if not re.fullmatch(r"[A-Za-z ]+", text):
+            raise ValueError("The fixture only types letters and spaces")
+        _, y, _, height = frame["control"]["text_bounds"]
+        width = frame["size"][0]
+        center = y + height / 2
+        top_row = round(center + 111 * scale)
+        q_x = round(width / 20)
+        half = round(10 * scale)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, screen, _ = self.screenshot()
+            glyph = screen.crop((q_x - half, top_row - half, q_x + half, top_row + half)).convert("L")
+            if sum(glyph.histogram()[:128]) > half:
+                break
+        else:
+            raise TimeoutError("The real LatinIME keys did not settle beneath the composer")
+        rows = (("qwertyuiop", 0.5, 111), ("asdfghjkl", 1, 174), ("zxcvbnm", 2, 236), (" ", 5, 298))
+        for char in text.casefold():
+            keys, offset, row_y = next(row for row in rows if char in row[0])
+            self.tap({"label": f"soft keyboard {char!r}",
+                      "tap": (round((keys.index(char) + offset) * width / 10),
+                              round(center + row_y * scale))})
+
     def swipe(self, label: str, start: tuple[int, int], end: tuple[int, int]) -> int:
         if self.focused_activity() != ACTIVITY:
             raise RuntimeError("Refusing to swipe an unfocused foreground fixture")
@@ -274,9 +301,21 @@ class AndroidLab:
         ink = glyph.point(lambda sample: 255 if abs(sample - background) >= 70 else 0)
         bounds = ink.getbbox()
         if bounds is None or min(bounds[2] - bounds[0], bounds[3] - bounds[1]) < 8 * scale:
-            raise RuntimeError(f"No rendered jump arrow above the read-only composer in {composer['png']}: {crop}")
+            raise RuntimeError(f"No rendered jump arrow above the composer in {composer['png']}: {crop}")
         return {"glyph_crop": crop, "ink_bounds": bounds,
                 "tap_monotonic_ns": self.tap({"label": "Jump to latest message", "tap": (x, y)})}
+
+    def tap_chat_send(self, draft: dict, scale: float) -> int:
+        _, y, _, height = draft["control"]["text_bounds"]
+        return self.tap({"label": "Send message", "tap": (
+            round(draft["size"][0] - 40 * scale), round(y + height / 2),
+        )})
+
+    def require_single_line(self, frame: dict, text: str) -> None:
+        with self.image.open(self.output / frame["png"]) as screen:
+            matches = label_matches(self.words(screen), text)
+        if len(matches) != 1:
+            raise RuntimeError(f"{frame['png']} did not render exactly one copy of {text!r}")
 
     def screen_text(self, screen: Image) -> str:
         words = " ".join(row["text"] for row in self.words(screen))
@@ -301,7 +340,8 @@ class AndroidLab:
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
                 *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
-                row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None) -> dict:
+                row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None,
+                text_above: int | None = None) -> dict:
         expected = normalized_text(message) if message is not None else None
         required_text = tuple(map(normalized_text, present))
         excluded_text = tuple(map(normalized_text, absent))
@@ -315,6 +355,7 @@ class AndroidLab:
                 if scene is not None and (stage or offline) and (
                         (control := self.button(screen, button, row=row, bottom=bottom, beside=beside))
                         and (text_left is None or control["text_bounds"][0] == text_left)
+                        and (text_above is None or control["text_bounds"][1] < text_above)
                 ):
                     text = self.screen_text(screen) if message or absent or present else ""
                     if ((expected is None or expected in text)

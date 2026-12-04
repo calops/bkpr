@@ -1,13 +1,14 @@
 use super::{
-    Config, HostPin, MAX_METADATA, NativeClient, PreparedNative, SessionFence, UserIdentity,
-    exchange, observer::watch_registered, prepare,
+    AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, PreparedNative,
+    SessionFence, UserIdentity, control_payload, exchange, native_payload,
+    observer::watch_registered, prepare, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    Operation, Payload, SessionInfo,
+    Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo,
     channels::{
-        ChannelChangeKind, ChannelCursor, ChannelId, ChannelRequest, ChannelResponse,
-        ChannelSubscriptionStatus, MAX_PAGE_LIMIT, MAX_WAIT_MS,
+        ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest, ChannelResponse,
+        ChannelSubscriptionStatus, ChannelSummary, MAX_PAGE_LIMIT, MAX_WAIT_MS, ParticipantKind,
     },
 };
 use std::time::Duration;
@@ -15,6 +16,8 @@ use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
+
+pub use bkpr_protocol::channels::MAX_POST_BYTES;
 
 const CHANNEL_PAGE_LIMIT: u16 = 32;
 const CHANNEL_WATCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,6 +33,8 @@ pub struct ChannelEntry {
     pub name: String,
     /// Whether this is a direct channel.
     pub direct: bool,
+    /// Whether this channel supports user posts. Live workspace and client admission are rechecked on send.
+    pub can_post: bool,
 }
 
 /// A bounded page of channels ordered by opaque ID.
@@ -120,6 +125,223 @@ pub async fn watch_channel(
     .await
 }
 
+/// The durable outcome of one post attempt. Never automatically replay `Unknown`.
+#[derive(Debug)]
+pub enum PostOutcome {
+    /// A matching daemon receipt supplies the canonical sequence and author.
+    Accepted(MessageEntry),
+    /// The attempt is known not to have posted.
+    Rejected(String),
+    /// The selected authority is no longer available and this attempt did not post.
+    AuthorityChanged(String),
+    /// The channel is read-only and this attempt did not post.
+    CannotPost(String),
+    /// No authoritative receipt was obtained after dispatch became possible.
+    Unknown(String),
+}
+
+/// Generate a key for one user post. Store it with the original scope and body.
+///
+/// Returns an error if the operating system cannot provide secure random bytes.
+pub fn new_post_key() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("generating post key: {error}"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+/// Submit exactly one plain-text user post to the selected live workspace channel.
+///
+/// The caller supplies and retains the idempotency key and binds it to the original
+/// text and selection. The deadline covers connect through detach, but a validated
+/// commit receipt still counts if cleanup fails. Like other exchanges, dropping
+/// this future closes its socket; once posting could have begun, cancellation is
+/// ambiguous to the caller. No post is automatically replayed.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_channel(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    selected: &ChannelEntry,
+    text: String,
+    idempotency_key: String,
+    deadline: Duration,
+) -> PostOutcome {
+    if !selected.can_post || selected.direct {
+        return PostOutcome::CannotPost("selected channel is read-only".to_owned());
+    }
+    let mut progress = PostProgress::BeforeDispatch;
+    let result = async {
+        validate_identity(&selected.workspace_id, "workspace ID")?;
+        let request = ChannelRequest::PostUser {
+            channel_id: selected.id.clone(),
+            post: ChannelPost {
+                idempotency_key,
+                text,
+                intent: Default::default(),
+                mentions: Vec::new(),
+                reply_to: None,
+                attachments: Vec::new(),
+                mention_spans: Vec::new(),
+                source: None,
+            },
+            bindings: Vec::new(),
+        };
+        request.validate()?;
+        let prepared = prepare_channel_session(config, pin, session)?;
+        timeout(
+            deadline,
+            exchange(config, identity, prepared, None, async |client, _| {
+                if !verify_post_scope(client, selected).await? {
+                    progress = PostProgress::Resolved(PostOutcome::CannotPost(
+                        "selected channel is now read-only".to_owned(),
+                    ));
+                    return Ok(());
+                }
+                let operation = Operation::Channels { request };
+                let response = client
+                    .request_response(&operation, MAX_ACK, || progress = PostProgress::Dispatched)
+                    .await?;
+                let Operation::Channels {
+                    request: ChannelRequest::PostUser { post, .. },
+                } = operation
+                else {
+                    unreachable!();
+                };
+                progress = PostProgress::Resolved(post_outcome(response, &selected.id, post.text));
+                Ok(())
+            }),
+        )
+        .await
+        .context("foreground SSH post deadline expired")??;
+        Ok(())
+    }
+    .await;
+    progress.finish(result)
+}
+
+enum PostProgress {
+    BeforeDispatch,
+    Dispatched,
+    Resolved(PostOutcome),
+}
+
+impl PostProgress {
+    fn finish(self, result: Result<()>) -> PostOutcome {
+        match self {
+            Self::Resolved(outcome) => outcome,
+            Self::BeforeDispatch => {
+                let error = result.expect_err("the post exchange completed without a receipt");
+                if error.is::<AuthorityChanged>() {
+                    PostOutcome::AuthorityChanged(format!("{error:#}"))
+                } else {
+                    PostOutcome::Rejected(format!("{error:#}"))
+                }
+            }
+            Self::Dispatched => {
+                let error = result.expect_err("the post exchange completed without a receipt");
+                PostOutcome::Unknown(format!("{error:#}"))
+            }
+        }
+    }
+}
+
+fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> PostOutcome {
+    if !response.ok && response.result.is_none() {
+        let diagnostic = response
+            .error
+            .unwrap_or_else(|| "native post failed".to_owned());
+        return match response.failure {
+            Some(RequestFailure::SessionClosing {
+                outcome: RequestOutcome::NotDispatched,
+            }) => PostOutcome::AuthorityChanged(diagnostic),
+            Some(RequestFailure::Busy { .. }) => PostOutcome::Rejected(diagnostic),
+            // An untyped error can itself be the daemon's fallback after a committed reply
+            // failed to encode. It doesn't prove that nothing posted.
+            _ => PostOutcome::Unknown(diagnostic),
+        };
+    }
+    if let Ok(Payload::Channels(ChannelResponse::Posted {
+        channel_id: Some(actual),
+        message,
+        ..
+    })) = native_payload(response)
+        && &actual == channel_id
+        && message.author.kind == ParticipantKind::User
+        && message.sequence != 0
+        && message.attachments.is_empty()
+        && message.intent == Default::default()
+        && message.mentions.is_empty()
+        && message.mention_spans.is_empty()
+        && message.reply_to.is_none()
+        && message.source.is_none()
+    {
+        return PostOutcome::Accepted(MessageEntry {
+            author: message.author.display_name,
+            text,
+            sequence: message.sequence,
+            attachments: Vec::new(),
+        });
+    }
+    PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
+}
+
+async fn verify_post_scope(client: &mut NativeClient<'_>, selected: &ChannelEntry) -> Result<bool> {
+    let registry = control_payload(post_preflight(client, &Operation::Inspect).await?)?;
+    let workspaces = registry
+        .get("registry")
+        .and_then(|registry| registry.get("workspaces"))
+        .and_then(serde_json::Value::as_array)
+        .context("native registry omitted workspaces")?;
+    ensure!(
+        workspaces.iter().any(|workspace| {
+            workspace.get("id").and_then(serde_json::Value::as_str)
+                == Some(selected.workspace_id.as_str())
+        }),
+        AuthorityChanged("selected workspace is not open")
+    );
+
+    let mut after = None;
+    loop {
+        let operation = channel_list(&selected.workspace_id, after);
+        let response = channel_payload(post_preflight(client, &operation).await?)?;
+        let (channels, next_after) =
+            checked_channel_list(response, &selected.workspace_id, list_after(&operation))?;
+        match channels.binary_search_by(|channel| channel.id.cmp(&selected.id)) {
+            Ok(index) => return Ok(user_can_post(&channels[index])),
+            Err(index) if index < channels.len() => break,
+            _ => {}
+        }
+        after = next_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    Err(AuthorityChanged("selected channel is no longer in the selected workspace").into())
+}
+
+async fn post_preflight(client: &mut NativeClient<'_>, operation: &Operation) -> Result<Payload> {
+    // A generic read failure is not proof of authority loss.
+    let response = client
+        .request_response(operation, MAX_METADATA, || {})
+        .await?;
+    if !response.ok && response.result.is_none() {
+        ensure!(
+            !matches!(
+                response.failure,
+                Some(RequestFailure::SessionClosing { .. })
+            ),
+            AuthorityChanged("selected session is closing")
+        );
+        bail!(
+            "native post preflight failed: {}",
+            response.error.as_deref().unwrap_or("no diagnostic")
+        );
+    }
+    ensure!(response.ok, "contradictory native preflight response");
+    native_payload(response)
+}
+
 /// List one page in the exact workspace and live session over pinned SSH.
 ///
 /// Pass a continuation only from a prior page of this workspace and session.
@@ -134,21 +356,29 @@ pub async fn list_workspace_channels(
     after: Option<ChannelId>,
     deadline: Duration,
 ) -> Result<ChannelPage> {
-    let operation = Operation::Channels {
+    let operation = channel_list(workspace, after);
+    let response = read_channels(config, pin, identity, session, &operation, deadline).await?;
+    project_channels(response, workspace, list_after(&operation))
+}
+
+fn channel_list(workspace: &str, after: Option<ChannelId>) -> Operation {
+    Operation::Channels {
         request: ChannelRequest::List {
             workspace_id: workspace.to_owned(),
             after,
             limit: CHANNEL_PAGE_LIMIT,
         },
-    };
-    let response = read_channels(config, pin, identity, session, &operation, deadline).await?;
+    }
+}
+
+fn list_after(operation: &Operation) -> Option<&ChannelId> {
     let Operation::Channels {
         request: ChannelRequest::List { after, .. },
-    } = &operation
+    } = operation
     else {
         unreachable!();
     };
-    project_channels(response, workspace, after.as_ref())
+    after.as_ref()
 }
 
 /// Read one page for a channel selected from this exact live session over pinned SSH.
@@ -427,11 +657,15 @@ fn project_changes(
     })
 }
 
-fn project_channels(
+fn user_can_post(channel: &ChannelSummary) -> bool {
+    !channel.direct && channel.role_thread.is_none_or(|thread| !thread.archived)
+}
+
+fn checked_channel_list(
     response: ChannelResponse,
     workspace: &str,
     after: Option<&ChannelId>,
-) -> Result<ChannelPage> {
+) -> Result<(Vec<ChannelSummary>, Option<ChannelId>)> {
     let ChannelResponse::Listed {
         channels,
         next_after,
@@ -462,10 +696,20 @@ fn project_channels(
             .is_none_or(|id| channels.last().is_some_and(|last| &last.id == id)),
         "native channel list continuation did not match the page boundary"
     );
+    Ok((channels, next_after))
+}
+
+fn project_channels(
+    response: ChannelResponse,
+    workspace: &str,
+    after: Option<&ChannelId>,
+) -> Result<ChannelPage> {
+    let (channels, next_after) = checked_channel_list(response, workspace, after)?;
     Ok(ChannelPage {
         channels: channels
             .into_iter()
             .map(|channel| ChannelEntry {
+                can_post: user_can_post(&channel),
                 workspace_id: channel.workspace_id,
                 id: channel.id,
                 name: channel.name,
@@ -590,6 +834,149 @@ mod tests {
             .collect();
         let rows: Vec<_> = ids.iter().map(|id| ("workspace", id.as_str())).collect();
         assert!(project_channels(listed(&rows, None), "workspace", Some(&after)).is_err());
+    }
+
+    #[test]
+    fn channel_projection_exposes_user_post_capability() {
+        use bkpr_protocol::roles::{RoleThread, WorkspaceRole};
+
+        let mut response = listed(
+            &[
+                ("workspace", "active"),
+                ("workspace", "archived"),
+                ("workspace", "direct"),
+            ],
+            None,
+        );
+        let ChannelResponse::Listed { channels, .. } = &mut response else {
+            unreachable!();
+        };
+        channels[0].role_thread = Some(RoleThread {
+            role: WorkspaceRole::Coordinator,
+            archived: false,
+        });
+        channels[1].role_thread = Some(RoleThread {
+            role: WorkspaceRole::Coordinator,
+            archived: true,
+        });
+        channels[2].direct = true;
+        // Keep read-only channels in the catalog.
+        let page = project_channels(response, "workspace", None).unwrap();
+        assert_eq!(
+            page.channels
+                .iter()
+                .map(|channel| (channel.id.as_ref(), channel.can_post))
+                .collect::<Vec<_>>(),
+            [("active", true), ("archived", false), ("direct", false)]
+        );
+    }
+
+    #[test]
+    fn post_failure_needs_positive_evidence_of_rejection_after_dispatch() {
+        let channel = ChannelId("selected".into());
+        let response = |failure| Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("native request failed".into()),
+            failure,
+        };
+        for failure in [
+            None,
+            Some(RequestFailure::SessionClosing {
+                outcome: RequestOutcome::Unknown,
+            }),
+        ] {
+            assert!(matches!(
+                post_outcome(response(failure), &channel, "exact text".into()),
+                PostOutcome::Unknown(_)
+            ));
+        }
+        assert!(matches!(
+            post_outcome(
+                response(Some(RequestFailure::SessionClosing {
+                    outcome: RequestOutcome::NotDispatched,
+                })),
+                &channel,
+                "exact text".into()
+            ),
+            PostOutcome::AuthorityChanged(_)
+        ));
+    }
+
+    #[test]
+    fn post_outcome_follows_dispatch_and_receipt_not_cleanup() {
+        let timeout = || Err(anyhow::anyhow!("deadline expired"));
+        assert!(matches!(
+            PostProgress::BeforeDispatch.finish(timeout()),
+            PostOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            PostProgress::BeforeDispatch.finish(Err(AuthorityChanged("session changed").into())),
+            PostOutcome::AuthorityChanged(_)
+        ));
+        assert!(matches!(
+            PostProgress::Dispatched.finish(timeout()),
+            PostOutcome::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn a_valid_receipt_survives_failed_detach() {
+        let accepted = MessageEntry {
+            author: "Author".into(),
+            text: "exact text".into(),
+            sequence: 4,
+            attachments: Vec::new(),
+        };
+        assert!(matches!(
+            PostProgress::Resolved(PostOutcome::Accepted(accepted))
+                .finish(Err(anyhow::anyhow!("could not detach"))),
+            PostOutcome::Accepted(message) if message.sequence == 4
+        ));
+    }
+
+    #[test]
+    fn post_needs_a_matching_receipt_and_keeps_canonical_sequence() {
+        let channel = ChannelId("selected".into());
+        let ChannelResponse::History { mut messages, .. } =
+            history(channel.as_ref(), &[7], None, None)
+        else {
+            unreachable!();
+        };
+        let message = messages.pop().unwrap().message;
+        let response = |channel_id| Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: true,
+            result: Some(Payload::Channels(ChannelResponse::Posted {
+                channel_id,
+                message: message.clone(),
+                wake_count: 0,
+                attention: false,
+            })),
+            error: None,
+            failure: None,
+        };
+        let exact_text = "  explicit body  \n";
+        let outcome = post_outcome(response(Some(channel.clone())), &channel, exact_text.into());
+        let PostOutcome::Accepted(accepted) = outcome else {
+            panic!("matching commit receipt was not accepted: {outcome:?}");
+        };
+        assert_eq!(accepted.sequence, 7);
+        assert_eq!(accepted.author, "Author");
+        assert_eq!(accepted.text, exact_text);
+        for channel_id in [None, Some(ChannelId("other".into()))] {
+            assert!(matches!(
+                post_outcome(response(channel_id), &channel, exact_text.into()),
+                PostOutcome::Unknown(_)
+            ));
+        }
+        let mut contradictory = response(Some(channel.clone()));
+        contradictory.ok = false;
+        assert!(matches!(
+            post_outcome(contradictory, &channel, exact_text.into()),
+            PostOutcome::Unknown(_)
+        ));
     }
 
     fn history(
