@@ -40,6 +40,8 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
 
 The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. Use the separate foreground app to interact with a real session over SSH.
 
+The local and streamed emulators expose a physical keyboard by default. Launch with `BKPR_ANDROID_HARDWARE_KEYBOARD=no` to exercise the touch-only terminal footer instead. This changes the virtual device configuration, not the app or the saved Android IME preference.
+
 For the interactive SSH lab, build its disposable non-root host image with Docker and resolve the native pair tested in CI:
 
 ```sh
@@ -120,9 +122,9 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
 2. **Set up host** takes the numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. **Edit host** requires confirmation to replace or forget the profile. Forgetting a profile leaves the device key intact.
-3. In **Manage sessions**, **Connect** lists this host’s real sessions via `bkpr list`. Enable a session, return to **Sessions**, and open its card. **Open chat** shows the workspace’s channels without marking them read. Expand a workspace to watch a pane without taking size or input ownership. Each visit freezes host trust and credentials. A replaced session or runtime fails closed.
+3. In **Manage sessions**, **Connect** lists this host’s real sessions via `bkpr list`. Enable a session, return to **Sessions**, and open its card. **Open chat** shows the workspace’s channels without marking them read. Expand a workspace to open a live pane. Each visit freezes host trust and credentials. A replaced session or runtime fails closed.
 
-The terminal shows Back and its session, workspace and pane in a header above the grid. Watching does not send keys. Choose **Enable input** to use the keyboard on this pane; doing so does not resize it or grant clipboard access. After a lost connection, inspect the pane before retyping anything: keys already delivered cannot be recalled.
+The terminal reserves a header for Back and the session, workspace and pane names. A physical keyboard sends keys directly. Without one, tap the composer below the grid, edit the line locally, then press Enter or the arrow to send it. Back hides the software keyboard without submitting; the next Back returns to the workspace without disconnecting the host or clearing session selections. Opening a pane does not resize it or grant clipboard access. After a lost connection, inspect the pane before retyping anything: keys already delivered cannot be recalled.
 
 Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same channel during a foreground visit restores its history and unsent draft. In a writable channel, **Send** submits a text post to the remote daemon. If the connection breaks before the reply, the app does not automatically retry. Direct agent threads remain read-only. Reading chat does not mark messages read.
 

@@ -93,7 +93,7 @@ pub async fn watch_existing(
 
 /// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
 ///
-/// The watch attaches read-only first. An explicit Enable on `commands` can grant input
+/// The watch attaches read-only first. An Enable on `commands` can grant input
 /// for that view only, without clipboard or sizing authority. Stop, failed projection,
 /// or lost attachment revokes the grant and cancels pending commands without replay.
 #[allow(clippy::too_many_arguments)]

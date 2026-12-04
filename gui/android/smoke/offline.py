@@ -338,7 +338,7 @@ class Smoke:
             if frames:
                 self.replay(frames[-1], 1)
             frames.append(self.wait_screen(f"04-replay-{number}-{label}", PANE, "Mobile design", *markers,
-                                           absent=("Enable input",), frame=number))
+                                           absent=("Type into pane", "Enable input", "Disable input"), frame=number))
 
         # Replay frames 4–7 have identical editor text and cursor. The final
         # frame gives a screenshot-only baseline for the changed image area.

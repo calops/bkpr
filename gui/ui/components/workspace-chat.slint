@@ -1,4 +1,5 @@
 import { ActionSurface, BackButton, Caps, GlassIconButton, GlassSurface } from "controls.slint";
+import { Composer } from "composer.slint";
 import { SamplePost } from "workspaces.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
@@ -132,7 +133,7 @@ export component WorkspaceChat inherits Rectangle {
     public function go-back() {
         if (root.channels-open) { root.channels-open = false; }
         else {
-            if (root.connected && entry.has-focus) { scroll-keys.focus(); }
+            if (root.connected && composer.editor-has-focus) { scroll-keys.focus(); }
             root.back();
         }
     }
@@ -146,14 +147,6 @@ export component WorkspaceChat inherits Rectangle {
         if (following) { root.show-latest(); }
     }
 
-    function submit() {
-        if (!root.can-submit) { return; }
-        root.draft-edit-rejected = false;
-        // Android commits the native composing span synchronously on focus-out.
-        if (root.connected && entry.has-focus) { scroll-keys.focus(); }
-        if (!root.draft-edit-rejected && root.can-submit) { root.post(entry.text); }
-    }
-
     private property <string> channel-name: root.channel >= 0 && root.channel < root.channels.length
         ? root.channels[root.channel].label : "";
     private property <int> tab-count: min(3, root.channels.length);
@@ -164,10 +157,9 @@ export component WorkspaceChat inherits Rectangle {
     private property <bool> can-load-older: root.can-page && root.has-older;
     private property <bool> can-submit: root.active && !root.channels-open
         && (root.connected
-            ? root.writable && root.can-send && (entry.preedit-text != ""
-                ? root.native-focus-commits-preedit : entry.text != "")
-            : entry.text != "");
-    private property <bool> draft-edit-rejected;
+            ? root.writable && root.can-send && (composer.composing
+                ? root.native-focus-commits-preedit : composer.text != "")
+            : composer.text != "");
     private property <length> footer-top: composition-note.visible ? composition-note.y
         : composer.visible ? composer.y : root.height - 12px;
     private property <bool> near-top: thread.content-y >= -64px;
@@ -292,7 +284,7 @@ export component WorkspaceChat inherits Rectangle {
         if (!root.busy) {
             root.apply-restored-anchor();
             root.loading-direction = 0;
-            if (root.active && root.connected && !root.channels-open && !entry.has-focus) { scroll-keys.focus(); }
+            if (root.active && root.connected && !root.channels-open && !composer.editor-has-focus) { scroll-keys.focus(); }
         }
     }
 
@@ -300,7 +292,7 @@ export component WorkspaceChat inherits Rectangle {
     clip: true;
     changed draft => { if (!root.connected) { root.replace-draft(root.draft); } }
     public function replace-draft(text: string) {
-        if (entry.text != text) { entry.text = text; }
+        if (composer.text != text) { composer.text = text; }
     }
 
     scroll-keys := FocusScope {
@@ -524,60 +516,22 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
 
-    composer := GlassSurface {
+    composer := Composer {
         x: 12px; y: root.height - self.height - 12px;
-        width: root.width - 2 * self.x; height: 56px;
+        width: root.width - 2 * self.x;
         visible: !root.connected || root.channel-id != "";
-        focus-rim-opacity: entry.has-focus ? 0.65 : 0;
-        HorizontalLayout {
-            padding-left: 20px; padding-right: 6px; spacing: 6px;
-            Rectangle {
-                horizontal-stretch: 1; min-width: 0px;
-                if entry.text == "" && entry.preedit-text == "": Text {
-                    width: parent.width;
-                    text: "Message " + root.channel-name + (root.connected && !root.writable ? " (read-only)" : "");
-                    color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
-                }
-                entry := TextInput {
-                    width: parent.width; height: parent.height;
-                    enabled: root.active && !root.channels-open && composer.visible && (!root.connected || root.writable);
-                    read-only: root.connected && !root.draft-editable;
-                    single-line: true; color: Theme.ink;
-                    font-size: 15px; vertical-alignment: center;
-                    accessible-label: "Message " + root.channel-name;
-                    edited => {
-                        let retained = root.edit-draft(self.text);
-                        if (root.connected && self.text != retained) {
-                            root.draft-edit-rejected = true;
-                            self.text = retained;
-                        }
-                    }
-                    accepted => { root.submit(); }
-                }
-            }
-            send := ActionSurface {
-                width: 44px; label: root.connected ? "Send message" : "Send preview message";
-                enabled: root.can-submit;
-                // Keep the touch target larger than the painted disc.
-                background: transparent; border-width: 0px;
-                activated => { root.submit(); }
-                Rectangle {
-                    width: 38px; height: 38px; border-radius: 19px;
-                    property <color> face: !send.enabled ? Theme.ink.with-alpha(0.08)
-                        : Theme.ink;
-                    property <color> glyph: send.enabled ? Theme.canvas : Theme.muted;
-                    property <color> rim: send.action-has-focus ? Theme.accent : transparent;
-                    animate face, glyph, rim { duration: Theme.feedback; easing: Theme.curve; }
-                    background: send.interaction-color(self.face, Theme.ink.mix(Theme.canvas, 0.82), Theme.ink.mix(Theme.canvas, 0.68));
-                    border-width: 1px; border-color: self.rim;
-                    Path {
-                        width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
-                        commands: "M12 20 V4 M5 11 L12 4 L19 11";
-                        stroke: parent.glyph;
-                        stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
-                    }
-                }
-            }
+        editor-label: "Message " + root.channel-name;
+        placeholder: self.editor-label + (root.connected && !root.writable ? " (read-only)" : "");
+        editor-enabled: root.active && !root.channels-open && (!root.connected || root.writable);
+        editor-read-only: root.connected && !root.draft-editable;
+        action-label: root.connected ? "Send message" : "Send preview message";
+        can-submit: root.can-submit;
+        commit-by-blurring: root.connected;
+        edit(text) => {
+            let retained = root.edit-draft(text);
+            return root.connected ? retained : text;
         }
+        relinquish-focus => { scroll-keys.focus(); }
+        submit => { root.post(self.text); }
     }
 }

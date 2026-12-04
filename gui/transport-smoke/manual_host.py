@@ -60,7 +60,7 @@ import sys
 if not all(os.isatty(fd) for fd in (0, 1, 2)):
     raise SystemExit('fixture pane has no PTY')
 print(sys.argv[2])
-print("Private demo shell. Enable input to type here.", flush=True)
+print("Private demo shell.", flush=True)
 ready = Path(sys.argv[1])
 ready.with_suffix('.tmp').write_text(str(os.getpid()))
 ready.with_suffix('.tmp').replace(ready)

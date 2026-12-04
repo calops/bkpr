@@ -279,15 +279,6 @@ impl PaneBrowser {
             }
         });
         let weak = Rc::downgrade(&owner);
-        view.on_set_terminal_input(move |enable| {
-            if let Some(owner) = weak.upgrade()
-                && owner.terminal_available()
-                && let Some(input) = owner.runtime.borrow().pane_input()
-            {
-                input.toggle(enable);
-            }
-        });
-        let weak = Rc::downgrade(&owner);
         view.on_terminal_text(move |text| {
             if !text.is_empty()
                 && let Some(owner) = weak.upgrade()
@@ -296,10 +287,21 @@ impl PaneBrowser {
             }
         });
         let weak = Rc::downgrade(&owner);
-        view.on_terminal_enter(move || {
-            if let Some(owner) = weak.upgrade() {
-                owner.write_terminal(PaneInput::Enter);
+        view.on_terminal_key(move |key, modifiers, repeat| {
+            if let Some(owner) = weak.upgrade()
+                && let Ok(modifiers) = u16::try_from(modifiers)
+            {
+                owner.write_terminal(PaneInput::Key {
+                    key: key.to_string(),
+                    modifiers,
+                    repeat,
+                });
             }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_submit(move |text| {
+            weak.upgrade()
+                .is_some_and(|owner| owner.write_terminal(PaneInput::Submit(text.to_string())))
         });
         let weak = Rc::downgrade(&owner);
         view.on_navigate_back(move || {
@@ -359,12 +361,12 @@ impl PaneBrowser {
         }
     }
 
-    /// Report foreground window focus from the native host. Losing focus revokes
-    /// terminal input immediately; gaining it never restores the old grant.
+    /// Report foreground window focus from the native host. Losing focus fences
+    /// input immediately. A retained pane needs a fresh grant after focus returns.
     pub fn set_terminal_foreground(&self, foreground: bool) {
         self.terminal_foreground.set(foreground);
         if let Some(input) = self.runtime.borrow().pane_input() {
-            input.set_foreground(foreground);
+            input.set_foreground(foreground && self.page.get() == Page::Watching);
         }
     }
 
@@ -374,12 +376,13 @@ impl PaneBrowser {
             && self.terminal_foreground.get()
     }
 
-    fn write_terminal(&self, command: PaneInput) {
+    fn write_terminal(&self, command: PaneInput) -> bool {
         if self.terminal_available()
             && let Some(input) = self.runtime.borrow().pane_input()
         {
-            input.write(command);
+            return input.write(command);
         }
+        false
     }
 
     /// Cancel I/O when the current surface temporarily loses focus. Only a
@@ -424,9 +427,10 @@ impl PaneBrowser {
     /// Cancel any lookup/watch, clear private labels and cached targets, and require
     /// another explicit Connect before any further network activity.
     pub fn disconnect(&self) {
+        let notice = self.pane_retirement_notice();
         self.runtime.borrow_mut().pause();
         self.reset();
-        self.view.set_message("Disconnected".into());
+        self.pane_message("Disconnected".into(), notice);
     }
 
     /// Cancel and join the shared SSH worker after the event loop exits.
@@ -840,6 +844,7 @@ impl PaneBrowser {
         let Some((pane, breadcrumbs)) = self.pane_request(id.as_str()) else {
             return;
         };
+        self.save_workspace_scroll();
         self.selected_pane.replace(Some(id));
         self.watch_pane(pane, breadcrumbs);
     }
@@ -864,11 +869,42 @@ impl PaneBrowser {
         ))
     }
 
+    fn pane_retirement_notice(&self) -> &'static str {
+        self.runtime
+            .borrow()
+            .pane_input()
+            .map_or("", super::Input::retirement_notice)
+    }
+
+    fn pane_message(&self, message: SharedString, notice: &str) {
+        self.view.set_message(if notice.is_empty() {
+            message
+        } else if message.is_empty() {
+            notice.into()
+        } else {
+            slint::format!("{message}\n{notice}")
+        });
+    }
+
+    fn finish_pane(&self, message: SharedString, notice: &str) {
+        let scroll = self
+            .catalog
+            .borrow()
+            .as_ref()
+            .and_then(|catalog| catalog.visits.front().map(|visit| visit.scroll));
+        self.show(Page::Workspaces);
+        if let Some(scroll) = scroll {
+            self.view.set_workspace_scroll(scroll);
+        }
+        self.pane_message(message, notice);
+    }
+
     fn pause_pane_focus(&self) -> bool {
         match self.page.get() {
             Page::Watching => {
+                let notice = self.pane_retirement_notice();
                 self.runtime.borrow_mut().pause();
-                self.view.set_message("Pane watching paused.".into());
+                self.pane_message("Pane watching paused.".into(), notice);
                 self.show(Page::PausedPane);
                 true
             }
@@ -904,23 +940,20 @@ impl PaneBrowser {
             move |result| {
                 let Some(owner) = weak.upgrade() else { return };
                 let notice = owner.view.get_terminal_input_status();
-                match result {
-                    Err(error) => owner.fail(error),
-                    Ok(()) => {
+                let message = match result {
+                    Err(error) if error.is::<AuthorityChanged>() => {
                         owner.reset();
-                        owner.view.set_message("Pane closed.".into());
+                        owner.pane_message(slint::format!("Connection ended: {error:#}"), &notice);
+                        return;
                     }
-                }
-                if !notice.is_empty() {
-                    let message = owner.view.get_message();
-                    owner
-                        .view
-                        .set_message(slint::format!("{message}\n{notice}"));
-                }
+                    Err(error) => slint::format!("Pane watch ended: {error:#}"),
+                    Ok(()) => "Pane closed.".into(),
+                };
+                owner.finish_pane(message, &notice);
             },
         );
         if let Err(error) = started {
-            self.fail(error);
+            self.finish_pane(slint::format!("Could not open pane: {error:#}"), "");
         }
     }
 
@@ -953,7 +986,16 @@ impl PaneBrowser {
                 self.view.set_message("".into());
                 self.show(Page::Home);
             }
-            Page::LoadingChannels | Page::History | Page::Watching | Page::PausedPane => {
+            Page::Watching | Page::PausedPane => {
+                let notice: SharedString = if self.page.get() == Page::Watching {
+                    self.pane_retirement_notice().into()
+                } else {
+                    self.view.get_terminal_input_status()
+                };
+                self.runtime.borrow_mut().pause();
+                self.finish_pane("".into(), &notice);
+            }
+            Page::LoadingChannels | Page::History => {
                 self.runtime.borrow_mut().pause();
                 if self.page.get() == Page::History {
                     self.retain_reader();

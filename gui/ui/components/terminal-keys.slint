@@ -1,0 +1,96 @@
+export component TerminalKeys inherits FocusScope {
+    callback text-input(string);
+    callback named-key(string, int, bool);
+
+    pure function named(text: string) -> string {
+        if (text == Key.Return || text == "\u{d}") { return "Enter"; }
+        if (text == Key.Tab || text == Key.Backtab) { return "Tab"; }
+        if (text == Key.Escape) { return "Escape"; }
+        if (text == Key.Backspace) { return "Backspace"; }
+        if (text == Key.Delete) { return "Delete"; }
+        if (text == Key.Insert) { return "Insert"; }
+        if (text == Key.Home) { return "Home"; }
+        if (text == Key.End) { return "End"; }
+        if (text == Key.PageUp) { return "PageUp"; }
+        if (text == Key.PageDown) { return "PageDown"; }
+        if (text == Key.UpArrow) { return "ArrowUp"; }
+        if (text == Key.DownArrow) { return "ArrowDown"; }
+        if (text == Key.LeftArrow) { return "ArrowLeft"; }
+        if (text == Key.RightArrow) { return "ArrowRight"; }
+        if (text == Key.F1) { return "F1"; }
+        if (text == Key.F2) { return "F2"; }
+        if (text == Key.F3) { return "F3"; }
+        if (text == Key.F4) { return "F4"; }
+        if (text == Key.F5) { return "F5"; }
+        if (text == Key.F6) { return "F6"; }
+        if (text == Key.F7) { return "F7"; }
+        if (text == Key.F8) { return "F8"; }
+        if (text == Key.F9) { return "F9"; }
+        if (text == Key.F10) { return "F10"; }
+        if (text == Key.F11) { return "F11"; }
+        if (text == Key.F12) { return "F12"; }
+        if (text == Key.F13) { return "F13"; }
+        if (text == Key.F14) { return "F14"; }
+        if (text == Key.F15) { return "F15"; }
+        if (text == Key.F16) { return "F16"; }
+        if (text == Key.F17) { return "F17"; }
+        if (text == Key.F18) { return "F18"; }
+        if (text == Key.F19) { return "F19"; }
+        if (text == Key.F20) { return "F20"; }
+        if (text == Key.F21) { return "F21"; }
+        if (text == Key.F22) { return "F22"; }
+        if (text == Key.F23) { return "F23"; }
+        if (text == Key.F24) { return "F24"; }
+        return "";
+    }
+
+    pure function shortcut(text: string) -> string {
+        if (text >= "A" && text <= "Z" && text.character-count == 1) { return "Key" + text; }
+        if (text >= "a" && text <= "z" && text.character-count == 1) { return "Key" + text.to-uppercase(); }
+        if (text >= "0" && text <= "9" && text.character-count == 1) { return "Digit" + text; }
+        if (text == " ") { return "Space"; }
+        if (text == "`" || text == "~") { return "Backquote"; }
+        if (text == "-" || text == "_") { return "Minus"; }
+        if (text == "=" || text == "+") { return "Equal"; }
+        if (text == "[" || text == "{") { return "BracketLeft"; }
+        if (text == "]" || text == "}") { return "BracketRight"; }
+        if (text == "\\" || text == "|") { return "Backslash"; }
+        if (text == ";" || text == ":") { return "Semicolon"; }
+        if (text == "'" || text == "\"") { return "Quote"; }
+        if (text == "," || text == "<") { return "Comma"; }
+        if (text == "." || text == ">") { return "Period"; }
+        if (text == "/" || text == "?") { return "Slash"; }
+        if (text == "!") { return "Digit1"; }
+        if (text == "@") { return "Digit2"; }
+        if (text == "#") { return "Digit3"; }
+        if (text == "$") { return "Digit4"; }
+        if (text == "%") { return "Digit5"; }
+        if (text == "^") { return "Digit6"; }
+        if (text == "&") { return "Digit7"; }
+        if (text == "*") { return "Digit8"; }
+        if (text == "(") { return "Digit9"; }
+        if (text == ")") { return "Digit0"; }
+        return "";
+    }
+
+    capture-key-pressed(event) => {
+        if (!root.enabled || !root.has-focus || event.text == Key.Back) { return reject; }
+        let modified = event.modifiers.control || event.modifiers.alt || event.modifiers.meta;
+        // Slint encodes non-printable keys as control characters or Apple private-use key codes.
+        let printable = event.text >= " " && (event.text < "\u{7f}" || event.text >= "\u{a0}")
+            && (event.text < "\u{f700}" || event.text >= "\u{f900}");
+        if (printable && !modified) {
+            root.text-input(event.text);
+            return accept;
+        }
+        let key = printable ? root.shortcut(event.text) : root.named(event.text);
+        if (key != "") {
+            let modifiers = (event.modifiers.shift || event.text == Key.Backtab ? 1 : 0)
+                + (event.modifiers.control ? 2 : 0) + (event.modifiers.alt ? 4 : 0)
+                + (event.modifiers.meta ? 8 : 0);
+            root.named-key(key, modifiers, event.repeat);
+            return accept;
+        }
+        return reject;
+    }
+}

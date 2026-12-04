@@ -21,6 +21,8 @@ if (( $# )); then
 fi
 [[ -f $preview ]] || fail "Preview APK not found: $preview"
 [[ ! $foreground || -f $foreground ]] || fail "Foreground APK not found: $foreground"
+keyboard=${BKPR_ANDROID_HARDWARE_KEYBOARD:-yes}
+[[ $keyboard == yes || $keyboard == no ]] || fail 'BKPR_ANDROID_HARDWARE_KEYBOARD must be yes or no.'
 [[ ${BKPR_ANDROID_EMULATOR_SDK:-} ]] || fail 'Enter .#mobile-android-emulator after explicitly accepting the Android SDK license.'
 [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'Read/write access to /dev/kvm is required.'
 [[ ${DISPLAY:-} ]] || fail 'An X11 or Xwayland display is required for the visible emulator.'
@@ -84,7 +86,7 @@ AvdId=$avd
 avd.ini.displayname=Bkpr Android Lab
 abi.type=x86_64
 hw.cpu.arch=x86_64
-hw.keyboard=yes
+hw.keyboard=$keyboard
 hw.lcd.width=1080
 hw.lcd.height=2160
 hw.lcd.density=420
@@ -125,6 +127,9 @@ for ((i=0; i<180; i++)); do
 done
 [[ $ready ]] || fail 'Timed out waiting for Android to boot.'
 [[ $(device emu avd name | tr -d '\r' | head -n 1) == "$avd" ]] || fail 'The selected emulator is not the private AVD.'
+# shellcheck source=gui/android/smoke/avd-keyboard.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/avd-keyboard.sh"
+configure_avd_keyboard "$keyboard" "$adb" "$ANDROID_ADB_SERVER_PORT" "$ANDROID_SERIAL" "$avd"
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
 device install "$preview"

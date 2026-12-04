@@ -84,7 +84,8 @@ def read_device_public_key(shell) -> bytes | None:
 
 class AndroidLab:
     def __init__(self, adb: Path, aapt2: Path, ocr: Path, port: int, env: dict[str, str],
-                 output: Path, grid: dict[str, int], receipt: dict, *, serial: str, local: bool):
+                 output: Path, grid: dict[str, int], receipt: dict, *, serial: str, local: bool,
+                 keyboard: str | None, terminal_only: bool):
         try:
             from PIL import Image, ImageOps
         except ImportError as error:
@@ -96,6 +97,8 @@ class AndroidLab:
         self.serial = serial
         self.local = local
         self.aapt2 = aapt2
+        self.expected_keyboard = keyboard
+        self.terminal_only = terminal_only
         self.ocr = ocr
         self.env = env
         self.output = output
@@ -122,6 +125,21 @@ class AndroidLab:
                     "package:dev.bkpr.preview", f"package:{PACKAGE}",
             )):
                 raise RuntimeError("Local fixture requires a pristine API 35 bkpr-ci AVD")
+        configuration = self.shell("read Android keyboard configuration", "am", "get-config")
+        match = re.search(r"(?m)^config: ([^\n]+)$", configuration)
+        if match is None:
+            raise RuntimeError("Android did not report its resource configuration")
+        qualifiers = match[1].split("-")
+        if "keysexposed" in qualifiers and "qwerty" in qualifiers:
+            self.hardware_keyboard = True
+        elif "nokeys" in qualifiers or "keyshidden" in qualifiers or "keyssoft" in qualifiers:
+            self.hardware_keyboard = False
+        else:
+            raise RuntimeError(f"Unexpected Android keyboard configuration: {match[1]}")
+        mode = "hardware" if self.hardware_keyboard else "software"
+        if self.expected_keyboard is not None and mode != self.expected_keyboard:
+            raise RuntimeError(f"Expected {self.expected_keyboard} keyboard; Android reports {match[1]}")
+        self.receipt.update(keyboard=mode, android_configuration=match[1])
         self.receipt.update(identity)
 
     def check_apk(self, apk: Path) -> None:
@@ -204,12 +222,15 @@ class AndroidLab:
             raise RuntimeError("Foreground app did not have one live Android process")
         return int(pids[0])
 
-    def tap(self, control: dict) -> int:
+    def tap(self, control: dict, *, hold_ms: int = 0) -> int:
         if self.focused_activity() != ACTIVITY:
             raise RuntimeError("Refusing to tap an unfocused foreground fixture")
         x, y = control["tap"]
         triggered = time.monotonic_ns()
-        self.shell(f"tap {control['label']}", "input", "tap", x, y)
+        if hold_ms:
+            self.shell(f"press {control['label']}", "input", "swipe", x, y, x, y, hold_ms)
+        else:
+            self.shell(f"tap {control['label']}", "input", "tap", x, y)
         return triggered
 
     def key(self, name: str) -> None:
@@ -217,7 +238,19 @@ class AndroidLab:
             raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
         self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
 
-    def type_chat(self, frame: dict, text: str, scale: float) -> None:
+    def type_hardware(self, text: str) -> None:
+        if not self.hardware_keyboard or not re.fullmatch(r"[a-z \n]+", text):
+            raise RuntimeError("Physical keystrokes require a hardware fixture and supported input")
+        # A single long console command can overrun qwerty2's kernel event queue.
+        for char in text:
+            if self.focused_activity() != ACTIVITY:
+                raise RuntimeError("Refusing to send physical keystrokes outside the foreground fixture")
+            response = self.command("send real emulator keyboard event", *self.adb_server, "-s", self.serial,
+                                    "emu", "event", "text", rf"\x{ord(char):02x}").decode().splitlines()
+            if response != ["OK"]:
+                raise RuntimeError("Emulator did not accept the physical keystroke")
+
+    def type_ime(self, frame: dict, text: str, scale: float, *, hold_ms: int = 0) -> None:
         ime = self.shell("identify the fixture keyboard", "settings", "get", "secure", "default_input_method")
         if ime != "com.android.inputmethod.latin/.LatinIME" or not self.keyboard_visible():
             raise RuntimeError(f"Expected the API 35 fixture Latin keyboard, got {ime!r}")
@@ -242,7 +275,7 @@ class AndroidLab:
             keys, offset, row_y = next(row for row in rows if char in row[0])
             self.tap({"label": f"soft keyboard {char!r}",
                       "tap": (round((keys.index(char) + offset) * width / 10),
-                              round(center + row_y * scale))})
+                              round(center + row_y * scale))}, hold_ms=hold_ms)
 
     def swipe(self, label: str, start: tuple[int, int], end: tuple[int, int]) -> int:
         if self.focused_activity() != ACTIVITY:
@@ -281,6 +314,18 @@ class AndroidLab:
         words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
         return label_control(words, label, left, top, beside=beside)
 
+    def ime_composer(self, screen: Image, label: str) -> dict | None:
+        output = self.shell("read keyboard inset", "dumpsys", "window", "displays")
+        ime = re.search(r"InsetsSource id=\S+ type=ime frame=\[0,(\d+)\]\[\d+,\d+\][^\n]* visible=true\b", output)
+        if ime is None or int(ime[1]) == 0:
+            return None
+        scale = self.display_scale()
+        # Skip the insertion cursor when it can obscure the start of the placeholder.
+        left = round((64 if label == "into pane" else 20) * scale)
+        top, bottom = int(ime[1]) - round(60 * scale), int(ime[1]) - round(22 * scale)
+        words = self.words(screen.crop((left, top, screen.width * 4 // 5, bottom)), form=True)
+        return label_control(words, label, left, top)
+
     def display_scale(self) -> float:
         density = self.shell("read fixture display density", "wm", "density")
         values = re.findall(r"(?m)^(?:Physical|Override) density: (\d+)$", density)
@@ -304,9 +349,9 @@ class AndroidLab:
         return {"glyph_crop": crop, "ink_bounds": bounds,
                 "tap_monotonic_ns": self.tap({"label": "Jump to latest message", "tap": (x, y)})}
 
-    def tap_chat_send(self, draft: dict, scale: float) -> int:
+    def tap_composer_action(self, draft: dict, scale: float, *, label: str) -> int:
         _, y, _, height = draft["control"]["text_bounds"]
-        return self.tap({"label": "Send message", "tap": (
+        return self.tap({"label": label, "tap": (
             round(draft["size"][0] - 40 * scale), round(y + height / 2),
         )})
 
@@ -323,10 +368,10 @@ class AndroidLab:
     def terminal(self, screen: Image, stage: str) -> dict | None:
         return anchored_scene(screen.tobytes(), *screen.size, self.grid, stage)
 
-    def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
+    def capture(self, label: str, button: str | None, deadline: float, stage: str | None = None,
                 *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
                 row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None,
-                text_above: int | None = None) -> dict:
+                text_above: int | None = None, ime_composer: bool = False) -> dict:
         expected = normalized_text(message) if message is not None else None
         required_text = tuple(map(normalized_text, present))
         excluded_text = tuple(map(normalized_text, absent))
@@ -339,11 +384,13 @@ class AndroidLab:
                     raise RuntimeError("Expected the fixture emulator in portrait orientation")
                 scene = self.terminal(screen, stage) if stage else {}
                 offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
+                control = None
                 if scene is not None and (stage or offline) and (
-                        (control := self.button(screen, button, row=row, bottom=bottom, beside=beside))
-                        and (text_left is None or control["text_bounds"][0] == text_left)
-                        and (text_above is None or control["text_bounds"][1] < text_above)
-                ):
+                        button is None or (
+                            (control := self.ime_composer(screen, button) if ime_composer
+                             else self.button(screen, button, row=row, bottom=bottom, beside=beside))
+                            and (text_left is None or control["text_bounds"][0] == text_left)
+                            and (text_above is None or control["text_bounds"][1] < text_above))):
                     text = self.screen_text(screen) if message or absent or present else ""
                     if ((expected is None or expected in text)
                             and all(required in text for required in required_text)
