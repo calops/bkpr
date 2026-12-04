@@ -26,11 +26,14 @@ explicit nondefault ANDROID_ADB_SERVER_PORT (adb, aapt2, Pillow and English
 Tesseract required):
 
   python3 -I gui/transport-smoke/run.py --pair target/debug \
-      --android-apk PATH --serial emulator-5556 --out target/smoke/android-ssh
+      --android-apk PATH --serial emulator-5556 --android-keyboard software \
+      --out target/smoke/android-ssh
 
 For local runs, add --local-emulator and select a freshly booted bkpr-ci AVD
 served by its own loopback-only ADB on unused ports. Both HOME and
 ANDROID_USER_HOME must point to its private mode-0700 console home.
+Use --android-keyboard to verify the guest configuration, not override it.
+--android-terminal-only retains trust and pane lifecycle checks and omits chat.
 
 The fixture freezes the supplied artifacts. Android generates its own SSH
 signing key and only its public key leaves the emulator. Separate CLI
@@ -75,7 +78,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from android import ACTIVITY, SERIAL, AndroidLab
 from channels import DIRECT_AGENT, DIRECT_TEXT, LATEST, NEXT, OLDEST, READING_ANCHOR, forward_until_post, history_fixture
-from terminal import withhold_enter
+from terminal import withhold_input_reply
 from runtime import OwnedProcesses, digest, native, process_identity, write_json
 from watch import ANCHOR_ROWS, CHANGING_ROWS, COLORS, GRAPHIC, NativeWindow
 
@@ -370,9 +373,11 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
     require(len(views) == view_count, f"expected {view_count} retained view(s); found {len(views)}")
     for view in views:
         policy = view["spec"]
-        require(policy["visible"] is True and policy["input"] is input_enabled
-                and all(policy[name] is False for name in ("interactive", "clipboard")),
-                "foreground view's input, sizing, or clipboard policy differed from the explicit selection")
+        require(policy["visible"] is True and all(policy[name] is False for name in ("interactive", "clipboard")),
+                "foreground view acquired sizing or clipboard authority")
+        if input_enabled and not policy["input"]:
+            return None
+        require(policy["input"] is input_enabled, "foreground view unexpectedly acquired input authority")
     require(scene["size_owner"] is None and scene["clipboard"] is None and not scene["clipboard_pending"],
             "foreground observer acquired a size owner or clipboard grant")
     writer = scene["writer"]
@@ -1068,8 +1073,8 @@ def public_host_line(path: Path) -> str:
 
 def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_root: Path,
                      listener: socket.socket, bridge: socket.socket, sshd: list[str], bkpr: Path,
-                     user: str, entry: Path, watch_state, observe_scenes, detached_state, post, verify_chat,
-                     rename_workspace, observe_post, direct, commands_log: Path) -> None:
+                     user: str, entry: Path, watch_state, observe_scenes, detached_state, chat,
+                     rename_workspace, commands_log: Path) -> None:
     report = android.receipt
 
     def reject_wrong_pin(control):
@@ -1247,7 +1252,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def type_draft(label, hint, text, latest):
             idle = capture(f"{label}-before-ime", hint, bottom=True)
             raised = raised_composer(label, idle, hint, latest)
-            android.type_chat(raised, text + " ", scale)
+            android.type_ime(raised, text + " ", scale)
             draft = capture(f"{label}-typed", text, present=(latest,), text_above=idle["text_bounds"][1])
             require(android.keyboard_visible(), "the IME closed while typing into the composer")
             proof[f"{label}_ime"] = {"closed": idle, "open": raised, "typed": draft}
@@ -1256,7 +1261,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def compose_final_word(label, draft, full_text, latest):
             base, _, word = full_text.rpartition(" ")
             require(word == composing_word, "expected the same composing word in both fixture posts")
-            android.type_chat(draft, word, scale)
+            android.type_ime(draft, word, scale)
             # LatinIME uses reverse-video for the preedit; OCR reads its same word in the suggestion bar.
             return capture(f"{label}-composing", base, present=(word, latest),
                            text_above=draft["text_bounds"][1] + round(8 * scale))
@@ -1304,7 +1309,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             idle = capture("desk-ready-to-send", desk_draft, present=(LIVE_STATUS,), bottom=True)
             draft = raised_composer("desk-send", idle, desk_draft, LIVE_REFOCUS)
             draft = compose_final_word("desk-send", draft, accepted_text, LIVE_REFOCUS)
-            proof["accepted_tap_monotonic_ns"] = android.tap_chat_send(draft, scale)
+            proof["accepted_tap_monotonic_ns"] = android.tap_composer_action(draft, scale, label="Send message")
             receive("android-submit-post")
             capture("accepted-status", "Message sent")
             rendered = capture("accepted-timeline", accepted_text, present=(desk_hint, LIVE_STATUS))
@@ -1318,7 +1323,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             draft = type_draft("interrupted", desk_hint, interrupted_draft, accepted_text)
             draft = compose_final_word("interrupted", draft, interrupted_text, accepted_text)
             label = "android-interrupt-post-after-commit"
-            proof["interrupted_tap_monotonic_ns"] = android.tap_chat_send(draft, scale)
+            proof["interrupted_tap_monotonic_ns"] = android.tap_composer_action(draft, scale, label="Send message")
             entry.unlink(missing_ok=True)
             log = owned.evidence / f"{label}.sshd"
             server = start_sshd(owned, listener, sshd, label, log)
@@ -1366,7 +1371,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                                present=(DIRECT_TEXT, READ_ONLY_STATUS), absent=ANDROID_POSTS)
             proof["direct"] = {**direct, "composer": disabled,
                                "input_tap_monotonic_ns": android.tap(disabled["control"])}
-            android.tap_chat_send(disabled, scale)
+            android.tap_composer_action(disabled, scale, label="Send message")
             require_quiet(listener, report, "after tapping disabled direct input and Send")
             require(not android.keyboard_visible(), "a direct thread exposed editable input")
             capture("direct-after-disabled-controls", DIRECT_TEXT, present=(READ_ONLY_STATUS,))
@@ -1410,10 +1415,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                     and accepted_key(log_path, device_fingerprint),
                     f"{label} did not authenticate the device key and enter the fixed native SSH helper")
             attachment["authenticated"] = True
-            disconnect = observe(helper, limit)
+            observe(helper, limit)
             require(server.poll() is None and helper.poll() is None, f"{label} ended before the stop action")
             attachment["stop_monotonic_ns"] = time.monotonic_ns()
-            stop(disconnect)
+            stop()
 
         status = run_forced_helper(owned, bridge, bkpr, label, deadline, lambda: server.poll() is not None, watch)
         attachment["helper_exit"] = status
@@ -1427,9 +1432,9 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
     config = {"address": f"10.0.2.2:{listener.getsockname()[1]}", "username": user, "remote_bkpr_bin": str(bkpr)}
 
-    def disconnect_control(frame):
-        scale = android.display_scale()
-        return {"label": "Disconnect", "tap": (round(frame["size"][0] - 36 * scale), frame["control"]["tap"][1])}
+    def selected_workspace(label, *, message=None):
+        return find(label, TITLE, message=message, present=(SESSION, WORKSPACE, "10.0.2.2"),
+                    absent=("Type into pane",))
 
     def prove_input(control):
         from PIL import Image
@@ -1437,21 +1442,19 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         proof = report["terminal_input"] = {}
         label = "android-terminal-input"
         marker, stage = CHANGED_MARKER, "after"
-        deadline = time.monotonic() + 90
-        log_path = owned.evidence / f"{label}.sshd"
-        entry.unlink(missing_ok=True)
-        android.tap(control)
-        server = start_sshd(owned, listener, sshd, label, log_path)
-        server_identity = tracked_process(owned, server, label + " sshd")
+        hardware = android.hardware_keyboard
+        scale = android.display_scale()
 
-        def capture(tag, button, *, result=None, keyboard=False):
-            frame = android.capture(f"{label}-{tag}", button, time.monotonic() + COMMAND_TIMEOUT,
-                                    stage, row=True, message=result)
-            _, y, _, height = frame["control"]["text_bounds"]
-            require(y + height < frame["grid_origin_y"], f"{tag}: terminal overlapped its header")
+        def capture(tag, field=None, *, result=None, keyboard=False):
+            absent = ("Enable input", "Disable input") + (("Type into pane",) if hardware else ())
+            frame = android.capture(f"{label}-{tag}", field, time.monotonic() + COMMAND_TIMEOUT,
+                                    stage, row=True, message=result, absent=absent, ime_composer=keyboard)
             cell_height = (frame["grid_bottom_y"] - frame["grid_origin_y"]) / SIZE["rows"]
             edges = (round(frame["grid_origin_y"] + cell_height / 2),
                      round(frame["grid_bottom_y"] - cell_height / 2))
+            if field:
+                _, y, _, _ = frame["control"]["text_bounds"]
+                require(y >= frame["grid_bottom_y"], f"{tag}: composer overlapped the terminal")
             with Image.open(android.output / frame["png"]) as screenshot:
                 rgb = screenshot.convert("RGB")
                 for y in edges:
@@ -1466,8 +1469,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             return proof[tag]
 
         def state(enabled, *, sent=False, views=1):
-            current = watch_state(marker, views, stage, input_enabled=enabled, commands_sent=sent)
-            require(current is not None, "native terminal scene disappeared")
+            current = wait_for(lambda: watch_state(marker, views, stage, input_enabled=enabled, commands_sent=sent),
+                               "exact native terminal view policy")
             for key in ("pane_id", "pane_process", "size", "pty_geometry", "size_owner"):
                 require(current[key] == report["before_attach"][key], f"terminal input changed {key}")
             return current
@@ -1475,73 +1478,131 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def ledger():
             return tuple(map(json.loads, commands_log.read_text().splitlines())) if commands_log.is_file() else ()
 
-        def type_command(text):
-            android.shell("type into the focused terminal keyboard", "input", "text", text.replace(" ", "%s"))
+        def open_ime(frame, label):
+            android.tap(frame["control"])
+            wait_for(android.keyboard_visible, "terminal composer IME")
+            return capture(label, "into pane", keyboard=True)
 
-        def exercise(source, output, client, helper, _deadline):
-            proof["helper"] = tracked_process(owned, helper, label + " helper")
-            require(entry.is_file() and entry.read_bytes() == b"helper" and accepted_key(log_path, device_fingerprint),
-                    "terminal input did not use the authenticated device key and fixed helper")
-            with withhold_enter(source, output, client) as (arm, relay_state):
-                initial = capture("read-only", "Enable input")
-                proof["initial_state"] = passive = state(False)
-                type_command(TERMINAL_COMMANDS[0])
-                android.key("ENTER")
-                verify_pane_unchanged(passive, state(False), "keyboard input before explicit enable")
-                require(ledger() == (), "read-only keyboard wrote to the fixture")
-                android.tap(initial["control"])
-                wait_for(android.keyboard_visible, "terminal input keyboard")
-                capture("enabled-with-keyboard", "Disable input", keyboard=True)
-                proof["enabled_state"] = active = state(True)
-                require(active["views"][0]["id"] == passive["views"][0]["id"], "input enable changed view")
+        def enter_command(index, composer, arm=None):
+            previous = TERMINAL_COMMANDS[:index]
+            command = TERMINAL_COMMANDS[index]
+            if hardware:
+                android.type_hardware(command + ("x" if index == 0 else ""))
+                if index == 0:
+                    android.key("DEL")
+                require(ledger() == previous, "hardware typing submitted before Enter")
+                if arm is not None:
+                    arm()
+                android.type_hardware("\n")
+            else:
+                before = state(True, sent=index != 0)
+                android.type_ime(composer, command, scale, hold_ms=80)
+                # The final word may still be marked as composing by Android.
+                editor = capture(f"typed-{index + 1}", command.rpartition(" ")[0], keyboard=True)
+                native = proof[f"before_enter_{index + 1}"] = state(True, sent=index != 0)
+                require(native["input_receipts"] == before["input_receipts"] and ledger() == previous,
+                        "the IME draft wrote to the native terminal without Enter")
+                if arm is not None:
+                    arm()
+                android.tap_composer_action(editor, scale, label="Enter")
+
+            def observed_command():
+                proof["commands"] = observed = ledger()
+                expected = TERMINAL_COMMANDS[:index + 1]
+                require(observed in (previous, expected), f"native PTY accepted unexpected commands {observed!r}")
+                return observed == expected
+
+            wait_for(observed_command, f"command {index + 1} delivered once")
+
+        def interrupt_receipt(tag, pane_control, body, observe):
+            attempt = proof[tag] = {}
+            attachment = f"{label}-{tag}"
+            deadline = time.monotonic() + 90
+            log_path = owned.evidence / f"{attachment}.sshd"
+            entry.unlink(missing_ok=True)
+            android.tap(pane_control)
+            server = start_sshd(owned, listener, sshd, attachment, log_path)
+            server_identity = tracked_process(owned, server, attachment + " sshd")
+
+            def connection(source, output, client, helper, _deadline):
+                attempt["helper"] = tracked_process(owned, helper, attachment + " helper")
+                require(entry.is_file() and entry.read_bytes() == b"helper" and accepted_key(log_path, device_fingerprint),
+                        "terminal input did not use the authenticated device key and fixed helper")
+                with withhold_input_reply(source, output, client, body) as (arm, relay_state):
+                    observe(arm, relay_state, helper)
+                    attempt["unknown"] = android.capture(
+                        attachment + "-unconfirmed", TITLE, time.monotonic() + 2 * COMMAND_TIMEOUT,
+                        message="Nothing was retried", present=(SESSION, WORKSPACE, "10.0.2.2"),
+                        absent=("Type into pane",), row=True)
+                    attempt["receipt"] = relay_state()
+                    require(attempt["receipt"].get("withheld_reply_bytes"), "no authentic native input reply was withheld")
+
+            with forced_helper(owned, bridge, bkpr, attachment, deadline, lambda: server.poll() is not None,
+                               hold_reply=connection) as active:
+                require(active is not None, "no authenticated terminal input helper")
+                conn, helper = active
+                attempt["helper_exit"] = finish_helper(conn, helper, deadline)
+            attempt["sshd_exit"] = server.wait(timeout=max(0, deadline - time.monotonic()))
+            require_reaped(attempt["helper"], "terminal input helper after interrupted receipt")
+            require_reaped(server_identity, "terminal input sshd after interrupted receipt")
+            attempt["after_detach"] = state(False, sent=True, views=0)
+            wait_for(lambda: not android.keyboard_visible(), "retiring the pane dismisses its IME")
+            require_quiet(listener, report, f"after losing the terminal {tag} receipt")
+            require(ledger() == TERMINAL_COMMANDS, f"unexpected native commands after losing the {tag} receipt")
+            return attempt
+
+        def enter_with_unknown_reply(arm, relay_state, helper):
+            initial = capture("opened", None if hardware else "Type into pane")
+            proof["initial_state"] = active = state(True)
+            require(ledger() == (), "opening the pane wrote to the fixture")
+            if hardware:
+                composer = None
+            else:
+                raised = open_ime(initial, "with-keyboard")
                 android.key("BACK")
                 wait_for(lambda: not android.keyboard_visible(), "first Back dismisses terminal IME")
-                capture("back-hides-keyboard", "Disable input")
+                hidden = capture("back-hides-keyboard", "Type into pane")
                 verify_pane_unchanged(active, state(True), "first Android Back")
-                android.tap(capture("entry-after-back", "Type into pane")["control"])
-                wait_for(android.keyboard_visible, "reopened terminal input keyboard")
-                type_command(TERMINAL_COMMANDS[0])
-                require(ledger() == (), "terminal text submitted without a separate Enter")
-                android.key("ENTER")
-                wait_for(lambda: ledger() == TERMINAL_COMMANDS[:1], "first command delivered once")
-                rendered = capture("first-result", "Disable input", result=TERMINAL_RESULTS[0], keyboard=True)
-                android.tap(rendered["control"])
-                wait_for(lambda: not android.keyboard_visible(), "explicit disable dismisses the terminal IME")
-                disabled = capture("disabled", "Enable input", result=TERMINAL_RESULTS[0])
-                proof["disabled_state"] = state(False, sent=True)
-                require("read only" in disabled["header_text"] and "could not confirm" not in disabled["header_text"]
-                        and proof["disabled_state"]["views"][0]["id"] == active["views"][0]["id"]
-                        and helper.poll() is None,
-                        "explicit Disable did not leave the same live read-only observer")
-                type_command(TERMINAL_COMMANDS[1])
-                android.key("ENTER")
-                require(ledger() == TERMINAL_COMMANDS[:1], "the explicitly disabled view still accepted input")
-                android.tap(disabled["control"])
-                wait_for(android.keyboard_visible, "explicitly re-enabled terminal IME")
-                state(True, sent=True)
-                type_command(TERMINAL_COMMANDS[1])
-                require(ledger() == TERMINAL_COMMANDS[:1], "second command submitted without Enter")
-                arm()
-                android.key("ENTER")
-                wait_for(lambda: ledger() == TERMINAL_COMMANDS, "second command delivered once")
-                proof["receipt"] = wait_for(lambda: (reply := relay_state()).get("withheld_reply_bytes") and reply,
-                                            "native Enter reply withheld after delivery")
-                capture("second-result", "Disable input", result=TERMINAL_RESULTS[1], keyboard=True)
-                state(True, sent=True)
+                require(helper.poll() is None, "closing the IME left the pane")
+                composer = open_ime(hidden, "reopened-composer")
+                require(composer["grid_origin_y"] == raised["grid_origin_y"],
+                        "reopening the IME shifted the terminal grid")
+            enter_command(0, composer)
+            wait_for(lambda: not android.keyboard_visible(), "explicit Enter leaves no IME over the pane")
+            rendered = capture("first-result", None if hardware else "Type into pane", result=TERMINAL_RESULTS[0])
+            sent = state(True, sent=True)
+            require(sent["views"] == active["views"], "terminal input changed its original native view")
+            if not hardware:
+                composer = open_ime(rendered, "second-keyboard")
+            enter_command(1, composer, arm)
+            wait_for(lambda: (reply := relay_state()).get("withheld_reply_bytes") and reply,
+                     "native Enter reply withheld after delivery")
+            wait_for(lambda: not android.keyboard_visible(), "explicit Enter dismisses the terminal IME")
+            capture("second-result", result=TERMINAL_RESULTS[1])
+            state(True, sent=True)
 
-        with forced_helper(owned, bridge, bkpr, label, deadline, lambda: server.poll() is not None,
-                           hold_reply=exercise) as connection:
-            require(connection is not None, "no authenticated terminal input helper")
-            conn, helper = connection
-            proof["helper_exit"] = finish_helper(conn, helper, deadline)
-        proof["sshd_exit"] = server.wait(timeout=max(0, deadline - time.monotonic()))
-        require_reaped(proof["helper"], "terminal input helper after interrupted receipt")
-        require_reaped(server_identity, "terminal input sshd after interrupted receipt")
-        proof["after_detach"] = state(False, sent=True, views=0)
-        proof["unknown"] = android.capture(label + "-unconfirmed", "Connect", time.monotonic() + COMMAND_TIMEOUT,
-                                           message="Nothing was retried")
-        require_quiet(listener, report, "after losing the terminal Enter receipt")
-        require(ledger() == TERMINAL_COMMANDS, "interrupted Enter was replayed")
+        enter = interrupt_receipt("enter", control, b"Enter\x00", enter_with_unknown_reply)
+        require(enter["receipt"]["enter_requests"] == 1, "an ambiguous Enter was replayed")
+        if not hardware:
+            unconfirmed = "echo unconfirmed text"
+
+            def text_with_unknown_reply(arm, relay_state, _helper):
+                initial = capture("text-reopened", "Type into pane", result=TERMINAL_RESULTS[1])
+                active = state(True, sent=True)
+                require(active["views"][0]["id"] != proof["initial_state"]["views"][0]["id"],
+                        "reentering after an unknown receipt reused the original grant")
+                composer = open_ime(initial, "text-keyboard")
+                android.type_ime(composer, unconfirmed, scale, hold_ms=80)
+                editor = capture("text-draft", unconfirmed.rpartition(" ")[0], keyboard=True)
+                require(state(True, sent=True)["input_receipts"] == active["input_receipts"],
+                        "the unconfirmed draft wrote to the native terminal before Enter")
+                arm()
+                android.tap_composer_action(editor, scale, label="Enter")
+                wait_for(lambda: (reply := relay_state()).get("withheld_reply_bytes") and reply,
+                         "native text receipt withheld after sending the draft")
+
+            text = interrupt_receipt("text", enter["unknown"]["control"], unconfirmed.encode(), text_with_unknown_reply)
+            require(text["receipt"]["enter_requests"] == 0, "an unknown text result synthesized an Enter")
         proof["commands"] = ledger()
 
     report["loopback_via"] = "10.0.2.2"
@@ -1608,7 +1669,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         def first_watch(helper, deadline):
             def capture(stage, limit):
-                return android.capture(f"android-{stage}", "Enable input", limit, stage, row=True)
+                return android.capture(f"android-{stage}", None, limit, stage)
 
             def verify_drag(frame, attached):
                 width, _ = frame["size"]
@@ -1618,8 +1679,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                 drags = report["pane_drags"] = {}
                 for label, start, end in (("pane-drag-up", low, high), ("pane-drag-down", high, low)):
                     triggered = android.swipe(label, start, end)
-                    rendered = android.capture(f"android-{label}", "Enable input", deadline, "before", row=True)
-                    unchanged = watch_state(MARKER, 1, "before")
+                    rendered = android.capture(f"android-{label}", None, deadline, "before")
+                    unchanged = watch_state(MARKER, 1, "before", input_enabled=True)
                     verify_pane_unchanged(attached, unchanged, label)
                     require(helper.poll() is None and rendered["sampled_monotonic_ns"] > triggered,
                             f"{label} closed the original native helper")
@@ -1628,14 +1689,16 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                 require_quiet(listener, report, "after interior pane drags")
 
             observe_scenes(helper, deadline, capture, probe=verify_drag)
-            return disconnect_control(report["updated_render"])
 
-        discover("chat-catalog", connect_control, prove_cache=True)
-        connect_control = read_chat()
-        verify_device_identity()
+        if chat is not None:
+            post, verify_chat, observe_post, direct = chat
+            discover("chat-catalog", connect_control, prove_cache=True)
+            connect_control = read_chat()
+            verify_device_identity()
         discover("catalog", connect_control)
-        write_chat()
-        first = connect("android-connect", choose_pane("catalog"), lambda _: open_shade("pane_shade_focus"), first_watch)
+        if chat is not None:
+            write_chat()
+        first = connect("android-connect", choose_pane("catalog"), lambda: open_shade("pane_shade_focus"), first_watch)
         require_quiet(listener, report, "while the pane notification shade is open")
         close_shade()
         paused = find("android-shade-paused-pane", "Resume watching")
@@ -1645,18 +1708,17 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         def renewed_watch(label, previous):
             def watch(_helper, deadline):
-                report[label + "_render"] = image = android.capture(f"android-{label}", "Enable input",
-                                                                     deadline, "after", row=True)
-                report[label + "_state"] = renewed = watch_state(CHANGED_MARKER, 1, "after")
+                report[label + "_render"] = android.capture(f"android-{label}", None, deadline, "after")
+                report[label + "_state"] = renewed = wait_for(
+                    lambda: watch_state(CHANGED_MARKER, 1, "after", input_enabled=True), "fresh pane input authority")
                 require(renewed and renewed["views"][0]["id"] != previous["views"][0]["id"]
                         and renewed["pane_process"] == previous["pane_process"]
                         and renewed["pty_geometry"] == previous["pty_geometry"]
                         and renewed["kitty"] == previous["kitty"],
-                        f"{label} did not obtain a fresh passive view of the same pane")
-                return disconnect_control(image)
+                        f"{label} did not obtain a fresh view of the same pane")
             return watch
 
-        resumed_pane = connect("android-resume-watching", paused["control"], lambda _: background("home_focus"),
+        resumed_pane = connect("android-resume-watching", paused["control"], lambda: background("home_focus"),
                                renewed_watch("resumed_pane", report["connected_changed"]))
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
@@ -1668,18 +1730,19 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         verify_pane_unchanged(resumed_pane["after_detach"], after_resume, "Android resume")
 
         discover("fresh-catalog", resumed["control"])
-        second = connect("android-reconnect", choose_pane("fresh-catalog"), android.tap,
+        second = connect("android-reconnect", choose_pane("fresh-catalog"), lambda: android.key("BACK"),
                          renewed_watch("reconnected", report["resumed_pane_state"]))
         for field in ("sshd_process", "helper_process"):
             require(len({(watch[field]["pid"], watch[field]["birth"]) for watch in (first, resumed_pane, second)}) == 3,
                     f"pane watches reused {field}")
-        find("android-disconnected", "Connect", row=False, bottom=False)
-        require_quiet(listener, report, "after Disconnect")
-        report["after_disconnect"] = after_disconnect = detached_state()
-        verify_pane_unchanged(second["after_detach"], after_disconnect, "explicit Disconnect")
+        workspace = selected_workspace("android-pane-back")
+        require(not android.keyboard_visible(), "opening a pane unexpectedly raised the IME")
+        require_quiet(listener, report, "after terminal Back preserved the selected workspace")
+        report["after_pane_back"] = after_back = detached_state()
+        verify_pane_unchanged(second["after_detach"], after_back, "terminal Back")
         verify_device_identity()
-        discover("terminal-input-catalog", find("terminal-input-reconnect", "Connect", row=False)["control"])
-        prove_input(choose_pane("terminal-input-catalog"))
+        prove_input(workspace["control"])
+
 
 def verify_native_tui(owned, bkpr, output, texts, *, chat):
     """Observe the actual native frontend's private PTY."""
@@ -1876,7 +1939,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     )
     direct_receipt = None
     retired_direct_panes = ()
-    if android is not None:
+    if android is not None and not android.terminal_only:
         direct_receipt, snapshot, retired_direct_panes = seed_direct_thread(
             owned, tools, bkpr, family, endpoint, created["workspace_id"], defaults, root / "direct")
         before = stable_inspect(snapshot, created, cwd, owned.env["HOME"], retired_fixture_panes=retired_direct_panes)
@@ -1897,7 +1960,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
 
         def observe_scenes(helper, deadline, capture, *, probe=None):
             watch_receipt["initial_render"] = before_frame = capture("before", deadline)
-            watch_receipt["connected_initial"] = attached = watch_state(MARKER, 1, "before")
+            watch_receipt["connected_initial"] = attached = wait_for(
+                lambda: watch_state(MARKER, 1, "before", input_enabled=True), "selected pane input authority")
             require(attached is not None and attached["pty_geometry"] == initial["pty_geometry"],
                     "initial observer frame did not map to the original PTY")
             require(attached["kitty"] == initial["kitty"], "observer changed the initial native Kitty resource")
@@ -1914,11 +1978,12 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
             watch_receipt["updated_render"] = after_frame = capture("after", deadline)
             require(before_frame["sampled_monotonic_ns"] < triggered_at < after_frame["sampled_monotonic_ns"],
                     "the native frames were not captured on either side of the private PTY signal")
-            watch_receipt["connected_changed"] = changed = watch_state(CHANGED_MARKER, 1, "after")
+            watch_receipt["connected_changed"] = changed = watch_state(
+                CHANGED_MARKER, 1, "after", input_enabled=True)
             require(changed is not None and changed["scene_revision"] > attached["scene_revision"]
                     and changed["views"][0]["id"] == attached["views"][0]["id"]
                     and changed["pty_geometry"] == initial["pty_geometry"],
-                    "updated frame did not advance on the original read-only view and PTY")
+                    "updated frame did not advance on the original view and PTY")
             require(changed["kitty"]["resource"] == attached["kitty"]["resource"],
                     "the move did not reuse the original Kitty image generation and pixels")
             require(before_frame["size"] == after_frame["size"],
@@ -1955,7 +2020,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
             bridge.bind(str(handoff))
             bridge.listen(1)
             bridge.setblocking(False)
-            if watching:
+            chat = None
+            if watching and not (android and android.terminal_only):
                 def console(label, argv, env, source):
                     entry.unlink(missing_ok=True)
                     code, output, error, _, status = ssh_attempt(owned, listener, sshd, argv, env, label,
@@ -1972,15 +2038,15 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                     entry.unlink()
                     return output
 
-                post, verify_chat, observe_post, direct = history_fixture(
+                post, verify_chat, observe_post, direct = chat = history_fixture(
                     bkpr, tools["ssh"], ssh_root, listener.getsockname()[1], user, session,
                     created["workspace_id"], private_env(root / "chat-user"), console, direct_receipt=direct_receipt)
 
             if android:
                 exercise_android(owned, android, client, ssh_root, listener, bridge, sshd, bkpr, user, entry,
-                                 watch_state, observe_scenes, detached_state, post, verify_chat, rename_workspace,
-                                 observe_post, direct, commands_log)
-                android.receipt["native_chat"] = verify_native_tui(owned, bkpr, android.output, ANDROID_POSTS, chat=True)
+                                 watch_state, observe_scenes, detached_state, chat, rename_workspace, commands_log)
+                if chat is not None:
+                    android.receipt["native_chat"] = verify_native_tui(owned, bkpr, android.output, ANDROID_POSTS, chat=True)
                 android.receipt["native_pane"] = verify_native_tui(owned, bkpr, android.output, TERMINAL_RESULTS, chat=False)
             elif catalog:
                 def owner_state() -> dict:
@@ -2193,6 +2259,8 @@ def main() -> None:
     mode.add_argument("--catalog", action="store_true", help="exercise CLI-only SSH session and pane discovery")
     parser.add_argument("--serial", help=f"explicit Android fixture serial ({SERIAL})")
     parser.add_argument("--local-emulator", action="store_true", help="admit a pristine locally owned bkpr-ci AVD")
+    parser.add_argument("--android-keyboard", choices=("hardware", "software"), help="require this real AVD keyboard")
+    parser.add_argument("--android-terminal-only", action="store_true", help="run only changed Android pane scenarios")
     parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable (default: find sshd on PATH)")
     parser.add_argument("--container-fixture", action="store_true", help="use the disposable image's dedicated SSH account")
     parser.add_argument("--out", type=Path, required=True, help="new directory for acceptance.json and cleanup.json")
@@ -2217,8 +2285,8 @@ def main() -> None:
             console_port = int(serial[1])
             if adb_port in (console_port, console_port + 1):
                 parser.error("ADB and emulator console ports must be different")
-    elif args.serial is not None or args.local_emulator:
-        parser.error("--serial and --local-emulator require --android-apk")
+    elif args.serial is not None or args.local_emulator or args.android_keyboard or args.android_terminal_only:
+        parser.error("Android fixture options require --android-apk")
     if (sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid()
             or os.getgid() != os.getegid() or "SUDO_UID" in os.environ):
         parser.error("requires the current unprivileged Linux user (no root, sudo or set-ID)")
@@ -2286,7 +2354,8 @@ def main() -> None:
                 adb_env.update(HOME=str(android_home), LANG="C")
                 android = AndroidLab(unprivileged_native("adb"), unprivileged_native(aapt2),
                                      unprivileged_native("tesseract"), adb_port, adb_env, out, SIZE,
-                                     receipt.setdefault("android", {}), serial=args.serial, local=args.local_emulator)
+                                     receipt.setdefault("android", {}), serial=args.serial, local=args.local_emulator,
+                                     keyboard=args.android_keyboard, terminal_only=args.android_terminal_only)
             else:
                 client_name = "bkpr-foreground-pane" if args.watch else "bkpr-foreground-transport"
                 client = freeze(args.client, bin_dir / client_name)

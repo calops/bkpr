@@ -1,0 +1,96 @@
+import { ActionSurface, GlassSurface } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export component Composer inherits GlassSurface {
+    in property <string> placeholder;
+    in property <string> editor-label: root.placeholder;
+    in property <string> action-label;
+    in property <bool> editor-enabled;
+    in property <bool> editor-read-only;
+    in property <bool> can-submit;
+    in property <bool> literal-input;
+    in property <bool> commit-by-blurring;
+    in-out property <string> text <=> entry.text;
+    out property <bool> editor-has-focus: entry.has-focus;
+    out property <bool> composing: entry.preedit-text != "";
+    private property <bool> edit-rejected;
+    callback edit(string) -> string;
+    edit(text) => { return text; }
+    callback relinquish-focus();
+    callback submit();
+
+    function submit-if-ready() {
+        if (!root.can-submit) { return; }
+        root.edit-rejected = false;
+        // Android commits the native composing span synchronously on focus-out.
+        if (root.commit-by-blurring && root.editor-has-focus) { root.relinquish-focus(); }
+        if (!root.edit-rejected && root.can-submit) { root.submit(); }
+    }
+
+    height: 56px;
+    focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
+    HorizontalLayout {
+        padding-left: 20px; padding-right: 6px; spacing: 6px;
+        Rectangle {
+            horizontal-stretch: 1; min-width: 0px;
+            if root.text == "" && !root.composing: Text {
+                width: parent.width;
+                text: root.placeholder;
+                color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
+            }
+            entry := TextInput {
+                width: parent.width; height: parent.height;
+                enabled: root.editor-enabled && root.visible;
+                read-only: root.editor-read-only;
+                single-line: true; color: Theme.ink;
+                font-size: 15px; vertical-alignment: center;
+                accessible-label: root.editor-label;
+                input-method-hints: {
+                    capitalization: root.literal-input ? CapitalizationMode.none : CapitalizationMode.sentences,
+                    auto-correct: !root.literal-input,
+                    auto-complete: !root.literal-input,
+                };
+                key-pressed(event) => {
+                    if (root.literal-input) {
+                        let enter = event.text == Key.Return || event.text == "\u{d}";
+                        if (event.modifiers.control || event.modifiers.meta
+                            || (event.modifiers.shift && event.text == Key.Insert)
+                            || (event.repeat && enter)) { return accept; }
+                        if (enter) { root.submit-if-ready(); return accept; }
+                    }
+                    return reject;
+                }
+                edited => {
+                    let retained = root.edit(self.text);
+                    if (self.text != retained) {
+                        root.edit-rejected = true;
+                        self.text = retained;
+                    }
+                }
+                accepted => { root.submit-if-ready(); }
+            }
+        }
+        send := ActionSurface {
+            width: 44px; label: root.action-label;
+            enabled: root.can-submit;
+            // Keep the touch target larger than the painted disc.
+            background: transparent; border-width: 0px;
+            activated => { root.submit-if-ready(); }
+            Rectangle {
+                width: 38px; height: 38px; border-radius: 19px;
+                property <color> face: !send.enabled ? Theme.ink.with-alpha(0.08) : Theme.ink;
+                property <color> glyph: send.enabled ? Theme.canvas : Theme.muted;
+                property <color> rim: send.action-has-focus ? Theme.accent : transparent;
+                animate face, glyph, rim { duration: Theme.feedback; easing: Theme.curve; }
+                background: send.interaction-color(self.face, Theme.ink.mix(Theme.canvas, 0.82), Theme.ink.mix(Theme.canvas, 0.68));
+                border-width: 1px; border-color: self.rim;
+                Path {
+                    width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+                    commands: "M12 20 V4 M5 11 L12 4 L19 11";
+                    stroke: parent.glyph;
+                    stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
+                }
+            }
+        }
+    }
+}

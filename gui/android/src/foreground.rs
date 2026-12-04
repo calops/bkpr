@@ -5,7 +5,10 @@ use bkpr_mobile_preview::ForegroundPane;
 use slint::ComponentHandle as _;
 use slint::android::{
     AndroidApp,
-    android_activity::{MainEvent, PollEvent},
+    android_activity::{
+        ConfigurationRef, MainEvent, PollEvent,
+        ndk::configuration::{Keyboard, KeysHidden},
+    },
 };
 use std::{
     cell::{Cell, RefCell},
@@ -71,6 +74,10 @@ fn update_key(
         }
         Ok(None)
     }
+}
+
+fn hardware_keyboard(config: &ConfigurationRef) -> bool {
+    matches!(config.keyboard(), Keyboard::Qwerty) && matches!(config.keys_hidden(), KeysHidden::No)
 }
 
 struct Host {
@@ -200,14 +207,21 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
         .ok_or("Android app files unavailable")?;
     let keys = DeviceKeys::new(&app).map_err(|error| error.to_string())?;
     let listener = Rc::new(RefCell::new(Weak::<Host>::new()));
+    let configuration = app.config();
+    let initial_keyboard = hardware_keyboard(&configuration);
     let events = listener.clone();
     slint::android::init_with_event_listener(app, move |event| {
         if let Some(host) = events.borrow().upgrade() {
+            if matches!(event, PollEvent::Main(MainEvent::ConfigChanged { .. })) {
+                host.view
+                    .set_hardware_keyboard(hardware_keyboard(&configuration));
+            }
             host.event(event);
         }
     })
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
+    view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
     let profile = SavedHost::bind(&view, files.join("host-profile.json"));
     view.set_manual_connection(true);

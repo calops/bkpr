@@ -316,7 +316,7 @@ The [motion check](gui/preview/verify/replay.mjs) compares the rendered grid at
 three widths against independently captured full frames. The [Android host](gui/android/)
 packages this same offline UI. The separate [foreground lab](gui/android/README.md#foreground-ssh-lab)
 uses pinned SSH. Open a workspace chat to follow its live history or send a text post to a writable channel. Scroll up to read older posts without losing your place, or tap the down arrow above the composer to follow the tail again. Direct agent threads are read-only. Opening a chat does not mark messages read; watching a terminal does not send input or change its size.
-For a live pane, **Enable input** lets you type without taking the size lease. Opening or resuming a pane starts in watch mode. The app does not replay input after an interrupted connection.
+Open a live pane and type directly with a physical keyboard. Without one, edit a line in the composer below the grid, then send it with Enter or the arrow. Back returns to the workspace without disconnecting the host or clearing selected sessions. The app neither takes the size lease nor retries keys after an interrupted connection.
 The [Linux host](gui/foreground/) exercises that same chooser and renderer on a workstation.
 See the [delivery plan](gui/implementation-plan.md) for Android lifecycle, chat and notification acceptance.
 

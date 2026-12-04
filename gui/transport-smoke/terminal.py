@@ -9,10 +9,10 @@ import threading
 
 
 @contextmanager
-def withhold_enter(source, output, helper):
-    """Relay the real Yamux session while withholding one armed Enter response."""
+def withhold_input_reply(source, output, helper, body):
+    """Relay the real Yamux session while withholding one armed input response."""
     armed, stopped = threading.Event(), threading.Event()
-    evidence = {}
+    evidence = {"enter_requests": 0}
 
     def pump():
         buffers = {source: bytearray(), helper: bytearray()}
@@ -45,9 +45,11 @@ def withhold_enter(source, output, helper):
                                 if request.startswith(b"BKPR") and request[8] == 1:
                                     if len(request) >= 24 + size:
                                         if b"Enter\x00" in request[24:]:
+                                            evidence["enter_requests"] += 1
+                                        if body in request[24:]:
                                             if target is not None:
-                                                raise RuntimeError("The app automatically sent another Enter request")
-                                            target = evidence["enter_stream"] = stream
+                                                raise RuntimeError("The app automatically replayed the armed request")
+                                            target = evidence["input_stream"] = stream
                                         del requests[stream]
                                 else:
                                     del requests[stream]
@@ -57,7 +59,7 @@ def withhold_enter(source, output, helper):
                             held_reply.extend(frame[12:])
                             if len(held_reply) >= 24 and not evidence.get("withheld_reply_bytes"):
                                 if held_reply[:4] != b"BKPR" or held_reply[8] != 2:
-                                    raise RuntimeError("The withheld Enter reply was not a native response")
+                                    raise RuntimeError("The withheld input reply was not a native response")
                                 size = int.from_bytes(held_reply[12:16], "little")
                                 if len(held_reply) >= 24 + size:
                                     evidence["withheld_reply_bytes"] = 24 + size

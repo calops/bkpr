@@ -2,10 +2,11 @@ import { Theme } from "components/theme.slint";
 import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
+import { Composer } from "components/composer.slint";
 import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
 export { ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
-import { TerminalFont } from "components/terminal-font.slint";
+import { TerminalKeys } from "components/terminal-keys.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
@@ -613,28 +614,29 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> pane-session;
     in property <string> pane-workspace;
     in property <string> pane-name;
-    in property <bool> terminal-input-available;
+    in property <bool> hardware-keyboard: true;
     in property <bool> terminal-input-enabled;
     in property <string> terminal-input-status;
-    callback set-terminal-input(bool);
     callback terminal-text(string);
-    callback terminal-enter();
+    callback terminal-submit(string) -> bool;
+    callback terminal-key(string, int, bool);
     private property <bool> pane-visible: root.watching || !root.manual-connection;
-    private property <bool> typing: root.manual-connection && root.watching && root.terminal-input-enabled
-        && root.can-connect && !root.reading-chat && !root.profile-open;
-    private property <bool> inline-terminal-entry: root.typing && root.usable-width >= 460px && root.usable-height < 320px;
-    private property <bool> terminal-keyboard-visible: root.typing && root.virtual-keyboard-size.height > 0px;
+    private property <bool> pane-active: root.manual-connection && root.watching && root.can-connect
+        && !root.reading-chat && !root.profile-open;
+    private property <bool> hardware-input: root.pane-active && root.hardware-keyboard
+        && !root.pane-paused && Recording.columns > 0;
+    private property <bool> software-composer: root.pane-active && !root.hardware-keyboard && !root.pane-paused;
+    private property <bool> terminal-keyboard-visible: root.software-composer && root.virtual-keyboard-size.height > 0px;
     changed terminal-keyboard-visible => {
-        // Android may consume Back itself. Clear local focus when it hides the IME,
-        // so tapping the editor again can give it a fresh text-input focus event.
-        if (!root.terminal-keyboard-visible && terminal-entry.has-focus) { root.focus-navigation(); }
+        // Android can dismiss the IME without passing Back to Slint.
+        if (!root.terminal-keyboard-visible && root.pane-active) { root.focus-pane-or-navigation(); }
     }
-    changed typing => {
-        if (root.typing) { terminal-entry.focus(); }
-        else if (terminal-entry.has-focus) { root.focus-navigation(); }
+    changed hardware-input => {
+        if (root.hardware-input || pane-keys.has-focus) { root.focus-pane-or-navigation(); }
     }
-    function enter-terminal() {
-        if (root.typing && terminal-entry.preedit-text == "") { root.terminal-enter(); }
+    function focus-pane-or-navigation() {
+        if (root.hardware-input) { pane-keys.focus(); }
+        else { root.focus-navigation(); }
     }
     in property <bool> key-busy;
     in property <bool> key-error;
@@ -653,8 +655,8 @@ export component ForegroundPane inherits PhoneWindow {
         if (root.reading-chat) { connected-chat.go-back(); }
         else { root.navigate-back(); }
     }
-    changed route => { if (!root.profile-open) { root.focus-navigation(); } }
-    changed profile-open => { if (!root.profile-open) { root.focus-navigation(); } }
+    changed route => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
+    changed profile-open => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
     if root.manual-connection: ForegroundCatalog {
         width: root.usable-width; height: root.usable-height;
         visible: !root.watching;
@@ -680,104 +682,67 @@ export component ForegroundPane inherits PhoneWindow {
         manage-key(forget) => { root.manage-key(forget); }
         back => { root.navigate-back(); }
     }
-    Rectangle {
+    VerticalLayout {
         visible: root.pane-visible;
         width: root.usable-width; height: root.usable-height;
-        Rectangle {
-            clip: true;
-            y: pane-header.height; width: parent.width; height: max(0px, parent.height - self.y);
-            if Recording.columns > 0: TerminalScene {}
-            if Recording.columns == 0: VerticalLayout {
-                x: 16px; width: max(0px, parent.width - 32px);
-                y: max(0px, (parent.height - self.height) / 2);
-                height: self.preferred-height;
-                spacing: 12px;
-                Text {
-                    text: root.message; color: Theme.ink; wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-                if root.pane-paused: HorizontalLayout {
-                    alignment: center;
-                    PillButton {
-                        caption: "Resume watching"; label: self.caption;
-                        enabled: root.can-connect;
-                        activated => { root.resume-pane(); }
+        TerminalHeader {
+            visible: root.manual-connection;
+            height: self.visible ? 60px : 0px;
+            session-name: root.pane-session; workspace-name: root.pane-workspace; pane-name: root.pane-name;
+            can-go-back: root.can-connect;
+            back => { root.navigate-back(); }
+        }
+        pane-keys := TerminalKeys {
+            vertical-stretch: 1;
+            enabled: root.hardware-input;
+            text-input(text) => { root.terminal-text(text); }
+            named-key(name, modifiers, repeat) => { root.terminal-key(name, modifiers, repeat); }
+            Rectangle {
+                clip: true;
+                if Recording.columns > 0: TerminalScene {}
+                if Recording.columns == 0: VerticalLayout {
+                    x: 16px; width: max(0px, parent.width - 32px);
+                    y: max(0px, (parent.height - self.height) / 2);
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    Text {
+                        text: root.message; color: Theme.ink; wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    if root.pane-paused: HorizontalLayout {
+                        alignment: center;
+                        PillButton {
+                            caption: "Resume watching"; label: self.caption;
+                            enabled: root.can-connect;
+                            activated => { root.resume-pane(); }
+                        }
                     }
                 }
             }
         }
-        pane-header := TerminalHeader {
-            x: 0px; y: 0px; width: parent.width;
-            visible: root.manual-connection;
-            height: !self.visible ? 0px : (root.typing && !root.inline-terminal-entry ? 152px : 108px)
-                + (root.typing ? 14px : 0px);
-            session-name: root.pane-session; workspace-name: root.pane-workspace; pane-name: root.pane-name;
-            can-go-back: root.can-connect;
-            back => { root.navigate-back(); }
-            HorizontalLayout {
-                x: root.inline-terminal-entry ? parent.width * 0.55 : 14px; y: 60px;
-                width: max(0px, parent.width - self.x - 14px); height: 44px; spacing: 6px;
-                Text {
-                    text: root.terminal-input-status != "" ? root.terminal-input-status
-                        : root.terminal-input-enabled ? "Input enabled" : "Read-only";
-                    color: Theme.secondary; font-size: 13px;
-                    min-width: 0px; horizontal-stretch: 1;
-                    wrap: word-wrap; overflow: elide; vertical-alignment: center;
-                    accessible-live-region: polite;
-                }
-                if root.terminal-input-available || root.terminal-input-enabled: PillButton {
-                    caption: root.terminal-input-enabled ? "Disable input" : "Enable input";
-                    label: self.caption; primary: true;
-                    enabled: root.can-connect && !root.profile-open;
-                    activated => { root.set-terminal-input(!root.terminal-input-enabled); }
-                }
-                GlassIconButton {
-                    icon-only: true; height: 44px;
-                    label: "Disconnect"; icon: @image-url("icons/server.svg"); enabled: root.can-connect;
-                    activated => { root.toggle-connection(); }
-                }
+        if root.pane-active && root.terminal-input-status != "": HorizontalLayout {
+            height: 40px;
+            padding-left: 12px; padding-right: 12px;
+            Text {
+                text: root.terminal-input-status;
+                color: Theme.secondary; font-size: 13px;
+                min-width: 0px; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                accessible-live-region: polite;
             }
-            GlassSurface {
-                x: 14px; y: root.inline-terminal-entry ? 60px : 104px;
-                width: max(0px, (root.inline-terminal-entry ? parent.width * 0.55 - 8px : parent.width - 14px) - self.x);
-                height: 44px;
-                visible: root.typing;
-                HorizontalLayout {
-                    padding-left: 12px; padding-right: 4px; spacing: 6px;
-                    Rectangle {
-                        min-width: 0px; horizontal-stretch: 1;
-                        if terminal-entry.text == "" && terminal-entry.preedit-text == "": Text {
-                            text: "Type into pane"; color: Theme.muted;
-                            vertical-alignment: center; overflow: elide;
-                        }
-                        terminal-entry := TextInput {
-                            width: parent.width; height: parent.height;
-                            enabled: root.typing;
-                            single-line: true; color: Theme.ink; font-family: TerminalFont.family;
-                            input-method-hints: { capitalization: none, auto-correct: false, auto-complete: false };
-                            vertical-alignment: center;
-                            accessible-label: "Type into pane";
-                            key-pressed(event) => {
-                                // Do not pass editing shortcuts such as paste, undo, or redo to the stream.
-                                if (event.modifiers.control || event.modifiers.meta
-                                    || (event.modifiers.shift && event.text == Key.Insert)) { return accept; }
-                                if (event.repeat && event.text == Key.Return) { return accept; }
-                                return reject;
-                            }
-                            edited => {
-                                // Android can commit preedit on focus-out. That is not a terminal keystroke.
-                                let committed = self.text;
-                                self.text = "";
-                                if (root.typing && self.has-focus && committed != "") { root.terminal-text(committed); }
-                            }
-                            accepted => { root.enter-terminal(); }
-                        }
-                    }
-                    PillButton {
-                        caption: "Enter"; label: self.caption;
-                        enabled: root.typing && terminal-entry.preedit-text == "";
-                        activated => { root.enter-terminal(); }
-                    }
+        }
+        if root.software-composer: VerticalLayout {
+            height: self.preferred-height;
+            padding: 12px;
+            Composer {
+                placeholder: "Type into pane";
+                action-label: "Enter";
+                literal-input: true;
+                commit-by-blurring: root.native-focus-commits-preedit;
+                editor-enabled: root.terminal-input-enabled;
+                can-submit: root.terminal-input-enabled && (!self.composing || root.native-focus-commits-preedit);
+                relinquish-focus => { root.focus-navigation(); }
+                submit => {
+                    if (root.software-composer && root.terminal-submit(self.text)) { self.text = ""; }
                 }
             }
         }

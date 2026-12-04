@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 const MAX_PENDING_WRITES: usize = 32;
 const UNKNOWN: &str = "Input delivery is unknown. Nothing was retried.";
+const ENTER_UNKNOWN: &str = "Text was queued, but Enter delivery is unknown. Nothing was retried.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -27,14 +28,13 @@ enum Kind {
     Enable,
     Disable,
     Write,
+    Submit,
 }
 
 type Receipt = (Kind, oneshot::Receiver<PaneInputOutcome>);
 
 pub(super) struct Input {
     state: Rc<State>,
-    transport: PaneInputSender,
-    receipts: RefCell<Option<mpsc::UnboundedSender<Receipt>>>,
     drained: RefCell<Option<slint::JoinHandle<()>>>,
 }
 
@@ -44,10 +44,14 @@ struct State {
     current: u64,
     foreground: Cell<bool>,
     running: Cell<bool>,
+    blocked: Cell<bool>,
     retired: Cell<bool>,
     mode: Cell<Mode>,
     pending: Cell<usize>,
+    submitting: Cell<bool>,
     notice: Cell<&'static str>,
+    transport: PaneInputSender,
+    receipts: RefCell<Option<mpsc::UnboundedSender<Receipt>>>,
 }
 
 impl Input {
@@ -56,12 +60,18 @@ impl Input {
         generation: Rc<Cell<u64>>,
         foreground: bool,
     ) -> Result<(Self, PaneInputReceiver)> {
-        let state = Rc::new(State::new(view.as_weak(), generation, foreground));
-        state.publish();
         let (transport, commands) = pane_input_channel();
         // The event thread admits at most MAX_PENDING_WRITES writes plus one
         // enable and one disable at any time. Disable always has room to fence.
         let (receipts, mut replies) = mpsc::unbounded_channel::<Receipt>();
+        let state = Rc::new(State::new(
+            view.as_weak(),
+            generation,
+            foreground,
+            transport,
+            receipts,
+        ));
+        state.publish();
         let receipt_state = state.clone();
         let drained = slint::spawn_local(async move {
             while let Some((kind, receipt)) = replies.recv().await {
@@ -71,8 +81,6 @@ impl Input {
         Ok((
             Self {
                 state,
-                transport,
-                receipts: RefCell::new(Some(receipts)),
                 drained: RefCell::new(Some(drained)),
             },
             commands,
@@ -80,73 +88,114 @@ impl Input {
     }
 
     pub(super) fn running(&self) -> watch::Receiver<bool> {
-        self.transport.running()
+        self.state.transport.running()
     }
 
     pub(super) fn set_running(&self, running: bool) {
         if self.state.running.replace(running) != running {
             if !running {
-                self.state.mode.set(Mode::Off);
+                self.state.disable();
             }
-            self.state.publish();
+            self.state.reconcile();
         }
     }
 
     pub(super) fn set_foreground(&self, foreground: bool) {
         if self.state.foreground.replace(foreground) != foreground {
             if !foreground {
-                self.disable();
+                self.state.disable();
             }
-            self.state.publish();
+            self.state.reconcile();
         }
     }
 
-    pub(super) fn toggle(&self, enable: bool) {
-        if enable {
-            if !self.state.can_enable() {
-                return;
-            }
-            self.state.notice.set("");
-            match self.submit(Kind::Enable, PaneInput::Enable) {
-                Ok(()) => self.state.mode.set(Mode::Enabling),
-                Err(error) => self.submit_failed(error),
-            }
-            self.state.publish();
+    pub(super) fn write(&self, command: PaneInput) -> bool {
+        self.state.write(command)
+    }
+
+    pub(super) fn retirement_notice(&self) -> &'static str {
+        let notice = self.state.notice.get();
+        if self.state.pending.get() != 0 && !matches!(notice, UNKNOWN | ENTER_UNKNOWN) {
+            "Some queued input was not confirmed. Nothing was retried."
         } else {
-            self.disable();
+            notice
         }
     }
 
-    pub(super) fn write(&self, command: PaneInput) {
-        if self.state.mode.get() != Mode::On || !self.state.can_write() {
+    pub(super) fn retire(&self) {
+        if self.state.retired.replace(true) {
             return;
         }
-        if self.state.pending.get() == MAX_PENDING_WRITES {
-            self.submit_failed(PaneInputSubmitError::Full);
-            self.disable();
-            return;
+        self.state.disable();
+        self.state.receipts.borrow_mut().take();
+        self.state.publish();
+    }
+
+    pub(super) fn drained(&self) -> Option<slint::JoinHandle<()>> {
+        self.drained.borrow_mut().take()
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl State {
+    fn write(&self, command: PaneInput) -> bool {
+        if self.mode.get() != Mode::On || !self.can_write() {
+            if self.notice.get().is_empty() {
+                self.set_notice("Input is not ready. This input was not sent.");
+                self.publish();
+            }
+            return false;
         }
-        match self.submit(Kind::Write, command) {
-            Ok(()) => self.state.pending.set(self.state.pending.get() + 1),
+        let kind = if matches!(command, PaneInput::Submit(_)) {
+            if self.submitting.get() {
+                self.set_notice("A terminal submission is still pending.");
+                self.publish();
+                return false;
+            }
+            Kind::Submit
+        } else {
+            Kind::Write
+        };
+        let result = if self.pending.get() == MAX_PENDING_WRITES {
+            Err(PaneInputSubmitError::Full)
+        } else {
+            self.submit(kind, command)
+        };
+        match result {
+            Ok(()) => {
+                self.pending.set(self.pending.get() + 1);
+                if matches!(kind, Kind::Submit) {
+                    self.submitting.set(true);
+                }
+                true
+            }
             Err(error) => {
                 self.submit_failed(error);
-                self.disable();
+                if error == PaneInputSubmitError::Closed {
+                    self.blocked.set(true);
+                }
+                self.publish();
+                false
             }
         }
     }
 
     fn disable(&self) {
-        if !matches!(self.state.mode.get(), Mode::On | Mode::Enabling) {
+        if !matches!(self.mode.get(), Mode::On | Mode::Enabling) {
             return;
         }
         match self.submit(Kind::Disable, PaneInput::Disable) {
-            Ok(()) => self.state.mode.set(Mode::Disabling),
-            Err(error) => {
-                self.state.mode.set(Mode::Off);
-                self.submit_failed(error);
+            Ok(()) => self.mode.set(Mode::Disabling),
+            Err(_) => {
+                self.mode.set(Mode::Off);
+                self.blocked.set(true);
             }
         }
-        self.state.publish();
     }
 
     fn submit(&self, kind: Kind, command: PaneInput) -> Result<(), PaneInputSubmitError> {
@@ -163,33 +212,35 @@ impl Input {
 
     fn submit_failed(&self, error: PaneInputSubmitError) {
         let notice = match error {
-            PaneInputSubmitError::Full => "Input queue is full. This key was not sent.",
-            PaneInputSubmitError::Closed => {
-                self.state.running.set(false);
-                "Input connection closed."
-            }
-            PaneInputSubmitError::NotReady => "This pane no longer accepts input.",
+            PaneInputSubmitError::Full => "Input queue is full. This input was not sent.",
+            PaneInputSubmitError::Closed => "Input connection closed. This input was not sent.",
+            PaneInputSubmitError::NotReady => "Input is not ready. This input was not sent.",
             PaneInputSubmitError::InvalidText => "This text could not be sent to the pane.",
         };
-        self.state.set_notice(notice);
+        self.set_notice(notice);
     }
 
-    pub(super) fn retire(&self) {
-        if self.state.retired.replace(true) {
-            return;
+    fn reconcile(&self) {
+        if self.can_enable() {
+            match self.submit(Kind::Enable, PaneInput::Enable) {
+                Ok(()) => self.mode.set(Mode::Enabling),
+                Err(PaneInputSubmitError::NotReady) => (),
+                Err(error) => {
+                    self.blocked.set(true);
+                    self.submit_failed(error);
+                }
+            }
         }
-        self.disable();
-        self.receipts.borrow_mut().take();
-        self.state.publish();
+        self.publish();
     }
 
-    pub(super) fn drained(&self) -> Option<slint::JoinHandle<()>> {
-        self.drained.borrow_mut().take()
-    }
-}
-
-impl State {
-    fn new(view: Weak<ForegroundPane>, generation: Rc<Cell<u64>>, foreground: bool) -> Self {
+    fn new(
+        view: Weak<ForegroundPane>,
+        generation: Rc<Cell<u64>>,
+        foreground: bool,
+        transport: PaneInputSender,
+        receipts: mpsc::UnboundedSender<Receipt>,
+    ) -> Self {
         let current = generation.get().wrapping_add(1);
         generation.set(current);
         Self {
@@ -198,15 +249,23 @@ impl State {
             current,
             foreground: Cell::new(foreground),
             running: Cell::new(false),
+            blocked: Cell::new(false),
             retired: Cell::new(false),
             mode: Cell::new(Mode::Off),
             pending: Cell::new(0),
+            submitting: Cell::new(false),
             notice: Cell::new(""),
+            transport,
+            receipts: RefCell::new(Some(receipts)),
         }
     }
 
     fn can_write(&self) -> bool {
-        !self.retired.get() && self.running.get() && self.foreground.get()
+        self.generation.get() == self.current
+            && !self.retired.get()
+            && !self.blocked.get()
+            && self.running.get()
+            && self.foreground.get()
     }
 
     fn can_enable(&self) -> bool {
@@ -221,7 +280,6 @@ impl State {
             return;
         };
         let enabled = self.can_write() && self.mode.get() == Mode::On;
-        view.set_terminal_input_available(enabled || self.can_enable());
         view.set_terminal_input_enabled(enabled);
         let status = match (self.notice.get(), self.mode.get(), self.retired.get()) {
             ("", Mode::Enabling, false) => "Enabling input…",
@@ -232,15 +290,17 @@ impl State {
     }
 
     fn set_notice(&self, notice: &'static str) {
-        if self.notice.get() != UNKNOWN {
+        if !matches!(self.notice.get(), UNKNOWN | ENTER_UNKNOWN) {
             self.notice.set(notice);
         }
     }
 
     fn completed(&self, kind: Kind, outcome: PaneInputOutcome) {
-        use PaneInputOutcome::{Accepted, Canceled, Enabled, Rejected, Unknown};
-        if matches!(outcome, Unknown) {
-            self.running.set(false);
+        use PaneInputOutcome::{
+            Accepted, Canceled, Enabled, EnterUnknown, NoBytes, Rejected, TextOnly, Unknown,
+        };
+        if matches!(outcome, Unknown | EnterUnknown) {
+            self.blocked.set(true);
         }
         match kind {
             Kind::Enable => {
@@ -252,38 +312,62 @@ impl State {
                     });
                 }
                 match outcome {
-                    Rejected => self.set_notice("The pane did not grant input."),
+                    Rejected => {
+                        self.blocked.set(true);
+                        self.set_notice("The pane did not grant input.");
+                    }
                     Unknown => self.set_notice("Could not confirm the input grant."),
+                    Canceled if self.mode.get() != Mode::Disabling && self.can_write() => {
+                        self.blocked.set(true);
+                        self.set_notice("The pane did not grant input.");
+                    }
                     _ => (),
                 }
             }
             Kind::Disable => {
                 self.mode.set(Mode::Off);
                 if matches!(outcome, Unknown | Rejected) {
+                    self.blocked.set(true);
                     self.set_notice("Could not confirm that input was disabled.");
                 }
             }
-            Kind::Write => {
+            Kind::Write | Kind::Submit => {
+                if matches!(kind, Kind::Submit) {
+                    self.submitting.set(false);
+                }
                 self.pending.set(self.pending.get() - 1);
-                if matches!(outcome, Accepted) {
+                if outcome == Accepted {
+                    if matches!(kind, Kind::Submit)
+                        && self.notice.get() == "A terminal submission is still pending."
+                    {
+                        self.notice.set("");
+                        self.publish();
+                    }
                     return;
                 }
-                if self.mode.get() == Mode::On {
-                    self.mode.set(Mode::Off);
+                if matches!(
+                    outcome,
+                    Rejected | Unknown | EnterUnknown | TextOnly { grant_lost: true }
+                ) {
+                    self.blocked.set(true);
+                    if self.mode.get() == Mode::On {
+                        self.mode.set(Mode::Off);
+                    }
                 }
                 match outcome {
                     Rejected => self.set_notice("Input was rejected. Unsent keys were discarded."),
                     Unknown => self.notice.set(UNKNOWN),
-                    Canceled
-                        if self.notice.get().is_empty() && self.mode.get() != Mode::Disabling =>
-                    {
-                        self.set_notice("Unsent keys were discarded.");
+                    EnterUnknown => self.notice.set(ENTER_UNKNOWN),
+                    TextOnly { .. } => self.set_notice("Text was queued; Enter was not sent."),
+                    NoBytes => self.set_notice("This key produced no terminal input."),
+                    Canceled if self.notice.get().is_empty() => {
+                        self.set_notice("Unsent input was discarded.");
                     }
                     _ => (),
                 }
             }
         }
-        self.publish();
+        self.reconcile();
     }
 }
 
@@ -291,13 +375,22 @@ impl State {
 mod tests {
     use super::*;
 
-    fn hidden() -> State {
-        State::new(Weak::default(), Rc::new(Cell::new(0)), false)
+    fn hidden() -> (State, PaneInputReceiver, mpsc::UnboundedReceiver<Receipt>) {
+        let (transport, incoming) = pane_input_channel();
+        let (receipts, replies) = mpsc::unbounded_channel();
+        let state = State::new(
+            Weak::default(),
+            Rc::new(Cell::new(0)),
+            false,
+            transport,
+            receipts,
+        );
+        (state, incoming, replies)
     }
 
     #[test]
     fn late_grant_cannot_restore_input_after_focus_revocation() {
-        let state = hidden();
+        let (state, _incoming, _replies) = hidden();
         state.running.set(true);
         assert!(!state.can_enable());
         state.foreground.set(true);
@@ -317,8 +410,58 @@ mod tests {
     }
 
     #[test]
+    fn input_before_grant_is_reported_without_entering_the_queue() {
+        let (state, _incoming, mut replies) = hidden();
+        state.foreground.set(true);
+        state.running.set(true);
+        state.mode.set(Mode::Enabling);
+
+        assert!(!state.write(PaneInput::Submit("early".into())));
+
+        assert_eq!(state.pending.get(), 0);
+        assert!(replies.try_recv().is_err());
+        assert_eq!(
+            state.notice.get(),
+            "Input is not ready. This input was not sent."
+        );
+    }
+
+    #[test]
+    fn a_key_that_produced_no_bytes_does_not_remove_the_current_grant() {
+        let (state, _incoming, _replies) = hidden();
+        state.foreground.set(true);
+        state.running.set(true);
+        state.mode.set(Mode::On);
+        state.pending.set(1);
+
+        state.completed(Kind::Write, PaneInputOutcome::NoBytes);
+
+        assert_eq!(state.pending.get(), 0);
+        assert_eq!(state.mode.get(), Mode::On);
+        assert!(state.can_write());
+        assert_eq!(state.notice.get(), "This key produced no terminal input.");
+    }
+
+    #[test]
+    fn accepted_text_with_unconfirmed_enter_retires_input_and_preserves_notice() {
+        let (state, _incoming, _replies) = hidden();
+        state.foreground.set(true);
+        state.running.set(true);
+        state.mode.set(Mode::On);
+        state.pending.set(2);
+        state.submitting.set(true);
+
+        state.completed(Kind::Submit, PaneInputOutcome::EnterUnknown);
+        state.completed(Kind::Write, PaneInputOutcome::Canceled);
+
+        assert!(!state.submitting.get());
+        assert!(!state.can_enable());
+        assert_eq!(state.notice.get(), ENTER_UNKNOWN);
+    }
+
+    #[test]
     fn unknown_write_retires_input_even_after_old_receipts_are_drained() {
-        let state = hidden();
+        let (state, _incoming, _replies) = hidden();
         state.foreground.set(true);
         state.running.set(true);
         state.mode.set(Mode::On);
