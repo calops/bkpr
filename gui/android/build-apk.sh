@@ -70,7 +70,13 @@ root.insert(1, ET.Element("uses-permission", {f"{{{ns}}}name": "android.permissi
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
 fi
-"$build_tools/aapt2" compile --dir res -o "$stage/resources.zip"
+cp -R res "$stage/res"
+mkdir -p "$stage/res/drawable-nodpi"
+# Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
+rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
+    --left=92 --top=92 --output="$stage/res/drawable-nodpi/launcher_bee.png" \
+    ../../crates/bkpr-client/assets/bee.svg
+"$build_tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
 "$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" \
     -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
 library="lib/$abi/libbkpr_mobile_android.so"

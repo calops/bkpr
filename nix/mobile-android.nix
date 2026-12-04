@@ -39,6 +39,7 @@ pkgs.mkShell (
       pkgs.cargo-ndk
       pkgs.android-tools
       pkgs.jdk17
+      pkgs.librsvg
       pkgs.zip
       pkgs.unzip
       pkgs.curl

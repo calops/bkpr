@@ -11,6 +11,7 @@
         android:enableOnBackInvokedCallback="@bool/slint_back_callback"
         android:extractNativeLibs="false"
         android:hasCode="false"
+        android:icon="@mipmap/launcher"
         android:label="Bkpr Mobile Preview"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
