@@ -2,7 +2,7 @@
 
 Discovery, inspection and watching share one exec/authentication implementation using `russh`. All require an out-of-band Ed25519 host pin. Load it once with `HostPin::read`, and reuse that trust for the entire discovery and watch flow. The Linux fixture supplies an explicit file key; Android supplies a non-exportable P-256 signer. Never use the account's SSH agent. Before invoking either identity, verify the host pin. Bind the actual public key for the lifetime of that identity; a replaced file cannot silently change the authenticated participant. Dropping the foreground future shuts down its owned socket, including during handshake; don't reconnect or replay mutations on ambiguity.
 
-`HostProfile` persists a single numeric endpoint, SSH account, remote binary path and out-of-band public host pin as one bounded record. Mutations require the expected prior snapshot and sync the private file and directory. Neither key generation nor network I/O belongs in profile validation or persistence.
+`HostProfiles` stores up to 16 numeric SSH endpoints, accounts, remote binary paths and out-of-band public host pins in one bounded app-private file. A legacy single profile is read in place and retains its identity when the first mutation publishes the versioned format. Replacement and removal compare the exact entry ID and revision, not the whole catalog; independent edits preserve unrelated entries. Atomic replacement syncs the private file and directory. Neither key generation nor network I/O belongs in profile validation or persistence.
 
 Use `rustix::fs::flock` on the stable sibling lock file across profile mutations. Rust's `File::lock` reports unsupported on Android; proceeding without the lock would break concurrent replacement.
 

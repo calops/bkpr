@@ -1,19 +1,26 @@
 use crate::{Config, HostPin, validate_remote_bkpr_bin};
 use anyhow::{Context, Result, anyhow, ensure};
 use russh::keys::PublicKey;
-use rustix::fs::{FlockOperation, flock};
-use serde::{Deserialize, Serialize};
+use rustix::{
+    fs::{FlockOperation, Mode, OFlags, flock, open},
+    io::Errno,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     borrow::Cow,
     fmt,
     fs::{self, File, OpenOptions, Permissions},
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
-const MAX_PROFILE_BYTES: usize = 16 * 1024;
+const MAX_LEGACY_BYTES: usize = 16 * 1024;
+const MAX_STORE_BYTES: usize = 256 * 1024;
+const MAX_PROFILES: usize = 16;
+const STORE_VERSION: u32 = 1;
+const LEGACY_ID: &str = "legacy";
 const MAX_ADDRESS_BYTES: usize = 128;
 const MAX_USERNAME_BYTES: usize = 255;
 const MAX_BINARY_BYTES: usize = 4096;
@@ -23,9 +30,11 @@ const MAX_PIN_BYTES: usize = 1024;
 ///
 /// Treat these fields as a single snapshot. Building or persisting a profile
 /// does not contact the host, enroll a key, or store SSH user credentials.
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
 pub struct HostProfile {
     fields: ProfileFields,
+    #[serde(skip)]
     pin: HostPin,
 }
 
@@ -51,6 +60,19 @@ impl PartialEq for HostProfile {
 }
 
 impl Eq for HostProfile {}
+
+impl<'de> Deserialize<'de> for HostProfile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut fields = ProfileFields::deserialize(deserializer)?;
+        validate_fields(fields.address, &fields.username, &fields.binary)
+            .map_err(serde::de::Error::custom)?;
+        let (pin, pin_line) = parse_pin(&fields.pin_line).map_err(serde::de::Error::custom)?;
+        if pin_line.as_ref() != fields.pin_line {
+            fields.pin_line = pin_line.into_owned();
+        }
+        Ok(Self { fields, pin })
+    }
+}
 
 impl HostProfile {
     /// Validate a numeric IP:port, SSH account, absolute remote Bkpr path and
@@ -99,70 +121,225 @@ impl HostProfile {
     }
 
     /// Snapshot the SSH settings and their matching host pin for transport use.
-    pub fn endpoint(&self) -> (Config, HostPin) {
+    pub fn endpoint(self) -> (Config, HostPin) {
         (
             Config {
                 address: self.address(),
-                username: self.fields.username.clone(),
-                remote_bkpr_bin: self.fields.binary.clone(),
+                username: self.fields.username,
+                remote_bkpr_bin: self.fields.binary,
             },
             self.pin,
         )
     }
 
-    /// Read and validate a snapshot, or return `None` if the profile is absent.
+    /// Read exactly one saved snapshot for direct (non-chooser) mode.
+    /// An absent or empty store returns `None`; multiple profiles are ambiguous.
     /// Malformed, oversized and non-regular files (including links) are errors.
-    /// This performs blocking I/O; call it off the UI thread.
+    /// This performs blocking I/O.
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("checking SSH host profile"),
-        };
-        ensure!(metadata.is_file(), "SSH host profile is not a regular file");
+        let mut profiles = HostProfiles::load(path)?.profiles;
         ensure!(
-            metadata.len() <= MAX_PROFILE_BYTES as u64,
-            "SSH host profile is too large"
+            profiles.len() <= 1,
+            "Direct pane mode requires exactly one saved SSH host; use Manage sessions to choose a remote"
         );
-        let file = match File::open(path) {
-            Ok(file) => file,
-            // Forget can remove the directory entry between metadata and open.
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("opening SSH host profile"),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_PROFILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .context("reading SSH host profile")?;
-        ensure!(
-            bytes.len() <= MAX_PROFILE_BYTES,
-            "SSH host profile is too large"
-        );
-        let mut fields: ProfileFields =
-            serde_json::from_slice(&bytes).context("decoding SSH host profile")?;
-        validate_fields(fields.address, &fields.username, &fields.binary)?;
-        let (pin, pin_line) = parse_pin(&fields.pin_line)?;
-        if pin_line.as_ref() != fields.pin_line.as_str() {
-            fields.pin_line = pin_line.into_owned();
-        }
-        Ok(Some(Self { fields, pin }))
+        Ok(profiles.pop().map(|saved| saved.profile))
+    }
+}
+
+/// A saved remote's stable ID and exact persisted revision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedProfile {
+    id: String,
+    revision: u64,
+    profile: HostProfile,
+}
+
+impl SavedProfile {
+    /// Stable identity used to route a remote's foreground visit.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    /// Durably replace one profile in an existing app-private directory.
-    ///
-    /// Pass `None` for creation or the last observed contents for replacement.
-    /// Mutations are serialized with a persistent adjacent lock; an unexpected
-    /// or malformed current profile is never replaced. Success requires both
-    /// the new file and its directory entry to be synced. If syncing fails
-    /// after publication, reload before deciding whether to save again.
-    /// This performs blocking I/O; call it off the UI thread.
-    pub fn save(&self, path: &Path, expected: Option<&Self>) -> Result<()> {
-        let (parent, lock) = ProfileLock::acquire(path)?;
-        require_current(path, expected)?;
-        let bytes = serde_json::to_vec(&self.fields).context("encoding SSH host profile")?;
+    /// The validated endpoint and pinned host key at this revision.
+    pub fn profile(&self) -> &HostProfile {
+        &self.profile
+    }
+
+    /// Convert this snapshot to its paired SSH settings and pinned host key.
+    pub fn endpoint(self) -> (Config, HostPin) {
+        self.profile.endpoint()
+    }
+}
+
+/// The bounded saved remote catalog in an app-private file.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostProfiles {
+    version: u32,
+    profiles: Vec<SavedProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Versioned(HostProfiles),
+    Legacy(HostProfile),
+}
+
+impl HostProfiles {
+    /// Read and validate all entries. A legacy single profile is projected as
+    /// one stable entry without modifying the file. Performs blocking I/O.
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = match open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Ok(Self::with_profiles(Vec::new())),
+            Err(error) => return Err(error).context("opening saved SSH hosts"),
+        };
+        let metadata = file.metadata().context("checking saved SSH hosts")?;
+        ensure!(metadata.is_file(), "Saved SSH hosts are not a regular file");
         ensure!(
-            bytes.len() <= MAX_PROFILE_BYTES,
-            "SSH host profile is too large"
+            metadata.len() <= MAX_STORE_BYTES as u64,
+            "Saved SSH host file is too large"
+        );
+        let mut bytes = Vec::new();
+        file.take(MAX_STORE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .context("reading saved SSH hosts")?;
+        ensure!(
+            bytes.len() <= MAX_STORE_BYTES,
+            "Saved SSH host file is too large"
+        );
+        match serde_json::from_slice(&bytes).context("decoding saved SSH hosts")? {
+            Stored::Legacy(profile) => {
+                ensure!(
+                    bytes.len() <= MAX_LEGACY_BYTES,
+                    "Legacy SSH host file is too large"
+                );
+                Ok(Self::with_profiles(vec![SavedProfile {
+                    id: LEGACY_ID.into(),
+                    revision: 0,
+                    profile,
+                }]))
+            }
+            Stored::Versioned(store) => {
+                ensure!(
+                    store.version == STORE_VERSION,
+                    "Unsupported SSH host file version"
+                );
+                ensure!(
+                    store.profiles.len() <= MAX_PROFILES,
+                    "Too many saved SSH hosts"
+                );
+                for (index, entry) in store.profiles.iter().enumerate() {
+                    ensure!(
+                        entry.id == LEGACY_ID
+                            || entry.id.len() == 32
+                                && entry
+                                    .id
+                                    .bytes()
+                                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                        "Invalid saved SSH host ID"
+                    );
+                    ensure!(
+                        store.profiles[..index]
+                            .iter()
+                            .all(|previous| previous.id != entry.id),
+                        "Duplicate saved SSH host ID"
+                    );
+                }
+                Ok(store)
+            }
+        }
+    }
+
+    /// Entries in saved order.
+    pub fn entries(&self) -> &[SavedProfile] {
+        &self.profiles
+    }
+
+    /// Resolve exactly one immutable entry by stable ID.
+    pub fn entry(&self, id: &str) -> Option<&SavedProfile> {
+        self.profiles.iter().find(|saved| saved.id == id)
+    }
+
+    /// Durably append a new entry without replacing any existing profile.
+    /// Returns the published catalog. Performs blocking I/O in a private directory.
+    pub fn add(path: &Path, profile: HostProfile) -> Result<Self> {
+        Self::update(path, |current| {
+            ensure!(
+                current.profiles.len() < MAX_PROFILES,
+                "Too many saved SSH hosts"
+            );
+            let mut random = [0; 16];
+            getrandom::fill(&mut random)
+                .map_err(|error| anyhow!("obtaining saved SSH host ID: {error}"))?;
+            let id = format!("{:032x}", u128::from_ne_bytes(random));
+            ensure!(
+                current.entry(&id).is_none(),
+                "Saved SSH host ID already exists"
+            );
+            current.profiles.push(SavedProfile {
+                id,
+                revision: 0,
+                profile,
+            });
+            Ok(())
+        })
+    }
+
+    /// Durably replace the exact expected entry, preserving its stable ID.
+    /// Unrelated entry changes do not conflict. Returns the published catalog.
+    /// This performs blocking I/O; after any error, reread before retrying.
+    pub fn replace(path: &Path, expected: &SavedProfile, profile: HostProfile) -> Result<Self> {
+        Self::update(path, |current| {
+            let index = current.require_current(expected)?;
+            let entry = &mut current.profiles[index];
+            entry.revision = entry
+                .revision
+                .checked_add(1)
+                .context("SSH host revision exhausted")?;
+            entry.profile = profile;
+            Ok(())
+        })
+    }
+
+    /// Durably remove only the exact expected entry, without touching credentials.
+    /// Returns the published catalog. Performs blocking I/O; reread after errors.
+    pub fn remove(path: &Path, expected: &SavedProfile) -> Result<Self> {
+        Self::update(path, |current| {
+            let index = current.require_current(expected)?;
+            current.profiles.remove(index);
+            Ok(())
+        })
+    }
+
+    fn with_profiles(profiles: Vec<SavedProfile>) -> Self {
+        Self {
+            version: STORE_VERSION,
+            profiles,
+        }
+    }
+
+    fn require_current(&self, expected: &SavedProfile) -> Result<usize> {
+        self.profiles
+            .iter()
+            .position(|saved| saved == expected)
+            .context("Saved SSH host changed on disk; review it before editing")
+    }
+
+    fn update(path: &Path, mutate: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
+        let (parent, lock) = ProfileLock::acquire(path)?;
+        let mut current = Self::load(path)?;
+        mutate(&mut current)?;
+        let bytes = serde_json::to_vec(&current).context("encoding saved SSH hosts")?;
+        ensure!(
+            bytes.len() <= MAX_STORE_BYTES,
+            "Saved SSH host file is too large"
         );
         let nonce = getrandom::u64()
             .map_err(|error| anyhow!("obtaining temporary host profile suffix: {error}"))?;
@@ -188,19 +365,8 @@ impl HostProfile {
             let _ = fs::remove_file(temporary);
             return Err(error);
         }
-        lock.sync_directory()
-    }
-
-    /// Durably remove the profile only if its validated contents match `expected`.
-    /// A missing, changed or malformed profile is an error. The adjacent lock is
-    /// retained for future writers. If directory sync fails after removal,
-    /// reload before deciding whether to try again.
-    /// This performs blocking I/O; call it off the UI thread.
-    pub fn forget(path: &Path, expected: &Self) -> Result<()> {
-        let (_, lock) = ProfileLock::acquire(path)?;
-        require_current(path, Some(expected))?;
-        fs::remove_file(path).context("removing SSH host profile")?;
-        lock.sync_directory()
+        lock.sync_directory()?;
+        Ok(current)
     }
 }
 
@@ -239,14 +405,6 @@ fn parse_pin(input: &str) -> Result<(HostPin, Cow<'_, str>)> {
     Ok((pin, line))
 }
 
-fn require_current(path: &Path, expected: Option<&HostProfile>) -> Result<()> {
-    ensure!(
-        HostProfile::load(path)?.as_ref() == expected,
-        "SSH host profile changed on disk; reload it before editing"
-    );
-    Ok(())
-}
-
 struct ProfileLock {
     file: File,
     directory: File,
@@ -264,14 +422,24 @@ impl ProfileLock {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let directory = File::open(parent).context("opening SSH host profile directory")?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(parent.join(lock_name))
-            .context("opening SSH host profile lock")?;
+        let file = File::from(
+            open(
+                parent.join(lock_name),
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .context("opening SSH host profile lock")?,
+        );
+        ensure!(
+            file.metadata()
+                .context("checking SSH host profile lock")?
+                .is_file(),
+            "SSH host profile lock is not a regular file"
+        );
         flock(&file, FlockOperation::LockExclusive).context("locking SSH host profile")?;
         Ok((parent, Self { file, directory }))
     }
@@ -338,14 +506,14 @@ mod tests {
     fn validated_endpoint_preserves_address_account_binary_and_pin_together() {
         let profile =
             HostProfile::new(ADDRESS, "operator", BINARY, &format!("{PIN} host\r\n")).unwrap();
-        let (config, pin) = profile.endpoint();
         assert_eq!(profile.address(), ADDRESS.parse::<SocketAddr>().unwrap());
         assert_eq!(profile.username(), "operator");
         assert_eq!(profile.binary(), BINARY);
         assert_eq!(profile.pin_line(), PIN);
-        assert_eq!(config.address, profile.address());
-        assert_eq!(config.username, profile.username());
-        assert_eq!(config.remote_bkpr_bin, profile.binary());
+        let (config, pin) = profile.endpoint();
+        assert_eq!(config.address, ADDRESS.parse::<SocketAddr>().unwrap());
+        assert_eq!(config.username, "operator");
+        assert_eq!(config.remote_bkpr_bin, BINARY);
         let expected = HostPin::from_key(&PublicKey::from_openssh(PIN).unwrap()).unwrap();
         assert_eq!(pin.0, expected.0);
     }
@@ -386,9 +554,9 @@ mod tests {
         let path = fixture.profile_path();
         let original = HostProfile::new(ADDRESS, "initial", BINARY, PIN).unwrap();
         assert_eq!(HostProfile::load(&path).unwrap(), None);
-        original.save(&path, None).unwrap();
-        let snapshot = HostProfile::load(&path).unwrap().unwrap();
-        assert_eq!(snapshot, original);
+        let saved = HostProfiles::add(&path, original.clone()).unwrap();
+        let snapshot = &saved.entries()[0];
+        assert_eq!(HostProfile::load(&path).unwrap().as_ref(), Some(&original));
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -400,26 +568,112 @@ mod tests {
         let (a, b) = thread::scope(|scope| {
             let a = scope.spawn(|| {
                 barrier.wait();
-                left.save(&path, Some(&snapshot))
+                HostProfiles::replace(&path, snapshot, left.clone())
             });
             let b = scope.spawn(|| {
                 barrier.wait();
-                right.save(&path, Some(&snapshot))
+                HostProfiles::replace(&path, snapshot, right.clone())
             });
             (a.join().unwrap(), b.join().unwrap())
         });
         assert_ne!(a.is_ok(), b.is_ok());
         let winner = if a.is_ok() { left } else { right };
-        assert!(original.save(&path, None).is_err());
-        assert!(HostProfile::forget(&path, &snapshot).is_err());
+        assert!(HostProfiles::remove(&path, snapshot).is_err());
         assert_eq!(HostProfile::load(&path).unwrap().as_ref(), Some(&winner));
 
-        HostProfile::forget(&path, &winner).unwrap();
+        let current = HostProfiles::load(&path).unwrap();
+        let current = current.entry(snapshot.id()).unwrap();
+        HostProfiles::remove(&path, current).unwrap();
         assert_eq!(HostProfile::load(&path).unwrap(), None);
-        assert!(HostProfile::forget(&path, &winner).is_err());
-        assert!(winner.save(&path, Some(&winner)).is_err());
-        original.save(&path, None).unwrap();
+        assert!(HostProfiles::remove(&path, current).is_err());
+        assert!(HostProfiles::replace(&path, current, winner).is_err());
+        let added = HostProfiles::add(&path, original.clone()).unwrap();
+        assert_ne!(added.entries()[0].id(), current.id());
         assert_eq!(HostProfile::load(&path).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn legacy_entry_migrates_in_place_and_independent_changes_preserve_each_other() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let legacy = HostProfile::new(ADDRESS, "legacy-user", BINARY, PIN).unwrap();
+        let legacy_bytes = serde_json::to_vec(&legacy.fields).unwrap();
+        fs::write(&path, &legacy_bytes).unwrap();
+        let initial = HostProfiles::load(&path).unwrap();
+        let first = &initial.entries()[0];
+        assert_eq!(first.profile(), &legacy);
+        assert_eq!(HostProfile::load(&path).unwrap().as_ref(), Some(&legacy));
+        assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
+
+        let other = HostProfile::new("127.0.0.1:2222", "other", BINARY, OTHER_PIN).unwrap();
+        let with_other = HostProfiles::add(&path, other.clone()).unwrap();
+        let second = &with_other.entries()[1];
+        assert_eq!(with_other.entry(first.id()), Some(first));
+        assert_ne!(first.id(), second.id());
+        assert_eq!(second.profile(), &other);
+        assert!(HostProfile::load(&path).is_err());
+
+        let first_edit = HostProfile::new(ADDRESS, "legacy-edit", BINARY, PIN).unwrap();
+        let second_edit =
+            HostProfile::new("127.0.0.1:3333", "other-edit", BINARY, OTHER_PIN).unwrap();
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                HostProfiles::replace(&path, first, first_edit.clone()).unwrap();
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                HostProfiles::replace(&path, second, second_edit.clone()).unwrap();
+            });
+            a.join().unwrap();
+            b.join().unwrap();
+        });
+        let current = HostProfiles::load(&path).unwrap();
+        let first_current = current.entry(first.id()).unwrap();
+        let second_current = current.entry(second.id()).unwrap();
+        assert_eq!(first_current.profile(), &first_edit);
+        assert_eq!(second_current.profile(), &second_edit);
+        let remaining = HostProfiles::remove(&path, first_current).unwrap();
+        assert_eq!(remaining.entries(), std::slice::from_ref(second_current));
+        assert_eq!(HostProfile::load(&path).unwrap(), Some(second_edit));
+    }
+
+    #[test]
+    fn stale_removal_cannot_delete_a_profile_changed_back_to_its_old_values() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let original = HostProfiles::add(&path, profile.clone()).unwrap();
+        let stale = &original.entries()[0];
+        let edit = HostProfile::new(ADDRESS, "edited", BINARY, OTHER_PIN).unwrap();
+        let edited = HostProfiles::replace(&path, stale, edit).unwrap();
+        let restored = HostProfiles::replace(&path, &edited.entries()[0], profile).unwrap();
+        let current = &restored.entries()[0];
+        assert_eq!(current.id(), stale.id());
+        assert_eq!(current.profile(), stale.profile());
+        assert!(HostProfiles::remove(&path, stale).is_err());
+        assert_eq!(
+            HostProfiles::load(&path).unwrap().entry(current.id()),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn a_full_catalog_rejects_an_add_without_changing_existing_entries() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        for _ in 0..MAX_PROFILES {
+            HostProfiles::add(&path, profile.clone()).unwrap();
+        }
+        let full = fs::read(&path).unwrap();
+        assert!(HostProfiles::add(&path, profile).is_err());
+        assert_eq!(fs::read(&path).unwrap(), full);
+        assert_eq!(
+            HostProfiles::load(&path).unwrap().entries().len(),
+            MAX_PROFILES
+        );
     }
 
     #[test]
@@ -427,19 +681,27 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.profile_path();
         let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let stored = HostProfiles::add(&path, profile.clone()).unwrap();
+        let saved = &stored.entries()[0];
         for bad in [
             b"not JSON".to_vec(),
             format!(
                 r#"{{"address":"{ADDRESS}","username":"operator","binary":"{BINARY}","pin_line":"not a key"}}"#
             )
             .into_bytes(),
-            vec![b' '; MAX_PROFILE_BYTES + 1],
+            br#"{"version":2,"profiles":[]}"#.to_vec(),
+            serde_json::to_vec(&serde_json::json!({
+                "version": STORE_VERSION,
+                "profiles": [saved, saved],
+            }))
+            .unwrap(),
+            vec![b' '; MAX_STORE_BYTES + 1],
         ] {
             fs::write(&path, &bad).unwrap();
             assert!(HostProfile::load(&path).is_err());
-            assert!(profile.save(&path, None).is_err());
-            assert!(profile.save(&path, Some(&profile)).is_err());
-            assert!(HostProfile::forget(&path, &profile).is_err());
+            assert!(HostProfiles::add(&path, profile.clone()).is_err());
+            assert!(HostProfiles::replace(&path, saved, profile.clone()).is_err());
+            assert!(HostProfiles::remove(&path, saved).is_err());
             assert_eq!(fs::read(&path).unwrap(), bad);
         }
     }
@@ -452,8 +714,7 @@ mod tests {
         symlink(&target, &path).unwrap();
         let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
         assert!(HostProfile::load(&path).is_err());
-        assert!(profile.save(&path, None).is_err());
-        assert!(HostProfile::forget(&path, &profile).is_err());
+        assert!(HostProfiles::add(&path, profile).is_err());
         assert_eq!(fs::read_link(path).unwrap(), target);
     }
 }

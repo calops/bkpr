@@ -6,4 +6,6 @@ The separately feature-gated `dev.bkpr.foreground` debug app requests only `INTE
 
 Opening the selected live pane requests a separate input grant only while its activity is resumed, focused and has a surface. Revocation fences queued input before focus loss or suspension. Read the Android keyboard configuration at startup and on configuration changes: an exposed alphabetic keyboard uses direct key events without opening the IME. Otherwise use the shared composer in a footer. Back is pane navigation, not a host disconnect.
 
+Device identity is shared across saved remotes; server pins and foreground visits are not. Disconnecting or deleting one remote must not revoke the device key, affect another remote's selected sessions, or close any server-side session. Actual activity backgrounding revokes all visits.
+
 Use the SDK prerequisites and install procedure in [README.md](README.md). Keep generated artifacts and debug signing keys in `target/gui-android`, separate from browser and native Cargo output. Verify the launched APK and touch navigation on an owned device; package inspection does not prove that the UI ran.

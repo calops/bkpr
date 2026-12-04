@@ -9,12 +9,13 @@ import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
-import { RemoteHost, ConnectHostPage } from "components/host-config.slint";
+import { PreviewRemote, PreviewRemotePage } from "components/host-config.slint";
+export { PreviewRemote } from "components/host-config.slint";
 import { HostCard } from "components/host-card.slint";
 import { NewWorkspacePage } from "components/new-workspace.slint";
 
-import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions } from "components/foreground-catalog.slint";
-export { CatalogOverview, CatalogRoute, CatalogSessions } from "components/foreground-catalog.slint";
+import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, SavedRemote } from "components/foreground-catalog.slint";
+export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, SavedRemote } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
 
@@ -131,9 +132,12 @@ export component AppWindow inherits PhoneWindow {
     ];
     in property <[[int]]> members;
     in property <[int]> attached;
-    in property <[RemoteHost]> hosts;
-    in property <[[int]]> host-sessions;
-    callback configure-host(string, string, string) -> string;
+    in property <[PreviewRemote]> hosts;
+    in-out property <PreviewRemote> editing-remote;
+    private property <PreviewRemote> blank-remote;
+    callback save-remote(string, string, string, string) -> string;
+    callback set-remote-connection(string, bool);
+    callback remove-remote(string) -> bool;
     in property <[bool]> attachment-flags;
     callback set-attachment(int, bool) -> bool;
     in property <[PaneState]> states;
@@ -222,7 +226,7 @@ export component AppWindow inherits PhoneWindow {
     callback edit-draft(int, int, string);
     callback create-sample(int, Harness) -> int;
     callback create-workspace(int, string) -> string;
-    callback navigated(int, int);
+    callback navigated(int, int, string);
 
     public function show-view(workspace: int, pane: int) {
         if (workspace < 0 || workspace >= root.workspaces.length) { return; }
@@ -247,10 +251,10 @@ export component AppWindow inherits PhoneWindow {
         if (entering-chat) { chat.focus-back(); }
         if (root.configuring) { host-form.focus-first(); }
         if (root.naming-workspace) { workspace-form.focus-name(); }
-        if (returning-from-host) { connect-button.focus-action(); }
+        if (returning-from-host) { add-remote-button.focus-action(); }
         else if (root.attaching) { attach-back.focus-action(); }
         if (cancelling-attach) { attach-button.focus-action(); }
-        root.navigated(workspace, pane);
+        root.navigated(workspace, pane, root.editing-remote.id);
     }
 
     function go-back() -> bool {
@@ -287,6 +291,7 @@ export component AppWindow inherits PhoneWindow {
             width: min(parent.width, 574px); visible: root.list-progress < 1;
             enabled: root.listing; clip: true; background: Theme.backdrop;
             body-height: directory.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
             directory := VerticalLayout {
                 y: 0px; width: session-list.width; height: self.preferred-height;
                 padding-left: root.gutter; padding-right: root.gutter;
@@ -471,18 +476,36 @@ export component AppWindow inherits PhoneWindow {
             width: min(parent.width, 574px); visible: root.attach-progress > 0;
             enabled: root.attaching; background: Theme.backdrop; clip: true;
             body-height: attach-content.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
             attach-content := VerticalLayout {
                 y: 0px; width: attach-page.width; height: self.preferred-height;
-                padding: root.gutter; padding-bottom: connect-button.height + 30px; spacing: 14px;
+                padding: root.gutter; padding-bottom: add-remote-button.height + 30px; spacing: 14px;
                 HorizontalLayout {
                     spacing: 10px;
                     Rectangle { width: attach-back.width; height: attach-back.height; }
                     Text { text: "Manage sessions"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
                 }
-                Text { text: "Choose which sessions appear on your home screen. Detaching leaves them running."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
-                for host[index] in root.hosts: HostCard {
-                    host: host; available: root.host-sessions[index]; sessions: root.sessions;
-                    active: root.attaching; attachment-flags: root.attachment-flags;
+                Text { text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
+                if root.hosts.length == 0: Text {
+                    text: "No saved remotes. Add a remote to get started.";
+                    color: Theme.muted; font-size: 14px; wrap: word-wrap;
+                }
+                for remote in root.hosts: HostCard {
+                    host-id: remote.id;
+                    address: remote.host.address + ":" + remote.host.port; user: remote.host.user;
+                    identity: remote.id;
+                    available: remote.sessions; sessions: root.sessions;
+                    enabled: root.attaching; attachment-flags: root.attachment-flags;
+                    editable: true; connected: remote.connected; connectable: true;
+                    empty-text: "No sample sessions on this remote.";
+                    toggle-connection(desired) => { root.set-remote-connection(remote.id, desired); }
+                    edit => {
+                        root.editing-remote = remote;
+                        root.navigate(root.selected-workspace, root.host-route);
+                    }
+                    remove => {
+                        if (root.remove-remote(remote.id)) { root.focus-navigation(); }
+                    }
                     toggle(session, attached) => { root.set-attachment(session, attached); }
                     reveal(y, h) => { attach-page.reveal(y, h); }
                 }
@@ -495,21 +518,25 @@ export component AppWindow inherits PhoneWindow {
             activated => { root.go-back(); }
         }
 
-        connect-button := GlassIconButton {
-            label: "Connect to new host"; icon: @image-url("icons/add.svg");
+        add-remote-button := GlassIconButton {
+            label: "Add remote"; icon: @image-url("icons/add.svg");
             x: attach-page.x + attach-page.width - self.width - root.gutter;
             y: parent.height - self.height - 16px;
             visible: root.attach-progress > 0 && root.host-progress < 1;
             enabled: root.attaching;
-            activated => { root.navigate(root.selected-workspace, root.host-route); }
+            activated => {
+                root.editing-remote = root.blank-remote;
+                root.navigate(root.selected-workspace, root.host-route);
+            }
         }
 
-        host-form := ConnectHostPage {
+        host-form := PreviewRemotePage {
             width: min(parent.width, 574px); height: parent.height;
             x: (parent.width - self.width) / 2 + (1 - root.host-progress) * parent.width;
             visible: root.host-progress > 0; active: root.configuring;
+            initial: root.editing-remote;
             cancel => { root.go-back(); }
-            save(address, user, port) => { return root.configure-host(address, user, port); }
+            save(address, user, port) => { return root.save-remote(root.editing-remote.id, address, user, port); }
             saved => { root.navigate(root.selected-workspace, root.attach-route); }
         }
 
@@ -551,22 +578,23 @@ export component ForegroundPane inherits PhoneWindow {
     in-out property <bool> profile-open;
     in property <HostDraft> profile-initial;
     in property <string> profile-error;
-    callback edit-profile();
+    callback edit-remote(string);
+    callback remove-remote(string);
     callback save-profile(HostDraft);
-    callback forget-profile();
+    callback cancel-profile();
     in property <CatalogRoute> route;
     in property <CatalogSessions> catalog-sessions;
     in property <CatalogOverview> catalog-overview;
-    in property <[CatalogOverview]> catalog-summaries;
+    in property <[SavedRemote]> saved-hosts;
+    in property <[ConnectedRemote]> connected-hosts;
+    in property <string> connecting-host;
     in property <string> catalog-status;
-    in property <[int]> shown-sessions;
-    in property <[bool]> attachment-flags;
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
     callback manage-sessions();
-    callback toggle-session(string, bool);
-    callback open-session(string, string);
+    callback toggle-session(string, string, bool);
+    callback open-session(string, string, string);
     callback open-pane(string, string);
     callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
@@ -644,7 +672,9 @@ export component ForegroundPane inherits PhoneWindow {
     private property <float> profile-progress: root.profile-open ? 1 : 0;
     animate profile-progress { duration: Theme.navigation; easing: Theme.curve; }
     callback manage-key(bool);
-    callback toggle-connection();
+    callback toggle-connection(string, bool);
+    pure callback connected-index([ConnectedRemote], string) -> int;
+    pure callback has-shown-sessions([ConnectedRemote]) -> bool;
     title: "Bkpr · Foreground pane";
     preferred-width: 430px;
     preferred-height: 840px;
@@ -657,28 +687,32 @@ export component ForegroundPane inherits PhoneWindow {
     }
     changed route => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
     changed profile-open => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
+    public function restore-navigation-focus() { root.focus-navigation(); }
     if root.manual-connection: ForegroundCatalog {
         width: root.usable-width; height: root.usable-height;
         visible: !root.watching;
         enabled: root.can-connect && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
-        shown: root.shown-sessions; attachment-flags: root.attachment-flags;
-        summaries: root.catalog-summaries; catalog-status: root.catalog-status;
+        saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
+        connecting-host: root.connecting-host; catalog-status: root.catalog-status;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
         workspace-scroll <=> root.workspace-scroll;
         active: root.active; message: root.message;
-        profile: root.profile-initial; profile-busy: root.profile-busy; profile-error: root.profile-error;
+        profile-busy: root.profile-busy; profile-error: root.profile-error;
         device-key-controls: root.device-key-controls;
         key-busy: root.key-busy; key-error: root.key-error;
         key-fingerprint: root.key-fingerprint; device-public-key: root.device-public-key;
         manage-sessions => { root.manage-sessions(); }
-        toggle-session(id, attached) => { root.toggle-session(id, attached); }
-        open-session(id, workspace) => { root.open-session(id, workspace); }
+        toggle-session(host, id, attached) => { root.toggle-session(host, id, attached); }
+        open-session(host, id, workspace) => { root.open-session(host, id, workspace); }
         open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
         toggle-workspace(id, expanded) => { root.toggle-workspace(id, expanded); }
         open-workspace-chat(id) => { root.open-workspace-chat(id); }
-        toggle-connection => { root.toggle-connection(); }
-        edit-profile => { root.edit-profile(); }
+        toggle-connection(id, desired) => { root.toggle-connection(id, desired); }
+        edit-remote(id) => { root.edit-remote(id); }
+        remove-remote(id) => { root.remove-remote(id); }
+        connected-index(hosts, id) => { return root.connected-index(hosts, id); }
+        has-shown-sessions(hosts) => { return root.has-shown-sessions(hosts); }
         manage-key(forget) => { root.manage-key(forget); }
         back => { root.navigate-back(); }
     }
@@ -780,7 +814,6 @@ export component ForegroundPane inherits PhoneWindow {
         active: root.profile-open; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
         error-message: root.profile-error;
         save(value) => { root.save-profile(value); }
-        forget => { root.forget-profile(); }
-        cancel => { root.profile-open = false; }
+        cancel => { root.cancel-profile(); }
     }
 }

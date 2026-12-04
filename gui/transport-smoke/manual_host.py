@@ -263,8 +263,8 @@ def serve(pair: Path) -> None:
                     details = json.dumps(profile, indent=2)
                     (home / "profile.json").write_text(details + "\n")
                     print(f"\nPrivate Android SSH host ready ({versions['bkpr']}).\n{details}\n\n"
-                          "Enter these in Set up host (or Edit host if replacing a prior run), save,\n"
-                          "then tap Connect yourself. Choose:\n"
+                          "In Manage sessions, add this remote and save. Switch on the remote,\n"
+                          "then enable its session. Choose:\n"
                           f"  {SESSION} > {WORKSPACE} > {TITLE}\n"
                           f"Open chat in {WORKSPACE} for {count} demo posts in #desk.\n"
                           "Ctrl+C stops only this private host.\n", flush=True)

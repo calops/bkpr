@@ -8,6 +8,8 @@ The connected and offline labs use one full-height `WorkspaceChat` timeline. Mes
 
 Use the root `.#mobile` dev shell and the Trunk command in the root README. Keep the Rust `wasm-bindgen` version matched to the shell's CLI. Verify changes in the rendered browser at a narrow viewport and exercise navigation, not just compilation.
 
+The offline host cards share the live foreground connection and session switches and the confirmed per-remote deletion flow. Preview changes are local fixture state; the comparison replays edits, connections, deletions, and session toggles in order into both frames. A connected fixture exposes only its own sample sessions and never opens SSH.
+
 Use `Theme.curve` for UI transitions. `ActionSurface` owns hover and press interpolation; custom faces use its `interaction-color` rather than reading raw pointer state. Use `Theme.feedback` for controls and `Theme.navigation` for travel. Keep direct manipulation, text entry, terminal updates and disconnect revocation immediate; respect reduced motion.
 
 The first terminal-rendering experiment uses a recorded canonical scene from an isolated fixture, not raw VT or a screenshot. Package a licensed monospace Nerd Font with the renderer; verify actual prompt and file icons, styles, combining marks, wide cells and cursor alignment without relying on host fonts. Respect backend cell spans at every viewport size; do not wrap locally.

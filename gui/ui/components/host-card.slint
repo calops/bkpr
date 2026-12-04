@@ -1,63 +1,128 @@
-import { ActionSurface, CardDivider, HostLabel, Panel } from "controls.slint";
-import { RemoteHost } from "host-config.slint";
+import { CardDivider, HostLabel, Panel, PillButton, SwitchControl } from "controls.slint";
 import { SessionFixture } from "session-card.slint";
 import { Theme } from "theme.slint";
 
 export component HostCard inherits Panel {
-    in property <RemoteHost> host;
+    in property <string> host-id;
+    in property <string> address;
+    in property <string> user;
+    in property <string> identity;
     in property <[int]> available;
     in property <[SessionFixture]> sessions;
     in property <[bool]> attachment-flags;
-    in property <bool> active;
+    in property <bool> enabled;
+    in property <bool> connectable;
+    in property <bool> editable;
+    in property <bool> connected;
+    in property <bool> connecting;
     in property <[bool]> running;
     in property <bool> live;
-    in property <string> empty-text: root.host.sample ? "No sessions on this host" : "Configured · not queried in this preview";
+    in property <string> empty-text;
+    callback toggle-connection(bool);
+    callback edit();
+    callback remove();
     callback toggle(int, bool);
     callback reveal(length, length);
     preferred-height: contents.preferred-height;
+    private property <string> confirming-id;
+    private property <bool> confirming: root.confirming-id != "" && root.confirming-id == root.host-id;
+    changed enabled => { if (!root.enabled) { root.confirming-id = ""; } }
+    changed host-id => { root.confirming-id = ""; }
 
     contents := VerticalLayout {
         padding: 4px;
         HorizontalLayout {
-            height: 46px; spacing: 8px; padding-left: 10px; padding-right: 10px;
-            HostLabel { host: root.host.address; horizontal-stretch: 1; min-width: 0px; }
-            Text { text: root.host.user + (root.host.port > 0 ? " · " + root.host.port : ""); font-family: Theme.mono; font-size: 12px; color: Theme.muted; vertical-alignment: center; overflow: elide; }
+            height: 46px; spacing: 4px; padding-left: 10px;
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1;
+                HostLabel { host: root.address; min-width: 0px; }
+                Text {
+                    text: root.user; font-family: Theme.mono; font-size: 12px;
+                    color: Theme.muted; overflow: elide; min-width: 0px;
+                }
+            }
+            SwitchControl {
+                width: self.track-space + 96px;
+                enabled: root.enabled && root.connectable;
+                checked: root.connected || root.connecting;
+                label: (root.connecting ? "Cancel connection to " : root.connected ? "Disconnect from " : "Connect to ") + root.identity;
+                toggled(desired) => { root.toggle-connection(desired); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+                Text {
+                    x: 8px; width: parent.width - parent.track-space - self.x;
+                    text: root.connecting ? "Connecting…" : root.connected ? "Connected" : "Connect";
+                    color: parent.enabled ? Theme.ink : Theme.muted;
+                    horizontal-alignment: right; vertical-alignment: center; font-size: 13px;
+                    accessible-role: none;
+                }
+            }
         }
-        CardDivider {}
-        for index in root.available: ActionSurface {
-            enabled: root.active && (!root.live || root.running[index]); height: 48px;
-            private property <bool> attached: root.attachment-flags[index];
-            label: root.sessions[index].name + " on " + root.host.address
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 6px;
+            alignment: start;
+            PillButton {
+                caption: "Edit"; label: "Edit remote " + root.identity;
+                enabled: root.enabled && root.editable;
+                activated => { root.edit(); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+            delete-button := PillButton {
+                caption: "Delete"; label: "Delete remote " + root.identity;
+                enabled: root.enabled && root.editable && !root.confirming;
+                activated => { root.confirming-id = root.host-id; }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        if root.confirming: VerticalLayout {
+            padding-left: 10px; padding-right: 10px; padding-bottom: 5px;
+            spacing: 4px;
+            Text {
+                text: "Delete remote? This disconnects it and removes its saved profile. Your device key and remote sessions are unchanged.";
+                color: Theme.ink; font-size: 13px; wrap: word-wrap;
+                accessible-live-region: polite;
+            }
+            HorizontalLayout {
+                alignment: end; spacing: 6px;
+                PillButton {
+                    caption: "Cancel"; label: "Cancel deleting remote " + root.identity;
+                    enabled: root.enabled && root.editable;
+                    init => { self.focus-action(); }
+                    activated => {
+                        root.confirming-id = "";
+                        delete-button.focus-action();
+                    }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
+                PillButton {
+                    caption: "Delete remote"; label: "Confirm deleting remote " + root.identity;
+                    enabled: root.enabled && root.editable;
+                    activated => {
+                        root.confirming-id = "";
+                        root.remove();
+                    }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+        }
+        if root.connected: CardDivider {}
+        for index in (root.connected ? root.available : []): SwitchControl {
+            enabled: root.enabled && (!root.live || root.running[index]);
+            height: 48px;
+            checked: root.attachment-flags[index];
+            label: root.sessions[index].name + " on " + root.identity
                 + (root.live ? (root.running[index] ? ", running" : ", stopped") : "");
-            accessible-role: checkbox;
-            accessible-checkable: true;
-            accessible-checked: self.attached;
-            activated => { root.toggle(index, !self.attached); }
+            toggled(attached) => { root.toggle(index, attached); }
             focused => { root.reveal(self.absolute-position.y, self.height); }
             HorizontalLayout {
-                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                padding-left: 12px; padding-right: parent.track-space; spacing: 8px;
                 Text { text: root.sessions[index].name; color: root.live && !root.running[index] ? Theme.muted : Theme.ink; font-size: 16px; font-weight: 650; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
                 if root.live: Text {
                     text: root.running[index] ? "Running" : "Stopped";
                     color: Theme.muted; font-size: 12px; vertical-alignment: center; accessible-role: none;
                 }
-                Rectangle {
-                    width: 42px;
-                    track := Rectangle {
-                        width: parent.width; height: 24px; border-radius: 12px;
-                        background: root.attachment-flags[index] ? Theme.accent : Theme.ink.with-alpha(0.18);
-                        animate background { duration: Theme.feedback; easing: Theme.curve; }
-                        Rectangle {
-                            width: 18px; height: 18px; border-radius: 9px;
-                            x: root.attachment-flags[index] ? track.width - self.width - 3px : 3px;
-                            background: Theme.canvas;
-                            animate x { duration: Theme.feedback; easing: Theme.curve; }
-                        }
-                    }
-                }
             }
         }
-        if root.available.length == 0 && root.empty-text != "": HorizontalLayout {
+        if root.connected && root.available.length == 0 && root.empty-text != "": HorizontalLayout {
             padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
             Text { text: root.empty-text; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
         }
