@@ -1,0 +1,341 @@
+import { BackButton, Caps, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { HostCard } from "host-card.slint";
+import { RemoteHost } from "host-config.slint";
+import { HostDraft } from "host-profile.slint";
+import { SessionCard, SessionFixture } from "session-card.slint";
+import { Theme } from "theme.slint";
+import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
+
+export enum CatalogRoute { sessions, manage, opening-session, workspaces, pane }
+
+export struct CatalogSessions {
+    host: RemoteHost,
+    ids: [string],
+    sessions: [SessionFixture],
+    rows: [int],
+    running: [bool],
+}
+
+export struct CatalogOverview {
+    session-name: string,
+    workspace-ids: [string],
+    workspaces: [WorkspaceFixture],
+    rows: [int],
+    pane-ids: [[string]],
+    pane-windows: [[string]],
+}
+
+export struct SavedRemote {
+    id: string,
+    profile: HostDraft,
+}
+
+export struct ConnectedRemote {
+    id: string,
+    sessions: CatalogSessions,
+    attachment-flags: [bool],
+    shown: [int],
+    summaries: [CatalogOverview],
+}
+
+component CatalogHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> host;
+    in property <bool> logo;
+    in property <bool> back;
+    height: 53px;
+    spacing: 10px;
+    if root.back: Rectangle { width: 44px; }
+    Text {
+        text: root.title; color: Theme.ink; font-size: root.logo ? 32px : 24px;
+        font-weight: 650; letter-spacing: -0.5px; vertical-alignment: center;
+        horizontal-stretch: 1; min-width: 0px; overflow: elide;
+    }
+    if root.host != "": HostLabel { host: root.host; }
+    if root.logo: Image {
+        width: parent.height;
+        source: Theme.dark ? @image-url("../../../assets/logo/bkpr-logo-dark.svg") : @image-url("../../../assets/logo/bkpr-logo-light.svg");
+        image-fit: contain;
+    }
+}
+
+component CatalogStatus inherits GlassSurface {
+    in property <string> message;
+    visible: root.message != "";
+    height: status.preferred-height + 16px;
+    status := Text {
+        x: 12px; width: max(0px, parent.width - 24px); height: parent.height;
+        text: root.message; color: Theme.ink; font-size: 13px;
+        wrap: word-wrap; vertical-alignment: center;
+    }
+}
+
+export component ForegroundCatalog inherits Rectangle {
+    in property <CatalogRoute> route;
+    in property <CatalogSessions> sessions;
+    in property <CatalogOverview> overview;
+    in property <[SavedRemote]> saved-hosts;
+    in property <[ConnectedRemote]> connected-hosts;
+    in property <string> connecting-host;
+    in property <[bool]> expanded-workspaces;
+    in-out property <string> locate-workspace;
+    in-out property <length> workspace-scroll;
+    in property <string> catalog-status;
+    in property <bool> enabled;
+    in property <bool> active;
+    in property <string> message;
+    in property <bool> profile-busy;
+    in property <string> profile-error;
+    in property <bool> device-key-controls;
+    in property <bool> key-busy;
+    in property <bool> key-error;
+    in property <string> key-fingerprint;
+    in property <string> device-public-key;
+    callback manage-sessions();
+    callback toggle-session(string, string, bool);
+    callback open-session(string, string, string);
+    callback open-pane(string, string);
+    callback toggle-workspace(string, bool);
+    callback open-workspace-chat(string);
+    callback toggle-connection(string, bool);
+    callback edit-remote(string);
+    callback remove-remote(string);
+    callback manage-key(bool);
+    callback back();
+    pure callback connected-index([ConnectedRemote], string) -> int;
+    pure callback has-shown-sessions([ConnectedRemote]) -> bool;
+
+    private property <length> gutter: root.width < 345px ? 14px : 18px;
+    private property <bool> listing: root.route == CatalogRoute.sessions;
+    private property <bool> managing: root.route == CatalogRoute.manage;
+    private property <bool> browsing: root.route == CatalogRoute.workspaces;
+    private property <bool> opening: root.route == CatalogRoute.opening-session;
+    private property <bool> key-ready: !root.device-key-controls
+        || (!root.key-busy && !root.key-error && root.key-fingerprint != "");
+    private property <float> manage-progress: root.managing ? 1 : 0;
+    private property <float> workspace-progress: root.browsing || root.opening ? 1 : 0;
+    private property <ConnectedRemote> no-visit;
+    private property <bool> confirm-forget;
+    animate manage-progress, workspace-progress { duration: Theme.navigation; easing: Theme.curve; }
+    changed enabled => { if (!root.enabled) { root.confirm-forget = false; } }
+    changed active => { root.confirm-forget = false; }
+    changed managing => { root.confirm-forget = false; }
+
+    session-list := SceneScroll {
+        x: (parent.width - self.width) / 2 - max(root.manage-progress, root.workspace-progress) * parent.width;
+        width: min(parent.width, 574px); height: parent.height;
+        visible: max(root.manage-progress, root.workspace-progress) < 1;
+        enabled: root.listing && root.enabled;
+        background: Theme.backdrop; clip: true;
+        body-height: directory.preferred-height;
+        changed body-height => { self.scroll-by(0px); }
+        directory := VerticalLayout {
+            y: 0px; width: session-list.width; height: self.preferred-height;
+            padding: root.gutter; padding-bottom: manage-button.height + 30px; spacing: 13px;
+            CatalogHeader { title: "Sessions"; logo: true; }
+            if !root.has-shown-sessions(root.connected-hosts): Text {
+                text: "No attached sessions. Open Manage sessions to choose one.";
+                color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+            }
+            for remote in root.connected-hosts: VerticalLayout {
+                spacing: 13px;
+                visible: remote.shown.length > 0;
+                for index in remote.shown: SessionCard {
+                    private property <CatalogOverview> summary: remote.summaries[index];
+                    private property <SessionFixture> entry: remote.sessions.sessions[index];
+                    session: {
+                        name: self.entry.name,
+                        host: remote.sessions.host.user + "@" + self.entry.host,
+                        initially-attached: self.entry.initially-attached,
+                    };
+                    workspaces: self.summary.workspaces; members: self.summary.rows;
+                    show-attention: false; status: "Running";
+                    enabled: session-list.enabled;
+                    open-session => { root.open-session(remote.id, remote.sessions.ids[index], ""); }
+                    open-workspace(workspace) => { root.open-session(remote.id, remote.sessions.ids[index], self.summary.workspace-ids[workspace]); }
+                    reveal(y, height) => { session-list.reveal(y, height); }
+                }
+            }
+        }
+    }
+    manage-button := GlassIconButton {
+        label: "Manage sessions"; icon: @image-url("../icons/settings.svg");
+        x: session-list.x + session-list.width - self.width - root.gutter;
+        y: parent.height - self.height - 16px;
+        visible: session-list.visible; enabled: session-list.enabled;
+        activated => { root.manage-sessions(); }
+    }
+
+    manage := SceneScroll {
+        x: (parent.width - self.width) / 2 + (1 - root.manage-progress) * parent.width;
+        width: min(parent.width, 574px); height: parent.height;
+        visible: root.manage-progress > 0;
+        enabled: root.managing && root.enabled;
+        background: Theme.backdrop; clip: true;
+        body-height: managed.preferred-height;
+        changed body-height => { self.scroll-by(0px); }
+        managed := VerticalLayout {
+            y: 0px; width: manage.width; height: self.preferred-height;
+            padding: root.gutter; padding-bottom: primary.height + 30px; spacing: 13px;
+            CatalogHeader { title: "Manage sessions"; back: true; }
+            Text {
+                text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.";
+                color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+            }
+            if root.saved-hosts.length == 0: Text {
+                text: "No saved remotes. Add a remote to get started.";
+                color: Theme.muted; font-size: 14px; wrap: word-wrap;
+            }
+            for saved in root.saved-hosts: HostCard {
+                private property <int> connected-index: root.connected-hosts.length == 0
+                    ? -1 : root.connected-index(root.connected-hosts, saved.id);
+                private property <ConnectedRemote> visit: self.connected
+                    ? root.connected-hosts[self.connected-index] : root.no-visit;
+                host-id: saved.id;
+                address: saved.profile.address; user: saved.profile.user;
+                identity: saved.profile.user + "@" + saved.profile.address;
+                sessions: self.visit.sessions.sessions; available: self.visit.sessions.rows;
+                running: self.visit.sessions.running; attachment-flags: self.visit.attachment-flags;
+                live: true; enabled: manage.enabled;
+                connected: self.connected-index >= 0;
+                connecting: root.connecting-host == saved.id;
+                editable: !root.profile-busy;
+                connectable: self.connected || self.connecting
+                    || (root.connecting-host == "" && !root.profile-busy && root.key-ready);
+                empty-text: "No sessions on this host.";
+                toggle-connection(desired) => { root.toggle-connection(saved.id, desired); }
+                edit => { root.edit-remote(saved.id); }
+                remove => { root.remove-remote(saved.id); }
+                toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }
+                reveal(y, height) => { manage.reveal(y, height); }
+            }
+            if root.profile-error != "" || root.message != "": Text {
+                text: root.profile-error != "" ? root.profile-error : root.message;
+                color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+            }
+            if root.device-key-controls || root.device-public-key != "": Panel {
+                preferred-height: key-settings.preferred-height;
+                key-settings := VerticalLayout {
+                    padding: 10px; spacing: 4px;
+                    Caps { text: "Device SSH key"; }
+                    if root.device-public-key != "": HorizontalLayout {
+                        spacing: 8px; height: 44px;
+                        key-line := TextInput {
+                            min-width: 0px; horizontal-stretch: 1;
+                            read-only: true; single-line: true;
+                            enabled: manage.enabled;
+                            text: root.device-public-key;
+                            accessible-label: "Device SSH public key";
+                            color: Theme.secondary; font-family: Theme.mono;
+                            vertical-alignment: center;
+                        }
+                        PillButton {
+                            label: self.caption; caption: "Copy public key";
+                            enabled: manage.enabled && !root.key-busy;
+                            activated => { key-line.select-all(); key-line.copy(); }
+                            focused => { manage.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                    if root.device-key-controls && !root.key-ready: HorizontalLayout {
+                        alignment: start;
+                        PillButton {
+                            caption: root.key-busy ? "Opening key…" : root.key-error ? "Reload key" : "Create device key";
+                            label: self.caption;
+                            enabled: manage.enabled && !root.key-busy && !root.active;
+                            activated => { root.manage-key(false); }
+                            focused => { manage.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                    if root.device-key-controls && root.key-ready: HorizontalLayout {
+                        alignment: start;
+                        PillButton {
+                            caption: root.confirm-forget ? "Confirm forget" : "Forget key"; label: self.caption;
+                            enabled: manage.enabled && !root.active;
+                            activated => {
+                                if (root.confirm-forget) { root.manage-key(true); }
+                                root.confirm-forget = !root.confirm-forget;
+                            }
+                            focused => { manage.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BackButton {
+        page-offset: manage.x;
+        visible: manage.visible; enabled: manage.enabled; label: "Back to sessions";
+        activated => { root.back(); }
+    }
+    primary := GlassIconButton {
+        x: manage.x + manage.width - self.width - root.gutter;
+        y: parent.height - self.height - 16px;
+        visible: manage.visible; enabled: manage.enabled && !root.profile-busy;
+        label: "Add remote";
+        icon: @image-url("../icons/add.svg");
+        activated => { root.edit-remote(""); }
+    }
+    if root.managing: CatalogStatus {
+        x: manage.x + root.gutter;
+        y: parent.height - self.height - 16px;
+        width: min(390px, max(0px, primary.x - self.x - 12px));
+        message: root.catalog-status;
+    }
+
+    workspace-list := SceneScroll {
+        x: (parent.width - self.width) / 2 + (1 - root.workspace-progress) * parent.width;
+        width: min(parent.width, 574px); height: parent.height;
+        visible: root.workspace-progress > 0;
+        enabled: root.browsing && root.enabled;
+        background: Theme.backdrop; clip: true;
+        body-height: workspaces.preferred-height;
+        scroll-y <=> root.workspace-scroll;
+        changed body-height => { self.scroll-by(0px); }
+        workspaces := VerticalLayout {
+            y: 0px; width: workspace-list.width; height: self.preferred-height;
+            padding: root.gutter; spacing: 13px;
+            CatalogHeader {
+                title: root.opening ? "Workspaces" : root.overview.session-name;
+                host: root.opening ? "" : root.sessions.host.address; back: true;
+            }
+            if root.opening || root.message != "": Text {
+                text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+            }
+            if root.browsing && root.overview.workspaces.length == 0: Text {
+                text: "No workspaces in this session."; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+            }
+            for entry[index] in root.overview.workspaces: WorkspaceCard {
+                private property <string> workspace-id: root.overview.workspace-ids[index];
+                private property <bool> locating: workspace-list.enabled && root.locate-workspace == self.workspace-id;
+                function locate-on-entry() {
+                    if (self.locating) {
+                        self.focus-heading();
+                        root.locate-workspace = "";
+                    }
+                }
+                init => { self.locate-on-entry(); }
+                changed locating => { self.locate-on-entry(); }
+                visible: !root.opening;
+                workspace: entry; pane-windows: root.overview.pane-windows[index];
+                enabled: workspace-list.enabled;
+                read-only: true; compact: root.height < 630px;
+                expanded: root.expanded-workspaces[index];
+                toggle-expanded => { root.toggle-workspace(self.workspace-id, !self.expanded); }
+                open-chat => { root.open-workspace-chat(self.workspace-id); }
+                open-pane(pane) => { root.open-pane(self.workspace-id, root.overview.pane-ids[index][pane]); }
+                reveal(y, height) => { workspace-list.reveal(y, height); }
+            }
+        }
+    }
+    BackButton {
+        page-offset: workspace-list.x;
+        visible: workspace-list.visible; enabled: (root.browsing || root.opening) && root.enabled;
+        label: "Back to sessions"; activated => { root.back(); }
+    }
+    if root.browsing: CatalogStatus {
+        x: workspace-list.x + root.gutter;
+        y: parent.height - self.height - 16px;
+        width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));
+        message: root.catalog-status;
+    }
+}

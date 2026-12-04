@@ -1,0 +1,272 @@
+use crate::device_key::DeviceKeys;
+use anyhow::{Context, Result, ensure};
+use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, SavedProfile};
+use bkpr_mobile_preview::ForegroundPane;
+use slint::ComponentHandle as _;
+use slint::android::{
+    AndroidApp,
+    android_activity::{
+        ConfigurationRef, MainEvent, PollEvent,
+        ndk::configuration::{Keyboard, KeysHidden},
+    },
+};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    rc::{Rc, Weak},
+    thread,
+};
+
+fn load_endpoint(
+    store: &SavedHost,
+    selected: SavedProfile,
+    keys: &DeviceKeys,
+    fingerprint: &str,
+) -> Result<EndpointRequest> {
+    let (config, pin) = store.endpoint(selected)?;
+    let key = keys.load()?.context("Device key no longer enrolled")?;
+    ensure!(
+        key.fingerprint() == fingerprint,
+        "Device identity changed; reopen the lab before connecting"
+    );
+    Ok(EndpointRequest {
+        config,
+        pin,
+        identity: key.identity(),
+    })
+}
+
+enum KeyAction {
+    Load,
+    Create,
+    Forget,
+}
+
+fn update_key(
+    keys: &DeviceKeys,
+    files: &Path,
+    action: KeyAction,
+) -> Result<Option<(String, String)>> {
+    let key = match action {
+        KeyAction::Load => keys.load()?,
+        KeyAction::Create => Some(keys.generate()?),
+        KeyAction::Forget => {
+            keys.forget()?;
+            None
+        }
+    };
+    let exported = files.join("device.pub");
+    if let Some(key) = key {
+        let temporary = files.join("device.pub.new");
+        fs::write(&temporary, key.public_line()).context("Could not export device public key")?;
+        fs::rename(temporary, exported).context("Could not publish device public key")?;
+        Ok(Some((
+            key.fingerprint().to_owned(),
+            key.public_line().to_owned(),
+        )))
+    } else {
+        if let Err(error) = fs::remove_file(exported)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(None)
+    }
+}
+
+fn hardware_keyboard(config: &ConfigurationRef) -> bool {
+    matches!(config.keyboard(), Keyboard::Qwerty) && matches!(config.keys_hidden(), KeysHidden::No)
+}
+
+struct Host {
+    view: ForegroundPane,
+    browser: Rc<PaneBrowser>,
+    files: PathBuf,
+    profile: SavedHost,
+    keys: DeviceKeys,
+    resumed: Cell<bool>,
+    focused: Cell<bool>,
+    surface: Cell<bool>,
+}
+
+impl Host {
+    fn available(&self) -> bool {
+        self.resumed.get() && self.focused.get() && self.surface.get()
+    }
+
+    fn stop(&self) {
+        self.browser.disconnect();
+    }
+
+    fn event(&self, event: &PollEvent<'_>) {
+        let was_available = self.available();
+        let suspend = match event {
+            PollEvent::Main(MainEvent::Resume { .. }) => {
+                self.resumed.set(true);
+                false
+            }
+            PollEvent::Main(MainEvent::GainedFocus) => {
+                self.focused.set(true);
+                false
+            }
+            PollEvent::Main(MainEvent::LostFocus) => {
+                self.focused.set(false);
+                false
+            }
+            PollEvent::Main(MainEvent::Pause | MainEvent::Stop | MainEvent::Destroy) => {
+                self.resumed.set(false);
+                true
+            }
+            PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                self.surface.set(true);
+                false
+            }
+            PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                self.surface.set(false);
+                true
+            }
+            _ => return,
+        };
+        let available = self.available();
+        self.browser.set_terminal_foreground(available);
+        self.view.set_can_connect(available);
+        if suspend {
+            self.browser.suspend();
+        } else if was_available && !available {
+            self.browser.pause_focus();
+        } else if !was_available && available {
+            self.browser.resume_focus();
+        }
+    }
+
+    fn key_action(&self, action: KeyAction) {
+        if self.view.get_key_busy() || self.view.get_active() {
+            return;
+        }
+        self.view.set_key_busy(true);
+        let view = self.view.as_weak();
+        let files = self.files.clone();
+        let keys = self.keys.clone();
+        let started = thread::Builder::new().name("bkpr-device-key".into()).spawn(move || {
+            let result = update_key(&keys, &files, action);
+            let _ = view.upgrade_in_event_loop(move |view| {
+                view.set_key_busy(false);
+                view.set_key_error(result.is_err());
+                match result {
+                    Ok(Some((fingerprint, line))) => {
+                        view.set_device_public_key(line.into());
+                        view.set_message(slint::format!("Foreground pane browser\nDevice key: {fingerprint}"));
+                        view.set_key_fingerprint(fingerprint.into());
+                    }
+                    Ok(None) => {
+                        view.set_device_public_key("".into());
+                        view.set_key_fingerprint("".into());
+                        view.set_message("Create a device key, then authorize its public key on your SSH host.".into());
+                    }
+                    Err(error) => {
+                        view.set_device_public_key("".into());
+                        view.set_key_fingerprint("".into());
+                        view.set_message(slint::format!("Device key unavailable: {error:#}"));
+                    }
+                }
+            });
+        });
+        if let Err(error) = started {
+            self.view.set_key_busy(false);
+            self.view.set_key_error(true);
+            self.view
+                .set_message(slint::format!("Could not open device key: {error}"));
+        }
+    }
+
+    fn toggle(&self, id: &str, connected: bool) {
+        if !connected {
+            self.browser.disconnect_remote(id);
+            return;
+        }
+        if !self.available() {
+            return;
+        }
+        if self.view.get_key_busy() || self.view.get_key_error() {
+            return;
+        }
+        let profile = self.profile.clone();
+        let selected = SavedHost::selection(&self.view, id);
+        let keys = self.keys.clone();
+        let fingerprint = self.view.get_key_fingerprint().to_string();
+        self.browser.connect(id.to_owned(), move || {
+            load_endpoint(&profile, selected?, &keys, &fingerprint)
+        });
+    }
+}
+
+pub(super) fn run(app: AndroidApp) -> Result<(), String> {
+    let files = app
+        .internal_data_path()
+        .ok_or("Android app files unavailable")?;
+    let keys = DeviceKeys::new(&app).map_err(|error| error.to_string())?;
+    let listener = Rc::new(RefCell::new(Weak::<Host>::new()));
+    let configuration = app.config();
+    let initial_keyboard = hardware_keyboard(&configuration);
+    let events = listener.clone();
+    slint::android::init_with_event_listener(app, move |event| {
+        if let Some(host) = events.borrow().upgrade() {
+            if matches!(event, PollEvent::Main(MainEvent::ConfigChanged { .. })) {
+                host.view
+                    .set_hardware_keyboard(hardware_keyboard(&configuration));
+            }
+            host.event(event);
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    let view = ForegroundPane::new().map_err(|error| error.to_string())?;
+    view.set_hardware_keyboard(initial_keyboard);
+    let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
+    let remote_browser = Rc::downgrade(&browser);
+    let profile = SavedHost::bind(&view, files.join("host-profile.json"), move |id| {
+        if let Some(browser) = remote_browser.upgrade() {
+            browser.invalidate_remote(id);
+        }
+    });
+    view.set_manual_connection(true);
+    view.set_device_key_controls(true);
+    view.set_can_connect(false);
+    view.set_message("Foreground pane browser".into());
+    let host = Rc::new(Host {
+        view,
+        browser,
+        files,
+        profile,
+        keys,
+        resumed: Cell::new(false),
+        focused: Cell::new(false),
+        surface: Cell::new(false),
+    });
+    listener.replace(Rc::downgrade(&host));
+    let weak = Rc::downgrade(&host);
+    host.view.on_toggle_connection(move |id, connected| {
+        if let Some(host) = weak.upgrade() {
+            host.toggle(&id, connected);
+        }
+    });
+    let weak = Rc::downgrade(&host);
+    host.view.on_manage_key(move |forget| {
+        if let Some(host) = weak.upgrade()
+            && host.available()
+        {
+            host.key_action(if forget {
+                KeyAction::Forget
+            } else if host.view.get_key_error() {
+                KeyAction::Load
+            } else {
+                KeyAction::Create
+            });
+        }
+    });
+    host.key_action(KeyAction::Load);
+    let result = host.view.run();
+    host.stop();
+    result.map_err(|error| error.to_string())
+}

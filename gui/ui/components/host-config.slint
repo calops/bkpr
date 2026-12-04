@@ -1,0 +1,166 @@
+import { BackButton, FormField, Panel, PillButton, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct RemoteHost {
+    address: string,
+    user: string,
+    port: int,
+}
+
+export struct PreviewRemote {
+    id: string,
+    host: RemoteHost,
+    connected: bool,
+    sessions: [int],
+}
+
+
+export component PreviewRemotePage inherits Rectangle {
+    in property <bool> active;
+    in property <PreviewRemote> initial;
+    callback cancel();
+    callback save(string, string, string) -> string;
+    callback saved();
+    private property <string> error-message;
+
+    public function focus-first() {
+        if (root.active) { hostname.focus-entry(); }
+    }
+
+    function load-draft() {
+        hostname.text = root.initial.host.address;
+        username.text = root.initial.host.user;
+        port.text = root.initial.host.port > 0 ? "" + root.initial.host.port : "22";
+        root.error-message = "";
+    }
+
+    changed initial => { if (root.active) { root.load-draft(); } }
+    changed active => { if (root.active) { root.load-draft(); } }
+
+    visible: root.active;
+    background: Theme.backdrop;
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.active && event.text == Key.Escape) {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+
+        scroll := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            width: min(parent.width, 574px);
+            height: parent.height;
+            enabled: root.active;
+            clip: true;
+            body-height: content.preferred-height;
+
+            content := VerticalLayout {
+                y: 0px;
+                width: scroll.width;
+                height: self.preferred-height;
+                padding: 14px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { width: pinned-back.width; height: pinned-back.height; }
+                    Text {
+                        text: root.initial.id == "" ? "Add remote" : "Edit remote";
+                        color: Theme.ink;
+                        font-size: 26px;
+                        font-weight: 650;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Panel {
+                    preferred-height: form.preferred-height;
+                    form := VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Saving adds this remote to the preview. The connection switch uses sample data only; it never opens SSH.";
+                            min-width: 0px;
+                            color: Theme.secondary;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        hostname := FormField {
+                            label: "Hostname";
+                            enabled: root.active;
+                            accepted => { username.focus-entry(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        username := FormField {
+                            label: "Username";
+                            enabled: root.active;
+                            accepted => { port.focus-entry(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        port := FormField {
+                            label: "Port";
+                            enabled: root.active;
+                            text: "22";
+                            accepted => { save-button.focus-action(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+
+                        Text {
+                            text: "Try lab.example.test / demo / 22";
+                            min-width: 0px;
+                            color: Theme.muted;
+                            font-family: Theme.mono;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if root.error-message != "": Text {
+                            text: root.error-message;
+                            min-width: 0px;
+                            color: Theme.dark ? #ff8787 : #af0000;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            PillButton {
+                                caption: "Cancel";
+                                label: self.caption;
+                                enabled: root.active;
+                                activated => { root.cancel(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            save-button := PillButton {
+                                caption: "Save remote";
+                                label: self.caption;
+                                icon: @image-url("../icons/server.svg");
+                                primary: true;
+                                enabled: root.active;
+                                activated => {
+                                    root.error-message = root.save(hostname.text, username.text, port.text);
+                                    if (root.error-message == "") { root.saved(); }
+                                    else { scroll.reveal(self.absolute-position.y, self.height); }
+                                }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pinned-back := BackButton {
+            page-offset: scroll.x; label: "Back to manage sessions";
+            enabled: root.active; activated => { root.cancel(); }
+        }
+    }
+}

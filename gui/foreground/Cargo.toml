@@ -1,0 +1,12 @@
+[package]
+name = "bkpr-foreground-pane"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bkpr-foreground-runtime = { path = "../foreground-runtime" }
+bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }
+clap = { version = "4", features = ["derive"] }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unstable-winit-030"] }

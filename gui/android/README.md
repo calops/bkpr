@@ -1,0 +1,139 @@
+# Native Android design preview
+
+This debug-only APK starts the same Slint screens and recorded terminal replay as the browser. The preview has no Android network permission, daemon connection or live terminal input. Session, host and workspace changes are in-memory fixtures.
+
+## Build on x86-64 Linux
+
+Use an existing, licensed Android SDK with platform **35**, build-tools **35.0.0**, and the exact NDK in [`nix/mobile-ndk.json`](../../nix/mobile-ndk.json). Set `ANDROID_HOME` to its root. If that NDK is installed elsewhere, set `BKPR_ANDROID_NDK` to its directory. The prebuilt Skia C++ objects use the r30 libc++ ABI; mixing r29 can produce an installable APK that crashes before `android_main`. The final native link rejects unresolved symbols. The `mobile-android` shell supplies the Android Rust targets, cargo-ndk, JDK 17, adb and fonts. It does not accept or install the SDK by default.
+
+From the repository root:
+
+```sh
+export ANDROID_HOME=/absolute/path/to/your/existing/sdk
+nix develop .#mobile-android
+bash gui/android/build-apk.sh arm64-v8a
+```
+
+If you have already accepted Google's SDK terms and prefer the pinned Nix SDK, enter the shell with this explicit per-invocation opt-in instead:
+
+```sh
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 nix develop --impure .#mobile-android
+```
+
+Build `x86_64` instead for an existing x86-64 emulator. The APK and its private debug keystore go under `target/gui-android/`. Keep the keystore to reinstall with `adb install -r`; do not share it. The build does not install or launch the app. It can fetch developer dependencies on a cold build; the installed APK runs offline.
+
+The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 debug APKs, verifies NativeActivity, signatures and permissions, then starts a disposable x86-64 API 35 emulator. The offline exercise captures navigation, replay, rotation, Back and Home/resume. APK artifacts are retained for three days; emulator screenshots and receipts for seven. It never uploads to Play.
+
+The workflow runs on PRs and pushes to `main`, `unstable` or a `v0.*` release tag. New runs cancel older runs of this workflow for the same ref. **Android preview** also supports manual dispatch.
+
+## Try the actual apps on Linux without building them
+
+On x86-64 Linux with `/dev/kvm` and X11 or Xwayland, download the **x86_64** preview and foreground debug APK artifacts from the same successful Android preview run. This shell uses only the official emulator, platform tools and one API 35 x86_64 AOSP image. It doesn't need Studio, Play services, Gradle, a JDK, an NDK or a local Rust build.
+
+After you accept the [Android SDK License Agreement](https://developer.android.com/studio/terms), run from the checkout:
+
+```sh
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+  nix develop --impure .#mobile-android-emulator -c bash gui/android/smoke/local-emulator.sh \
+  path/to/bkpr-mobile-preview-x86_64-debug.apk path/to/bkpr-mobile-foreground-x86_64-debug.apk
+```
+
+The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. Use the separate foreground app to interact with a real session over SSH.
+
+The local and streamed emulators expose a physical keyboard by default. Launch with `BKPR_ANDROID_HARDWARE_KEYBOARD=no` to exercise the touch-only terminal footer instead. This changes the virtual device configuration, not the app or the saved Android IME preference.
+
+For the interactive SSH lab, build its disposable non-root host image with Docker and resolve the native pair tested in CI:
+
+```sh
+docker build --build-arg FIXTURE_UID="$(id -u)" --build-arg FIXTURE_GID="$(id -g)" \
+  -t bkpr-ssh-fixture:manual - < gui/android/smoke/Dockerfile
+pair=$(nix build --accept-flake-config --no-link --print-out-paths \
+  github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
+```
+
+Append this callback after the two APK arguments in the launcher command:
+
+```sh
+-- bash -eu -c 'exec python3 -I gui/transport-smoke/manual_host.py \
+  --pair "$1/bin" --adb-port "$ANDROID_ADB_SERVER_PORT" --serial "$ANDROID_SERIAL" \
+  --avd bkpr-local' manual "$pair"
+```
+
+In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. The launcher prints the endpoint, account, remote binary path and server public key. Add the remote using those values, switch it on, then enable **foreground-smoke** under it. Go back to **Sessions**, then open **foreground-smoke → Transport fixture**. Choose **Open chat** for the demo transcript, or expand the workspace and select its pane for a private interactive shell. Closing the emulator also stops the private host.
+
+The private host is ready after it seeds 65 unread demo posts in **#desk** through the released Bkpr CLI. Open **#desk** to see the latest posts, then load older history to find **Archived maple note**. To try a live update while chat is open, run the launcher’s printed `docker exec … --append 'New live demo message'` command from another terminal, with your own quoted text. It targets only that disposable container and prints the committed post ID and sequence; it does not mark anything read. If the command fails without a receipt, check the chat before sending again.
+
+### Stream the actual emulator to a browser
+
+On x86-64 Linux with read/write access to `/dev/kvm`, the stream launcher runs the same disposable emulator on a private X display, so it doesn't need a host X11 or Xwayland session. It serves noVNC on loopback only. This is the interactive Android app, not the Slint browser preview.
+
+After accepting the same Android SDK terms, run from the checkout:
+
+```sh
+stream_dir=$(mktemp -d)
+printf 'Stream directory: %s\n' "$stream_dir"
+BKPR_STREAM_DIR="$stream_dir" NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+  nix develop --impure .#mobile-android-stream -c bash gui/android/smoke/stream-emulator.sh \
+  path/to/bkpr-mobile-preview-x86_64-debug.apk
+```
+
+Keep the launcher running. Once it is ready, open the URL from `url` in that directory in a standard browser on the same host. Enter the session password from `password` when prompted. To open it in a terminal pane instead, install [KittyBrowser](https://github.com/graiz/kittybrowser) (`kb`) separately; it is not included in the shell. Run this in the desired pane, using the printed directory:
+
+```sh
+stream_dir=/path/to/printed/stream/directory
+kb "$(cat "$stream_dir/url")"
+```
+
+To try the foreground SSH lab over the stream, add the foreground APK as a second argument and append the same optional `--` host callback shown above. Stop the launcher with **Ctrl+C** to shut down the stream and discard the private device, then `rmdir "$stream_dir"` to remove the empty directory. Do not expose the loopback service or share its session password.
+
+## Verify on an owned device or emulator
+
+The preview requires Android 8 (API 26) or newer. Select the specific test device and its ABI. In the Nix shell:
+
+```sh
+abi=arm64-v8a                       # use x86_64 for an x86-64 emulator
+apk="target/gui-android/bkpr-mobile-preview-$abi-debug.apk"
+build_tools="$ANDROID_HOME/build-tools/35.0.0"
+"$build_tools/apksigner" verify --print-certs "$apk"
+"$build_tools/zipalign" -c -P 16 4 "$apk"
+"$build_tools/aapt2" dump badging "$apk"
+"$build_tools/aapt2" dump permissions "$apk" # no uses-permission entries
+unzip -l "$apk" "lib/$abi/libbkpr_mobile_android.so"
+
+adb devices -l
+serial=YOUR_TEST_DEVICE_SERIAL
+adb -s "$serial" shell getprop ro.product.cpu.abilist
+adb -s "$serial" shell getprop ro.build.version.sdk
+adb -s "$serial" install -r "$apk"
+adb -s "$serial" shell am start -W -n dev.bkpr.preview/android.app.NativeActivity
+```
+
+With network disabled on the test device, confirm **Sessions** appears. Open **Workbench**, expand a workspace, then tap a pane. Confirm **Recorded pane · offline**, the prompt glyphs and the Kitty image. Step forward through the recording: look for a sparse text change, scroll, full redraw and image move, replacement and removal. Step back and restart from the frame counter, then use the in-app Back button to return. Rotate the device and reopen the pane: the grid should scale without reflow, and controls should still respond to touch. For launch errors, inspect `adb -s "$serial" logcat -d` for `Bkpr mobile preview` or `AndroidRuntime`.
+
+When finished, remove only the preview from the selected test device:
+
+```sh
+adb -s "$serial" uninstall dev.bkpr.preview
+```
+
+## Foreground SSH lab
+
+`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It never attaches automatically.
+
+1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
+2. In **Manage sessions**, add a remote with its numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. You can add another remote without disconnecting the first.
+3. Switch on a remote to list its sessions via `bkpr list`. The switches below it choose which sessions appear on **Sessions**. Open a session card, then **Open chat** or expand a workspace to open a pane. Switching off a remote ends only its foreground visit; confirming deletion also removes its saved configuration. Neither action stops anything on the server or forgets the device key.
+
+The terminal reserves a header for Back and the session, workspace and pane names. A physical keyboard sends keys directly. Without one, tap the composer below the grid, edit the line locally, then press Enter or the arrow to send it. Back hides the software keyboard without submitting; the next Back returns to the workspace without disconnecting the host or clearing session selections. Opening a pane does not resize it or grant clipboard access. After a lost connection, inspect the pane before retyping anything: keys already delivered cannot be recalled.
+
+Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same channel during a foreground visit restores its history and unsent draft. In a writable channel, **Send** submits a text post to the remote daemon. If the connection breaks before the reply, the app does not automatically retry. Direct agent threads remain read-only. Reading chat does not mark messages read.
+
+A temporary focus loss, such as opening the notification shade, stops network activity. On return, chat catches up; a terminal offers **Resume watching** for the selected pane. Actually leaving the app or losing its display surface clears the retained visit and requires an explicit reconnect. Neither operation stops the remote pane.
+
+The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
+
+The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
+
+The hosted runner keeps its user-namespace policy intact. The foreground controller, SSH server and native Bkpr pair run as a dedicated non-root account in a disposable, read-only container with all capabilities dropped. They share the runner’s network for the private ADB server and emulator loopback; the checkout scripts, APK, SDK tools and private emulator home are mounted read-only. No host account, SSH agent or Docker socket is mounted.
+
+The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal, and that backgrounding a live terminal detaches it until explicit reconnect.

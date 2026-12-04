@@ -1,0 +1,20 @@
+[package]
+name = "bkpr-preview-capture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "bkpr-preview-capture"
+path = "capture.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bkpr-protocol = { path = "../../../crates/bkpr-protocol" }
+bkpr-terminal-engine = { path = "../../../crates/bkpr-terminal-engine" }
+
+[profile.dev]
+debug = 0

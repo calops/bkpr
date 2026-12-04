@@ -1,0 +1,123 @@
+name: Android preview
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - unstable
+      - 'v0.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug-apk:
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            max-jobs = 1
+            cores = 8
+      - name: Build and verify both debug packages with the runner SDK
+        run: |
+          for flavor in offline foreground; do
+            nix develop .#mobile-android -c bash gui/android/build-apk.sh "${{ matrix.abi }}" "$flavor"
+            package=$flavor
+            if [ "$flavor" = offline ]; then package=preview; fi
+            apk="target/gui-android/bkpr-mobile-$package-${{ matrix.abi }}-debug.apk"
+            tools="$ANDROID_HOME/build-tools/35.0.0"
+            unzip -p "$apk" lib/${{ matrix.abi }}/libbkpr_mobile_android.so > "$RUNNER_TEMP/preview.so"
+            readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
+            grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
+            "$tools/apksigner" verify --print-certs "$apk"
+            "$tools/aapt2" dump permissions "$apk" > "$RUNNER_TEMP/preview-permissions"
+            permissions=$(sed -n "s/^[[:space:]]*uses-permission[^:]*: name='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/preview-permissions")
+            expected=
+            if [ "$flavor" = foreground ]; then expected=android.permission.INTERNET; fi
+            test "$permissions" = "$expected"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-preview-${{ matrix.abi }}-debug
+          path: target/gui-android/bkpr-mobile-preview-${{ matrix.abi }}-debug.apk
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foreground-lab-${{ matrix.abi }}-debug
+          path: target/gui-android/bkpr-mobile-foreground-${{ matrix.abi }}-debug.apk
+          if-no-files-found: error
+          retention-days: 3
+      - name: Build unprivileged SSH fixture image
+        if: matrix.abi == 'x86_64'
+        run: |
+          docker build --build-arg FIXTURE_UID="$(id -u)" --build-arg FIXTURE_GID="$(id -g)" \
+            -t bkpr-ssh-fixture:ci - < gui/android/smoke/Dockerfile
+      - name: Exercise offline and foreground UI with both Android keyboard configurations
+        if: matrix.abi == 'x86_64'
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends acl python3-pil tesseract-ocr-eng tesseract-ocr
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          pair=$(nix build --accept-flake-config --no-link --print-out-paths \
+            github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
+          # stdin is closed: a missing SDK license must fail rather than accept terms.
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            emulator 'system-images;android-35;default;x86_64' </dev/null
+          status=0
+          for keyboard in software hardware; do
+            hw=no
+            if [ "$keyboard" = hardware ]; then hw=yes; fi
+            BKPR_ANDROID_HARDWARE_KEYBOARD="$hw" bash gui/android/smoke/emulator.sh bash -eu -c '
+              status=0
+              scope=()
+              if [ "$2" = software ]; then
+                /usr/bin/python3 -I gui/android/smoke/offline.py --serial emulator-5556 \
+                  --apk target/gui-android/bkpr-mobile-preview-x86_64-debug.apk \
+                  --out target/smoke/android-offline || status=1
+              else
+                scope+=(--android-terminal-only)
+              fi
+              docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+                --network=host --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+                -v /nix/store:/nix/store:ro -v "$PWD/gui/transport-smoke:/src/gui/transport-smoke:ro" \
+                -v "$PWD/scripts/showcase:/src/scripts/showcase:ro" \
+                -v "$PWD/target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk:/lab/foreground.apk:ro" \
+                -v "$PWD/target/smoke:/evidence" -v "$ANDROID_USER_HOME:/lab/bkpr-emulator.ci/android:ro" \
+                -v "$ANDROID_HOME/platform-tools:/sdk/platform-tools:ro" \
+                -v "$ANDROID_HOME/build-tools/35.0.0:/sdk/build-tools/35.0.0:ro" \
+                -e ANDROID_HOME=/sdk -e PATH=/sdk/platform-tools:/usr/sbin:/usr/bin:/bin \
+                -e RUNNER_TEMP=/lab -e RUNNER_ENVIRONMENT -e ANDROID_ADB_SERVER_PORT \
+                -e HOME=/lab/bkpr-emulator.ci/android -e ANDROID_USER_HOME=/lab/bkpr-emulator.ci/android \
+                bkpr-ssh-fixture:ci --pair "$1/bin" --serial emulator-5556 \
+                --android-apk /lab/foreground.apk --android-keyboard "$2" "${scope[@]}" \
+                --out "/evidence/android-foreground/$2" || status=1
+              exit "$status"
+            ' smoke "$pair" "$keyboard" || status=1
+          done
+          exit "$status"
+      - name: Retain emulator evidence
+        if: always() && matrix.abi == 'x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-emulator-evidence
+          path: |
+            target/smoke/android-offline/
+            target/smoke/android-foreground/
+            target/smoke/android-emulator/
+          if-no-files-found: warn
+          retention-days: 7

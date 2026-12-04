@@ -143,11 +143,111 @@
               pkgs.xdotool
             ];
           };
+          mobile = pkgs.mkShell ({
+            name = "bkpr-mobile-design";
+            BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
+            BKPR_GUI_TERMINAL_FONTS = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts/truetype/NerdFonts/JetBrainsMono";
+            packages = [
+              ((toolchainFor pkgs).override { targets = [ "wasm32-unknown-unknown" ]; })
+              pkgs.trunk
+              pkgs.wasm-bindgen-cli
+              pkgs.pkg-config
+              pkgs.nodejs
+              pkgs.imagemagick
+              (pkgs.writeShellScriptBin "mobile-preview" ''
+                cd "$(${pkgs.git}/bin/git rev-parse --show-toplevel)/gui/preview" || exit 1
+                # Trunk parses NO_COLOR as a boolean, unlike other CLI tools.
+                unset NO_COLOR
+                exec trunk serve "$@"
+              '')
+            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.fontconfig
+              pkgs.libxkbcommon
+              pkgs.libx11
+              pkgs.xorg-server
+              pkgs.xwininfo
+              pkgs.xdotool
+              pkgs.tesseract.tesseractBase
+              pkgs.openssh
+              pkgs.util-linux
+              (pkgs.python3.withPackages (ps: [ ps.python-xlib ps.pillow ]))
+            ];
+            CARGO_BUILD_JOBS = "8";
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            TESSDATA_PREFIX = "${pkgs.tesseract.override { enableLanguages = [ "eng" ]; }}/share/tessdata";
+            NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr ]}";
+          });
           harnesses = pkgs.mkShell {
             name = "bkpr-harnesses";
             inputsFrom = [ self.devShells.${system}.default ];
             packages = harnessPackages ++ [ opencode2 ];
           };
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          mobile-android = import ./nix/mobile-android.nix {
+            inherit pkgs;
+            toolchain = toolchainFor pkgs;
+          };
+          mobile-android-emulator =
+            let
+              accepted =
+                (pkgs.config.android_sdk.accept_license or false)
+                || builtins.getEnv "NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE" == "1";
+              runtime = pkgs.androidenv.composeAndroidPackages {
+                emulatorVersion = "37.1.11";
+                platformToolsVersion = "37.0.1";
+                platformVersions = [ "35" ];
+                systemImageTypes = [ "default" ];
+                abiVersions = [ "x86_64" ];
+                includeSystemImages = true;
+              };
+              # The composed androidsdk always pulls in Java-based command-line tools.
+              sdk = pkgs.runCommand "bkpr-android-emulator-sdk" { } ''
+                mkdir -p "$out"
+                for component in emulator system-images; do
+                  ln -s "${runtime.emulator}/libexec/android-sdk/$component" "$out/$component"
+                done
+                ln -s "${runtime.platform-tools}/libexec/android-sdk/platform-tools" "$out/platform-tools"
+              '';
+            in
+            pkgs.mkShellNoCC (
+              {
+                name = "bkpr-mobile-android-emulator";
+              }
+              // pkgs.lib.optionalAttrs accepted {
+                packages = [ runtime.platform-tools pkgs.iproute2 ];
+                BKPR_ANDROID_EMULATOR_SDK = "${sdk}";
+              }
+            );
+          mobile-android-stream =
+            let
+              emulator = self.devShells.${system}.mobile-android-emulator;
+              viewer = pkgs.runCommand "bkpr-emulator-novnc" { } ''
+                mkdir "$out"
+                ln -s ${pkgs.novnc}/share/webapps/novnc/* "$out/"
+                echo '{}' > "$out/defaults.json"
+                echo '{}' > "$out/mandatory.json"
+              '';
+            in
+            pkgs.mkShellNoCC (
+              {
+                name = "bkpr-mobile-android-stream";
+                inputsFrom = [ emulator ];
+                packages = [
+                  pkgs.tigervnc
+                  pkgs.xauth
+                  pkgs.xdpyinfo
+                  pkgs.xdotool
+                  pkgs.xrandr
+                  pkgs.libxcvt
+                  pkgs.python3Packages.websockify
+                ];
+                BKPR_ANDROID_NOVNC_WEB_ROOT = "${viewer}";
+              }
+              // pkgs.lib.optionalAttrs (emulator ? BKPR_ANDROID_EMULATOR_SDK) {
+                inherit (emulator) BKPR_ANDROID_EMULATOR_SDK;
+              }
+            );
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           showcase = pkgs.mkShell {

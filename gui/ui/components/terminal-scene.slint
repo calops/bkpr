@@ -1,0 +1,106 @@
+import { TerminalFont } from "terminal-font.slint";
+import { Theme } from "theme.slint";
+
+export struct GridGlyph {
+    col: int, span: int, text: string,
+    ink: color, paper: color, line-color: color,
+    ink-slot: int, paper-slot: int, line-slot: int, faint: bool,
+    bold: bool, italic: bool, strike: bool, underline: bool, overline: bool,
+}
+
+export struct GridRow {
+    glyphs: [GridGlyph],
+}
+
+export struct GridImage {
+    x: int, y: int, w: int, h: int,
+    source-x: int, source-y: int, source-w: int, source-h: int,
+}
+
+export global Recording {
+    in property <[GridRow]> grid;
+    in property <[GridImage]> behind;
+    in property <[GridImage]> inline-images;
+    in property <[GridImage]> overlays;
+    in property <[image]> behind-textures;
+    in property <[image]> inline-textures;
+    in property <[image]> overlay-textures;
+    in property <int> columns;
+    in property <int> rows;
+    in property <int> cell-width;
+    in property <int> cell-height;
+    in property <bool> explicit-caret;
+    in property <color> caret;
+    in property <int> caret-col;
+    in property <int> caret-row;
+    in property <bool> caret-visible;
+    in property <string> caret-shape;
+}
+
+component Placement inherits Image {
+    in property <GridImage> draw;
+    in property <length> unit;
+    x: draw.x * unit; y: draw.y * unit;
+    width: draw.w * unit; height: draw.h * unit;
+    source-clip-x: draw.source-x; source-clip-y: draw.source-y;
+    source-clip-width: draw.source-w; source-clip-height: draw.source-h;
+    image-fit: fill;
+}
+
+export component TerminalScene inherits Rectangle {
+    background: Theme.inset;
+    clip: true;
+    grid := Rectangle {
+        x: 0px; y: 0px;
+        width: min(root.width, root.height * Recording.columns * Recording.cell-width
+            / max(1, Recording.rows * Recording.cell-height));
+        height: Recording.rows * self.ch;
+        clip: true;
+        property <length> cw: self.width / max(1, Recording.columns);
+        property <length> unit: self.cw / max(1, Recording.cell-width);
+        property <length> ch: self.unit * Recording.cell-height;
+        for item[index] in Recording.behind: Placement {
+            draw: item; unit: grid.unit; source: Recording.behind-textures[index];
+        }
+        for line[row] in Recording.grid: Rectangle {
+            x: 0px; y: row * grid.ch; width: grid.width; height: grid.ch;
+            for glyph in line.glyphs: Rectangle {
+                x: glyph.col * grid.cw; y: 0px;
+                width: glyph.span * grid.cw; height: grid.ch;
+                background: Theme.terminal-color(glyph.paper-slot, glyph.paper);
+            }
+        }
+        for item[index] in Recording.inline-images: Placement {
+            draw: item; unit: grid.unit; source: Recording.inline-textures[index];
+        }
+        for line[row] in Recording.grid: Rectangle {
+            x: 0px; y: row * grid.ch; width: grid.width; height: grid.ch;
+            for glyph in line.glyphs: Rectangle {
+                x: glyph.col * grid.cw; y: 0px;
+                width: glyph.span * grid.cw; height: grid.ch; clip: true;
+                property <color> ink: Theme.terminal-color(glyph.ink-slot, glyph.ink).with-alpha(glyph.faint ? 0.5 : 1);
+                Text {
+                    text: glyph.text; font-family: TerminalFont.family;
+                    font-weight: glyph.bold ? 700 : 400; font-italic: glyph.italic;
+                    font-size: grid.ch * 0.79; color: parent.ink;
+                    vertical-alignment: center; horizontal-alignment: center; wrap: no-wrap;
+                }
+                if glyph.underline: Rectangle { y: grid.ch * 0.90; height: grid.unit; background: Theme.terminal-color(glyph.line-slot, glyph.line-color); }
+                if glyph.strike: Rectangle { y: grid.ch / 2; height: grid.unit; background: parent.ink; }
+                if glyph.overline: Rectangle { height: grid.unit; background: parent.ink; }
+            }
+        }
+        for item[index] in Recording.overlays: Placement {
+            draw: item; unit: grid.unit; source: Recording.overlay-textures[index];
+        }
+        if Recording.caret-visible: Rectangle {
+            x: Recording.caret-col * grid.cw;
+            y: Recording.caret-row * grid.ch + (Recording.caret-shape == "underline" ? grid.ch - self.height : 0px);
+            width: Recording.caret-shape == "bar" ? grid.unit * 2 : grid.cw;
+            height: Recording.caret-shape == "underline" ? grid.unit * 2 : grid.ch;
+            property <color> ink: Recording.explicit-caret ? Recording.caret : Theme.ink;
+            background: Recording.caret-shape == "hollow" ? transparent : ink;
+            border-width: grid.unit; border-color: ink;
+        }
+    }
+}

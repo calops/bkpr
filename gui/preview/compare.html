@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bkpr mobile preview · PaperColor comparison</title>
+  <meta name="color-scheme" content="light dark">
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: light-dark(#eee, #222);
+      font: 14px/1.5 system-ui, sans-serif;
+    }
+
+    main {
+      display: grid;
+      /* Leave room for both page insets, the caption, and its bottom margin. */
+      grid-template-columns: repeat(2, minmax(0, min(393px, calc((100dvh - 61px) * .45))));
+      justify-content: safe center;
+      gap: 16px;
+    }
+
+    figure { margin: 0; }
+    figcaption { margin-bottom: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .phone { position: relative; aspect-ratio: 9 / 20; container-type: inline-size; overflow: hidden; }
+
+    iframe {
+      display: block;
+      position: absolute;
+      width: 393px;
+      height: calc(393px * 20 / 9);
+      transform-origin: top left;
+      transform: scale(calc(100cqw / 393px));
+      border: 0;
+      background: light-dark(#fafafa, #131313);
+    }
+
+    .light { color-scheme: only light; }
+    .dark { color-scheme: only dark; }
+  </style>
+</head>
+<body>
+  <noscript>Enable JavaScript to run the Bkpr mobile design preview.</noscript>
+  <main>
+    <figure>
+      <figcaption>PaperColor Light</figcaption>
+      <div class="phone"><iframe class="light" title="PaperColor Light mobile preview"></iframe></div>
+    </figure>
+    <figure>
+      <figcaption>PaperColor Dark</figcaption>
+      <div class="phone"><iframe class="dark" title="PaperColor Dark mobile preview"></iframe></div>
+    </figure>
+  </main>
+  <script>
+    (() => {
+      const frames = [...document.querySelectorAll("iframe")];
+      // The wrapper survives Trunk reloading either frame. Replay accepted
+      // local updates before restoring the selected view.
+      const updates = [];
+      let view = null;
+      let replayIndex = 0;
+      let mirroring = false;
+
+      function bridge(frame) {
+        return frame.contentDocument?.defaultView?.bkprPreviewBridge;
+      }
+
+      function mirror(frame) {
+        const showView = bridge(frame)?.showView;
+        if (!view || !showView) return;
+        mirroring = true;
+        try {
+          showView(...view);
+        } finally {
+          mirroring = false;
+        }
+      }
+
+      window.bkprPreviewComparison = {
+        ready(frame, target) {
+          if (!frames.includes(frame) || bridge(frame) !== target) return;
+          for (const [method, args] of updates) target[method](...args);
+          mirror(frame);
+          if (view?.[1] >= 0) frame.contentWindow.bkprReplay?.show(replayIndex);
+        },
+        replaySelected(source, index) {
+          if (!frames.includes(source)) return;
+          replayIndex = index;
+          for (const frame of frames) {
+            if (frame !== source) frame.contentWindow.bkprReplay?.show(index);
+          }
+        },
+        changed(source, method, args) {
+          if (!frames.includes(source)) return;
+          updates.push([method, args]);
+          for (const frame of frames) {
+            if (frame !== source) bridge(frame)?.[method]?.(...args);
+          }
+        },
+        navigated(source, workspace, pane, remote) {
+          if (mirroring || !frames.includes(source)) return;
+          view = [workspace, pane, remote];
+          for (const frame of frames) {
+            if (frame !== source) mirror(frame);
+          }
+        },
+      };
+      for (const frame of frames) frame.src = "./";
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# Native foreground presentation lab
+
+This Linux binary joins the shared Slint terminal component to the embedded `bkpr-foreground-transport` subscriber. It is not the desktop UX or a backend for the browser. The native window owns the foreground lifetime; closing it signals cancellation and joins its transport worker. Decode off the Slint thread, project on it, bound the handoff, and never retry ambiguous operations. The chooser requests input for the selected, focused pane without taking sizing or clipboard rights. The direct watcher stays passive. Keep fixture keys, hosts, and terminal contents out of persisted configuration and logs.
+
+Supply `--profile PATH --private-key PATH` to enter the shared on-device host editor and session/pane chooser. The profile store belongs in a pre-existing private directory. Supplying both `--session` and `--pane` explicitly follows that session name and pane only when the store identifies one unambiguous remote. The Xvfb smoke fills and replaces a public host pin in the actual editor, opens a live pane, then compares projected Kitty pixels, pane process identity and dimensions before and after detaching.
+
+The catalog preserves session → workspace → pane ownership. **Open chat** opens the selected workspace’s channel history without attaching a pane or marking anything read. Explicit text submissions use the authenticated session user; the subscription, not the submit callback, publishes transcript rows. Back from history restores the workspace cards.
+
+Use the root `.#mobile` dev shell. Build with `CARGO_TARGET_DIR="$PWD/target/mobile-preview" cargo build --locked --manifest-path gui/Cargo.toml -p bkpr-foreground-pane`. For a private Linux OpenSSH and Xvfb workload, run `python3 -I gui/transport-smoke/run.py --pair target/debug --client target/mobile-preview/debug/bkpr-foreground-pane --watch --out target/smoke/foreground-view-fresh` from the repository root as the host user with a new output directory.

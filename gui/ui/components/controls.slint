@@ -1,0 +1,300 @@
+import { Theme } from "theme.slint";
+
+
+export component Caps inherits Text {
+    font-family: Theme.mono;
+    font-weight: 700;
+    font-size: 11px;
+    letter-spacing: 0.8px;
+    color: Theme.muted;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component FormField inherits VerticalLayout {
+    in property <string> label;
+    in property <bool> enabled;
+    in-out property <string> text <=> entry.text;
+    callback accepted();
+    callback focused();
+    private property <bool> editing: entry.has-focus;
+
+    public function focus-entry() { entry.focus(); }
+    changed editing => { if (root.editing) { root.focused(); } }
+
+    spacing: 5px;
+    Caps { text: root.label; accessible-role: none; }
+    Rectangle {
+        height: 44px;
+        background: Theme.canvas;
+        border-radius: Theme.tile-radius;
+        border-width: 1px;
+        border-color: root.editing ? Theme.accent : Theme.rule;
+        animate border-color { duration: Theme.feedback; easing: Theme.curve; }
+
+        Rectangle {
+            x: 10px; width: max(0px, parent.width - 20px);
+            height: parent.height; clip: true;
+            entry := TextInput {
+                private property <length> scroll-x;
+                x: -clamp(self.scroll-x, 0px, max(0px, self.width - parent.width));
+                width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                height: parent.height;
+                enabled: root.enabled;
+                single-line: true;
+                input-method-hints: { capitalization: none, auto-correct: false, auto-complete: false };
+                color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 15px;
+                vertical-alignment: center;
+                accessible-label: root.label;
+                cursor-position-changed(pos) => {
+                    self.scroll-x = clamp(-self.x, pos.x - parent.width + self.text-cursor-width, pos.x);
+                }
+                accepted => { root.accepted(); }
+            }
+        }
+    }
+}
+
+export component HostLabel inherits HorizontalLayout {
+    in property <string> host;
+    spacing: 5px;
+    alignment: start;
+    Image { width: 14px; image-fit: contain; source: @image-url("../icons/server.svg"); colorize: Theme.muted; accessible-role: none; }
+    Caps { text: root.host; color: Theme.secondary; min-width: 0px; }
+}
+
+export component Panel inherits Rectangle {
+    background: Theme.card-face;
+    border-radius: Theme.card-radius;
+    border-width: 1px;
+    border-color: Theme.ink.with-alpha(Theme.dark ? 0.13 : 0.07);
+    drop-shadow-offset-x: 1px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
+    drop-shadow-color: black.with-alpha(Theme.dark ? 0.72 : 0.23);
+
+    @children
+}
+
+export component GlassSurface inherits Rectangle {
+    in property <color> tint: Theme.canvas;
+    in property <float> focus-rim-opacity: 0;
+
+    border-radius: self.height / 2;
+    backdrop-blur: 8px;
+    background: root.tint.with-alpha(Theme.dark ? 0.68 : 0.73);
+    border-width: 1px;
+    border-color: root.focus-rim-opacity > 0
+        ? Theme.accent.with-alpha(root.focus-rim-opacity)
+        : Theme.ink.with-alpha(0.20);
+    animate border-color { duration: Theme.feedback; easing: Theme.curve; }
+    drop-shadow-color: black.with-alpha(Theme.dark ? 0.44 : 0.15);
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 9px;
+
+    @children
+}
+
+export component CardDivider inherits HorizontalLayout {
+    height: 1px;
+    padding-left: 12px;
+    padding-right: 12px;
+    Rectangle { background: Theme.rule; }
+}
+
+export component ActionSurface inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    out property <bool> action-has-focus: root.enabled && keys.has-focus;
+    out property <float> press-progress: root.enabled && hit.pressed ? 1 : 0;
+    out property <float> hover-progress: root.enabled && hit.has-hover ? 1 : 0;
+    animate hover-progress, press-progress { duration: Theme.feedback; easing: Theme.curve; }
+
+    public pure function interaction-color(rest: color, hover: color, press: color) -> color {
+        return press.mix(hover.mix(rest, root.hover-progress), root.press-progress);
+    }
+    callback activated;
+    callback focused;
+
+    public function focus-action() { keys.focus(); }
+
+    border-radius: Theme.tile-radius;
+    border-width: 1px;
+    border-color: root.action-has-focus ? Theme.accent : transparent;
+    background: root.interaction-color(transparent, Theme.hover, Theme.pressed);
+    animate border-color { duration: Theme.feedback; easing: Theme.curve; }
+
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.activated(); } }
+    forward-focus: keys;
+
+
+    @children
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+
+    keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained => { root.focused(); }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component SwitchControl inherits ActionSurface {
+    in property <bool> checked;
+    out property <length> track-space: track.width + 16px;
+    callback toggled(bool);
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    activated => { root.toggled(!root.checked); }
+
+    @children
+
+    track := Rectangle {
+        x: parent.width - self.width - 8px;
+        width: 42px; height: 24px; border-radius: 12px;
+        background: root.checked ? Theme.accent : Theme.ink.with-alpha(0.18);
+        opacity: root.enabled ? 1 : 0.62;
+        animate background { duration: Theme.feedback; easing: Theme.curve; }
+        Rectangle {
+            width: 18px; height: 18px; border-radius: 9px;
+            x: root.checked ? track.width - self.width - 3px : 3px;
+            background: Theme.canvas;
+            animate x { duration: Theme.feedback; easing: Theme.curve; }
+        }
+    }
+}
+
+export component ButtonFace inherits Rectangle {
+    in property <string> caption;
+    in property <image> icon;
+    in property <bool> primary;
+    private property <color> ink: root.primary ? (Theme.dark ? Theme.accent : Theme.info) : Theme.secondary;
+    preferred-width: contents.preferred-width + 20px;
+    height: 38px;
+    border-radius: self.height / 2;
+    background: root.primary ? root.ink.with-alpha(Theme.dark ? 0.14 : 0.08) : Theme.pill-tint;
+    contents := HorizontalLayout {
+        alignment: center; spacing: 6px;
+        Image { width: 15px; source: root.icon; colorize: root.ink; image-fit: contain; accessible-role: none; }
+        Text {
+            text: root.caption; color: root.ink; font-size: 14px; font-weight: 600;
+            vertical-alignment: center; accessible-role: none;
+        }
+    }
+}
+
+export component PillButton inherits ActionSurface {
+    in property <string> caption;
+    in property <image> icon;
+    in property <bool> primary;
+    preferred-width: face.preferred-width;
+    height: 44px;
+    border-radius: self.height / 2;
+    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; primary: root.primary; }
+}
+
+export component GlassIconButton inherits ActionSurface {
+    in property <image> icon;
+    in property <bool> icon-only;
+    in property <angle> icon-rotation;
+    width: root.icon-only ? self.height : 2 * self.inset + glyph.width + self.gap + caption.preferred-width;
+    private property <length> inset: 16px;
+    private property <length> gap: 8px;
+    height: 48px;
+    border-width: 0px;
+    border-color: transparent;
+    background: transparent;
+
+    GlassSurface {
+        tint: root.interaction-color(Theme.canvas, Theme.hover, Theme.pressed);
+        focus-rim-opacity: root.action-has-focus ? 1 : 0;
+    }
+
+    glyph := Image {
+        x: root.icon-only ? (root.width - self.width) / 2 : root.inset;
+        width: 18px; height: parent.height;
+        image-fit: contain; source: root.icon; colorize: root.enabled ? Theme.ink : Theme.muted;
+        transform-rotation: root.icon-rotation;
+        accessible-role: none;
+    }
+    caption := Text {
+        visible: !root.icon-only;
+        x: glyph.x + glyph.width + root.gap;
+        width: self.preferred-width; height: parent.height;
+        text: root.icon-only ? "" : root.label;
+        color: root.enabled ? Theme.ink : Theme.muted;
+        font-size: 14px; font-weight: 600;
+        vertical-alignment: center; accessible-role: none;
+    }
+}
+
+export component BackButton inherits GlassIconButton {
+    in property <length> page-offset;
+    x: self.page-offset + 14px; y: 14px;
+    icon: @image-url("../icons/arrow-left.svg");
+    icon-only: true;
+    height: 44px;
+}
+
+export component SceneScroll inherits Rectangle {
+    in property <length> body-height;
+    in property <bool> enabled: true;
+    in-out property <length> scroll-y <=> viewport.content-y;
+
+    public function scroll-by(delta: length) {
+        viewport.content-y = clamp(viewport.content-y - delta, -root.overflow-height, 0px);
+    }
+
+    public function scroll-to-edge(end: bool) {
+        viewport.content-y = end ? -root.overflow-height : 0px;
+    }
+
+    public function reveal(window-y: length, item-height: length) {
+        let top = window-y - root.absolute-position.y;
+        let bottom = top + item-height;
+        if (top < 0px) {
+            root.scroll-by(top);
+        } else if (bottom > root.height) {
+            root.scroll-by(bottom - root.height);
+        }
+    }
+
+    private property <length> overflow-height: max(0px, root.body-height - root.height);
+
+    viewport := Flickable {
+        content-width: root.width;
+        content-height: max(root.height, root.body-height);
+        interactive: root.enabled;
+        @children
+    }
+
+    thumb := Rectangle {
+        visible: root.overflow-height > 0px;
+        x: root.width - 6px;
+        y: 3px + max(0px, root.height - 6px - self.height)
+            * clamp(-viewport.content-y / max(1px, root.overflow-height), 0, 1);
+        width: 3px;
+        height: min(max(0px, root.height - 6px), max(24px, (root.height - 6px) * (root.height / max(1px, root.body-height))));
+        border-radius: 2px;
+        background: Theme.muted.with-alpha(0.52);
+    }
+}

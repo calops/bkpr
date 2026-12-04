@@ -1,0 +1,1441 @@
+//! Foreground proof of embedded SSH and Bkpr native session attachment.
+
+use anyhow::{Context, Result, bail, ensure};
+use bkpr_protocol::{
+    ClientAuthority, Operation, PROTOCOL_VERSION, PaneRequest, Payload, Request, Response,
+    SessionInfo, Size,
+    remote_wire::{self, Control, Hello, Welcome},
+    scene_wire,
+    wire::{self, Kind},
+};
+use futures::future::poll_fn;
+use p256::{
+    ecdsa::{Signature, VerifyingKey, signature::Verifier as _},
+    pkcs8::DecodePublicKey as _,
+};
+use russh::{
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, Sig, client, keys,
+    keys::ssh_encoding::Encode as _,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    future::Future,
+    net::{Shutdown, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
+};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+
+mod catalog;
+mod chat;
+mod observer;
+mod pane_input;
+mod profile;
+pub use profile::{HostProfile, HostProfiles, SavedProfile};
+
+pub use catalog::{
+    PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,
+    list_existing_sessions,
+};
+pub use chat::{
+    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MAX_POST_BYTES,
+    MessageEntry, PostOutcome, list_workspace_channels, new_post_key, post_channel,
+    read_channel_history, watch_channel,
+};
+pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
+pub use pane_input::{
+    PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
+    pane_input_channel,
+};
+
+const MAX_METADATA: usize = 8 * 1024 * 1024;
+const MAX_ACK: usize = 64 * 1024;
+
+/// Explicit connection settings; no OpenSSH config, environment identity or DNS lookup.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Numeric SSH socket address, including port.
+    pub address: SocketAddr,
+    /// SSH account used for explicit public-key authentication.
+    pub username: String,
+    /// Absolute UTF-8 path to the remote Bkpr CLI executable.
+    pub remote_bkpr_bin: String,
+}
+
+/// Out-of-band Ed25519 host trust, frozen for use across SSH connections.
+#[derive(Clone, Copy)]
+pub struct HostPin(keys::ssh_key::public::Ed25519PublicKey);
+
+impl HostPin {
+    /// Read an OpenSSH public key file once, rejecting malformed or non-Ed25519 keys.
+    pub fn read(path: &Path) -> Result<Self> {
+        let key = keys::load_public_key(path).context("reading explicit SSH host key pin")?;
+        Self::from_key(&key)
+    }
+
+    fn from_key(key: &keys::PublicKey) -> Result<Self> {
+        key.key_data()
+            .ed25519()
+            .copied()
+            .map(Self)
+            .context("SSH host pin must be Ed25519")
+    }
+}
+
+/// Explicit SSH user credentials, used only after verification of the pinned host.
+pub struct UserIdentity {
+    key: UserKey,
+    expected: OnceLock<keys::PublicKey>,
+}
+
+enum UserKey {
+    Ed25519File(PathBuf),
+    SecureSigner(Arc<dyn SecureSigner>),
+}
+
+impl UserIdentity {
+    /// Use an unencrypted Ed25519 OpenSSH private key. The first public key
+    /// loaded after host verification is bound for the lifetime of this identity.
+    pub fn ed25519_file(path: PathBuf) -> Self {
+        Self {
+            key: UserKey::Ed25519File(path),
+            expected: OnceLock::new(),
+        }
+    }
+
+    /// Use a non-exportable P-256 signer. Bind its first verified public key.
+    pub fn secure_signer(signer: Arc<dyn SecureSigner>) -> Self {
+        Self {
+            key: UserKey::SecureSigner(signer),
+            expected: OnceLock::new(),
+        }
+    }
+
+    fn check(&self, key: &keys::PublicKey) -> Result<()> {
+        let expected = self.expected.get_or_init(|| key.clone());
+        ensure!(
+            expected.key_data() == key.key_data(),
+            AuthorityChanged("SSH user key changed")
+        );
+        Ok(())
+    }
+}
+
+/// The previously selected transport identity or native scope is no longer authorized.
+#[derive(Debug)]
+pub struct AuthorityChanged(
+    /// Short diagnostic describing which authority check failed.
+    pub &'static str,
+);
+
+impl std::fmt::Display for AuthorityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AuthorityChanged {}
+
+/// Synchronous access to one non-exportable P-256 identity.
+///
+/// The transport invokes these methods on blocking workers, never on the async I/O
+/// thread. Dropping the exchange closes its socket but cannot interrupt a provider
+/// call already in progress.
+pub trait SecureSigner: Send + Sync {
+    /// Return the identity's public key as DER-encoded SubjectPublicKeyInfo.
+    fn public_key_spki_der(&self) -> Result<Vec<u8>>;
+
+    /// Sign the full SSH message using ECDSA with SHA-256, returning a DER signature.
+    ///
+    /// `message` is not a digest. Return an error if this identity can no longer sign.
+    fn sign_p256_der(&self, message: &[u8]) -> Result<Vec<u8>>;
+}
+
+/// Validate a DER-encoded P-256 SubjectPublicKeyInfo and convert it to an SSH public key.
+///
+/// The result can be used to derive the OpenSSH key line and fingerprint without loading
+/// any private key material.
+pub fn p256_public_key(spki: &[u8]) -> Result<keys::PublicKey> {
+    Ok(p256_ssh_key(&p256_verifying_key(spki)?))
+}
+
+/// Return the canonical OpenSSH `authorized_keys` line for a DER-encoded P-256 public key.
+pub fn openssh_public_key(spki: &[u8]) -> Result<String> {
+    Ok(p256_public_key(spki)?.to_openssh()?)
+}
+
+fn p256_verifying_key(spki: &[u8]) -> Result<VerifyingKey> {
+    VerifyingKey::from_public_key_der(spki).context("decoding P-256 SSH user public key")
+}
+
+fn p256_ssh_key(key: &VerifyingKey) -> keys::PublicKey {
+    keys::ssh_key::public::EcdsaPublicKey::from(key).into()
+}
+
+/// Native metadata receipt, returned only after attachment and helper closure are confirmed.
+#[derive(Serialize)]
+pub struct Inspection {
+    /// Exact live session identity returned by both helper and native daemon.
+    pub session: SessionInfo,
+    /// Metadata from the authenticated native Inspect request.
+    pub inspect: Value,
+    /// Bounded visible scene sample, present only for an explicitly selected pane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneSample>,
+    /// The native daemon acknowledged detach of this attachment.
+    pub detached: bool,
+}
+
+/// Geometry, revision and top-left text sampled from one decoded canonical scene.
+#[derive(Serialize)]
+pub struct PaneSample {
+    /// Exact pane ID passed to the native read-only Inspect operation.
+    pub pane_id: String,
+    /// Canonical frame revision.
+    pub scene_revision: u64,
+    /// Canonical grid and cell-pixel geometry.
+    pub size: Size,
+    /// Text of up to four rows and 32 cells per row, excluding concealed text.
+    pub sample: Vec<String>,
+}
+
+/// Attach once to an existing session, inspect it, and detach without creating or closing it.
+///
+/// The SSH user identity is loaded only after verification of the frozen host
+/// pin. This requires a Tokio I/O/time runtime.
+/// Selecting a pane additionally reads its current scene without granting a view,
+/// sizing rights, input or clipboard access. The deadline covers the exchange
+/// from connect through detach. Timeout, error or dropping the future closes
+/// the owned connection without retrying any request.
+pub async fn inspect_existing(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session_name: String,
+    pane: Option<String>,
+    deadline: Duration,
+) -> Result<Inspection> {
+    let prepared = prepare(config, pin, session_name, None)?;
+    let (session, (inspect, pane)) = timeout(
+        deadline,
+        exchange(config, identity, prepared, None, async move |client, _| {
+            inspect(client, pane).await
+        }),
+    )
+    .await
+    .context("foreground SSH transport deadline expired")??;
+    Ok(Inspection {
+        session,
+        inspect,
+        pane,
+        detached: true,
+    })
+}
+
+struct SessionFence<'a> {
+    session_id: &'a str,
+    daemon_id: &'a str,
+    session_instance_id: Option<&'a str>,
+}
+
+impl SessionFence<'_> {
+    fn validate(&self) -> Result<()> {
+        validate_identity(self.session_id, "session ID")?;
+        validate_identity(self.daemon_id, "daemon ID")?;
+        if let Some(instance) = self.session_instance_id {
+            validate_identity(instance, "session instance ID")?;
+        }
+        Ok(())
+    }
+
+    fn check(&self, session: &SessionInfo) -> Result<()> {
+        ensure!(
+            session.session_id == self.session_id && session.daemon_id == self.daemon_id,
+            AuthorityChanged("selected session identity changed")
+        );
+        ensure!(
+            self.session_instance_id
+                .is_none_or(|instance| session.session_instance_id == instance),
+            AuthorityChanged("selected session instance changed")
+        );
+        Ok(())
+    }
+}
+
+fn validate_identity(id: &str, field: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= remote_wire::MAX_IDENTITY
+            && !id.chars().any(char::is_control),
+        "invalid or excessive {field}"
+    );
+    Ok(())
+}
+
+struct PreparedNative<'a> {
+    exec: PreparedExec,
+    hello: Hello,
+    fence: Option<SessionFence<'a>>,
+}
+
+fn prepare<'a>(
+    config: &Config,
+    pin: &HostPin,
+    session_name: String,
+    fence: Option<SessionFence<'a>>,
+) -> Result<PreparedNative<'a>> {
+    if let Some(fence) = &fence {
+        fence.validate()?;
+    }
+    let exec = prepare_exec(config, pin, ExecCommand::Helper)?;
+    let mut hello = Hello {
+        session_name,
+        native_family: PROTOCOL_VERSION,
+        required_capabilities: wire::SUPPORTED_CAPABILITIES,
+        connection_nonce: [0; remote_wire::NONCE_LEN],
+        forward_agent: false,
+    };
+    hello.validate()?;
+    getrandom::fill(&mut hello.connection_nonce)
+        .map_err(|error| anyhow::anyhow!("obtaining remote handshake nonce: {error}"))?;
+    Ok(PreparedNative { exec, hello, fence })
+}
+
+#[derive(Clone, Copy)]
+enum ExecCommand {
+    Helper,
+    List,
+}
+
+impl ExecCommand {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Helper => "existing-session helper",
+            Self::List => "session catalog",
+        }
+    }
+}
+
+struct PreparedExec {
+    command: String,
+    pin: HostPin,
+    kind: ExecCommand,
+}
+
+fn prepare_exec(config: &Config, pin: &HostPin, kind: ExecCommand) -> Result<PreparedExec> {
+    let command = exec_command(&config.remote_bkpr_bin, kind)?;
+    ensure!(!config.username.is_empty(), "SSH username is empty");
+    Ok(PreparedExec {
+        command,
+        pin: *pin,
+        kind,
+    })
+}
+
+struct SshExec {
+    ssh: client::Handle<PinnedHost>,
+    channel: Channel<client::Msg>,
+    owned: AbortSocket,
+}
+
+async fn open_exec(
+    config: &Config,
+    identity: &UserIdentity,
+    PreparedExec { command, pin, kind }: PreparedExec,
+    exit: Option<oneshot::Sender<Result<()>>>,
+) -> Result<SshExec> {
+    let socket = TcpStream::connect(config.address)
+        .await
+        .context("connecting to SSH address")?;
+    socket.set_nodelay(true)?;
+    let socket = socket.into_std()?;
+    let owned = AbortSocket(socket.try_clone()?);
+    let mut ssh_config = client::Config {
+        preferred: russh::Preferred {
+            key: std::borrow::Cow::Borrowed(&[keys::Algorithm::Ed25519]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if matches!(kind, ExecCommand::List) {
+        // The byte budgets in the collector also apply to messages read before
+        // completion. Keep Russh's separately queued payloads bounded.
+        ssh_config.channel_buffer_size = 1;
+        ssh_config.window_size = 64 * 1024;
+        ssh_config.maximum_packet_size = 16 * 1024;
+    }
+    let mut ssh = client::connect_stream(
+        Arc::new(ssh_config),
+        TcpStream::from_std(socket)?,
+        PinnedHost { pin, exit },
+    )
+    .await
+    .context("negotiating pinned SSH connection")?;
+    authenticate(&mut ssh, &config.username, identity).await?;
+    let mut channel = ssh
+        .channel_open_session()
+        .await
+        .map_err(|error| {
+            if matches!(
+                error,
+                russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)
+            ) {
+                anyhow::Error::new(error).context(AuthorityChanged("SSH exec channel rejected"))
+            } else {
+                anyhow::Error::new(error)
+            }
+        })
+        .context("opening SSH exec channel")?;
+    channel
+        .exec(true, command)
+        .await
+        .with_context(|| format!("requesting {}", kind.label()))?;
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => break,
+            // OpenSSH can expand the newly opened channel's send window
+            // while processing the exec request, before its reply.
+            Some(ChannelMsg::WindowAdjusted { .. }) => {}
+            Some(ChannelMsg::Failure) => {
+                return Err(AuthorityChanged("SSH exec request rejected").into());
+            }
+            None | Some(ChannelMsg::Close | ChannelMsg::Eof) => {
+                bail!("SSH channel closed before {} exec reply", kind.label())
+            }
+            Some(message) => bail!(
+                "unexpected SSH channel message before {} exec reply: {:?}",
+                kind.label(),
+                std::mem::discriminant(&message)
+            ),
+        }
+    }
+    Ok(SshExec {
+        ssh,
+        channel,
+        owned,
+    })
+}
+
+async fn disconnect_ssh(ssh: client::Handle<PinnedHost>) -> Result<()> {
+    ssh.disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .context("disconnecting SSH")?;
+    // Russh may report channel teardown after the disconnect request. Callers
+    // invoke this only after the clean command exit has been confirmed.
+    match ssh.await {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<russh::Error>(),
+                Some(russh::Error::Disconnect)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).context("waiting for SSH disconnect"),
+    }
+}
+
+async fn exchange<T>(
+    config: &Config,
+    identity: &UserIdentity,
+    PreparedNative { exec, hello, fence }: PreparedNative<'_>,
+    shutdown_timeout: Option<Duration>,
+    work: impl AsyncFnOnce(&mut NativeClient<'_>, &mut NativeStream) -> Result<T>,
+) -> Result<(SessionInfo, T)> {
+    let (exit, helper_exit) = oneshot::channel();
+    let SshExec {
+        ssh,
+        channel,
+        owned: _owned,
+    } = open_exec(config, identity, exec, Some(exit)).await?;
+
+    let mut mux_config = yamux::Config::default();
+    mux_config
+        .set_max_num_streams(8)
+        .set_max_connection_receive_window(Some(4 * 1024 * 1024))
+        .set_read_after_close(false);
+    let (mut read, write) = channel.split();
+    let (open, requests) = mpsc::channel(1);
+    let mut workers = JoinSet::new();
+    workers.spawn(async move {
+        // Borrow the reader so Yamux EOF does not close the SSH channel
+        // before OpenSSH has delivered the helper's exit-status message.
+        let io = tokio::io::join(read.make_reader(), write.make_writer()).compat();
+        let mux = yamux::Connection::new(io, mux_config, yamux::Mode::Client);
+        drive_mux(mux, requests).await
+    });
+    let (mut control, session, result) = tokio::select! {
+        biased;
+        result = with_registration(&open, hello, fence, shutdown_timeout, work) => result?,
+        finished = workers.join_next() => {
+            finished.context("missing SSH multiplexer driver")??.context("SSH multiplexer failed")?;
+            bail!("SSH multiplexer stopped before native detach");
+        }
+    };
+    during_shutdown(shutdown_timeout, async {
+        send_control(&mut control, Control::Close)
+            .await
+            .context("closing the Bkpr helper lease")?;
+        // Yamux flush is only local queueing; the helper's SSH exit status
+        // confirms it consumed Close, not just that we queued it.
+        helper_exit
+            .await
+            .context("missing Bkpr helper exit status")??;
+        disconnect_ssh(ssh).await
+    })
+    .await?;
+    Ok((session, result))
+}
+
+async fn authenticate(
+    ssh: &mut client::Handle<PinnedHost>,
+    username: &str,
+    identity: &UserIdentity,
+) -> Result<()> {
+    let authenticated = match &identity.key {
+        UserKey::Ed25519File(path) => {
+            let private_key = keys::load_secret_key(path, None)
+                .context(AuthorityChanged("reading explicit SSH private key"))?;
+            ensure!(
+                private_key.algorithm() == keys::Algorithm::Ed25519,
+                AuthorityChanged("SSH private key must be Ed25519")
+            );
+            identity.check(private_key.public_key())?;
+            ssh.authenticate_publickey(
+                username,
+                keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None),
+            )
+            .await
+            .context("authenticating with the explicit SSH private key")?
+        }
+        UserKey::SecureSigner(secure) => {
+            let provider = Arc::clone(secure);
+            let key = tokio::task::spawn_blocking(move || {
+                let spki = provider
+                    .public_key_spki_der()
+                    .context(AuthorityChanged("loading secure SSH identity"))?;
+                p256_verifying_key(&spki).context(AuthorityChanged("invalid secure SSH identity"))
+            })
+            .await
+            .context("loading SSH user public key on the blocking worker")??;
+            let public_key = p256_ssh_key(&key);
+            identity.check(&public_key)?;
+            let mut signer = P256SshSigner { secure, key };
+            // Russh's hash argument selects RSA variants; nistp256 fixes SHA-256.
+            ssh.authenticate_publickey_with(username, public_key, None, &mut signer)
+                .await
+                .context("authenticating with the secure SSH signer")?
+        }
+    };
+    ensure!(
+        authenticated.success(),
+        AuthorityChanged("SSH public-key authentication rejected")
+    );
+    Ok(())
+}
+
+struct P256SshSigner<'a> {
+    secure: &'a Arc<dyn SecureSigner>,
+    key: VerifyingKey,
+}
+
+impl russh::Signer for P256SshSigner<'_> {
+    type Error = anyhow::Error;
+
+    async fn auth_sign(
+        &mut self,
+        _: &keys::agent::AgentIdentity,
+        _: Option<keys::HashAlg>,
+        message: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let secure = Arc::clone(self.secure);
+        let (mut message, der) = tokio::task::spawn_blocking(move || {
+            let der = secure
+                .sign_p256_der(&message)
+                .context(AuthorityChanged("signing SSH user authentication"))?;
+            Ok::<_, anyhow::Error>((message, der))
+        })
+        .await
+        .context("signing SSH user authentication on the blocking worker")??;
+        let signature = Signature::from_der(&der)
+            .context(AuthorityChanged("decoding P-256 SSH signature DER"))?;
+        self.key
+            .verify(&message, &signature)
+            .context(AuthorityChanged(
+                "SSH signature does not match the advertised P-256 identity",
+            ))?;
+        // Russh expects the original transcript with one SSH string appended.
+        keys::ssh_key::Signature::try_from(signature)?.encode_prefixed(&mut message)?;
+        Ok(message)
+    }
+}
+
+async fn during_shutdown<T>(
+    deadline: Option<Duration>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if let Some(deadline) = deadline {
+        timeout(deadline, work)
+            .await
+            .context("foreground SSH shutdown deadline expired")?
+    } else {
+        work.await
+    }
+}
+
+// Russh drives its socket in a task. Shut it down synchronously on cancellation
+// even if the SSH handshake had not yet returned a session handle.
+struct AbortSocket(std::net::TcpStream);
+
+impl Drop for AbortSocket {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+struct PinnedHost {
+    pin: HostPin,
+    exit: Option<oneshot::Sender<Result<()>>>,
+}
+
+impl client::Handler for PinnedHost {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(&mut self, received: &keys::PublicKeyOrCertificate) -> Result<bool> {
+        ensure!(
+            matches!(received, keys::PublicKeyOrCertificate::PublicKey { key, .. } if key.key_data().ed25519() == Some(&self.pin.0)),
+            AuthorityChanged("SSH host key pin mismatch")
+        );
+        Ok(true)
+    }
+
+    async fn exit_status(
+        &mut self,
+        _: ChannelId,
+        status: u32,
+        _: &mut client::Session,
+    ) -> Result<()> {
+        if let Some(exit) = self.exit.take() {
+            let _ = exit.send(if status == 0 {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Bkpr helper exited with status {status}"))
+            });
+        }
+        Ok(())
+    }
+
+    async fn exit_signal(
+        &mut self,
+        _: ChannelId,
+        _: Sig,
+        _: bool,
+        _: &str,
+        _: &str,
+        _: &mut client::Session,
+    ) -> Result<()> {
+        if let Some(exit) = self.exit.take() {
+            let _ = exit.send(Err(anyhow::anyhow!("Bkpr helper terminated by a signal")));
+        }
+        Ok(())
+    }
+
+    async fn channel_close(&mut self, _: ChannelId, _: &mut client::Session) -> Result<()> {
+        if let Some(exit) = self.exit.take() {
+            let _ = exit.send(Err(anyhow::anyhow!(
+                "SSH channel closed before helper exit status"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_remote_bkpr_bin(executable: &str) -> Result<()> {
+    ensure!(
+        Path::new(executable).is_absolute() && !executable.chars().any(char::is_control),
+        "remote_bkpr_bin must be an absolute path without control characters"
+    );
+    Ok(())
+}
+
+fn exec_command(executable: &str, kind: ExecCommand) -> Result<String> {
+    validate_remote_bkpr_bin(executable)?;
+    // Match the native helper's POSIX single-quote convention. Session names
+    // travel only in Hello, never in the remote shell command.
+    let mut command = String::with_capacity(executable.len() + 31);
+    command.push_str("exec '");
+    for ch in executable.chars() {
+        if ch == '\'' {
+            command.push_str("'\\''");
+        } else {
+            command.push(ch);
+        }
+    }
+    command.push_str(match kind {
+        ExecCommand::Helper => "' __remote-helper --stdio",
+        ExecCommand::List => "' list",
+    });
+    Ok(command)
+}
+
+type Open = oneshot::Sender<yamux::Stream>;
+
+async fn drive_mux(
+    mut mux: yamux::Connection<impl futures::io::AsyncRead + futures::io::AsyncWrite + Unpin>,
+    mut opens: mpsc::Receiver<Open>,
+) -> Result<()> {
+    let mut pending = None;
+    loop {
+        tokio::select! {
+            open = opens.recv(), if pending.is_none() => {
+                let Some(open) = open else { return Ok(()); };
+                pending = Some(open);
+            }
+            opened = poll_fn(|cx| {
+                match mux.poll_next_inbound(cx) {
+                    Poll::Ready(Some(Ok(_))) => return Poll::Ready(Err(anyhow::anyhow!("helper opened an unsolicited Yamux stream"))),
+                    Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(error.into())),
+                    Poll::Ready(None) => return Poll::Ready(Err(anyhow::anyhow!("helper closed Yamux transport"))),
+                    Poll::Pending => {}
+                }
+                if pending.is_some() {
+                    mux.poll_new_outbound(cx).map(|result| result.map_err(Into::into))
+                } else {
+                    Poll::Pending
+                }
+            }) => {
+                let stream = opened?;
+                if let Some(reply) = pending.take() {
+                    let _ = reply.send(stream);
+                }
+            }
+        }
+    }
+}
+
+async fn open_stream(opens: &mpsc::Sender<Open>) -> Result<yamux::Stream> {
+    let (reply, stream) = oneshot::channel();
+    opens.send(reply).await.context("Yamux driver is closed")?;
+    stream.await.context("Yamux stream open abandoned")
+}
+
+type NativeStream = tokio_util::compat::Compat<yamux::Stream>;
+
+async fn with_registration<T>(
+    opens: &mpsc::Sender<Open>,
+    hello: Hello,
+    fence: Option<SessionFence<'_>>,
+    shutdown_timeout: Option<Duration>,
+    work: impl AsyncFnOnce(&mut NativeClient<'_>, &mut NativeStream) -> Result<T>,
+) -> Result<(NativeStream, SessionInfo, T)> {
+    let mut control = open_stream(opens).await?.compat();
+    let hello = Control::Hello(hello);
+    let mut codec = remote_wire::Codec::new();
+    send_control_frame(&mut control, codec.encode(&hello)?)
+        .await
+        .context("sending Bkpr Hello")?;
+    let welcome = match recv_control(&mut control)
+        .await
+        .context("reading Bkpr Welcome")?
+    {
+        Control::Welcome(welcome) => welcome,
+        Control::Failure(failure) => {
+            let error = anyhow::anyhow!("remote helper rejected session: {}", failure.message);
+            return Err(if fence.is_some() {
+                error.context(AuthorityChanged("selected session is unavailable"))
+            } else {
+                error
+            });
+        }
+        _ => bail!("remote helper did not return Welcome"),
+    };
+    let Control::Hello(hello) = hello else {
+        unreachable!()
+    };
+    welcome.validate_for(&hello).context(AuthorityChanged(
+        "remote helper did not confirm the requested session",
+    ))?;
+    let session = &welcome.session;
+    if let Some(fence) = fence {
+        fence.check(session)?;
+    }
+    let result = under_lease(&mut control, &welcome, async {
+        let mut lifetime = open_stream(opens).await?.compat();
+        let mut codec = wire::Codec::new();
+        let mut framed = Vec::new();
+        let register = Request::new(Operation::ClientRegister {
+            session_id: session.session_id.clone(),
+            daemon_id: session.daemon_id.clone(),
+            session_instance_id: session.session_instance_id.clone(),
+        });
+        let registered: Registration = serde_json::from_value(control_payload(
+            native_request(
+                &mut lifetime,
+                codec.encode_request(&register)?,
+                &mut framed,
+                MAX_ACK,
+            )
+            .await
+            .context("registering exact native session")?,
+        )?)
+        .context("decoding native registration")?;
+        ensure!(
+            registered.session == *session,
+            AuthorityChanged("native session changed during registration")
+        );
+        let authority = registered.client;
+        ensure!(
+            !authority.client_id.is_empty() && !authority.token.is_empty(),
+            "native authority was empty"
+        );
+
+        let mut client = NativeClient {
+            opens,
+            codec,
+            framed,
+            authority: &authority,
+        };
+        let activated = control_payload(
+            client
+                .request(
+                    &Operation::ClientActivate {
+                        detach_others: false,
+                        agent_socket: None,
+                    },
+                    MAX_ACK,
+                )
+                .await
+                .context("activating native attachment")?,
+        )?;
+        ensure!(
+            activated.get("activated").and_then(Value::as_bool) == Some(true),
+            "missing native activation receipt"
+        );
+        let result = work(&mut client, &mut lifetime).await?;
+        during_shutdown(shutdown_timeout, async {
+            let detached = control_payload(
+                client
+                    .request(&Operation::ClientDetach, MAX_ACK)
+                    .await
+                    .context("detaching native attachment")?,
+            )?;
+            ensure!(
+                detached.get("detached").and_then(Value::as_bool) == Some(true),
+                "missing native detach receipt"
+            );
+            Ok(())
+        })
+        .await?;
+        drop(lifetime);
+        Ok(result)
+    })
+    .await?;
+    Ok((control, welcome.session, result))
+}
+
+async fn inspect(
+    client: &mut NativeClient<'_>,
+    pane: Option<String>,
+) -> Result<(Value, Option<PaneSample>)> {
+    let inspect = control_payload(
+        client
+            .request(&Operation::Inspect, MAX_METADATA)
+            .await
+            .context("inspecting native session metadata")?,
+    )?;
+    ensure!(
+        inspect.get("registry").is_some_and(Value::is_object),
+        "missing native registry metadata"
+    );
+    let pane = if let Some(pane_id) = pane {
+        let payload = client
+            .pane(&pane_id, PaneRequest::Inspect, wire::MAX_RESPONSE)
+            .await
+            .context("inspecting native pane scene")?;
+        Some(pane_sample(pane_id, payload)?)
+    } else {
+        None
+    };
+    Ok((inspect, pane))
+}
+
+fn pane_sample(pane_id: String, payload: Payload) -> Result<PaneSample> {
+    let Payload::Pane(reply) = payload else {
+        bail!("native pane inspection did not return pane metadata");
+    };
+    let bytes = reply
+        .scene
+        .context("native pane inspection did not return a canonical scene")?;
+    let scene = scene_wire::decode(&bytes).context("decoding canonical pane scene")?;
+    let mut scene_revision = 0;
+    let mut frame = None;
+    scene.apply(&mut scene_revision, &mut frame)?;
+    let frame = frame.context("decoded pane scene did not install a frame")?;
+    let sample = frame
+        .rows
+        .iter()
+        .take(4)
+        .map(|row| {
+            let mut text = String::new();
+            for cell in row.cells.iter().take(32) {
+                if cell.width != 0 {
+                    if cell.style.invisible || cell.text.is_empty() {
+                        for _ in 0..cell.width {
+                            text.push(' ');
+                        }
+                    } else {
+                        text.push_str(&cell.text);
+                    }
+                }
+            }
+            text.truncate(text.trim_end_matches(' ').len());
+            text
+        })
+        .collect();
+    Ok(PaneSample {
+        pane_id,
+        scene_revision,
+        size: frame.size,
+        sample,
+    })
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    client: ClientAuthority,
+    session: SessionInfo,
+}
+
+struct NativeClient<'a> {
+    opens: &'a mpsc::Sender<Open>,
+    codec: wire::Codec,
+    framed: Vec<u8>,
+    authority: &'a ClientAuthority,
+}
+
+impl<'a> NativeClient<'a> {
+    fn fork(&self) -> Self {
+        Self {
+            opens: self.opens,
+            codec: wire::Codec::new(),
+            framed: Vec::new(),
+            authority: self.authority,
+        }
+    }
+
+    async fn request(&mut self, operation: &Operation, limit: usize) -> Result<Payload> {
+        native_payload(self.request_response(operation, limit, || Ok(())).await?)
+    }
+
+    async fn request_response(
+        &mut self,
+        operation: &Operation,
+        limit: usize,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<Response> {
+        let mut stream = open_stream(self.opens).await?.compat();
+        native_response(
+            &mut stream,
+            self.codec
+                .encode_client_request(self.authority, operation)?,
+            &mut self.framed,
+            limit,
+            before_write,
+        )
+        .await
+    }
+
+    async fn pane(&mut self, pane_id: &str, request: PaneRequest, limit: usize) -> Result<Payload> {
+        self.request(
+            &Operation::Pane {
+                pane_id: pane_id.to_owned(),
+                request,
+            },
+            limit,
+        )
+        .await
+    }
+}
+
+async fn native_request(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    payload: &[u8],
+    framed: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Payload> {
+    native_payload(native_response(stream, payload, framed, limit, || Ok(())).await?)
+}
+
+async fn native_response(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    payload: &[u8],
+    framed: &mut Vec<u8>,
+    limit: usize,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<Response> {
+    framed.clear();
+    framed.try_reserve_exact(wire::HEADER_LEN + payload.len())?;
+    wire::write_frame(framed, Kind::Request, payload)?;
+    before_write()?;
+    stream.write_all(framed).await?;
+    stream.flush().await?;
+    // Do not half-close a native request: the helper interprets request EOF as cancellation.
+    let mut header = [0; wire::HEADER_LEN];
+    stream.read_exact(&mut header).await?;
+    let length = wire::frame_payload_len(&header, Kind::Response, limit)?;
+    let mut payload = vec![0; length];
+    stream.read_exact(&mut payload).await?;
+    wire::decode_response_owned(payload)
+}
+
+fn native_payload(response: Response) -> Result<Payload> {
+    if !response.ok {
+        let error = anyhow::anyhow!(
+            "native request failed: {:?}",
+            response.error.as_deref().unwrap_or("no diagnostic")
+        );
+        return Err(
+            if matches!(
+                response.failure,
+                Some(bkpr_protocol::RequestFailure::Busy { .. })
+            ) {
+                error
+            } else {
+                error.context(AuthorityChanged("native request was rejected"))
+            },
+        );
+    }
+    ensure!(
+        response.error.is_none() && response.failure.is_none(),
+        "contradictory native success receipt"
+    );
+    response
+        .result
+        .context("native response omitted its payload")
+}
+
+fn control_payload(payload: Payload) -> Result<Value> {
+    match payload {
+        Payload::Control(value) => Ok(value),
+        _ => bail!("native request did not return control metadata"),
+    }
+}
+
+async fn under_lease<T>(
+    control: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    welcome: &Welcome,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let heartbeat = Duration::from_millis(welcome.heartbeat_interval_ms.into());
+    let lease = Duration::from_millis(welcome.lease_timeout_ms.into());
+    let mut ticks = interval_at(Instant::now() + heartbeat, heartbeat);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut sequence = 0;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = ticks.tick() => {
+                sequence += 1;
+                // Finish each round trip before returning so Close never follows
+                // a partially written heartbeat on the same stream.
+                timeout(lease, async {
+                    send_control(control, Control::Ping { sequence }).await?;
+                    ensure!(recv_control(control).await? == (Control::Pong { sequence }), "invalid remote heartbeat reply");
+                    Ok::<_, anyhow::Error>(())
+                }).await.context("remote heartbeat deadline expired")??;
+            }
+        }
+    }
+}
+
+async fn recv_control(stream: &mut (impl AsyncRead + Unpin)) -> Result<Control> {
+    let mut header = [0; remote_wire::HEADER_LEN];
+    stream.read_exact(&mut header).await?;
+    let mut payload = vec![0; remote_wire::frame_payload_len(&header)?];
+    stream.read_exact(&mut payload).await?;
+    remote_wire::decode(&payload)
+}
+
+async fn send_control(stream: &mut (impl AsyncWrite + Unpin), control: Control) -> Result<()> {
+    let mut codec = remote_wire::Codec::new();
+    send_control_frame(stream, codec.encode(&control)?).await
+}
+
+async fn send_control_frame(stream: &mut (impl AsyncWrite + Unpin), payload: &[u8]) -> Result<()> {
+    stream
+        .write_all(&remote_wire::encode_frame(payload)?)
+        .await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::{
+        ecdsa::{SigningKey, signature::Signer as _},
+        pkcs8::EncodePublicKey as _,
+    };
+    use russh::server;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        thread::{self, ThreadId},
+    };
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn helper_uses_existing_session_mode_and_quotes_only_the_path() {
+        assert_eq!(
+            exec_command("/a b/c'd;$HOME", ExecCommand::Helper).unwrap(),
+            "exec '/a b/c'\\''d;$HOME' __remote-helper --stdio"
+        );
+        assert!(exec_command("relative/bkpr", ExecCommand::Helper).is_err());
+        assert!(exec_command("/no\nnewline", ExecCommand::Helper).is_err());
+    }
+
+    #[test]
+    fn list_exec_quotes_the_path_and_passes_only_the_fixed_subcommand() {
+        assert_eq!(
+            exec_command("/a b/c'd;$HOME", ExecCommand::List).unwrap(),
+            "exec '/a b/c'\\''d;$HOME' list"
+        );
+        assert!(exec_command("relative/bkpr", ExecCommand::List).is_err());
+        assert!(exec_command("/no\nnewline", ExecCommand::List).is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatch_is_possible_even_if_the_request_stream_fails_mid_write() {
+        let (mut client, mut peer) = tokio::io::duplex(1);
+        let mut codec = wire::Codec::new();
+        let request = codec
+            .encode_request(&Request::new(Operation::Inspect))
+            .unwrap();
+        let mut framed = Vec::new();
+        let mut dispatch_possible = false;
+        let (response, ()) = tokio::join!(
+            native_response(&mut client, request, &mut framed, MAX_ACK, || {
+                dispatch_possible = true;
+                Ok(())
+            }),
+            async move {
+                assert_eq!(peer.read_u8().await.unwrap(), b'B');
+                drop(peer);
+            }
+        );
+        assert!(response.is_err());
+        assert!(dispatch_possible);
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_selections_stop_before_native_registration() {
+        for (fence, diagnostic) in [
+            (
+                SessionFence {
+                    session_id: "other-session",
+                    daemon_id: "daemon",
+                    session_instance_id: None,
+                },
+                "selected session identity changed",
+            ),
+            (
+                SessionFence {
+                    session_id: "session",
+                    daemon_id: "older-daemon",
+                    session_instance_id: None,
+                },
+                "selected session identity changed",
+            ),
+            (
+                SessionFence {
+                    session_id: "session",
+                    daemon_id: "daemon",
+                    session_instance_id: Some("older-instance"),
+                },
+                "selected session instance changed",
+            ),
+        ] {
+            let hello = Hello {
+                session_name: "selected".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [1; remote_wire::NONCE_LEN],
+                forward_agent: false,
+            };
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (opens, requests) = mpsc::channel(1);
+            let client_mux = yamux::Connection::new(
+                client_io.compat(),
+                yamux::Config::default(),
+                yamux::Mode::Client,
+            );
+            let result = timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = with_registration(&opens, hello, Some(fence), None, async |_, _| -> Result<()> {
+                        panic!("stale selection reached native work")
+                    }) => result,
+                    result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                    () = send_replacement_welcome(server_io) => unreachable!(),
+                }
+            })
+            .await
+            .expect("stale selection stalled");
+            let Err(error) = result else {
+                panic!("stale selection registered");
+            };
+            assert!(error.is::<AuthorityChanged>());
+            assert_eq!(error.to_string(), diagnostic);
+        }
+    }
+
+    async fn send_replacement_welcome(server_io: tokio::io::DuplexStream) {
+        let mut mux = yamux::Connection::new(
+            server_io.compat(),
+            yamux::Config::default(),
+            yamux::Mode::Server,
+        );
+        let mut control = poll_fn(|cx| mux.poll_next_inbound(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .compat();
+        let reply = async {
+            let Control::Hello(hello) = recv_control(&mut control).await.unwrap() else {
+                panic!("expected Hello");
+            };
+            send_control(
+                &mut control,
+                Control::Welcome(Welcome {
+                    session: SessionInfo {
+                        name: hello.session_name,
+                        session_id: "session".into(),
+                        daemon_id: "daemon".into(),
+                        session_instance_id: "current-instance".into(),
+                    },
+                    connection_nonce: hello.connection_nonce,
+                    capabilities: hello.required_capabilities,
+                    agent_socket: None,
+                    heartbeat_interval_ms: 1000,
+                    lease_timeout_ms: 5000,
+                }),
+            )
+            .await
+            .unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = reply => unreachable!(),
+            _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => panic!("unexpected native registration stream"),
+        }
+    }
+
+    #[test]
+    fn public_enrollment_line_preserves_the_p256_point() {
+        let signing_key = SigningKey::from_slice(&[1; 32]).unwrap();
+        let key = signing_key.verifying_key();
+        let spki = key.to_public_key_der().unwrap();
+        let line = openssh_public_key(spki.as_bytes()).unwrap();
+        assert!(line.starts_with("ecdsa-sha2-nistp256 "));
+        let decoded = keys::PublicKey::from_openssh(&line).unwrap();
+        assert_eq!(
+            decoded.key_data().ecdsa().unwrap().as_sec1_bytes(),
+            key.to_sec1_point(false).as_bytes()
+        );
+        assert!(openssh_public_key(&spki.as_bytes()[1..]).is_err());
+    }
+
+    #[tokio::test]
+    async fn pinned_host_accepts_the_external_p256_signature_packet() {
+        let (error, signer, verified) = attempt_secure_auth(SignatureKind::Valid, true).await;
+        // The server verifies the entire signed request before permitting a channel.
+        // This fixture deliberately provides no session channel or Bkpr helper.
+        assert_eq!(error.to_string(), "opening SSH exec channel");
+        assert_eq!(signer.loads.load(Relaxed), 1);
+        assert_eq!(signer.signatures.load(Relaxed), 1);
+        assert_eq!(verified, 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_mismatched_der_is_not_used_for_authentication() {
+        for (kind, expected) in [
+            (SignatureKind::Malformed, "decoding P-256 SSH signature DER"),
+            (
+                SignatureKind::WrongKey,
+                "SSH signature does not match the advertised P-256 identity",
+            ),
+        ] {
+            let (error, signer, verified) = attempt_secure_auth(kind, true).await;
+            assert!(error.is::<AuthorityChanged>());
+            assert!(error.chain().any(|cause| cause.to_string() == expected));
+            assert_eq!(signer.loads.load(Relaxed), 1);
+            assert_eq!(signer.signatures.load(Relaxed), 1);
+            assert_eq!(verified, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_host_pin_prevents_loading_or_signing_with_the_external_identity() {
+        let (error, signer, verified) = attempt_secure_auth(SignatureKind::Valid, false).await;
+        assert!(error.is::<AuthorityChanged>());
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string() == "SSH host key pin mismatch")
+        );
+        assert_eq!(signer.loads.load(Relaxed), 0);
+        assert_eq!(signer.signatures.load(Relaxed), 0);
+        assert_eq!(verified, 0);
+    }
+
+    #[test]
+    fn replacing_an_ssh_key_cannot_change_the_identity_of_a_connected_visit() {
+        let key = ed25519_test_key(3);
+        let replacement = ed25519_test_key(4);
+        let identity = UserIdentity::ed25519_file(PathBuf::from("fixture-key"));
+        identity.check(key.public_key()).unwrap();
+        let failure = identity.check(replacement.public_key()).unwrap_err();
+        assert!(failure.is::<AuthorityChanged>());
+        identity.check(key.public_key()).unwrap();
+
+        let fresh = UserIdentity::ed25519_file(PathBuf::from("fixture-key"));
+        fresh.check(replacement.public_key()).unwrap();
+    }
+
+    fn ed25519_test_key(seed: u8) -> keys::PrivateKey {
+        use keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+        keys::PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[seed; 32])),
+            "",
+        )
+        .unwrap()
+    }
+
+    enum SignatureKind {
+        Valid,
+        Malformed,
+        WrongKey,
+    }
+
+    struct TestSigner {
+        key: SigningKey,
+        kind: SignatureKind,
+        io_thread: ThreadId,
+        loads: AtomicUsize,
+        signatures: AtomicUsize,
+    }
+
+    impl SecureSigner for TestSigner {
+        fn public_key_spki_der(&self) -> Result<Vec<u8>> {
+            assert_ne!(thread::current().id(), self.io_thread);
+            self.loads.fetch_add(1, Relaxed);
+            Ok(self.key.verifying_key().to_public_key_der()?.into_vec())
+        }
+
+        fn sign_p256_der(&self, message: &[u8]) -> Result<Vec<u8>> {
+            assert_ne!(thread::current().id(), self.io_thread);
+            self.signatures.fetch_add(1, Relaxed);
+            let signature: Signature = match self.kind {
+                SignatureKind::Valid => self.key.try_sign(message)?,
+                SignatureKind::Malformed => return Ok(vec![0x30, 0x07, 0x02]),
+                SignatureKind::WrongKey => SigningKey::from_slice(&[2; 32])?.try_sign(message)?,
+            };
+            Ok(signature.to_der().as_bytes().to_vec())
+        }
+    }
+
+    struct AuthServer(Arc<AtomicUsize>);
+
+    impl server::Handler for AuthServer {
+        type Error = anyhow::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: server::VerifiedPublicKey<'_>,
+        ) -> Result<server::Auth> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(server::Auth::Accept)
+        }
+    }
+
+    async fn attempt_secure_auth(
+        kind: SignatureKind,
+        matching_pin: bool,
+    ) -> (anyhow::Error, Arc<TestSigner>, usize) {
+        let key = ed25519_test_key(3);
+        let pin = if matching_pin {
+            key.public_key().clone()
+        } else {
+            ed25519_test_key(4).public_key().clone()
+        };
+        let server_config = Arc::new(server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            address: listener.local_addr().unwrap(),
+            username: "fixture".into(),
+            remote_bkpr_bin: "/unused".into(),
+        };
+        let verified = Arc::new(AtomicUsize::new(0));
+        let handler = AuthServer(verified.clone());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            if let Ok(running) = server::run_stream(server_config, socket, handler).await {
+                let _ = running.await;
+            }
+        });
+        let signer = Arc::new(TestSigner {
+            key: SigningKey::from_slice(&[1; 32]).unwrap(),
+            kind,
+            io_thread: thread::current().id(),
+            loads: AtomicUsize::new(0),
+            signatures: AtomicUsize::new(0),
+        });
+        let hello = Hello {
+            session_name: "unused".into(),
+            native_family: PROTOCOL_VERSION,
+            required_capabilities: wire::SUPPORTED_CAPABILITIES,
+            connection_nonce: [0; remote_wire::NONCE_LEN],
+            forward_agent: false,
+        };
+        let deadline = Duration::from_secs(10);
+        let error = timeout(
+            deadline,
+            exchange(
+                &config,
+                &UserIdentity::secure_signer(signer.clone()),
+                PreparedNative {
+                    exec: prepare_exec(
+                        &config,
+                        &HostPin::from_key(&pin).unwrap(),
+                        ExecCommand::Helper,
+                    )
+                    .unwrap(),
+                    hello,
+                    fence: None,
+                },
+                None,
+                async |_, _| -> Result<()> { bail!("unexpected Bkpr helper execution") },
+            ),
+        )
+        .await
+        .unwrap()
+        .expect_err("fixture has no session channel");
+        timeout(deadline, server).await.unwrap().unwrap();
+        (error, signer, verified.load(Relaxed))
+    }
+}
