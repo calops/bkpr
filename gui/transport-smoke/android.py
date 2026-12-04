@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import io
-from itertools import groupby
 from pathlib import Path
 import re
 import shlex
@@ -15,7 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 from runtime import digest
-from watch import ANCHOR_ROWS, COLORS, label_control, label_matches, ocr_rows, scene_pixels
+from watch import anchored_scene, label_control, label_matches, ocr_rows
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -322,21 +321,7 @@ class AndroidLab:
         return normalized_text(words)
 
     def terminal(self, screen: Image, stage: str) -> dict | None:
-        # Android adds a top system inset. Recover it from the unchanging band at a known column,
-        # then check the independent changing rows and both exact image rectangles at that origin.
-        ch = screen.width * self.grid["cell_height"] / (self.grid["cols"] * self.grid["cell_width"])
-        x = screen.width * 54 // self.grid["cols"]
-        column = list(screen.crop((x, 0, x + 1, screen.height)).getdata())
-        offset = 0
-        for color, group in groupby(column):
-            size = sum(1 for _ in group)
-            if color == COLORS["anchor"] and abs(size - len(ANCHOR_ROWS) * ch) <= 2:
-                y = offset + size / 2 - (ANCHOR_ROWS.start + len(ANCHOR_ROWS) / 2) * ch
-                if y >= -1:
-                    if result := scene_pixels(screen.tobytes(), *screen.size, self.grid, stage, y):
-                        return {"grid_origin_y": y, **result}
-            offset += size
-        return None
+        return anchored_scene(screen.tobytes(), *screen.size, self.grid, stage)
 
     def capture(self, label: str, button: str, deadline: float, stage: str | None = None,
                 *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
@@ -345,9 +330,11 @@ class AndroidLab:
         expected = normalized_text(message) if message is not None else None
         required_text = tuple(map(normalized_text, present))
         excluded_text = tuple(map(normalized_text, absent))
+        last_png = None
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
                 png, screen, sampled_at = self.screenshot()
+                last_png = png
                 if screen.width >= screen.height:
                     raise RuntimeError("Expected the fixture emulator in portrait orientation")
                 scene = self.terminal(screen, stage) if stage else {}
@@ -371,6 +358,8 @@ class AndroidLab:
                         return {**self.save(label, png), "size": list(screen.size), "control": control,
                                 "sampled_monotonic_ns": sampled_at, **scene, **evidence}
             time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+        if last_png is not None:
+            self.save(f"{label}-last", last_png)
         detail = message or stage or "no live scene"
         raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")
 

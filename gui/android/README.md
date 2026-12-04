@@ -38,7 +38,7 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
   path/to/bkpr-mobile-preview-x86_64-debug.apk path/to/bkpr-mobile-foreground-x86_64-debug.apk
 ```
 
-The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. The separate foreground app is the read-only SSH lab.
+The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. Use the separate foreground app to interact with a real session over SSH.
 
 For the interactive SSH lab, build its disposable non-root host image with Docker and resolve the native pair tested in CI:
 
@@ -57,7 +57,7 @@ Append this callback after the two APK arguments in the launcher command:
   --avd bkpr-local' manual "$pair"
 ```
 
-In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. The launcher prints the endpoint, account, remote binary path and server public key. Enter them in **Set up host**, tap **Connect**, and enable **foreground-smoke**. Go back to **Sessions**, open **foreground-smoke**, then **Open chat** on **Transport fixture**. To watch the daemon-owned terminal’s UTC clock instead, expand that workspace and select its pane. Closing the emulator also stops the private host.
+In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. The launcher prints the endpoint, account, remote binary path and server public key. Enter them in **Set up host**, tap **Connect**, and enable **foreground-smoke**. Go back to **Sessions**, then open **foreground-smoke → Transport fixture**. Choose **Open chat** for the demo transcript, or expand the workspace and select its pane for a private interactive shell. Closing the emulator also stops the private host.
 
 The private host is ready after it seeds 65 unread demo posts in **#desk** through the released Bkpr CLI. Open **#desk** to see the latest posts, then load older history to find **Archived maple note**. To try a live update while chat is open, run the launcher’s printed `docker exec … --append 'New live demo message'` command from another terminal, with your own quoted text. It targets only that disposable container and prints the committed post ID and sequence; it does not mark anything read. If the command fails without a receipt, check the chat before sending again.
 
@@ -121,6 +121,8 @@ adb -s "$serial" uninstall dev.bkpr.preview
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
 2. **Set up host** takes the numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. **Edit host** requires confirmation to replace or forget the profile. Forgetting a profile leaves the device key intact.
 3. In **Manage sessions**, **Connect** lists this host’s real sessions via `bkpr list`. Enable a session, return to **Sessions**, and open its card. **Open chat** shows the workspace’s channels without marking them read. Expand a workspace to watch a pane without taking size or input ownership. Each visit freezes host trust and credentials. A replaced session or runtime fails closed.
+
+The terminal shows Back and its session, workspace and pane in a header above the grid. Watching does not send keys. Choose **Enable input** to use the keyboard on this pane; doing so does not resize it or grant clipboard access. After a lost connection, inspect the pane before retyping anything: keys already delivered cannot be recalled.
 
 Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same channel during a foreground visit restores its history and unsent draft. In a writable channel, **Send** submits a text post to the remote daemon. If the connection breaks before the reply, the app does not automatically retry. Direct agent threads remain read-only. Reading chat does not mark messages read.
 

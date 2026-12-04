@@ -9,4 +9,4 @@ anyhow = "1"
 bkpr-foreground-runtime = { path = "../foreground-runtime" }
 bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }
 clap = { version = "4", features = ["derive"] }
-slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "unstable-winit-030"] }

@@ -73,6 +73,24 @@ def label_matches(words, label):
 
 
 
+def anchored_scene(pixels: bytes, width: int, height: int, grid: dict[str, int],
+                   stage: str) -> dict | None:
+    ch = width * grid["cell_height"] / (grid["cols"] * grid["cell_width"])
+    x = width * 54 // grid["cols"] * 3
+    stride = width * 3
+    column = (pixels[y + x:y + x + 3] for y in range(0, len(pixels), stride))
+    offset = 0
+    for color, group in groupby(column):
+        size = sum(1 for _ in group)
+        if color == bytes(COLORS["anchor"]) and abs(size - len(ANCHOR_ROWS) * ch) <= 2:
+            origin = offset + size / 2 - (ANCHOR_ROWS.start + len(ANCHOR_ROWS) / 2) * ch
+            if origin >= -1 and origin + ch * grid["rows"] <= height:
+                if match := scene_pixels(pixels, width, height, grid, stage, origin):
+                    return {"grid_origin_y": origin, "grid_bottom_y": origin + ch * grid["rows"], **match}
+        offset += size
+    return None
+
+
 def scene_pixels(pixels: bytes, width: int, height: int, grid: dict[str, int],
                  stage: str, origin_y: float) -> dict | None:
     if len(pixels) != width * height * 3:
@@ -283,7 +301,7 @@ class NativeWindow:
                     or struct.unpack(">II", header[16:]) != (width, height)):
                 raise RuntimeError("native screenshot dimensions did not match xwininfo")
             pixels = self.command("magick", self.candidate, "-depth", 8, "rgb:-", deadline=limit).stdout
-            match = scene_pixels(pixels, width, height, self.grid, stage, 0)
+            match = anchored_scene(pixels, width, height, self.grid, stage)
             if match is None:
                 return None
             path = self.output / f"window-{stage}.png"

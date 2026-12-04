@@ -39,6 +39,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 mod catalog;
 mod chat;
 mod observer;
+mod pane_input;
 mod profile;
 pub use profile::HostProfile;
 
@@ -51,7 +52,11 @@ pub use chat::{
     MessageEntry, PostOutcome, list_workspace_channels, new_post_key, post_channel,
     read_channel_history, watch_channel,
 };
-pub use observer::{PaneScene, WatchSession, watch_existing};
+pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
+pub use pane_input::{
+    PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
+    pane_input_channel,
+};
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 const MAX_ACK: usize = 64 * 1024;
@@ -800,7 +805,7 @@ async fn with_registration<T>(
             opens,
             codec,
             framed,
-            authority,
+            authority: &authority,
         };
         let activated = control_payload(
             client
@@ -917,25 +922,34 @@ struct NativeClient<'a> {
     opens: &'a mpsc::Sender<Open>,
     codec: wire::Codec,
     framed: Vec<u8>,
-    authority: ClientAuthority,
+    authority: &'a ClientAuthority,
 }
 
-impl NativeClient<'_> {
+impl<'a> NativeClient<'a> {
+    fn fork(&self) -> Self {
+        Self {
+            opens: self.opens,
+            codec: wire::Codec::new(),
+            framed: Vec::new(),
+            authority: self.authority,
+        }
+    }
+
     async fn request(&mut self, operation: &Operation, limit: usize) -> Result<Payload> {
-        native_payload(self.request_response(operation, limit, || {}).await?)
+        native_payload(self.request_response(operation, limit, || Ok(())).await?)
     }
 
     async fn request_response(
         &mut self,
         operation: &Operation,
         limit: usize,
-        before_write: impl FnOnce(),
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<Response> {
         let mut stream = open_stream(self.opens).await?.compat();
         native_response(
             &mut stream,
             self.codec
-                .encode_client_request(&self.authority, operation)?,
+                .encode_client_request(self.authority, operation)?,
             &mut self.framed,
             limit,
             before_write,
@@ -961,7 +975,7 @@ async fn native_request(
     framed: &mut Vec<u8>,
     limit: usize,
 ) -> Result<Payload> {
-    native_payload(native_response(stream, payload, framed, limit, || {}).await?)
+    native_payload(native_response(stream, payload, framed, limit, || Ok(())).await?)
 }
 
 async fn native_response(
@@ -969,12 +983,12 @@ async fn native_response(
     payload: &[u8],
     framed: &mut Vec<u8>,
     limit: usize,
-    before_write: impl FnOnce(),
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<Response> {
     framed.clear();
     framed.try_reserve_exact(wire::HEADER_LEN + payload.len())?;
     wire::write_frame(framed, Kind::Request, payload)?;
-    before_write();
+    before_write()?;
     stream.write_all(framed).await?;
     stream.flush().await?;
     // Do not half-close a native request: the helper interprets request EOF as cancellation.
@@ -1114,6 +1128,7 @@ mod tests {
         let (response, ()) = tokio::join!(
             native_response(&mut client, request, &mut framed, MAX_ACK, || {
                 dispatch_possible = true;
+                Ok(())
             }),
             async move {
                 assert_eq!(peer.read_u8().await.unwrap(), b'B');

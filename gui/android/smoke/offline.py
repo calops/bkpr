@@ -197,7 +197,7 @@ class Smoke:
         # The fixture grid scales with width; the caption tracks the status inset.
         cell_width = shot.width / 36
         cell_height = cell_width * 2
-        grid_top = center(caption)[1] + round(30 * self.density)
+        grid_top = center(caption)[1] + round(26 * self.density)
         # Segment the filename and mode separately so each dark band is
         # inverted on its own rather than skipped by whole-screen OCR.
         for row, left_col, right_col in ((0, 3, 17), (11, 0, 8)):
@@ -217,24 +217,25 @@ class Smoke:
             editor = frame >= 4
             caption = text.find(PANE)
             if not caption or editor:
-                # The caption is a single line above the terminal document.
-                left, top = round(65 * self.density), round(24 * self.density)
-                band = shot.crop((left, top, min(shot.width, round(360 * self.density)),
-                                  min(shot.height, round(84 * self.density))))
-                heading = self.ocr(band, origin=(left, top), psm=7)
+                # The caption is in the left half of the fixed replay header.
+                left, top = round(12 * self.density), round(72 * self.density)
+                band = shot.crop((left, top, shot.width // 2, min(shot.height, round(132 * self.density))))
+                heading = self.ocr(band, origin=(left, top), scale=scale, psm=7)
                 text.lines.extend(heading.lines)
                 caption = heading.find(PANE) or caption
             if caption:
-                # Search only the center segment of the bottom toolbar.
-                x = shot.width // 2
-                y = max(0, shot.height - round(145 * self.density))
-                half = round(54 * self.density)
-                strip = shot.crop((x - half, y, x + half, shot.height))
-                toolbar = self.ocr(strip, origin=(x - half, y), scale=2, digits=True)
+                # The replay actions share the caption's row, above the grid.
+                toolbar_width = min(round(226 * self.density), round(shot.width * 0.53))
+                x = shot.width - round(14 * self.density) - toolbar_width // 2
+                y = center(caption)[1]
+                half = round(23 * self.density)
+                left, top = x - toolbar_width // 5, max(0, y - half)
+                strip = shot.crop((left, top, x + toolbar_width // 5, y + half))
+                toolbar = self.ocr(strip, origin=(left, top), scale=2, digits=True)
                 counter = toolbar.counter(frame)
                 if counter is None:
                     whole = text.counter(frame)
-                    if whole and x - half <= center(whole)[0] <= x + half and center(whole)[1] >= y:
+                    if whole and center(whole)[0] > shot.width // 2 and abs(center(whole)[1] - y) < half:
                         counter = whole
                 if counter and editor:
                     text.lines.extend(self.ocr_editor_rows(shot, caption, scale=scale))
@@ -277,15 +278,15 @@ class Smoke:
     def replay(self, screen, direction):
         shot, _, counter = screen
         x, y = center(counter)
-        stride = min(round(226 * self.density), shot.width - round(28 * self.density)) // 3
+        stride = min(round(226 * self.density), round(shot.width * 0.53)) // 3
         self.tap(x + direction * stride, y)
 
     def kitty_delta(self, label, first, second):
         left, header, counter = first
         right = second[0]
         require(left.size == right.size, "Cannot compare replay frames of different dimensions")
-        area = (0, header.find(PANE)[3] + round(22 * self.density), left.width,
-                counter[1] - round(26 * self.density))
+        grid_top = center(header.find(PANE))[1] + round(26 * self.density)
+        area = (0, grid_top, left.width, left.height)
         diff = self.chops.difference(left.crop(area), right.crop(area))
         red, green, blue = diff.split()
         peak = self.chops.lighter(self.chops.lighter(red, green), blue)
@@ -309,8 +310,7 @@ class Smoke:
                 "Unexpected system rotation settings")
         self.install_attempted = True
         require("Success" in self.adb("install", apk, timeout=90), "Clean APK install failed")
-        self.settings("put", "accelerometer_rotation", 0)
-        self.settings("put", "user_rotation", 0)
+        self.shell("wm", "user-rotation", "lock", 0)
         self.launch()
         self.wait_screen("01-sessions", *SESSIONS)
         self.wait_screen("01-footer", "No daemon connected", "Manage sessions", scroll="down")
@@ -337,7 +337,8 @@ class Smoke:
         for number, (label, markers) in enumerate(steps, 1):
             if frames:
                 self.replay(frames[-1], 1)
-            frames.append(self.wait_screen(f"04-replay-{number}-{label}", PANE, *markers, frame=number))
+            frames.append(self.wait_screen(f"04-replay-{number}-{label}", PANE, "Mobile design", *markers,
+                                           absent=("Enable input",), frame=number))
 
         # Replay frames 4–7 have identical editor text and cursor. The final
         # frame gives a screenshot-only baseline for the changed image area.
@@ -367,9 +368,9 @@ class Smoke:
                 "Restart did not restore the initial frame")
         self.replay(restart, 1)
         self.wait_screen("07-before-rotation", PANE, "cargo run", frame=2)
-        self.settings("put", "user_rotation", 1)
+        self.shell("wm", "user-rotation", "lock", 1)
         self.wait_screen("08-landscape", PANE, frame=2, portrait=False)
-        self.settings("put", "user_rotation", 0)
+        self.shell("wm", "user-rotation", "lock", 0)
         self.wait_screen("09-portrait", PANE, "cargo run", frame=2)
         self.shell("input", "keyevent", "KEYCODE_HOME")
         self.wait_screen("10-background", absent=(PANE,), foreground=False)

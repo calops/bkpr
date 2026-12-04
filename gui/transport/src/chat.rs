@@ -200,7 +200,10 @@ pub async fn post_channel(
                 }
                 let operation = Operation::Channels { request };
                 let response = client
-                    .request_response(&operation, MAX_ACK, || progress = PostProgress::Dispatched)
+                    .request_response(&operation, MAX_ACK, || {
+                        progress = PostProgress::Dispatched;
+                        Ok(())
+                    })
                     .await?;
                 let Operation::Channels {
                     request: ChannelRequest::PostUser { post, .. },
@@ -323,7 +326,7 @@ async fn verify_post_scope(client: &mut NativeClient<'_>, selected: &ChannelEntr
 async fn post_preflight(client: &mut NativeClient<'_>, operation: &Operation) -> Result<Payload> {
     // A generic read failure is not proof of authority loss.
     let response = client
-        .request_response(operation, MAX_METADATA, || {})
+        .request_response(operation, MAX_METADATA, || Ok(()))
         .await?;
     if !response.ok && response.result.is_none() {
         ensure!(

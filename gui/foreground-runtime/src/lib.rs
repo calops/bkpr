@@ -1,6 +1,7 @@
 //! Foreground-only ownership of SSH requests, watches, and Slint projection.
 
 mod browser;
+mod input;
 mod settings;
 pub use browser::PaneBrowser;
 pub use settings::SavedHost;
@@ -11,9 +12,11 @@ pub use bkpr_foreground_transport::{
     UserIdentity, WatchSession, p256_public_key,
 };
 use bkpr_foreground_transport::{
-    ChannelUpdate, PaneScene, list_existing_panes, list_existing_sessions, watch_existing,
+    ChannelUpdate, PaneInput, PaneInputReceiver, PaneScene, list_existing_panes,
+    list_existing_sessions, watch_existing, watch_existing_with_input,
 };
-use bkpr_mobile_preview::{PaneProjection, Recording};
+use bkpr_mobile_preview::{ForegroundPane, PaneProjection, Recording};
+use input::Input;
 use slint::{ComponentHandle, Global, Weak};
 use std::{
     cell::{Cell, RefCell},
@@ -39,7 +42,7 @@ pub struct EndpointRequest {
     pub identity: UserIdentity,
 }
 
-/// One explicitly selected, read-only remote pane.
+/// One explicitly selected remote pane.
 pub struct PaneRequest {
     /// Connection details for the endpoint that owns this session.
     pub endpoint: Arc<EndpointRequest>,
@@ -49,7 +52,7 @@ pub struct PaneRequest {
     pub pane: String,
 }
 
-/// Owns one Slint terminal global on the event thread and a serialized, passive SSH watch.
+/// Owns one Slint terminal global on the event thread and a serialized SSH watch.
 ///
 /// The host must call [`Self::pause`] when the pane is hidden or the app is backgrounded.
 /// A paused watch is never resumed automatically. Dropping this owner revokes the watch
@@ -59,6 +62,7 @@ pub struct ForegroundRuntime {
     view: Weak<Recording<'static>>,
     current: Option<Active>,
     worker: Worker,
+    input_generation: Rc<Cell<u64>>,
     chat_lookup: Option<FiniteWork>,
     chat_post: Option<FiniteWork>,
 }
@@ -77,6 +81,7 @@ impl ForegroundRuntime {
             view: <Recording<'_> as Global<'_, C>>::as_weak(&global),
             current: None,
             worker: Worker::new()?,
+            input_generation: Rc::new(Cell::new(0)),
             chat_lookup: None,
             chat_post: None,
         })
@@ -94,6 +99,26 @@ impl ForegroundRuntime {
         request: impl FnOnce() -> Result<PaneRequest> + Send + 'static,
         on_finished: impl FnOnce(Result<()>) + 'static,
     ) -> Result<()> {
+        self.start_pane(request, on_finished, None)
+    }
+
+    fn attach_controlled(
+        &mut self,
+        view: &ForegroundPane,
+        request: PaneRequest,
+        foreground: bool,
+        on_finished: impl FnOnce(Result<()>) + 'static,
+    ) -> Result<()> {
+        let input = Input::new(view, self.input_generation.clone(), foreground)?;
+        self.start_pane(move || Ok(request), on_finished, Some(input))
+    }
+
+    fn start_pane(
+        &mut self,
+        request: impl FnOnce() -> Result<PaneRequest> + Send + 'static,
+        on_finished: impl FnOnce(Result<()>) + 'static,
+        input: Option<(Input, PaneInputReceiver)>,
+    ) -> Result<()> {
         self.revoke();
         clear(
             self.view
@@ -104,16 +129,22 @@ impl ForegroundRuntime {
         let (frames, inbox) = mpsc::channel(1);
         let (stop, closed) = watch::channel(false);
         let (finished, result) = oneshot::channel();
+        let (input, commands) = match input {
+            Some((input, commands)) => (Some(input), Some(commands)),
+            None => (None, None),
+        };
+        let running = input.as_ref().map(Input::running);
         let state = Rc::new(PresentationState {
             valid: Cell::new(true),
             projection: RefCell::new(None),
             result: RefCell::new(result),
+            input,
         });
         let ui = slint::spawn_local({
             let view = self.view.clone();
             let state = state.clone();
             async move {
-                let projected = present(view.clone(), inbox, &state).await;
+                let projected = present(view.clone(), inbox, running, &state).await;
                 state.projection.borrow_mut().take();
                 if !state.valid.get() {
                     return;
@@ -125,6 +156,12 @@ impl ForegroundRuntime {
                         .flatten(),
                     Err(error) => Err(error),
                 };
+                if let Some(input) = &state.input {
+                    input.retire();
+                    if let Some(drained) = input.drained() {
+                        let _ = drained.await;
+                    }
+                }
                 if state.valid.replace(false) {
                     if let Some(view) = view.upgrade() {
                         clear(view);
@@ -143,10 +180,20 @@ impl ForegroundRuntime {
             stop: closed,
             frames,
             finished,
+            commands,
         };
         self.worker.submit(move || work.run())?;
         self.current = Some(Active::Pane(presentation));
         Ok(())
+    }
+
+    fn pane_input(&self) -> Option<&Input> {
+        match self.current.as_ref()? {
+            Active::Pane(presentation) if presentation.state.valid.get() => {
+                presentation.state.input.as_ref()
+            }
+            _ => None,
+        }
     }
 
     /// List this host's sessions once without registering a client or starting a session.
@@ -402,6 +449,7 @@ struct PresentationState {
     valid: Cell<bool>,
     projection: RefCell<Option<PaneProjection>>,
     result: RefCell<oneshot::Receiver<Result<()>>>,
+    input: Option<Input>,
 }
 
 struct Presentation {
@@ -413,6 +461,9 @@ struct Presentation {
 impl Drop for Presentation {
     fn drop(&mut self) {
         self.state.valid.set(false);
+        if let Some(input) = &self.state.input {
+            input.retire();
+        }
         self.stop.send_replace(true);
         if let Some(ui) = self.ui.take() {
             ui.abort();
@@ -426,9 +477,29 @@ impl Drop for Presentation {
 async fn present(
     view: Weak<Recording<'static>>,
     mut inbox: mpsc::Receiver<PaneScene>,
+    mut running: Option<watch::Receiver<bool>>,
     state: &PresentationState,
 ) -> Result<()> {
-    while let Some(frame) = inbox.recv().await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            ready = async {
+                let running = running.as_mut()?;
+                running.changed().await.ok()?;
+                let ready = *running.borrow_and_update();
+                Some(ready)
+            }, if running.is_some() => {
+                if let Some(input) = &state.input {
+                    input.set_running(ready.unwrap_or(false));
+                }
+                if ready.is_none() {
+                    running = None;
+                }
+                continue;
+            }
+            frame = inbox.recv() => frame,
+        };
+        let Some(frame) = frame else { break };
         let Some(view) = view.upgrade() else {
             state.valid.set(false);
             break;
@@ -485,6 +556,7 @@ struct Work {
     stop: watch::Receiver<bool>,
     frames: mpsc::Sender<PaneScene>,
     finished: oneshot::Sender<Result<()>>,
+    commands: Option<PaneInputReceiver>,
 }
 
 impl Work {
@@ -494,6 +566,7 @@ impl Work {
             stop,
             frames,
             finished,
+            commands,
         } = self;
         let outcome = (|| {
             if *stop.borrow() {
@@ -506,15 +579,36 @@ impl Work {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(watch_existing(
-                    &request.endpoint.config,
-                    &request.endpoint.pin,
-                    &request.endpoint.identity,
-                    request.session,
-                    request.pane,
-                    stop,
-                    frames,
-                ))
+                .block_on(async {
+                    let endpoint = &request.endpoint;
+                    if let Some(commands) = commands {
+                        let WatchSession::Exact(session) = request.session else {
+                            return Err(anyhow!("input requires a discovered session instance"));
+                        };
+                        watch_existing_with_input(
+                            &endpoint.config,
+                            &endpoint.pin,
+                            &endpoint.identity,
+                            session,
+                            request.pane,
+                            stop,
+                            frames,
+                            commands,
+                        )
+                        .await
+                    } else {
+                        watch_existing(
+                            &endpoint.config,
+                            &endpoint.pin,
+                            &endpoint.identity,
+                            request.session,
+                            request.pane,
+                            stop,
+                            frames,
+                        )
+                        .await
+                    }
+                })
         })();
         let _ = finished.send(outcome);
     }
@@ -629,6 +723,7 @@ mod tests {
             valid: Cell::new(true),
             projection: RefCell::new(None),
             result: RefCell::new(result),
+            input: None,
         });
         let (stop, stopped) = watch::channel(false);
         let current = Presentation {
@@ -701,6 +796,7 @@ mod tests {
                     stop,
                     frames,
                     finished,
+                    commands: None,
                 },
                 result,
             )

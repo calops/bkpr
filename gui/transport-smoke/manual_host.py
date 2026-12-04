@@ -56,18 +56,15 @@ PANE = """
 import os
 from pathlib import Path
 import sys
-import time
 
 if not all(os.isatty(fd) for fd in (0, 1, 2)):
     raise SystemExit('fixture pane has no PTY')
 print(sys.argv[2])
-print('Read-only lab. Device input does not reach this PTY.')
+print("Private demo shell. Enable input to type here.", flush=True)
 ready = Path(sys.argv[1])
 ready.with_suffix('.tmp').write_text(str(os.getpid()))
 ready.with_suffix('.tmp').replace(ready)
-while True:
-    print(time.strftime('\\rLive daemon pane  %H:%M:%S UTC', time.gmtime()), end='', flush=True)
-    time.sleep(1)
+os.execve("/bin/sh", ["sh", "-i"], {**os.environ, "PATH": "/usr/bin:/bin", "PS1": "demo$ "})
 """
 
 
@@ -106,6 +103,15 @@ def wait_for_device_key(adb_path: str, port: int, serial: str, avd: str) -> byte
         time.sleep(0.5)
 
 
+def reap_adopted_helpers(owned: OwnedProcesses) -> None:
+    # OwnedProcesses is a subreaper: orphaned sshd/remote helpers come here,
+    # not to docker-init. Preserve exit statuses of supervised Popen children.
+    supervised = {child.pid for _, child in owned.children if child.returncode is None}
+    for pid in map(int, Path("/proc/thread-self/children").read_text().split()):
+        if pid not in supervised:
+            os.waitpid(pid, os.WNOHANG)
+
+
 def serve_connections(owned: OwnedProcesses, listener: socket.socket, server: list[str],
                       daemon_pid: int, pane_pid: int) -> None:
     with selectors.DefaultSelector() as events:
@@ -123,6 +129,7 @@ def serve_connections(owned: OwnedProcesses, listener: socket.socket, server: li
             watch(daemon_pid, "private daemon")
             watch(pane_pid, "private pane")
             while True:
+                reap_adopted_helpers(owned)
                 for key, _ in events.select():
                     if key.data is None:
                         try:

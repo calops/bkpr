@@ -971,9 +971,9 @@ fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint:
     Ok(app)
 }
 
-/// Opens the offline fixture UI on the initialized native Slint backend.
-pub fn run_offline() -> Result<(), slint::PlatformError> {
-    offline_window(false, false)?.run()
+/// Creates the offline fixture window for a native host that owns its lifecycle.
+pub fn offline_preview() -> Result<AppWindow, slint::PlatformError> {
+    offline_window(false, false)
 }
 
 /// Runs the browser preview with its optional comparison and measurement bridges.
