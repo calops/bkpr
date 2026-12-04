@@ -114,7 +114,7 @@ When finished, remove only the preview from the selected test device:
 adb -s "$serial" uninstall dev.bkpr.preview
 ```
 
-## Read-only foreground SSH lab
+## Foreground SSH lab
 
 `bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It never attaches automatically.
 
@@ -122,7 +122,7 @@ adb -s "$serial" uninstall dev.bkpr.preview
 2. **Set up host** takes the numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. **Edit host** requires confirmation to replace or forget the profile. Forgetting a profile leaves the device key intact.
 3. In **Manage sessions**, **Connect** lists this host’s real sessions via `bkpr list`. Enable a session, return to **Sessions**, and open its card. **Open chat** shows the workspace’s channels without marking them read. Expand a workspace to watch a pane without taking size or input ownership. Each visit freezes host trust and credentials. A replaced session or runtime fails closed.
 
-Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same chat during the same foreground visit shows its retained history while SSH catches up. The Android app cannot post or mark messages read.
+Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same channel during a foreground visit restores its history and unsent draft. In a writable channel, **Send** submits a text post to the remote daemon. If the connection breaks before the reply, the app does not automatically retry. Direct agent threads remain read-only. Reading chat does not mark messages read.
 
 A temporary focus loss, such as opening the notification shade, stops network activity. On return, chat catches up; a terminal offers **Resume watching** for the selected pane. Actually leaving the app or losing its display surface clears the retained visit and requires an explicit reconnect. Neither operation stops the remote pane.
 

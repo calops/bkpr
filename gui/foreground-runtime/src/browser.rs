@@ -9,7 +9,7 @@ use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ForegroundPane, PaneFixture, RemoteHost,
     SessionFixture, WorkspaceFixture,
 };
-use chat::{Chat, RetainedChat};
+use chat::{Chat, Composer, RetainedChat};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -111,6 +111,7 @@ struct Catalog {
     workspace: Option<usize>,
     chat: Chat,
     retained_chat: Option<RetainedChat>,
+    composer: Composer,
 }
 
 impl Catalog {
@@ -133,6 +134,9 @@ impl Catalog {
             })
         {
             self.retained_chat = None;
+        }
+        if let Some(panes) = panes.as_deref() {
+            self.composer.reconcile_workspaces(panes);
         }
         self.panes = panes;
         self.workspace = None;
@@ -228,6 +232,7 @@ impl PaneBrowser {
             refreshing: Cell::new(None),
             page: Cell::new(Page::Home),
         });
+        view.set_native_focus_commits_preedit(cfg!(target_os = "android"));
         let weak = Rc::downgrade(&owner);
         view.on_manage_sessions(move || {
             if let Some(owner) = weak.upgrade() {
@@ -309,6 +314,7 @@ impl PaneBrowser {
                         workspace: None,
                         chat: Chat::default(),
                         retained_chat: None,
+                        composer: Composer::default(),
                     }));
                     owner.view.set_message("".into());
                     owner.show(Page::Manage);
@@ -328,6 +334,7 @@ impl PaneBrowser {
             return;
         }
         self.runtime.borrow_mut().pause();
+        self.cancel_post();
         self.cancel_refresh();
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
@@ -455,6 +462,11 @@ impl PaneBrowser {
             .enumerate()
             .map(|(index, session)| (session.session_id.as_str(), index))
             .collect();
+        c.composer.reconcile_sessions(|session, daemon| {
+            indices
+                .get(session)
+                .is_some_and(|&index| sessions[index].daemon_id.as_deref() == Some(daemon))
+        });
         let mut attached = vec![false; sessions.len()];
         let shown = self.view.get_shown_sessions();
         let shown = rows(shown.iter().filter_map(|index| {

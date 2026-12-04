@@ -1,7 +1,0 @@
-import { WorkspaceChat } from "workspace-chat.slint";
-
-export component ChannelReader inherits WorkspaceChat {
-    read-only: true;
-    callback choose-channel(string);
-    select-channel(index) => { root.choose-channel(root.channels[index].id); }
-}

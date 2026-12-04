@@ -70,8 +70,9 @@ root.insert(1, ET.Element("uses-permission", {f"{{{ns}}}name": "android.permissi
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
 fi
+"$build_tools/aapt2" compile --dir res -o "$stage/resources.zip"
 "$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" \
-    -A "$stage/assets" -o "$stage/unaligned.apk"
+    -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
 library="lib/$abi/libbkpr_mobile_android.so"
 mkdir -p "$stage/$(dirname "$library")"
 ln -s "$CARGO_TARGET_DIR/$triple/debug/libbkpr_mobile_android.so" "$stage/$library"

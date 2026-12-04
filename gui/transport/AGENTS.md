@@ -10,6 +10,8 @@ Use `rustix::fs::flock` on the stable sibling lock file across profile mutations
 
 The pane catalog preserves registry workspace order, including empty workspaces. Channel discovery and history are separate explicit requests. Check every returned channel's workspace, every post's channel, sequence order and pagination bounds before exposing a page. A successful read does not acknowledge messages or grant posting authority.
 
+`post_channel` rechecks the exact session, open workspace and selected channel before issuing one `PostUser`. Once the write begins, timeout, malformed receipt and unclassified server errors mean unknown delivery, not rejection. A verified receipt is final even if subsequent detach fails. Never derive post acceptance from body text observed in the watch.
+
 The foreground channel watch reads its initial history and resumes from that snapshot's change cursor on one registered SSH connection. Only native `Subscribe` triggers automatic catch-up; idle timeouts maintain the subscription, never trigger history requests. Post sequence independently bounds append coverage. Missing expected retained posts cause one bounded latest snapshot replacement, not a cursor guess. Channel watching uses the same stop, detach and socket ownership as pane watching but never attaches a view or advances the participant's read position.
 
 The native helper route uses the same `yamux` and `bkpr-protocol` codecs as the native client. Session-instance checking and lifetime registration remain separate checks. Pair the selected pane ID with the full `PaneCatalog.session` runtime identity when watching a discovered pane: watch rejects a replacement before registration or view attachment. The explicit current-name path remains available to the Linux client.
