@@ -406,7 +406,7 @@ impl PaneBrowser {
                 && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
             {
-                let retry = owner.catalog.borrow().as_ref().and_then(|c| c.chat.retry);
+                let retry = owner.remotes.borrow().selected().and_then(|c| c.chat.retry);
                 match retry {
                     Some(Retry::Channels { initial }) => owner.load_channels(initial),
                     Some(Retry::Watch) => owner.watch_history(),
@@ -427,14 +427,14 @@ impl PaneBrowser {
 
     pub(super) fn retain_reader(&self) {
         let anchor = self.reader_anchor();
-        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.retain_chat(anchor);
         }
     }
 
     pub(super) fn pause_reader_watch(&self) -> bool {
-        let mut borrowed = self.catalog.borrow_mut();
-        let Some(catalog) = borrowed.as_mut() else {
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.selected_mut() else {
             return false;
         };
         self.view.set_chat_busy(false);
@@ -454,7 +454,7 @@ impl PaneBrowser {
     }
 
     fn set_chat_error(&self, retry: Option<Retry>, message: slint::SharedString) {
-        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat.retry = retry;
         }
         self.view.set_chat_error(message);
@@ -464,7 +464,7 @@ impl PaneBrowser {
     pub(super) fn clear_reader(&self) {
         self.cancel_post();
         self.resume_chat.set(false);
-        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat = Chat::default();
         }
         self.view.set_reading_chat(false);
@@ -490,7 +490,7 @@ impl PaneBrowser {
     }
 
     fn open_workspace_chat(self: &Rc<Self>) {
-        let names = self.catalog.borrow().as_ref().and_then(|c| {
+        let names = self.remotes.borrow().selected().and_then(|c| {
             let panes = c.panes.as_ref()?;
             let workspace = panes.workspaces.get(c.workspace?)?;
             Some((
@@ -505,7 +505,7 @@ impl PaneBrowser {
         self.clear_reader();
         self.view.set_chat_session(session);
         self.view.set_chat_workspace(workspace);
-        let restored = self.catalog.borrow_mut().as_mut().and_then(|c| {
+        let restored = self.remotes.borrow_mut().selected_mut().and_then(|c| {
             let retained = c.take_retained_chat(&workspace_id)?;
             let selected = retained.chat.selected.is_some();
             c.chat = retained.chat;
@@ -530,15 +530,21 @@ impl PaneBrowser {
     }
 
     fn load_channels(self: &Rc<Self>, initial: bool) {
-        let selected = self.catalog.borrow().as_ref().and_then(|c| {
+        let selected = self.remotes.borrow().selected().and_then(|c| {
             let after = if initial {
                 None
             } else {
                 c.chat.channels.as_ref()?.current().next_after.clone()
             };
-            Some((c.endpoint.clone(), c.panes.clone()?, c.workspace?, after))
+            Some((
+                c.row.id.clone(),
+                c.endpoint.clone(),
+                c.panes.clone()?,
+                c.workspace?,
+                after,
+            ))
         });
-        let Some((endpoint, panes, workspace, after)) = selected else {
+        let Some((host, endpoint, panes, workspace, after)) = selected else {
             return;
         };
         let first = after.is_none();
@@ -558,7 +564,9 @@ impl PaneBrowser {
             .await
         };
         let completed = move |result| {
-            if let Some(owner) = weak.upgrade() {
+            if let Some(owner) = weak.upgrade()
+                && owner.is_selected_remote(&host)
+            {
                 owner.complete_channels(result, first, initial);
             }
         };
@@ -587,8 +595,10 @@ impl PaneBrowser {
                 page.channels
                     .sort_unstable_by(|a, b| channel_order(a).cmp(&channel_order(b)));
                 let preferred = {
-                    let mut borrowed = self.catalog.borrow_mut();
-                    let Some(c) = borrowed.as_mut() else { return };
+                    let mut borrowed = self.remotes.borrow_mut();
+                    let Some(c) = borrowed.selected_mut() else {
+                        return;
+                    };
                     let preferred = if initial {
                         page.channels.first().map(|channel| channel.id.clone())
                     } else {
@@ -621,8 +631,8 @@ impl PaneBrowser {
     }
 
     fn publish_channels(&self) {
-        let borrowed = self.catalog.borrow();
-        let Some(chat) = borrowed.as_ref().map(|c| &c.chat) else {
+        let borrowed = self.remotes.borrow();
+        let Some(chat) = borrowed.selected().map(|c| &c.chat) else {
             return;
         };
         let Some(channels) = chat.channels.as_ref() else {
@@ -674,8 +684,8 @@ impl PaneBrowser {
     fn open_channel(self: &Rc<Self>, id: &str) {
         let anchor = self.reader_anchor();
         let restored_anchor = {
-            let mut borrowed = self.catalog.borrow_mut();
-            let Some(catalog) = borrowed.as_mut() else {
+            let mut borrowed = self.remotes.borrow_mut();
+            let Some(catalog) = borrowed.selected_mut() else {
                 return;
             };
             let chat = &mut catalog.chat;
@@ -701,8 +711,8 @@ impl PaneBrowser {
 
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
         {
-            let borrowed = self.catalog.borrow();
-            let Some(catalog) = borrowed.as_ref() else {
+            let borrowed = self.remotes.borrow();
+            let Some(catalog) = borrowed.selected() else {
                 return;
             };
             let chat = &catalog.chat;
@@ -723,21 +733,23 @@ impl PaneBrowser {
     }
 
     pub(super) fn watch_history(self: &Rc<Self>) {
-        let selected = self.catalog.borrow().as_ref().and_then(|c| {
+        let selected = self.remotes.borrow().selected().and_then(|c| {
             Some((
+                c.row.id.clone(),
                 c.endpoint.clone(),
                 c.panes.clone()?,
                 c.chat.selected.clone()?,
             ))
         });
-        let Some((endpoint, panes, channel)) = selected else {
+        let Some((host, endpoint, panes, channel)) = selected else {
             return;
         };
         let expected = channel.id.clone();
         let finished = expected.clone();
+        let completion_host = host.clone();
         self.view.set_chat_live(false);
         self.set_chat_error(None, "".into());
-        if let Some(catalog) = self.catalog.borrow_mut().as_mut() {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat.watching = true;
             self.view.set_chat_cached(catalog.chat.history.loaded);
             self.publish_composer(catalog);
@@ -760,6 +772,7 @@ impl PaneBrowser {
             },
             move |update| {
                 if let Some(owner) = weak.upgrade()
+                    && owner.is_selected_remote(&host)
                     && owner.is_channel(expected.as_ref())
                 {
                     owner.apply_channel_update(update);
@@ -767,6 +780,7 @@ impl PaneBrowser {
             },
             move |result| {
                 if let Some(owner) = completion_owner.upgrade()
+                    && owner.is_selected_remote(&completion_host)
                     && owner.is_channel(finished.as_ref())
                     && let Err(error) = result
                 {
@@ -787,8 +801,8 @@ impl PaneBrowser {
 
     fn watch_failed(&self, error: anyhow::Error) {
         let cached = {
-            let mut borrowed = self.catalog.borrow_mut();
-            let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+            let mut borrowed = self.remotes.borrow_mut();
+            let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
                 return;
             };
             if !std::mem::take(&mut chat.watching) {
@@ -800,7 +814,7 @@ impl PaneBrowser {
         self.view.set_chat_busy(false);
         self.view.set_chat_cached(cached);
         self.view.set_chat_live(false);
-        if let Some(catalog) = self.catalog.borrow().as_ref() {
+        if let Some(catalog) = self.remotes.borrow().selected() {
             self.publish_composer(catalog);
         }
         self.chat_failed(error, Retry::Watch, "Live updates stopped");
@@ -808,17 +822,18 @@ impl PaneBrowser {
 
     fn chat_failed(&self, error: anyhow::Error, retry: Retry, context: &str) {
         if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
-            self.disconnect();
-            self.view
-                .set_message(slint::format!("Connection authority changed: {error:#}"));
+            self.selected_authority_failed(
+                slint::format!("Connection authority changed: {error:#}"),
+                "",
+            );
         } else {
             self.set_chat_error(Some(retry), slint::format!("{context}: {error:#}"));
         }
     }
 
     fn apply_channel_update(&self, update: ChannelUpdate) {
-        let mut borrowed = self.catalog.borrow_mut();
-        let Some(catalog) = borrowed.as_mut() else {
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.selected_mut() else {
             return;
         };
         let chat = &mut catalog.chat;
@@ -911,8 +926,9 @@ impl PaneBrowser {
         if !self.view.get_chat_live() {
             return;
         }
-        let selected = self.catalog.borrow().as_ref().and_then(|c| {
+        let selected = self.remotes.borrow().selected().and_then(|c| {
             Some((
+                c.row.id.clone(),
                 c.endpoint.clone(),
                 c.panes.clone()?,
                 c.chat.selected.clone()?,
@@ -920,7 +936,7 @@ impl PaneBrowser {
                 c.chat.history.last(),
             ))
         });
-        let Some((endpoint, panes, channel, bound, requested_tail)) = selected else {
+        let Some((host, endpoint, panes, channel, bound, requested_tail)) = selected else {
             return;
         };
         let expected = channel.id.clone();
@@ -942,14 +958,14 @@ impl PaneBrowser {
             },
             move |result| {
                 let Some(owner) = weak.upgrade() else { return };
-                if !owner.is_channel(expected.as_ref()) {
+                if !owner.is_selected_remote(&host) || !owner.is_channel(expected.as_ref()) {
                     return;
                 }
                 owner.view.set_chat_busy(false);
                 match result {
                     Ok(page) => {
-                        let mut borrowed = owner.catalog.borrow_mut();
-                        let Some(chat) = borrowed.as_mut().map(|c| &mut c.chat) else {
+                        let mut borrowed = owner.remotes.borrow_mut();
+                        let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
                             return;
                         };
                         let (publish, inserted) = match bound {

@@ -1,6 +1,6 @@
 use crate::device_key::DeviceKeys;
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{EndpointRequest, HostProfile, PaneBrowser, SavedHost};
+use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, SavedProfile};
 use bkpr_mobile_preview::ForegroundPane;
 use slint::ComponentHandle as _;
 use slint::android::{
@@ -21,7 +21,7 @@ use std::{
 
 fn load_endpoint(
     store: &SavedHost,
-    selected: HostProfile,
+    selected: SavedProfile,
     keys: &DeviceKeys,
     fingerprint: &str,
 ) -> Result<EndpointRequest> {
@@ -181,9 +181,9 @@ impl Host {
         }
     }
 
-    fn toggle(&self) {
-        if self.view.get_active() {
-            self.stop();
+    fn toggle(&self, id: &str, connected: bool) {
+        if !connected {
+            self.browser.disconnect_remote(id);
             return;
         }
         if !self.available() {
@@ -193,11 +193,12 @@ impl Host {
             return;
         }
         let profile = self.profile.clone();
-        let selected = SavedHost::selection(&self.view);
+        let selected = SavedHost::selection(&self.view, id);
         let keys = self.keys.clone();
         let fingerprint = self.view.get_key_fingerprint().to_string();
-        self.browser
-            .connect(move || load_endpoint(&profile, selected?, &keys, &fingerprint));
+        self.browser.connect(id.to_owned(), move || {
+            load_endpoint(&profile, selected?, &keys, &fingerprint)
+        });
     }
 }
 
@@ -223,7 +224,12 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
-    let profile = SavedHost::bind(&view, files.join("host-profile.json"));
+    let remote_browser = Rc::downgrade(&browser);
+    let profile = SavedHost::bind(&view, files.join("host-profile.json"), move |id| {
+        if let Some(browser) = remote_browser.upgrade() {
+            browser.invalidate_remote(id);
+        }
+    });
     view.set_manual_connection(true);
     view.set_device_key_controls(true);
     view.set_can_connect(false);
@@ -240,9 +246,9 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     });
     listener.replace(Rc::downgrade(&host));
     let weak = Rc::downgrade(&host);
-    host.view.on_toggle_connection(move || {
+    host.view.on_toggle_connection(move |id, connected| {
         if let Some(host) = weak.upgrade() {
-            host.toggle();
+            host.toggle(&id, connected);
         }
     });
     let weak = Rc::downgrade(&host);

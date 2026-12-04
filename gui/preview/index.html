@@ -28,19 +28,23 @@
           window.bkprReplay = { show, lastIndex: () => last, stats: () => JSON.parse(stats()) };
           if (options.get("replay") === "1") queueMicrotask(open);
         },
-        navigated: (workspace, pane) => comparison.navigated(frame, workspace, pane),
+        navigated: (...args) => comparison.navigated(frame, ...args),
         created: (...args) => comparison.changed(frame, "addSample", args),
         workspace_created: (...args) => comparison.changed(frame, "addWorkspace", args),
         posted: (...args) => comparison.changed(frame, "addMessage", args),
         attachment_changed: (...args) => comparison.changed(frame, "setAttachment", args),
-        configured: (...args) => comparison.changed(frame, "addHost", args),
-        ready(showView, addSample, addMessage, setAttachment, addHost, addWorkspace) {
+        configured: (...args) => comparison.changed(frame, "saveRemote", args),
+        connection_changed: (...args) => comparison.changed(frame, "setRemoteConnection", args),
+        remote_removed: (...args) => comparison.changed(frame, "removeRemote", args),
+        ready(showView, addSample, addMessage, setAttachment, saveRemote, setRemoteConnection, removeRemote, addWorkspace) {
           queueMicrotask(() => {
             bridge.showView = showView;
             bridge.addSample = addSample;
             bridge.addMessage = addMessage;
             bridge.setAttachment = setAttachment;
-            bridge.addHost = addHost;
+            bridge.saveRemote = saveRemote;
+            bridge.setRemoteConnection = setRemoteConnection;
+            bridge.removeRemote = removeRemote;
             bridge.addWorkspace = addWorkspace;
             comparison.ready(frame, bridge);
           });

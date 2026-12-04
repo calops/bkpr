@@ -8,8 +8,6 @@ export struct HostDraft {
     pin: string,
 }
 
-enum ProfileConfirmation { none, replace, forget }
-
 export component HostProfilePage inherits Rectangle {
     in property <HostDraft> initial;
     in property <bool> active;
@@ -17,12 +15,11 @@ export component HostProfilePage inherits Rectangle {
     in property <string> error-message;
     callback save(HostDraft);
     callback cancel();
-    callback forget();
 
     private property <bool> has-profile: root.initial.address != "";
     private property <bool> available: root.active && !root.busy;
-    private property <ProfileConfirmation> confirmation;
-    private property <bool> editing: root.confirmation == ProfileConfirmation.none;
+    private property <bool> confirming-replacement;
+    private property <bool> editing: !root.confirming-replacement;
     private property <bool> focus-on-open;
 
     public function focus-first() {
@@ -33,7 +30,7 @@ export component HostProfilePage inherits Rectangle {
     }
 
     function load-draft() {
-        root.confirmation = ProfileConfirmation.none;
+        root.confirming-replacement = false;
         address.text = root.initial.address;
         user.text = root.initial.user;
         binary.text = root.initial.binary;
@@ -45,8 +42,8 @@ export component HostProfilePage inherits Rectangle {
         root.save({ address: address.text, user: user.text, binary: binary.text, pin: pin.text });
     }
 
-    function confirm(action: ProfileConfirmation) {
-        root.confirmation = action;
+    function confirm-replacement() {
+        root.confirming-replacement = true;
         right-action.focus-action();
         scroll.scroll-by(-scroll.body-height);
     }
@@ -54,7 +51,7 @@ export component HostProfilePage inherits Rectangle {
     function back() {
         if (root.available) {
             if (root.editing) { root.cancel(); }
-            else { root.confirmation = ProfileConfirmation.none; }
+            else { root.confirming-replacement = false; }
         }
     }
 
@@ -62,11 +59,11 @@ export component HostProfilePage inherits Rectangle {
     changed active => {
         root.focus-on-open = root.active;
         if (root.active) { root.load-draft(); root.focus-first(); }
-        else { root.confirmation = ProfileConfirmation.none; }
+        else { root.confirming-replacement = false; }
     }
     changed initial => { if (root.active) { root.load-draft(); } }
     changed busy => {
-        if (root.busy) { root.confirmation = ProfileConfirmation.none; }
+        if (root.busy) { root.confirming-replacement = false; }
         else { root.focus-first(); }
     }
     changed error-message => {
@@ -123,7 +120,7 @@ export component HostProfilePage inherits Rectangle {
                         spacing: 12px;
 
                         Text {
-                            text: "Save one SSH endpoint on this device. Saving does not open a connection.";
+                            text: "Save this SSH endpoint on this device. Saving does not open a connection.";
                             min-width: 0px;
                             color: Theme.secondary;
                             font-size: 14px;
@@ -190,20 +187,8 @@ export component HostProfilePage inherits Rectangle {
                             font-size: 14px;
                             wrap: char-wrap;
                         }
-                        if root.has-profile && root.editing: HorizontalLayout {
-                            alignment: end;
-                            PillButton {
-                                caption: "Forget profile…";
-                                label: "Review forgetting the saved SSH profile";
-                                enabled: root.available;
-                                activated => { root.confirm(ProfileConfirmation.forget); }
-                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                            }
-                        }
                         if !root.editing: Text {
-                            text: root.confirmation == ProfileConfirmation.replace
-                                ? "Replace the saved SSH profile? This replaces the endpoint and its trusted public key on this device."
-                                : "Forget the saved SSH profile? This removes the endpoint and its trusted public key from this device.";
+                            text: "Replace this saved SSH profile? This updates its endpoint and trusted public key on this device.";
                             min-width: 0px;
                             color: Theme.ink;
                             font-size: 14px;
@@ -213,17 +198,14 @@ export component HostProfilePage inherits Rectangle {
                         HorizontalLayout {
                             spacing: 8px;
                             PillButton {
-                                caption: root.editing ? "Cancel" : root.confirmation == ProfileConfirmation.replace ? "Replace" : "Forget";
-                                label: root.editing ? "Cancel editing" : root.confirmation == ProfileConfirmation.replace
-                                    ? "Confirm replacement of the saved SSH profile" : "Confirm forgetting the saved SSH profile";
+                                caption: root.editing ? "Cancel" : "Replace";
+                                label: root.editing ? "Cancel editing" : "Confirm replacement of the saved SSH profile";
                                 enabled: root.available;
                                 activated => {
                                     if (root.editing) { root.back(); }
                                     else {
-                                        let action = root.confirmation;
-                                        root.confirmation = ProfileConfirmation.none;
-                                        if (action == ProfileConfirmation.replace) { root.submit(); }
-                                        else if (action == ProfileConfirmation.forget) { root.forget(); }
+                                        root.confirming-replacement = false;
+                                        root.submit();
                                     }
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
@@ -236,7 +218,7 @@ export component HostProfilePage inherits Rectangle {
                                 enabled: root.available;
                                 activated => {
                                     if (!root.editing) { root.back(); }
-                                    else if (root.has-profile) { root.confirm(ProfileConfirmation.replace); }
+                                    else if (root.has-profile) { root.confirm-replacement(); }
                                     else { root.submit(); }
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
@@ -249,7 +231,7 @@ export component HostProfilePage inherits Rectangle {
 
         pinned-back := BackButton {
             page-offset: scroll.x;
-            label: root.editing ? "Back to connection" : "Keep editing SSH profile";
+            label: root.editing ? "Back to manage sessions" : "Keep editing SSH profile";
             enabled: root.available;
             activated => { root.back(); }
         }

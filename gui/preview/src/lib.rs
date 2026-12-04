@@ -8,6 +8,24 @@ mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
 
+/// Bind the foreground catalog's saved/connected row lookup and empty-state projection.
+#[cfg(feature = "foreground")]
+pub fn bind_foreground_catalog(view: &ForegroundPane) {
+    view.on_connected_index(|hosts, id| {
+        hosts
+            .iter()
+            .position(|host| host.id == id)
+            .map_or(-1, |index| index as i32)
+    });
+    view.on_has_shown_sessions(|hosts| {
+        hosts.model_tracker().track_row_count_changes();
+        hosts.iter().any(|host| {
+            host.shown.model_tracker().track_row_count_changes();
+            host.shown.row_count() != 0
+        })
+    });
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(js_namespace = ["window", "bkprPreviewBridge"])]
 extern "C" {
@@ -20,7 +38,7 @@ extern "C" {
     #[wasm_bindgen(js_name = replaySelected)]
     fn replay_selected(index: i32);
 
-    fn navigated(workspace: i32, pane: i32);
+    fn navigated(workspace: i32, pane: i32, remote: &str);
 
     fn created(workspace: i32, pane: i32, harness: i32);
 
@@ -30,14 +48,20 @@ extern "C" {
 
     fn attachment_changed(session: i32, attached: bool);
 
-    fn configured(address: &str, user: &str, port: &str);
+    fn configured(previous: &str, address: &str, user: &str, port: &str);
+
+    fn connection_changed(id: &str, connected: bool);
+
+    fn remote_removed(id: &str);
 
     fn ready(
         show_view: JsValue,
         add_sample: JsValue,
         add_message: JsValue,
         set_attachment: JsValue,
-        add_host: JsValue,
+        save_remote: JsValue,
+        set_remote_connection: JsValue,
+        remove_remote: JsValue,
         add_workspace: JsValue,
     );
 }
@@ -578,36 +602,36 @@ fn install_hosts(app: &AppWindow) {
     ));
     app.set_attachment_flags(rows(flags));
 
-    let hosts: Vec<_> = INITIAL_HOSTS
-        .into_iter()
-        .chain(EXTRA_HOSTS.map(|(host, _)| host))
-        .map(|address| RemoteHost {
-            address: address.into(),
-            user: SAMPLE_USER.into(),
-            port: i32::from(SAMPLE_PORT),
-            sample: true,
-        })
-        .collect();
-    app.set_host_sessions(rows(
-        hosts
-            .iter()
-            .map(|host| discovered_sessions(app, host))
+    app.set_hosts(rows(
+        INITIAL_HOSTS
+            .into_iter()
+            .chain(EXTRA_HOSTS.map(|(host, _)| host))
+            .map(|address| PreviewRemote {
+                id: slint::format!("{SAMPLE_USER}@{address}:{SAMPLE_PORT}"),
+                host: RemoteHost {
+                    address: address.into(),
+                    user: SAMPLE_USER.into(),
+                    port: i32::from(SAMPLE_PORT),
+                },
+                connected: true,
+                sessions: sample_sessions(app, address),
+            })
             .collect(),
     ));
-    app.set_hosts(rows(hosts));
 }
 
-fn discovered_sessions(app: &AppWindow, host: &RemoteHost) -> ModelRc<i32> {
-    if !host.sample {
-        return rows(Vec::new());
-    }
+fn sample_sessions(app: &AppWindow, address: &str) -> ModelRc<i32> {
     rows(
         app.get_sessions()
             .iter()
             .enumerate()
-            .filter_map(|(index, session)| (session.host == host.address).then_some(index as i32))
+            .filter_map(|(index, session)| (session.host == address).then_some(index as i32))
             .collect(),
     )
+}
+
+fn remote_row(hosts: &ModelRc<PreviewRemote>, id: &str) -> Option<(usize, PreviewRemote)> {
+    hosts.iter().enumerate().find(|(_, remote)| remote.id == id)
 }
 
 fn host_address(address: &str) -> Option<SharedString> {
@@ -649,20 +673,16 @@ fn host_address(address: &str) -> Option<SharedString> {
     })
 }
 
-fn configure_host(
+fn save_remote(
     app: &AppWindow,
+    previous: &str,
     address: &str,
-    user: impl AsRef<str> + Into<SharedString>,
+    user: &SharedString,
     port: &str,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let address = host_address(address)
         .ok_or("Enter a hostname or IP address, without a URL, user or port.")?;
-    let username = user.as_ref();
-    if username.is_empty()
-        || username
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
+    if user.is_empty() || user.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Enter an SSH user without spaces.");
     }
     let port = port
@@ -672,46 +692,99 @@ fn configure_host(
         .ok_or("Enter a port between 1 and 65535.")?;
 
     let hosts = app.get_hosts();
-    let port_number = i32::from(port);
-    if hosts.iter().any(|host| {
-        host.address == address && host.user.as_str() == username && host.port == port_number
-    }) {
+    let existing = if previous.is_empty() {
+        None
+    } else {
+        Some(remote_row(&hosts, previous).ok_or("This remote was removed.")?)
+    };
+    let id = slint::format!("{user}@{address}:{port}");
+    if id == previous {
+        return Ok(false);
+    }
+    if remote_row(&hosts, &id).is_some() {
         return Err("This host is already configured.");
     }
 
-    let sample =
-        username == SAMPLE_USER && port == SAMPLE_PORT && address.as_str() == "lab.example.test";
-    let host = RemoteHost {
-        address,
-        user: user.into(),
-        port: port_number,
-        sample,
+    let sessions = if user.as_str() == SAMPLE_USER && port == SAMPLE_PORT {
+        sample_sessions(app, &address)
+    } else {
+        ModelRc::default()
     };
-    let row = hosts.row_count();
-    app.get_host_sessions()
-        .insert_row(row, discovered_sessions(app, &host))
-        .expect("host session model supports insertion");
+    let next = PreviewRemote {
+        id,
+        host: RemoteHost {
+            address,
+            user: user.clone(),
+            port: i32::from(port),
+        },
+        connected: false,
+        sessions,
+    };
+    if let Some((index, remote)) = existing {
+        clear_remote_attachment(app, &remote);
+        hosts.set_row_data(index, next);
+    } else {
+        hosts
+            .insert_row(hosts.row_count(), next)
+            .expect("configured host model supports insertion");
+    }
+    Ok(true)
+}
+
+fn clear_remote_attachment(app: &AppWindow, remote: &PreviewRemote) {
+    for session in remote.sessions.iter() {
+        let _ = update_attachment(app, session as usize, false);
+    }
+}
+
+fn set_remote_connection(app: &AppWindow, id: &str, desired: bool) -> bool {
+    let hosts = app.get_hosts();
+    let Some((index, mut remote)) = remote_row(&hosts, id) else {
+        return false;
+    };
+    if remote.connected == desired {
+        return false;
+    }
+    if !desired {
+        clear_remote_attachment(app, &remote);
+    }
+    remote.connected = desired;
+    hosts.set_row_data(index, remote);
+    true
+}
+
+fn remove_remote(app: &AppWindow, id: &str) -> bool {
+    let hosts = app.get_hosts();
+    let Some((index, remote)) = remote_row(&hosts, id) else {
+        return false;
+    };
+    clear_remote_attachment(app, &remote);
     hosts
-        .insert_row(row, host)
-        .expect("configured host model supports insertion");
-    Ok(())
+        .remove_row(index)
+        .expect("configured host model supports removal");
+    true
 }
 
 fn set_session_attachment(app: &AppWindow, session: i32, desired: bool) -> Option<bool> {
     let index = usize::try_from(session).ok()?;
-    let flags = app.get_attachment_flags();
-    let current = flags.row_data(index)?;
     if !app
-        .get_host_sessions()
+        .get_hosts()
         .iter()
-        .any(|sessions| sessions.iter().any(|id| id == session))
+        .any(|remote| remote.connected && remote.sessions.iter().any(|id| id == session))
     {
         return None;
     }
+    update_attachment(app, index, desired)
+}
+
+fn update_attachment(app: &AppWindow, index: usize, desired: bool) -> Option<bool> {
+    let flags = app.get_attachment_flags();
+    let current = flags.row_data(index)?;
     if current == desired {
         return Some(false);
     }
 
+    let session = index as i32;
     let attached = app.get_attached();
     if desired {
         attached
@@ -734,20 +807,44 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
     install_hosts(app);
 
     let weak = app.as_weak();
-    app.on_configure_host(move |address, user, port| {
+    app.on_save_remote(move |previous, address, user, port| {
         let Some(app) = weak.upgrade() else {
             return "Preview unavailable.".into();
         };
-        #[cfg(target_arch = "wasm32")]
-        let outbound = _comparison.then(|| user.clone());
-        if let Err(error) = configure_host(&app, &address, user, &port) {
-            return error.into();
+        match save_remote(&app, &previous, &address, &user, &port) {
+            Ok(_changed) => {
+                #[cfg(target_arch = "wasm32")]
+                if _changed && _comparison {
+                    configured(&previous, &address, &user, &port);
+                }
+                SharedString::default()
+            }
+            Err(error) => error.into(),
         }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(user) = outbound {
-            configured(&address, &user, &port);
+    });
+
+    let weak = app.as_weak();
+    app.on_set_remote_connection(move |id, connected| {
+        if let Some(app) = weak.upgrade() {
+            let _changed = set_remote_connection(&app, &id, connected);
+            #[cfg(target_arch = "wasm32")]
+            if _changed && _comparison {
+                connection_changed(&id, connected);
+            }
         }
-        SharedString::default()
+    });
+
+    let weak = app.as_weak();
+    app.on_remove_remote(move |id| {
+        let Some(app) = weak.upgrade() else {
+            return false;
+        };
+        let changed = remove_remote(&app, &id);
+        #[cfg(target_arch = "wasm32")]
+        if changed && _comparison {
+            remote_removed(&id);
+        }
+        changed
     });
 
     let weak = app.as_weak();
@@ -847,13 +944,19 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
 #[cfg(target_arch = "wasm32")]
 fn connect_comparison(app: &AppWindow) {
     app.on_replay_selected(replay_selected);
-    app.on_navigated(navigated);
+    app.on_navigated(|workspace, pane, remote| navigated(workspace, pane, &remote));
     let weak = app.as_weak();
-    let show_view = Closure::<dyn Fn(i32, i32)>::own_aborting(move |workspace, pane| {
-        if let Some(app) = weak.upgrade() {
-            app.invoke_show_view(workspace, pane);
-        }
-    });
+    let show_view =
+        Closure::<dyn Fn(i32, i32, String)>::own_aborting(move |workspace, pane, id: String| {
+            if let Some(app) = weak.upgrade() {
+                app.set_editing_remote(
+                    remote_row(&app.get_hosts(), &id)
+                        .map(|(_, remote)| remote)
+                        .unwrap_or_default(),
+                );
+                app.invoke_show_view(workspace, pane);
+            }
+        });
     let weak = app.as_weak();
     let add_sample = Closure::<dyn Fn(i32, i32, i32)>::own_aborting(move |workspace, pane, id| {
         let harness = [Harness::Codex, Harness::Claude, Harness::Shell]
@@ -878,13 +981,26 @@ fn connect_comparison(app: &AppWindow) {
         }
     });
     let weak = app.as_weak();
-    let add_host = Closure::<dyn Fn(String, String, String)>::own_aborting(
-        move |address: String, user: String, port: String| {
+    let save_remote = Closure::<dyn Fn(String, String, String, String)>::own_aborting(
+        move |previous: String, address: String, user: String, port: String| {
             if let Some(app) = weak.upgrade() {
-                let _ = configure_host(&app, &address, user, &port);
+                let _ = save_remote(&app, &previous, &address, &user.into(), &port);
             }
         },
     );
+    let weak = app.as_weak();
+    let set_remote_connection =
+        Closure::<dyn Fn(String, bool)>::own_aborting(move |id: String, connected| {
+            if let Some(app) = weak.upgrade() {
+                set_remote_connection(&app, &id, connected);
+            }
+        });
+    let weak = app.as_weak();
+    let remove_remote = Closure::<dyn Fn(String)>::own_aborting(move |id: String| {
+        if let Some(app) = weak.upgrade() {
+            remove_remote(&app, &id);
+        }
+    });
     let weak = app.as_weak();
     let add_workspace = Closure::<dyn Fn(i32, i32, String)>::own_aborting(
         move |session, workspace, name: String| {
@@ -898,7 +1014,9 @@ fn connect_comparison(app: &AppWindow) {
         add_sample.into_js_value(),
         add_message.into_js_value(),
         set_attachment.into_js_value(),
-        add_host.into_js_value(),
+        save_remote.into_js_value(),
+        set_remote_connection.into_js_value(),
+        remove_remote.into_js_value(),
         add_workspace.into_js_value(),
     );
 }

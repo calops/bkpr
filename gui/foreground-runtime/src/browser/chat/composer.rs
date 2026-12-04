@@ -198,8 +198,8 @@ impl PaneBrowser {
             let Some(owner) = weak.upgrade().filter(|owner| owner.is_channel(&id)) else {
                 return text;
             };
-            let mut catalog = owner.catalog.borrow_mut();
-            let Some(catalog) = catalog.as_mut() else {
+            let mut catalog = owner.remotes.borrow_mut();
+            let Some(catalog) = catalog.selected_mut() else {
                 return text;
             };
             let Some(target) =
@@ -232,8 +232,8 @@ impl PaneBrowser {
             if let Some(owner) = weak.upgrade()
                 && owner.is_channel(&id)
             {
-                let mut catalog = owner.catalog.borrow_mut();
-                let Some(catalog) = catalog.as_mut() else {
+                let mut catalog = owner.remotes.borrow_mut();
+                let Some(catalog) = catalog.selected_mut() else {
                     return;
                 };
                 let Some(target) =
@@ -282,8 +282,8 @@ impl PaneBrowser {
             return;
         }
         let selected = {
-            let mut borrowed = self.catalog.borrow_mut();
-            borrowed.as_mut().and_then(|catalog| {
+            let mut borrowed = self.remotes.borrow_mut();
+            borrowed.selected_mut().and_then(|catalog| {
                 let panes = catalog.panes.clone()?;
                 let channel = catalog.chat.selected.as_ref()?.clone();
                 if !channel.can_post || channel.id.as_ref() != id {
@@ -291,10 +291,16 @@ impl PaneBrowser {
                 }
                 let text = catalog.composer.begin(Target::new(&panes, &channel))?;
                 self.publish_composer(catalog);
-                Some((catalog.endpoint.clone(), panes, channel, text))
+                Some((
+                    catalog.row.id.clone(),
+                    catalog.endpoint.clone(),
+                    panes,
+                    channel,
+                    text,
+                ))
             })
         };
-        let Some((endpoint, panes, channel, text)) = selected else {
+        let Some((host, endpoint, panes, channel, text)) = selected else {
             return;
         };
         let weak = Rc::downgrade(self);
@@ -317,7 +323,9 @@ impl PaneBrowser {
                 .await)
             },
             move |result| {
-                if let Some(owner) = weak.upgrade() {
+                if let Some(owner) = weak.upgrade()
+                    && owner.is_selected_remote(&host)
+                {
                     let outcome =
                         result.unwrap_or_else(|error| PostOutcome::Unknown(format!("{error:#}")));
                     owner.complete_post(outcome);
@@ -340,14 +348,15 @@ impl PaneBrowser {
                 return;
             }
             PostOutcome::AuthorityChanged(error) => {
-                self.disconnect();
-                self.view
-                    .set_message(slint::format!("Connection authority changed: {error}"));
+                self.selected_authority_failed(
+                    slint::format!("Connection authority changed: {error}"),
+                    "",
+                );
                 return;
             }
         };
-        let mut borrowed = self.catalog.borrow_mut();
-        if let Some(catalog) = borrowed.as_mut() {
+        let mut borrowed = self.remotes.borrow_mut();
+        if let Some(catalog) = borrowed.selected_mut() {
             let clear_selected = matches!(phase, Phase::Accepted)
                 && catalog.composer.pending().is_some_and(|index| {
                     writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
@@ -362,8 +371,8 @@ impl PaneBrowser {
     }
 
     fn reject_post_access(&self, error: String) {
-        let mut borrowed = self.catalog.borrow_mut();
-        let Some(catalog) = borrowed.as_mut() else {
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.selected_mut() else {
             return;
         };
         let Some(index) = catalog.composer.pending() else {
@@ -403,8 +412,8 @@ impl PaneBrowser {
     }
 
     pub(in crate::browser) fn cancel_post(&self) {
-        let mut borrowed = self.catalog.borrow_mut();
-        if let Some(catalog) = borrowed.as_mut()
+        let mut borrowed = self.remotes.borrow_mut();
+        if let Some(catalog) = borrowed.selected_mut()
             && catalog.composer.pending().is_some()
         {
             self.runtime.borrow_mut().cancel_chat_post();

@@ -199,6 +199,12 @@ class AndroidLab:
         if "Status: ok" not in output:
             raise RuntimeError("Android did not start or resume the foreground activity")
 
+    def restart(self) -> None:
+        if self.focused_activity() != ACTIVITY:
+            raise RuntimeError("Refusing to restart an unfocused foreground fixture")
+        self.shell("stop the owned foreground process", "am", "force-stop", PACKAGE)
+        self.launch()
+
     def focused_activity(self) -> str | None:
         output = self.shell("read current focus", "dumpsys", "window", "displays")
         match = re.search(r"(?m)^\s*mCurrentFocus=Window\{\S+ u0 (\S+)\}", output)
@@ -410,15 +416,15 @@ class AndroidLab:
         detail = message or stage or "no live scene"
         raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")
 
-    def edit_host(self, config: dict, pin: str, *, replace: bool):
-        prefix = "android-replace" if replace else "android-create"
+    def edit_host(self, config: dict, pin: str, *, replace: bool, label: str | None = None):
+        prefix = label or ("android-replace" if replace else "android-add")
         def find(label, text, **kwargs):
             return self.capture(prefix + "-" + label, text, time.monotonic() + 30, row=True, **kwargs)["control"]
         def key(*args):
             if self.focused_activity() != ACTIVITY:
                 raise RuntimeError("Host editor lost focus")
             self.shell("enter fixture field", "input", *args)
-        self.tap(find("open", "Edit host" if replace else "Set up host"))
+        self.tap(find("open", "Edit" if replace else "Add remote", bottom=not replace))
         address = find("form", "IP address and port")
         # Form labels are above their fields; convert the 28 logical pixel offset using Android's effective density.
         density = re.findall(r"(?:Physical|Override) density: (\d+)", self.shell("read density", "wm", "density"))

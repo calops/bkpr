@@ -157,6 +157,32 @@ export component ActionSurface inherits Rectangle {
     }
 }
 
+export component SwitchControl inherits ActionSurface {
+    in property <bool> checked;
+    out property <length> track-space: track.width + 16px;
+    callback toggled(bool);
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    activated => { root.toggled(!root.checked); }
+
+    @children
+
+    track := Rectangle {
+        x: parent.width - self.width - 8px;
+        width: 42px; height: 24px; border-radius: 12px;
+        background: root.checked ? Theme.accent : Theme.ink.with-alpha(0.18);
+        opacity: root.enabled ? 1 : 0.62;
+        animate background { duration: Theme.feedback; easing: Theme.curve; }
+        Rectangle {
+            width: 18px; height: 18px; border-radius: 9px;
+            x: root.checked ? track.width - self.width - 3px : 3px;
+            background: Theme.canvas;
+            animate x { duration: Theme.feedback; easing: Theme.curve; }
+        }
+    }
+}
+
 export component ButtonFace inherits Rectangle {
     in property <string> caption;
     in property <image> icon;

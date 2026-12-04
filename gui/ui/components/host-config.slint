@@ -5,12 +5,19 @@ export struct RemoteHost {
     address: string,
     user: string,
     port: int,
-    sample: bool,
+}
+
+export struct PreviewRemote {
+    id: string,
+    host: RemoteHost,
+    connected: bool,
+    sessions: [int],
 }
 
 
-export component ConnectHostPage inherits Rectangle {
+export component PreviewRemotePage inherits Rectangle {
     in property <bool> active;
+    in property <PreviewRemote> initial;
     callback cancel();
     callback save(string, string, string) -> string;
     callback saved();
@@ -20,14 +27,15 @@ export component ConnectHostPage inherits Rectangle {
         if (root.active) { hostname.focus-entry(); }
     }
 
-    changed active => {
-        if (root.active) {
-            hostname.text = "";
-            username.text = "";
-            port.text = "22";
-            root.error-message = "";
-        }
+    function load-draft() {
+        hostname.text = root.initial.host.address;
+        username.text = root.initial.host.user;
+        port.text = root.initial.host.port > 0 ? "" + root.initial.host.port : "22";
+        root.error-message = "";
     }
+
+    changed initial => { if (root.active) { root.load-draft(); } }
+    changed active => { if (root.active) { root.load-draft(); } }
 
     visible: root.active;
     background: Theme.backdrop;
@@ -63,7 +71,7 @@ export component ConnectHostPage inherits Rectangle {
                     spacing: 8px;
                     Rectangle { width: pinned-back.width; height: pinned-back.height; }
                     Text {
-                        text: "Connect host";
+                        text: root.initial.id == "" ? "Add remote" : "Edit remote";
                         color: Theme.ink;
                         font-size: 26px;
                         font-weight: 650;
@@ -79,7 +87,7 @@ export component ConnectHostPage inherits Rectangle {
                         spacing: 12px;
 
                         Text {
-                            text: "Preview only. Connect saves a host for this preview; it does not open an SSH connection or scan the host.";
+                            text: "Saving adds this remote to the preview. The connection switch uses sample data only; it never opens SSH.";
                             min-width: 0px;
                             color: Theme.secondary;
                             font-size: 14px;
@@ -102,7 +110,7 @@ export component ConnectHostPage inherits Rectangle {
                             label: "Port";
                             enabled: root.active;
                             text: "22";
-                            accepted => { connect.focus-action(); }
+                            accepted => { save-button.focus-action(); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
 
@@ -132,8 +140,8 @@ export component ConnectHostPage inherits Rectangle {
                                 activated => { root.cancel(); }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
                             }
-                            connect := PillButton {
-                                caption: "Connect";
+                            save-button := PillButton {
+                                caption: "Save remote";
                                 label: self.caption;
                                 icon: @image-url("../icons/server.svg");
                                 primary: true;

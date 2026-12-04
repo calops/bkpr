@@ -49,21 +49,26 @@ fn main() -> Result<()> {
             }
             EventResult::Propagate
         });
-        let store = SavedHost::bind(&window, args.profile);
+        let remote_browser = Rc::downgrade(&chooser);
+        let store = SavedHost::bind(&window, args.profile, move |id| {
+            if let Some(chooser) = remote_browser.upgrade() {
+                chooser.invalidate_remote(id);
+            }
+        });
         window.set_manual_connection(true);
         window.set_message("Browse this host’s existing sessions and panes.".into());
         let private_key = args.private_key;
         let weak = Rc::downgrade(&chooser);
         let view = window.as_weak();
-        window.on_toggle_connection(move || {
+        window.on_toggle_connection(move |id, connected| {
             if let Some((chooser, view)) = weak.upgrade().zip(view.upgrade()) {
-                if view.get_active() {
-                    chooser.disconnect();
+                if !connected {
+                    chooser.disconnect_remote(&id);
                 } else {
                     let store = store.clone();
-                    let selection = SavedHost::selection(&view);
+                    let selection = SavedHost::selection(&view, &id);
                     let identity = UserIdentity::ed25519_file(private_key.clone());
-                    chooser.connect(move || {
+                    chooser.connect(id.to_string(), move || {
                         let (config, pin) = store.endpoint(selection?)?;
                         Ok(EndpointRequest {
                             config,

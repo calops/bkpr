@@ -10,8 +10,9 @@ and util-linux with unprivileged user/mount namespace support):
 
 Pass --watch with a built bkpr-foreground-pane as --client to check live
 Slint presentation, retained workspace and chat views, scroll-to-load, Kitty
-image motion and window-close detach in Xvfb (Linux only). Watch mode also
-needs xdotool, xwininfo, ImageMagick 7 (magick), python-xlib and Pillow.
+image motion, window-close detach and independent saved remotes in Xvfb (Linux
+only). Watch mode also needs xdotool, xwininfo, ImageMagick 7 (magick),
+python-xlib and Pillow. Use --watch --remotes-only to isolate the remote chooser.
 
 Pass --catalog with the built bkpr-foreground-transport CLI and a native
 Bkpr v0.12.0 pair to check metadata-only discovery against the same private
@@ -49,6 +50,7 @@ import argparse
 import base64
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import errno
 import fcntl
 from functools import partial
@@ -414,7 +416,7 @@ def require_reaped(identity: dict, label: str) -> None:
 
 
 def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixture_workspaces=(),
-                   retired_fixture_panes=()) -> dict:
+                   retired_fixture_panes=(), workspace_name=WORKSPACE) -> dict:
     registry = inspect["registry"]
     require(len(registry["workspaces"]) == len(fixture_workspaces) + 1,
             "unexpected number of native fixture workspaces")
@@ -427,7 +429,7 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixtur
             "a temporary direct fixture pane retained a live window")
     pane, = (item for item in panes if item["id"] not in retired_fixture_panes)
     pane_id = created["pane_id"]
-    require(workspace["id"] == created["workspace_id"] and workspace["name"] == WORKSPACE,
+    require(workspace["id"] == created["workspace_id"] and workspace["name"] == workspace_name,
             "inspect did not return the fixture workspace")
     require(window["layout"] == {"kind": "leaf", "pane_id": pane_id},
             "inspect did not return the fixture pane as the window's only leaf")
@@ -861,11 +863,12 @@ def exercise_workspace_return(listener, receipt, enter, back, scroll, observe, r
     observe("workspace-back-at-top", WORKSPACE, absent=(WORKSPACE_ANCHOR, SECOND_WORKSPACE))
 
 
-def require_quiet(listener: socket.socket, receipt: dict, stage: str) -> None:
+def require_quiet(listener: socket.socket | tuple[socket.socket, ...], receipt: dict, stage: str) -> None:
     # A connection queued before or during this observation is itself a failure.
     # Do not accept it or start another server just to test for autoreconnect.
     started = time.monotonic_ns()
-    require(not select.select([listener], [], [], 2)[0], f"unsolicited foreground SSH connection {stage}")
+    listeners = (listener,) if isinstance(listener, socket.socket) else listener
+    require(not select.select(listeners, [], [], 2)[0], f"unsolicited foreground SSH connection {stage}")
     receipt.setdefault("no_unsolicited_ssh", {})[stage] = {
         "started_monotonic_ns": started, "ended_monotonic_ns": time.monotonic_ns(),
     }
@@ -1091,7 +1094,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                 and not select.select([bridge], [], [], 0)[0],
                 "Android's wrong pin did not close the SSH connection before authentication and helper entry")
         receipt = android.capture("android-wrong-pin", "Connect", time.monotonic() + COMMAND_TIMEOUT,
-                                  message="ssh host key pin mismatch")
+                                  bottom=False, message="ssh host key pin mismatch")
         report["wrong_pin"] = {**receipt, "tap_monotonic_ns": tap, "sshd_process": server_identity,
                                "sshd_exit": code, "refused": True, "authenticated": False, "helper_entered": False}
 
@@ -1627,7 +1630,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                                 "public_sha256": hashlib.sha256(public).hexdigest(),
                                 "create_tap_monotonic_ns": key_created_at, "private_key_file_absent": True}
         android.edit_host(config, public_host_line(ssh_root / "wrong-host.pub"), replace=False)
-        ready = find("android-ready", "Connect", row=False)
+        ready = find("android-ready", "Connect", row=False, bottom=False)
 
         def verify_device_identity():
             require(android.process() == app_pid and android.device_key() == public,
@@ -1638,7 +1641,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report["after_wrong_pin"] = after_wrong_pin = watch_state(MARKER, 0, "before")
         verify_pane_unchanged(report["before_attach"], after_wrong_pin, "wrong-pin Connect")
         android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=True)
-        connect_control = find("android-trust-replaced", "Connect", row=False)["control"]
+        connect_control = find("android-trust-replaced", "Connect", row=False, bottom=False)["control"]
 
         def background(focus_key):
             android.key("HOME")
@@ -1742,6 +1745,29 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         verify_pane_unchanged(second["after_detach"], after_back, "terminal Back")
         verify_device_identity()
         prove_input(workspace["control"])
+        android.key("BACK")
+        managed = find("android-after-input", "Manage sessions", row=False)
+        android.tap(managed["control"])
+        receive("android-delete-refresh", b"list")
+        android.tap(find("android-remote-delete", "Delete", present=(SESSION, "Running", "Connected"))["control"])
+        confirm = find("android-confirm-remote-delete", "Delete remote", row=False, bottom=False, message="Your device key")
+        android.tap(confirm["control"])
+        find("android-remote-deleted", "Add remote", row=False, message="No saved remotes", absent=(config["address"],))
+        require_quiet(listener, report, "after deleting the saved remote")
+        verify_device_identity()
+        android.restart()
+        managed = find("android-deletion-restart", "Manage sessions", row=False)
+        android.tap(managed["control"])
+        find("android-delete-persisted", "Add remote", row=False, message="No saved remotes", absent=(config["address"],))
+        require(android.device_key() == public, "Deleting a remote did not preserve the AndroidKeyStore identity")
+        require_quiet(listener, report, "after restarting with no saved remote")
+        android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=False, label="android-readd")
+        restored = find("android-remote-readded", "Connect", row=False, bottom=False)
+        require_quiet(listener, report, "after re-adding the remote without Connect")
+        request_from(restored["control"], "android-list-with-original-key", b"list")
+        find("android-original-key-authenticated", SESSION, present=("Connected", "Running"))
+        report["remote_delete"] = {"persisted": True, "device_key_preserved": True,
+                                   "authenticated_with_original_key": True}
 
 
 def verify_native_tui(owned, bkpr, output, texts, *, chat):
@@ -1814,7 +1840,8 @@ def pair_versions(owned: OwnedProcesses, bkpr: Path, bkprd: Path, cwd: Path) -> 
 
 
 def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, host: Path,
-                             daemon: subprocess.Popen, defaults: dict, pane_ready: Path):
+                             daemon: subprocess.Popen, defaults: dict, pane_ready: Path, *,
+                             workspace_name=WORKSPACE):
     daemon_info = request(owned, bkpr, family, host, "daemon_info")["daemon"]
     require(daemon_info["pid"] == daemon.pid, "private host socket did not identify the owned daemon")
     opened = request(owned, bkpr, family, host, "session_open", name=SESSION, defaults=defaults, initial=None)
@@ -1825,7 +1852,7 @@ def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, hos
     require(session["daemon_id"] == daemon_info["daemon_id"] and session["name"] == SESSION,
             "native session not owned by the fixture daemon")
     spec = {**defaults, "title": TITLE, "size": SIZE}
-    created = request(owned, bkpr, family, endpoint, "workspace_create", name=WORKSPACE, initial=spec)
+    created = request(owned, bkpr, family, endpoint, "workspace_create", name=workspace_name, initial=spec)
     wait_for(pane_ready.is_file, "daemon-owned PTY application readiness")
     pid = int(pane_ready.read_text())
     owned.discover()
@@ -1834,7 +1861,7 @@ def create_fixture_workspace(owned: OwnedProcesses, bkpr: Path, family: int, hos
             "PTY application is not a live owned process")
     inspect = request(owned, bkpr, family, endpoint, "inspect")
     return daemon_info, session, endpoint, created, pane_birth, stable_inspect(
-        inspect, created, Path(defaults["cwd"]), defaults["home"],
+        inspect, created, Path(defaults["cwd"]), defaults["home"], workspace_name=workspace_name,
     )
 
 
@@ -2088,7 +2115,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                                            "open-manage-sessions", deadline, bottom=True))
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "wrong-host.pub"), deadline)
                         require(not select.select([listener], [], [], 0)[0], "saving a host opened SSH")
-                        window.click_label(process, window_id, "Connect", "connect-wrong-host", deadline, bottom=True)
+                        window.click_label(process, window_id, "Connect", "connect-wrong-host", deadline,
+                                           beside=details["address"])
                         log_path = root / "enrolled-wrong-host.sshd"
                         rejected = start_sshd(owned, listener, sshd, "wrong host", log_path)
                         rejected.wait(timeout=max(0, deadline - time.monotonic()))
@@ -2111,7 +2139,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         def key(name):
                             window.command("xdotool", "key", name, deadline=deadline)
 
-                        pick("Connect", "discover-host", bottom=True)
+                        pick("Connect", "discover-host", beside=details["address"])
                         receive("list-sessions", b"list")
                         for name in (SESSION, SECOND_SESSION):
                             pick(name, f"enable-{name}")
@@ -2242,6 +2270,212 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     receipt["daemon_shutdown"] = True
 
 
+@dataclass(frozen=True)
+class RemoteFixture:
+    listener: socket.socket
+    config: dict
+    pin: str
+    workspace: str
+    session: dict
+    receive: Callable[[str, bytes], None]
+    snapshot: Callable[[], dict]
+    shutdown: Callable[[], None]
+
+    @property
+    def address(self) -> str:
+        return self.config["address"]
+
+
+def start_remote_fixture(stack, tools, root, bkpr, bkprd, workspace):
+    root.mkdir(mode=0o700)
+    owner = OwnedProcesses(private_env(root / "s"), root)
+    cwd = Path(owner.env["HOME"])
+    ssh = root / "ssh"
+    ssh.mkdir(mode=0o700)
+    handoff = ssh / "stdio.sock"
+    user, entry, sshd = prepare_ssh(owner, tools, ssh, handoff, bkpr,
+                                    file_key=True, catalog=True, container=False)
+    listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    listener.setblocking(False)
+    bridge = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+    bridge.bind(str(handoff))
+    bridge.listen(1)
+    bridge.setblocking(False)
+    daemon, host, family = start_daemon(owner, bkpr, bkprd, cwd)
+    ready = root / "pane-ready"
+    defaults = {"argv": [str(tools["python"]), "-IS", "-c", PANE, str(ready), workspace],
+                "cwd": str(cwd), "home": str(cwd), "isolated_environment": True}
+    info, session, endpoint, created, pane_birth, _ = create_fixture_workspace(
+        owner, bkpr, family, host, daemon, defaults, ready, workspace_name=workspace)
+    config = {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user, "remote_bkpr_bin": str(bkpr)}
+
+    def receive(label, route):
+        complete_ssh_request(owner, listener, bridge, sshd, bkpr, entry, label, route,
+                             time.monotonic() + SSH_TIMEOUT)
+
+    def snapshot():
+        pane = request(owner, bkpr, family, endpoint, "pane", pane_id=created["pane_id"],
+                       request={"op": "inspect"})
+        identity = process_identity(pane_birth["pid"])
+        require(identity and identity["birth"] == pane_birth["birth"] and pane["pid"] == identity["pid"]
+                and pane["lifecycle"] == "running" and not pane["views"] and pane["size_owner"] is None,
+                f"remote chooser changed the native owner or admitted a view for {workspace}")
+        return {"session": request(owner, bkpr, family, endpoint, "session_info")["session"],
+                "pane": {key: pane[key] for key in ("pane_id", "pid", "lease_generation")},
+                "birth": identity["birth"]}
+
+    def shutdown():
+        request(owner, bkpr, family, host, "daemon_shutdown", daemon_id=info["daemon_id"])
+        require(daemon.wait(timeout=COMMAND_TIMEOUT) == 0, f"remote fixture {workspace} did not stop gracefully")
+
+    return RemoteFixture(listener, config, public_host_line(ssh / "host.pub"), workspace, session,
+                         receive, snapshot, shutdown)
+
+
+def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
+    root.mkdir(mode=0o700)
+    output = out / "remotes"
+    output.mkdir(mode=0o700)
+    proof = receipt["remotes"] = {"controls": {}, "requests": {}}
+    client_owner = OwnedProcesses(private_env(root / "c"), root)
+    window = NativeWindow(client_owner, tools, client_owner.env, output, SIZE)
+    profile = root / "profile.json"
+
+    with ExitStack() as stack:
+        a = start_remote_fixture(stack, tools, root / "a", bkpr, bkprd, "Atlas workshop")
+        b = start_remote_fixture(stack, tools, root / "b", bkpr, bkprd, "Birch observatory")
+        require(a.address != b.address and a.pin != b.pin and a.session["name"] == b.session["name"]
+                and all(a.session[key] != b.session[key] for key in ("daemon_id", "session_id", "session_instance_id")),
+                "remote fixture did not create independently pinned live endpoints with equal session labels")
+        proof["hosts"] = {name: {"address": remote.address, "session": remote.session,
+                                "host_pin_sha256": hashlib.sha256(remote.pin.encode()).hexdigest()}
+                          for name, remote in (("a", a), ("b", b))}
+        initial = [remote.snapshot() for remote in (a, b)]
+        # Open the previous single-profile format at the same path used throughout.
+        write_json(profile, {"address": a.address, "username": a.config["username"],
+                             "binary": str(bkpr), "pin_line": a.pin})
+        proof["legacy_profile"] = {"mode": oct(stat.S_IMODE(profile.stat().st_mode)), "address": a.address}
+        argv = [client, "--profile", profile, "--private-key", root / "a/ssh/client"]
+        (root / "b/ssh/authorized_keys").write_bytes((root / "a/ssh/authorized_keys").read_bytes())
+
+        def launch(label):
+            process = client_owner.start(label, argv, stdin=subprocess.DEVNULL, cwd=client_owner.env["HOME"])
+            return process, window.find(process, time.monotonic() + COMMAND_TIMEOUT)
+
+        process, window_id = launch("remote-chooser")
+
+        def choose(text, label, **options):
+            result = window.click_label(process, window_id, text, label, time.monotonic() + COMMAND_TIMEOUT, **options)
+            screenshot = output / f"{label}.png"
+            proof["controls"][label] = {**result, "png": f"remotes/{screenshot.name}", "sha256": digest(screenshot)}
+            return result
+
+        def observe(text, label, **options):
+            return choose(text, label, observe_only=True, **options)
+
+        def receive(remote, label, route=b"helper"):
+            other = b if remote is a else a
+            require_queued_ssh(remote.listener, label)
+            require(not select.select([other.listener], [], [], 0)[0], f"{label} also contacted the other endpoint")
+            remote.receive(label, route)
+            proof["requests"][label] = {"endpoint": remote.address, "route": route.decode("ascii")}
+
+        def manage(label, *connected):
+            choose("Manage sessions", label, bottom=True)
+            for remote in connected:
+                # Both requests can be queued independently during refresh.
+                remote.receive(f"{label}-{remote.address.rpartition(':')[2]}", b"list")
+
+        def back():
+            window.command("xdotool", "key", "Escape", deadline=time.monotonic() + COMMAND_TIMEOUT)
+
+        def back_from_manage(label):
+            control = observe("Add remote", label, bottom=True)
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            # The pinned control stays inset from the centered catalog's left edge.
+            width, _ = window.geometry(window_id, deadline)["size"]
+            control["tap"] = [max(0, (width - 574) // 2) + 36, 36]
+            proof["controls"][label].update(tap=control["tap"], tap_monotonic_ns=window.tap(control, window_id, deadline))
+
+        def connect(remote, label, **options):
+            choose("Connect", label, beside=remote.address, **options)
+            receive(remote, label, b"list")
+            observe("Connected", f"{label}-connected", beside=remote.address)
+
+        def attach(remote, label):
+            choose(SESSION, label, below=(remote.address, 125))
+
+        def open_session(remote, label, *, cached=False, absent=()):
+            other = b if remote is a else a
+            choose(SESSION, f"{label}-home", below=(remote.address, 33), absent=absent, present=("Manage sessions",))
+            if cached:
+                require_queued_ssh(remote.listener, label)
+                observe(remote.workspace, f"{label}-retained", present=(REFRESHING_WORKSPACES,), absent=(other.workspace,))
+            receive(remote, label)
+            observe(remote.workspace, f"{label}-workspace", absent=(other.workspace,))
+            back()
+
+        def close():
+            window.close(window_id, process.pid)
+            require(process.wait(timeout=COMMAND_TIMEOUT) == 0, "remote chooser did not close normally")
+            window.require_closed(window_id)
+
+        listeners = (a.listener, b.listener)
+        legacy_hash = digest(profile)
+        manage("show-legacy-profile")
+        observe("Add remote", "legacy-add-visible", present=(a.address,), bottom=True)
+        require_quiet(listeners, proof, "opening legacy profile without Connect")
+        require(digest(profile) == legacy_hash, "reading the legacy profile changed its persisted snapshot")
+        connect(a, "connect-a")
+        attach(a, "enable-a")
+        observe("Add remote", "add-while-a-connected", present=(a.address, "Connected"), bottom=True)
+        window.edit_host(process, window_id, b.config, b.pin, time.monotonic() + 2 * COMMAND_TIMEOUT)
+        observe("Connect", "saved-b-off", beside=b.address, present=(a.address, "Connected"))
+        require_quiet(listeners, proof, "after saving B while A remains connected")
+        connect(b, "connect-b")
+        attach(b, "enable-b")
+        back_from_manage("leave-two-live-remotes")
+        open_session(a, "same-label-a")
+        open_session(b, "same-label-b")
+
+        manage("show-two-live-remotes", a, b)
+        observe("Connected", "both-connected-b", beside=b.address)
+        choose("Connected", "disconnect-a", beside=a.address)
+        observe("Connect", "a-disconnected", beside=a.address, present=(b.address, "Connected"))
+        require_quiet(listeners, proof, "disconnecting A without touching B")
+        back_from_manage("leave-after-disconnect")
+        open_session(b, "b-survives-disconnect", cached=True, absent=(a.address,))
+
+        manage("show-a-for-removal", b)
+        connect(a, "reconnect-a")
+        attach(a, "reenable-a")
+        choose("Delete", "review-delete-a", below=(a.address, 75), present=(b.address, "Connected"))
+        choose("Delete remote", "confirm-delete-a", present=("Your device key",))
+        observe("Connected", "b-survives-active-delete", beside=b.address, absent=(a.address,))
+        require_quiet(listeners, proof, "deleting active A without touching B")
+        back()
+        open_session(b, "b-survives-delete", cached=True, absent=(a.address,))
+        close()
+
+        process, window_id = launch("remote-chooser-relaunched")
+        manage("show-persisted-removal")
+        observe("Connect", "only-b-after-relaunch", beside=b.address, absent=(a.address, "Connected", SESSION))
+        require_quiet(listeners, proof, "relaunch did not reconnect")
+        connect(b, "connect-survivor-b", absent=(a.address,))
+        attach(b, "enable-survivor-b")
+        back_from_manage("leave-after-relaunch")
+        open_session(b, "route-survivor-b", absent=(a.address,))
+        close()
+
+        final = [remote.snapshot() for remote in (a, b)]
+        require(initial == final, "remote chooser changed the live daemon, session, pane or view lease")
+        proof["native_owners_unchanged"] = final
+        a.shutdown()
+        b.shutdown()
+
+
 def interrupt(signum, _frame):
     for sig in STOP_SIGNALS:
         signal.signal(sig, signal.SIG_IGN)
@@ -2256,6 +2490,7 @@ def main() -> None:
     client_source.add_argument("--android-apk", type=Path, help="built foreground debug APK for the private emulator")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--watch", action="store_true", help="exercise the Slint lab in an isolated Xvfb")
+    parser.add_argument("--remotes-only", action="store_true", help="with --watch, run only the independent remote chooser")
     mode.add_argument("--catalog", action="store_true", help="exercise CLI-only SSH session and pane discovery")
     parser.add_argument("--serial", help=f"explicit Android fixture serial ({SERIAL})")
     parser.add_argument("--local-emulator", action="store_true", help="admit a pristine locally owned bkpr-ci AVD")
@@ -2265,6 +2500,8 @@ def main() -> None:
     parser.add_argument("--container-fixture", action="store_true", help="use the disposable image's dedicated SSH account")
     parser.add_argument("--out", type=Path, required=True, help="new directory for acceptance.json and cleanup.json")
     args = parser.parse_args()
+    if args.remotes_only and (not args.watch or args.container_fixture):
+        parser.error("--remotes-only requires the native Linux --watch fixture")
     adb_port = None
     if args.android_apk is not None:
         if args.watch or args.catalog:
@@ -2361,8 +2598,15 @@ def main() -> None:
                 client = freeze(args.client, bin_dir / client_name)
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
-                run(owned, tools, bkpr, bkprd, client, root, receipt, out if args.watch else None, android,
-                    catalog=args.catalog, container=args.container_fixture)
+                if not args.remotes_only:
+                    run(owned, tools, bkpr, bkprd, client, root, receipt, out if args.watch else None, android,
+                        catalog=args.catalog, container=args.container_fixture)
+                else:
+                    versions = pair_versions(owned, bkpr, bkprd, Path(owned.env["HOME"]))
+                    receipt["binaries"] = {exe.name: {"sha256": digest(exe), "version": versions.get(exe.name)}
+                                           for exe in (bkpr, bkprd, client, tools["sshd"])}
+                if args.watch and not args.container_fixture:
+                    exercise_remotes(tools, bkpr, bkprd, client, root / "m", out, receipt)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:

@@ -37,13 +37,20 @@ def ocr_rows(data: bytes):
             if row["text"].strip()]
 
 
-def label_control(words, label, left=0, top=0, *, beside=None):
+def label_control(words, label, left=0, top=0, *, beside=None, below=None):
     if beside:
         anchor = label_control(words, beside, left, top)
         if anchor is None:
             return None
         _, y, _, h = anchor["text_bounds"]
         words = [row for row in words if abs(top + int(row["top"]) + int(row["height"]) / 2 - (y + h / 2)) <= h]
+    if below:
+        name, distance = below
+        anchor = label_control(words, name, left, top)
+        if anchor is None:
+            return None
+        _, y, _, _ = anchor["text_bounds"]
+        words = [row for row in words if 0 < top + int(row["top"]) - y <= distance]
     matches = label_matches(words, label)
     if len(matches) != 1:
         return None
@@ -56,9 +63,15 @@ def label_control(words, label, left=0, top=0, *, beside=None):
 def label_matches(words, label):
     line_id = ("page_num", "block_num", "par_num", "line_num")
     expected = "".join(label.casefold().split()).rstrip(".…")
+    endpoint = re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}:\d+", expected) is not None
     matches = []
     for _, group in groupby(words, key=lambda row: tuple(row[key] for key in line_id)):
         line = list(group)
+        if endpoint:
+            # OCR can join the server icon, SSH user, and exact address into one word.
+            matches.extend([word] for word in line if re.search(
+                rf"(?<![\d.]){re.escape(expected)}$", word["text"].rstrip(".…")))
+            continue
         for start in range(len(line)):
             text = ""
             for end in range(start, len(line)):
@@ -231,14 +244,22 @@ class NativeWindow:
         return {**observed, "png": path.name, "sha256": digest(path)}
 
     def click_label(self, client, window, text, label, deadline, *,
-                    field=False, beside=None, bottom=False, form=False, observe_only=False,
+                    field=False, beside=None, below=None, bottom=False, form=False, observe_only=False,
                     absent=(), present=(), text_left=None):
+        candidate = self.candidate.with_name("window-probe.png")
         def find(limit):
-            self.command("magick", "import", "-silent", "-window", window, f"PNG24:{self.candidate}", deadline=limit)
+            try:
+                self.command("magick", "import", "-silent", "-window", window, f"PNG24:{candidate}", deadline=limit)
+            except subprocess.TimeoutExpired:
+                return None
+            candidate.replace(self.candidate)
             sampled_at = time.monotonic_ns()
             data = ["--tessdata-dir", os.environ["TESSDATA_PREFIX"]] if os.environ.get("TESSDATA_PREFIX") else []
-            tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng", "--psm", "6" if form else "11", "tsv",
-                               deadline=limit).stdout
+            try:
+                tsv = self.command("tesseract", self.candidate, "stdout", *data, "-l", "eng",
+                                   "--psm", "6" if form else "11", "tsv", deadline=limit).stdout
+            except subprocess.TimeoutExpired:
+                return None
             rows = ocr_rows(tsv)
             if any(label_matches(rows, label) for label in absent):
                 return None
@@ -248,7 +269,7 @@ class NativeWindow:
                 with self.candidate.open("rb") as png:
                     height = int.from_bytes(png.read(24)[20:24], "big")
                 rows = [r for r in rows if int(r["top"]) > height * 3 // 4]
-            if (control := label_control(rows, text, beside=beside)) and (
+            if (control := label_control(rows, text, beside=beside, below=below)) and (
                     text_left is None or control["text_bounds"][0] == text_left):
                 return {**control, "sampled_monotonic_ns": sampled_at}
 
@@ -270,10 +291,11 @@ class NativeWindow:
         return triggered
 
     def edit_host(self, client, window, config, pin, deadline, *, replace=False):
-        prefix = "replace" if replace else "create"
+        prefix = "replace" if replace else f"add-{config['address'].rpartition(':')[2]}"
         def press(*keys):
             self.command("xdotool", "key", "--clearmodifiers", *keys, deadline=deadline)
-        self.click_label(client, window, "Edit host" if replace else "Set up host", prefix + "-start", deadline)
+        self.click_label(client, window, "Edit" if replace else "Add remote", prefix + "-start", deadline,
+                         bottom=not replace)
         self.click_label(client, window, "IP address and port", prefix + "-form", deadline, field=True)
         for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
             press("ctrl+a")

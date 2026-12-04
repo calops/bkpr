@@ -98,9 +98,9 @@
             if (frame !== source) bridge(frame)?.[method]?.(...args);
           }
         },
-        navigated(source, workspace, pane) {
+        navigated(source, workspace, pane, remote) {
           if (mirroring || !frames.includes(source)) return;
-          view = [workspace, pane];
+          view = [workspace, pane, remote];
           for (const frame of frames) {
             if (frame !== source) mirror(frame);
           }

@@ -8,8 +8,8 @@ pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
 pub use bkpr_foreground_transport::{
-    AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, SecureSigner, SessionEntry,
-    UserIdentity, WatchSession, p256_public_key,
+    AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, SavedProfile, SecureSigner,
+    SessionEntry, UserIdentity, WatchSession, p256_public_key,
 };
 use bkpr_foreground_transport::{
     ChannelUpdate, PaneInput, PaneInputReceiver, PaneScene, list_existing_panes,

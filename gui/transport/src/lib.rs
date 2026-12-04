@@ -41,7 +41,7 @@ mod chat;
 mod observer;
 mod pane_input;
 mod profile;
-pub use profile::HostProfile;
+pub use profile::{HostProfile, HostProfiles, SavedProfile};
 
 pub use catalog::{
     PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,

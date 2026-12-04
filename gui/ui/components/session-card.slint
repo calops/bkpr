@@ -8,13 +8,14 @@ component SessionWorkspaceRow inherits ActionSurface {
     in property <WorkspaceFixture> workspace;
     in property <PaneState> state;
     in property <bool> show-attention;
+    in property <string> context;
 
     private property <string> status: PaneStyle.status-name(root.state);
     private property <string> unread-label: root.workspace.unread + " unread";
     private property <color> status-ink: PaneStyle.status-tint(root.state);
 
     height: 49px;
-    label: "Open workspace " + root.workspace.name + (root.show-attention
+    label: "Open workspace " + root.workspace.name + " in " + root.context + (root.show-attention
         ? ", " + root.status + ", " + root.unread-label
             + (root.workspace.notification == "" ? "" : ", " + root.workspace.notification)
         : ", " + root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes"));
@@ -164,6 +165,7 @@ export component SessionCard inherits Panel {
 
         for global-index in root.members: SessionWorkspaceRow {
             workspace: root.workspaces[global-index];
+            context: root.session.name + " on " + root.session.host;
             show-attention: root.show-attention;
             state: root.show-attention ? root.states[global-index] : PaneState.idle;
             enabled: root.enabled;
