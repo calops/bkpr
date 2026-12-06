@@ -10,6 +10,8 @@ Opening the selected live pane requests a separate input grant only while its ac
 
 On Android 15+, fullscreen app Back progress comes from `DecorView`, after the native input queue. Keep touchscreen moves eligible for that dispatcher even when Slint processes them. Only an actual platform touch Back start cancels the existing Slint touch stream; terminal, editor and scroll controls must not receive that gesture's release as a tap.
 
+Verify held Back on the live Workspaces screen through the emulator window, not only with `adb shell input touchscreen`. A finger on its virtual digitizer reports `TOUCHSCREEN | STYLUS`; injected events may report only `TOUCHSCREEN`. Android input sources are masks.
+
 Device identity is shared across saved remotes; server pins and foreground visits are not. Disconnecting or deleting one remote must not revoke the device key, affect another remote's selected sessions, or close any server-side session. Actual activity backgrounding revokes all visits.
 
 Use the SDK prerequisites and install procedure in [README.md](README.md). Keep generated artifacts and debug signing keys in `target/gui-android`, separate from browser and native Cargo output. Verify the launched APK and touch navigation on an owned device; package inspection does not prove that the UI ran.

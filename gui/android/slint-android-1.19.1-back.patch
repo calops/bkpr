@@ -207,8 +207,8 @@ partial recognizer stream instead of exposing an app release or tap.
                  },
                  InputEvent::MotionEvent(motion_event) => {
 +                    let mut action = motion_event.action();
-+                    let touchscreen =
-+                        motion_event.source() == android_activity::input::Source::Touchscreen;
++                    let mask = u32::from(android_activity::input::Source::Touchscreen);
++                    let touchscreen = u32::from(motion_event.source()) & mask == mask;
 +                    let mut handing_off = false;
 +                    if touchscreen {
 +                        let route = self.touch_route.get();
