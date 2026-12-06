@@ -575,10 +575,7 @@ impl PaneBrowser {
             let push = self.push.borrow();
             if !push.allowed
                 || !push.distributors.iter().any(|d| d.id == distributor)
-                || push
-                    .hosts
-                    .get(id)
-                    .is_some_and(|state| state.needs_refresh || state.intent.is_some())
+                || push.hosts.get(id).is_some_and(|state| state.needs_refresh)
             {
                 return;
             }
@@ -868,9 +865,11 @@ impl PaneBrowser {
                 id: target.id().into(),
                 label: slint::format!("{}@{}", target.profile.profile().username(), target.profile.profile().address()),
                 status: status.into(),
-                pair_label: if has_active { "Re-pair notifications" } else { "Pair notifications" }.into(),
+                pair_label: if state.is_some_and(|s| s.intent.is_some()) {
+                    "Retry pairing"
+                } else if has_active { "Re-pair notifications" } else { "Pair notifications" }.into(),
                 can_pair: push.allowed && !push.distributors.is_empty() && !has_pending
-                    && !state.is_some_and(|s| s.needs_refresh || s.intent.is_some()),
+                    && !state.is_some_and(|s| s.needs_refresh),
                 destinations: rows(state.into_iter().flat_map(|state| state.destinations.iter().map(|row| {
                     let device = if row.device_label.as_deref() == Some(label.as_str()) {
                         "This Android device"
