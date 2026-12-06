@@ -1,6 +1,7 @@
 import { ActionSurface, BackButton, Caps, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
+import { Spinner } from "std-widgets.slint";
 
 export struct PushDistributor { id: string, label: string, icon: image }
 export struct PushDestination {
@@ -16,6 +17,8 @@ export struct PushHost {
     status: string,
     pair-label: string,
     can-pair: bool,
+    pairing: bool,
+    show-devices: bool,
     destinations: [PushDestination],
 }
 
@@ -97,16 +100,23 @@ export component SettingsCard inherits RouteCard {
                 actions := VerticalLayout {
                     padding: 10px; spacing: 8px;
                     HostLabel { host: host.label; }
-                    if host.status != "": Text {
-                        text: host.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                        accessible-live-region: polite;
+                    if host.status != "": HorizontalLayout {
+                        spacing: 7px; alignment: start;
+                        if root.open && host.pairing: Spinner {
+                            width: 18px; height: 18px; indeterminate: true; accessible-role: none;
+                        }
+                        Text {
+                            text: host.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                            vertical-alignment: center; horizontal-stretch: 1;
+                            accessible-live-region: polite;
+                        }
                     }
                     HorizontalLayout {
                         alignment: center; spacing: 7px;
-                        if host.can-pair: PillButton {
-                            caption: host.pair-label; label: self.caption + " on " + host.label;
+                        if host.can-pair || host.pairing: PillButton {
+                            caption: host.can-pair ? host.pair-label : "Pairing…"; label: self.caption + " on " + host.label;
                             icon: @image-url("../icons/add.svg"); primary: true;
-                            enabled: scroll.enabled && !root.push-busy;
+                            enabled: host.can-pair && scroll.enabled && !root.push-busy;
                             activated => { root.pairing-host = root.pairing-host == host.id ? "" : host.id; root.revoke-host = ""; }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
@@ -133,11 +143,10 @@ export component SettingsCard inherits RouteCard {
                             for distributor in root.distributors: PillButton {
                                 caption: "Pair with " + distributor.label; label: self.caption;
                                 icon: distributor.icon; full-color: true;
-                                enabled: pairing.expanded && scroll.enabled && !root.push-busy;
+                                enabled: host.can-pair && pairing.expanded && scroll.enabled && !root.push-busy;
                                 activated => {
                                     self.focus-action();
                                     root.push-pair(host.id, distributor.id, picker.advanced ? picker.allowed-networks : "");
-                                    root.pairing-host = "";
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
                             }
@@ -177,6 +186,10 @@ export component SettingsCard inherits RouteCard {
                             }
                         }
                     }
+                    if host.show-devices: Caps { text: "Paired devices"; }
+                    if host.show-devices && host.destinations.length == 0: Text {
+                        text: "No paired devices."; color: Theme.secondary; font-size: 13px;
+                    }
                     for destination in host.destinations: VerticalLayout {
                         spacing: 3px;
                         HorizontalLayout {
@@ -188,6 +201,7 @@ export component SettingsCard inherits RouteCard {
                             }
                             if destination.revocable: PillButton {
                                 caption: "Revoke"; label: "Revoke " + destination.label + " generation " + destination.generation;
+                                icon: @image-url("../icons/cancel.svg");
                                 enabled: scroll.enabled && !root.push-busy;
                                 activated => {
                                     root.pairing-host = "";

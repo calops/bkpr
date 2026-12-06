@@ -132,6 +132,7 @@ struct Intent {
 #[derive(Default)]
 struct HostState {
     destinations: Vec<PushDestinationInfo>,
+    listed: bool,
     registration: Option<String>,
     confirmed: Option<PushRevision>,
     expected_subscription: Option<Arc<PushSubscription>>,
@@ -553,6 +554,7 @@ impl PaneBrowser {
                 match result {
                     Ok(destinations) => {
                         state.destinations = destinations;
+                        state.listed = true;
                         state.needs_refresh = false;
                         state.reconcile_proof = true;
                         state.note = "";
@@ -851,6 +853,15 @@ impl PaneBrowser {
                 })
             });
             let has_pending = state.is_some_and(|state| own_rows(&state.destinations, &label).any(|row| row.state == "pending"));
+            let phase = push.active.as_ref().and_then(|(activity, host)| {
+                (host.as_deref() == Some(target.id())).then_some(activity)
+            });
+            let working = match phase {
+                Some(Activity::Register) => Some("Connecting to the host and distributor…"),
+                Some(Activity::Enroll) => Some("Registering this device with the host…"),
+                Some(Activity::Confirm) => Some("Confirming this device…"),
+                _ => None,
+            };
             let status = match state {
                 Some(state) if !state.note.is_empty() => state.note,
                 Some(state) if matches!(state.registration.as_deref(), Some("removed" | "failed" | "unavailable")) => "Distributor unavailable. Re-pair after restoring the distributor.",
@@ -864,7 +875,9 @@ impl PaneBrowser {
             PushHost {
                 id: target.id().into(),
                 label: slint::format!("{}@{}", target.profile.profile().username(), target.profile.profile().address()),
-                status: status.into(),
+                status: working.unwrap_or(status).into(),
+                show_devices: state.is_some_and(|s| s.listed || !s.destinations.is_empty()),
+                pairing: working.is_some() || state.is_some_and(|s| !s.needs_refresh && (s.intent.is_some() || has_pending)),
                 pair_label: if state.is_some_and(|s| s.intent.is_some()) {
                     "Retry pairing"
                 } else if has_active { "Re-pair notifications" } else { "Pair notifications" }.into(),
