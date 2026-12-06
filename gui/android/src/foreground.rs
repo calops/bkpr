@@ -102,6 +102,10 @@ fn bind_push(app: &AndroidApp, view: &ForegroundPane, browser: &Rc<PaneBrowser>)
         view.set_push_status("Android UnifiedPush connector unavailable.".into());
         return;
     };
+    let listing = platform.clone();
+    view.on_open_distributor_listing(move || {
+        let _ = listing.open_distributor_listing();
+    });
     let view = view.as_weak();
     let pending = Arc::new(AtomicBool::new(false));
     platform.on_change(move || {

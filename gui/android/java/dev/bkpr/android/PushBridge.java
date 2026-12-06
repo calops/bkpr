@@ -48,6 +48,18 @@ final class PushBridge {
         activity.requestNotificationPermission(PushBridge::changed);
     }
 
+    static void openDistributorListing(BkprActivity activity) {
+        activity.runOnUiThread(() -> {
+            Uri listing = Uri.parse("https://play.google.com/store/apps/details?id=io.heckel.ntfy");
+            try {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, listing));
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                new android.app.AlertDialog.Builder(activity).setTitle("ntfy on Google Play")
+                        .setMessage(listing.toString()).setPositiveButton(android.R.string.ok, null).show();
+            }
+        });
+    }
+
     static boolean notificationsAllowed(Context context) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         NotificationChannel channel = manager.getNotificationChannel(CHANNEL);

@@ -29,6 +29,7 @@ export component SettingsCard inherits RouteCard {
     in property <[PushDistributor]> distributors;
     in property <[PushHost]> hosts;
     callback push-permission();
+    callback open-distributor-listing();
     callback push-pair(string, string, string);
     callback push-list(string);
     callback push-revoke(string, string, string);
@@ -68,6 +69,15 @@ export component SettingsCard inherits RouteCard {
             if root.push-status != "": Text {
                 text: root.push-status; color: Theme.ink; font-size: 14px; wrap: word-wrap;
                 accessible-live-region: polite;
+            }
+            if root.push-supported && root.hosts-ready && root.distributors.length == 0: HorizontalLayout {
+                alignment: start;
+                PillButton {
+                    caption: "View ntfy on Google Play"; label: self.caption;
+                    enabled: scroll.enabled;
+                    activated => { root.open-distributor-listing(); }
+                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                }
             }
             if root.push-supported && root.permission-needed: HorizontalLayout {
                 alignment: start;

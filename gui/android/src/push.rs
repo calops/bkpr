@@ -234,10 +234,18 @@ impl PushPlatform {
     }
 
     pub(super) fn request_permission(&self) -> Result<()> {
+        self.activity_action(jni_str!("requestPermission"))
+    }
+
+    pub(super) fn open_distributor_listing(&self) -> Result<()> {
+        self.activity_action(jni_str!("openDistributorListing"))
+    }
+
+    fn activity_action(&self, method: &JNIStr) -> Result<()> {
         self.with_env(|env| {
             env.call_static_method(
                 &self.0.bridge,
-                jni_str!("requestPermission"),
+                method,
                 jni_sig!("(Ldev/bkpr/android/BkprActivity;)V"),
                 &[JValue::Object(self.0.activity.as_ref())],
             )?
