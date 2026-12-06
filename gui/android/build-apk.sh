@@ -75,7 +75,7 @@ mkdir -p "$stage/res/drawable-nodpi"
 # Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
 rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
     --left=92 --top=92 --output="$stage/res/drawable-nodpi/launcher_bee.png" \
-    ../../crates/bkpr-client/assets/bee.svg
+    ../../assets/logo/bkpr-notification.svg
 "$build_tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
 "$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" \
     -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
