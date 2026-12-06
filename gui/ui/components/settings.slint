@@ -191,7 +191,7 @@ export component SettingsCard inherits RouteCard {
                         text: "No paired devices."; color: Theme.secondary; font-size: 13px;
                     }
                     for destination in host.destinations: VerticalLayout {
-                        spacing: 3px;
+                        spacing: 0px;
                         HorizontalLayout {
                             spacing: 8px;
                             Text {
@@ -200,7 +200,7 @@ export component SettingsCard inherits RouteCard {
                                 horizontal-stretch: 1; vertical-alignment: center;
                             }
                             if destination.revocable: PillButton {
-                                caption: "Revoke"; label: "Revoke " + destination.label + " generation " + destination.generation;
+                                label: "Revoke " + destination.label + " generation " + destination.generation;
                                 icon: @image-url("../icons/cancel.svg");
                                 enabled: scroll.enabled && !root.push-busy;
                                 activated => {

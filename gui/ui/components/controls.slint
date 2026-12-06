@@ -208,7 +208,7 @@ export component ButtonFace inherits Rectangle {
     contents := HorizontalLayout {
         alignment: center; spacing: 6px;
         if root.icon.width > 0: Image { width: root.full-color ? 22px : 15px; source: root.icon; colorize: root.full-color ? transparent : root.ink; image-fit: contain; accessible-role: none; }
-        Text {
+        if root.caption != "": Text {
             text: root.caption; color: root.ink; font-size: 14px; font-weight: 600;
             vertical-alignment: center; accessible-role: none;
         }
@@ -220,10 +220,15 @@ export component PillButton inherits ActionSurface {
     in property <image> icon;
     in property <bool> full-color;
     in property <bool> primary;
-    preferred-width: face.preferred-width;
-    height: 44px;
+    private property <bool> icon-only: root.caption == "" && root.icon.width > 0;
+    preferred-width: root.icon-only ? self.height : face.preferred-width;
+    height: root.icon-only ? 36px : 44px;
     border-radius: self.height / 2;
-    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; full-color: root.full-color; primary: root.primary; }
+    face := ButtonFace {
+        width: root.icon-only ? 28px : parent.width;
+        height: root.icon-only ? self.width : 38px;
+        caption: root.caption; icon: root.icon; full-color: root.full-color; primary: root.primary;
+    }
 }
 
 export component GlassIconButton inherits ActionSurface {
