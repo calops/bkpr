@@ -9,16 +9,18 @@ export component RouteCard inherits Rectangle {
     out property <float> openness: root.back-openness >= 0 ? root.back-openness : root.normal-openness;
     out property <float> normal-openness: root.open ? 1 : 0;
     animate normal-openness { duration: root.open ? Theme.navigation : 0ms; easing: Theme.curve; }
+    // Reveal the parent early without changing gesture tracking or release timing.
+    private property <float> recession: (1 - root.openness) * (1 + 0.75 * root.openness);
 
     visible: root.open || root.openness > 0;
     background: black.with-alpha(root.openness * 0.16);
 
     Rectangle {
         width: parent.width; height: parent.height;
-        x: min(24px, parent.width * 0.035) * (1 - root.openness);
-        transform-scale: 0.9 + 0.1 * root.openness;
+        x: min(24px, parent.width * 0.035) * root.recession;
+        transform-scale: 1 - 0.1 * root.recession;
         transform-origin: { x: self.width / 2, y: self.height / 2 };
-        border-radius: 22px * (1 - root.openness);
+        border-radius: 22px * root.recession;
         clip: true;
         opacity: min(1, root.openness / 0.42);
         background: root.surface;
