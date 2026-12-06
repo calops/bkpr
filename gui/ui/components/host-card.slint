@@ -2,6 +2,8 @@ import { CardDivider, HostLabel, Panel, PillButton, SwitchControl } from "contro
 import { SessionFixture } from "session-card.slint";
 import { Theme } from "theme.slint";
 
+export enum RemoteConnectionStatus { off, connecting, retrying, connected, error }
+
 export component HostCard inherits Panel {
     in property <string> host-id;
     in property <string> address;
@@ -13,12 +15,14 @@ export component HostCard inherits Panel {
     in property <bool> enabled;
     in property <bool> connectable;
     in property <bool> editable;
-    in property <bool> connected;
-    in property <bool> connecting;
+    in property <bool> desired-enabled;
+    in property <RemoteConnectionStatus> connection-status;
+    in property <string> connection-message;
     in property <[bool]> running;
     in property <bool> live;
     in property <string> empty-text;
     callback toggle-connection(bool);
+    callback retry-connection();
     callback edit();
     callback remove();
     callback toggle(int, bool);
@@ -26,13 +30,21 @@ export component HostCard inherits Panel {
     preferred-height: contents.preferred-height;
     private property <string> confirming-id;
     private property <bool> confirming: root.confirming-id != "" && root.confirming-id == root.host-id;
+    private property <bool> connected: root.connection-status == RemoteConnectionStatus.connected;
+    private property <bool> failed: root.connection-status == RemoteConnectionStatus.error;
+    private property <string> status-text: root.connected ? "Connected"
+        : root.failed ? "Connection failed"
+        : root.connection-status == RemoteConnectionStatus.retrying ? "Retrying…"
+        : root.connection-status == RemoteConnectionStatus.connecting ? "Connecting…"
+        : root.desired-enabled ? "Waiting to connect" : "";
     changed enabled => { if (!root.enabled) { root.confirming-id = ""; } }
     changed host-id => { root.confirming-id = ""; }
 
     contents := VerticalLayout {
         padding: 4px;
         HorizontalLayout {
-            height: 46px; spacing: 4px; padding-left: 10px;
+            height: root.status-text == "" ? 46px : 63px;
+            spacing: 4px; padding-left: 10px;
             VerticalLayout {
                 alignment: center; horizontal-stretch: 1;
                 HostLabel { host: root.address; min-width: 0px; }
@@ -40,26 +52,52 @@ export component HostCard inherits Panel {
                     text: root.user; font-family: Theme.mono; font-size: 12px;
                     color: Theme.muted; overflow: elide; min-width: 0px;
                 }
+                Text {
+                    text: root.status-text;
+                    visible: self.text != "";
+                    color: root.connected ? Theme.green : root.failed ? Theme.error : Theme.secondary;
+                    font-size: 13px; overflow: elide; min-width: 0px;
+                    accessible-label: root.identity + ": " + self.text;
+                    accessible-live-region: polite;
+                }
             }
-            SwitchControl {
-                width: self.track-space + 96px;
+            connection-switch := SwitchControl {
+                width: self.track-space + 38px;
                 enabled: root.enabled && root.connectable;
-                checked: root.connected || root.connecting;
-                label: (root.connecting ? "Cancel connection to " : root.connected ? "Disconnect from " : "Connect to ") + root.identity;
+                checked: root.desired-enabled;
+                label: "Connect to " + root.identity;
                 toggled(desired) => { root.toggle-connection(desired); }
                 focused => { root.reveal(self.absolute-position.y, self.height); }
                 Text {
                     x: 8px; width: parent.width - parent.track-space - self.x;
-                    text: root.connecting ? "Connecting…" : root.connected ? "Connected" : "Connect";
+                    text: root.desired-enabled ? "On" : "Off";
                     color: parent.enabled ? Theme.ink : Theme.muted;
                     horizontal-alignment: right; vertical-alignment: center; font-size: 13px;
                     accessible-role: none;
                 }
             }
         }
+        if root.connection-message != "": HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            Text {
+                text: root.connection-message;
+                color: Theme.secondary; font-size: 13px; wrap: char-wrap;
+                min-width: 0px;
+            }
+        }
         HorizontalLayout {
             padding-left: 8px; padding-right: 8px; spacing: 6px;
             alignment: start;
+            if root.failed: PillButton {
+                caption: "Retry"; label: "Retry " + root.identity;
+                primary: true;
+                enabled: root.enabled && root.editable;
+                activated => {
+                    if (self.action-has-focus) { connection-switch.focus-action(); }
+                    root.retry-connection();
+                }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
             PillButton {
                 caption: "Edit"; label: "Edit remote " + root.identity;
                 enabled: root.enabled && root.editable;

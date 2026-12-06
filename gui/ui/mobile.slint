@@ -11,11 +11,12 @@ export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-sc
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { PreviewRemote, PreviewRemotePage } from "components/host-config.slint";
 export { PreviewRemote } from "components/host-config.slint";
-import { HostCard } from "components/host-card.slint";
+import { HostCard, RemoteConnectionStatus } from "components/host-card.slint";
+export { RemoteConnectionStatus } from "components/host-card.slint";
 import { NewWorkspacePage } from "components/new-workspace.slint";
 
-import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, SavedRemote } from "components/foreground-catalog.slint";
-export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, SavedRemote } from "components/foreground-catalog.slint";
+import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
+export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
 
@@ -496,7 +497,8 @@ export component AppWindow inherits PhoneWindow {
                     identity: remote.id;
                     available: remote.sessions; sessions: root.sessions;
                     enabled: root.attaching; attachment-flags: root.attachment-flags;
-                    editable: true; connected: remote.connected; connectable: true;
+                    editable: true; desired-enabled: remote.connected; connectable: true;
+                    connection-status: remote.connected ? RemoteConnectionStatus.connected : RemoteConnectionStatus.off;
                     empty-text: "No sample sessions on this remote.";
                     toggle-connection(desired) => { root.set-remote-connection(remote.id, desired); }
                     edit => {
@@ -573,6 +575,8 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> can-connect: true;
     in property <string> message: "Connecting to pane…";
     in property <string> key-fingerprint;
+    callback identity-changed(string);
+    changed key-fingerprint => { root.identity-changed(root.key-fingerprint); }
     in property <string> device-public-key;
     in property <bool> profile-busy;
     in-out property <bool> profile-open;
@@ -587,7 +591,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <CatalogOverview> catalog-overview;
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
-    in property <string> connecting-host;
+    in property <[RemoteConnection]> host-connections;
     in property <string> catalog-status;
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
@@ -673,6 +677,9 @@ export component ForegroundPane inherits PhoneWindow {
     animate profile-progress { duration: Theme.navigation; easing: Theme.curve; }
     callback manage-key(bool);
     callback toggle-connection(string, bool);
+    callback retry-connection(string);
+    pure callback remote-connection([RemoteConnection], string) -> RemoteConnection;
+    pure callback remote-notice([RemoteConnection]) -> string;
     pure callback connected-index([ConnectedRemote], string) -> int;
     pure callback has-shown-sessions([ConnectedRemote]) -> bool;
     title: "Bkpr · Foreground pane";
@@ -694,7 +701,7 @@ export component ForegroundPane inherits PhoneWindow {
         enabled: root.can-connect && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
         saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
-        connecting-host: root.connecting-host; catalog-status: root.catalog-status;
+        host-connections: root.host-connections; catalog-status: root.catalog-status;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
         workspace-scroll <=> root.workspace-scroll;
         active: root.active; message: root.message;
@@ -709,9 +716,12 @@ export component ForegroundPane inherits PhoneWindow {
         toggle-workspace(id, expanded) => { root.toggle-workspace(id, expanded); }
         open-workspace-chat(id) => { root.open-workspace-chat(id); }
         toggle-connection(id, desired) => { root.toggle-connection(id, desired); }
+        retry-connection(id) => { root.retry-connection(id); }
         edit-remote(id) => { root.edit-remote(id); }
         remove-remote(id) => { root.remove-remote(id); }
         connected-index(hosts, id) => { return root.connected-index(hosts, id); }
+        remote-connection(hosts, id) => { return root.remote-connection(hosts, id); }
+        remote-notice(hosts) => { return root.remote-notice(hosts); }
         has-shown-sessions(hosts) => { return root.has-shown-sessions(hosts); }
         manage-key(forget) => { root.manage-key(forget); }
         back => { root.navigate-back(); }

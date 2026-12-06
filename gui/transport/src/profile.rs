@@ -1,6 +1,6 @@
-use crate::{Config, HostPin, validate_remote_bkpr_bin};
+use crate::{Config, HostPin, validate_identity, validate_remote_bkpr_bin};
 use anyhow::{Context, Result, anyhow, ensure};
-use russh::keys::PublicKey;
+use russh::keys::{PublicKey, ssh_key::Fingerprint};
 use rustix::{
     fs::{FlockOperation, Mode, OFlags, flock, open},
     io::Errno,
@@ -8,18 +8,21 @@ use rustix::{
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions, Permissions},
     io::{Read, Write},
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::Arc,
 };
 
 const MAX_LEGACY_BYTES: usize = 16 * 1024;
 const MAX_STORE_BYTES: usize = 256 * 1024;
 const MAX_PROFILES: usize = 16;
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
+const MAX_SESSION_PREFERENCES: usize = 1024;
 const LEGACY_ID: &str = "legacy";
 const MAX_ADDRESS_BYTES: usize = 128;
 const MAX_USERNAME_BYTES: usize = 255;
@@ -146,13 +149,50 @@ impl HostProfile {
     }
 }
 
-/// A saved remote's stable ID and exact persisted revision.
+/// An exact saved remote enrollment, with preferences independent of its trust revision.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedProfile {
     id: String,
     revision: u64,
     profile: HostProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferences: Option<Arc<RemotePreferences>>,
+}
+
+/// Durable foreground preferences for one remote enrollment and SSH user key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemotePreferences {
+    credential: String,
+    enabled: bool,
+    sessions: Vec<String>,
+}
+
+impl RemotePreferences {
+    /// Whether a foreground connection is desired.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Stable native session IDs selected for the home view, even when the remote is Off.
+    pub fn sessions(&self) -> &[String] {
+        &self.sessions
+    }
+
+    fn validate(&self) -> Result<()> {
+        validate_credential(&self.credential)?;
+        ensure!(
+            self.sessions.len() <= MAX_SESSION_PREFERENCES,
+            "Too many selected sessions for this remote"
+        );
+        let mut ids = HashSet::with_capacity(self.sessions.len());
+        for id in &self.sessions {
+            validate_identity(id, "session ID")?;
+            ensure!(ids.insert(id), "Duplicate selected session ID");
+        }
+        Ok(())
+    }
 }
 
 impl SavedProfile {
@@ -164,6 +204,19 @@ impl SavedProfile {
     /// The validated endpoint and pinned host key at this revision.
     pub fn profile(&self) -> &HostProfile {
         &self.profile
+    }
+
+    /// Whether both snapshots authorize the same exact endpoint, ignoring preferences.
+    pub fn same_enrollment(&self, other: &Self) -> bool {
+        self.id == other.id && self.revision == other.revision && self.profile == other.profile
+    }
+
+    /// Read preferences only for the current SSH user key's OpenSSH SHA-256 fingerprint.
+    /// A missing or different fingerprint defaults to Off with no selected sessions.
+    pub fn preferences(&self, credential: &str) -> Option<&RemotePreferences> {
+        self.preferences
+            .as_deref()
+            .filter(|preferences| preferences.credential == credential)
     }
 
     /// Convert this snapshot to its paired SSH settings and pinned host key.
@@ -224,11 +277,12 @@ impl HostProfiles {
                     id: LEGACY_ID.into(),
                     revision: 0,
                     profile,
+                    preferences: None,
                 }]))
             }
             Stored::Versioned(store) => {
                 ensure!(
-                    store.version == STORE_VERSION,
+                    matches!(store.version, 1 | STORE_VERSION),
                     "Unsupported SSH host file version"
                 );
                 ensure!(
@@ -251,6 +305,13 @@ impl HostProfiles {
                             .all(|previous| previous.id != entry.id),
                         "Duplicate saved SSH host ID"
                     );
+                    if let Some(preferences) = &entry.preferences {
+                        ensure!(
+                            store.version == STORE_VERSION,
+                            "Unexpected SSH host preferences"
+                        );
+                        preferences.validate()?;
+                    }
                 }
                 Ok(store)
             }
@@ -287,8 +348,9 @@ impl HostProfiles {
                 id,
                 revision: 0,
                 profile,
+                preferences: None,
             });
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -304,7 +366,8 @@ impl HostProfiles {
                 .checked_add(1)
                 .context("SSH host revision exhausted")?;
             entry.profile = profile;
-            Ok(())
+            entry.preferences = None;
+            Ok(true)
         })
     }
 
@@ -314,7 +377,92 @@ impl HostProfiles {
         Self::update(path, |current| {
             let index = current.require_current(expected)?;
             current.profiles.remove(index);
-            Ok(())
+            Ok(true)
+        })
+    }
+
+    /// Durably set the connection intent for one unchanged enrollment and current SSH key.
+    /// Off preserves that key's session selections. A new key inherits no preferences.
+    /// Performs blocking I/O; after any error, reread before retrying.
+    pub fn set_enabled(
+        path: &Path,
+        expected: &SavedProfile,
+        credential: &str,
+        enabled: bool,
+    ) -> Result<Self> {
+        validate_credential(credential)?;
+        Self::update(path, |current| {
+            let index = current.require_current(expected)?;
+            let preferences = &mut current.profiles[index].preferences;
+            if let Some(existing) = preferences
+                .as_mut()
+                .filter(|existing| existing.credential == credential)
+            {
+                let changed = existing.enabled != enabled;
+                if changed {
+                    Arc::make_mut(existing).enabled = enabled;
+                }
+                return Ok(changed);
+            }
+            if enabled {
+                *preferences = Some(Arc::new(RemotePreferences {
+                    credential: credential.into(),
+                    enabled,
+                    sessions: Vec::new(),
+                }));
+                Ok(true)
+            } else {
+                Ok(preferences.take().is_some())
+            }
+        })
+    }
+
+    /// Durably change one exact native session selection without changing remote intent.
+    /// Rejects a stale enrollment or a different SSH user key. Performs blocking I/O.
+    pub fn set_session(
+        path: &Path,
+        expected: &SavedProfile,
+        credential: &str,
+        session: &str,
+        enabled: bool,
+    ) -> Result<Self> {
+        validate_credential(credential)?;
+        validate_identity(session, "session ID")?;
+        Self::update(path, |current| {
+            let index = current.require_current(expected)?;
+            let preferences = current.profiles[index]
+                .preferences
+                .as_mut()
+                .filter(|preferences| preferences.credential == credential)
+                .context("SSH user key changed; reconnect before selecting sessions")?;
+            let sessions = &preferences.sessions;
+            match (sessions.iter().position(|id| id == session), enabled) {
+                (Some(index), false) => {
+                    Arc::make_mut(preferences).sessions.remove(index);
+                    Ok(true)
+                }
+                (None, true) => {
+                    ensure!(
+                        sessions.len() < MAX_SESSION_PREFERENCES,
+                        "Too many selected sessions for this remote"
+                    );
+                    Arc::make_mut(preferences).sessions.push(session.into());
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        })
+    }
+
+    /// Durably remove all connection and session preferences, without changing enrollments.
+    /// Use before forgetting the device key. Performs blocking I/O.
+    pub fn clear_preferences(path: &Path) -> Result<Self> {
+        Self::update(path, |current| {
+            let mut changed = false;
+            for entry in &mut current.profiles {
+                changed |= entry.preferences.take().is_some();
+            }
+            Ok(changed)
         })
     }
 
@@ -328,14 +476,18 @@ impl HostProfiles {
     fn require_current(&self, expected: &SavedProfile) -> Result<usize> {
         self.profiles
             .iter()
-            .position(|saved| saved == expected)
+            .position(|saved| saved.same_enrollment(expected))
             .context("Saved SSH host changed on disk; review it before editing")
     }
 
-    fn update(path: &Path, mutate: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
+    fn update(path: &Path, mutate: impl FnOnce(&mut Self) -> Result<bool>) -> Result<Self> {
         let (parent, lock) = ProfileLock::acquire(path)?;
         let mut current = Self::load(path)?;
-        mutate(&mut current)?;
+        if !mutate(&mut current)? {
+            lock.sync_directory()?;
+            return Ok(current);
+        }
+        current.version = STORE_VERSION;
         let bytes = serde_json::to_vec(&current).context("encoding saved SSH hosts")?;
         ensure!(
             bytes.len() <= MAX_STORE_BYTES,
@@ -368,6 +520,14 @@ impl HostProfiles {
         lock.sync_directory()?;
         Ok(current)
     }
+}
+
+fn validate_credential(credential: &str) -> Result<()> {
+    ensure!(
+        credential.len() == 50 && matches!(credential.parse(), Ok(Fingerprint::Sha256(_))),
+        "Expected an OpenSSH SHA-256 SSH user key fingerprint"
+    );
+    Ok(())
 }
 
 fn validate_fields(address: SocketAddr, username: &str, binary: &str) -> Result<()> {
@@ -478,6 +638,13 @@ mod tests {
         "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQ",
         "JjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEc="
     );
+
+    fn fingerprint(pin: &str) -> String {
+        PublicKey::from_openssh(pin)
+            .unwrap()
+            .fingerprint(Default::default())
+            .to_string()
+    }
 
     struct Fixture(PathBuf);
 
@@ -602,6 +769,7 @@ mod tests {
         let initial = HostProfiles::load(&path).unwrap();
         let first = &initial.entries()[0];
         assert_eq!(first.profile(), &legacy);
+        assert!(first.preferences(&fingerprint(PIN)).is_none());
         assert_eq!(HostProfile::load(&path).unwrap().as_ref(), Some(&legacy));
         assert_eq!(fs::read(&path).unwrap(), legacy_bytes);
 
@@ -637,6 +805,177 @@ mod tests {
         let remaining = HostProfiles::remove(&path, first_current).unwrap();
         assert_eq!(remaining.entries(), std::slice::from_ref(second_current));
         assert_eq!(HostProfile::load(&path).unwrap(), Some(second_edit));
+    }
+
+    #[test]
+    fn version_one_defaults_off_and_off_preserves_session_selection_across_reloads() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "profiles": [{ "id": LEGACY_ID, "revision": 7, "profile": profile }],
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let old = HostProfiles::load(&path).unwrap();
+        let original = old.entry(LEGACY_ID).unwrap();
+        let key = fingerprint(PIN);
+        assert!(original.preferences(&key).is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        HostProfiles::set_enabled(&path, original, &key, true).unwrap();
+        HostProfiles::set_session(&path, original, &key, "session-01", true).unwrap();
+        HostProfiles::set_session(&path, original, &key, "session-02", true).unwrap();
+        HostProfiles::set_enabled(&path, original, &key, false).unwrap();
+        let offline = HostProfiles::load(&path).unwrap();
+        let remote = offline.entry(LEGACY_ID).unwrap();
+        assert!(original.same_enrollment(remote));
+        let prefs = remote.preferences(&key).unwrap();
+        assert!(!prefs.enabled());
+        assert_eq!(prefs.sessions(), ["session-01", "session-02"]);
+
+        HostProfiles::set_enabled(&path, original, &key, true).unwrap();
+        HostProfiles::set_session(&path, original, &key, "session-01", false).unwrap();
+        let reloaded = HostProfiles::load(&path).unwrap();
+        let prefs = reloaded
+            .entry(LEGACY_ID)
+            .unwrap()
+            .preferences(&key)
+            .unwrap();
+        assert!(prefs.enabled());
+        assert_eq!(prefs.sessions(), ["session-02"]);
+    }
+
+    #[test]
+    fn preferences_do_not_survive_key_replacement_forgetting_or_trust_edits() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let original = HostProfiles::add(&path, profile.clone()).unwrap();
+        let enrolled = &original.entries()[0];
+        let old_key = fingerprint(PIN);
+        let new_key = fingerprint(OTHER_PIN);
+        HostProfiles::set_enabled(&path, enrolled, &old_key, true).unwrap();
+        let enabled =
+            HostProfiles::set_session(&path, enrolled, &old_key, "old-session", true).unwrap();
+        assert!(enabled.entries()[0].preferences(&new_key).is_none());
+        assert!(HostProfiles::set_session(&path, enrolled, &new_key, "old-session", true).is_err());
+        let replacement = HostProfiles::set_enabled(&path, enrolled, &new_key, true).unwrap();
+        let current = &replacement.entries()[0];
+        assert!(current.same_enrollment(enrolled));
+        assert!(current.preferences(&old_key).is_none());
+        assert!(current.preferences(&new_key).unwrap().sessions().is_empty());
+
+        let cleared = HostProfiles::clear_preferences(&path).unwrap();
+        assert_eq!(cleared.entries(), original.entries());
+        HostProfiles::set_enabled(&path, enrolled, &new_key, true).unwrap();
+        let edited = HostProfiles::replace(&path, enrolled, profile.clone()).unwrap();
+        let revised = &edited.entries()[0];
+        assert!(revised.preferences(&new_key).is_none());
+        assert!(HostProfiles::set_enabled(&path, enrolled, &new_key, true).is_err());
+        HostProfiles::set_enabled(&path, revised, &new_key, true).unwrap();
+        HostProfiles::remove(&path, revised).unwrap();
+        let readded = HostProfiles::add(&path, profile).unwrap();
+        assert_ne!(readded.entries()[0].id(), enrolled.id());
+        assert!(readded.entries()[0].preferences(&new_key).is_none());
+    }
+
+    #[test]
+    fn concurrent_toggles_preserve_other_session_ids_and_unrelated_remote_edits() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        HostProfiles::add(&path, profile.clone()).unwrap();
+        let original = HostProfiles::add(&path, profile).unwrap();
+        let [first, second] = original.entries() else {
+            panic!("expected two saved remotes");
+        };
+        let key = fingerprint(PIN);
+        HostProfiles::set_enabled(&path, first, &key, true).unwrap();
+        let edit = HostProfile::new("127.0.0.1:3333", "other", BINARY, OTHER_PIN).unwrap();
+        let barrier = Barrier::new(3);
+        thread::scope(|scope| {
+            for session in ["session-1", "session-2"] {
+                let (path, key, barrier) = (&path, &key, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    HostProfiles::set_session(path, first, key, session, true).unwrap();
+                });
+            }
+            scope.spawn(|| {
+                barrier.wait();
+                HostProfiles::replace(&path, second, edit.clone()).unwrap();
+            });
+        });
+        let stored = HostProfiles::load(&path).unwrap();
+        let current = stored.entry(first.id()).unwrap();
+        assert!(current.same_enrollment(first));
+        let sessions = current.preferences(&key).unwrap().sessions();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().any(|id| id == "session-1"));
+        assert!(sessions.iter().any(|id| id == "session-2"));
+        assert_eq!(stored.entry(second.id()).unwrap().profile(), &edit);
+    }
+
+    #[test]
+    fn full_session_preferences_reject_overflow_without_losing_existing_selections() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let original = HostProfiles::add(&path, profile).unwrap();
+        let initial = &original.entries()[0];
+        let key = fingerprint(PIN);
+        let mut full = initial.clone();
+        full.preferences = Some(Arc::new(RemotePreferences {
+            credential: key.clone(),
+            enabled: true,
+            sessions: (0..MAX_SESSION_PREFERENCES)
+                .map(|index| format!("session-{index}"))
+                .collect(),
+        }));
+        let bytes = serde_json::to_vec(&HostProfiles::with_profiles(vec![full])).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(HostProfiles::set_session(&path, initial, &key, "overflow", true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        HostProfiles::set_session(&path, initial, &key, "session-0", false).unwrap();
+        let stored = HostProfiles::set_session(&path, initial, &key, "overflow", true).unwrap();
+        let prefs = stored.entries()[0].preferences(&key).unwrap();
+        assert_eq!(prefs.sessions().len(), MAX_SESSION_PREFERENCES);
+        assert_eq!(prefs.sessions().last().unwrap(), "overflow");
+    }
+
+    #[test]
+    fn malformed_preference_records_are_not_treated_as_off_or_overwritten() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new(ADDRESS, "operator", BINARY, PIN).unwrap();
+        let original = HostProfiles::add(&path, profile).unwrap();
+        let initial = &original.entries()[0];
+        let key = fingerprint(PIN);
+        for (version, credential, sessions) in [
+            (1, key.as_str(), vec!["a"]),
+            (STORE_VERSION, "not a fingerprint", vec!["a"]),
+            (STORE_VERSION, key.as_str(), vec!["a", "a"]),
+            (STORE_VERSION, key.as_str(), vec![""]),
+        ] {
+            let mut stored = initial.clone();
+            stored.preferences = Some(Arc::new(RemotePreferences {
+                credential: credential.into(),
+                enabled: true,
+                sessions: sessions.into_iter().map(str::to_owned).collect(),
+            }));
+            let bytes = serde_json::to_vec(&HostProfiles {
+                version,
+                profiles: vec![stored],
+            })
+            .unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(HostProfiles::load(&path).is_err());
+            assert!(HostProfiles::set_enabled(&path, initial, &key, true).is_err());
+            assert!(HostProfiles::clear_preferences(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -689,7 +1028,7 @@ mod tests {
                 r#"{{"address":"{ADDRESS}","username":"operator","binary":"{BINARY}","pin_line":"not a key"}}"#
             )
             .into_bytes(),
-            br#"{"version":2,"profiles":[]}"#.to_vec(),
+            br#"{"version":3,"profiles":[]}"#.to_vec(),
             serde_json::to_vec(&serde_json::json!({
                 "version": STORE_VERSION,
                 "profiles": [saved, saved],

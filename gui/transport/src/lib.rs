@@ -41,7 +41,7 @@ mod chat;
 mod observer;
 mod pane_input;
 mod profile;
-pub use profile::{HostProfile, HostProfiles, SavedProfile};
+pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use catalog::{
     PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,
@@ -101,6 +101,7 @@ pub struct UserIdentity {
 
 enum UserKey {
     Ed25519File(PathBuf),
+    PinnedFile(PathBuf, String),
     SecureSigner(Arc<dyn SecureSigner>),
 }
 
@@ -114,6 +115,26 @@ impl UserIdentity {
         }
     }
 
+    /// Read the SHA-256 public fingerprint of the lab's explicit Ed25519 key.
+    /// Used locally to scope preferences. Performs blocking I/O; does not sign or connect.
+    pub fn file_fingerprint(path: &Path) -> Result<String> {
+        let key =
+            keys::load_secret_key(path, None).context("reading local identity fingerprint")?;
+        ensure!(
+            key.algorithm() == keys::Algorithm::Ed25519,
+            "Expected an Ed25519 identity"
+        );
+        Ok(key.public_key().fingerprint(Default::default()).to_string())
+    }
+
+    /// Bind an explicit key file to the public fingerprint that authorized remembered visits.
+    pub fn ed25519_file_pinned(path: PathBuf, fingerprint: String) -> Self {
+        Self {
+            key: UserKey::PinnedFile(path, fingerprint),
+            expected: OnceLock::new(),
+        }
+    }
+
     /// Use a non-exportable P-256 signer. Bind its first verified public key.
     pub fn secure_signer(signer: Arc<dyn SecureSigner>) -> Self {
         Self {
@@ -123,6 +144,14 @@ impl UserIdentity {
     }
 
     fn check(&self, key: &keys::PublicKey) -> Result<()> {
+        if self.expected.get().is_none()
+            && let UserKey::PinnedFile(_, fingerprint) = &self.key
+        {
+            ensure!(
+                key.fingerprint(Default::default()).to_string() == *fingerprint,
+                AuthorityChanged("SSH user key no longer matches the saved preference")
+            );
+        }
         let expected = self.expected.get_or_init(|| key.clone());
         ensure!(
             expected.key_data() == key.key_data(),
@@ -381,8 +410,38 @@ async fn open_exec(
         PinnedHost { pin, exit },
     )
     .await
+    .map_err(|error| {
+        if matches!(
+            error.downcast_ref::<russh::Error>(),
+            Some(
+                russh::Error::UnknownKey
+                    | russh::Error::WrongServerSig
+                    | russh::Error::NoCommonAlgo { .. }
+            )
+        ) {
+            error.context(AuthorityChanged("Could not verify the pinned SSH host"))
+        } else {
+            error
+        }
+    })
     .context("negotiating pinned SSH connection")?;
-    authenticate(&mut ssh, &config.username, identity).await?;
+    authenticate(&mut ssh, &config.username, identity)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<russh::Error>(),
+                Some(
+                    russh::Error::NotAuthenticated
+                        | russh::Error::UnsupportedAuthMethod
+                        | russh::Error::NoAuthMethod
+                        | russh::Error::RequestDenied
+                )
+            ) {
+                error.context(AuthorityChanged("SSH user authentication rejected"))
+            } else {
+                error
+            }
+        })?;
     let mut channel = ssh
         .channel_open_session()
         .await
@@ -505,7 +564,7 @@ async fn authenticate(
     identity: &UserIdentity,
 ) -> Result<()> {
     let authenticated = match &identity.key {
-        UserKey::Ed25519File(path) => {
+        UserKey::Ed25519File(path) | UserKey::PinnedFile(path, _) => {
             let private_key = keys::load_secret_key(path, None)
                 .context(AuthorityChanged("reading explicit SSH private key"))?;
             ensure!(
@@ -1311,6 +1370,18 @@ mod tests {
 
         let fresh = UserIdentity::ed25519_file(PathBuf::from("fixture-key"));
         fresh.check(replacement.public_key()).unwrap();
+
+        let restored = UserIdentity::ed25519_file_pinned(
+            PathBuf::from("fixture-key"),
+            key.public_key().fingerprint(Default::default()).to_string(),
+        );
+        assert!(
+            restored
+                .check(replacement.public_key())
+                .unwrap_err()
+                .is::<AuthorityChanged>()
+        );
+        restored.check(key.public_key()).unwrap();
     }
 
     fn ed25519_test_key(seed: u8) -> keys::PrivateKey {

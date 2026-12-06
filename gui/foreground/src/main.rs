@@ -39,46 +39,70 @@ fn main() -> Result<()> {
     let mut args = Args::parse();
     let window = ForegroundPane::new()?;
     let Some((session, pane)) = args.session.take().zip(args.pane.take()) else {
+        window.set_can_connect(false);
         let chooser = PaneBrowser::bind(&window)?;
         let focused = Rc::downgrade(&chooser);
+        let availability = window.as_weak();
         window.window().on_winit_window_event(move |_, event| {
             if let WindowEvent::Focused(foreground) = event
                 && let Some(chooser) = focused.upgrade()
             {
+                if let Some(view) = availability.upgrade() {
+                    view.set_can_connect(*foreground);
+                }
+                if *foreground {
+                    chooser.resume_focus();
+                } else {
+                    chooser.pause_focus();
+                }
                 chooser.set_terminal_foreground(*foreground);
             }
             EventResult::Propagate
         });
         let remote_browser = Rc::downgrade(&chooser);
-        let store = SavedHost::bind(&window, args.profile, move |id| {
-            if let Some(chooser) = remote_browser.upgrade() {
-                chooser.invalidate_remote(id);
-            }
-        });
+        let changed = Rc::downgrade(&chooser);
+        let store = SavedHost::bind(
+            &window,
+            args.profile,
+            move |id| {
+                if let Some(chooser) = remote_browser.upgrade() {
+                    chooser.invalidate_remote(id);
+                }
+            },
+            move |profiles| {
+                if let Some(chooser) = changed.upgrade() {
+                    chooser.replace_saved(profiles);
+                }
+            },
+        )?;
         window.set_manual_connection(true);
         window.set_message("Browse this host’s existing sessions and panes.".into());
         let private_key = args.private_key;
-        let weak = Rc::downgrade(&chooser);
-        let view = window.as_weak();
-        window.on_toggle_connection(move |id, connected| {
-            if let Some((chooser, view)) = weak.upgrade().zip(view.upgrade()) {
-                if !connected {
-                    chooser.disconnect_remote(&id);
-                } else {
-                    let store = store.clone();
-                    let selection = SavedHost::selection(&view, &id);
-                    let identity = UserIdentity::ed25519_file(private_key.clone());
-                    chooser.connect(id.to_string(), move || {
-                        let (config, pin) = store.endpoint(selection?)?;
-                        Ok(EndpointRequest {
-                            config,
-                            pin,
-                            identity,
-                        })
-                    });
-                }
-            }
+        let identity_path = private_key.clone();
+        let endpoint = store.endpoint_loader();
+        chooser.configure(store, move |profile, fingerprint| {
+            let (config, pin) = endpoint(profile)?;
+            Ok(EndpointRequest {
+                config,
+                pin,
+                identity: UserIdentity::ed25519_file_pinned(
+                    identity_path.clone(),
+                    fingerprint.to_owned(),
+                ),
+            })
         });
+        let view = window.as_weak();
+        std::thread::Builder::new()
+            .name("bkpr-public-identity".into())
+            .spawn(move || {
+                let fingerprint = UserIdentity::file_fingerprint(&private_key);
+                let _ = view.upgrade_in_event_loop(move |view| match fingerprint {
+                    Ok(fingerprint) => view.set_key_fingerprint(fingerprint.into()),
+                    Err(error) => {
+                        view.set_message(slint::format!("SSH identity unavailable: {error:#}"))
+                    }
+                });
+            })?;
         let shown = window.run();
         let stopped = Rc::into_inner(chooser)
             .context("foreground chooser still in use")?

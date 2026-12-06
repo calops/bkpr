@@ -1,5 +1,5 @@
 import { BackButton, Caps, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
-import { HostCard } from "host-card.slint";
+import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
 import { SessionCard, SessionFixture } from "session-card.slint";
@@ -38,6 +38,13 @@ export struct ConnectedRemote {
     summaries: [CatalogOverview],
 }
 
+export struct RemoteConnection {
+    id: string,
+    enabled: bool,
+    status: RemoteConnectionStatus,
+    message: string,
+}
+
 component CatalogHeader inherits HorizontalLayout {
     in property <string> title;
     in property <string> host;
@@ -67,6 +74,7 @@ component CatalogStatus inherits GlassSurface {
         x: 12px; width: max(0px, parent.width - 24px); height: parent.height;
         text: root.message; color: Theme.ink; font-size: 13px;
         wrap: word-wrap; vertical-alignment: center;
+        accessible-live-region: polite;
     }
 }
 
@@ -76,7 +84,7 @@ export component ForegroundCatalog inherits Rectangle {
     in property <CatalogOverview> overview;
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
-    in property <string> connecting-host;
+    in property <[RemoteConnection]> host-connections;
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
@@ -98,11 +106,14 @@ export component ForegroundCatalog inherits Rectangle {
     callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
     callback toggle-connection(string, bool);
+    callback retry-connection(string);
     callback edit-remote(string);
     callback remove-remote(string);
     callback manage-key(bool);
     callback back();
     pure callback connected-index([ConnectedRemote], string) -> int;
+    pure callback remote-connection([RemoteConnection], string) -> RemoteConnection;
+    pure callback remote-notice([RemoteConnection]) -> string;
     pure callback has-shown-sessions([ConnectedRemote]) -> bool;
 
     private property <length> gutter: root.width < 345px ? 14px : 18px;
@@ -116,6 +127,7 @@ export component ForegroundCatalog inherits Rectangle {
     private property <float> workspace-progress: root.browsing || root.opening ? 1 : 0;
     private property <ConnectedRemote> no-visit;
     private property <bool> confirm-forget;
+    private property <string> connection-notice: root.remote-notice(root.host-connections);
     animate manage-progress, workspace-progress { duration: Theme.navigation; easing: Theme.curve; }
     changed enabled => { if (!root.enabled) { root.confirm-forget = false; } }
     changed active => { root.confirm-forget = false; }
@@ -133,7 +145,8 @@ export component ForegroundCatalog inherits Rectangle {
             y: 0px; width: session-list.width; height: self.preferred-height;
             padding: root.gutter; padding-bottom: manage-button.height + 30px; spacing: 13px;
             CatalogHeader { title: "Sessions"; logo: true; }
-            if !root.has-shown-sessions(root.connected-hosts): Text {
+            if root.connection-notice != "": CatalogStatus { message: root.connection-notice; }
+            if root.connection-notice == "" && !root.has-shown-sessions(root.connected-hosts): Text {
                 text: "No attached sessions. Open Manage sessions to choose one.";
                 color: Theme.secondary; font-size: 15px; wrap: word-wrap;
             }
@@ -189,21 +202,23 @@ export component ForegroundCatalog inherits Rectangle {
             for saved in root.saved-hosts: HostCard {
                 private property <int> connected-index: root.connected-hosts.length == 0
                     ? -1 : root.connected-index(root.connected-hosts, saved.id);
-                private property <ConnectedRemote> visit: self.connected
+                private property <ConnectedRemote> visit: self.connected-index >= 0
                     ? root.connected-hosts[self.connected-index] : root.no-visit;
+                private property <RemoteConnection> connection: root.remote-connection(root.host-connections, saved.id);
                 host-id: saved.id;
                 address: saved.profile.address; user: saved.profile.user;
                 identity: saved.profile.user + "@" + saved.profile.address;
                 sessions: self.visit.sessions.sessions; available: self.visit.sessions.rows;
                 running: self.visit.sessions.running; attachment-flags: self.visit.attachment-flags;
                 live: true; enabled: manage.enabled;
-                connected: self.connected-index >= 0;
-                connecting: root.connecting-host == saved.id;
+                desired-enabled: self.connection.enabled;
+                connection-status: self.connection.status;
+                connection-message: self.connection.message;
                 editable: !root.profile-busy;
-                connectable: self.connected || self.connecting
-                    || (root.connecting-host == "" && !root.profile-busy && root.key-ready);
+                connectable: self.connection.enabled || (!root.profile-busy && root.key-ready);
                 empty-text: "No sessions on this host.";
                 toggle-connection(desired) => { root.toggle-connection(saved.id, desired); }
+                retry-connection => { root.retry-connection(saved.id); }
                 edit => { root.edit-remote(saved.id); }
                 remove => { root.remove-remote(saved.id); }
                 toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }

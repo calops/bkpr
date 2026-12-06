@@ -863,12 +863,13 @@ def exercise_workspace_return(listener, receipt, enter, back, scroll, observe, r
     observe("workspace-back-at-top", WORKSPACE, absent=(WORKSPACE_ANCHOR, SECOND_WORKSPACE))
 
 
-def require_quiet(listener: socket.socket | tuple[socket.socket, ...], receipt: dict, stage: str) -> None:
+def require_quiet(listener: socket.socket | tuple[socket.socket, ...], receipt: dict, stage: str,
+                  *, seconds: float = 2) -> None:
     # A connection queued before or during this observation is itself a failure.
     # Do not accept it or start another server just to test for autoreconnect.
     started = time.monotonic_ns()
     listeners = (listener,) if isinstance(listener, socket.socket) else listener
-    require(not select.select(listeners, [], [], 2)[0], f"unsolicited foreground SSH connection {stage}")
+    require(not select.select(listeners, [], [], seconds)[0], f"unsolicited foreground SSH connection {stage}")
     receipt.setdefault("no_unsolicited_ssh", {})[stage] = {
         "started_monotonic_ns": started, "ended_monotonic_ns": time.monotonic_ns(),
     }
@@ -1081,7 +1082,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     report = android.receipt
 
     def reject_wrong_pin(control):
-        require_quiet(listener, report, "before wrong-pin Connect")
+        require_quiet(listener, report, "before enabling the wrong pin")
         tap = android.tap(control)
         log_path = owned.evidence / "android-wrong-pin.sshd"
         server = start_sshd(owned, listener, sshd, "android-wrong-pin", log_path)
@@ -1093,10 +1094,11 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                 and "Accepted publickey" not in relay and not entry.exists()
                 and not select.select([bridge], [], [], 0)[0],
                 "Android's wrong pin did not close the SSH connection before authentication and helper entry")
-        receipt = android.capture("android-wrong-pin", "Connect", time.monotonic() + COMMAND_TIMEOUT,
-                                  bottom=False, message="ssh host key pin mismatch")
+        receipt = android.capture("android-wrong-pin", "Connection failed", time.monotonic() + COMMAND_TIMEOUT,
+                                  row=True, message="ssh host key pin mismatch")
         report["wrong_pin"] = {**receipt, "tap_monotonic_ns": tap, "sshd_process": server_identity,
                                "sshd_exit": code, "refused": True, "authenticated": False, "helper_entered": False}
+        require_quiet(listener, report, "after the terminal pin error")
 
     def find(label, text, *, row=True, **kwargs):
         report[label] = image = android.capture(label, text, time.monotonic() + COMMAND_TIMEOUT, row=row, **kwargs)
@@ -1110,6 +1112,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         triggered = android.tap(control)
         receive(step, route)
         report.setdefault("ssh_requests", {})[step] = {"tap_monotonic_ns": triggered, "route": route.decode("ascii")}
+
+    def open_session(label: str) -> None:
+        session = find(label + "-attached-session", SESSION, present=("Manage sessions",))
+        request_from(session["control"], label + "-workspace")
 
     def discover(label, control, *, prove_cache=False):
         request_from(control, label + "-list", b"list")
@@ -1136,8 +1142,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             exercise_workspace_return(listener, report, enter, lambda: android.key("BACK"),
                                       scroll, observe_message, receive, rename_workspace)
             return
-        session = find(label + "-attached-session", SESSION)
-        request_from(session["control"], label + "-workspace")
+        open_session(label)
 
     def read_chat():
         from PIL import Image, ImageChops
@@ -1224,14 +1229,11 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         report["chat_background"] = android.save("android-chat-background", android.screenshot()[0])
         require_quiet(listener, report, "after chat was backgrounded")
         android.launch()
-        resumed = find("android-chat-resumed", "Connect", row=False, bottom=False,
-                       absent=(SESSION.replace("-", " "), SECOND_WORKSPACE, WORKSPACE_ANCHOR,
-                               READING_ANCHOR, LIVE_REFOCUS))
-        require_quiet(listener, report, "after chat resume")
+        resumed_catalog("android-chat-resumed", absent=(SECOND_WORKSPACE, WORKSPACE_ANCHOR,
+                                                        READING_ANCHOR, LIVE_REFOCUS))
         report["after_history"] = after_history = watch_state(MARKER, 0, "before")
         verify_pane_unchanged(report["before_attach"], after_history, "chat history")
         report["chat_reader"] = verify_chat()
-        return resumed["control"]
 
     def write_chat():
         accepted_text, interrupted_text = ANDROID_POSTS
@@ -1451,7 +1453,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def capture(tag, field=None, *, result=None, keyboard=False):
             absent = ("Enable input", "Disable input") + (("Type into pane",) if hardware else ())
             frame = android.capture(f"{label}-{tag}", field, time.monotonic() + COMMAND_TIMEOUT,
-                                    stage, row=True, message=result, absent=absent, ime_composer=keyboard)
+                                    stage, row=True, bottom=not keyboard,
+                                    message=result, absent=absent, ime_composer=keyboard)
             cell_height = (frame["grid_bottom_y"] - frame["grid_origin_y"]) / SIZE["rows"]
             edges = (round(frame["grid_origin_y"] + cell_height / 2),
                      round(frame["grid_bottom_y"] - cell_height / 2))
@@ -1630,7 +1633,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                                 "public_sha256": hashlib.sha256(public).hexdigest(),
                                 "create_tap_monotonic_ns": key_created_at, "private_key_file_absent": True}
         android.edit_host(config, public_host_line(ssh_root / "wrong-host.pub"), replace=False)
-        ready = find("android-ready", "Connect", row=False, bottom=False)
+        ready = find("android-ready", "Off")
 
         def verify_device_identity():
             require(android.process() == app_pid and android.device_key() == public,
@@ -1639,18 +1642,33 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         reject_wrong_pin(ready["control"])
         verify_device_identity()
         report["after_wrong_pin"] = after_wrong_pin = watch_state(MARKER, 0, "before")
-        verify_pane_unchanged(report["before_attach"], after_wrong_pin, "wrong-pin Connect")
+        verify_pane_unchanged(report["before_attach"], after_wrong_pin, "wrong-pin enable")
         android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=True)
-        connect_control = find("android-trust-replaced", "Connect", row=False, bottom=False)["control"]
+        connect_control = find("android-trust-replaced", "Off")["control"]
 
         def background(focus_key):
             android.key("HOME")
 
             def focus_left_app():
-                activity = android.focused_activity()
-                return activity if activity and activity != ACTIVITY else None
+                focus = android.focused_activity()
+                resumed = android.top_resumed_activity()
+                return {"focused": focus, "top_resumed": resumed} if (
+                    focus and focus != ACTIVITY and resumed and resumed != ACTIVITY
+                ) else None
 
             report[focus_key] = wait_for(focus_left_app, "Home did not background the foreground activity")
+
+        def resumed_catalog(label, *, absent=()):
+            queued = require_queued_ssh(listener, label)
+            waiting = find(label + "-unverified", "Manage sessions", row=False, bottom=False,
+                           absent=(SESSION.replace("-", " "), *absent))
+            receive(label + "-list", b"list")
+            restored = find(label + "-restored", SESSION, present=("Manage sessions",), absent=absent)
+            require(queued < waiting["sampled_monotonic_ns"] < restored["sampled_monotonic_ns"],
+                    f"{label} did not hide the saved session until rediscovery")
+            if android.keyboard_visible():
+                android.key("BACK")
+                wait_for(lambda: not android.keyboard_visible(), "Android keyboard dismissal on resumed Home")
 
         def open_shade(focus_key):
             require(android.focused_activity() == ACTIVITY, "NotificationShade must open from the foreground activity")
@@ -1696,9 +1714,11 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         if chat is not None:
             post, verify_chat, observe_post, direct = chat
             discover("chat-catalog", connect_control, prove_cache=True)
-            connect_control = read_chat()
+            read_chat()
             verify_device_identity()
-        discover("catalog", connect_control)
+            open_session("catalog")
+        else:
+            discover("catalog", connect_control)
         if chat is not None:
             write_chat()
         first = connect("android-connect", choose_pane("catalog"), lambda: open_shade("pane_shade_focus"), first_watch)
@@ -1727,12 +1747,20 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
         android.launch()
-        resumed = find("android-resumed", "Connect", row=False, bottom=False, absent=(SESSION.replace("-", " "),))
+        resumed_catalog("android-resumed")
         verify_device_identity()
         report["after_resume"] = after_resume = detached_state()
         verify_pane_unchanged(resumed_pane["after_detach"], after_resume, "Android resume")
 
-        discover("fresh-catalog", resumed["control"])
+        require_quiet(listener, report, "before stopping the app with its remote On")
+        android.restart()
+        previous_pid, app_pid = app_pid, android.process()
+        require(app_pid != previous_pid, "force-stop did not start a new Android process")
+        resumed_catalog("android-on-after-restart")
+        verify_device_identity()
+        report["enabled_restart"] = {"previous_pid": previous_pid, "new_pid": app_pid,
+                                     "original_device_key": True}
+        open_session("fresh-catalog")
         second = connect("android-reconnect", choose_pane("fresh-catalog"), lambda: android.key("BACK"),
                          renewed_watch("reconnected", report["resumed_pane_state"]))
         for field in ("sshd_process", "helper_process"):
@@ -1762,8 +1790,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         require(android.device_key() == public, "Deleting a remote did not preserve the AndroidKeyStore identity")
         require_quiet(listener, report, "after restarting with no saved remote")
         android.edit_host(config, public_host_line(ssh_root / "host.pub"), replace=False, label="android-readd")
-        restored = find("android-remote-readded", "Connect", row=False, bottom=False)
-        require_quiet(listener, report, "after re-adding the remote without Connect")
+        restored = find("android-remote-readded", "Off")
+        require_quiet(listener, report, "after re-adding the remote while Off")
         request_from(restored["control"], "android-list-with-original-key", b"list")
         find("android-original-key-authenticated", SESSION, present=("Connected", "Running"))
         report["remote_delete"] = {"persisted": True, "device_key_preserved": True,
@@ -2115,14 +2143,15 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                                                            "open-manage-sessions", deadline, bottom=True))
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "wrong-host.pub"), deadline)
                         require(not select.select([listener], [], [], 0)[0], "saving a host opened SSH")
-                        window.click_label(process, window_id, "Connect", "connect-wrong-host", deadline,
-                                           beside=details["address"])
+                        window.click_label(process, window_id, "Off", "connect-wrong-host", deadline)
                         log_path = root / "enrolled-wrong-host.sshd"
                         rejected = start_sshd(owned, listener, sshd, "wrong host", log_path)
                         rejected.wait(timeout=max(0, deadline - time.monotonic()))
                         require("Remote protocol version" in log_path.read_text() and "userauth-request" not in log_path.read_text()
                                 and not entry.exists(), "saved wrong host reached SSH authentication")
                         receipt["wrong_pin"] = {"refused": True, "authenticated": False, "helper_entered": False}
+                        window.observe_label(process, window_id, "Connection failed", "wrong-pin-error", deadline)
+                        require_quiet(listener, watch_receipt, "after the wrong host pin was rejected")
                         window.edit_host(process, window_id, details, public_host_line(ssh_root / "host.pub"), deadline, replace=True)
                         require(not select.select([listener], [], [], 0)[0], "replacing a host opened SSH")
                         def pick(caption, label, *, observe_only=False, bottom=False, beside=None, present=()):
@@ -2139,7 +2168,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                         def key(name):
                             window.command("xdotool", "key", name, deadline=deadline)
 
-                        pick("Connect", "discover-host", beside=details["address"])
+                        pick("Off", "discover-host")
                         receive("list-sessions", b"list")
                         for name in (SESSION, SECOND_SESSION):
                             pick(name, f"enable-{name}")
@@ -2382,10 +2411,21 @@ def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
             remote.receive(label, route)
             proof["requests"][label] = {"endpoint": remote.address, "route": route.decode("ascii")}
 
+        def unavailable(remote, label):
+            other = b if remote is a else a
+            ready, _, _ = select.select([remote.listener, other.listener], [], [], SSH_TIMEOUT)
+            require(ready == [remote.listener], f"{label} did not reach only the intended endpoint")
+            conn, peer = remote.listener.accept()
+            with conn:
+                require(peer[0] == "127.0.0.1", "unexpected SSH peer outside loopback")
+                dropped = time.monotonic_ns()
+                conn.shutdown(socket.SHUT_RDWR)
+            proof.setdefault("failed_connections", {})[label] = dropped
+            return dropped
+
         def manage(label, *connected):
             choose("Manage sessions", label, bottom=True)
             for remote in connected:
-                # Both requests can be queued independently during refresh.
                 remote.receive(f"{label}-{remote.address.rpartition(':')[2]}", b"list")
 
         def back():
@@ -2399,13 +2439,22 @@ def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
             control["tap"] = [max(0, (width - 574) // 2) + 36, 36]
             proof["controls"][label].update(tap=control["tap"], tap_monotonic_ns=window.tap(control, window_id, deadline))
 
+        def switch_off(remote, label, status):
+            control = observe(status, label, below=(remote.address, 48))
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            width, _ = window.geometry(window_id, deadline)["size"]
+            # OCR merges the short On caption with the track; anchor to this card's status instead.
+            _, status_top, _, _ = control["text_bounds"]
+            control["tap"] = [width - max(0, (width - 574) // 2) - 51, status_top - 8]
+            proof["controls"][label].update(tap=control["tap"], tap_monotonic_ns=window.tap(control, window_id, deadline))
+
         def connect(remote, label, **options):
-            choose("Connect", label, beside=remote.address, **options)
+            choose("Off", label, below=(remote.address, 55), **options)
             receive(remote, label, b"list")
-            observe("Connected", f"{label}-connected", beside=remote.address)
+            observe("Connected", f"{label}-connected", below=(remote.address, 55))
 
         def attach(remote, label):
-            choose(SESSION, label, below=(remote.address, 125))
+            choose(SESSION, label, below=(remote.address, 140))
 
         def open_session(remote, label, *, cached=False, absent=()):
             other = b if remote is a else a
@@ -2417,6 +2466,12 @@ def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
             observe(remote.workspace, f"{label}-workspace", absent=(other.workspace,))
             back()
 
+        def focus():
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            window.command("xdotool", "windowfocus", "--sync", window_id, deadline=deadline)
+            current = window.command("xdotool", "getwindowfocus", deadline=deadline)
+            require(int(current.stdout) == window_id, "fixture chooser did not acquire X11 focus")
+
         def close():
             window.close(window_id, process.pid)
             require(process.wait(timeout=COMMAND_TIMEOUT) == 0, "remote chooser did not close normally")
@@ -2426,13 +2481,13 @@ def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
         legacy_hash = digest(profile)
         manage("show-legacy-profile")
         observe("Add remote", "legacy-add-visible", present=(a.address,), bottom=True)
-        require_quiet(listeners, proof, "opening legacy profile without Connect")
+        require_quiet(listeners, proof, "opening a legacy profile while Off")
         require(digest(profile) == legacy_hash, "reading the legacy profile changed its persisted snapshot")
         connect(a, "connect-a")
         attach(a, "enable-a")
         observe("Add remote", "add-while-a-connected", present=(a.address, "Connected"), bottom=True)
         window.edit_host(process, window_id, b.config, b.pin, time.monotonic() + 2 * COMMAND_TIMEOUT)
-        observe("Connect", "saved-b-off", beside=b.address, present=(a.address, "Connected"))
+        observe("Off", "saved-b-off", below=(b.address, 55), present=(a.address, "Connected"))
         require_quiet(listeners, proof, "after saving B while A remains connected")
         connect(b, "connect-b")
         attach(b, "enable-b")
@@ -2441,32 +2496,86 @@ def exercise_remotes(tools, bkpr, bkprd, client, root, out, receipt):
         open_session(b, "same-label-b")
 
         manage("show-two-live-remotes", a, b)
-        observe("Connected", "both-connected-b", beside=b.address)
-        choose("Connected", "disconnect-a", beside=a.address)
-        observe("Connect", "a-disconnected", beside=a.address, present=(b.address, "Connected"))
-        require_quiet(listeners, proof, "disconnecting A without touching B")
+        observe("Connected", "both-connected-b", below=(b.address, 55))
+        switch_off(a, "switch-a-off", "Connected")
+        observe("Off", "a-disconnected", below=(a.address, 55), present=(b.address, "Connected"))
+        require_quiet(listeners, proof, "switching A Off without touching B")
         back_from_manage("leave-after-disconnect")
         open_session(b, "b-survives-disconnect", cached=True, absent=(a.address,))
 
-        manage("show-a-for-removal", b)
-        connect(a, "reconnect-a")
-        attach(a, "reenable-a")
-        choose("Delete", "review-delete-a", below=(a.address, 75), present=(b.address, "Connected"))
+        manage("show-a-for-reenable", b)
+        connect(a, "switch-a-on")
+        back_from_manage("leave-after-reenable")
+        open_session(a, "a-pick-survives-off-on")
+
+        manage("show-a-for-removal", b, a)
+        choose("Delete", "review-delete-a", below=(a.address, 90), present=(b.address, "Connected"))
         choose("Delete remote", "confirm-delete-a", present=("Your device key",))
-        observe("Connected", "b-survives-active-delete", beside=b.address, absent=(a.address,))
+        observe("Connected", "b-survives-active-delete", below=(b.address, 55), absent=(a.address,))
         require_quiet(listeners, proof, "deleting active A without touching B")
         back()
         open_session(b, "b-survives-delete", cached=True, absent=(a.address,))
         close()
 
         process, window_id = launch("remote-chooser-relaunched")
-        manage("show-persisted-removal")
-        observe("Connect", "only-b-after-relaunch", beside=b.address, absent=(a.address, "Connected", SESSION))
-        require_quiet(listeners, proof, "relaunch did not reconnect")
-        connect(b, "connect-survivor-b", absent=(a.address,))
-        attach(b, "enable-survivor-b")
-        back_from_manage("leave-after-relaunch")
+        # Without a window manager, Xvfb does not give a new window foreground focus.
+        require_quiet(listeners, proof, "while the relaunched window is unfocused")
+        focus()
+        require_queued_ssh(b.listener, "startup discovery of enabled B")
+        observe("Manage sessions", "startup-hidden-before-rediscovery", bottom=True, absent=(a.address, b.address))
+        receive(b, "rediscover-enabled-b", b"list")
         open_session(b, "route-survivor-b", absent=(a.address,))
+
+        manage("open-for-recoverable-loss")
+        unavailable(b, "first-loss")
+        observe("Retrying…", "recovery-pending", below=(b.address, 55))
+        back_from_manage("leave-during-recovery")
+        observe("Manage sessions", "home-hidden-while-retrying", bottom=True, absent=(SESSION, b.address))
+        receive(b, "recovery-after-endpoint-returned", b"list")
+        open_session(b, "pick-restored-after-retry")
+        require_quiet(listeners, proof, "after successful retry")
+
+        manage("open-for-exhaustion")
+        previous = unavailable(b, "exhaustion-initial")
+        backoff_seconds = (1, 2, 4, 8, 16)
+        delays = proof["retry_delays_seconds"] = []
+        for index, backoff in enumerate(backoff_seconds, 1):
+            dropped = unavailable(b, f"exhaustion-retry-{index}")
+            elapsed = (dropped - previous) / 1e9
+            delays.append(elapsed)
+            require(elapsed >= backoff * 0.9, f"retry {index} did not wait for its exponential backoff")
+            previous = dropped
+        observe("Connection failed", "exhausted", below=(b.address, 55), present=("Retry",))
+        require_quiet(listeners, proof, "after exhaustion", seconds=backoff_seconds[-1] + 1)
+        back_from_manage("leave-after-exhaustion")
+        observe("Manage sessions", "exhausted-home-hidden", bottom=True, absent=(SESSION, b.address))
+        manage("open-for-manual-retry")
+        choose("Retry", "manual-retry", present=("Connection failed", b.address, "Add remote"))
+        receive(b, "manual-retry-b", b"list")
+        observe("Connected", "manual-retry-connected", below=(b.address, 55))
+        back_from_manage("leave-after-manual-retry")
+        open_session(b, "pick-restored-after-manual-retry")
+
+        manage("open-for-retry-cancel")
+        unavailable(b, "cancel-initial")
+        for index in range(1, 3):
+            unavailable(b, f"cancel-retry-{index}")
+        switch_off(b, "cancel-during-backoff", "Retrying…")
+        observe("Off", "retry-cancelled", below=(b.address, 55), absent=("Retrying…", "Retry", "Connection failed"))
+        require_quiet(listeners, proof, "after switching Off during retry", seconds=backoff_seconds[2] + 1)
+        back_from_manage("leave-after-cancel")
+        observe("Manage sessions", "cancelled-home-hidden", bottom=True, absent=(SESSION, b.address))
+        close()
+
+        process, window_id = launch("remote-chooser-cancelled-relaunched")
+        focus()
+        observe("Manage sessions", "startup-after-cancel", bottom=True, absent=(SESSION, b.address))
+        manage("show-persisted-off")
+        observe("Off", "only-b-off-after-relaunch", below=(b.address, 55), absent=(a.address, "Connected", SESSION))
+        require_quiet(listeners, proof, "after relaunch with remote Off")
+        connect(b, "reenable-after-cancel")
+        back_from_manage("leave-after-cancel-relaunch")
+        open_session(b, "pick-survives-cancel-and-relaunch", absent=(a.address,))
         close()
 
         final = [remote.snapshot() for remote in (a, b)]

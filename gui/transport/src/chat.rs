@@ -1008,6 +1008,7 @@ mod tests {
                         mention_spans: Vec::new(),
                         source: None,
                         role: None,
+                        coordinator_addressee: None,
                     },
                     text: "Original text".into(),
                     attachments: Vec::new(),

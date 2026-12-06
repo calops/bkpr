@@ -8,8 +8,8 @@ pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
 pub use bkpr_foreground_transport::{
-    AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, SavedProfile, SecureSigner,
-    SessionEntry, UserIdentity, WatchSession, p256_public_key,
+    AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, RemotePreferences, SavedProfile,
+    SecureSigner, SessionEntry, UserIdentity, WatchSession, p256_public_key,
 };
 use bkpr_foreground_transport::{
     ChannelUpdate, PaneInput, PaneInputReceiver, PaneScene, list_existing_panes,
@@ -194,23 +194,6 @@ impl ForegroundRuntime {
             }
             _ => None,
         }
-    }
-
-    /// List this host's sessions once without registering a client or starting a session.
-    /// Loading, authentication and JSON decoding happen off the event thread.
-    pub fn sessions(
-        &mut self,
-        endpoint: impl FnOnce() -> Result<EndpointRequest> + Send + 'static,
-        completed: impl FnOnce(Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>) + 'static,
-    ) -> Result<()> {
-        self.lookup(
-            move || async move {
-                let e = Arc::new(endpoint()?);
-                let entries = read_sessions(&e).await?;
-                Ok((e, entries))
-            },
-            completed,
-        )
     }
 
     fn refresh_sessions(

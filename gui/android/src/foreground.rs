@@ -1,6 +1,6 @@
 use crate::device_key::DeviceKeys;
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, SavedProfile};
+use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
 use bkpr_mobile_preview::ForegroundPane;
 use slint::ComponentHandle as _;
 use slint::android::{
@@ -19,23 +19,13 @@ use std::{
     thread,
 };
 
-fn load_endpoint(
-    store: &SavedHost,
-    selected: SavedProfile,
-    keys: &DeviceKeys,
-    fingerprint: &str,
-) -> Result<EndpointRequest> {
-    let (config, pin) = store.endpoint(selected)?;
+fn load_identity(keys: &DeviceKeys, fingerprint: &str) -> Result<UserIdentity> {
     let key = keys.load()?.context("Device key no longer enrolled")?;
     ensure!(
         key.fingerprint() == fingerprint,
         "Device identity changed; reopen the lab before connecting"
     );
-    Ok(EndpointRequest {
-        config,
-        pin,
-        identity: key.identity(),
-    })
+    Ok(key.identity())
 }
 
 enum KeyAction {
@@ -180,26 +170,6 @@ impl Host {
                 .set_message(slint::format!("Could not open device key: {error}"));
         }
     }
-
-    fn toggle(&self, id: &str, connected: bool) {
-        if !connected {
-            self.browser.disconnect_remote(id);
-            return;
-        }
-        if !self.available() {
-            return;
-        }
-        if self.view.get_key_busy() || self.view.get_key_error() {
-            return;
-        }
-        let profile = self.profile.clone();
-        let selected = SavedHost::selection(&self.view, id);
-        let keys = self.keys.clone();
-        let fingerprint = self.view.get_key_fingerprint().to_string();
-        self.browser.connect(id.to_owned(), move || {
-            load_endpoint(&profile, selected?, &keys, &fingerprint)
-        });
-    }
 }
 
 pub(super) fn run(app: AndroidApp) -> Result<(), String> {
@@ -225,10 +195,31 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
     let remote_browser = Rc::downgrade(&browser);
-    let profile = SavedHost::bind(&view, files.join("host-profile.json"), move |id| {
-        if let Some(browser) = remote_browser.upgrade() {
-            browser.invalidate_remote(id);
-        }
+    let changed = Rc::downgrade(&browser);
+    let profile = SavedHost::bind(
+        &view,
+        files.join("host-profile.json"),
+        move |id| {
+            if let Some(browser) = remote_browser.upgrade() {
+                browser.invalidate_remote(id);
+            }
+        },
+        move |profiles| {
+            if let Some(browser) = changed.upgrade() {
+                browser.replace_saved(profiles);
+            }
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let endpoint = profile.endpoint_loader();
+    let device_keys = keys.clone();
+    browser.configure(profile.clone(), move |selected, fingerprint| {
+        let (config, pin) = endpoint(selected)?;
+        Ok(EndpointRequest {
+            config,
+            pin,
+            identity: load_identity(&device_keys, fingerprint)?,
+        })
     });
     view.set_manual_connection(true);
     view.set_device_key_controls(true);
@@ -246,19 +237,29 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     });
     listener.replace(Rc::downgrade(&host));
     let weak = Rc::downgrade(&host);
-    host.view.on_toggle_connection(move |id, connected| {
-        if let Some(host) = weak.upgrade() {
-            host.toggle(&id, connected);
-        }
-    });
-    let weak = Rc::downgrade(&host);
     host.view.on_manage_key(move |forget| {
         if let Some(host) = weak.upgrade()
             && host.available()
         {
-            host.key_action(if forget {
-                KeyAction::Forget
-            } else if host.view.get_key_error() {
+            if forget {
+                let ready = Rc::downgrade(&host);
+                if let Err(error) = host.profile.clear_preferences(&host.view, move |result| {
+                    if let Some(host) = ready.upgrade() {
+                        match result {
+                            Ok(()) => host.key_action(KeyAction::Forget),
+                            Err(error) => host.view.set_message(slint::format!(
+                                "Could not clear saved preferences: {error:#}"
+                            )),
+                        }
+                    }
+                }) {
+                    host.view.set_message(slint::format!(
+                        "Could not clear saved preferences: {error:#}"
+                    ));
+                }
+                return;
+            }
+            host.key_action(if host.view.get_key_error() {
                 KeyAction::Load
             } else {
                 KeyAction::Create

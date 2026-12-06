@@ -1,12 +1,23 @@
 use super::*;
-use crate::{HostProfile, UserIdentity};
+use crate::{HostProfile, UserIdentity, browser::Refresh};
+use bkpr_foreground_transport::HostProfiles;
+use bkpr_mobile_preview::{CatalogRoute, ForegroundPane};
 use slint::{
-    PlatformError,
+    Model, PlatformError,
     platform::{
         Platform, WindowAdapter, set_platform,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     },
 };
+use std::{
+    collections::VecDeque,
+    fs::{self, DirBuilder},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const KEY: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 struct Headless;
 
@@ -17,55 +28,117 @@ impl Platform for Headless {
 }
 
 fn browser() -> Rc<PaneBrowser> {
-    // No event-loop proxy: route tests cannot schedule network work.
+    // No event-loop proxy: drive network completions without wall clock or SSH.
     set_platform(Box::new(Headless)).unwrap();
-    let view = ForegroundPane::new().unwrap();
-    let owner = PaneBrowser::bind(&view).unwrap();
-    owner.manage_sessions();
-    owner
+    window()
 }
 
-fn endpoint(ip: &str) -> Arc<EndpointRequest> {
-    let (config, pin) = HostProfile::new(
+fn window() -> Rc<PaneBrowser> {
+    let view = ForegroundPane::new().unwrap();
+    PaneBrowser::bind(&view).unwrap()
+}
+
+fn profile(ip: &str) -> HostProfile {
+    HostProfile::new(
         &format!("{ip}:2022"),
         "user",
         "/bin/bkpr",
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti",
     )
     .unwrap()
-    .endpoint();
-    Arc::new(EndpointRequest {
-        config,
-        pin,
-        identity: UserIdentity::ed25519_file("unused".into()),
-    })
 }
 
-fn session(id: &str, daemon: &str) -> SessionEntry {
+struct Settings(PathBuf);
+
+impl Settings {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "bkpr-discovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        Self(directory.join("hosts.json"))
+    }
+
+    fn add(&self, ip: &str) -> SavedProfile {
+        let catalog = HostProfiles::add(&self.0, profile(ip)).unwrap();
+        let entry = catalog.entries().last().unwrap();
+        HostProfiles::set_enabled(&self.0, entry, KEY, true).unwrap();
+        HostProfiles::set_session(&self.0, entry, KEY, "kept", true).unwrap();
+        self.saved().entry(entry.id()).unwrap().clone()
+    }
+
+    fn saved(&self) -> HostProfiles {
+        HostProfiles::load(&self.0).unwrap()
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+    }
+}
+
+fn session(id: &str, name: &str, daemon: &str) -> SessionEntry {
     SessionEntry {
-        name: id.into(),
+        name: name.into(),
         session_id: id.into(),
         running: true,
         daemon_id: Some(daemon.into()),
     }
 }
 
-fn outstanding(owner: &PaneBrowser, host: &str) {
-    owner.connecting.replace(Some(host.into()));
-    owner.publish_activity();
+fn begin(owner: &PaneBrowser, host: &str, retry: usize) -> Attempt {
+    let mut connections = owner.connections.borrow_mut();
+    let attempt = match connections.enabled[host].phase {
+        Phase::Pending(current) => {
+            assert_eq!(current, retry);
+            connections.generation += 1;
+            Attempt {
+                retry,
+                generation: connections.generation,
+            }
+        }
+        Phase::Waiting { attempt, .. } => {
+            assert_eq!(attempt.retry, retry);
+            attempt
+        }
+        _ => panic!("no catalog attempt is due"),
+    };
+    connections.enabled.get_mut(host).unwrap().phase = Phase::Discovering(attempt, None);
+    attempt
 }
 
-fn connect(owner: &PaneBrowser, host: &str, ip: &str, entries: Vec<SessionEntry>) {
-    outstanding(owner, host);
-    owner.complete_connect(host.into(), Ok((endpoint(ip), entries)));
+fn connected(profile: &SavedProfile, sessions: Vec<SessionEntry>) -> DiscoveryResult {
+    let (config, pin) = profile.clone().endpoint();
+    Ok((
+        Arc::new(EndpointRequest {
+            config,
+            pin,
+            identity: UserIdentity::ed25519_file("unused".into()),
+        }),
+        sessions,
+    ))
 }
 
-fn attached(owner: &PaneBrowser, host: &str) -> Vec<i32> {
+fn status(owner: &PaneBrowser, id: &str) -> RemoteConnectionStatus {
+    owner
+        .view
+        .get_host_connections()
+        .iter()
+        .find(|remote| remote.id == id)
+        .unwrap()
+        .status
+}
+
+fn shown(owner: &PaneBrowser, id: &str) -> Vec<i32> {
     owner
         .view
         .get_connected_hosts()
         .iter()
-        .find(|remote| remote.id == host)
+        .find(|remote| remote.id == id)
         .unwrap()
         .shown
         .iter()
@@ -73,133 +146,220 @@ fn attached(owner: &PaneBrowser, host: &str) -> Vec<i32> {
 }
 
 #[test]
-fn equal_session_ids_route_and_refresh_only_at_their_owner() {
+fn committed_picks_restore_only_after_confirmed_discovery_even_across_off_and_restart() {
+    use RemoteConnectionStatus::{Connected, Connecting, Off};
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
     let owner = browser();
-    let a = session("shared", "daemon-a");
-    let b = session("shared", "daemon-b");
-    connect(&owner, "a", "127.0.0.1", vec![a.clone()]);
-    connect(
-        &owner,
-        "b",
-        "127.0.0.2",
-        vec![session("other", "daemon-b"), b],
-    );
-    owner
-        .view
-        .invoke_toggle_session("a".into(), "shared".into(), true);
-    assert_eq!(attached(&owner, "a"), [0]);
-    assert!(attached(&owner, "b").is_empty());
-    owner
-        .view
-        .invoke_toggle_session("b".into(), "shared".into(), true);
-    assert_eq!(attached(&owner, "b"), [1]);
-
-    owner.refreshing.replace(Some(Refresh::Sessions {
-        hosts: VecDeque::from(["a".into()]),
-        cached: false,
-    }));
-    owner.complete_session_refresh(
-        "a",
-        Ok(vec![
-            session("first", "daemon-a"),
-            session("second", "daemon-a"),
-            a,
-        ]),
-    );
-    assert_eq!(attached(&owner, "a"), [2]);
-    assert_eq!(attached(&owner, "b"), [1]);
-
-    owner.back();
-    for (host, address) in [("b", "127.0.0.2"), ("a", "127.0.0.1")] {
-        owner
-            .view
-            .invoke_open_session(host.into(), "shared".into(), "".into());
-        assert_eq!(owner.view.get_route(), CatalogRoute::OpeningSession);
-        assert!(owner.is_selected_remote(host));
-        assert_eq!(owner.view.get_catalog_sessions().host.address, address);
-        owner.back();
-        assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
-        assert!(owner.view.get_catalog_sessions().host.address.is_empty());
-    }
-    owner.manage_sessions();
-    owner.disconnect_remote("a");
-    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
-    assert_eq!(attached(&owner, "b"), [1]);
-    owner.back();
-    owner
-        .view
-        .invoke_open_session("a".into(), "shared".into(), "".into());
-    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
-    owner
-        .view
-        .invoke_open_session("b".into(), "shared".into(), "".into());
-    assert_eq!(owner.view.get_catalog_sessions().host.address, "127.0.0.2");
-    Rc::into_inner(owner).unwrap().shutdown().unwrap();
-}
-
-#[test]
-fn failed_connect_and_authority_revocation_leave_the_other_visit_intact() {
-    let owner = browser();
-    connect(
-        &owner,
-        "b",
-        "127.0.0.2",
-        vec![session("shared", "daemon-b")],
-    );
-    owner.toggle_session("b", "shared", true);
-    outstanding(&owner, "a");
-    owner.complete_connect("a".into(), Err(anyhow::anyhow!("unreachable")));
-    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
-    assert_eq!(attached(&owner, "b"), [0]);
-    assert!(owner.view.get_connecting_host().is_empty());
-
-    connect(
-        &owner,
-        "a",
-        "127.0.0.1",
-        vec![session("shared", "daemon-a")],
-    );
-    owner.toggle_session("a", "shared", true);
-    owner.back();
-    owner.open_session("a", "shared", "".into());
-    owner.catalog_failed(AuthorityChanged("host key changed").into());
-    assert_eq!(owner.view.get_route(), CatalogRoute::Manage);
-    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
-    assert!(owner.view.get_catalog_sessions().host.address.is_empty());
-    assert_eq!(attached(&owner, "b"), [0]);
-    assert!(owner.view.get_active());
-    Rc::into_inner(owner).unwrap().shutdown().unwrap();
-}
-
-#[test]
-fn back_and_deletion_cancel_only_their_work_and_suspend_forgets_every_visit() {
-    let owner = browser();
-    connect(&owner, "a", "127.0.0.1", vec![]);
-    connect(&owner, "b", "127.0.0.2", vec![session("b", "daemon-b")]);
-    owner.toggle_session("b", "b", true);
-    outstanding(&owner, "c");
-    owner.connect("d".into(), || panic!("a second connect was admitted"));
-    assert_eq!(owner.view.get_connecting_host(), "c");
-    owner.back();
-    owner.complete_connect("c".into(), Ok((endpoint("127.0.0.3"), vec![])));
-    assert_eq!(owner.view.get_connected_hosts().row_count(), 2);
-    assert!(owner.view.get_connecting_host().is_empty());
-
-    owner.manage_sessions();
-    outstanding(&owner, "c");
-    owner.invalidate_remote("a");
-    assert_eq!(owner.view.get_connecting_host(), "c");
-    assert_eq!(attached(&owner, "b"), [0]);
-    owner.invalidate_remote("c");
-    owner.complete_connect("c".into(), Ok((endpoint("127.0.0.3"), vec![])));
-    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
-
-    connect(&owner, "a", "127.0.0.1", vec![]);
-    outstanding(&owner, "c");
-    owner.suspend();
-    owner.complete_connect("c".into(), Ok((endpoint("127.0.0.3"), vec![])));
+    owner.replace_saved(store.saved().entries());
+    owner.set_identity(Some(KEY.into()));
     assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
-    assert!(owner.view.get_connecting_host().is_empty());
-    assert!(!owner.view.get_active());
-    Rc::into_inner(owner).unwrap().shutdown().unwrap();
+    assert_eq!(status(&owner, id), Connecting);
+    owner.resume_focus();
+    let first = begin(&owner, id, 0);
+    owner.complete_discovery(
+        id,
+        first,
+        connected(&remote, vec![session("kept", "first label", "old-daemon")]),
+    );
+    assert_eq!(status(&owner, id), Connected);
+    assert_eq!(shown(&owner, id), [0]);
+
+    owner.suspend();
+    owner.resume_focus();
+    let stale = begin(&owner, id, 0);
+    let disabled = owner.fence_disabled(id);
+    owner.complete_discovery(id, stale, connected(&remote, Vec::new()));
+    assert_eq!(status(&owner, id), Off);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    owner.replace_saved(
+        HostProfiles::set_enabled(&store.0, &remote, KEY, false)
+            .unwrap()
+            .entries(),
+    );
+    owner.complete_disable(id, disabled, Ok(()));
+    assert_eq!(owner.connections.borrow().picks(id), ["kept"]);
+    Rc::into_inner(owner)
+        .unwrap_or_else(|| panic!("window leaked"))
+        .shutdown()
+        .unwrap();
+
+    let restarted = window();
+    restarted.resume_focus();
+    restarted.set_identity(Some(KEY.into()));
+    restarted.replace_saved(store.saved().entries());
+    assert_eq!(status(&restarted, id), Off);
+    restarted.replace_saved(
+        HostProfiles::set_enabled(&store.0, &remote, KEY, true)
+            .unwrap()
+            .entries(),
+    );
+    assert_eq!(restarted.view.get_connected_hosts().row_count(), 0);
+    let fresh = begin(&restarted, id, 0);
+    restarted.complete_discovery(
+        id,
+        fresh,
+        connected(
+            &remote,
+            vec![
+                session("other-native-id", "first label", "new-daemon"),
+                session("kept", "new label", "new-daemon"),
+            ],
+        ),
+    );
+    assert_eq!(status(&restarted, id), Connected);
+    assert_eq!(shown(&restarted, id), [1]);
+    assert_eq!(restarted.view.get_route(), CatalogRoute::Sessions);
+}
+
+#[test]
+fn backoff_is_bounded_and_fences_old_callbacks_across_focus_changes() {
+    use RemoteConnectionStatus::{Connecting, Error, Retrying};
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.set_identity(Some(KEY.into()));
+    owner.replace_saved(store.saved().entries());
+    owner.resume_focus();
+    let interrupted = begin(&owner, id, 0);
+    owner.pause_focus();
+    owner.complete_discovery(id, interrupted, connected(&remote, Vec::new()));
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    owner.resume_focus();
+
+    for (retry, seconds) in [1, 2, 4, 8, 16].into_iter().enumerate() {
+        owner.schedule(id.into(), retry + 1);
+        let connections = owner.connections.borrow();
+        let Phase::Waiting { _timer: timer, .. } = &connections.enabled[id].phase else {
+            panic!("retry was not scheduled");
+        };
+        assert_eq!(timer.interval(), Duration::from_secs(seconds));
+        drop(connections);
+        owner.publish_connections();
+        assert_eq!(status(&owner, id), Retrying);
+        let attempt = begin(&owner, id, retry + 1);
+        owner.complete_discovery(id, interrupted, connected(&remote, Vec::new()));
+        assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+        owner.complete_discovery(id, attempt, Err(anyhow::anyhow!("transport closed")));
+    }
+
+    assert_eq!(status(&owner, id), Error);
+    owner.suspend();
+    owner.resume_focus();
+    assert_eq!(status(&owner, id), Error);
+    owner.manage_sessions();
+    owner.view.invoke_retry_connection(id.into());
+    assert_eq!(status(&owner, id), Connecting);
+    let attempt = begin(&owner, id, 0);
+    owner.complete_discovery(
+        id,
+        attempt,
+        Err(AuthorityChanged("SSH host key pin mismatch").into()),
+    );
+    assert_eq!(status(&owner, id), Error);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+
+    owner.view.invoke_retry_connection(id.into());
+    let attempt = begin(&owner, id, 0);
+    owner.complete_discovery(id, attempt, Err(anyhow::anyhow!("transport closed")));
+    owner.schedule(id.into(), 1);
+    let pending = match owner.connections.borrow().enabled[id].phase {
+        Phase::Waiting { attempt, .. } => attempt,
+        _ => panic!("retry was not scheduled"),
+    };
+    owner.fence_disabled(id);
+    owner.delay_elapsed(id.into(), pending);
+    assert_eq!(status(&owner, id), RemoteConnectionStatus::Off);
+    assert!(!owner.connections.borrow().enabled.contains_key(id));
+}
+
+#[test]
+fn reconnect_and_disable_are_isolated_from_another_hosts_active_pane() {
+    use RemoteConnectionStatus::{Connected, Off, Retrying};
+    let store = Settings::new();
+    let first = store.add("127.0.0.1");
+    let second = store.add("127.0.0.2");
+    let (a, b) = (first.id(), second.id());
+    let owner = browser();
+    owner.set_identity(Some(KEY.into()));
+    owner.replace_saved(store.saved().entries());
+    owner.resume_focus();
+    for (remote, daemon) in [(&first, "daemon-a"), (&second, "daemon-b")] {
+        let id = remote.id();
+        owner.complete_discovery(
+            id,
+            begin(&owner, id, 0),
+            connected(remote, vec![session("kept", "same-label", daemon)]),
+        );
+    }
+    owner.show(Page::Manage);
+    owner
+        .refreshing
+        .replace(Some(Refresh::Sessions(VecDeque::from([a.into()]))));
+    owner.complete_session_refresh(a, Err(anyhow::anyhow!("session listing failed")));
+    assert_eq!(status(&owner, a), Retrying);
+    assert_eq!(status(&owner, b), Connected);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
+
+    owner.remotes.borrow_mut().selected = Some(b.into());
+    owner.show(Page::Watching);
+    owner.selected_pane.replace(Some("pane-b".into()));
+    owner.complete_discovery(
+        a,
+        begin(&owner, a, 1),
+        connected(&first, vec![session("kept", "same-label", "restarted-a")]),
+    );
+    assert_eq!(shown(&owner, a), [0]);
+    assert_eq!(owner.view.get_route(), CatalogRoute::Pane);
+    assert!(owner.is_selected_remote(b));
+
+    owner.fence_disabled(a);
+    assert_eq!(status(&owner, a), Off);
+    assert_eq!(owner.view.get_route(), CatalogRoute::Pane);
+    assert_eq!(owner.selected_pane.borrow().as_deref(), Some("pane-b"));
+    assert_eq!(shown(&owner, b), [0]);
+    owner.suspend();
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+    assert!(owner.selected_pane.borrow().is_none());
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    owner.resume_focus();
+    owner.complete_discovery(
+        b,
+        begin(&owner, b, 0),
+        connected(&second, vec![session("kept", "same-label", "daemon-b")]),
+    );
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+    assert!(!owner.is_selected_remote(b));
+    assert_eq!(shown(&owner, b), [0]);
+}
+
+#[test]
+fn replacement_enrollment_and_key_never_adopt_old_intent_or_late_results() {
+    use RemoteConnectionStatus::Off;
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.resume_focus();
+    owner.set_identity(Some(KEY.into()));
+    owner.replace_saved(store.saved().entries());
+    let stale = begin(&owner, id, 0);
+    owner.set_identity(Some("different-key".into()));
+    owner.complete_discovery(id, stale, connected(&remote, Vec::new()));
+    assert_eq!(status(&owner, id), Off);
+    assert!(owner.connections.borrow().picks(id).is_empty());
+
+    owner.set_identity(Some(KEY.into()));
+    let stale = begin(&owner, id, 0);
+    owner.replace_saved(
+        HostProfiles::replace(&store.0, &remote, profile("127.0.0.2"))
+            .unwrap()
+            .entries(),
+    );
+    owner.complete_discovery(id, stale, connected(&remote, Vec::new()));
+    assert_eq!(status(&owner, id), Off);
+    assert!(owner.connections.borrow().picks(id).is_empty());
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
 }

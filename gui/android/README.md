@@ -118,7 +118,7 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 ## Foreground SSH lab
 
-`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It never attaches automatically.
+`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It remembers enabled remotes and selected sessions, not open terminal views.
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
 2. In **Manage sessions**, add a remote with its numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. You can add another remote without disconnecting the first.
@@ -128,7 +128,7 @@ The terminal reserves a header for Back and the session, workspace and pane name
 
 Scroll toward the top of a chat to load earlier posts without losing your place. At the bottom the transcript follows incoming posts. Returning to the same channel during a foreground visit restores its history and unsent draft. In a writable channel, **Send** submits a text post to the remote daemon. If the connection breaks before the reply, the app does not automatically retry. Direct agent threads remain read-only. Reading chat does not mark messages read.
 
-A temporary focus loss, such as opening the notification shade, stops network activity. On return, chat catches up; a terminal offers **Resume watching** for the selected pane. Actually leaving the app or losing its display surface clears the retained visit and requires an explicit reconnect. Neither operation stops the remote pane.
+A temporary focus loss stops network activity. Leaving the app closes active watches. On return or restart, enabled remotes are rediscovered using the saved server pin and current device identity; selected sessions reappear only if that remote still reports the same session IDs. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
 
 The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
 
@@ -136,4 +136,4 @@ The connected exercise in `../transport-smoke/run.py` owns its private daemon, O
 
 The hosted runner keeps its user-namespace policy intact. The foreground controller, SSH server and native Bkpr pair run as a dedicated non-root account in a disposable, read-only container with all capabilities dropped. They share the runner’s network for the private ADB server and emulator loopback; the checkout scripts, APK, SDK tools and private emulator home are mounted read-only. No host account, SSH agent or Docker socket is mounted.
 
-The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal, and that backgrounding a live terminal detaches it until explicit reconnect.
+The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal and that restoring an enabled remote does not reopen a backgrounded pane.

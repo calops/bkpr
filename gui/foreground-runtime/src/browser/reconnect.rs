@@ -1,0 +1,639 @@
+use super::{Catalog, Page, PaneBrowser, rows};
+use crate::{
+    AuthorityChanged, CatalogTask, EndpointRequest, SavedHost, SavedProfile, SessionEntry, Worker,
+    read_sessions,
+};
+use anyhow::{Context, Result};
+use bkpr_mobile_preview::{RemoteConnection, RemoteConnectionStatus};
+use slint::{SharedString, Timer, TimerMode};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+
+const RETRY_SECONDS: [u64; 5] = [1, 2, 4, 8, 16];
+
+type LoadEndpoint = dyn Fn(SavedProfile, &str) -> Result<EndpointRequest> + Send + Sync;
+type DiscoveryResult = Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>;
+
+struct Binding {
+    saved: SavedHost,
+    load: Arc<LoadEndpoint>,
+}
+
+struct Discovery {
+    _task: CatalogTask,
+    _worker: Worker,
+}
+
+// Attempt zero is immediate. Later attempts use the numbered backoff slots.
+#[derive(Clone, Copy)]
+struct Attempt {
+    retry: usize,
+    generation: u64,
+}
+
+enum Phase {
+    Pending(usize),
+    Waiting { attempt: Attempt, _timer: Timer },
+    Discovering(Attempt, Option<Discovery>),
+    Connected,
+    Failed,
+}
+
+struct Connection {
+    phase: Phase,
+    message: SharedString,
+}
+
+impl Connection {
+    fn ready() -> Self {
+        Self {
+            phase: Phase::Pending(0),
+            message: "".into(),
+        }
+    }
+
+    fn failure(retry: usize, message: SharedString, terminal: bool) -> Self {
+        let phase = if terminal || retry == RETRY_SECONDS.len() {
+            Phase::Failed
+        } else {
+            Phase::Pending(retry + 1)
+        };
+        Self { phase, message }
+    }
+
+    fn pause(&mut self) {
+        match self.phase {
+            Phase::Waiting { attempt, .. } => self.phase = Phase::Pending(attempt.retry),
+            Phase::Discovering(attempt, _) => {
+                *self = Self::failure(
+                    attempt.retry,
+                    "Connection attempt interrupted".into(),
+                    false,
+                );
+            }
+            _ => (),
+        }
+    }
+
+    fn row(&self, id: &str, foreground: bool) -> RemoteConnection {
+        use RemoteConnectionStatus::{Connected, Connecting, Error, Retrying};
+        let (status, message) = match &self.phase {
+            Phase::Pending(_) if !foreground => (Connecting, "Waiting for foreground".into()),
+            Phase::Pending(0) | Phase::Discovering(Attempt { retry: 0, .. }, _) => {
+                (Connecting, "Reading sessions…".into())
+            }
+            Phase::Pending(retry)
+            | Phase::Waiting {
+                attempt: Attempt { retry, .. },
+                ..
+            } => (
+                Retrying,
+                slint::format!(
+                    "{} · Retrying in {}s",
+                    self.message,
+                    RETRY_SECONDS[retry - 1]
+                ),
+            ),
+            Phase::Discovering(Attempt { retry, .. }, _) => (
+                Retrying,
+                slint::format!("Retry {retry} of {}…", RETRY_SECONDS.len()),
+            ),
+            Phase::Connected => (Connected, "".into()),
+            Phase::Failed => (Error, self.message.clone()),
+        };
+        RemoteConnection {
+            id: id.into(),
+            enabled: true,
+            status,
+            message,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Connections {
+    binding: Option<Binding>,
+    saved: Vec<SavedProfile>,
+    credential: Option<String>,
+    enabled: HashMap<SharedString, Connection>,
+    disabling: HashMap<SharedString, u64>,
+    foreground: bool,
+    generation: u64,
+}
+
+impl Connections {
+    fn saved(&self, id: &str) -> Option<&SavedProfile> {
+        self.saved.iter().find(|saved| saved.id() == id)
+    }
+
+    pub(super) fn picks(&self, host: &str) -> &[String] {
+        self.saved(host)
+            .zip(self.credential.as_deref())
+            .and_then(|(saved, credential)| saved.preferences(credential))
+            .map_or(&[], |preferences| preferences.sessions())
+    }
+}
+
+impl PaneBrowser {
+    pub(super) fn bind_connections(owner: &Rc<Self>) {
+        let weak = Rc::downgrade(owner);
+        owner.view.on_toggle_connection(move |id, enabled| {
+            if let Some(owner) = weak.upgrade() {
+                owner.set_enabled(&id, enabled);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_retry_connection(move |id| {
+            if let Some(owner) = weak.upgrade() {
+                owner.retry_connection(&id);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_identity_changed(move |fingerprint| {
+            if let Some(owner) = weak.upgrade() {
+                owner.set_identity((!fingerprint.is_empty()).then(|| fingerprint.to_string()));
+            }
+        });
+    }
+
+    /// Supply the private settings owner and a worker-side endpoint loader. Each
+    /// attempt passes the exact saved enrollment and expected SSH fingerprint.
+    /// A loader must not offer a credential or connect to a different enrollment.
+    pub fn configure(
+        self: &Rc<Self>,
+        saved: SavedHost,
+        load: impl Fn(SavedProfile, &str) -> Result<EndpointRequest> + Send + Sync + 'static,
+    ) {
+        self.connections.borrow_mut().binding = Some(Binding {
+            saved,
+            load: Arc::new(load),
+        });
+        self.start_pending();
+    }
+
+    /// Apply a committed settings snapshot from the storage worker. A changed
+    /// enrollment cannot inherit the old enrollment's visits or retries.
+    pub fn replace_saved(self: &Rc<Self>, profiles: &[SavedProfile]) {
+        let invalidated = {
+            let connections = self.connections.borrow();
+            connections
+                .saved
+                .iter()
+                .filter(|old| !profiles.iter().any(|saved| old.same_enrollment(saved)))
+                .map(|saved| SharedString::from(saved.id()))
+                .collect::<Vec<_>>()
+        };
+        for host in invalidated {
+            self.invalidate_remote(&host);
+        }
+        self.connections.borrow_mut().saved = profiles.to_vec();
+        self.reconcile_connections();
+    }
+
+    /// Revoke the exact visit and cancel its retry before editing or removing
+    /// its saved authority. Wait for a new committed snapshot before using it.
+    pub fn invalidate_remote(&self, host: &str) {
+        {
+            let mut connections = self.connections.borrow_mut();
+            connections.saved.retain(|saved| saved.id() != host);
+            connections.enabled.remove(host);
+            connections.disabling.remove(host);
+        }
+        if !self.retire_remote(host) {
+            self.publish_connections();
+        }
+    }
+
+    /// Record the current independently loaded device credential, or None while
+    /// no usable device credential is available. Never adopt another key's picks.
+    pub fn set_identity(self: &Rc<Self>, credential: Option<String>) {
+        {
+            let mut connections = self.connections.borrow_mut();
+            if connections.credential == credential {
+                return;
+            }
+            connections.credential = credential;
+            connections.enabled.clear();
+            connections.disabling.clear();
+        }
+        let hosts: Vec<_> = self
+            .remotes
+            .borrow()
+            .connected
+            .iter()
+            .map(|catalog| catalog.row.id.clone())
+            .collect();
+        for host in hosts {
+            self.retire_remote(&host);
+        }
+        self.reconcile_connections();
+    }
+
+    fn reconcile_connections(self: &Rc<Self>) {
+        let removed = {
+            let mut connections = self.connections.borrow_mut();
+            let Connections {
+                saved,
+                credential,
+                enabled,
+                disabling,
+                ..
+            } = &mut *connections;
+            let mut removed = Vec::new();
+            enabled.retain(|host, _| {
+                let keep = !disabling.contains_key(host)
+                    && credential.as_deref().is_some_and(|credential| {
+                        saved.iter().any(|saved| {
+                            saved.id() == host.as_str()
+                                && saved.preferences(credential).is_some_and(|p| p.enabled())
+                        })
+                    });
+                if !keep {
+                    removed.push(host.clone());
+                }
+                keep
+            });
+            if let Some(credential) = credential.as_deref() {
+                for saved in saved {
+                    if saved.preferences(credential).is_some_and(|p| p.enabled())
+                        && !disabling.contains_key(saved.id())
+                        && !enabled.contains_key(saved.id())
+                    {
+                        enabled.insert(saved.id().into(), Connection::ready());
+                    }
+                }
+            }
+            removed
+        };
+        for host in removed {
+            self.retire_remote(&host);
+        }
+        {
+            let connections = self.connections.borrow();
+            for catalog in &mut self.remotes.borrow_mut().connected {
+                catalog.apply_picks(connections.picks(&catalog.row.id));
+            }
+        }
+        self.start_pending();
+    }
+
+    fn set_enabled(self: &Rc<Self>, host: &str, enabled: bool) {
+        if self.page.get() != Page::Manage || !self.discovery_available() {
+            return;
+        }
+        let Some((store, credential)) = self.settings(host) else {
+            return;
+        };
+        self.view.set_profile_error("".into());
+        let disable = (!enabled).then(|| self.fence_disabled(host));
+        let weak = Rc::downgrade(self);
+        let id = SharedString::from(host);
+        let started = store.set_enabled(&self.view, host, &credential, enabled, move |result| {
+            let Some(owner) = weak.upgrade() else {
+                return;
+            };
+            if let Some(generation) = disable {
+                owner.complete_disable(&id, generation, result);
+            } else if let Err(error) = result {
+                owner.report_settings_error(error);
+            }
+        });
+        if let Err(error) = started {
+            if let Some(generation) = disable {
+                self.complete_disable(host, generation, Err(error));
+            } else {
+                self.report_settings_error(error);
+            }
+        }
+    }
+
+    fn fence_disabled(&self, host: &str) -> u64 {
+        let generation = {
+            let mut connections = self.connections.borrow_mut();
+            connections.generation += 1;
+            let generation = connections.generation;
+            connections.disabling.insert(host.into(), generation);
+            connections.enabled.remove(host);
+            generation
+        };
+        if !self.retire_remote(host) {
+            self.publish_connections();
+        }
+        generation
+    }
+
+    fn complete_disable(self: &Rc<Self>, host: &str, generation: u64, result: Result<()>) {
+        {
+            let mut connections = self.connections.borrow_mut();
+            if connections.disabling.get(host) != Some(&generation) {
+                return;
+            }
+            connections.disabling.remove(host);
+            if let Err(error) = result {
+                connections.enabled.insert(
+                    host.into(),
+                    Connection::failure(
+                        0,
+                        slint::format!("Could not turn this remote off: {error:#}"),
+                        true,
+                    ),
+                );
+            }
+        }
+        self.reconcile_connections();
+    }
+
+    pub(super) fn toggle_session(self: &Rc<Self>, host: &str, id: &str, shown: bool) {
+        if self.page.get() != Page::Manage || !self.discovery_available() {
+            return;
+        }
+        let valid = self.remotes.borrow().get(host).is_some_and(|catalog| {
+            catalog.session_index(id).is_some() && catalog.attached_session(id).is_some() != shown
+        });
+        if !valid {
+            return;
+        }
+        if let Some((store, credential)) = self.settings(host) {
+            self.view.set_profile_error("".into());
+            let weak = Rc::downgrade(self);
+            let started =
+                store.set_session(&self.view, host, &credential, id, shown, move |result| {
+                    if let Err(error) = result
+                        && let Some(owner) = weak.upgrade()
+                    {
+                        owner.report_settings_error(error);
+                    }
+                });
+            if let Err(error) = started {
+                self.report_settings_error(error);
+            }
+        }
+    }
+
+    fn report_settings_error(&self, error: anyhow::Error) {
+        self.view
+            .set_profile_error(slint::format!("Host settings: {error:#}"));
+    }
+
+    fn settings(&self, host: &str) -> Option<(SavedHost, String)> {
+        let c = self.connections.borrow();
+        c.saved(host)?;
+        (!c.disabling.contains_key(host)).then_some(())?;
+        Some((c.binding.as_ref()?.saved.clone(), c.credential.clone()?))
+    }
+
+    fn retry_connection(self: &Rc<Self>, host: &str) {
+        if self.page.get() != Page::Manage || !self.discovery_available() {
+            return;
+        }
+        {
+            let mut c = self.connections.borrow_mut();
+            let Some(connection) = c.enabled.get_mut(host) else {
+                return;
+            };
+            if !matches!(connection.phase, Phase::Failed) {
+                return;
+            }
+            *connection = Connection::ready();
+        }
+        self.start_pending();
+    }
+
+    pub(super) fn publish_connections(&self) {
+        let c = self.connections.borrow();
+        self.view
+            .set_host_connections(rows(c.saved.iter().map(|saved| {
+                c.enabled.get(saved.id()).map_or_else(
+                    || RemoteConnection {
+                        id: saved.id().into(),
+                        ..Default::default()
+                    },
+                    |connection| connection.row(saved.id(), c.foreground),
+                )
+            })));
+        self.view.set_active(
+            c.enabled
+                .values()
+                .any(|connection| !matches!(connection.phase, Phase::Failed)),
+        );
+    }
+
+    fn discovery_available(&self) -> bool {
+        self.connections.borrow().foreground && self.view.get_can_connect()
+    }
+
+    pub(super) fn pause_discovery(&self) {
+        let mut connections = self.connections.borrow_mut();
+        connections.foreground = false;
+        for connection in connections.enabled.values_mut() {
+            connection.pause();
+        }
+        drop(connections);
+        self.publish_connections();
+    }
+
+    pub(super) fn resume_discovery(self: &Rc<Self>) {
+        self.connections.borrow_mut().foreground = self.view.get_can_connect();
+        self.start_pending();
+    }
+
+    pub(super) fn reset_discovered(&self) {
+        for connection in self.connections.borrow_mut().enabled.values_mut() {
+            if matches!(connection.phase, Phase::Connected) {
+                *connection = Connection::ready();
+            }
+        }
+    }
+
+    pub(super) fn host_failed(self: &Rc<Self>, host: &str, message: SharedString, terminal: bool) {
+        {
+            let mut connections = self.connections.borrow_mut();
+            if let Some(connection) = connections.enabled.get_mut(host) {
+                *connection = Connection::failure(0, message, terminal);
+            }
+        }
+        self.retire_remote(host);
+        self.start_pending();
+    }
+
+    fn start_pending(self: &Rc<Self>) {
+        if self.discovery_available() {
+            let pending = {
+                let connections = self.connections.borrow();
+                connections.binding.as_ref().map(|_| {
+                    connections
+                        .enabled
+                        .iter()
+                        .filter_map(|(id, connection)| match connection.phase {
+                            Phase::Pending(retry) => Some((id.clone(), retry)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            if let Some(pending) = pending {
+                for (host, retry) in pending {
+                    self.schedule(host, retry);
+                }
+            }
+        }
+        self.publish_connections();
+    }
+
+    fn schedule(self: &Rc<Self>, host: SharedString, retry: usize) {
+        let attempt = {
+            let mut c = self.connections.borrow_mut();
+            if !c.enabled.get(&host).is_some_and(|connection| {
+                matches!(connection.phase, Phase::Pending(current) if current == retry)
+            }) {
+                return;
+            }
+            c.generation += 1;
+            Attempt {
+                retry,
+                generation: c.generation,
+            }
+        };
+        if retry == 0 {
+            self.start_discovery(host, attempt);
+        } else {
+            let timer = Timer::default();
+            let weak = Rc::downgrade(self);
+            let id = host.clone();
+            timer.start(
+                TimerMode::SingleShot,
+                Duration::from_secs(RETRY_SECONDS[retry - 1]),
+                move || {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.delay_elapsed(id.clone(), attempt);
+                    }
+                },
+            );
+            if let Some(connection) = self.connections.borrow_mut().enabled.get_mut(&host) {
+                connection.phase = Phase::Waiting {
+                    attempt,
+                    _timer: timer,
+                };
+            }
+        }
+    }
+
+    fn delay_elapsed(self: &Rc<Self>, host: SharedString, attempt: Attempt) {
+        if self.discovery_available()
+            && self
+                .connections
+                .borrow()
+                .enabled
+                .get(&host)
+                .is_some_and(|connection| {
+                    matches!(connection.phase, Phase::Waiting { attempt: current, .. }
+                    if current.generation == attempt.generation)
+                })
+        {
+            self.start_discovery(host, attempt);
+            self.publish_connections();
+        }
+    }
+
+    fn start_discovery(self: &Rc<Self>, host: SharedString, attempt: Attempt) {
+        let (load, saved, credential) = {
+            let mut c = self.connections.borrow_mut();
+            let Some((binding, saved)) = c.binding.as_ref().zip(c.saved(&host)) else {
+                return;
+            };
+            let Some(credential) = c.credential.clone() else {
+                return;
+            };
+            let endpoint = (binding.load.clone(), saved.clone(), credential);
+            let Some(connection) = c.enabled.get_mut(&host) else {
+                return;
+            };
+            connection.phase = Phase::Discovering(attempt, None);
+            endpoint
+        };
+        let weak = Rc::downgrade(self);
+        let id = host.clone();
+        let started = Worker::new().and_then(|worker| {
+            // Catalog work owns its cancellation and worker independently of the
+            // selected pane/chat. Neither may replace the other's pending job.
+            let task = worker.lookup(
+                move || async move {
+                    let endpoint = tokio::task::spawn_blocking(move || load(saved, &credential))
+                        .await
+                        .context(AuthorityChanged("Loading the saved SSH endpoint failed"))?
+                        .context(AuthorityChanged(
+                            "Saved SSH endpoint or credential unavailable",
+                        ))?;
+                    let endpoint = Arc::new(endpoint);
+                    let sessions = read_sessions(&endpoint).await?;
+                    Ok((endpoint, sessions))
+                },
+                move |result| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.complete_discovery(&id, attempt, result);
+                    }
+                },
+            )?;
+            Ok(Discovery {
+                _task: task,
+                _worker: worker,
+            })
+        });
+        match started {
+            Ok(work) => {
+                let mut c = self.connections.borrow_mut();
+                if let Some(Connection {
+                    phase: Phase::Discovering(_, task),
+                    ..
+                }) = c.enabled.get_mut(&host)
+                {
+                    *task = Some(work);
+                }
+            }
+            Err(error) => self.complete_discovery(&host, attempt, Err(error)),
+        }
+    }
+
+    fn complete_discovery(self: &Rc<Self>, host: &str, attempt: Attempt, result: DiscoveryResult) {
+        if !self.discovery_available() {
+            return;
+        }
+        let connected = {
+            let mut connections = self.connections.borrow_mut();
+            let Some(connection) = connections.enabled.get_mut(host) else {
+                return;
+            };
+            if !matches!(connection.phase, Phase::Discovering(current, _) if current.generation == attempt.generation)
+            {
+                return;
+            }
+            match result {
+                Ok((endpoint, sessions)) => {
+                    connection.phase = Phase::Connected;
+                    connection.message = "".into();
+                    self.remotes.borrow_mut().connected.push(Catalog::new(
+                        host.into(),
+                        endpoint,
+                        sessions,
+                        connections.picks(host),
+                    ));
+                    true
+                }
+                Err(error) => {
+                    let terminal = error.is::<AuthorityChanged>();
+                    *connection =
+                        Connection::failure(attempt.retry, slint::format!("{error:#}"), terminal);
+                    false
+                }
+            }
+        };
+        if connected {
+            self.publish_remotes();
+        } else {
+            self.start_pending();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests.rs"]
+mod tests;

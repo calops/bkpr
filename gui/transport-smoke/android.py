@@ -378,7 +378,8 @@ class AndroidLab:
                 *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
                 row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None,
                 text_above: int | None = None, ime_composer: bool = False) -> dict:
-        expected = normalized_text(message) if message is not None else None
+        # Wrapped text can split a word across rows without inserting a hyphen.
+        expected = normalized_text(message).replace(" ", "") if message is not None else None
         required_text = tuple(map(normalized_text, present))
         excluded_text = tuple(map(normalized_text, absent))
         last_png = None
@@ -398,7 +399,7 @@ class AndroidLab:
                             and (text_left is None or control["text_bounds"][0] == text_left)
                             and (text_above is None or control["text_bounds"][1] < text_above))):
                     text = self.screen_text(screen) if message or absent or present else ""
-                    if ((expected is None or expected in text)
+                    if ((expected is None or expected in text.replace(" ", ""))
                             and all(required in text for required in required_text)
                             and all(excluded not in text for excluded in excluded_text)):
                         evidence = {}

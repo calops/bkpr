@@ -1,3 +1,5 @@
+#[cfg(feature = "foreground")]
+use slint::ModelExt;
 use slint::{ComponentHandle as _, Model, ModelRc, SharedString, VecModel};
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(target_arch = "wasm32")]
@@ -8,7 +10,15 @@ mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
 
-/// Bind the foreground catalog's saved/connected row lookup and empty-state projection.
+#[cfg(feature = "foreground")]
+fn tracked_remote_connections(
+    connections: &ModelRc<RemoteConnection>,
+) -> impl Iterator<Item = RemoteConnection> + '_ {
+    connections.model_tracker().track_row_count_changes();
+    (0..connections.row_count()).filter_map(|row| connections.row_data_tracked(row))
+}
+
+/// Bind the foreground catalog's remote lookups, connection notice and empty-state projection.
 #[cfg(feature = "foreground")]
 pub fn bind_foreground_catalog(view: &ForegroundPane) {
     view.on_connected_index(|hosts, id| {
@@ -16,6 +26,32 @@ pub fn bind_foreground_catalog(view: &ForegroundPane) {
             .iter()
             .position(|host| host.id == id)
             .map_or(-1, |index| index as i32)
+    });
+    view.on_remote_connection(|connections, id| {
+        tracked_remote_connections(&connections)
+            .find(|remote| remote.id == id)
+            .unwrap_or_default()
+    });
+    view.on_remote_notice(|connections| {
+        let mut waiting = false;
+        let mut retrying = false;
+        for remote in tracked_remote_connections(&connections).filter(|remote| remote.enabled) {
+            match remote.status {
+                RemoteConnectionStatus::Error => {
+                    return "A remote couldn’t connect. Open Manage sessions to retry.".into();
+                }
+                RemoteConnectionStatus::Retrying => retrying = true,
+                RemoteConnectionStatus::Connecting | RemoteConnectionStatus::Off => waiting = true,
+                RemoteConnectionStatus::Connected => {}
+            }
+        }
+        if retrying {
+            "Reconnecting to a saved remote…".into()
+        } else if waiting {
+            "Waiting for a saved remote to connect…".into()
+        } else {
+            SharedString::default()
+        }
     });
     view.on_has_shown_sessions(|hosts| {
         hosts.model_tracker().track_row_count_changes();
@@ -732,8 +768,16 @@ fn save_remote(
 }
 
 fn clear_remote_attachment(app: &AppWindow, remote: &PreviewRemote) {
+    let flags = app.get_attachment_flags();
+    let attached = app.get_attached();
     for session in remote.sessions.iter() {
-        let _ = update_attachment(app, session as usize, false);
+        if flags.row_data(session as usize) != Some(true) {
+            continue;
+        }
+        if remote.connected {
+            set_attachment_visibility(&attached, session, false);
+        }
+        flags.set_row_data(session as usize, false);
     }
 }
 
@@ -745,8 +789,12 @@ fn set_remote_connection(app: &AppWindow, id: &str, desired: bool) -> bool {
     if remote.connected == desired {
         return false;
     }
-    if !desired {
-        clear_remote_attachment(app, &remote);
+    let flags = app.get_attachment_flags();
+    let attached = app.get_attached();
+    for session in remote.sessions.iter() {
+        if flags.row_data(session as usize) == Some(true) {
+            set_attachment_visibility(&attached, session, desired);
+        }
     }
     remote.connected = desired;
     hosts.set_row_data(index, remote);
@@ -774,19 +822,19 @@ fn set_session_attachment(app: &AppWindow, session: i32, desired: bool) -> Optio
     {
         return None;
     }
-    update_attachment(app, index, desired)
-}
-
-fn update_attachment(app: &AppWindow, index: usize, desired: bool) -> Option<bool> {
     let flags = app.get_attachment_flags();
     let current = flags.row_data(index)?;
     if current == desired {
         return Some(false);
     }
 
-    let session = index as i32;
-    let attached = app.get_attached();
-    if desired {
+    set_attachment_visibility(&app.get_attached(), session, desired);
+    flags.set_row_data(index, desired);
+    Some(true)
+}
+
+fn set_attachment_visibility(attached: &ModelRc<i32>, session: i32, visible: bool) {
+    if visible {
         attached
             .insert_row(attached.row_count(), session)
             .expect("attached session model supports insertion");
@@ -799,8 +847,6 @@ fn update_attachment(app: &AppWindow, index: usize, desired: bool) -> Option<boo
             .remove_row(row)
             .expect("attached session model supports removal");
     }
-    flags.set_row_data(index, desired);
-    Some(true)
 }
 
 fn install_local_actions(app: &AppWindow, _comparison: bool) {
@@ -1100,4 +1146,68 @@ pub fn offline_preview() -> Result<AppWindow, slint::PlatformError> {
 pub fn start() -> Result<(), JsError> {
     offline_window(is_comparison(), replay_reference())?.run()?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use slint::platform::{
+        Platform, WindowAdapter, set_platform,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    };
+    use std::rc::Rc;
+
+    struct Headless;
+
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn offline_remote_hides_selected_sessions_until_reconnected() {
+        set_platform(Box::new(Headless)).unwrap();
+        let app = AppWindow::new().unwrap();
+        install_fixtures(&app);
+        install_local_actions(&app, false);
+
+        let remote = app
+            .get_hosts()
+            .iter()
+            .find(|remote| remote.host.address == "devbox")
+            .unwrap();
+        let session = remote
+            .sessions
+            .iter()
+            .find(|&index| app.get_attachment_flags().row_data(index as usize) == Some(false))
+            .unwrap();
+        assert!(app.invoke_set_attachment(session, true));
+
+        let shown = || app.get_attached().iter().collect::<Vec<_>>();
+        let before = shown();
+        assert!(before.contains(&session));
+        app.invoke_set_remote_connection(remote.id.clone(), false);
+        assert_eq!(
+            shown(),
+            before
+                .iter()
+                .copied()
+                .filter(|index| !remote.sessions.iter().any(|session| session == *index))
+                .collect::<Vec<_>>(),
+        );
+        assert!(!app.invoke_set_attachment(session, false));
+        assert!(
+            app.get_attachment_flags()
+                .row_data(session as usize)
+                .unwrap()
+        );
+
+        app.invoke_set_remote_connection(remote.id, true);
+        let mut restored = shown();
+        let mut expected = before;
+        restored.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(restored, expected);
+    }
 }

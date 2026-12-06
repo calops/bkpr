@@ -16,4 +16,6 @@ The channel reader runs one foreground watch; scroll-triggered history and chann
 
 `SavedHost` binds the same host editor on Linux and Android. A saved remote stores its destination and independently verified host public key together, never client credentials. Only the displayed snapshot can be replaced, deleted, or used to connect. Disk operations run off-thread. Save, edit, load, and delete do not contact any host or change the device key.
 
+`SavedHost` runs one bounded FIFO settings worker. The event-thread binding publishes the initial load and subsequent durable preference snapshots before mutation receipts. Queue admission alone is not a successful write; failed writes are reported to the requesting UI callback. The storage worker never loads credentials or connects to a remote. Connection workers use the sendable enrollment validator, ignoring preference-only changes; the platform supplies and checks the current SSH credential separately.
+
 Use the root `.#mobile` dev shell. Run the package tests with `--manifest-path gui/Cargo.toml -p bkpr-foreground-runtime` and the real SSH fixture described in `../foreground/AGENTS.md`; Linux does not verify Android lifecycle callbacks.

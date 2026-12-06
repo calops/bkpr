@@ -8,6 +8,7 @@ use std::rc::Rc;
 // Refuse a new draft rather than evicting an existing unsent one.
 const MAX_DRAFTS: usize = 32;
 const DRAFT_CAPACITY: &str = "Too many drafts. Clear one before starting another.";
+const POST_UNKNOWN: &str = "Delivery unconfirmed. Not retried. Check history before reposting.";
 
 #[derive(Default)]
 pub(in crate::browser) struct Composer {
@@ -74,9 +75,7 @@ impl Draft {
             Phase::Sending => "Sending…".into(),
             Phase::Accepted => "Message sent".into(),
             Phase::Rejected(error) => slint::format!("Not sent: {error}"),
-            Phase::Unknown => {
-                "Delivery unconfirmed. Not retried. Check history before reposting.".into()
-            }
+            Phase::Unknown => POST_UNKNOWN.into(),
         }
     }
 }
@@ -337,7 +336,7 @@ impl PaneBrowser {
         }
     }
 
-    fn complete_post(&self, outcome: PostOutcome) {
+    fn complete_post(self: &Rc<Self>, outcome: PostOutcome) {
         let phase = match outcome {
             // The live watch alone admits new posts to the timeline.
             PostOutcome::Accepted(_) => Phase::Accepted,
@@ -348,6 +347,9 @@ impl PaneBrowser {
                 return;
             }
             PostOutcome::AuthorityChanged(error) => {
+                if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+                    catalog.composer.finish(Phase::Rejected(error.clone()));
+                }
                 self.selected_authority_failed(
                     slint::format!("Connection authority changed: {error}"),
                     "",
@@ -408,6 +410,20 @@ impl PaneBrowser {
             self.restore_composer_text(catalog);
             self.view
                 .set_chat_post_status(slint::format!("Not sent: {error}"));
+        }
+    }
+
+    pub(in crate::browser) fn post_retirement_notice(&self) -> &'static str {
+        if self.remotes.borrow().selected().is_some_and(|catalog| {
+            catalog
+                .composer
+                .drafts
+                .iter()
+                .any(|draft| matches!(draft.phase, Phase::Sending | Phase::Unknown))
+        }) {
+            POST_UNKNOWN
+        } else {
+            ""
         }
     }
 

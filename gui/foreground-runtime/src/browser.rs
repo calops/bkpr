@@ -1,6 +1,7 @@
 //! Foreground-only navigation of authenticated SSH endpoints.
 
 mod chat;
+mod reconnect;
 use super::{
     AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneInput, PaneRequest,
     SessionEntry,
@@ -11,6 +12,7 @@ use bkpr_mobile_preview::{
     RemoteHost, SessionFixture, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
+use reconnect::Connections;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -32,10 +34,7 @@ enum Page {
 }
 
 enum Refresh {
-    Sessions {
-        hosts: VecDeque<SharedString>,
-        cached: bool,
-    },
+    Sessions(VecDeque<SharedString>),
     Workspaces,
 }
 
@@ -118,12 +117,18 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn new(id: SharedString, endpoint: Arc<EndpointRequest>, sessions: Vec<SessionEntry>) -> Self {
+    fn new(
+        id: SharedString,
+        endpoint: Arc<EndpointRequest>,
+        sessions: Vec<SessionEntry>,
+        picks: &[String],
+    ) -> Self {
+        let (attachment_flags, shown) = session_picks(&sessions, picks);
         let row = ConnectedRemote {
             id,
             sessions: session_cards(&endpoint, &sessions),
-            attachment_flags: rows(std::iter::repeat_n(false, sessions.len())),
-            shown: rows(std::iter::empty()),
+            attachment_flags,
+            shown,
             summaries: rows(std::iter::repeat_n(
                 CatalogOverview::default(),
                 sessions.len(),
@@ -153,10 +158,15 @@ impl Catalog {
         (self.row.attachment_flags.row_data(index) == Some(true)).then(|| &self.sessions[index])
     }
 
-    fn set_attached(&mut self, id: &str, shown: bool) {
-        let Some(index) = self.session_index(id) else {
-            return;
-        };
+    fn apply_picks(&mut self, picks: &[String]) {
+        for index in 0..self.sessions.len() {
+            let session = &self.sessions[index];
+            let shown = session.running && picks.contains(&session.session_id);
+            self.set_attached(index, shown);
+        }
+    }
+
+    fn set_attached(&mut self, index: usize, shown: bool) {
         if self.row.attachment_flags.row_data(index) == Some(shown) {
             return;
         }
@@ -173,6 +183,7 @@ impl Catalog {
             attached
                 .remove_row(row)
                 .expect("catalog session model supports removal");
+            let id = &self.sessions[index].session_id;
             if let Some(visit) = self.visit_index(id) {
                 self.visits.remove(visit);
                 self.row
@@ -182,7 +193,7 @@ impl Catalog {
             if self
                 .panes
                 .as_ref()
-                .is_some_and(|p| p.session.session_id == id)
+                .is_some_and(|p| p.session.session_id == *id)
             {
                 self.select_panes(None);
             }
@@ -190,7 +201,7 @@ impl Catalog {
         self.row.attachment_flags.set_row_data(index, shown);
     }
 
-    fn apply_sessions(&mut self, sessions: Vec<SessionEntry>) -> bool {
+    fn apply_sessions(&mut self, sessions: Vec<SessionEntry>, picks: &[String]) -> bool {
         if self.sessions == sessions {
             return false;
         }
@@ -204,16 +215,7 @@ impl Catalog {
                 .get(session)
                 .is_some_and(|&index| sessions[index].daemon_id.as_deref() == Some(daemon))
         });
-        let mut attached = vec![false; sessions.len()];
-        let shown = rows(self.row.shown.iter().filter_map(|index| {
-            let old = &self.sessions[index as usize];
-            let &index = indices.get(old.session_id.as_str())?;
-            if sessions[index] != *old {
-                return None;
-            }
-            attached[index] = true;
-            Some(index as i32)
-        }));
+        let (attachment_flags, shown) = session_picks(&sessions, picks);
         let still_known = |panes: &PaneCatalog| {
             indices
                 .get(panes.session.session_id.as_str())
@@ -229,7 +231,7 @@ impl Catalog {
             summaries[index] = visit.overview.clone();
         }
         self.row.sessions = session_cards(&self.endpoint, &sessions);
-        self.row.attachment_flags = ModelRc::new(VecModel::from(attached));
+        self.row.attachment_flags = attachment_flags;
         self.row.summaries = ModelRc::new(VecModel::from(summaries));
         self.row.shown = shown;
         self.sessions = sessions;
@@ -317,6 +319,18 @@ fn rows<T: Clone + 'static>(values: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(values.collect::<Vec<_>>()))
 }
 
+fn session_picks(sessions: &[SessionEntry], picks: &[String]) -> (ModelRc<bool>, ModelRc<i32>) {
+    let mut shown = Vec::new();
+    let flags = rows(sessions.iter().enumerate().map(|(index, session)| {
+        let attached = session.running && picks.contains(&session.session_id);
+        if attached {
+            shown.push(index as i32);
+        }
+        attached
+    }));
+    (flags, ModelRc::new(VecModel::from(shown)))
+}
+
 fn session_cards(endpoint: &EndpointRequest, sessions: &[SessionEntry]) -> CatalogSessions {
     let address = endpoint.config.address;
     let host = RemoteHost {
@@ -377,12 +391,12 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
 
 /// Live session and pane chooser for one foreground Slint window. Selections carry
 /// opaque backend IDs; labels and row positions never identify an attachment.
-/// The host must revoke all visits on background or surface loss.
+/// The host must suspend all visits on background or surface loss.
 pub struct PaneBrowser {
     view: ForegroundPane,
     runtime: RefCell<ForegroundRuntime>,
     remotes: RefCell<Remotes>,
-    connecting: RefCell<Option<SharedString>>,
+    connections: RefCell<Connections>,
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
@@ -397,7 +411,7 @@ impl PaneBrowser {
             view: view.clone_strong(),
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
             remotes: RefCell::new(Remotes::default()),
-            connecting: RefCell::new(None),
+            connections: RefCell::new(Connections::default()),
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
@@ -473,68 +487,9 @@ impl PaneBrowser {
                 owner.back();
             }
         });
+        Self::bind_connections(&owner);
         Self::bind_chat(&owner);
         Ok(owner)
-    }
-
-    /// Begin an explicit visit to one saved remote. Load and freeze its endpoint,
-    /// pin and user identity off-thread without starting or resuming any session.
-    /// An already connected remote or an outstanding Connect is left unchanged.
-    pub fn connect(
-        self: &Rc<Self>,
-        host_id: String,
-        load: impl FnOnce() -> Result<EndpointRequest> + Send + 'static,
-    ) {
-        if self.page.get() != Page::Manage
-            || !self.view.get_can_connect()
-            || self.connecting.borrow().is_some()
-            || self.remotes.borrow().index(&host_id).is_some()
-        {
-            return;
-        }
-        self.refreshing.take();
-        self.view.set_catalog_status("".into());
-        self.view.set_message("".into());
-        let host_id = SharedString::from(host_id);
-        self.connecting.replace(Some(host_id.clone()));
-        self.publish_activity();
-        let weak = Rc::downgrade(self);
-        let pending = host_id.clone();
-        let started = self.runtime.borrow_mut().sessions(load, move |result| {
-            if let Some(owner) = weak.upgrade() {
-                owner.complete_connect(pending, result);
-            }
-        });
-        if let Err(error) = started {
-            self.complete_connect(host_id, Err(error));
-        }
-    }
-
-    fn complete_connect(
-        &self,
-        host: SharedString,
-        result: Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>,
-    ) {
-        if self.page.get() != Page::Manage
-            || self.connecting.borrow().as_deref() != Some(host.as_str())
-        {
-            return;
-        }
-        self.connecting.take();
-        match result {
-            Ok((endpoint, sessions)) => {
-                self.remotes
-                    .borrow_mut()
-                    .connected
-                    .push(Catalog::new(host, endpoint, sessions));
-                self.publish_remotes();
-            }
-            Err(error) => {
-                self.view
-                    .set_message(slint::format!("Could not connect: {error:#}"));
-                self.publish_activity();
-            }
-        }
     }
 
     /// Report foreground window focus from the native host. Losing focus fences
@@ -564,6 +519,7 @@ impl PaneBrowser {
     /// Cancel I/O when the current surface temporarily loses focus. Only a
     /// previously selected chat is eligible for automatic foreground resync.
     pub fn pause_focus(&self) {
+        self.pause_discovery();
         if self.pause_pane_focus() {
             return;
         }
@@ -574,16 +530,14 @@ impl PaneBrowser {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
             Page::LoadingChannels => self.pause_channel_catalog(),
             Page::FindingPanes => self.back(),
-            Page::Manage if self.connecting.take().is_some() => {
-                self.publish_activity();
-            }
             _ => (),
         }
     }
 
-    /// Resync the same visible chat after transient focus loss on the same
-    /// foreground surface. No terminal view or other lookup is resumed.
+    /// Activate catalog discovery in the foreground and resync a retained
+    /// chat after transient focus loss. Never resume a pane automatically.
     pub fn resume_focus(self: &Rc<Self>) {
+        self.resume_discovery();
         if self.resume_chat.replace(false)
             && self.view.get_can_connect()
             && self.page.get() == Page::History
@@ -592,53 +546,37 @@ impl PaneBrowser {
         }
     }
 
-    /// End every foreground visit on actual background or surface loss.
-    /// An already disconnected window keeps its current navigation route.
+    /// End every visit on actual background or surface loss, keeping durable
+    /// enabled intent and exact session picks for a subsequent foreground visit.
     pub fn suspend(&self) {
-        if self.connecting.borrow().is_some() || !self.remotes.borrow().connected.is_empty() {
-            self.disconnect();
-        } else {
-            self.view.set_profile_open(false);
+        self.pause_discovery();
+        self.view.set_profile_open(false);
+        if self.remotes.borrow().connected.is_empty() {
+            return;
         }
-    }
-
-    /// Revoke all visits and cancel any lookup or watch. No cached target can be
-    /// used until the user explicitly connects again.
-    pub fn disconnect(&self) {
-        let notice = self.pane_retirement_notice();
+        let notice = self.retirement_notice();
         self.runtime.borrow_mut().pause();
         self.clear_reader();
         self.refreshing.take();
-        self.connecting.take();
-        self.view.set_profile_open(false);
         self.remotes.take();
-        self.publish_remotes();
         self.clear_session_projection();
         self.view.set_catalog_status("".into());
-        self.show(Page::Manage);
-        self.pane_message("Disconnected".into(), notice);
-    }
-
-    /// End only this saved remote's visit or pending connect.
-    pub fn disconnect_remote(&self, host: &str) {
-        let notice = if self.is_selected_remote(host) {
-            self.pane_retirement_notice()
-        } else {
-            ""
-        };
-        if self.retire_remote(host) && self.page.get() == Page::Manage {
-            self.pane_message("Disconnected".into(), notice);
+        self.show(Page::Home);
+        if !notice.is_empty() {
+            self.pane_message("Remote visit paused.".into(), notice);
         }
+        self.reset_discovered();
+        self.publish_remotes();
     }
 
-    /// Invalidate the exact visit before changing or deleting its saved authority.
-    pub fn invalidate_remote(&self, host: &str) {
-        self.retire_remote(host);
+    /// End all foreground activity without changing saved connection intent.
+    pub fn disconnect(&self) {
+        self.suspend();
     }
 
-    /// Cancel and join the shared SSH worker after the event loop exits.
-    /// A running UI should call [`Self::disconnect`] instead.
+    /// Cancel and join the shared watch worker after the event loop exits.
     pub fn shutdown(self) -> Result<()> {
+        self.pause_discovery();
         self.runtime.into_inner().shutdown()
     }
 
@@ -651,30 +589,22 @@ impl PaneBrowser {
                 .map(|catalog| catalog.row.clone()),
         );
         self.view.set_connected_hosts(model);
-        self.publish_activity();
-    }
-
-    fn publish_activity(&self) {
-        let connecting = self.connecting.borrow().clone();
-        let active = connecting.is_some() || !self.remotes.borrow().connected.is_empty();
-        self.view
-            .set_connecting_host(connecting.unwrap_or_default());
-        self.view.set_active(active);
+        self.publish_connections();
     }
 
     fn retire_remote(&self, host: &str) -> bool {
         let selected = self.is_selected_remote(host);
-        let connecting = self.connecting.borrow().as_deref() == Some(host);
+        let notice = if selected {
+            self.retirement_notice()
+        } else {
+            Default::default()
+        };
         let refreshing = matches!(
             self.refreshing.borrow().as_ref(),
-            Some(Refresh::Sessions { hosts, .. })
-                if hosts.front().is_some_and(|id| id == host)
+            Some(Refresh::Sessions(hosts)) if hosts.front().is_some_and(|id| id == host)
         );
-        if selected || connecting || refreshing {
+        if selected || refreshing {
             self.runtime.borrow_mut().pause();
-        }
-        if connecting {
-            self.connecting.take();
         }
         if selected {
             self.clear_reader();
@@ -682,22 +612,32 @@ impl PaneBrowser {
             self.clear_session_projection();
             self.view.set_catalog_status("".into());
             self.show(Page::Manage);
+            if !notice.is_empty() {
+                self.pane_message("Remote visit ended.".into(), notice);
+            }
         } else if refreshing {
             self.cancel_refresh();
         }
         let removed = self.remotes.borrow_mut().remove(host);
         if removed {
             self.publish_remotes();
-        } else if connecting {
-            self.publish_activity();
         }
-        removed || connecting
+        removed
     }
 
-    fn selected_authority_failed(&self, message: SharedString, notice: &str) {
+    fn selected_authority_failed(self: &Rc<Self>, message: SharedString, notice: &str) {
+        self.selected_host_failed(message, notice, true);
+    }
+
+    fn selected_host_failed(self: &Rc<Self>, message: SharedString, notice: &str, terminal: bool) {
         let selected = self.remotes.borrow().selected.clone();
         if let Some(host) = selected {
-            self.retire_remote(&host);
+            let notice = if notice.is_empty() {
+                self.retirement_notice()
+            } else {
+                notice
+            };
+            self.host_failed(&host, message.clone(), terminal);
             self.pane_message(message, notice);
         }
     }
@@ -738,10 +678,7 @@ impl PaneBrowser {
             .map(|catalog| catalog.row.id.clone())
             .collect();
         if !hosts.is_empty() {
-            self.refreshing.replace(Some(Refresh::Sessions {
-                hosts,
-                cached: false,
-            }));
+            self.refreshing.replace(Some(Refresh::Sessions(hosts)));
             self.view.set_catalog_status("Refreshing sessions…".into());
             self.refresh_next_host();
         }
@@ -750,7 +687,7 @@ impl PaneBrowser {
     fn refresh_next_host(self: &Rc<Self>) {
         let next = {
             let mut refreshing = self.refreshing.borrow_mut();
-            let Some(Refresh::Sessions { hosts, cached }) = refreshing.as_mut() else {
+            let Some(Refresh::Sessions(hosts)) = refreshing.as_mut() else {
                 return;
             };
             let remotes = self.remotes.borrow();
@@ -758,11 +695,7 @@ impl PaneBrowser {
                 hosts.pop_front();
             }
             let Some(id) = hosts.front() else {
-                self.view.set_catalog_status(if *cached {
-                    "Couldn't refresh sessions · Showing cached results".into()
-                } else {
-                    "".into()
-                });
+                self.view.set_catalog_status("".into());
                 *refreshing = None;
                 return;
             };
@@ -785,26 +718,26 @@ impl PaneBrowser {
     }
 
     fn complete_session_refresh(self: &Rc<Self>, host: &str, result: Result<Vec<SessionEntry>>) {
-        let changed_authority = result.as_ref().is_err_and(|e| e.is::<AuthorityChanged>());
         {
             let mut refreshing = self.refreshing.borrow_mut();
-            let Some(Refresh::Sessions { hosts, cached }) = refreshing.as_mut() else {
+            let Some(Refresh::Sessions(hosts)) = refreshing.as_mut() else {
                 return;
             };
             if self.page.get() != Page::Manage || hosts.front().is_none_or(|id| id != host) {
                 return;
             }
             hosts.pop_front();
-            *cached |= result.is_err() && !changed_authority;
         }
         match result {
             Ok(sessions) => {
+                let connections = self.connections.borrow();
+                let picks = connections.picks(host);
                 let updated = {
                     let mut remotes = self.remotes.borrow_mut();
                     remotes.index(host).and_then(|index| {
                         let catalog = &mut remotes.connected[index];
                         catalog
-                            .apply_sessions(sessions)
+                            .apply_sessions(sessions, picks)
                             .then(|| (index, catalog.row.clone()))
                     })
                 };
@@ -812,51 +745,34 @@ impl PaneBrowser {
                     self.view.get_connected_hosts().set_row_data(index, row);
                 }
             }
-            Err(error) if changed_authority => {
-                self.retire_remote(host);
-                self.view
-                    .set_message(slint::format!("Connection authority changed: {error:#}"));
+            Err(error) => {
+                let terminal = error.is::<AuthorityChanged>();
+                self.host_failed(
+                    host,
+                    slint::format!("Could not refresh sessions: {error:#}"),
+                    terminal,
+                );
             }
-            Err(_) => (),
         }
         self.refresh_next_host();
     }
 
     fn cancel_refresh(&self) {
         let status = match self.refreshing.take() {
-            Some(Refresh::Sessions { .. }) => "Showing cached sessions",
+            Some(Refresh::Sessions(_)) => "Showing cached sessions",
             Some(Refresh::Workspaces) => "Showing cached workspaces",
             None => return,
         };
         self.view.set_catalog_status(status.into());
     }
 
-    fn catalog_failed(&self, error: anyhow::Error) {
-        if error.is::<AuthorityChanged>() {
-            self.selected_authority_failed(
-                slint::format!("Connection authority changed: {error:#}"),
-                "",
-            );
-            return;
-        }
-        match self.page.get() {
-            Page::Workspaces => self
-                .view
-                .set_catalog_status("Couldn't refresh workspaces · Showing cached results".into()),
-            Page::FindingPanes => self
-                .view
-                .set_message(slint::format!("Couldn't read workspaces: {error:#}")),
-            _ => (),
-        }
-    }
-
-    fn toggle_session(&self, host: &str, id: &str, shown: bool) {
-        if self.page.get() != Page::Manage || !self.view.get_can_connect() {
-            return;
-        }
-        if let Some(catalog) = self.remotes.borrow_mut().get_mut(host) {
-            catalog.set_attached(id, shown);
-        }
+    fn catalog_failed(self: &Rc<Self>, error: anyhow::Error) {
+        let terminal = error.is::<AuthorityChanged>();
+        self.selected_host_failed(
+            slint::format!("Could not read workspaces: {error:#}"),
+            "",
+            terminal,
+        );
     }
 
     fn open_session(self: &Rc<Self>, host: &str, id: &str, workspace: SharedString) {
@@ -1100,6 +1016,15 @@ impl PaneBrowser {
             .map_or("", super::Input::retirement_notice)
     }
 
+    fn retirement_notice(&self) -> &'static str {
+        let pane = self.pane_retirement_notice();
+        if pane.is_empty() {
+            self.post_retirement_notice()
+        } else {
+            pane
+        }
+    }
+
     fn pane_message(&self, message: SharedString, notice: &str) {
         self.view.set_message(if notice.is_empty() {
             message
@@ -1172,18 +1097,17 @@ impl PaneBrowser {
                     return;
                 };
                 let notice = owner.view.get_terminal_input_status();
-                let message = match result {
-                    Err(error) if error.is::<AuthorityChanged>() => {
-                        owner.selected_authority_failed(
-                            slint::format!("Connection ended: {error:#}"),
+                match result {
+                    Ok(()) => owner.finish_pane("Pane closed.".into(), &notice),
+                    Err(error) => {
+                        let terminal = error.is::<AuthorityChanged>();
+                        owner.selected_host_failed(
+                            slint::format!("Pane watch ended: {error:#}"),
                             &notice,
+                            terminal,
                         );
-                        return;
                     }
-                    Err(error) => slint::format!("Pane watch ended: {error:#}"),
-                    Ok(()) => "Pane closed.".into(),
-                };
-                owner.finish_pane(message, &notice);
+                }
             },
         );
         if let Err(error) = started {
@@ -1195,12 +1119,8 @@ impl PaneBrowser {
         match self.page.get() {
             Page::Home => (),
             Page::Manage => {
-                let cancelled_connect = self.connecting.take().is_some();
-                if self.refreshing.take().is_some() || cancelled_connect {
+                if self.refreshing.take().is_some() {
                     self.runtime.borrow_mut().pause();
-                }
-                if cancelled_connect {
-                    self.publish_activity();
                 }
                 self.view.set_catalog_status("".into());
                 self.view.set_message("".into());
@@ -1251,6 +1171,3 @@ impl PaneBrowser {
         self.clear_overview();
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests;

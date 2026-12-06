@@ -23,20 +23,12 @@ pub(super) struct Chat {
     history: History,
     inactive: VecDeque<ChannelHistory>,
     watching: bool,
-    retry: Option<Retry>,
 }
 
 #[derive(Clone, Copy)]
 struct Anchor {
     y: f32,
     follows: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Retry {
-    Channels { initial: bool },
-    Watch,
-    History(i32),
 }
 
 pub(super) struct RetainedChat {
@@ -70,7 +62,6 @@ impl Catalog {
         }
         let mut chat = std::mem::take(&mut self.chat);
         chat.watching = false;
-        chat.retry = None;
         self.retained_chat = Some(RetainedChat {
             workspace: workspace.workspace_id.clone(),
             chat,
@@ -405,14 +396,9 @@ impl PaneBrowser {
                 && owner.view.get_can_connect()
                 && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
+                && owner.view.get_chat_can_retry()
             {
-                let retry = owner.remotes.borrow().selected().and_then(|c| c.chat.retry);
-                match retry {
-                    Some(Retry::Channels { initial }) => owner.load_channels(initial),
-                    Some(Retry::Watch) => owner.watch_history(),
-                    Some(Retry::History(direction)) => owner.load_history(direction),
-                    None => (),
-                }
+                owner.load_channels(true);
             }
         });
         Self::bind_composer(owner);
@@ -447,18 +433,12 @@ impl PaneBrowser {
     pub(super) fn pause_channel_catalog(&self) {
         self.page.set(Page::History);
         self.view.set_chat_busy(false);
-        self.set_chat_error(
-            Some(Retry::Channels { initial: true }),
-            "Channel lookup paused.".into(),
-        );
+        self.set_chat_error("Channel lookup paused.".into(), true);
     }
 
-    fn set_chat_error(&self, retry: Option<Retry>, message: slint::SharedString) {
-        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-            catalog.chat.retry = retry;
-        }
+    fn set_chat_error(&self, message: slint::SharedString, can_retry: bool) {
         self.view.set_chat_error(message);
-        self.view.set_chat_can_retry(retry.is_some());
+        self.view.set_chat_can_retry(can_retry);
     }
 
     pub(super) fn clear_reader(&self) {
@@ -480,7 +460,7 @@ impl PaneBrowser {
         self.view.set_chat_can_send(false);
         self.view.set_chat_can_discard(false);
         self.view.set_chat_cached(false);
-        self.set_chat_error(None, "".into());
+        self.set_chat_error("".into(), false);
         self.view.set_chat_channel_id("".into());
         self.view.set_chat_channel(-1);
         self.view.set_chat_session("".into());
@@ -549,7 +529,7 @@ impl PaneBrowser {
         };
         let first = after.is_none();
         self.view.set_chat_busy(true);
-        self.set_chat_error(None, "".into());
+        self.set_chat_error("".into(), false);
         let weak = Rc::downgrade(self);
         let operation = move || async move {
             list_workspace_channels(
@@ -625,7 +605,7 @@ impl PaneBrowser {
             }
             Err(error) => {
                 self.view.set_chat_busy(false);
-                self.chat_failed(error, Retry::Channels { initial }, "Channels unavailable")
+                self.chat_failed(error, "Channels unavailable");
             }
         }
     }
@@ -748,7 +728,7 @@ impl PaneBrowser {
         let finished = expected.clone();
         let completion_host = host.clone();
         self.view.set_chat_live(false);
-        self.set_chat_error(None, "".into());
+        self.set_chat_error("".into(), false);
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat.watching = true;
             self.view.set_chat_cached(catalog.chat.history.loaded);
@@ -799,35 +779,25 @@ impl PaneBrowser {
             && self.view.get_chat_channel_id().as_str() == id
     }
 
-    fn watch_failed(&self, error: anyhow::Error) {
-        let cached = {
-            let mut borrowed = self.remotes.borrow_mut();
-            let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
-                return;
-            };
-            if !std::mem::take(&mut chat.watching) {
-                return;
-            }
-            chat.history.loaded
-        };
-        self.runtime.borrow_mut().cancel_chat_lookup();
-        self.view.set_chat_busy(false);
-        self.view.set_chat_cached(cached);
-        self.view.set_chat_live(false);
-        if let Some(catalog) = self.remotes.borrow().selected() {
-            self.publish_composer(catalog);
+    fn watch_failed(self: &Rc<Self>, error: anyhow::Error) {
+        if self
+            .remotes
+            .borrow()
+            .selected()
+            .is_some_and(|c| c.chat.watching)
+        {
+            self.chat_failed(error, "Live updates stopped");
         }
-        self.chat_failed(error, Retry::Watch, "Live updates stopped");
     }
 
-    fn chat_failed(&self, error: anyhow::Error, retry: Retry, context: &str) {
+    fn chat_failed(self: &Rc<Self>, error: anyhow::Error, context: &str) {
         if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
             self.selected_authority_failed(
                 slint::format!("Connection authority changed: {error:#}"),
                 "",
             );
         } else {
-            self.set_chat_error(Some(retry), slint::format!("{context}: {error:#}"));
+            self.selected_host_failed(slint::format!("{context}: {error:#}"), "", false);
         }
     }
 
@@ -843,7 +813,6 @@ impl PaneBrowser {
             ChannelUpdate::Appended(page) => (page, false),
             ChannelUpdate::Closed => {
                 chat.watching = false;
-                chat.retry = None;
                 if let Some(closed) = chat.selected.take() {
                     if let Some(panes) = catalog.panes.as_deref()
                         && catalog.composer.close(panes, &closed)
@@ -941,7 +910,7 @@ impl PaneBrowser {
         };
         let expected = channel.id.clone();
         self.view.set_chat_busy(true);
-        self.set_chat_error(None, "".into());
+        self.set_chat_error("".into(), false);
         let weak = Rc::downgrade(self);
         let result = self.runtime.borrow_mut().lookup_chat(
             move || async move {
@@ -992,14 +961,14 @@ impl PaneBrowser {
                         }
                     }
                     Err(error) => {
-                        owner.chat_failed(error, Retry::History(direction), "History unavailable")
+                        owner.chat_failed(error, "History unavailable");
                     }
                 }
             },
         );
         if let Err(error) = result {
             self.view.set_chat_busy(false);
-            self.chat_failed(error, Retry::History(direction), "History unavailable");
+            self.chat_failed(error, "History unavailable");
         }
     }
 
