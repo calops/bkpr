@@ -87,6 +87,17 @@ Repository `calops/bkpr`, inspected main `9ad93bd809f8fb0dbd0c28bcbc267a682a2143
 
 No disconnected copies of these domains are retained just to make them compile. When a domain is implemented, select useful code and tests against the new requirements; discarded mechanisms do not create regression obligations.
 
+The private Xvnc host setup follows [`gui/android/smoke/stream-emulator.sh` at
+`52baf2e7f6`](https://github.com/calops/bkpr/blob/52baf2e7f6/gui/android/smoke/stream-emulator.sh):
+separate server and client X authority, `-displayfd` readiness, and a private
+authenticated RFB Unix socket with clipboard and client resize disabled. The
+Linux-only `bkpr-xvnc-host` Nix package uses the pinned nixpkgs TigerVNC
+1.16.2 (GPL-2.0-or-later) and xauth. It supplies tools, not another viewer or
+codec, and is not in the base Bkpr closure. The browser fixture is unchanged.
+Use a dedicated Linux child subreaper for each managed display. The long-lived
+daemon's terminal ownership sampler cannot safely attribute an unobserved
+orphan back to a display after it has already been adopted by the daemon.
+
 The native capture implementation revisited this same main revision before porting:
 
 - Process recognizers and option-aware runtime entrypoint checks now live in `bkpr-core::harness_process`. A shared sampler replaces per-pane process walks; verified births, PTY ancestry and OS-authenticated connections establish authority independently of recognition.

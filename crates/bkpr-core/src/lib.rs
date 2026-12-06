@@ -14,6 +14,10 @@ pub(crate) use control_lease::ControlLease;
 mod environment;
 mod harness;
 mod harness_process;
+#[cfg(target_os = "linux")]
+mod managed_x11;
+#[cfg(target_os = "linux")]
+pub use managed_x11::run_managed_x11_supervisor;
 pub mod registry;
 mod search;
 mod selection;
