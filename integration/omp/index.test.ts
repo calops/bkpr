@@ -691,6 +691,28 @@ test('a pending resource read cannot expose its contents after Omp suspends the 
   await expect(pending).rejects.toThrow('resource unavailable');
 }));
 
+test('native Omp receives a PNG alongside its geometry metadata without text-encoding the image', async () => withFixture(async fixture => {
+  fixture.mcpToolName = 'control';
+  await fixture.emit('session_start');
+  fixture.holdTools = true;
+  const args = { operation: 'display.screenshot', arguments: { pane_id: 'graphical-pane' } };
+  const metadata = { width: 1, height: 1, source_generation: 3, geometry_generation: 7 };
+  const text = { type: 'text', text: JSON.stringify(metadata) };
+  const image = {
+    type: 'image', mimeType: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12MQMgkDAAD4AJ0dST4nAAAAAElFTkSuQmCC',
+  };
+  const [tool] = fixture.tools;
+  const pending = tool.execute('image', args, undefined, undefined, fixture.context());
+  await settle();
+  fixture.reply(fixture.frames.at(-1)!.id!, {
+    result: { content: [text, image], structuredContent: metadata, isError: false },
+  });
+  await expect(pending).resolves.toMatchObject({
+    content: [text, image], details: { structuredContent: metadata }, isError: false,
+  });
+}));
+
 function uploadReceipt(id: string) {
   const structuredContent = { kind: 'attachment_uploaded', attachment: { id } };
   return { result: { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: false } };
