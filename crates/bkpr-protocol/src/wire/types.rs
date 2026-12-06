@@ -417,7 +417,7 @@ pub(super) fn read_client_authority(
     })
 }
 
-fn write_argv(
+pub(super) fn write_argv(
     builder: &mut Builder,
     argv: &[String],
     budget: &mut Budget,
@@ -430,7 +430,7 @@ fn write_argv(
     Ok(builder.create_vector(&values))
 }
 
-fn read_argv<'a>(
+pub(super) fn read_argv<'a>(
     argv: planus::Vector<'a, planus::Result<&'a str>>,
     budget: &mut Budget,
 ) -> Result<Vec<String>> {

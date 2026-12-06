@@ -1915,12 +1915,12 @@ A named session owns its workspaces. Each workspace owns its windows and their
 terminal and graphical panes. A layout cannot borrow a pane from another window
 or workspace. Clients choose active windows and focus independently.
 
-Closing a window terminates its terminals and unregisters its graphical panes,
-even when they are absent from its displayed layout. Bkpr does not stop an
-external display. Closing the last owned pane, including normal shell exit,
-retires its window and, if empty, its workspace. Closing the last workspace
-closes the session and its attachments, not the host daemon. Detaching a client
-or removing a layout projection does not close a pane.
+Closing a window terminates its terminals and graphical panes, even when they
+are absent from the displayed layout. Bkpr stops managed displays and their apps
+but only unregisters external displays. Closing the last owned pane, including
+normal shell or managed app exit, retires its window and, if empty, its workspace.
+Closing the last workspace closes the session and its attachments, not the host
+daemon. Detaching a client or removing a layout projection does not close a pane.
 
 Whole-workspace references across sessions or remote endpoints are still planned,
 not implemented routing. They will allow normal use through the owner, not
@@ -1967,6 +1967,45 @@ Native callers must opt in to graphical layout data. An older client gets a
 terminal-only projection. It can still use terminals, but cannot replace or
 close a document that owns a hidden graphical pane. This backend operation does
 not add TUI display or input.
+
+### Launch a managed X11 app
+
+On Linux, add the optional Nix `bkpr-xvnc-host` package to the daemon's `PATH`
+before starting it. The base Bkpr package does not include Xvnc or any X11 apps.
+Use the same owner-host `bkpr --session NAME request -` and placement fields
+as for `graphical_attach`:
+
+```json
+{
+  "version": 11,
+  "op": "graphical_launch",
+  "spec": {
+    "placement": {
+      "session_instance_id": "SESSION_INSTANCE_ID",
+      "workspace_id": "WORKSPACE_ID",
+      "window_id": "WINDOW_ID",
+      "expected_revision": 7,
+      "split": { "pane_id": "VISIBLE_PANE_ID", "axis": "horizontal", "ratio": 500 }
+    },
+    "title": "Xterm",
+    "argv": ["xterm", "-title", "Private display"],
+    "cwd": "/absolute/working/directory",
+    "width": 1280,
+    "height": 720
+  }
+}
+```
+
+`argv` is passed as-is, without shell evaluation. Width and height are
+1–4096 source pixels. The app gets a private X display, HOME and XDG directories,
+not the host desktop or its session bus. This is not an OS sandbox. Xvnc offers
+only an authenticated private Unix RFB socket; clipboard and viewer-driven
+desktop resize are disabled.
+
+The display outlives the request process and detached clients. `pane_terminate`
+stops Xvnc, the app and its descendants. Normal app exit retires the pane.
+Closing or restarting the session never recovers the display, credentials, or
+app command. This operation does not open a viewer or send input.
 
 ### Atomic pane creation and placement
 

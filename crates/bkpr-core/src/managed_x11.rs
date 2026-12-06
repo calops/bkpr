@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
+mod launch;
+pub(crate) use launch::ManagedX11;
 mod supervisor;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);

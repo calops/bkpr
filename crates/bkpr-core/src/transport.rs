@@ -788,7 +788,10 @@ impl BoundSocket {
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream))?
                             }
                             operation => {
-                                if matches!(&operation, Operation::GraphicalAttach { .. }) {
+                                if matches!(
+                                    &operation,
+                                    Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
+                                ) {
                                     ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
                                 }
                                 registry.request_native(Request::new(operation), supports_graphical)?

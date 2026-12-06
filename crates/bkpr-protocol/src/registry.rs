@@ -247,6 +247,11 @@ pub enum Operation {
         /// Target window, explicit placement and owner-host source locator.
         spec: GraphicalAttachSpec,
     },
+    /// Execute an explicit application on a new private display owned by the session.
+    GraphicalLaunch {
+        /// Target window, display geometry and owner-host command.
+        spec: GraphicalLaunchSpec,
+    },
     /// Route a terminal operation to one pane.
     Pane {
         /// Exact pane identity.
@@ -289,6 +294,7 @@ impl std::fmt::Debug for Operation {
                 } => Some("Operation::Notifications(Push([REDACTED]))"),
                 Operation::Channels { .. } => Some("Operation::Channels([REDACTED])"),
                 Operation::GraphicalAttach { .. } => Some("Operation::GraphicalAttach([REDACTED])"),
+                Operation::GraphicalLaunch { .. } => Some("Operation::GraphicalLaunch([REDACTED])"),
                 Operation::Client { request, .. } => private_operation(request),
                 _ => None,
             }
@@ -496,6 +502,36 @@ impl std::fmt::Debug for GraphicalAttachSpec {
             .field("title", &self.title)
             .field("socket", &"[REDACTED]")
             .finish()
+    }
+}
+
+/// User-authorized launch of an application on a private Linux Xvnc display.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphicalLaunchSpec {
+    /// Exact runtime and layout placement.
+    pub placement: GraphicalPlacement,
+    /// Explicit display label.
+    pub title: String,
+    /// Exact executable and argument vector, without shell evaluation.
+    pub argv: Vec<String>,
+    /// Absolute working directory on the owning host.
+    #[serde(with = "crate::path_wire")]
+    pub cwd: PathBuf,
+    /// Source framebuffer width in pixels (1–4096).
+    pub width: u16,
+    /// Source framebuffer height in pixels (1–4096).
+    pub height: u16,
+}
+
+impl std::fmt::Debug for GraphicalLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphicalLaunchSpec")
+            .field("placement", &self.placement)
+            .field("title", &self.title)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
     }
 }
 

@@ -2,12 +2,87 @@ use super::*;
 use std::os::unix::{fs::FileTypeExt, net::SocketAddr};
 
 const MAX_GRAPHICAL_PANES: usize = 128;
+#[cfg(target_os = "linux")]
+const MAX_MANAGED_STARTUPS: usize = 4;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the viewer broker consumes the retained locator")
-)]
-pub(super) struct ExternalSource {
+pub(super) struct GraphicalSource {
+    locator: SocketLocator,
+    #[cfg(target_os = "linux")]
+    managed: Option<OwnedDisplay>,
+}
+
+#[cfg(target_os = "linux")]
+struct OwnedDisplay {
+    display: Arc<crate::managed_x11::ManagedX11>,
+    creator: Option<GraphicalCreator>,
+}
+
+/// Authenticated launch and binding that created a managed source.
+///
+/// Attribution is not authority: consumers must still check this binding is live.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphicalCreator {
+    /// Opaque launch identity verified by native control admission.
+    pub launch_id: String,
+    /// Exact conversation binding revision admitted at launch.
+    pub binding_revision: u64,
+}
+
+/// Private connection material for a managed display, for authorized backend use only.
+#[cfg(target_os = "linux")]
+pub struct ManagedGraphicalEndpoint {
+    /// Owner-host private Unix listener, not a viewer grant.
+    pub socket: Arc<Path>,
+    /// Volatile VncAuth secret. Never send it to a viewer or persist it.
+    pub password: Arc<str>,
+    /// Verified agent origin, absent for user launches.
+    pub creator: Option<GraphicalCreator>,
+}
+
+impl GraphicalSource {
+    fn is_managed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.managed.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    fn exited(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.managed
+                .as_ref()
+                .is_some_and(|owned| owned.display.exited())
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    pub(super) fn request_stop(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = &self.managed {
+            owned.display.request_stop();
+        }
+    }
+
+    pub(super) fn wait_stopped(&self, deadline: std::time::Instant) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = &self.managed {
+            return owned.display.wait_stopped(deadline);
+        }
+        let _ = deadline;
+        Ok(())
+    }
+}
+
+pub(super) fn cleanup_deadline() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(3)
+}
+
+struct SocketLocator {
     path: Arc<Path>,
     stamp: SocketStamp,
 }
@@ -19,22 +94,18 @@ struct SocketStamp {
     changed: (i64, i64),
 }
 
-impl ExternalSource {
+impl SocketLocator {
     fn register(path: &Path) -> Result<Self> {
         ensure!(
             path.is_absolute(),
-            "external RFB socket must be an absolute owner-host path"
+            "RFB socket must be an absolute owner-host path"
         );
-        let name = path
-            .file_name()
-            .context("missing external RFB socket name")?;
-        let parent = path
-            .parent()
-            .context("missing external RFB socket parent")?;
+        let name = path.file_name().context("missing RFB socket name")?;
+        let parent = path.parent().context("missing RFB socket parent")?;
         let path = fs::canonicalize(parent)
-            .context("resolve external RFB socket parent")?
+            .context("resolve RFB socket parent")?
             .join(name);
-        SocketAddr::from_pathname(&path).context("invalid external RFB socket path")?;
+        SocketAddr::from_pathname(&path).context("invalid RFB socket path")?;
         let stamp = SocketStamp::read(&path)?;
         Ok(Self {
             path: Arc::from(path),
@@ -47,18 +118,18 @@ impl SocketStamp {
     fn read(path: &Path) -> Result<Self> {
         let uid = unsafe { libc::geteuid() };
         let parent = fs::symlink_metadata(path.parent().expect("registered path has a parent"))
-            .context("read external RFB socket parent")?;
+            .context("read RFB socket parent")?;
         ensure!(
             parent.is_dir() && parent.uid() == uid && parent.mode() & 0o077 == 0,
-            "external RFB socket parent must be private and current-user-owned"
+            "RFB socket parent must be private and current-user-owned"
         );
-        let socket = fs::symlink_metadata(path).context("read external RFB socket")?;
+        let socket = fs::symlink_metadata(path).context("read RFB socket")?;
         ensure!(
             socket.file_type().is_socket()
                 && socket.uid() == uid
                 && socket.mode() & 0o077 == 0
                 && socket.nlink() == 1,
-            "external RFB socket must be private, current-user-owned, and not a link"
+            "RFB socket must be private, current-user-owned, and not a link"
         );
         Ok(Self {
             device: socket.dev(),
@@ -84,17 +155,142 @@ impl Registry {
             "graphical target belongs to another session runtime"
         );
         valid_name(&title)?;
-        let source = ExternalSource::register(&socket)?;
-        self.register_graphical(placement, title, source, client)
+        let source = GraphicalSource {
+            locator: SocketLocator::register(&socket)?,
+            #[cfg(target_os = "linux")]
+            managed: None,
+        };
+        self.register_graphical(placement, title, Arc::new(source), client, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn launch_managed_graphical(
+        &self,
+        spec: GraphicalLaunchSpec,
+        client: Option<&sessions::ClientLease>,
+        control: Option<&control::ControlOrigin<'_>>,
+    ) -> Result<Value> {
+        let GraphicalLaunchSpec {
+            placement,
+            title,
+            argv,
+            cwd,
+            width,
+            height,
+        } = spec;
+        ensure!(
+            placement.session_instance_id == self.inner.session.session_instance_id,
+            "graphical target belongs to another session runtime"
+        );
+        valid_name(&title)?;
+        validate_spawn_command(&argv, &cwd)?;
+        ensure!(
+            (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "managed display geometry must be 1..4096 pixels per axis"
+        );
+        self.observe_control(control)?;
+        let reservation = {
+            let _transaction = self.inner.transaction.lock().unwrap();
+            self.authorize_control(control)?;
+            let mut state = self.inner.state.lock().unwrap();
+            self.check_graphical_admission(&state, &placement, client, false)?;
+            check_placement(&state.record.registry, &placement)?;
+            ensure!(
+                state.spawning_graphical < MAX_MANAGED_STARTUPS,
+                "managed display startup capacity reached"
+            );
+            state
+                .spawn_workspaces
+                .insert(placement.workspace_id.clone());
+            state.spawning += 1;
+            state.spawning_graphical += 1;
+            SpawnReservation {
+                inner: self.inner.clone(),
+                workspace_id: Some(placement.workspace_id.clone()),
+                resume_pane: None,
+                committed: false,
+                count: 1,
+                graphical: true,
+            }
+        };
+        let display = Arc::new(crate::managed_x11::ManagedX11::launch(
+            &cwd,
+            (width, height),
+            &argv,
+        )?);
+        let result = (|| {
+            let locator = SocketLocator::register(display.endpoint().0)?;
+            self.observe_control(control)?;
+            let creator = control.map(|origin| GraphicalCreator {
+                launch_id: origin.launch.grant.launch_id.clone(),
+                binding_revision: origin.launch.binding_generation,
+            });
+            let source = Arc::new(GraphicalSource {
+                locator,
+                managed: Some(OwnedDisplay {
+                    display: display.clone(),
+                    creator,
+                }),
+            });
+            self.register_graphical(placement, title, source, client, control)
+        })();
+        if result.is_err() {
+            display.request_stop();
+            display
+                .wait_stopped(cleanup_deadline())
+                .context("rolling back unpublished display")?;
+        }
+        drop(reservation);
+        result
+    }
+
+    fn check_graphical_admission(
+        &self,
+        state: &State,
+        placement: &GraphicalPlacement,
+        client: Option<&sessions::ClientLease>,
+        owns_startup_reservation: bool,
+    ) -> Result<()> {
+        healthy(state)?;
+        ensure!(
+            !state.closing && !self.session_end_requested(),
+            SessionClosing("session is closing")
+        );
+        if let Some(client) = client {
+            client.ensure_active()?;
+        }
+        if owns_startup_reservation {
+            ensure!(
+                state.spawn_workspaces.contains(&placement.workspace_id)
+                    && !state.closing_workspaces.contains(&placement.workspace_id),
+                "managed display startup reservation ended"
+            );
+        } else {
+            workspace_available(state, &placement.workspace_id)?;
+        }
+        window_available(state, &placement.window_id)?;
+        ensure!(
+            state.graphical_sources.len() < MAX_GRAPHICAL_PANES,
+            "graphical pane capacity reached"
+        );
+        Ok(())
     }
 
     fn register_graphical(
         &self,
         placement: GraphicalPlacement,
         title: String,
-        source: ExternalSource,
+        source: Arc<GraphicalSource>,
         client: Option<&sessions::ClientLease>,
+        control: Option<&control::ControlOrigin<'_>>,
     ) -> Result<Value> {
+        let transaction = self.inner.transaction.lock().unwrap();
+        self.authorize_control(control)?;
+        let mut next = {
+            let state = self.inner.state.lock().unwrap();
+            self.check_graphical_admission(&state, &placement, client, source.is_managed())?;
+            state.record.clone()
+        };
         let GraphicalPlacement {
             workspace_id,
             window_id,
@@ -102,25 +298,6 @@ impl Registry {
             split,
             ..
         } = placement;
-        let _transaction = self.inner.transaction.lock().unwrap();
-        let mut next = {
-            let state = self.inner.state.lock().unwrap();
-            healthy(&state)?;
-            ensure!(
-                !state.closing && !self.session_end_requested(),
-                SessionClosing("session is closing")
-            );
-            if let Some(client) = client {
-                client.ensure_active()?;
-            }
-            workspace_available(&state, &workspace_id)?;
-            window_available(&state, &window_id)?;
-            ensure!(
-                state.graphical_sources.len() < MAX_GRAPHICAL_PANES,
-                "graphical pane capacity reached"
-            );
-            state.record.clone()
-        };
         let pane_id = Uuid::new_v4().to_string();
         let generation = next_revision(next.registry.revision)?;
         let owner = next
@@ -174,15 +351,33 @@ impl Registry {
             },
         });
         validate_record(&next)?;
-        let source = Arc::new(source);
-        commit_projected(
+        let receipt = commit_projected(
             &self.inner,
             next,
             |state| {
-                state.graphical_sources.insert(pane_id.clone(), source);
+                state
+                    .graphical_sources
+                    .insert(pane_id.clone(), source.clone());
             },
             |state| json!({"registry": registry_snapshot(state), "pane_id": pane_id}),
-        )
+        )?;
+        drop(transaction);
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = &source.managed {
+            let weak = Arc::downgrade(&self.inner);
+            let exact = Arc::downgrade(&source);
+            owned.display.on_exit(move || {
+                if let (Some(inner), Some(exact)) = (weak.upgrade(), exact.upgrade()) {
+                    let registry = Self {
+                        inner,
+                        fresh: false,
+                        lifecycle_owner: false,
+                    };
+                    let _ = registry.close_graphical_inner(&pane_id, true, Some(&exact));
+                }
+            });
+        }
+        Ok(receipt)
     }
 
     #[cfg(test)]
@@ -192,11 +387,45 @@ impl Registry {
         pane_id: &str,
         identity: &GraphicalSourceIdentity,
     ) -> Result<()> {
+        let source = self.resolve_graphical_source(session_instance_id, pane_id, identity)?;
+        ensure!(!source.is_managed(), "graphical source is not external");
+        Ok(())
+    }
+
+    /// Resolve credentials and attribution for an exact managed source on the backend.
+    ///
+    /// Does not authorize a viewer or controller. The broker must enforce access at
+    /// admission and must not forward the credential or a writable observer stream.
+    #[cfg(target_os = "linux")]
+    pub fn managed_graphical_endpoint(
+        &self,
+        session_instance_id: &str,
+        pane_id: &str,
+        identity: &GraphicalSourceIdentity,
+    ) -> Result<ManagedGraphicalEndpoint> {
+        let source = self.resolve_graphical_source(session_instance_id, pane_id, identity)?;
+        let owned = source
+            .managed
+            .as_ref()
+            .context("graphical source is not managed")?;
+        Ok(ManagedGraphicalEndpoint {
+            socket: source.locator.path.clone(),
+            password: owned.display.endpoint().1.clone(),
+            creator: owned.creator.clone(),
+        })
+    }
+
+    fn resolve_graphical_source(
+        &self,
+        session_instance_id: &str,
+        pane_id: &str,
+        identity: &GraphicalSourceIdentity,
+    ) -> Result<Arc<GraphicalSource>> {
         ensure!(
             session_instance_id == self.inner.session.session_instance_id,
             "graphical source belongs to another session runtime"
         );
-        let lookup = |state: &State| -> Result<Arc<ExternalSource>> {
+        let lookup = |state: &State| -> Result<Arc<GraphicalSource>> {
             healthy(state)?;
             ensure!(
                 !state.closing && !state.closing_document_panes.contains(pane_id),
@@ -218,15 +447,16 @@ impl Registry {
                 .context("graphical source is unavailable")
         };
         let source = lookup(&self.inner.state.lock().unwrap())?;
+        ensure!(!source.exited(), "managed display has exited");
         ensure!(
-            SocketStamp::read(&source.path)? == source.stamp,
-            "external RFB socket was replaced"
+            SocketStamp::read(&source.locator.path)? == source.locator.stamp,
+            "RFB socket was replaced"
         );
         ensure!(
-            Arc::ptr_eq(&source, &lookup(&self.inner.state.lock().unwrap())?),
+            Arc::ptr_eq(&source, &lookup(&self.inner.state.lock().unwrap())?) && !source.exited(),
             "graphical source registration changed"
         );
-        Ok(())
+        Ok(source)
     }
 
     pub(super) fn close_graphical(
@@ -234,8 +464,17 @@ impl Registry {
         id: &str,
         supports_graphical: bool,
     ) -> Result<Option<Value>> {
+        self.close_graphical_inner(id, supports_graphical, None)
+    }
+
+    fn close_graphical_inner(
+        &self,
+        id: &str,
+        supports_graphical: bool,
+        exact: Option<&Arc<GraphicalSource>>,
+    ) -> Result<Option<Value>> {
         let transaction = self.inner.transaction.lock().unwrap();
-        let (mut next, info) = {
+        let (mut next, info, source) = {
             let state = self.inner.state.lock().unwrap();
             healthy(&state)?;
             let Some(info) = state
@@ -247,6 +486,20 @@ impl Registry {
             else {
                 return Ok(None);
             };
+            let source = state
+                .graphical_sources
+                .get(id)
+                .context("missing graphical source")?;
+            if exact.is_some_and(|exact| {
+                !Arc::ptr_eq(source, exact)
+                    || state.closing
+                    || state.closing_document_panes.contains(id)
+                    || state.spawn_workspaces.contains(&info.workspace_id)
+                    || state.restore_batch
+                    || workspace_creation_pending(&state)
+            }) {
+                return Ok(None);
+            }
             require_graphical_support(supports_graphical)?;
             ensure!(
                 !state.closing && !self.session_end_requested(),
@@ -254,7 +507,7 @@ impl Registry {
             );
             workspace_available(&state, &info.workspace_id)?;
             window_available(&state, &info.window_id)?;
-            (state.record.clone(), info.clone())
+            (state.record.clone(), info.clone(), source.clone())
         };
         let retired_workspace = close_membership(&mut next.registry, id)?;
         {
@@ -294,8 +547,72 @@ impl Registry {
             },
         )?;
         drop(transaction);
+        source.request_stop();
+        let cleanup = source.wait_stopped(cleanup_deadline());
         self.notify_session_end();
+        cleanup.context("graphical pane closed but display cleanup failed")?;
         Ok(Some(receipt))
+    }
+
+    pub(super) fn drain_graphical_completions(&self) -> Result<bool> {
+        let pending = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .graphical_sources
+                .iter()
+                .filter(|(_, source)| source.exited())
+                .map(|(id, source)| (id.clone(), source.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut retired = false;
+        for (pane, source) in pending {
+            retired |= self
+                .close_graphical_inner(&pane, true, Some(&source))?
+                .is_some();
+        }
+        Ok(retired)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_placement(registry: &RegistrySnapshot, placement: &GraphicalPlacement) -> Result<()> {
+    let window = registry
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == placement.workspace_id)
+        .context("unknown workspace")?
+        .windows
+        .iter()
+        .find(|window| window.id == placement.window_id)
+        .context("unknown window")?;
+    ensure!(
+        window.revision == placement.expected_revision,
+        "stale graphical window revision"
+    );
+    match (window.layout.as_ref(), placement.split.as_ref()) {
+        (None, None) => Ok(()),
+        (Some(layout), Some(split)) => {
+            ensure!(
+                (1..1000).contains(&split.ratio),
+                "split ratio must be 1..999 thousandths"
+            );
+            ensure!(
+                contains_leaf(layout, &split.pane_id),
+                "split target is not a leaf of the owning window"
+            );
+            Ok(())
+        }
+        _ => bail!("select a split target exactly when the owning window has a layout"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn contains_leaf(layout: &LayoutNode, id: &str) -> bool {
+    match layout {
+        LayoutNode::Split { first, second, .. } => {
+            contains_leaf(first, id) || contains_leaf(second, id)
+        }
+        LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => pane_id == id,
     }
 }
 

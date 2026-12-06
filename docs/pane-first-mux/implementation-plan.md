@@ -43,13 +43,14 @@ The [notification design](../notifications.md) now has a backend foundation: aut
 
 ### Graphical pane ownership
 
-External graphical panes use the same authoritative layout and retirement
-transactions as terminals, without a PTY. Registration and source identity are
-runtime-only. The headless RFB library, managed Xvnc launcher, authorized viewer
-transport and compositor are separate slices of [#151](https://github.com/calops/bkpr/issues/151).
-The private socket convention matches the Xvnc setup reviewed in
-`52baf2e7f6:gui/android/smoke/stream-emulator.sh`; this slice copies no launcher,
-proxy or pixel code.
+Graphical panes use the same authoritative layout and retirement transactions as
+terminals, without a PTY. Registration and source identity are runtime-only.
+Linux managed launches own a private Xvnc and app tree; external registrations
+do not own their display processes. No client or originating launch owns the
+display lifetime. A managed source retains only verified agent launch and
+binding attribution for the access policy, not a durable grant. Viewer
+authorization, transport and presentation remain separate slices of
+[#151](https://github.com/calops/bkpr/issues/151).
 
 
 ## Reuse and design decisions
