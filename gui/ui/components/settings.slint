@@ -2,7 +2,7 @@ import { BackButton, Caps, FormField, HostLabel, Panel, PillButton, SceneScroll 
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 
-export struct PushDistributor { id: string, label: string }
+export struct PushDistributor { id: string, label: string, icon: image }
 export struct PushDestination {
     id: string,
     generation: string,
@@ -110,7 +110,7 @@ export component SettingsCard inherits RouteCard {
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
                         PillButton {
-                            caption: "Refresh destinations"; label: self.caption + " on " + host.label;
+                            caption: "Refresh paired devices"; label: self.caption + " on " + host.label;
                             enabled: scroll.enabled && !root.push-busy;
                             activated => { root.push-list(host.id); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
@@ -122,6 +122,7 @@ export component SettingsCard inherits RouteCard {
                         Caps { text: "Installed distributors"; }
                         for distributor in root.distributors: PillButton {
                                 caption: "Pair with " + distributor.label; label: self.caption;
+                                icon: distributor.icon; full-color: true;
                                 enabled: scroll.enabled && !root.push-busy;
                                 activated => {
                                     self.focus-action();

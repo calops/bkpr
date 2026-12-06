@@ -82,6 +82,20 @@ final class PushBridge {
         return devices.toString();
     }
 
+    static byte[] distributorIcon(Context context, String id) {
+        try {
+            android.graphics.drawable.Drawable icon = context.getPackageManager().getApplicationIcon(id);
+            android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888);
+            icon.setBounds(0, 0, image.getWidth(), image.getHeight());
+            icon.draw(new android.graphics.Canvas(image));
+            java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocate(image.getByteCount());
+            image.copyPixelsToBuffer(pixels);
+            return pixels.array();
+        } catch (android.content.pm.PackageManager.NameNotFoundException gone) {
+            return new byte[0];
+        }
+    }
+
     static synchronized String register(Context context, String instance, String distributor, String vapid) {
         if (!INSTANCE.matcher(instance).matches() || !PUBLIC_KEY.matcher(vapid).matches()) {
             return "Invalid push registration";

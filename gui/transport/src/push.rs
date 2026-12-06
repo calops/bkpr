@@ -37,8 +37,8 @@ impl fmt::Display for PushHostError {
             Self::Authority => "Pinned SSH host or account could not be verified.",
             Self::Unsupported => "This host needs a Bkpr version with mobile notification management.",
             Self::Unavailable => "Host notifications are unavailable.",
-            Self::Rejected => "The host did not accept the notification request. Refresh destinations before trying again.",
-            Self::Unknown => "Host change unconfirmed. Refresh destinations before trying again.",
+            Self::Rejected => "The host did not accept the notification request. Refresh paired devices before trying again.",
+            Self::Unknown => "Host change unconfirmed. Refresh paired devices before trying again.",
         })
     }
 }

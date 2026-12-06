@@ -186,6 +186,7 @@ export component SwitchControl inherits ActionSurface {
 export component ButtonFace inherits Rectangle {
     in property <string> caption;
     in property <image> icon;
+    in property <bool> full-color;
     in property <bool> primary;
     private property <color> ink: root.primary ? (Theme.dark ? Theme.accent : Theme.info) : Theme.secondary;
     preferred-width: contents.preferred-width + 20px;
@@ -194,7 +195,7 @@ export component ButtonFace inherits Rectangle {
     background: root.primary ? root.ink.with-alpha(Theme.dark ? 0.14 : 0.08) : Theme.pill-tint;
     contents := HorizontalLayout {
         alignment: center; spacing: 6px;
-        if root.icon.width > 0: Image { width: 15px; source: root.icon; colorize: root.ink; image-fit: contain; accessible-role: none; }
+        if root.icon.width > 0: Image { width: root.full-color ? 22px : 15px; source: root.icon; colorize: root.full-color ? transparent : root.ink; image-fit: contain; accessible-role: none; }
         Text {
             text: root.caption; color: root.ink; font-size: 14px; font-weight: 600;
             vertical-alignment: center; accessible-role: none;
@@ -205,11 +206,12 @@ export component ButtonFace inherits Rectangle {
 export component PillButton inherits ActionSurface {
     in property <string> caption;
     in property <image> icon;
+    in property <bool> full-color;
     in property <bool> primary;
     preferred-width: face.preferred-width;
     height: 44px;
     border-radius: self.height / 2;
-    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; primary: root.primary; }
+    face := ButtonFace { width: parent.width; caption: root.caption; icon: root.icon; full-color: root.full-color; primary: root.primary; }
 }
 
 export component GlassIconButton inherits ActionSurface {

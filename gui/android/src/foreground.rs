@@ -32,6 +32,7 @@ impl RuntimePush for PushPlatform {
         Ok(PushPlatform::distributors(self)?
             .into_iter()
             .map(|d| PushDistributor {
+                icon: self.distributor_icon(&d.id).ok().flatten(),
                 id: d.id,
                 label: d.label,
             })

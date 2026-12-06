@@ -17,7 +17,7 @@ use std::{
 
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
 const PAIR_WAITING: &str = "Waiting for encrypted confirmation…";
-const CHANGE_UNKNOWN: &str = "Host change unconfirmed. Refresh destinations before trying again.";
+const CHANGE_UNKNOWN: &str = "Host change unconfirmed. Refresh paired devices before trying again.";
 
 /// One installed UnifiedPush distributor offered in the device's settings.
 pub struct PushDistributor {
@@ -25,6 +25,8 @@ pub struct PushDistributor {
     pub id: String,
     /// Human-readable Android application label.
     pub label: String,
+    /// Full-color launcher artwork from the device, in premultiplied RGBA.
+    pub icon: Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>,
 }
 
 /// Locally decrypted proof for one exact pending host generation.
@@ -724,7 +726,7 @@ impl PaneBrowser {
                         state.confirmed = Some(receipt_revision);
                         state.note = "";
                     } else {
-                        state.note = "Host proof accepted; device confirmation was not saved. Refresh destinations.";
+                        state.note = "Host proof accepted; device confirmation was not saved. Refresh paired devices.";
                     }
                     push.dirty = true;
                 }
@@ -793,7 +795,7 @@ impl PaneBrowser {
                     }
                     state.note = match local {
                         Some(true) => "Destination revoked. Already dispatched notifications cannot be recalled.",
-                        _ => "Host destination revoked; local distributor unregister was not confirmed. Refresh destinations.",
+                        _ => "Host destination revoked; local distributor unregister was not confirmed. Refresh paired devices.",
                     };
                     push.dirty = true;
                 }
@@ -831,9 +833,16 @@ impl PaneBrowser {
             .into(),
         );
         self.view
-            .set_push_distributors(rows(push.distributors.iter().map(|d| DistributorRow {
-                id: d.id.as_str().into(),
-                label: d.label.as_str().into(),
+            .set_push_distributors(rows(push.distributors.iter().map(|d| {
+                DistributorRow {
+                    id: d.id.as_str().into(),
+                    label: d.label.as_str().into(),
+                    icon: d
+                        .icon
+                        .clone()
+                        .map(slint::Image::from_rgba8_premultiplied)
+                        .unwrap_or_default(),
+                }
             })));
         let projected: Vec<_> = targets.into_iter().flatten().map(|target| {
             let label = target.device_label();
@@ -852,8 +861,8 @@ impl PaneBrowser {
                 _ if confirmed => "Notifications paired.",
                 _ if has_active => "Host destination is active, but device proof has not been verified.",
                 _ if state.is_some_and(|s| s.registration.as_deref() == Some("ready") && s.destinations.is_empty()) =>
-                    "Distributor registered. Refresh destinations to verify or complete pairing.",
-                _ => "Refresh to see saved destinations, or choose Pair notifications to opt in.",
+                    "Distributor registered. Refresh paired devices to verify or complete pairing.",
+                _ => "Refresh to see paired devices, or choose Pair notifications to opt in.",
             };
             PushHost {
                 id: target.id().into(),
@@ -1158,7 +1167,7 @@ fn error_note(error: &anyhow::Error) -> &'static str {
             "This host needs a Bkpr version with mobile notification management."
         }
         Some(PushHostError::Rejected) => {
-            "The host did not accept the notification request. Refresh destinations before trying again."
+            "The host did not accept the notification request. Refresh paired devices before trying again."
         }
         Some(PushHostError::Unknown) => CHANGE_UNKNOWN,
         _ => "Host notifications are unavailable.",

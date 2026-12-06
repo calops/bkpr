@@ -119,7 +119,8 @@ impl PushPlatform {
         });
         *CURRENT
             .lock()
-            .map_err(|_| anyhow!("Android push connector lock poisoned"))? = Arc::downgrade(&platform);
+            .map_err(|_| anyhow!("Android push connector lock poisoned"))? =
+            Arc::downgrade(&platform);
         Ok(Self(platform))
     }
 
@@ -137,6 +138,30 @@ impl PushPlatform {
             None,
         )?)?
         .context("Android did not return UnifiedPush distributors")
+    }
+
+    pub(super) fn distributor_icon(
+        &self,
+        id: &str,
+    ) -> Result<Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>> {
+        let rgba = self.with_env(|env| {
+            let id = env.new_string(id)?;
+            let result = env
+                .call_static_method(
+                    &self.0.bridge,
+                    jni_str!("distributorIcon"),
+                    jni_sig!("(Landroid/content/Context;Ljava/lang/String;)[B"),
+                    &[
+                        JValue::Object(self.0.context.as_ref()),
+                        JValue::Object(id.as_ref()),
+                    ],
+                )?
+                .l()?;
+            let array = env.cast_local::<jni::objects::JByteArray>(result)?;
+            env.convert_byte_array(array)
+        })?;
+        Ok((rgba.len() == 64 * 64 * 4)
+            .then(|| slint::SharedPixelBuffer::clone_from_slice(&rgba, 64, 64)))
     }
 
     pub(super) fn register(&self, instance: &str, distributor: &str, vapid: &str) -> Result<()> {
@@ -286,7 +311,10 @@ impl PushPlatform {
         })
     }
 
-    fn with_env<T>(&self, action: impl FnOnce(&mut Env<'_>) -> jni::errors::Result<T>) -> Result<T> {
+    fn with_env<T>(
+        &self,
+        action: impl FnOnce(&mut Env<'_>) -> jni::errors::Result<T>,
+    ) -> Result<T> {
         self.0
             .vm
             .attach_current_thread_for_scope(action)
