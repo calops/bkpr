@@ -63619,10 +63619,5718 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationGraphicalLaunchRef<'a> {
 }
 
     
+/// The table `DisplayTarget` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayTarget` in the file `crates/bkpr-protocol/src/wire/native.fbs:600`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayTarget{
+    
+        /// The field `session_instance_id` in the table `DisplayTarget`
+        pub session_instance_id: ::planus::alloc::string::String,
+        /// The field `pane_id` in the table `DisplayTarget`
+        pub pane_id: ::planus::alloc::string::String,
+        /// The field `source_id` in the table `DisplayTarget`
+        pub source_id: ::planus::alloc::string::String,
+        /// The field `source_generation` in the table `DisplayTarget`
+        pub source_generation: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayTarget {
+    fn default() -> Self {
+        Self {
+        session_instance_id: ::core::default::Default::default(),
+        pane_id: ::core::default::Default::default(),
+        source_id: ::core::default::Default::default(),
+        source_generation: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayTarget {
+    /// Creates a [DisplayTargetBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayTargetBuilder<()> {
+        DisplayTargetBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_session_instance_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_pane_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_source_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_source_generation: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_session_instance_id = field_session_instance_id.prepare(builder);let prepared_pane_id = field_pane_id.prepare(builder);let prepared_source_id = field_source_id.prepare(builder);let prepared_source_generation = field_source_generation.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        if prepared_source_generation.is_some() {table_writer.write_entry::<u64>(3);}table_writer.write_entry::<::planus::Offset<str>>(0);table_writer.write_entry::<::planus::Offset<str>>(1);table_writer.write_entry::<::planus::Offset<str>>(2);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_source_generation) = prepared_source_generation {object_writer.write::<_, _, 8>(&prepared_source_generation);}object_writer.write::<_, _, 4>(&prepared_session_instance_id);object_writer.write::<_, _, 4>(&prepared_pane_id);object_writer.write::<_, _, 4>(&prepared_source_id);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayTarget>> for DisplayTarget {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTarget> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayTarget>> for DisplayTarget {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayTarget>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayTarget> for DisplayTarget {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTarget> {
+        DisplayTarget::create(
+            builder,
+        
+            
+            &self.session_instance_id,
+            
+        
+            
+            &self.pane_id,
+            
+        
+            
+            &self.source_id,
+            
+        
+            
+            self.source_generation,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayTarget] type.
+///
+/// Can be created using the [DisplayTarget::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayTargetBuilder<State>(State);
+
+impl<
+    
+> DisplayTargetBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`session_instance_id` field](DisplayTarget#structfield.session_instance_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn session_instance_id<T0>(self, value: T0) -> DisplayTargetBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        DisplayTargetBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayTargetBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`pane_id` field](DisplayTarget#structfield.pane_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn pane_id<T1>(self, value: T1) -> DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayTargetBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayTargetBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`source_id` field](DisplayTarget#structfield.source_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn source_id<T2>(self, value: T2) -> DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;DisplayTargetBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> DisplayTargetBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )
+>
+{
+    /// Setter for the [`source_generation` field](DisplayTarget#structfield.source_generation).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn source_generation<T3>(self, value: T3) -> DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+    )>
+    where T3: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = self.0;DisplayTargetBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`source_generation` field](DisplayTarget#structfield.source_generation) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn source_generation_as_default(self) -> DisplayTargetBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.source_generation(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+> DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayTarget].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTarget>
+        where Self: ::planus::WriteAsOffset<DisplayTarget>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayTarget>> for DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayTarget>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTarget> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayTarget>> for DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayTarget>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayTarget>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T2: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T3: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<DisplayTarget> for DisplayTargetBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTarget> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        ) = &self.0;DisplayTarget::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayTarget].
+#[derive(Copy, Clone)]
+pub struct DisplayTargetRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayTargetRef<'a> {
+    
+        /// Getter for the [`session_instance_id` field](DisplayTarget#structfield.session_instance_id).
+        #[inline]
+        pub fn session_instance_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "DisplayTarget", "session_instance_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`pane_id` field](DisplayTarget#structfield.pane_id).
+        #[inline]
+        pub fn pane_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(1, "DisplayTarget", "pane_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`source_id` field](DisplayTarget#structfield.source_id).
+        #[inline]
+        pub fn source_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(2, "DisplayTarget", "source_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`source_generation` field](DisplayTarget#structfield.source_generation).
+        #[inline]
+        pub fn source_generation(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(3, "DisplayTarget", "source_generation")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayTargetRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayTargetRef");
+        f.field("session_instance_id", &self.session_instance_id());f.field("pane_id", &self.pane_id());f.field("source_id", &self.source_id());f.field("source_generation", &self.source_generation());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayTargetRef<'a>> for DisplayTarget {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayTargetRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            session_instance_id: ::core::convert::Into::into(value.session_instance_id()?),pane_id: ::core::convert::Into::into(value.pane_id()?),source_id: ::core::convert::Into::into(value.source_id()?),source_generation: ::core::convert::TryInto::try_into(value.source_generation()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayTargetRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayTargetRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayTargetRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayTarget>> for DisplayTarget {
+    type Value = ::planus::Offset<DisplayTarget>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayTarget>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayTargetRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayTargetRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayAgent` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayAgent` in the file `crates/bkpr-protocol/src/wire/native.fbs:606`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayAgent{
+    
+        /// The field `launch_id` in the table `DisplayAgent`
+        pub launch_id: ::planus::alloc::string::String,
+        /// The field `binding_generation` in the table `DisplayAgent`
+        pub binding_generation: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayAgent {
+    fn default() -> Self {
+        Self {
+        launch_id: ::core::default::Default::default(),
+        binding_generation: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayAgent {
+    /// Creates a [DisplayAgentBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayAgentBuilder<()> {
+        DisplayAgentBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_launch_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_binding_generation: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_launch_id = field_launch_id.prepare(builder);let prepared_binding_generation = field_binding_generation.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        if prepared_binding_generation.is_some() {table_writer.write_entry::<u64>(1);}table_writer.write_entry::<::planus::Offset<str>>(0);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_binding_generation) = prepared_binding_generation {object_writer.write::<_, _, 8>(&prepared_binding_generation);}object_writer.write::<_, _, 4>(&prepared_launch_id);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayAgent>> for DisplayAgent {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAgent> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayAgent>> for DisplayAgent {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayAgent>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayAgent> for DisplayAgent {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAgent> {
+        DisplayAgent::create(
+            builder,
+        
+            
+            &self.launch_id,
+            
+        
+            
+            self.binding_generation,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayAgent] type.
+///
+/// Can be created using the [DisplayAgent::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayAgentBuilder<State>(State);
+
+impl<
+    
+> DisplayAgentBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`launch_id` field](DisplayAgent#structfield.launch_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn launch_id<T0>(self, value: T0) -> DisplayAgentBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        DisplayAgentBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayAgentBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`binding_generation` field](DisplayAgent#structfield.binding_generation).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn binding_generation<T1>(self, value: T1) -> DisplayAgentBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u64, u64>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayAgentBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`binding_generation` field](DisplayAgent#structfield.binding_generation) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn binding_generation_as_default(self) -> DisplayAgentBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.binding_generation(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayAgentBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayAgent].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAgent>
+        where Self: ::planus::WriteAsOffset<DisplayAgent>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayAgent>> for DisplayAgentBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayAgent>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAgent> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayAgent>> for DisplayAgentBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayAgent>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayAgent>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+        T1: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<DisplayAgent> for DisplayAgentBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAgent> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;DisplayAgent::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayAgent].
+#[derive(Copy, Clone)]
+pub struct DisplayAgentRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayAgentRef<'a> {
+    
+        /// Getter for the [`launch_id` field](DisplayAgent#structfield.launch_id).
+        #[inline]
+        pub fn launch_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "DisplayAgent", "launch_id")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`binding_generation` field](DisplayAgent#structfield.binding_generation).
+        #[inline]
+        pub fn binding_generation(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "DisplayAgent", "binding_generation")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayAgentRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayAgentRef");
+        f.field("launch_id", &self.launch_id());f.field("binding_generation", &self.binding_generation());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayAgentRef<'a>> for DisplayAgent {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayAgentRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            launch_id: ::core::convert::Into::into(value.launch_id()?),binding_generation: ::core::convert::TryInto::try_into(value.binding_generation()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayAgentRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayAgentRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAgentRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayAgent>> for DisplayAgent {
+    type Value = ::planus::Offset<DisplayAgent>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayAgent>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayAgentRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAgentRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayGeometry` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayGeometry` in the file `crates/bkpr-protocol/src/wire/native.fbs:610`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayGeometry{
+    
+        /// The field `revision` in the table `DisplayGeometry`
+        pub revision: u64,
+        /// The field `width` in the table `DisplayGeometry`
+        pub width: u16,
+        /// The field `height` in the table `DisplayGeometry`
+        pub height: u16,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayGeometry {
+    fn default() -> Self {
+        Self {
+        revision: 0,
+        width: 0,
+        height: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayGeometry {
+    /// Creates a [DisplayGeometryBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayGeometryBuilder<()> {
+        DisplayGeometryBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_width: impl ::planus::WriteAsDefault<u16, u16>,
+        field_height: impl ::planus::WriteAsDefault<u16, u16>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_revision = field_revision.prepare(builder, &0);let prepared_width = field_width.prepare(builder, &0);let prepared_height = field_height.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<10> = ::core::default::Default::default();
+        if prepared_revision.is_some() {table_writer.write_entry::<u64>(0);}if prepared_width.is_some() {table_writer.write_entry::<u16>(1);}if prepared_height.is_some() {table_writer.write_entry::<u16>(2);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_revision) = prepared_revision {object_writer.write::<_, _, 8>(&prepared_revision);}if let ::core::option::Option::Some(prepared_width) = prepared_width {object_writer.write::<_, _, 2>(&prepared_width);}if let ::core::option::Option::Some(prepared_height) = prepared_height {object_writer.write::<_, _, 2>(&prepared_height);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayGeometry>> for DisplayGeometry {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGeometry> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayGeometry>> for DisplayGeometry {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayGeometry>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayGeometry> for DisplayGeometry {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGeometry> {
+        DisplayGeometry::create(
+            builder,
+        
+            
+            self.revision,
+            
+        
+            
+            self.width,
+            
+        
+            
+            self.height,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayGeometry] type.
+///
+/// Can be created using the [DisplayGeometry::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayGeometryBuilder<State>(State);
+
+impl<
+    
+> DisplayGeometryBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`revision` field](DisplayGeometry#structfield.revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision<T0>(self, value: T0) -> DisplayGeometryBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayGeometryBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`revision` field](DisplayGeometry#structfield.revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision_as_default(self) -> DisplayGeometryBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayGeometryBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`width` field](DisplayGeometry#structfield.width).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn width<T1>(self, value: T1) -> DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u16, u16>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayGeometryBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`width` field](DisplayGeometry#structfield.width) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn width_as_default(self) -> DisplayGeometryBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.width(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayGeometryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`height` field](DisplayGeometry#structfield.height).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn height<T2>(self, value: T2) -> DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsDefault<u16, u16>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;DisplayGeometryBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`height` field](DisplayGeometry#structfield.height) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn height_as_default(self) -> DisplayGeometryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.height(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayGeometry].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGeometry>
+        where Self: ::planus::WriteAsOffset<DisplayGeometry>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u16, u16>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayGeometry>> for DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayGeometry>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGeometry> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u16, u16>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayGeometry>> for DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayGeometry>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayGeometry>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u16, u16>,
+    
+> ::planus::WriteAsOffset<DisplayGeometry> for DisplayGeometryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGeometry> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = &self.0;DisplayGeometry::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayGeometry].
+#[derive(Copy, Clone)]
+pub struct DisplayGeometryRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayGeometryRef<'a> {
+    
+        /// Getter for the [`revision` field](DisplayGeometry#structfield.revision).
+        #[inline]
+        pub fn revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayGeometry", "revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`width` field](DisplayGeometry#structfield.width).
+        #[inline]
+        pub fn width(&self) -> ::planus::Result<u16> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "DisplayGeometry", "width")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`height` field](DisplayGeometry#structfield.height).
+        #[inline]
+        pub fn height(&self) -> ::planus::Result<u16> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(2, "DisplayGeometry", "height")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayGeometryRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayGeometryRef");
+        f.field("revision", &self.revision());f.field("width", &self.width());f.field("height", &self.height());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayGeometryRef<'a>> for DisplayGeometry {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayGeometryRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            revision: ::core::convert::TryInto::try_into(value.revision()?)?,width: ::core::convert::TryInto::try_into(value.width()?)?,height: ::core::convert::TryInto::try_into(value.height()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayGeometryRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayGeometryRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayGeometryRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayGeometry>> for DisplayGeometry {
+    type Value = ::planus::Offset<DisplayGeometry>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayGeometry>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayGeometryRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayGeometryRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayKey` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:611`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayKey{
+    
+        /// The field `keysym` in the table `DisplayKey`
+        pub keysym: u32,
+        /// The field `down` in the table `DisplayKey`
+        pub down: bool,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayKey {
+    fn default() -> Self {
+        Self {
+        keysym: 0,
+        down: false,
+        
+        }
+    }
+}
+
+
+impl DisplayKey {
+    /// Creates a [DisplayKeyBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayKeyBuilder<()> {
+        DisplayKeyBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_keysym: impl ::planus::WriteAsDefault<u32, u32>,
+        field_down: impl ::planus::WriteAsDefault<bool, bool>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_keysym = field_keysym.prepare(builder, &0);let prepared_down = field_down.prepare(builder, &false);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        if prepared_keysym.is_some() {table_writer.write_entry::<u32>(0);}if prepared_down.is_some() {table_writer.write_entry::<bool>(1);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_keysym) = prepared_keysym {object_writer.write::<_, _, 4>(&prepared_keysym);}if let ::core::option::Option::Some(prepared_down) = prepared_down {object_writer.write::<_, _, 1>(&prepared_down);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayKey>> for DisplayKey {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayKey> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayKey>> for DisplayKey {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayKey>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayKey> for DisplayKey {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayKey> {
+        DisplayKey::create(
+            builder,
+        
+            
+            self.keysym,
+            
+        
+            
+            self.down,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayKey] type.
+///
+/// Can be created using the [DisplayKey::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayKeyBuilder<State>(State);
+
+impl<
+    
+> DisplayKeyBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`keysym` field](DisplayKey#structfield.keysym).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn keysym<T0>(self, value: T0) -> DisplayKeyBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u32, u32>
+    {
+        DisplayKeyBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`keysym` field](DisplayKey#structfield.keysym) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn keysym_as_default(self) -> DisplayKeyBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.keysym(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayKeyBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`down` field](DisplayKey#structfield.down).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn down<T1>(self, value: T1) -> DisplayKeyBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayKeyBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`down` field](DisplayKey#structfield.down) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn down_as_default(self) -> DisplayKeyBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.down(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayKeyBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayKey].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayKey>
+        where Self: ::planus::WriteAsOffset<DisplayKey>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayKey>> for DisplayKeyBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayKey>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayKey> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayKey>> for DisplayKeyBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayKey>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayKey>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u32, u32>,
+    
+        T1: ::planus::WriteAsDefault<bool, bool>,
+    
+> ::planus::WriteAsOffset<DisplayKey> for DisplayKeyBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayKey> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;DisplayKey::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayKey].
+#[derive(Copy, Clone)]
+pub struct DisplayKeyRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayKeyRef<'a> {
+    
+        /// Getter for the [`keysym` field](DisplayKey#structfield.keysym).
+        #[inline]
+        pub fn keysym(&self) -> ::planus::Result<u32> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayKey", "keysym")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`down` field](DisplayKey#structfield.down).
+        #[inline]
+        pub fn down(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "DisplayKey", "down")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayKeyRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayKeyRef");
+        f.field("keysym", &self.keysym());f.field("down", &self.down());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayKeyRef<'a>> for DisplayKey {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayKeyRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            keysym: ::core::convert::TryInto::try_into(value.keysym()?)?,down: ::core::convert::TryInto::try_into(value.down()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayKeyRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayKeyRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayKeyRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayKey>> for DisplayKey {
+    type Value = ::planus::Offset<DisplayKey>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayKey>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayKeyRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayKeyRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayPointer` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayPointer` in the file `crates/bkpr-protocol/src/wire/native.fbs:612`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayPointer{
+    
+        /// The field `x` in the table `DisplayPointer`
+        pub x: u16,
+        /// The field `y` in the table `DisplayPointer`
+        pub y: u16,
+        /// The field `buttons` in the table `DisplayPointer`
+        pub buttons: u8,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayPointer {
+    fn default() -> Self {
+        Self {
+        x: 0,
+        y: 0,
+        buttons: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayPointer {
+    /// Creates a [DisplayPointerBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayPointerBuilder<()> {
+        DisplayPointerBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_x: impl ::planus::WriteAsDefault<u16, u16>,
+        field_y: impl ::planus::WriteAsDefault<u16, u16>,
+        field_buttons: impl ::planus::WriteAsDefault<u8, u8>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_x = field_x.prepare(builder, &0);let prepared_y = field_y.prepare(builder, &0);let prepared_buttons = field_buttons.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<10> = ::core::default::Default::default();
+        if prepared_x.is_some() {table_writer.write_entry::<u16>(0);}if prepared_y.is_some() {table_writer.write_entry::<u16>(1);}if prepared_buttons.is_some() {table_writer.write_entry::<u8>(2);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_x) = prepared_x {object_writer.write::<_, _, 2>(&prepared_x);}if let ::core::option::Option::Some(prepared_y) = prepared_y {object_writer.write::<_, _, 2>(&prepared_y);}if let ::core::option::Option::Some(prepared_buttons) = prepared_buttons {object_writer.write::<_, _, 1>(&prepared_buttons);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayPointer>> for DisplayPointer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPointer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayPointer>> for DisplayPointer {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayPointer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayPointer> for DisplayPointer {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPointer> {
+        DisplayPointer::create(
+            builder,
+        
+            
+            self.x,
+            
+        
+            
+            self.y,
+            
+        
+            
+            self.buttons,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayPointer] type.
+///
+/// Can be created using the [DisplayPointer::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayPointerBuilder<State>(State);
+
+impl<
+    
+> DisplayPointerBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`x` field](DisplayPointer#structfield.x).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn x<T0>(self, value: T0) -> DisplayPointerBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u16, u16>
+    {
+        DisplayPointerBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`x` field](DisplayPointer#structfield.x) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn x_as_default(self) -> DisplayPointerBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.x(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayPointerBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`y` field](DisplayPointer#structfield.y).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn y<T1>(self, value: T1) -> DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u16, u16>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayPointerBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`y` field](DisplayPointer#structfield.y) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn y_as_default(self) -> DisplayPointerBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.y(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayPointerBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`buttons` field](DisplayPointer#structfield.buttons).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn buttons<T2>(self, value: T2) -> DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsDefault<u8, u8>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;DisplayPointerBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`buttons` field](DisplayPointer#structfield.buttons) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn buttons_as_default(self) -> DisplayPointerBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.buttons(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayPointer].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPointer>
+        where Self: ::planus::WriteAsOffset<DisplayPointer>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u16, u16>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u8, u8>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayPointer>> for DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayPointer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPointer> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u16, u16>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u8, u8>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayPointer>> for DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayPointer>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayPointer>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u16, u16>,
+    
+        T1: ::planus::WriteAsDefault<u16, u16>,
+    
+        T2: ::planus::WriteAsDefault<u8, u8>,
+    
+> ::planus::WriteAsOffset<DisplayPointer> for DisplayPointerBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPointer> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = &self.0;DisplayPointer::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayPointer].
+#[derive(Copy, Clone)]
+pub struct DisplayPointerRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayPointerRef<'a> {
+    
+        /// Getter for the [`x` field](DisplayPointer#structfield.x).
+        #[inline]
+        pub fn x(&self) -> ::planus::Result<u16> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayPointer", "x")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`y` field](DisplayPointer#structfield.y).
+        #[inline]
+        pub fn y(&self) -> ::planus::Result<u16> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "DisplayPointer", "y")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`buttons` field](DisplayPointer#structfield.buttons).
+        #[inline]
+        pub fn buttons(&self) -> ::planus::Result<u8> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(2, "DisplayPointer", "buttons")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayPointerRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayPointerRef");
+        f.field("x", &self.x());f.field("y", &self.y());f.field("buttons", &self.buttons());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayPointerRef<'a>> for DisplayPointer {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayPointerRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            x: ::core::convert::TryInto::try_into(value.x()?)?,y: ::core::convert::TryInto::try_into(value.y()?)?,buttons: ::core::convert::TryInto::try_into(value.buttons()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayPointerRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayPointerRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayPointerRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayPointer>> for DisplayPointer {
+    type Value = ::planus::Offset<DisplayPointer>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayPointer>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayPointerRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayPointerRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `DisplayInput` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `DisplayInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:613`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum DisplayInput{
+    
+        /// The variant of type `DisplayKey` in the union `DisplayInput`
+        DisplayKey(::planus::alloc::boxed::Box<self::DisplayKey>),
+    
+        /// The variant of type `DisplayPointer` in the union `DisplayInput`
+        DisplayPointer(::planus::alloc::boxed::Box<self::DisplayPointer>),
+    
+}
+
+
+impl DisplayInput {
+    /// Creates a [DisplayInputBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayInputBuilder<::planus::Uninitialized> {
+        DisplayInputBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_display_key(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayKey>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_pointer(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayPointer>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<DisplayInput> for DisplayInput {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::DisplayKey(value) => Self::create_display_key(builder, value),
+            Self::DisplayPointer(value) => Self::create_display_pointer(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<DisplayInput> for DisplayInput {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayInput] type.
+///
+/// Can be created using the [DisplayInput::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayInputBuilder<T>(T);
+
+impl DisplayInputBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`DisplayKey` variant](DisplayInput#variant.DisplayKey).
+    #[inline]
+    pub fn display_key<T>(
+        self,
+        value: T,
+    ) -> DisplayInputBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayKey> {
+        DisplayInputBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayPointer` variant](DisplayInput#variant.DisplayPointer).
+    #[inline]
+    pub fn display_pointer<T>(
+        self,
+        value: T,
+    ) -> DisplayInputBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayPointer> {
+        DisplayInputBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> DisplayInputBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [DisplayInput].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayInput>
+        where Self: ::planus::WriteAsUnion<DisplayInput>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<DisplayInput> for DisplayInputBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayKey>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayInput> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayInput> for DisplayInputBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayKey>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayInput>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayInput> for DisplayInputBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayPointer>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayInput> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayInput> for DisplayInputBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayPointer>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayInput>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [DisplayInput].
+#[derive(Copy, Clone, Debug)]
+pub enum DisplayInputRef<'a>{
+    DisplayKey(self::DisplayKeyRef<'a>),
+    DisplayPointer(self::DisplayPointerRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<DisplayInputRef<'a>> for DisplayInput {
+    type Error = ::planus::Error;
+
+    fn try_from(value: DisplayInputRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                DisplayInputRef::DisplayKey(value) => Self::DisplayKey(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayInputRef::DisplayPointer(value) => Self::DisplayPointer(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for DisplayInputRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::DisplayKey(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::DisplayPointer(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for DisplayInputRef<'a> {
+    const VECTOR_NAME: &'static str = "[DisplayInputRef]";
+}
+
+
+    
+/// The table `DisplayOpen` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayOpen` in the file `crates/bkpr-protocol/src/wire/native.fbs:614`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayOpen{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayOpen {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl DisplayOpen {
+    /// Creates a [DisplayOpenBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayOpenBuilder<()> {
+        DisplayOpenBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayOpen>> for DisplayOpen {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpen> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayOpen>> for DisplayOpen {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayOpen>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayOpen> for DisplayOpen {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpen> {
+        DisplayOpen::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayOpen] type.
+///
+/// Can be created using the [DisplayOpen::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayOpenBuilder<State>(State);
+
+
+
+impl<
+    
+> DisplayOpenBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayOpen].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpen>
+        where Self: ::planus::WriteAsOffset<DisplayOpen>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<DisplayOpen>> for DisplayOpenBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayOpen>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpen> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayOpen>> for DisplayOpenBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayOpen>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayOpen>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<DisplayOpen> for DisplayOpenBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpen> {
+        DisplayOpen::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayOpen].
+#[derive(Copy, Clone)]
+pub struct DisplayOpenRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayOpenRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayOpenRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayOpenRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayOpenRef<'a>> for DisplayOpen {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: DisplayOpenRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayOpenRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayOpenRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayOpenRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayOpen>> for DisplayOpen {
+    type Value = ::planus::Offset<DisplayOpen>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayOpen>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayOpenRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayInspect` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:615`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayInspect{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayInspect {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl DisplayInspect {
+    /// Creates a [DisplayInspectBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayInspectBuilder<()> {
+        DisplayInspectBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayInspect>> for DisplayInspect {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayInspect> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayInspect>> for DisplayInspect {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayInspect>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayInspect> for DisplayInspect {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayInspect> {
+        DisplayInspect::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayInspect] type.
+///
+/// Can be created using the [DisplayInspect::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayInspectBuilder<State>(State);
+
+
+
+impl<
+    
+> DisplayInspectBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayInspect].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayInspect>
+        where Self: ::planus::WriteAsOffset<DisplayInspect>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<DisplayInspect>> for DisplayInspectBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayInspect>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayInspect> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayInspect>> for DisplayInspectBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayInspect>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayInspect>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<DisplayInspect> for DisplayInspectBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayInspect> {
+        DisplayInspect::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayInspect].
+#[derive(Copy, Clone)]
+pub struct DisplayInspectRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayInspectRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayInspectRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayInspectRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayInspectRef<'a>> for DisplayInspect {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: DisplayInspectRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayInspectRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayInspectRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayInspectRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayInspect>> for DisplayInspect {
+    type Value = ::planus::Offset<DisplayInspect>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayInspect>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayInspectRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayInspectRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayGrant` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:616`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayGrant{
+    
+        /// The field `expected_revision` in the table `DisplayGrant`
+        pub expected_revision: u64,
+        /// The field `agent` in the table `DisplayGrant`
+        pub agent: ::planus::alloc::boxed::Box<self::DisplayAgent>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayGrant {
+    fn default() -> Self {
+        Self {
+        expected_revision: 0,
+        agent: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl DisplayGrant {
+    /// Creates a [DisplayGrantBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayGrantBuilder<()> {
+        DisplayGrantBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_expected_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_agent: impl ::planus::WriteAs<::planus::Offset<self::DisplayAgent>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_expected_revision = field_expected_revision.prepare(builder, &0);let prepared_agent = field_agent.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        if prepared_expected_revision.is_some() {table_writer.write_entry::<u64>(0);}table_writer.write_entry::<::planus::Offset<self::DisplayAgent>>(1);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_expected_revision) = prepared_expected_revision {object_writer.write::<_, _, 8>(&prepared_expected_revision);}object_writer.write::<_, _, 4>(&prepared_agent);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayGrant>> for DisplayGrant {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGrant> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayGrant>> for DisplayGrant {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayGrant>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayGrant> for DisplayGrant {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGrant> {
+        DisplayGrant::create(
+            builder,
+        
+            
+            self.expected_revision,
+            
+        
+            
+            &self.agent,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayGrant] type.
+///
+/// Can be created using the [DisplayGrant::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayGrantBuilder<State>(State);
+
+impl<
+    
+> DisplayGrantBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`expected_revision` field](DisplayGrant#structfield.expected_revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision<T0>(self, value: T0) -> DisplayGrantBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayGrantBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`expected_revision` field](DisplayGrant#structfield.expected_revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision_as_default(self) -> DisplayGrantBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.expected_revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayGrantBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`agent` field](DisplayGrant#structfield.agent).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn agent<T1>(self, value: T1) -> DisplayGrantBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<self::DisplayAgent>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayGrantBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayGrantBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayGrant].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGrant>
+        where Self: ::planus::WriteAsOffset<DisplayGrant>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayAgent>>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayGrant>> for DisplayGrantBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayGrant>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGrant> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayAgent>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayGrant>> for DisplayGrantBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayGrant>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayGrant>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayAgent>>,
+    
+> ::planus::WriteAsOffset<DisplayGrant> for DisplayGrantBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayGrant> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;DisplayGrant::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayGrant].
+#[derive(Copy, Clone)]
+pub struct DisplayGrantRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayGrantRef<'a> {
+    
+        /// Getter for the [`expected_revision` field](DisplayGrant#structfield.expected_revision).
+        #[inline]
+        pub fn expected_revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayGrant", "expected_revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`agent` field](DisplayGrant#structfield.agent).
+        #[inline]
+        pub fn agent(&self) -> ::planus::Result<self::DisplayAgentRef<'a>> {
+            
+            
+              
+              self.0.access_required(1, "DisplayGrant", "agent")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayGrantRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayGrantRef");
+        f.field("expected_revision", &self.expected_revision());f.field("agent", &self.agent());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayGrantRef<'a>> for DisplayGrant {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayGrantRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            expected_revision: ::core::convert::TryInto::try_into(value.expected_revision()?)?,agent: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.agent()?)?),
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayGrantRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayGrantRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayGrantRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayGrant>> for DisplayGrant {
+    type Value = ::planus::Offset<DisplayGrant>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayGrant>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayGrantRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayGrantRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayRevoke` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayRevoke` in the file `crates/bkpr-protocol/src/wire/native.fbs:617`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayRevoke{
+    
+        /// The field `expected_revision` in the table `DisplayRevoke`
+        pub expected_revision: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayRevoke {
+    fn default() -> Self {
+        Self {
+        expected_revision: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayRevoke {
+    /// Creates a [DisplayRevokeBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayRevokeBuilder<()> {
+        DisplayRevokeBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_expected_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_expected_revision = field_expected_revision.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_expected_revision.is_some() {table_writer.write_entry::<u64>(0);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_expected_revision) = prepared_expected_revision {object_writer.write::<_, _, 8>(&prepared_expected_revision);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayRevoke>> for DisplayRevoke {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRevoke> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayRevoke>> for DisplayRevoke {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayRevoke>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayRevoke> for DisplayRevoke {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRevoke> {
+        DisplayRevoke::create(
+            builder,
+        
+            
+            self.expected_revision,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayRevoke] type.
+///
+/// Can be created using the [DisplayRevoke::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayRevokeBuilder<State>(State);
+
+impl<
+    
+> DisplayRevokeBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`expected_revision` field](DisplayRevoke#structfield.expected_revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision<T0>(self, value: T0) -> DisplayRevokeBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayRevokeBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`expected_revision` field](DisplayRevoke#structfield.expected_revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision_as_default(self) -> DisplayRevokeBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.expected_revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> DisplayRevokeBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayRevoke].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRevoke>
+        where Self: ::planus::WriteAsOffset<DisplayRevoke>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayRevoke>> for DisplayRevokeBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayRevoke>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRevoke> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayRevoke>> for DisplayRevokeBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayRevoke>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayRevoke>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<DisplayRevoke> for DisplayRevokeBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRevoke> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayRevoke::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayRevoke].
+#[derive(Copy, Clone)]
+pub struct DisplayRevokeRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayRevokeRef<'a> {
+    
+        /// Getter for the [`expected_revision` field](DisplayRevoke#structfield.expected_revision).
+        #[inline]
+        pub fn expected_revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayRevoke", "expected_revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayRevokeRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayRevokeRef");
+        f.field("expected_revision", &self.expected_revision());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayRevokeRef<'a>> for DisplayRevoke {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayRevokeRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            expected_revision: ::core::convert::TryInto::try_into(value.expected_revision()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayRevokeRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayRevokeRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayRevokeRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayRevoke>> for DisplayRevoke {
+    type Value = ::planus::Offset<DisplayRevoke>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayRevoke>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayRevokeRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayRevokeRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayTakeover` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayTakeover` in the file `crates/bkpr-protocol/src/wire/native.fbs:618`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayTakeover{
+    
+        /// The field `expected_revision` in the table `DisplayTakeover`
+        pub expected_revision: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayTakeover {
+    fn default() -> Self {
+        Self {
+        expected_revision: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayTakeover {
+    /// Creates a [DisplayTakeoverBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayTakeoverBuilder<()> {
+        DisplayTakeoverBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_expected_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_expected_revision = field_expected_revision.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_expected_revision.is_some() {table_writer.write_entry::<u64>(0);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_expected_revision) = prepared_expected_revision {object_writer.write::<_, _, 8>(&prepared_expected_revision);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayTakeover>> for DisplayTakeover {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTakeover> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayTakeover>> for DisplayTakeover {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayTakeover>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayTakeover> for DisplayTakeover {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTakeover> {
+        DisplayTakeover::create(
+            builder,
+        
+            
+            self.expected_revision,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayTakeover] type.
+///
+/// Can be created using the [DisplayTakeover::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayTakeoverBuilder<State>(State);
+
+impl<
+    
+> DisplayTakeoverBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`expected_revision` field](DisplayTakeover#structfield.expected_revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision<T0>(self, value: T0) -> DisplayTakeoverBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayTakeoverBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`expected_revision` field](DisplayTakeover#structfield.expected_revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn expected_revision_as_default(self) -> DisplayTakeoverBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.expected_revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> DisplayTakeoverBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayTakeover].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTakeover>
+        where Self: ::planus::WriteAsOffset<DisplayTakeover>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayTakeover>> for DisplayTakeoverBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayTakeover>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTakeover> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayTakeover>> for DisplayTakeoverBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayTakeover>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayTakeover>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<DisplayTakeover> for DisplayTakeoverBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayTakeover> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayTakeover::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayTakeover].
+#[derive(Copy, Clone)]
+pub struct DisplayTakeoverRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayTakeoverRef<'a> {
+    
+        /// Getter for the [`expected_revision` field](DisplayTakeover#structfield.expected_revision).
+        #[inline]
+        pub fn expected_revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayTakeover", "expected_revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayTakeoverRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayTakeoverRef");
+        f.field("expected_revision", &self.expected_revision());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayTakeoverRef<'a>> for DisplayTakeover {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayTakeoverRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            expected_revision: ::core::convert::TryInto::try_into(value.expected_revision()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayTakeoverRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayTakeoverRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayTakeoverRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayTakeover>> for DisplayTakeover {
+    type Value = ::planus::Offset<DisplayTakeover>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayTakeover>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayTakeoverRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayTakeoverRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplaySend` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplaySend` in the file `crates/bkpr-protocol/src/wire/native.fbs:619`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplaySend{
+    
+        /// The field `control_revision` in the table `DisplaySend`
+        pub control_revision: u64,
+        /// The field `geometry` in the table `DisplaySend`
+        pub geometry: ::planus::alloc::boxed::Box<self::DisplayGeometry>,
+        /// The field `input` in the table `DisplaySend`
+        pub input: self::DisplayInput,}
+
+
+
+impl DisplaySend {
+    /// Creates a [DisplaySendBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplaySendBuilder<()> {
+        DisplaySendBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_control_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_geometry: impl ::planus::WriteAs<::planus::Offset<self::DisplayGeometry>>,
+        field_input: impl ::planus::WriteAsUnion<self::DisplayInput>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_control_revision = field_control_revision.prepare(builder, &0);let prepared_geometry = field_geometry.prepare(builder);let prepared_input = field_input.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        if prepared_control_revision.is_some() {table_writer.write_entry::<u64>(0);}table_writer.write_entry::<::planus::Offset<self::DisplayGeometry>>(1);table_writer.write_entry::<::planus::Offset<self::DisplayInput>>(3);table_writer.write_entry::<u8>(2);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_control_revision) = prepared_control_revision {object_writer.write::<_, _, 8>(&prepared_control_revision);}object_writer.write::<_, _, 4>(&prepared_geometry);object_writer.write::<_, _, 4>(&prepared_input.offset());object_writer.write::<_, _, 1>(&prepared_input.tag());
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplaySend>> for DisplaySend {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplaySend> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplaySend>> for DisplaySend {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplaySend>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplaySend> for DisplaySend {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplaySend> {
+        DisplaySend::create(
+            builder,
+        
+            
+            self.control_revision,
+            
+        
+            
+            &self.geometry,
+            
+        
+            
+            &self.input,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplaySend] type.
+///
+/// Can be created using the [DisplaySend::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplaySendBuilder<State>(State);
+
+impl<
+    
+> DisplaySendBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`control_revision` field](DisplaySend#structfield.control_revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn control_revision<T0>(self, value: T0) -> DisplaySendBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplaySendBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`control_revision` field](DisplaySend#structfield.control_revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn control_revision_as_default(self) -> DisplaySendBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.control_revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplaySendBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`geometry` field](DisplaySend#structfield.geometry).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn geometry<T1>(self, value: T1) -> DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAs<::planus::Offset<self::DisplayGeometry>>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplaySendBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplaySendBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`input` field](DisplaySend#structfield.input).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn input<T2>(self, value: T2) -> DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsUnion<self::DisplayInput>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;DisplaySendBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplaySend].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplaySend>
+        where Self: ::planus::WriteAsOffset<DisplaySend>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayGeometry>>,
+    
+        T2: ::planus::WriteAsUnion<self::DisplayInput>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplaySend>> for DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplaySend>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplaySend> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayGeometry>>,
+    
+        T2: ::planus::WriteAsUnion<self::DisplayInput>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplaySend>> for DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplaySend>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplaySend>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAs<::planus::Offset<self::DisplayGeometry>>,
+    
+        T2: ::planus::WriteAsUnion<self::DisplayInput>,
+    
+> ::planus::WriteAsOffset<DisplaySend> for DisplaySendBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplaySend> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = &self.0;DisplaySend::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplaySend].
+#[derive(Copy, Clone)]
+pub struct DisplaySendRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplaySendRef<'a> {
+    
+        /// Getter for the [`control_revision` field](DisplaySend#structfield.control_revision).
+        #[inline]
+        pub fn control_revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplaySend", "control_revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`geometry` field](DisplaySend#structfield.geometry).
+        #[inline]
+        pub fn geometry(&self) -> ::planus::Result<self::DisplayGeometryRef<'a>> {
+            
+            
+              
+              self.0.access_required(1, "DisplaySend", "geometry")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`input` field](DisplaySend#structfield.input).
+        #[inline]
+        pub fn input(&self) -> ::planus::Result<self::DisplayInputRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(2, "DisplaySend", "input")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplaySendRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplaySendRef");
+        f.field("control_revision", &self.control_revision());f.field("geometry", &self.geometry());f.field("input", &self.input());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplaySendRef<'a>> for DisplaySend {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplaySendRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            control_revision: ::core::convert::TryInto::try_into(value.control_revision()?)?,geometry: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.geometry()?)?),input: ::core::convert::TryInto::try_into(value.input()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplaySendRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplaySendRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplaySendRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplaySend>> for DisplaySend {
+    type Value = ::planus::Offset<DisplaySend>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplaySend>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplaySendRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplaySendRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayRelease` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:624`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayRelease{
+    
+        /// The field `control_revision` in the table `DisplayRelease`
+        pub control_revision: u64,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayRelease {
+    fn default() -> Self {
+        Self {
+        control_revision: 0,
+        
+        }
+    }
+}
+
+
+impl DisplayRelease {
+    /// Creates a [DisplayReleaseBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayReleaseBuilder<()> {
+        DisplayReleaseBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_control_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_control_revision = field_control_revision.prepare(builder, &0);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_control_revision.is_some() {table_writer.write_entry::<u64>(0);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_control_revision) = prepared_control_revision {object_writer.write::<_, _, 8>(&prepared_control_revision);}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayRelease>> for DisplayRelease {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRelease> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayRelease>> for DisplayRelease {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayRelease>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayRelease> for DisplayRelease {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRelease> {
+        DisplayRelease::create(
+            builder,
+        
+            
+            self.control_revision,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayRelease] type.
+///
+/// Can be created using the [DisplayRelease::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayReleaseBuilder<State>(State);
+
+impl<
+    
+> DisplayReleaseBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`control_revision` field](DisplayRelease#structfield.control_revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn control_revision<T0>(self, value: T0) -> DisplayReleaseBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayReleaseBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`control_revision` field](DisplayRelease#structfield.control_revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn control_revision_as_default(self) -> DisplayReleaseBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.control_revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> DisplayReleaseBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayRelease].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRelease>
+        where Self: ::planus::WriteAsOffset<DisplayRelease>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayRelease>> for DisplayReleaseBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayRelease>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRelease> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayRelease>> for DisplayReleaseBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayRelease>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayRelease>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+> ::planus::WriteAsOffset<DisplayRelease> for DisplayReleaseBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayRelease> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayRelease::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayRelease].
+#[derive(Copy, Clone)]
+pub struct DisplayReleaseRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayReleaseRef<'a> {
+    
+        /// Getter for the [`control_revision` field](DisplayRelease#structfield.control_revision).
+        #[inline]
+        pub fn control_revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayRelease", "control_revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayReleaseRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayReleaseRef");
+        f.field("control_revision", &self.control_revision());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayReleaseRef<'a>> for DisplayRelease {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayReleaseRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            control_revision: ::core::convert::TryInto::try_into(value.control_revision()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayReleaseRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayReleaseRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayReleaseRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayRelease>> for DisplayRelease {
+    type Value = ::planus::Offset<DisplayRelease>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayRelease>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayReleaseRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayReleaseRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `DisplayAction` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `DisplayAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:625`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum DisplayAction{
+    
+        /// The variant of type `DisplayOpen` in the union `DisplayAction`
+        DisplayOpen(::planus::alloc::boxed::Box<self::DisplayOpen>),
+    
+        /// The variant of type `DisplayInspect` in the union `DisplayAction`
+        DisplayInspect(::planus::alloc::boxed::Box<self::DisplayInspect>),
+    
+        /// The variant of type `DisplayGrant` in the union `DisplayAction`
+        DisplayGrant(::planus::alloc::boxed::Box<self::DisplayGrant>),
+    
+        /// The variant of type `DisplayRevoke` in the union `DisplayAction`
+        DisplayRevoke(::planus::alloc::boxed::Box<self::DisplayRevoke>),
+    
+        /// The variant of type `DisplayTakeover` in the union `DisplayAction`
+        DisplayTakeover(::planus::alloc::boxed::Box<self::DisplayTakeover>),
+    
+        /// The variant of type `DisplaySend` in the union `DisplayAction`
+        DisplaySend(::planus::alloc::boxed::Box<self::DisplaySend>),
+    
+        /// The variant of type `DisplayRelease` in the union `DisplayAction`
+        DisplayRelease(::planus::alloc::boxed::Box<self::DisplayRelease>),
+    
+}
+
+
+impl DisplayAction {
+    /// Creates a [DisplayActionBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayActionBuilder<::planus::Uninitialized> {
+        DisplayActionBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_display_open(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayOpen>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_inspect(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayInspect>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_grant(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayGrant>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(3, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_revoke(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayRevoke>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(4, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_takeover(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayTakeover>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(5, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_send(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplaySend>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(6, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_release(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayRelease>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(7, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<DisplayAction> for DisplayAction {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::DisplayOpen(value) => Self::create_display_open(builder, value),
+            Self::DisplayInspect(value) => Self::create_display_inspect(builder, value),
+            Self::DisplayGrant(value) => Self::create_display_grant(builder, value),
+            Self::DisplayRevoke(value) => Self::create_display_revoke(builder, value),
+            Self::DisplayTakeover(value) => Self::create_display_takeover(builder, value),
+            Self::DisplaySend(value) => Self::create_display_send(builder, value),
+            Self::DisplayRelease(value) => Self::create_display_release(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayAction {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayAction] type.
+///
+/// Can be created using the [DisplayAction::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayActionBuilder<T>(T);
+
+impl DisplayActionBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`DisplayOpen` variant](DisplayAction#variant.DisplayOpen).
+    #[inline]
+    pub fn display_open<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayOpen> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayInspect` variant](DisplayAction#variant.DisplayInspect).
+    #[inline]
+    pub fn display_inspect<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayInspect> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayGrant` variant](DisplayAction#variant.DisplayGrant).
+    #[inline]
+    pub fn display_grant<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<3, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayGrant> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayRevoke` variant](DisplayAction#variant.DisplayRevoke).
+    #[inline]
+    pub fn display_revoke<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<4, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayRevoke> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayTakeover` variant](DisplayAction#variant.DisplayTakeover).
+    #[inline]
+    pub fn display_takeover<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<5, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayTakeover> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplaySend` variant](DisplayAction#variant.DisplaySend).
+    #[inline]
+    pub fn display_send<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<6, T>>
+        where T: ::planus::WriteAsOffset<self::DisplaySend> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayRelease` variant](DisplayAction#variant.DisplayRelease).
+    #[inline]
+    pub fn display_release<T>(
+        self,
+        value: T,
+    ) -> DisplayActionBuilder<::planus::Initialized<7, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayRelease> {
+        DisplayActionBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> DisplayActionBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [DisplayAction].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction>
+        where Self: ::planus::WriteAsUnion<DisplayAction>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayOpen>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayOpen>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayInspect>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayInspect>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayGrant>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(3, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayGrant>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<4, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayRevoke>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(4, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<4, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayRevoke>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<5, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayTakeover>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(5, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<5, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayTakeover>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<6, T>>
+    where T: ::planus::WriteAsOffset<self::DisplaySend>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(6, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<6, T>>
+    where T: ::planus::WriteAsOffset<self::DisplaySend>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<7, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayRelease>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayAction> {
+        ::planus::UnionOffset::new(7, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayAction> for DisplayActionBuilder<::planus::Initialized<7, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayRelease>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayAction>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [DisplayAction].
+#[derive(Copy, Clone, Debug)]
+pub enum DisplayActionRef<'a>{
+    DisplayOpen(self::DisplayOpenRef<'a>),
+    DisplayInspect(self::DisplayInspectRef<'a>),
+    DisplayGrant(self::DisplayGrantRef<'a>),
+    DisplayRevoke(self::DisplayRevokeRef<'a>),
+    DisplayTakeover(self::DisplayTakeoverRef<'a>),
+    DisplaySend(self::DisplaySendRef<'a>),
+    DisplayRelease(self::DisplayReleaseRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<DisplayActionRef<'a>> for DisplayAction {
+    type Error = ::planus::Error;
+
+    fn try_from(value: DisplayActionRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                DisplayActionRef::DisplayOpen(value) => Self::DisplayOpen(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplayInspect(value) => Self::DisplayInspect(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplayGrant(value) => Self::DisplayGrant(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplayRevoke(value) => Self::DisplayRevoke(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplayTakeover(value) => Self::DisplayTakeover(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplaySend(value) => Self::DisplaySend(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayActionRef::DisplayRelease(value) => Self::DisplayRelease(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for DisplayActionRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::DisplayOpen(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::DisplayInspect(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::DisplayGrant(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::DisplayRevoke(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::DisplayTakeover(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::DisplaySend(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::DisplayRelease(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for DisplayActionRef<'a> {
+    const VECTOR_NAME: &'static str = "[DisplayActionRef]";
+}
+
+
+    
+/// The table `OperationDisplay` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `OperationDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:628`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct OperationDisplay{
+    
+        /// The field `target` in the table `OperationDisplay`
+        pub target: ::planus::alloc::boxed::Box<self::DisplayTarget>,
+        /// The field `action` in the table `OperationDisplay`
+        pub action: self::DisplayAction,}
+
+
+
+impl OperationDisplay {
+    /// Creates a [OperationDisplayBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> OperationDisplayBuilder<()> {
+        OperationDisplayBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_target: impl ::planus::WriteAs<::planus::Offset<self::DisplayTarget>>,
+        field_action: impl ::planus::WriteAsUnion<self::DisplayAction>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_target = field_target.prepare(builder);let prepared_action = field_action.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<10> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<self::DisplayTarget>>(0);table_writer.write_entry::<::planus::Offset<self::DisplayAction>>(2);table_writer.write_entry::<u8>(1);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_target);object_writer.write::<_, _, 4>(&prepared_action.offset());object_writer.write::<_, _, 1>(&prepared_action.tag());
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<OperationDisplay>> for OperationDisplay {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OperationDisplay> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<OperationDisplay>> for OperationDisplay {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<OperationDisplay>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<OperationDisplay> for OperationDisplay {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OperationDisplay> {
+        OperationDisplay::create(
+            builder,
+        
+            
+            &self.target,
+            
+        
+            
+            &self.action,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [OperationDisplay] type.
+///
+/// Can be created using the [OperationDisplay::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct OperationDisplayBuilder<State>(State);
+
+impl<
+    
+> OperationDisplayBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`target` field](OperationDisplay#structfield.target).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn target<T0>(self, value: T0) -> OperationDisplayBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<self::DisplayTarget>>
+    {
+        OperationDisplayBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> OperationDisplayBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`action` field](OperationDisplay#structfield.action).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn action<T1>(self, value: T1) -> OperationDisplayBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsUnion<self::DisplayAction>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;OperationDisplayBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> OperationDisplayBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [OperationDisplay].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<OperationDisplay>
+        where Self: ::planus::WriteAsOffset<OperationDisplay>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::DisplayTarget>>,
+    
+        T1: ::planus::WriteAsUnion<self::DisplayAction>,
+    
+> ::planus::WriteAs<::planus::Offset<OperationDisplay>> for OperationDisplayBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<OperationDisplay>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OperationDisplay> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::DisplayTarget>>,
+    
+        T1: ::planus::WriteAsUnion<self::DisplayAction>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<OperationDisplay>> for OperationDisplayBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    type Prepared = ::planus::Offset<OperationDisplay>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<OperationDisplay>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::DisplayTarget>>,
+    
+        T1: ::planus::WriteAsUnion<self::DisplayAction>,
+    
+> ::planus::WriteAsOffset<OperationDisplay> for OperationDisplayBuilder<(
+    
+        T0,
+    
+        T1,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<OperationDisplay> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = &self.0;OperationDisplay::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [OperationDisplay].
+#[derive(Copy, Clone)]
+pub struct OperationDisplayRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> OperationDisplayRef<'a> {
+    
+        /// Getter for the [`target` field](OperationDisplay#structfield.target).
+        #[inline]
+        pub fn target(&self) -> ::planus::Result<self::DisplayTargetRef<'a>> {
+            
+            
+              
+              self.0.access_required(0, "OperationDisplay", "target")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`action` field](OperationDisplay#structfield.action).
+        #[inline]
+        pub fn action(&self) -> ::planus::Result<self::DisplayActionRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(1, "OperationDisplay", "action")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for OperationDisplayRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("OperationDisplayRef");
+        f.field("target", &self.target());f.field("action", &self.action());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<OperationDisplayRef<'a>> for OperationDisplay {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: OperationDisplayRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            target: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.target()?)?),action: ::core::convert::TryInto::try_into(value.action()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for OperationDisplayRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for OperationDisplayRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[OperationDisplayRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<OperationDisplay>> for OperationDisplay {
+    type Value = ::planus::Offset<OperationDisplay>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<OperationDisplay>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for OperationDisplayRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[OperationDisplayRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The union `Operation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Operation` in the file `crates/bkpr-protocol/src/wire/native.fbs:600`
+/// * Union `Operation` in the file `crates/bkpr-protocol/src/wire/native.fbs:632`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -63744,6 +69452,9 @@ pub enum Operation{
     
         /// The variant of type `OperationGraphicalLaunch` in the union `Operation`
         OperationGraphicalLaunch(::planus::alloc::boxed::Box<self::OperationGraphicalLaunch>),
+    
+        /// The variant of type `OperationDisplay` in the union `Operation`
+        OperationDisplay(::planus::alloc::boxed::Box<self::OperationDisplay>),
     
 }
 
@@ -64067,6 +69778,14 @@ impl Operation {
         ::planus::UnionOffset::new(39, value.prepare(builder).downcast())
     }
 
+    #[inline]
+    pub fn create_operation_display(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::OperationDisplay>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(40, value.prepare(builder).downcast())
+    }
+
     
 }
 
@@ -64115,6 +69834,7 @@ impl ::planus::WriteAsUnion<Operation> for Operation {
             Self::OperationRoles(value) => Self::create_operation_roles(builder, value),
             Self::OperationGraphicalAttach(value) => Self::create_operation_graphical_attach(builder, value),
             Self::OperationGraphicalLaunch(value) => Self::create_operation_graphical_launch(builder, value),
+            Self::OperationDisplay(value) => Self::create_operation_display(builder, value),
             
         }
     }
@@ -64523,6 +70243,16 @@ impl OperationBuilder<::planus::Uninitialized> {
         value: T,
     ) -> OperationBuilder<::planus::Initialized<39, T>>
         where T: ::planus::WriteAsOffset<self::OperationGraphicalLaunch> {
+        OperationBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`OperationDisplay` variant](Operation#variant.OperationDisplay).
+    #[inline]
+    pub fn operation_display<T>(
+        self,
+        value: T,
+    ) -> OperationBuilder<::planus::Initialized<40, T>>
+        where T: ::planus::WriteAsOffset<self::OperationDisplay> {
         OperationBuilder(::planus::Initialized(value))
     }
 
@@ -65202,6 +70932,23 @@ impl<T> ::planus::WriteAsOptionalUnion<Operation> for OperationBuilder<::planus:
         ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
     }
 }
+impl<T> ::planus::WriteAsUnion<Operation> for OperationBuilder<::planus::Initialized<40, T>>
+    where T: ::planus::WriteAsOffset<self::OperationDisplay>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Operation> {
+        ::planus::UnionOffset::new(40, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<Operation> for OperationBuilder<::planus::Initialized<40, T>>
+    where T: ::planus::WriteAsOffset<self::OperationDisplay>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Operation>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
 
 
 /// Reference to a deserialized [Operation].
@@ -65246,6 +70993,7 @@ pub enum OperationRef<'a>{
     OperationRoles(self::OperationRolesRef<'a>),
     OperationGraphicalAttach(self::OperationGraphicalAttachRef<'a>),
     OperationGraphicalLaunch(self::OperationGraphicalLaunchRef<'a>),
+    OperationDisplay(self::OperationDisplayRef<'a>),
     
 }
 
@@ -65373,6 +71121,9 @@ impl<'a> ::core::convert::TryFrom<OperationRef<'a>> for Operation {
                 OperationRef::OperationGraphicalLaunch(value) => Self::OperationGraphicalLaunch(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
                 
             
+                OperationRef::OperationDisplay(value) => Self::OperationDisplay(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
         })
     }
 }
@@ -65382,7 +71133,7 @@ impl<'a> ::core::convert::TryFrom<OperationRef<'a>> for Operation {
 impl<'a> ::planus::TableReadUnion<'a> for OperationRef<'a> {
     fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
         match tag {
-            1 => ::core::result::Result::Ok(Self::OperationSessionInfo(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::OperationClientRegister(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::OperationClient(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::OperationClientActivate(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::OperationClientDetach(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::OperationInspect(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::OperationContext(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::OperationRecoveryList(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::OperationPaneResume(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::OperationHarnessBegin(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::OperationHarnessEvent(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::OperationHarnessContext(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::OperationAgent(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::OperationWorkspaceCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::OperationWorkspaceRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::OperationWorkspaceClose(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::OperationWindowCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::OperationWindowRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::OperationWindowClose(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::OperationPaneSpawn(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::OperationPaneReopen(::planus::TableRead::from_buffer(buffer, field_offset)?)),22 => ::core::result::Result::Ok(Self::OperationPaneTerminate(::planus::TableRead::from_buffer(buffer, field_offset)?)),23 => ::core::result::Result::Ok(Self::OperationPaneForget(::planus::TableRead::from_buffer(buffer, field_offset)?)),24 => ::core::result::Result::Ok(Self::OperationPaneRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),25 => ::core::result::Result::Ok(Self::OperationLayoutUpdate(::planus::TableRead::from_buffer(buffer, field_offset)?)),26 => ::core::result::Result::Ok(Self::OperationPane(::planus::TableRead::from_buffer(buffer, field_offset)?)),27 => ::core::result::Result::Ok(Self::OperationWait(::planus::TableRead::from_buffer(buffer, field_offset)?)),28 => ::core::result::Result::Ok(Self::OperationShutdown(::planus::TableRead::from_buffer(buffer, field_offset)?)),29 => ::core::result::Result::Ok(Self::OperationCiRefresh(::planus::TableRead::from_buffer(buffer, field_offset)?)),30 => ::core::result::Result::Ok(Self::OperationControlInspect(::planus::TableRead::from_buffer(buffer, field_offset)?)),31 => ::core::result::Result::Ok(Self::OperationControlPaneRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),32 => ::core::result::Result::Ok(Self::OperationDaemonInfo(::planus::TableRead::from_buffer(buffer, field_offset)?)),33 => ::core::result::Result::Ok(Self::OperationSessionOpen(::planus::TableRead::from_buffer(buffer, field_offset)?)),34 => ::core::result::Result::Ok(Self::OperationDaemonShutdown(::planus::TableRead::from_buffer(buffer, field_offset)?)),35 => ::core::result::Result::Ok(Self::OperationNotifications(::planus::TableRead::from_buffer(buffer, field_offset)?)),36 => ::core::result::Result::Ok(Self::OperationChannels(::planus::TableRead::from_buffer(buffer, field_offset)?)),37 => ::core::result::Result::Ok(Self::OperationRoles(::planus::TableRead::from_buffer(buffer, field_offset)?)),38 => ::core::result::Result::Ok(Self::OperationGraphicalAttach(::planus::TableRead::from_buffer(buffer, field_offset)?)),39 => ::core::result::Result::Ok(Self::OperationGraphicalLaunch(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+            1 => ::core::result::Result::Ok(Self::OperationSessionInfo(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::OperationClientRegister(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::OperationClient(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::OperationClientActivate(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::OperationClientDetach(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::OperationInspect(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::OperationContext(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::OperationRecoveryList(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::OperationPaneResume(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::OperationHarnessBegin(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::OperationHarnessEvent(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::OperationHarnessContext(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::OperationAgent(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::OperationWorkspaceCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::OperationWorkspaceRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::OperationWorkspaceClose(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::OperationWindowCreate(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::OperationWindowRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::OperationWindowClose(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::OperationPaneSpawn(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::OperationPaneReopen(::planus::TableRead::from_buffer(buffer, field_offset)?)),22 => ::core::result::Result::Ok(Self::OperationPaneTerminate(::planus::TableRead::from_buffer(buffer, field_offset)?)),23 => ::core::result::Result::Ok(Self::OperationPaneForget(::planus::TableRead::from_buffer(buffer, field_offset)?)),24 => ::core::result::Result::Ok(Self::OperationPaneRename(::planus::TableRead::from_buffer(buffer, field_offset)?)),25 => ::core::result::Result::Ok(Self::OperationLayoutUpdate(::planus::TableRead::from_buffer(buffer, field_offset)?)),26 => ::core::result::Result::Ok(Self::OperationPane(::planus::TableRead::from_buffer(buffer, field_offset)?)),27 => ::core::result::Result::Ok(Self::OperationWait(::planus::TableRead::from_buffer(buffer, field_offset)?)),28 => ::core::result::Result::Ok(Self::OperationShutdown(::planus::TableRead::from_buffer(buffer, field_offset)?)),29 => ::core::result::Result::Ok(Self::OperationCiRefresh(::planus::TableRead::from_buffer(buffer, field_offset)?)),30 => ::core::result::Result::Ok(Self::OperationControlInspect(::planus::TableRead::from_buffer(buffer, field_offset)?)),31 => ::core::result::Result::Ok(Self::OperationControlPaneRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),32 => ::core::result::Result::Ok(Self::OperationDaemonInfo(::planus::TableRead::from_buffer(buffer, field_offset)?)),33 => ::core::result::Result::Ok(Self::OperationSessionOpen(::planus::TableRead::from_buffer(buffer, field_offset)?)),34 => ::core::result::Result::Ok(Self::OperationDaemonShutdown(::planus::TableRead::from_buffer(buffer, field_offset)?)),35 => ::core::result::Result::Ok(Self::OperationNotifications(::planus::TableRead::from_buffer(buffer, field_offset)?)),36 => ::core::result::Result::Ok(Self::OperationChannels(::planus::TableRead::from_buffer(buffer, field_offset)?)),37 => ::core::result::Result::Ok(Self::OperationRoles(::planus::TableRead::from_buffer(buffer, field_offset)?)),38 => ::core::result::Result::Ok(Self::OperationGraphicalAttach(::planus::TableRead::from_buffer(buffer, field_offset)?)),39 => ::core::result::Result::Ok(Self::OperationGraphicalLaunch(::planus::TableRead::from_buffer(buffer, field_offset)?)),40 => ::core::result::Result::Ok(Self::OperationDisplay(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
         }
     }
 }
@@ -65398,7 +71149,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for OperationRef<'a> {
 /// The table `PaneRequestInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:641`
+/// * Table `PaneRequestInspect` in the file `crates/bkpr-protocol/src/wire/native.fbs:674`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65624,7 +71375,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInspectRef<'a> {
 /// The table `PaneRequestAttach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:644`
+/// * Table `PaneRequestAttach` in the file `crates/bkpr-protocol/src/wire/native.fbs:677`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65929,7 +71680,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestAttachRef<'a> {
 /// The table `PaneRequestUpdate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestUpdate` in the file `crates/bkpr-protocol/src/wire/native.fbs:647`
+/// * Table `PaneRequestUpdate` in the file `crates/bkpr-protocol/src/wire/native.fbs:680`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -66318,7 +72069,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestUpdateRef<'a> {
 /// The table `PaneRequestDetach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestDetach` in the file `crates/bkpr-protocol/src/wire/native.fbs:651`
+/// * Table `PaneRequestDetach` in the file `crates/bkpr-protocol/src/wire/native.fbs:684`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -66623,7 +72374,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestDetachRef<'a> {
 /// The table `PaneRequestPoll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPoll` in the file `crates/bkpr-protocol/src/wire/native.fbs:654`
+/// * Table `PaneRequestPoll` in the file `crates/bkpr-protocol/src/wire/native.fbs:687`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -67846,7 +73597,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPollRef<'a> {
 /// The table `PaneRequestPin` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPin` in the file `crates/bkpr-protocol/src/wire/native.fbs:664`
+/// * Table `PaneRequestPin` in the file `crates/bkpr-protocol/src/wire/native.fbs:697`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68256,7 +74007,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPinRef<'a> {
 /// The table `PaneRequestInput` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:668`
+/// * Table `PaneRequestInput` in the file `crates/bkpr-protocol/src/wire/native.fbs:701`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68645,7 +74396,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInputRef<'a> {
 /// The table `PaneRequestPaste` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPaste` in the file `crates/bkpr-protocol/src/wire/native.fbs:672`
+/// * Table `PaneRequestPaste` in the file `crates/bkpr-protocol/src/wire/native.fbs:705`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69034,7 +74785,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteRef<'a> {
 /// The table `PaneRequestPasteContents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPasteContents` in the file `crates/bkpr-protocol/src/wire/native.fbs:676`
+/// * Table `PaneRequestPasteContents` in the file `crates/bkpr-protocol/src/wire/native.fbs:709`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69653,7 +75404,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteContentsRef<'a> {
 /// The table `PaneRequestKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:682`
+/// * Table `PaneRequestKey` in the file `crates/bkpr-protocol/src/wire/native.fbs:715`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70042,7 +75793,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestKeyRef<'a> {
 /// The table `PaneRequestMouse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestMouse` in the file `crates/bkpr-protocol/src/wire/native.fbs:686`
+/// * Table `PaneRequestMouse` in the file `crates/bkpr-protocol/src/wire/native.fbs:719`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -70431,7 +76182,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestMouseRef<'a> {
 /// The table `PaneRequestFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:690`
+/// * Table `PaneRequestFocus` in the file `crates/bkpr-protocol/src/wire/native.fbs:723`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70833,7 +76584,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestFocusRef<'a> {
 /// The table `PaneRequestScroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestScroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:694`
+/// * Table `PaneRequestScroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:727`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -71235,7 +76986,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestScrollRef<'a> {
 /// The table `PaneRequestSelect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSelect` in the file `crates/bkpr-protocol/src/wire/native.fbs:698`
+/// * Table `PaneRequestSelect` in the file `crates/bkpr-protocol/src/wire/native.fbs:731`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -71624,7 +77375,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSelectRef<'a> {
 /// The table `PaneRequestCopySelection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestCopySelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:702`
+/// * Table `PaneRequestCopySelection` in the file `crates/bkpr-protocol/src/wire/native.fbs:735`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -71929,7 +77680,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestCopySelectionRef<'a> {
 /// The table `PaneRequestSearch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSearch` in the file `crates/bkpr-protocol/src/wire/native.fbs:705`
+/// * Table `PaneRequestSearch` in the file `crates/bkpr-protocol/src/wire/native.fbs:738`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72307,7 +78058,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSearchRef<'a> {
 /// The table `PaneRequestClipboard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestClipboard` in the file `crates/bkpr-protocol/src/wire/native.fbs:709`
+/// * Table `PaneRequestClipboard` in the file `crates/bkpr-protocol/src/wire/native.fbs:742`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72790,7 +78541,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestClipboardRef<'a> {
 /// The table `PaneRequestColors` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestColors` in the file `crates/bkpr-protocol/src/wire/native.fbs:714`
+/// * Table `PaneRequestColors` in the file `crates/bkpr-protocol/src/wire/native.fbs:747`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73893,7 +79644,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestColorsRef<'a> {
 /// The table `PaneRequestTerminate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestTerminate` in the file `crates/bkpr-protocol/src/wire/native.fbs:723`
+/// * Table `PaneRequestTerminate` in the file `crates/bkpr-protocol/src/wire/native.fbs:756`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74198,7 +79949,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestTerminateRef<'a> {
 /// The table `PaneRequestShutdown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestShutdown` in the file `crates/bkpr-protocol/src/wire/native.fbs:726`
+/// * Table `PaneRequestShutdown` in the file `crates/bkpr-protocol/src/wire/native.fbs:759`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74424,7 +80175,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestShutdownRef<'a> {
 /// The table `PaneRequestImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:730`
+/// * Table `PaneRequestImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:763`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74813,7 +80564,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestImageResourceRef<'a> {
 /// The union `PaneRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `PaneRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:734`
+/// * Union `PaneRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:767`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -75815,7 +81566,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PaneRequestRef<'a> {
 /// The table `SearchActionQuery` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionQuery` in the file `crates/bkpr-protocol/src/wire/native.fbs:735`
+/// * Table `SearchActionQuery` in the file `crates/bkpr-protocol/src/wire/native.fbs:768`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76120,7 +81871,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionQueryRef<'a> {
 /// The table `SearchActionNext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionNext` in the file `crates/bkpr-protocol/src/wire/native.fbs:738`
+/// * Table `SearchActionNext` in the file `crates/bkpr-protocol/src/wire/native.fbs:771`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76346,7 +82097,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionNextRef<'a> {
 /// The table `SearchActionPrevious` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionPrevious` in the file `crates/bkpr-protocol/src/wire/native.fbs:741`
+/// * Table `SearchActionPrevious` in the file `crates/bkpr-protocol/src/wire/native.fbs:774`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76572,7 +82323,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionPreviousRef<'a> {
 /// The table `SearchActionClear` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionClear` in the file `crates/bkpr-protocol/src/wire/native.fbs:744`
+/// * Table `SearchActionClear` in the file `crates/bkpr-protocol/src/wire/native.fbs:777`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76798,7 +82549,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionClearRef<'a> {
 /// The union `SearchAction` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SearchAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:747`
+/// * Union `SearchAction` in the file `crates/bkpr-protocol/src/wire/native.fbs:780`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -77069,7 +82820,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SearchActionRef<'a> {
 /// The table `LayoutNodeLeaf` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeLeaf` in the file `crates/bkpr-protocol/src/wire/native.fbs:748`
+/// * Table `LayoutNodeLeaf` in the file `crates/bkpr-protocol/src/wire/native.fbs:781`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -77374,7 +83125,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeLeafRef<'a> {
 /// The table `LayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:751`
+/// * Table `LayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:784`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -77972,7 +83723,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeSplitRef<'a> {
 /// The table `LayoutNodeGraphical` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeGraphical` in the file `crates/bkpr-protocol/src/wire/native.fbs:757`
+/// * Table `LayoutNodeGraphical` in the file `crates/bkpr-protocol/src/wire/native.fbs:790`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -78277,7 +84028,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeGraphicalRef<'a> {
 /// The union `LayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `LayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:760`
+/// * Union `LayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:793`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -78505,7 +84256,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for LayoutNodeRef<'a> {
 /// The table `SpawnLayoutNodeExisting` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeExisting` in the file `crates/bkpr-protocol/src/wire/native.fbs:761`
+/// * Table `SpawnLayoutNodeExisting` in the file `crates/bkpr-protocol/src/wire/native.fbs:794`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -78810,7 +84561,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeExistingRef<'a> {
 /// The table `SpawnLayoutNodeNew` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeNew` in the file `crates/bkpr-protocol/src/wire/native.fbs:764`
+/// * Table `SpawnLayoutNodeNew` in the file `crates/bkpr-protocol/src/wire/native.fbs:797`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -79115,7 +84866,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeNewRef<'a> {
 /// The table `SpawnLayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:767`
+/// * Table `SpawnLayoutNodeSplit` in the file `crates/bkpr-protocol/src/wire/native.fbs:800`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -79713,7 +85464,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeSplitRef<'a> {
 /// The union `SpawnLayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SpawnLayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:773`
+/// * Union `SpawnLayoutNode` in the file `crates/bkpr-protocol/src/wire/native.fbs:806`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -79941,7 +85692,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SpawnLayoutNodeRef<'a> {
 /// The table `NativeConversation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NativeConversation` in the file `crates/bkpr-protocol/src/wire/native.fbs:774`
+/// * Table `NativeConversation` in the file `crates/bkpr-protocol/src/wire/native.fbs:807`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -80452,7 +86203,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NativeConversationRef<'a> {
 /// The table `AgentBindingGuard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentBindingGuard` in the file `crates/bkpr-protocol/src/wire/native.fbs:779`
+/// * Table `AgentBindingGuard` in the file `crates/bkpr-protocol/src/wire/native.fbs:812`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -80841,7 +86592,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentBindingGuardRef<'a> {
 /// The table `CaptureEventBind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventBind` in the file `crates/bkpr-protocol/src/wire/native.fbs:783`
+/// * Table `CaptureEventBind` in the file `crates/bkpr-protocol/src/wire/native.fbs:816`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -81473,7 +87224,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventBindRef<'a> {
 /// The table `CaptureEventError` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventError` in the file `crates/bkpr-protocol/src/wire/native.fbs:789`
+/// * Table `CaptureEventError` in the file `crates/bkpr-protocol/src/wire/native.fbs:822`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -81778,7 +87529,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventErrorRef<'a> {
 /// The table `CaptureEventEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:792`
+/// * Table `CaptureEventEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:825`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -82004,7 +87755,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventEndRef<'a> {
 /// The table `CaptureEventPromptSubmitted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventPromptSubmitted` in the file `crates/bkpr-protocol/src/wire/native.fbs:795`
+/// * Table `CaptureEventPromptSubmitted` in the file `crates/bkpr-protocol/src/wire/native.fbs:828`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -82406,7 +88157,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventPromptSubmittedRef<'a> {
 /// The table `CaptureEventStatusEnroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusEnroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:799`
+/// * Table `CaptureEventStatusEnroll` in the file `crates/bkpr-protocol/src/wire/native.fbs:832`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -82808,7 +88559,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusEnrollRef<'a> {
 /// The table `CaptureEventStatusReport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:803`
+/// * Table `CaptureEventStatusReport` in the file `crates/bkpr-protocol/src/wire/native.fbs:836`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -83573,7 +89324,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusReportRef<'a> {
 /// The table `CaptureEventUnbind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventUnbind` in the file `crates/bkpr-protocol/src/wire/native.fbs:810`
+/// * Table `CaptureEventUnbind` in the file `crates/bkpr-protocol/src/wire/native.fbs:843`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -84103,7 +89854,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventUnbindRef<'a> {
 /// The table `CaptureEventNativeContext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventNativeContext` in the file `crates/bkpr-protocol/src/wire/native.fbs:815`
+/// * Table `CaptureEventNativeContext` in the file `crates/bkpr-protocol/src/wire/native.fbs:848`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -84492,7 +90243,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventNativeContextRef<'a> {
 /// The union `CaptureEvent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `CaptureEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:819`
+/// * Union `CaptureEvent` in the file `crates/bkpr-protocol/src/wire/native.fbs:852`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -84935,7 +90686,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for CaptureEventRef<'a> {
 /// The table `AgentRequestWhoami` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWhoami` in the file `crates/bkpr-protocol/src/wire/native.fbs:820`
+/// * Table `AgentRequestWhoami` in the file `crates/bkpr-protocol/src/wire/native.fbs:853`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -85251,7 +91002,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWhoamiRef<'a> {
 /// The table `AgentRequestControl` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:823`
+/// * Table `AgentRequestControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:856`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -85750,7 +91501,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestControlRef<'a> {
 /// The table `AgentRequestSetTitle` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSetTitle` in the file `crates/bkpr-protocol/src/wire/native.fbs:828`
+/// * Table `AgentRequestSetTitle` in the file `crates/bkpr-protocol/src/wire/native.fbs:861`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -86055,7 +91806,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSetTitleRef<'a> {
 /// The table `AgentRequestDiscoverAgents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestDiscoverAgents` in the file `crates/bkpr-protocol/src/wire/native.fbs:831`
+/// * Table `AgentRequestDiscoverAgents` in the file `crates/bkpr-protocol/src/wire/native.fbs:864`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -86996,7 +92747,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDiscoverAgentsRef<'a> {
 /// The table `AgentRequestSendMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSendMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:840`
+/// * Table `AgentRequestSendMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:873`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87222,7 +92973,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSendMessageRef<'a> {
 /// The table `AgentRequestReadInbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadInbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:847`
+/// * Table `AgentRequestReadInbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:880`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87448,7 +93199,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadInboxRef<'a> {
 /// The table `AgentRequestReadMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:854`
+/// * Table `AgentRequestReadMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:887`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87674,7 +93425,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadMessageRef<'a> {
 /// The table `AgentRequestAckMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestAckMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:859`
+/// * Table `AgentRequestAckMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:892`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87900,7 +93651,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestAckMessageRef<'a> {
 /// The table `AgentRequestInspectOutbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestInspectOutbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:862`
+/// * Table `AgentRequestInspectOutbox` in the file `crates/bkpr-protocol/src/wire/native.fbs:895`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88126,7 +93877,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestInspectOutboxRef<'a> {
 /// The table `AgentRequestReceiverRegister` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverRegister` in the file `crates/bkpr-protocol/src/wire/native.fbs:867`
+/// * Table `AgentRequestReceiverRegister` in the file `crates/bkpr-protocol/src/wire/native.fbs:900`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88637,7 +94388,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverRegisterRef<'a> {
 /// The table `AgentRequestReceiverSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:872`
+/// * Table `AgentRequestReceiverSubscribe` in the file `crates/bkpr-protocol/src/wire/native.fbs:905`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -89039,7 +94790,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverSubscribeRef<'a> {
 /// The table `AgentRequestWakeValidate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeValidate` in the file `crates/bkpr-protocol/src/wire/native.fbs:876`
+/// * Table `AgentRequestWakeValidate` in the file `crates/bkpr-protocol/src/wire/native.fbs:909`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -89537,7 +95288,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeValidateRef<'a> {
 /// The table `AgentRequestWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:881`
+/// * Table `AgentRequestWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:914`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90126,7 +95877,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeOutcomeRef<'a> {
 /// The table `AgentRequestChannels` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:887`
+/// * Table `AgentRequestChannels` in the file `crates/bkpr-protocol/src/wire/native.fbs:920`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90421,7 +96172,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelsRef<'a> {
 /// The table `AgentRequestChannelWake` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelWake` in the file `crates/bkpr-protocol/src/wire/native.fbs:890`
+/// * Table `AgentRequestChannelWake` in the file `crates/bkpr-protocol/src/wire/native.fbs:923`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90940,7 +96691,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelWakeRef<'a> {
 /// The table `AgentRequestChannelRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:895`
+/// * Table `AgentRequestChannelRead` in the file `crates/bkpr-protocol/src/wire/native.fbs:928`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91575,7 +97326,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelReadRef<'a> {
 /// The table `AgentRequestChannelDirectPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelDirectPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:901`
+/// * Table `AgentRequestChannelDirectPost` in the file `crates/bkpr-protocol/src/wire/native.fbs:934`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91964,7 +97715,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelDirectPostRef<'a> {
 /// The table `AgentRequestChannelAck` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:905`
+/// * Table `AgentRequestChannelAck` in the file `crates/bkpr-protocol/src/wire/native.fbs:938`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -92353,7 +98104,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelAckRef<'a> {
 /// The table `AgentRequestRoleRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:909`
+/// * Table `AgentRequestRoleRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:942`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -92669,7 +98420,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleRequestRef<'a> {
 /// The table `AgentRequestRoleRelease` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:910`
+/// * Table `AgentRequestRoleRelease` in the file `crates/bkpr-protocol/src/wire/native.fbs:943`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93069,7 +98820,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleReleaseRef<'a> {
 /// The table `AgentRequestRoleStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:911`
+/// * Table `AgentRequestRoleStatus` in the file `crates/bkpr-protocol/src/wire/native.fbs:944`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93382,10 +99133,305 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleStatusRef<'a> {
 }
 
     
+/// The table `AgentRequestDisplay` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `AgentRequestDisplay` in the file `crates/bkpr-protocol/src/wire/native.fbs:945`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct AgentRequestDisplay{
+    
+        /// The field `request` in the table `AgentRequestDisplay`
+        pub request: ::planus::alloc::boxed::Box<self::OperationDisplay>,}
+
+
+
+impl AgentRequestDisplay {
+    /// Creates a [AgentRequestDisplayBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> AgentRequestDisplayBuilder<()> {
+        AgentRequestDisplayBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_request: impl ::planus::WriteAs<::planus::Offset<self::OperationDisplay>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_request = field_request.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<self::OperationDisplay>>(0);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_request);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<AgentRequestDisplay>> for AgentRequestDisplay {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AgentRequestDisplay> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<AgentRequestDisplay>> for AgentRequestDisplay {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<AgentRequestDisplay>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<AgentRequestDisplay> for AgentRequestDisplay {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AgentRequestDisplay> {
+        AgentRequestDisplay::create(
+            builder,
+        
+            
+            &self.request,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [AgentRequestDisplay] type.
+///
+/// Can be created using the [AgentRequestDisplay::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct AgentRequestDisplayBuilder<State>(State);
+
+impl<
+    
+> AgentRequestDisplayBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`request` field](AgentRequestDisplay#structfield.request).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn request<T0>(self, value: T0) -> AgentRequestDisplayBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<self::OperationDisplay>>
+    {
+        AgentRequestDisplayBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> AgentRequestDisplayBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [AgentRequestDisplay].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<AgentRequestDisplay>
+        where Self: ::planus::WriteAsOffset<AgentRequestDisplay>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::OperationDisplay>>,
+    
+> ::planus::WriteAs<::planus::Offset<AgentRequestDisplay>> for AgentRequestDisplayBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<AgentRequestDisplay>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AgentRequestDisplay> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::OperationDisplay>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<AgentRequestDisplay>> for AgentRequestDisplayBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<AgentRequestDisplay>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<AgentRequestDisplay>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<self::OperationDisplay>>,
+    
+> ::planus::WriteAsOffset<AgentRequestDisplay> for AgentRequestDisplayBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<AgentRequestDisplay> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;AgentRequestDisplay::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [AgentRequestDisplay].
+#[derive(Copy, Clone)]
+pub struct AgentRequestDisplayRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> AgentRequestDisplayRef<'a> {
+    
+        /// Getter for the [`request` field](AgentRequestDisplay#structfield.request).
+        #[inline]
+        pub fn request(&self) -> ::planus::Result<self::OperationDisplayRef<'a>> {
+            
+            
+              
+              self.0.access_required(0, "AgentRequestDisplay", "request")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for AgentRequestDisplayRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("AgentRequestDisplayRef");
+        f.field("request", &self.request());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<AgentRequestDisplayRef<'a>> for AgentRequestDisplay {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: AgentRequestDisplayRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            request: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.request()?)?),
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for AgentRequestDisplayRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for AgentRequestDisplayRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[AgentRequestDisplayRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<AgentRequestDisplay>> for AgentRequestDisplay {
+    type Value = ::planus::Offset<AgentRequestDisplay>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<AgentRequestDisplay>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDisplayRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[AgentRequestDisplayRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The union `AgentRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:912`
+/// * Union `AgentRequest` in the file `crates/bkpr-protocol/src/wire/native.fbs:946`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -93453,6 +99499,9 @@ pub enum AgentRequest{
     
         /// The variant of type `AgentRequestRoleStatus` in the union `AgentRequest`
         AgentRequestRoleStatus(::planus::alloc::boxed::Box<self::AgentRequestRoleStatus>),
+    
+        /// The variant of type `AgentRequestDisplay` in the union `AgentRequest`
+        AgentRequestDisplay(::planus::alloc::boxed::Box<self::AgentRequestDisplay>),
     
 }
 
@@ -93632,6 +99681,14 @@ impl AgentRequest {
         ::planus::UnionOffset::new(21, value.prepare(builder).downcast())
     }
 
+    #[inline]
+    pub fn create_agent_request_display(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::AgentRequestDisplay>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(22, value.prepare(builder).downcast())
+    }
+
     
 }
 
@@ -93662,6 +99719,7 @@ impl ::planus::WriteAsUnion<AgentRequest> for AgentRequest {
             Self::AgentRequestRoleRequest(value) => Self::create_agent_request_role_request(builder, value),
             Self::AgentRequestRoleRelease(value) => Self::create_agent_request_role_release(builder, value),
             Self::AgentRequestRoleStatus(value) => Self::create_agent_request_role_status(builder, value),
+            Self::AgentRequestDisplay(value) => Self::create_agent_request_display(builder, value),
             
         }
     }
@@ -93890,6 +99948,16 @@ impl AgentRequestBuilder<::planus::Uninitialized> {
         value: T,
     ) -> AgentRequestBuilder<::planus::Initialized<21, T>>
         where T: ::planus::WriteAsOffset<self::AgentRequestRoleStatus> {
+        AgentRequestBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`AgentRequestDisplay` variant](AgentRequest#variant.AgentRequestDisplay).
+    #[inline]
+    pub fn agent_request_display<T>(
+        self,
+        value: T,
+    ) -> AgentRequestBuilder<::planus::Initialized<22, T>>
+        where T: ::planus::WriteAsOffset<self::AgentRequestDisplay> {
         AgentRequestBuilder(::planus::Initialized(value))
     }
 
@@ -94263,6 +100331,23 @@ impl<T> ::planus::WriteAsOptionalUnion<AgentRequest> for AgentRequestBuilder<::p
         ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
     }
 }
+impl<T> ::planus::WriteAsUnion<AgentRequest> for AgentRequestBuilder<::planus::Initialized<22, T>>
+    where T: ::planus::WriteAsOffset<self::AgentRequestDisplay>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<AgentRequest> {
+        ::planus::UnionOffset::new(22, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<AgentRequest> for AgentRequestBuilder<::planus::Initialized<22, T>>
+    where T: ::planus::WriteAsOffset<self::AgentRequestDisplay>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<AgentRequest>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
 
 
 /// Reference to a deserialized [AgentRequest].
@@ -94289,6 +100374,7 @@ pub enum AgentRequestRef<'a>{
     AgentRequestRoleRequest(self::AgentRequestRoleRequestRef<'a>),
     AgentRequestRoleRelease(self::AgentRequestRoleReleaseRef<'a>),
     AgentRequestRoleStatus(self::AgentRequestRoleStatusRef<'a>),
+    AgentRequestDisplay(self::AgentRequestDisplayRef<'a>),
     
 }
 
@@ -94362,6 +100448,9 @@ impl<'a> ::core::convert::TryFrom<AgentRequestRef<'a>> for AgentRequest {
                 AgentRequestRef::AgentRequestRoleStatus(value) => Self::AgentRequestRoleStatus(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
                 
             
+                AgentRequestRef::AgentRequestDisplay(value) => Self::AgentRequestDisplay(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
         })
     }
 }
@@ -94371,7 +100460,7 @@ impl<'a> ::core::convert::TryFrom<AgentRequestRef<'a>> for AgentRequest {
 impl<'a> ::planus::TableReadUnion<'a> for AgentRequestRef<'a> {
     fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
         match tag {
-            1 => ::core::result::Result::Ok(Self::AgentRequestWhoami(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::AgentRequestControl(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::AgentRequestSetTitle(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::AgentRequestDiscoverAgents(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::AgentRequestSendMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::AgentRequestReadInbox(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::AgentRequestAckMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::AgentRequestInspectOutbox(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::AgentRequestReceiverRegister(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::AgentRequestReceiverSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::AgentRequestWakeValidate(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::AgentRequestWakeOutcome(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::AgentRequestReadMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::AgentRequestChannels(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::AgentRequestChannelWake(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::AgentRequestChannelRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::AgentRequestChannelDirectPost(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::AgentRequestChannelAck(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::AgentRequestRoleRequest(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::AgentRequestRoleRelease(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::AgentRequestRoleStatus(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+            1 => ::core::result::Result::Ok(Self::AgentRequestWhoami(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::AgentRequestControl(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::AgentRequestSetTitle(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::AgentRequestDiscoverAgents(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::AgentRequestSendMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::AgentRequestReadInbox(::planus::TableRead::from_buffer(buffer, field_offset)?)),7 => ::core::result::Result::Ok(Self::AgentRequestAckMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),8 => ::core::result::Result::Ok(Self::AgentRequestInspectOutbox(::planus::TableRead::from_buffer(buffer, field_offset)?)),9 => ::core::result::Result::Ok(Self::AgentRequestReceiverRegister(::planus::TableRead::from_buffer(buffer, field_offset)?)),10 => ::core::result::Result::Ok(Self::AgentRequestReceiverSubscribe(::planus::TableRead::from_buffer(buffer, field_offset)?)),11 => ::core::result::Result::Ok(Self::AgentRequestWakeValidate(::planus::TableRead::from_buffer(buffer, field_offset)?)),12 => ::core::result::Result::Ok(Self::AgentRequestWakeOutcome(::planus::TableRead::from_buffer(buffer, field_offset)?)),13 => ::core::result::Result::Ok(Self::AgentRequestReadMessage(::planus::TableRead::from_buffer(buffer, field_offset)?)),14 => ::core::result::Result::Ok(Self::AgentRequestChannels(::planus::TableRead::from_buffer(buffer, field_offset)?)),15 => ::core::result::Result::Ok(Self::AgentRequestChannelWake(::planus::TableRead::from_buffer(buffer, field_offset)?)),16 => ::core::result::Result::Ok(Self::AgentRequestChannelRead(::planus::TableRead::from_buffer(buffer, field_offset)?)),17 => ::core::result::Result::Ok(Self::AgentRequestChannelDirectPost(::planus::TableRead::from_buffer(buffer, field_offset)?)),18 => ::core::result::Result::Ok(Self::AgentRequestChannelAck(::planus::TableRead::from_buffer(buffer, field_offset)?)),19 => ::core::result::Result::Ok(Self::AgentRequestRoleRequest(::planus::TableRead::from_buffer(buffer, field_offset)?)),20 => ::core::result::Result::Ok(Self::AgentRequestRoleRelease(::planus::TableRead::from_buffer(buffer, field_offset)?)),21 => ::core::result::Result::Ok(Self::AgentRequestRoleStatus(::planus::TableRead::from_buffer(buffer, field_offset)?)),22 => ::core::result::Result::Ok(Self::AgentRequestDisplay(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
         }
     }
 }
@@ -94387,7 +100476,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentRequestRef<'a> {
 /// The table `AgentWakeOutcomeAccepted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeAccepted` in the file `crates/bkpr-protocol/src/wire/native.fbs:913`
+/// * Table `AgentWakeOutcomeAccepted` in the file `crates/bkpr-protocol/src/wire/native.fbs:947`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94613,7 +100702,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeAcceptedRef<'a> {
 /// The table `AgentWakeOutcomeFailed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeFailed` in the file `crates/bkpr-protocol/src/wire/native.fbs:916`
+/// * Table `AgentWakeOutcomeFailed` in the file `crates/bkpr-protocol/src/wire/native.fbs:950`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94918,7 +101007,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeFailedRef<'a> {
 /// The table `AgentWakeOutcomeUnknown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeUnknown` in the file `crates/bkpr-protocol/src/wire/native.fbs:919`
+/// * Table `AgentWakeOutcomeUnknown` in the file `crates/bkpr-protocol/src/wire/native.fbs:953`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -95223,7 +101312,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeUnknownRef<'a> {
 /// The union `AgentWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:922`
+/// * Union `AgentWakeOutcome` in the file `crates/bkpr-protocol/src/wire/native.fbs:956`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -95451,7 +101540,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentWakeOutcomeRef<'a> {
 /// The table `RequestFailureSessionClosing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureSessionClosing` in the file `crates/bkpr-protocol/src/wire/native.fbs:923`
+/// * Table `RequestFailureSessionClosing` in the file `crates/bkpr-protocol/src/wire/native.fbs:957`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -95767,7 +101856,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureSessionClosingRef<'a> {
 /// The table `RequestFailureBusy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureBusy` in the file `crates/bkpr-protocol/src/wire/native.fbs:926`
+/// * Table `RequestFailureBusy` in the file `crates/bkpr-protocol/src/wire/native.fbs:960`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96072,7 +102161,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureBusyRef<'a> {
 /// The union `RequestFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RequestFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:929`
+/// * Union `RequestFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:963`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -96257,7 +102346,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RequestFailureRef<'a> {
 /// The table `OptionalU32` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU32` in the file `crates/bkpr-protocol/src/wire/native.fbs:930`
+/// * Table `OptionalU32` in the file `crates/bkpr-protocol/src/wire/native.fbs:964`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96573,7 +102662,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU32Ref<'a> {
 /// The table `OptionalU64` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU64` in the file `crates/bkpr-protocol/src/wire/native.fbs:933`
+/// * Table `OptionalU64` in the file `crates/bkpr-protocol/src/wire/native.fbs:967`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96889,7 +102978,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU64Ref<'a> {
 /// The table `OptionalPalette` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPalette` in the file `crates/bkpr-protocol/src/wire/native.fbs:936`
+/// * Table `OptionalPalette` in the file `crates/bkpr-protocol/src/wire/native.fbs:970`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97194,7 +103283,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPaletteRef<'a> {
 /// The table `OptionalUsize` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalUsize` in the file `crates/bkpr-protocol/src/wire/native.fbs:939`
+/// * Table `OptionalUsize` in the file `crates/bkpr-protocol/src/wire/native.fbs:973`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97510,7 +103599,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalUsizeRef<'a> {
 /// The table `NullValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NullValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:944`
+/// * Table `NullValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:978`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97736,7 +103825,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NullValueRef<'a> {
 /// The table `BoolValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `BoolValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:945`
+/// * Table `BoolValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:979`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98052,7 +104141,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for BoolValueRef<'a> {
 /// The table `SignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:946`
+/// * Table `SignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:980`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98368,7 +104457,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SignedValueRef<'a> {
 /// The table `UnsignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UnsignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:947`
+/// * Table `UnsignedValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:981`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98684,7 +104773,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UnsignedValueRef<'a> {
 /// The table `FloatValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `FloatValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:948`
+/// * Table `FloatValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:982`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -99000,7 +105089,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for FloatValueRef<'a> {
 /// The table `StringValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `StringValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:949`
+/// * Table `StringValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:983`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99305,7 +105394,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for StringValueRef<'a> {
 /// The table `ArrayValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ArrayValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:950`
+/// * Table `ArrayValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:984`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -99610,7 +105699,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ArrayValueRef<'a> {
 /// The table `Entry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Entry` in the file `crates/bkpr-protocol/src/wire/native.fbs:951`
+/// * Table `Entry` in the file `crates/bkpr-protocol/src/wire/native.fbs:985`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -99988,7 +106077,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for EntryRef<'a> {
 /// The table `ObjectValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ObjectValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:952`
+/// * Table `ObjectValue` in the file `crates/bkpr-protocol/src/wire/native.fbs:986`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -100293,7 +106382,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ObjectValueRef<'a> {
 /// The union `ValueBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ValueBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:953`
+/// * Union `ValueBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:987`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -100736,7 +106825,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ValueBodyRef<'a> {
 /// The table `Value` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Value` in the file `crates/bkpr-protocol/src/wire/native.fbs:954`
+/// * Table `Value` in the file `crates/bkpr-protocol/src/wire/native.fbs:988`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -101031,7 +107120,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ValueRef<'a> {
 /// The table `ControlPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ControlPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:955`
+/// * Table `ControlPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:989`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -101326,7 +107415,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ControlPayloadRef<'a> {
 /// The table `PanePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PanePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:956`
+/// * Table `PanePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:990`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -101719,7 +107808,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PanePayloadRef<'a> {
 /// The enum `ImagePixelFormat` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImagePixelFormat` in the file `crates/bkpr-protocol/src/wire/native.fbs:960`
+/// * Enum `ImagePixelFormat` in the file `crates/bkpr-protocol/src/wire/native.fbs:994`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImagePixelFormat {
     
         /// The variant `Rgb` in the enum `ImagePixelFormat`
@@ -101870,7 +107959,7 @@ unsafe impl ::planus::VectorWrite<ImagePixelFormat> for ImagePixelFormat {
 /// The enum `ImageEncoding` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImageEncoding` in the file `crates/bkpr-protocol/src/wire/native.fbs:961`
+/// * Enum `ImageEncoding` in the file `crates/bkpr-protocol/src/wire/native.fbs:995`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImageEncoding {
     
         /// The variant `Raw` in the enum `ImageEncoding`
@@ -102013,7 +108102,7 @@ unsafe impl ::planus::VectorWrite<ImageEncoding> for ImageEncoding {
 /// The table `ImageDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:962`
+/// * Table `ImageDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:996`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102778,7 +108867,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDescriptorRef<'a> {
 /// The table `ImagePreparing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImagePreparing` in the file `crates/bkpr-protocol/src/wire/native.fbs:969`
+/// * Table `ImagePreparing` in the file `crates/bkpr-protocol/src/wire/native.fbs:1003`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103083,7 +109172,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImagePreparingRef<'a> {
 /// The table `ImageStart` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageStart` in the file `crates/bkpr-protocol/src/wire/native.fbs:970`
+/// * Table `ImageStart` in the file `crates/bkpr-protocol/src/wire/native.fbs:1004`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103594,7 +109683,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageStartRef<'a> {
 /// The table `ImageData` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageData` in the file `crates/bkpr-protocol/src/wire/native.fbs:975`
+/// * Table `ImageData` in the file `crates/bkpr-protocol/src/wire/native.fbs:1009`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -104090,7 +110179,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDataRef<'a> {
 /// The table `ImageEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:976`
+/// * Table `ImageEnd` in the file `crates/bkpr-protocol/src/wire/native.fbs:1010`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -104492,7 +110581,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageEndRef<'a> {
 /// The union `ImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:977`
+/// * Union `ImageResource` in the file `crates/bkpr-protocol/src/wire/native.fbs:1011`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -104763,7 +110852,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ImageResourceRef<'a> {
 /// The table `ImageResourcePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageResourcePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:978`
+/// * Table `ImageResourcePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1012`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -105058,7 +111147,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageResourcePayloadRef<'a> {
 /// The table `ChannelParticipant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelParticipant` in the file `crates/bkpr-protocol/src/wire/native.fbs:979`
+/// * Table `ChannelParticipant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1013`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -105554,7 +111643,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelParticipantRef<'a> {
 /// The table `ChannelSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:984`
+/// * Table `ChannelSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1018`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107125,7 +113214,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSummaryRef<'a> {
 /// The table `ChannelMessageSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessageSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:996`
+/// * Table `ChannelMessageSummary` in the file `crates/bkpr-protocol/src/wire/native.fbs:1030`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109132,7 +115221,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageSummaryRef<'a> {
 /// The table `ChannelChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1010`
+/// * Table `ChannelChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1044`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109545,7 +115634,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelChangeRef<'a> {
 /// The table `AttachmentFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:1011`
+/// * Table `AttachmentFile` in the file `crates/bkpr-protocol/src/wire/native.fbs:1045`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110391,7 +116480,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileRef<'a> {
 /// The table `AttachmentDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1019`
+/// * Table `AttachmentDescriptor` in the file `crates/bkpr-protocol/src/wire/native.fbs:1053`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111168,7 +117257,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentDescriptorRef<'a> {
 /// The table `ChannelMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1026`
+/// * Table `ChannelMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1060`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111776,7 +117865,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageRef<'a> {
 /// The table `ChannelResponseListed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1032`
+/// * Table `ChannelResponseListed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1066`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112182,7 +118271,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseListedRef<'a> {
 /// The table `ChannelResponseMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1036`
+/// * Table `ChannelResponseMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1070`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112588,7 +118677,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMembersRef<'a> {
 /// The table `ChannelResponseChannel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1040`
+/// * Table `ChannelResponseChannel` in the file `crates/bkpr-protocol/src/wire/native.fbs:1074`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112893,7 +118982,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChannelRef<'a> {
 /// The table `ChannelResponsePosted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1041`
+/// * Table `ChannelResponsePosted` in the file `crates/bkpr-protocol/src/wire/native.fbs:1075`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113529,7 +119618,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponsePostedRef<'a> {
 /// The table `ChannelResponseHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1047`
+/// * Table `ChannelResponseHistory` in the file `crates/bkpr-protocol/src/wire/native.fbs:1081`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114160,7 +120249,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseHistoryRef<'a> {
 /// The table `ChannelResponseMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1053`
+/// * Table `ChannelResponseMessage` in the file `crates/bkpr-protocol/src/wire/native.fbs:1087`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114465,7 +120554,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMessageRef<'a> {
 /// The table `ChannelResponseReadPosition` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1056`
+/// * Table `ChannelResponseReadPosition` in the file `crates/bkpr-protocol/src/wire/native.fbs:1090`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114781,7 +120870,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseReadPositionRef<'a> {
 /// The table `ChannelResponseChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1057`
+/// * Table `ChannelResponseChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1091`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115400,7 +121489,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChangesRef<'a> {
 /// The table `ChannelResponseAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1063`
+/// * Table `ChannelResponseAttachmentThumbnail` in the file `crates/bkpr-protocol/src/wire/native.fbs:1097`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115804,7 +121893,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentThumbnailRef<'a> 
 /// The table `ChannelResponseAttachmentUploaded` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1067`
+/// * Table `ChannelResponseAttachmentUploaded` in the file `crates/bkpr-protocol/src/wire/native.fbs:1101`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116109,7 +122198,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentUploadedRef<'a> {
 /// The table `ChannelResponseAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1068`
+/// * Table `ChannelResponseAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1102`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116498,7 +122587,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentRef<'a> {
 /// The table `ChannelResponseAttachmentResolved` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1072`
+/// * Table `ChannelResponseAttachmentResolved` in the file `crates/bkpr-protocol/src/wire/native.fbs:1106`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116803,7 +122892,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentResolvedRef<'a> {
 /// The table `ChannelResponseArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1073`
+/// * Table `ChannelResponseArchivedWorkspaces` in the file `crates/bkpr-protocol/src/wire/native.fbs:1107`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117209,7 +123298,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseArchivedWorkspacesRef<'a> {
 /// The table `ChannelResponseExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1077`
+/// * Table `ChannelResponseExplicitMembers` in the file `crates/bkpr-protocol/src/wire/native.fbs:1111`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117615,7 +123704,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseExplicitMembersRef<'a> {
 /// The table `ChannelCatalogUpsert` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1081`
+/// * Table `ChannelCatalogUpsert` in the file `crates/bkpr-protocol/src/wire/native.fbs:1115`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117920,7 +124009,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogUpsertRef<'a> {
 /// The table `ChannelCatalogWorkspaceClosed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1085`
+/// * Table `ChannelCatalogWorkspaceClosed` in the file `crates/bkpr-protocol/src/wire/native.fbs:1119`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118225,7 +124314,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogWorkspaceClosedRef<'a> {
 /// The union `ChannelCatalogChangeBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1086`
+/// * Union `ChannelCatalogChangeBody` in the file `crates/bkpr-protocol/src/wire/native.fbs:1120`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -118410,7 +124499,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelCatalogChangeBodyRef<'a> {
 /// The table `ChannelCatalogChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1087`
+/// * Table `ChannelCatalogChange` in the file `crates/bkpr-protocol/src/wire/native.fbs:1121`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118705,7 +124794,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogChangeRef<'a> {
 /// The table `ChannelResponseCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1088`
+/// * Table `ChannelResponseCatalogSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1122`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119211,7 +125300,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogSnapshotRef<'a> {
 /// The table `ChannelResponseCatalogChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1093`
+/// * Table `ChannelResponseCatalogChanges` in the file `crates/bkpr-protocol/src/wire/native.fbs:1127`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119709,7 +125798,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogChangesRef<'a> {
 /// The table `ChannelResponseCatalogReset` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1098`
+/// * Table `ChannelResponseCatalogReset` in the file `crates/bkpr-protocol/src/wire/native.fbs:1132`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119935,7 +126024,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogResetRef<'a> {
 /// The table `ChannelRosterEntry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1099`
+/// * Table `ChannelRosterEntry` in the file `crates/bkpr-protocol/src/wire/native.fbs:1133`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120462,7 +126551,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRosterEntryRef<'a> {
 /// The table `ChannelResponseUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1104`
+/// * Table `ChannelResponseUserRoster` in the file `crates/bkpr-protocol/src/wire/native.fbs:1138`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120868,7 +126957,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseUserRosterRef<'a> {
 /// The union `ChannelResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1108`
+/// * Union `ChannelResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1142`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -121741,7 +127830,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelResponseRef<'a> {
 /// The table `ChannelPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1128`
+/// * Table `ChannelPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1162`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122036,7 +128125,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPayloadRef<'a> {
 /// The table `RoleAttribution` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1129`
+/// * Table `RoleAttribution` in the file `crates/bkpr-protocol/src/wire/native.fbs:1163`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122436,7 +128525,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleAttributionRef<'a> {
 /// The table `RoleThread` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1130`
+/// * Table `RoleThread` in the file `crates/bkpr-protocol/src/wire/native.fbs:1164`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -122849,7 +128938,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleThreadRef<'a> {
 /// The table `RoleGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1131`
+/// * Table `RoleGrant` in the file `crates/bkpr-protocol/src/wire/native.fbs:1165`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -124007,7 +130096,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleGrantRef<'a> {
 /// The table `RoleApproval` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1141`
+/// * Table `RoleApproval` in the file `crates/bkpr-protocol/src/wire/native.fbs:1175`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -125358,7 +131447,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleApprovalRef<'a> {
 /// The table `RoleResponseActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1152`
+/// * Table `RoleResponseActivity` in the file `crates/bkpr-protocol/src/wire/native.fbs:1186`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -125584,7 +131673,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseActivityRef<'a> {
 /// The table `RoleResponseSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1153`
+/// * Table `RoleResponseSnapshot` in the file `crates/bkpr-protocol/src/wire/native.fbs:1187`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126078,7 +132167,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseSnapshotRef<'a> {
 /// The table `RoleResponseUpdated` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1158`
+/// * Table `RoleResponseUpdated` in the file `crates/bkpr-protocol/src/wire/native.fbs:1192`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126402,7 +132491,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseUpdatedRef<'a> {
 /// The union `RoleResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1159`
+/// * Union `RoleResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1193`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -126630,7 +132719,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleResponseRef<'a> {
 /// The table `RolePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1160`
+/// * Table `RolePayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1194`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126922,10 +133011,2013 @@ impl<'a> ::planus::ReadAsRoot<'a> for RolePayloadRef<'a> {
 }
 
     
+/// The table `DisplayAttachment` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayAttachment` in the file `crates/bkpr-protocol/src/wire/native.fbs:1195`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayAttachment{
+    
+        /// The field `client_id` in the table `DisplayAttachment`
+        pub client_id: ::planus::alloc::string::String,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayAttachment {
+    fn default() -> Self {
+        Self {
+        client_id: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl DisplayAttachment {
+    /// Creates a [DisplayAttachmentBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayAttachmentBuilder<()> {
+        DisplayAttachmentBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_client_id: impl ::planus::WriteAs<::planus::Offset<str>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_client_id = field_client_id.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_client_id);
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayAttachment>> for DisplayAttachment {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAttachment> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayAttachment>> for DisplayAttachment {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayAttachment>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayAttachment> for DisplayAttachment {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAttachment> {
+        DisplayAttachment::create(
+            builder,
+        
+            
+            &self.client_id,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayAttachment] type.
+///
+/// Can be created using the [DisplayAttachment::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayAttachmentBuilder<State>(State);
+
+impl<
+    
+> DisplayAttachmentBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`client_id` field](DisplayAttachment#structfield.client_id).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn client_id<T0>(self, value: T0) -> DisplayAttachmentBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAs<::planus::Offset<str>>
+    {
+        DisplayAttachmentBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> DisplayAttachmentBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayAttachment].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAttachment>
+        where Self: ::planus::WriteAsOffset<DisplayAttachment>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayAttachment>> for DisplayAttachmentBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayAttachment>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAttachment> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayAttachment>> for DisplayAttachmentBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayAttachment>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayAttachment>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAs<::planus::Offset<str>>,
+    
+> ::planus::WriteAsOffset<DisplayAttachment> for DisplayAttachmentBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayAttachment> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayAttachment::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayAttachment].
+#[derive(Copy, Clone)]
+pub struct DisplayAttachmentRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayAttachmentRef<'a> {
+    
+        /// Getter for the [`client_id` field](DisplayAttachment#structfield.client_id).
+        #[inline]
+        pub fn client_id(&self) -> ::planus::Result<&'a ::core::primitive::str> {
+            
+            
+              
+              self.0.access_required(0, "DisplayAttachment", "client_id")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayAttachmentRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayAttachmentRef");
+        f.field("client_id", &self.client_id());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayAttachmentRef<'a>> for DisplayAttachment {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayAttachmentRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            client_id: ::core::convert::Into::into(value.client_id()?),
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayAttachmentRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayAttachmentRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAttachmentRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayAttachment>> for DisplayAttachment {
+    type Value = ::planus::Offset<DisplayAttachment>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayAttachment>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayAttachmentRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAttachmentRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `DisplayController` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `DisplayController` in the file `crates/bkpr-protocol/src/wire/native.fbs:1196`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum DisplayController{
+    
+        /// The variant of type `DisplayAttachment` in the union `DisplayController`
+        DisplayAttachment(::planus::alloc::boxed::Box<self::DisplayAttachment>),
+    
+        /// The variant of type `DisplayAgent` in the union `DisplayController`
+        DisplayAgent(::planus::alloc::boxed::Box<self::DisplayAgent>),
+    
+}
+
+
+impl DisplayController {
+    /// Creates a [DisplayControllerBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayControllerBuilder<::planus::Uninitialized> {
+        DisplayControllerBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_display_attachment(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayAttachment>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_agent(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayAgent>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<DisplayController> for DisplayController {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::DisplayAttachment(value) => Self::create_display_attachment(builder, value),
+            Self::DisplayAgent(value) => Self::create_display_agent(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<DisplayController> for DisplayController {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayController] type.
+///
+/// Can be created using the [DisplayController::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayControllerBuilder<T>(T);
+
+impl DisplayControllerBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`DisplayAttachment` variant](DisplayController#variant.DisplayAttachment).
+    #[inline]
+    pub fn display_attachment<T>(
+        self,
+        value: T,
+    ) -> DisplayControllerBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayAttachment> {
+        DisplayControllerBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayAgent` variant](DisplayController#variant.DisplayAgent).
+    #[inline]
+    pub fn display_agent<T>(
+        self,
+        value: T,
+    ) -> DisplayControllerBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayAgent> {
+        DisplayControllerBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> DisplayControllerBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [DisplayController].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayController>
+        where Self: ::planus::WriteAsUnion<DisplayController>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<DisplayController> for DisplayControllerBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayAttachment>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayController> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayController> for DisplayControllerBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayAttachment>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayController>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayController> for DisplayControllerBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayAgent>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayController> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayController> for DisplayControllerBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayAgent>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayController>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [DisplayController].
+#[derive(Copy, Clone, Debug)]
+pub enum DisplayControllerRef<'a>{
+    DisplayAttachment(self::DisplayAttachmentRef<'a>),
+    DisplayAgent(self::DisplayAgentRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<DisplayControllerRef<'a>> for DisplayController {
+    type Error = ::planus::Error;
+
+    fn try_from(value: DisplayControllerRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                DisplayControllerRef::DisplayAttachment(value) => Self::DisplayAttachment(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayControllerRef::DisplayAgent(value) => Self::DisplayAgent(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for DisplayControllerRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::DisplayAttachment(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::DisplayAgent(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for DisplayControllerRef<'a> {
+    const VECTOR_NAME: &'static str = "[DisplayControllerRef]";
+}
+
+
+    
+/// The table `DisplayControl` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayControl` in the file `crates/bkpr-protocol/src/wire/native.fbs:1197`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayControl{
+    
+        /// The field `revision` in the table `DisplayControl`
+        pub revision: u64,
+        /// The field `holder` in the table `DisplayControl`
+        pub holder: ::core::option::Option<self::DisplayController>,
+        /// The field `geometry` in the table `DisplayControl`
+        pub geometry: ::core::option::Option<::planus::alloc::boxed::Box<self::DisplayGeometry>>,}
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayControl {
+    fn default() -> Self {
+        Self {
+        revision: 0,
+        holder: ::core::default::Default::default(),
+        geometry: ::core::default::Default::default(),
+        
+        }
+    }
+}
+
+
+impl DisplayControl {
+    /// Creates a [DisplayControlBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayControlBuilder<()> {
+        DisplayControlBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_revision: impl ::planus::WriteAsDefault<u64, u64>,
+        field_holder: impl ::planus::WriteAsOptionalUnion<self::DisplayController>,
+        field_geometry: impl ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_revision = field_revision.prepare(builder, &0);let prepared_holder = field_holder.prepare(builder);let prepared_geometry = field_geometry.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<12> = ::core::default::Default::default();
+        if prepared_revision.is_some() {table_writer.write_entry::<u64>(0);}if prepared_holder.is_some() {table_writer.write_entry::<::planus::Offset<self::DisplayController>>(2);}if prepared_geometry.is_some() {table_writer.write_entry::<::planus::Offset<self::DisplayGeometry>>(3);}if prepared_holder.is_some() {table_writer.write_entry::<u8>(1);}
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_revision) = prepared_revision {object_writer.write::<_, _, 8>(&prepared_revision);}if let ::core::option::Option::Some(prepared_holder) = prepared_holder {object_writer.write::<_, _, 4>(&prepared_holder.offset());}if let ::core::option::Option::Some(prepared_geometry) = prepared_geometry {object_writer.write::<_, _, 4>(&prepared_geometry);}if let ::core::option::Option::Some(prepared_holder) = prepared_holder {object_writer.write::<_, _, 1>(&prepared_holder.tag());}
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayControl>> for DisplayControl {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayControl> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayControl>> for DisplayControl {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayControl>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayControl> for DisplayControl {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayControl> {
+        DisplayControl::create(
+            builder,
+        
+            
+            self.revision,
+            
+        
+            
+            &self.holder,
+            
+        
+            
+            &self.geometry,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayControl] type.
+///
+/// Can be created using the [DisplayControl::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayControlBuilder<State>(State);
+
+impl<
+    
+> DisplayControlBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`revision` field](DisplayControl#structfield.revision).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision<T0>(self, value: T0) -> DisplayControlBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsDefault<u64, u64>
+    {
+        DisplayControlBuilder((
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`revision` field](DisplayControl#structfield.revision) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn revision_as_default(self) -> DisplayControlBuilder<(
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.revision(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
+impl<
+    
+        T0,
+    
+> DisplayControlBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`holder` field](DisplayControl#structfield.holder).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn holder<T1>(self, value: T1) -> DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsOptionalUnion<self::DisplayController>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;DisplayControlBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`holder` field](DisplayControl#structfield.holder) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn holder_as_null(self) -> DisplayControlBuilder<(
+        
+            T0,
+        
+        (),
+    )>
+    {
+        self.holder(())
+    }
+    
+}
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+> DisplayControlBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+    )
+>
+{
+    /// Setter for the [`geometry` field](DisplayControl#structfield.geometry).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn geometry<T2>(self, value: T2) -> DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+    )>
+    where T2: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+        ) = self.0;DisplayControlBuilder((
+            
+                v0,
+            
+                v1,
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`geometry` field](DisplayControl#structfield.geometry) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn geometry_as_null(self) -> DisplayControlBuilder<(
+        
+            T0,
+        
+            T1,
+        
+        (),
+    )>
+    {
+        self.geometry(())
+    }
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+> DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayControl].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayControl>
+        where Self: ::planus::WriteAsOffset<DisplayControl>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptionalUnion<self::DisplayController>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayControl>> for DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayControl>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayControl> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptionalUnion<self::DisplayController>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayControl>> for DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayControl>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayControl>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsDefault<u64, u64>,
+    
+        T1: ::planus::WriteAsOptionalUnion<self::DisplayController>,
+    
+        T2: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
+> ::planus::WriteAsOffset<DisplayControl> for DisplayControlBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayControl> {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        ) = &self.0;DisplayControl::create(
+            builder,
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayControl].
+#[derive(Copy, Clone)]
+pub struct DisplayControlRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayControlRef<'a> {
+    
+        /// Getter for the [`revision` field](DisplayControl#structfield.revision).
+        #[inline]
+        pub fn revision(&self) -> ::planus::Result<u64> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(0, "DisplayControl", "revision")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
+        /// Getter for the [`holder` field](DisplayControl#structfield.holder).
+        #[inline]
+        pub fn holder(&self) -> ::planus::Result<::core::option::Option<self::DisplayControllerRef<'a>>> {
+            
+            
+              
+              self.0.access_union(1, "DisplayControl", "holder")
+              
+            
+            
+            
+        }
+    
+        /// Getter for the [`geometry` field](DisplayControl#structfield.geometry).
+        #[inline]
+        pub fn geometry(&self) -> ::planus::Result<::core::option::Option<self::DisplayGeometryRef<'a>>> {
+            
+            
+              
+              self.0.access(3, "DisplayControl", "geometry")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayControlRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayControlRef");
+        f.field("revision", &self.revision());if let ::core::option::Option::Some(field_holder) = self.holder().transpose() {
+                f.field("holder", &field_holder);
+            }if let ::core::option::Option::Some(field_geometry) = self.geometry().transpose() {
+                f.field("geometry", &field_geometry);
+            }
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayControlRef<'a>> for DisplayControl {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayControlRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            revision: ::core::convert::TryInto::try_into(value.revision()?)?,holder: 
+                    if let ::core::option::Option::Some(holder) = value.holder()? {
+                        ::core::option::Option::Some(::core::convert::TryInto::try_into(holder)?)
+                    } else {
+                        ::core::option::Option::None
+                    }
+                ,geometry: 
+                                if let ::core::option::Option::Some(geometry) = value.geometry()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(geometry)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayControlRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayControlRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayControlRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayControl>> for DisplayControl {
+    type Value = ::planus::Offset<DisplayControl>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayControl>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayControlRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayControlRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayOpened` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayOpened` in the file `crates/bkpr-protocol/src/wire/native.fbs:1198`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayOpened{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayOpened {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl DisplayOpened {
+    /// Creates a [DisplayOpenedBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayOpenedBuilder<()> {
+        DisplayOpenedBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayOpened>> for DisplayOpened {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayOpened>> for DisplayOpened {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayOpened>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayOpened> for DisplayOpened {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened> {
+        DisplayOpened::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayOpened] type.
+///
+/// Can be created using the [DisplayOpened::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayOpenedBuilder<State>(State);
+
+
+
+impl<
+    
+> DisplayOpenedBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayOpened].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened>
+        where Self: ::planus::WriteAsOffset<DisplayOpened>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<DisplayOpened>> for DisplayOpenedBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayOpened>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayOpened>> for DisplayOpenedBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayOpened>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayOpened>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<DisplayOpened> for DisplayOpenedBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened> {
+        DisplayOpened::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayOpened].
+#[derive(Copy, Clone)]
+pub struct DisplayOpenedRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayOpenedRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayOpenedRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayOpenedRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayOpenedRef<'a>> for DisplayOpened {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: DisplayOpenedRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayOpenedRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayOpenedRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayOpenedRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayOpened>> for DisplayOpened {
+    type Value = ::planus::Offset<DisplayOpened>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayOpened>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenedRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayOpenedRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The table `DisplayApplied` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayApplied` in the file `crates/bkpr-protocol/src/wire/native.fbs:1199`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayApplied{
+    }
+
+
+#[allow(clippy::derivable_impls)]
+impl ::core::default::Default for DisplayApplied {
+    fn default() -> Self {
+        Self {
+        
+        }
+    }
+}
+
+
+impl DisplayApplied {
+    /// Creates a [DisplayAppliedBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayAppliedBuilder<()> {
+        DisplayAppliedBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        
+    ) -> ::planus::Offset<Self> {
+
+        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        unsafe {
+            table_writer.finish(builder, |_table_writer| {});
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayApplied>> for DisplayApplied {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayApplied> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayApplied>> for DisplayApplied {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayApplied>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayApplied> for DisplayApplied {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayApplied> {
+        DisplayApplied::create(
+            builder,
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayApplied] type.
+///
+/// Can be created using the [DisplayApplied::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayAppliedBuilder<State>(State);
+
+
+
+impl<
+    
+> DisplayAppliedBuilder<(
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayApplied].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayApplied>
+        where Self: ::planus::WriteAsOffset<DisplayApplied>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAs<::planus::Offset<DisplayApplied>> for DisplayAppliedBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayApplied>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayApplied> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayApplied>> for DisplayAppliedBuilder<(
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayApplied>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayApplied>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+> ::planus::WriteAsOffset<DisplayApplied> for DisplayAppliedBuilder<(
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayApplied> {
+        DisplayApplied::create(
+            builder,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayApplied].
+#[derive(Copy, Clone)]
+pub struct DisplayAppliedRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayAppliedRef<'a> {
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayAppliedRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayAppliedRef");
+        
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayAppliedRef<'a>> for DisplayApplied {
+    type Error = ::planus::Error;
+
+
+    fn try_from(_value: DisplayAppliedRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayAppliedRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayAppliedRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAppliedRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayApplied>> for DisplayApplied {
+    type Value = ::planus::Offset<DisplayApplied>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayApplied>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayAppliedRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayAppliedRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
+/// The union `DisplayResponse` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Union `DisplayResponse` in the file `crates/bkpr-protocol/src/wire/native.fbs:1200`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize)]
+pub enum DisplayResponse{
+    
+        /// The variant of type `DisplayOpened` in the union `DisplayResponse`
+        DisplayOpened(::planus::alloc::boxed::Box<self::DisplayOpened>),
+    
+        /// The variant of type `DisplayControl` in the union `DisplayResponse`
+        DisplayControl(::planus::alloc::boxed::Box<self::DisplayControl>),
+    
+        /// The variant of type `DisplayApplied` in the union `DisplayResponse`
+        DisplayApplied(::planus::alloc::boxed::Box<self::DisplayApplied>),
+    
+}
+
+
+impl DisplayResponse {
+    /// Creates a [DisplayResponseBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayResponseBuilder<::planus::Uninitialized> {
+        DisplayResponseBuilder(::planus::Uninitialized)
+    }
+
+    #[inline]
+    pub fn create_display_opened(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayOpened>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(1, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_control(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayControl>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(2, value.prepare(builder).downcast())
+    }
+
+    #[inline]
+    pub fn create_display_applied(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayApplied>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(3, value.prepare(builder).downcast())
+    }
+
+    
+}
+
+
+
+impl ::planus::WriteAsUnion<DisplayResponse> for DisplayResponse {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Self> {
+        match self {
+            Self::DisplayOpened(value) => Self::create_display_opened(builder, value),
+            Self::DisplayControl(value) => Self::create_display_control(builder, value),
+            Self::DisplayApplied(value) => Self::create_display_applied(builder, value),
+            
+        }
+    }
+}
+
+
+impl ::planus::WriteAsOptionalUnion<DisplayResponse> for DisplayResponse {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Self>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayResponse] type.
+///
+/// Can be created using the [DisplayResponse::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayResponseBuilder<T>(T);
+
+impl DisplayResponseBuilder<::planus::Uninitialized> {
+    /// Creates an instance of the [`DisplayOpened` variant](DisplayResponse#variant.DisplayOpened).
+    #[inline]
+    pub fn display_opened<T>(
+        self,
+        value: T,
+    ) -> DisplayResponseBuilder<::planus::Initialized<1, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayOpened> {
+        DisplayResponseBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayControl` variant](DisplayResponse#variant.DisplayControl).
+    #[inline]
+    pub fn display_control<T>(
+        self,
+        value: T,
+    ) -> DisplayResponseBuilder<::planus::Initialized<2, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayControl> {
+        DisplayResponseBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayApplied` variant](DisplayResponse#variant.DisplayApplied).
+    #[inline]
+    pub fn display_applied<T>(
+        self,
+        value: T,
+    ) -> DisplayResponseBuilder<::planus::Initialized<3, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayApplied> {
+        DisplayResponseBuilder(::planus::Initialized(value))
+    }
+
+    
+}
+
+impl<const N: u8, T> DisplayResponseBuilder<::planus::Initialized<N, T>> {
+    /// Finish writing the builder to get an [UnionOffset](::planus::UnionOffset) to a serialized [DisplayResponse].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayResponse>
+        where Self: ::planus::WriteAsUnion<DisplayResponse>
+    {
+        ::planus::WriteAsUnion::prepare(&self, builder)
+    }
+}
+
+impl<T> ::planus::WriteAsUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayOpened>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayResponse> {
+        ::planus::UnionOffset::new(1, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<1, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayOpened>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayResponse>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayControl>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayResponse> {
+        ::planus::UnionOffset::new(2, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<2, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayControl>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayResponse>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+impl<T> ::planus::WriteAsUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayApplied>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<DisplayResponse> {
+        ::planus::UnionOffset::new(3, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<DisplayResponse> for DisplayResponseBuilder<::planus::Initialized<3, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayApplied>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<DisplayResponse>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
+
+
+/// Reference to a deserialized [DisplayResponse].
+#[derive(Copy, Clone, Debug)]
+pub enum DisplayResponseRef<'a>{
+    DisplayOpened(self::DisplayOpenedRef<'a>),
+    DisplayControl(self::DisplayControlRef<'a>),
+    DisplayApplied(self::DisplayAppliedRef<'a>),
+    
+}
+
+
+impl<'a> ::core::convert::TryFrom<DisplayResponseRef<'a>> for DisplayResponse {
+    type Error = ::planus::Error;
+
+    fn try_from(value: DisplayResponseRef<'a>) -> ::planus::Result<Self> {
+        ::core::result::Result::Ok(match value {
+            
+                DisplayResponseRef::DisplayOpened(value) => Self::DisplayOpened(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayResponseRef::DisplayControl(value) => Self::DisplayControl(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+                DisplayResponseRef::DisplayApplied(value) => Self::DisplayApplied(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
+        })
+    }
+}
+
+
+
+impl<'a> ::planus::TableReadUnion<'a> for DisplayResponseRef<'a> {
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        match tag {
+            1 => ::core::result::Result::Ok(Self::DisplayOpened(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::DisplayControl(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::DisplayApplied(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+        }
+    }
+}
+
+
+
+impl<'a> ::planus::VectorReadUnion<'a> for DisplayResponseRef<'a> {
+    const VECTOR_NAME: &'static str = "[DisplayResponseRef]";
+}
+
+
+    
+/// The table `DisplayPayload` in the namespace `native_wire`
+/// 
+/// Generated from these locations:
+/// * Table `DisplayPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1201`
+#[derive(Clone, Debug, PartialEq, PartialOrd,
+Eq, Ord, Hash,
+::serde::Serialize, ::serde::Deserialize
+)]
+pub struct DisplayPayload{
+    
+        /// The field `response` in the table `DisplayPayload`
+        pub response: self::DisplayResponse,}
+
+
+
+impl DisplayPayload {
+    /// Creates a [DisplayPayloadBuilder] for serializing an instance of this table.
+    #[inline]
+    pub fn builder() -> DisplayPayloadBuilder<()> {
+        DisplayPayloadBuilder(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        builder: &mut ::planus::Builder,
+        field_response: impl ::planus::WriteAsUnion<self::DisplayResponse>,
+        
+    ) -> ::planus::Offset<Self> {let prepared_response = field_response.prepare(builder);
+
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<self::DisplayResponse>>(1);table_writer.write_entry::<u8>(0);
+
+        unsafe {
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_response.offset());object_writer.write::<_, _, 1>(&prepared_response.tag());
+                
+            });
+        }builder.current_offset()
+    }
+}
+
+impl ::planus::WriteAs<::planus::Offset<DisplayPayload>> for DisplayPayload {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPayload> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl ::planus::WriteAsOptional<::planus::Offset<DisplayPayload>> for DisplayPayload {
+    type Prepared = ::planus::Offset<Self>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayPayload>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl ::planus::WriteAsOffset<DisplayPayload> for DisplayPayload {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPayload> {
+        DisplayPayload::create(
+            builder,
+        
+            
+            &self.response,
+            
+        
+        )
+    }
+}
+
+/// Builder for serializing an instance of the [DisplayPayload] type.
+///
+/// Can be created using the [DisplayPayload::builder] method.
+#[derive(Debug)]
+#[must_use]
+pub struct DisplayPayloadBuilder<State>(State);
+
+impl<
+    
+> DisplayPayloadBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`response` field](DisplayPayload#structfield.response).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn response<T0>(self, value: T0) -> DisplayPayloadBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsUnion<self::DisplayResponse>
+    {
+        DisplayPayloadBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+}
+
+
+
+impl<
+    
+        T0,
+    
+> DisplayPayloadBuilder<(
+    
+        T0,
+    
+)> {
+    /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayPayload].
+    #[inline]
+    pub fn finish(self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPayload>
+        where Self: ::planus::WriteAsOffset<DisplayPayload>
+    {
+        ::planus::WriteAsOffset::prepare(&self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsUnion<self::DisplayResponse>,
+    
+> ::planus::WriteAs<::planus::Offset<DisplayPayload>> for DisplayPayloadBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayPayload>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPayload> {
+        ::planus::WriteAsOffset::prepare(self, builder)
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsUnion<self::DisplayResponse>,
+    
+> ::planus::WriteAsOptional<::planus::Offset<DisplayPayload>> for DisplayPayloadBuilder<(
+    
+        T0,
+    
+)> {
+    type Prepared = ::planus::Offset<DisplayPayload>;
+
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::Offset<DisplayPayload>> {
+        ::core::option::Option::Some(::planus::WriteAsOffset::prepare(self, builder))
+    }
+}
+
+impl<
+    
+        T0: ::planus::WriteAsUnion<self::DisplayResponse>,
+    
+> ::planus::WriteAsOffset<DisplayPayload> for DisplayPayloadBuilder<(
+    
+        T0,
+    
+)> {
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayPayload> {
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayPayload::create(
+            builder,
+            
+                v0,
+            
+        )
+    }
+}
+
+/// Reference to a deserialized [DisplayPayload].
+#[derive(Copy, Clone)]
+pub struct DisplayPayloadRef<'a>(
+    #[allow(dead_code)]
+    ::planus::table_reader::Table<'a>
+);
+
+impl<'a> DisplayPayloadRef<'a> {
+    
+        /// Getter for the [`response` field](DisplayPayload#structfield.response).
+        #[inline]
+        pub fn response(&self) -> ::planus::Result<self::DisplayResponseRef<'a>> {
+            
+            
+              
+              self.0.access_union_required(0, "DisplayPayload", "response")
+              
+            
+            
+            
+        }
+    
+}
+
+impl<'a> ::core::fmt::Debug for DisplayPayloadRef<'a> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        let mut f = f.debug_struct("DisplayPayloadRef");
+        f.field("response", &self.response());
+        f.finish()
+    }
+}
+
+impl<'a> ::core::convert::TryFrom<DisplayPayloadRef<'a>> for DisplayPayload {
+    type Error = ::planus::Error;
+
+
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayPayloadRef<'a>) -> ::planus::Result<Self> {
+
+        ::core::result::Result::Ok(Self {
+            response: ::core::convert::TryInto::try_into(value.response()?)?,
+        })
+    }
+}
+
+impl<'a> ::planus::TableRead<'a> for DisplayPayloadRef<'a> {
+    #[inline]
+    fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
+        ::core::result::Result::Ok(Self(::planus::table_reader::Table::from_buffer(buffer, offset)?))
+    }
+}
+
+impl<'a> ::planus::VectorReadInner<'a> for DisplayPayloadRef<'a> {
+    type Error = ::planus::Error;
+    const STRIDE: usize = 4;
+
+    unsafe fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, offset: usize) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(buffer, offset).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayPayloadRef]",
+            "get",
+            buffer.offset_from_start,
+        ))
+    }
+}
+
+/// # Safety
+/// The planus compiler generates implementations that initialize
+/// the bytes in `write_values`.
+unsafe impl ::planus::VectorWrite<::planus::Offset<DisplayPayload>> for DisplayPayload {
+    type Value = ::planus::Offset<DisplayPayload>;
+    const STRIDE: usize = 4;
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> Self::Value {
+        ::planus::WriteAs::prepare(self, builder)
+    }
+
+    #[inline]
+    unsafe fn write_values(
+        values: &[::planus::Offset<DisplayPayload>],
+        bytes: *mut ::core::mem::MaybeUninit<u8>,
+        buffer_position: u32,
+    ) {
+        let bytes = bytes as *mut [::core::mem::MaybeUninit<u8>; 4];
+        for (i, v) in ::core::iter::Iterator::enumerate(values.iter()) {
+            ::planus::WriteAsPrimitive::write(
+                v,
+                ::planus::Cursor::new(unsafe { &mut *bytes.add(i) }),
+                buffer_position - (Self::STRIDE * i) as u32,
+            );
+        }
+    }
+}
+
+impl<'a> ::planus::ReadAsRoot<'a> for DisplayPayloadRef<'a> {
+    fn read_as_root(slice: &'a [u8]) -> ::planus::Result<Self> {
+        ::planus::TableRead::from_buffer(::planus::SliceWithStartOffset {
+            buffer: slice,
+            offset_from_start: 0,
+        }, 0).map_err(|error_kind| error_kind.with_error_location(
+            "[DisplayPayloadRef]",
+            "read_as_root",
+            0,
+        ))
+    }
+}
+
+    
 /// The union `Payload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1161`
+/// * Union `Payload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1202`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -126945,6 +135037,9 @@ pub enum Payload{
     
         /// The variant of type `RolePayload` in the union `Payload`
         RolePayload(::planus::alloc::boxed::Box<self::RolePayload>),
+    
+        /// The variant of type `DisplayPayload` in the union `Payload`
+        DisplayPayload(::planus::alloc::boxed::Box<self::DisplayPayload>),
     
 }
 
@@ -126996,6 +135091,14 @@ impl Payload {
         ::planus::UnionOffset::new(5, value.prepare(builder).downcast())
     }
 
+    #[inline]
+    pub fn create_display_payload(
+      builder: &mut ::planus::Builder,
+      value: impl ::planus::WriteAsOffset<self::DisplayPayload>,
+    ) -> ::planus::UnionOffset<Self> {
+        ::planus::UnionOffset::new(6, value.prepare(builder).downcast())
+    }
+
     
 }
 
@@ -127010,6 +135113,7 @@ impl ::planus::WriteAsUnion<Payload> for Payload {
             Self::ImageResourcePayload(value) => Self::create_image_resource_payload(builder, value),
             Self::ChannelPayload(value) => Self::create_channel_payload(builder, value),
             Self::RolePayload(value) => Self::create_role_payload(builder, value),
+            Self::DisplayPayload(value) => Self::create_display_payload(builder, value),
             
         }
     }
@@ -127078,6 +135182,16 @@ impl PayloadBuilder<::planus::Uninitialized> {
         value: T,
     ) -> PayloadBuilder<::planus::Initialized<5, T>>
         where T: ::planus::WriteAsOffset<self::RolePayload> {
+        PayloadBuilder(::planus::Initialized(value))
+    }
+
+    /// Creates an instance of the [`DisplayPayload` variant](Payload#variant.DisplayPayload).
+    #[inline]
+    pub fn display_payload<T>(
+        self,
+        value: T,
+    ) -> PayloadBuilder<::planus::Initialized<6, T>>
+        where T: ::planus::WriteAsOffset<self::DisplayPayload> {
         PayloadBuilder(::planus::Initialized(value))
     }
 
@@ -127179,6 +135293,23 @@ impl<T> ::planus::WriteAsOptionalUnion<Payload> for PayloadBuilder<::planus::Ini
         ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
     }
 }
+impl<T> ::planus::WriteAsUnion<Payload> for PayloadBuilder<::planus::Initialized<6, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayPayload>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::UnionOffset<Payload> {
+        ::planus::UnionOffset::new(6, (self.0).0.prepare(builder).downcast())
+    }
+}
+
+impl<T> ::planus::WriteAsOptionalUnion<Payload> for PayloadBuilder<::planus::Initialized<6, T>>
+    where T: ::planus::WriteAsOffset<self::DisplayPayload>
+{
+    #[inline]
+    fn prepare(&self, builder: &mut ::planus::Builder) -> ::core::option::Option<::planus::UnionOffset<Payload>> {
+        ::core::option::Option::Some(::planus::WriteAsUnion::prepare(self, builder))
+    }
+}
 
 
 /// Reference to a deserialized [Payload].
@@ -127189,6 +135320,7 @@ pub enum PayloadRef<'a>{
     ImageResourcePayload(self::ImageResourcePayloadRef<'a>),
     ChannelPayload(self::ChannelPayloadRef<'a>),
     RolePayload(self::RolePayloadRef<'a>),
+    DisplayPayload(self::DisplayPayloadRef<'a>),
     
 }
 
@@ -127214,6 +135346,9 @@ impl<'a> ::core::convert::TryFrom<PayloadRef<'a>> for Payload {
                 PayloadRef::RolePayload(value) => Self::RolePayload(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
                 
             
+                PayloadRef::DisplayPayload(value) => Self::DisplayPayload(::planus::alloc::boxed::Box::new(::core::convert::TryFrom::try_from(value)?)),
+                
+            
         })
     }
 }
@@ -127223,7 +135358,7 @@ impl<'a> ::core::convert::TryFrom<PayloadRef<'a>> for Payload {
 impl<'a> ::planus::TableReadUnion<'a> for PayloadRef<'a> {
     fn from_buffer(buffer: ::planus::SliceWithStartOffset<'a>, tag: u8, field_offset: usize) -> ::core::result::Result<Self, ::planus::errors::ErrorKind> {
         match tag {
-            1 => ::core::result::Result::Ok(Self::ControlPayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::PanePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ImageResourcePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelPayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::RolePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
+            1 => ::core::result::Result::Ok(Self::ControlPayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),2 => ::core::result::Result::Ok(Self::PanePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),3 => ::core::result::Result::Ok(Self::ImageResourcePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),4 => ::core::result::Result::Ok(Self::ChannelPayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),5 => ::core::result::Result::Ok(Self::RolePayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),6 => ::core::result::Result::Ok(Self::DisplayPayload(::planus::TableRead::from_buffer(buffer, field_offset)?)),_ => ::core::result::Result::Err(::planus::errors::ErrorKind::UnknownUnionTag { tag }),
         }
     }
 }
@@ -127239,7 +135374,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PayloadRef<'a> {
 /// The table `Request` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1162`
+/// * Table `Request` in the file `crates/bkpr-protocol/src/wire/native.fbs:1203`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -127736,7 +135871,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestRef<'a> {
 /// The table `OptionalPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1167`
+/// * Table `OptionalPayload` in the file `crates/bkpr-protocol/src/wire/native.fbs:1208`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -128031,7 +136166,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPayloadRef<'a> {
 /// The table `OptionalFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1168`
+/// * Table `OptionalFailure` in the file `crates/bkpr-protocol/src/wire/native.fbs:1209`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128326,7 +136461,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalFailureRef<'a> {
 /// The table `Response` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1169`
+/// * Table `Response` in the file `crates/bkpr-protocol/src/wire/native.fbs:1210`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -129122,7 +137257,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ResponseRef<'a> {
 /// The table `ChannelMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1171`
+/// * Table `ChannelMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1212`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -129629,7 +137764,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionSpanRef<'a> {
 /// The table `ChannelResolvedMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1176`
+/// * Table `ChannelResolvedMentionSpan` in the file `crates/bkpr-protocol/src/wire/native.fbs:1217`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

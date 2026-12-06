@@ -7,25 +7,9 @@ const MAX_MANAGED_STARTUPS: usize = 4;
 
 pub(super) struct GraphicalSource {
     locator: SocketLocator,
+    pub(super) access: Arc<display_access::Access>,
     #[cfg(target_os = "linux")]
-    managed: Option<OwnedDisplay>,
-}
-
-#[cfg(target_os = "linux")]
-struct OwnedDisplay {
-    display: Arc<crate::managed_x11::ManagedX11>,
-    #[expect(dead_code, reason = "used by the display broker")]
-    creator: Option<GraphicalCreator>,
-}
-
-/// Authenticated launch and binding that created a managed source.
-///
-/// Attribution is not authority: consumers must still check this binding is live.
-#[cfg(target_os = "linux")]
-#[expect(dead_code, reason = "verified by the display broker")]
-struct GraphicalCreator {
-    launch_id: String,
-    binding_revision: u64,
+    managed: Option<Arc<crate::managed_x11::ManagedX11>>,
 }
 
 impl GraphicalSource {
@@ -43,26 +27,47 @@ impl GraphicalSource {
         {
             self.managed
                 .as_ref()
-                .is_some_and(|owned| owned.display.exited())
+                .is_some_and(|display| display.exited())
         }
         #[cfg(not(target_os = "linux"))]
         false
     }
 
     pub(super) fn request_stop(&self) {
+        self.access.stop();
         #[cfg(target_os = "linux")]
         if let Some(owned) = &self.managed {
-            owned.display.request_stop();
+            owned.request_stop();
         }
     }
 
     pub(super) fn wait_stopped(&self, deadline: std::time::Instant) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(owned) = &self.managed {
-            return owned.display.wait_stopped(deadline);
+            return owned.wait_stopped(deadline);
         }
         let _ = deadline;
         Ok(())
+    }
+
+    pub(super) async fn connect_display(&self) -> Result<tokio::net::UnixStream> {
+        let socket = tokio::net::UnixStream::connect(&self.locator.path).await?;
+        ensure!(
+            SocketStamp::read(&self.locator.path)? == self.locator.stamp && !self.exited(),
+            "RFB source changed during connection admission"
+        );
+        #[cfg(target_os = "linux")]
+        let password = self
+            .managed
+            .as_ref()
+            .map(|display| display.endpoint().1.to_string());
+        #[cfg(not(target_os = "linux"))]
+        let password = None;
+        Ok(bkpr_rfb::authenticate_stream(socket, password).await?)
+    }
+
+    pub(super) fn supports_control(&self) -> bool {
+        self.is_managed()
     }
 }
 
@@ -145,6 +150,7 @@ impl Registry {
         valid_name(&title)?;
         let source = GraphicalSource {
             locator: SocketLocator::register(&socket)?,
+            access: Arc::new(display_access::Access::new(None)),
             #[cfg(target_os = "linux")]
             managed: None,
         };
@@ -175,6 +181,10 @@ impl Registry {
         ensure!(
             (1..=4096).contains(&width) && (1..=4096).contains(&height),
             "managed display geometry must be 1..4096 pixels per axis"
+        );
+        ensure!(
+            control.is_none_or(|origin| origin.launch.binding_guard.is_some()),
+            "agent graphical launch requires an exact native binding guard"
         );
         self.observe_control(control)?;
         let reservation = {
@@ -209,16 +219,19 @@ impl Registry {
         let result = (|| {
             let locator = SocketLocator::register(display.endpoint().0)?;
             self.observe_control(control)?;
-            let creator = control.map(|origin| GraphicalCreator {
-                launch_id: origin.launch.grant.launch_id.clone(),
-                binding_revision: origin.launch.binding_generation,
+            let controller = control.map(|origin| {
+                (
+                    bkpr_protocol::display::DisplayAgent {
+                        launch_id: origin.launch.grant.launch_id.clone(),
+                        binding_generation: origin.launch.binding_generation,
+                    },
+                    origin.lease.clone(),
+                )
             });
             let source = Arc::new(GraphicalSource {
                 locator,
-                managed: Some(OwnedDisplay {
-                    display: display.clone(),
-                    creator,
-                }),
+                access: Arc::new(display_access::Access::new(controller)),
+                managed: Some(display.clone()),
             });
             self.register_graphical(placement, title, source, client, control)
         })();
@@ -354,7 +367,7 @@ impl Registry {
         if let Some(owned) = &source.managed {
             let weak = Arc::downgrade(&self.inner);
             let exact = Arc::downgrade(&source);
-            owned.display.on_exit(move || {
+            owned.on_exit(move || {
                 if let (Some(inner), Some(exact)) = (weak.upgrade(), exact.upgrade()) {
                     let registry = Self {
                         inner,
@@ -380,11 +393,7 @@ impl Registry {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the graphical broker resolves retained sources")
-    )]
-    fn resolve_graphical_source(
+    pub(super) fn resolve_graphical_source(
         &self,
         session_instance_id: &str,
         pane_id: &str,

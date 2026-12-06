@@ -84,6 +84,10 @@ pub(super) fn write_operation(
             );
             g::Operation::create_operation_graphical_launch(builder, offset)
         }
+        Operation::Display { request } => {
+            let offset = super::display::write_request(builder, request, budget, depth + 1)?;
+            g::Operation::create_operation_display(builder, offset)
+        }
         Operation::SessionInfo => {
             let offset = g::OperationSessionInfo::create(builder);
             g::Operation::create_operation_session_info(builder, offset)
@@ -667,6 +671,9 @@ pub(super) fn read_operation(
                 },
             }
         }
+        g::OperationRef::OperationDisplay(value) => Operation::Display {
+            request: super::display::read_request(value, budget, depth + 1)?,
+        },
         g::OperationRef::OperationSessionInfo(_value) => Operation::SessionInfo,
         g::OperationRef::OperationClientRegister(value) => Operation::ClientRegister {
             session_id: {

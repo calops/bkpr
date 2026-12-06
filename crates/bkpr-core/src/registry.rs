@@ -8,6 +8,7 @@ mod ci;
 mod context;
 mod control;
 mod directories;
+pub(crate) mod display_access;
 pub(crate) mod files;
 mod graphical;
 mod legacy_channels;
@@ -1178,6 +1179,7 @@ impl Registry {
             | Operation::Client { .. }
             | Operation::ClientActivate { .. }
             | Operation::Roles { .. }
+            | Operation::Display { .. }
             | Operation::ClientDetach => {
                 bail!("client operations require authenticated attachment transport")
             }

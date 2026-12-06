@@ -253,12 +253,6 @@ fn uploaded(attachment: AttachmentDescriptor) -> Payload {
     Payload::Channels(ChannelResponse::AttachmentResolved { attachment })
 }
 
-fn send_native(stream: &UnixStream, result: Result<Payload>) -> Result<()> {
-    let mut codec = Codec::new();
-    let bytes = codec.encode_response(&response(result, true))?;
-    write_response(stream, bytes, Duration::from_secs(3), None)
-}
-
 fn hex_digest(digest: &[u8; 32]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = [0; 64];

@@ -25,6 +25,10 @@ use std::{
     time::Duration,
 };
 
+#[path = "display_access.rs"]
+mod display_access;
+pub use display_access::DisplayStream;
+
 const MAX_LIFETIME_PAYLOAD: usize = 64 * 1024;
 
 const LIFECYCLE_READ_BUDGET: usize = 16 * 1024;
@@ -91,6 +95,12 @@ fn observational(operation: &Operation) -> bool {
             | Operation::Roles {
                 request: RoleRequest::Snapshot {},
             }
+            | Operation::Display {
+                request: bkpr_protocol::display::DisplayRequest {
+                    action: bkpr_protocol::display::DisplayAction::Inspect {},
+                    ..
+                },
+            }
     )
 }
 
@@ -124,6 +134,7 @@ pub(crate) enum ConnectionPurpose {
     Control,
     Observation,
     Bulk,
+    Display,
 }
 
 /// Opens worker-owned streams without retaining attachment lifetime ownership.
@@ -412,25 +423,8 @@ impl Endpoint {
         result.map_err(super::observation_error)
     }
 
-    fn track_request(&self, stream: &UnixStream, observational: bool) -> Result<Inflight<'_>> {
-        let cancellation = stream.try_clone()?;
-        let mut state = self.lease.state.lock().unwrap();
-        if state.revoked {
-            return Err(DetachedBeforeDispatch.into());
-        }
-        let id = state.next_request;
-        state.next_request = state.next_request.wrapping_add(1);
-        state.requests.insert(
-            id,
-            ActiveRequest {
-                stream: cancellation,
-                observational,
-            },
-        );
-        Ok(Inflight {
-            lease: &self.lease,
-            id,
-        })
+    fn track_request(&self, stream: &UnixStream, observational: bool) -> Result<Inflight<&Lease>> {
+        Inflight::new(self.lease.as_ref(), stream, observational)
     }
 
     /// Stop the captured session runtime once, retaining recovery intent.
@@ -546,13 +540,43 @@ impl Endpoint {
     }
 }
 
-struct Inflight<'a> {
-    lease: &'a Lease,
+struct Inflight<L: std::borrow::Borrow<Lease>> {
+    lease: L,
     id: u64,
 }
-impl Drop for Inflight<'_> {
+
+impl<L: std::borrow::Borrow<Lease>> Inflight<L> {
+    fn new(lease: L, stream: &UnixStream, observational: bool) -> Result<Self> {
+        let cancellation = stream.try_clone()?;
+        let id = {
+            let mut state = lease.borrow().state.lock().unwrap();
+            if state.revoked {
+                return Err(DetachedBeforeDispatch.into());
+            }
+            let id = state.next_request;
+            state.next_request = state.next_request.wrapping_add(1);
+            state.requests.insert(
+                id,
+                ActiveRequest {
+                    stream: cancellation,
+                    observational,
+                },
+            );
+            id
+        };
+        Ok(Self { lease, id })
+    }
+}
+
+impl<L: std::borrow::Borrow<Lease>> Drop for Inflight<L> {
     fn drop(&mut self) {
-        self.lease.state.lock().unwrap().requests.remove(&self.id);
+        self.lease
+            .borrow()
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .remove(&self.id);
     }
 }
 
@@ -1906,6 +1930,65 @@ mod tests {
         assert!(endpoint.checked(Operation::Inspect).is_err());
         server.join().unwrap();
     }
+
+    #[test]
+    fn display_stream_keeps_coalesced_rfb_bytes_and_ends_on_attachment_drop() {
+        use bkpr_protocol::display::{
+            DisplayAction, DisplayRequest, DisplayResponse, DisplayTarget,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let target = DisplayTarget {
+            session_instance_id: session().session_instance_id,
+            pane_id: "graphical-pane".into(),
+            source_id: "source".into(),
+            source_generation: 19,
+        };
+        let expected = target.clone();
+        let (_directory, socket, server) = fixture(move |mut lifetime, listener| {
+            lifetime
+                .write_all(&response(registration(session())))
+                .unwrap();
+            let (mut viewer, _) = listener.accept().unwrap();
+            let Operation::Client { request, .. } = read_request(&mut viewer).operation else {
+                panic!("display stream did not arrive on the registered endpoint");
+            };
+            assert!(matches!(*request, Operation::Display {
+                request: DisplayRequest { target, action: DisplayAction::Open {} }
+            } if target == expected));
+            let mut bytes = payload_response(Payload::Display(DisplayResponse::Opened {}));
+            bytes.extend_from_slice(b"RFB 003.008\n");
+            viewer.write_all(&bytes).unwrap();
+            assert_eq!(viewer.read(&mut [0]).unwrap(), 0);
+        });
+        let client = RegisteredClient::register_with_agent_socket(&socket, None).unwrap();
+        let endpoint = client.endpoint().clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cancel = CancellationToken::new();
+            let mut viewer = endpoint
+                .open_display(target.clone(), &cancel)
+                .await
+                .unwrap();
+            let mut header = [0; 12];
+            viewer.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header, b"RFB 003.008\n");
+            drop(client);
+            assert_eq!(viewer.read(&mut [0]).await.unwrap(), 0);
+            assert!(
+                endpoint
+                    .open_display(target, &cancel)
+                    .await
+                    .err()
+                    .is_some_and(|error| { detached_before_dispatch(&error) })
+            );
+        });
+        server.join().unwrap();
+    }
+
     #[test]
     fn authoritative_shutdown_cancels_observation_without_claiming_dispatch_rejection() {
         let (accepted, observed) = mpsc::channel();

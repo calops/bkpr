@@ -27,11 +27,10 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
             control: Arc::new(Semaphore::new(1)),
             observations: Arc::new(Semaphore::new(1)),
             bulk: Arc::new(Semaphore::new(1)),
+            displays: Arc::new(Semaphore::new(1)),
         };
-        let first = connector
-            .reserve(ConnectionPurpose::Observation)
-            .await
-            .unwrap();
+        let first = connector.reserve(ConnectionPurpose::Display).await.unwrap();
+        assert!(connector.reserve(ConnectionPurpose::Display).await.is_err());
         let bulk = connector.reserve(ConnectionPurpose::Bulk).await.unwrap();
         assert!(connector.reserve(ConnectionPurpose::Bulk).await.is_err());
         let second = connector.reserve(ConnectionPurpose::Observation);
@@ -74,6 +73,7 @@ fn async_observation_cancel_releases_admission_without_opening_or_replay() {
             control: Arc::new(Semaphore::new(1)),
             observations: Arc::new(Semaphore::new(0)),
             bulk: Arc::new(Semaphore::new(1)),
+            displays: Arc::new(Semaphore::new(1)),
         };
         let cancellation = CancellationToken::new();
         let mut connection = connector.connect_async(ConnectionPurpose::Observation, &cancellation);
@@ -807,6 +807,7 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
         control: Arc::new(Semaphore::new(15)),
         observations: Arc::new(Semaphore::new(77)),
         bulk: Arc::new(Semaphore::new(2)),
+        displays: Arc::new(Semaphore::new(4)),
     });
     let (stop, stop_rx) = watch::channel(false);
     let cancellation = CancellationToken::new();

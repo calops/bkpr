@@ -7,6 +7,7 @@ mod administration;
 mod bulk_files;
 mod capacity;
 mod clients;
+mod display;
 mod status;
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
@@ -249,7 +250,10 @@ fn startup_callback(operation: &Operation) -> bool {
     match operation {
         // Shared control can mutate another saved pane's ownership. It has the
         // same startup admission boundary as ordinary client control.
-        Operation::Agent { request, .. } => !matches!(request, AgentRequest::Control { .. }),
+        Operation::Agent { request, .. } => !matches!(
+            request,
+            AgentRequest::Control { .. } | AgentRequest::Display { .. }
+        ),
         Operation::Context { .. }
         | Operation::HarnessBegin { .. }
         | Operation::HarnessEvent { .. }
@@ -515,6 +519,7 @@ impl BoundSocket {
         let decode_work = Arc::new(WorkStages::new(FRAME_WORKERS));
         let response_work = Arc::new(WorkStages::new(FRAME_WORKERS));
         let bulk_workers = Arc::new(bulk_files::Workers::default());
+        let display_workers = Arc::new(display::Workers::default());
         let response_buffers = Arc::new(FrameBuffers::new(
             8 * 1024 * 1024,
             FRAME_WORKERS * MAX_RESPONSE,
@@ -639,6 +644,7 @@ impl BoundSocket {
                         let decode_work = decode_work.clone();
                         let response_work = response_work.clone();
                         let bulk_workers = bulk_workers.clone();
+                        let display_workers = display_workers.clone();
                         let wake_write = wake_write.clone();
                         let responses = responses.clone();
                         let startup = startup.clone();
@@ -749,6 +755,21 @@ impl BoundSocket {
                             };
                             let result = bulk_files::serve(
                                 registry, &stream, request.operation, &bulk_workers, &live, enter_stream, &track_receipt,
+                            );
+                            if pending_response.is_none() && !matches!(result, Ok(None)) {
+                                pending_response = track_receipt().ok();
+                            }
+                            return result;
+                        }
+                        if display::matches(&request.operation) {
+                            let live = || !shutdown.load(Ordering::Acquire) && !closing.load(Ordering::Acquire);
+                            let track_receipt = || PendingResponse::track_live(&responses, &live);
+                            let enter_stream = || {
+                                drop(request_buffer);
+                                drop(pending_response.take());
+                            };
+                            let result = display::serve(
+                                registry, &stream, request.operation, &display_workers, enter_stream, &track_receipt,
                             );
                             if pending_response.is_none() && !matches!(result, Ok(None)) {
                                 pending_response = track_receipt().ok();
@@ -971,6 +992,12 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
             error: Some(format!("{error:#}")),
         },
     }
+}
+
+fn send_native(stream: &UnixStream, result: Result<Payload>) -> Result<()> {
+    let mut codec = Codec::new();
+    let bytes = codec.encode_response(&response(result, true))?;
+    write_response(stream, bytes, Duration::from_secs(3), None)
 }
 
 fn response_target_id(operation: &Operation) -> Option<crate::diagnostics::OpaqueId> {

@@ -184,6 +184,11 @@ pub enum AgentRequest {
         /// Role to inspect in the authenticated launch's workspace.
         role: crate::roles::WorkspaceRole,
     },
+    /// Observe or send input to a source in this launch's workspace.
+    Display {
+        /// Display action; agents cannot grant, revoke or take control.
+        request: Box<crate::display::DisplayRequest>,
+    },
 }
 
 #[cfg(test)]

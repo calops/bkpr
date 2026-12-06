@@ -12,6 +12,7 @@ mod context;
 pub mod control;
 pub use ci::*;
 pub use context::*;
+pub mod display;
 mod harness;
 pub use harness::*;
 mod model;

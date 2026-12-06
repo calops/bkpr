@@ -284,6 +284,11 @@ pub enum Operation {
         /// Session-local role operation; never available through agent control.
         request: crate::roles::RoleRequest,
     },
+    /// Open, observe or control a graphical source through a registered attachment.
+    Display {
+        /// Display action scoped to the current session runtime and exact source.
+        request: crate::display::DisplayRequest,
+    },
 }
 impl std::fmt::Debug for Operation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

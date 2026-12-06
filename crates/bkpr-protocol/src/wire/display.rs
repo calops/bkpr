@@ -1,0 +1,360 @@
+use super::types::{read_text, write_text};
+use super::{Budget, g};
+use crate::display::*;
+use anyhow::{Result, ensure};
+use planus::{Builder, Offset, UnionOffset};
+
+pub(super) fn write_request(
+    b: &mut Builder,
+    request: &DisplayRequest,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Offset<g::OperationDisplay>> {
+    request.validate()?;
+    budget.node(depth)?;
+    let target = &request.target;
+    let runtime = write_text(b, &target.session_instance_id, budget)?;
+    let pane = write_text(b, &target.pane_id, budget)?;
+    let source = write_text(b, &target.source_id, budget)?;
+    let target = g::DisplayTarget::create(b, runtime, pane, source, target.source_generation);
+    let action = match &request.action {
+        DisplayAction::Open {} => {
+            let offset = g::DisplayOpen::create(b);
+            g::DisplayAction::create_display_open(b, offset)
+        }
+        DisplayAction::Inspect {} => {
+            let offset = g::DisplayInspect::create(b);
+            g::DisplayAction::create_display_inspect(b, offset)
+        }
+        DisplayAction::Grant {
+            expected_revision,
+            agent,
+        } => {
+            let agent = write_agent(b, agent, budget)?;
+            let offset = g::DisplayGrant::create(b, *expected_revision, agent);
+            g::DisplayAction::create_display_grant(b, offset)
+        }
+        DisplayAction::Revoke { expected_revision } => {
+            let offset = g::DisplayRevoke::create(b, *expected_revision);
+            g::DisplayAction::create_display_revoke(b, offset)
+        }
+        DisplayAction::Takeover { expected_revision } => {
+            let offset = g::DisplayTakeover::create(b, *expected_revision);
+            g::DisplayAction::create_display_takeover(b, offset)
+        }
+        DisplayAction::Input {
+            control_revision,
+            geometry,
+            input,
+        } => {
+            let geometry =
+                g::DisplayGeometry::create(b, geometry.revision, geometry.width, geometry.height);
+            let input = match *input {
+                DisplayInput::Key { keysym, down } => {
+                    let offset = g::DisplayKey::create(b, keysym, down);
+                    g::DisplayInput::create_display_key(b, offset)
+                }
+                DisplayInput::Pointer { x, y, buttons } => {
+                    let offset = g::DisplayPointer::create(b, x, y, buttons);
+                    g::DisplayInput::create_display_pointer(b, offset)
+                }
+            };
+            let offset = g::DisplaySend::create(b, *control_revision, geometry, input);
+            g::DisplayAction::create_display_send(b, offset)
+        }
+        DisplayAction::Release { control_revision } => {
+            let offset = g::DisplayRelease::create(b, *control_revision);
+            g::DisplayAction::create_display_release(b, offset)
+        }
+    };
+    Ok(g::OperationDisplay::create(b, target, action))
+}
+
+pub(super) fn read_request(
+    value: g::OperationDisplayRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<DisplayRequest> {
+    budget.node(depth)?;
+    let target = value.target()?;
+    let target = DisplayTarget {
+        session_instance_id: read_id(target.session_instance_id()?, budget)?,
+        pane_id: read_id(target.pane_id()?, budget)?,
+        source_id: read_id(target.source_id()?, budget)?,
+        source_generation: target.source_generation()?,
+    };
+    let action = match value.action()? {
+        g::DisplayActionRef::DisplayOpen(_) => DisplayAction::Open {},
+        g::DisplayActionRef::DisplayInspect(_) => DisplayAction::Inspect {},
+        g::DisplayActionRef::DisplayGrant(v) => DisplayAction::Grant {
+            expected_revision: v.expected_revision()?,
+            agent: read_agent(v.agent()?, budget)?,
+        },
+        g::DisplayActionRef::DisplayRevoke(v) => DisplayAction::Revoke {
+            expected_revision: v.expected_revision()?,
+        },
+        g::DisplayActionRef::DisplayTakeover(v) => DisplayAction::Takeover {
+            expected_revision: v.expected_revision()?,
+        },
+        g::DisplayActionRef::DisplaySend(v) => {
+            let geometry = v.geometry()?;
+            let input = match v.input()? {
+                g::DisplayInputRef::DisplayKey(key) => DisplayInput::Key {
+                    keysym: key.keysym()?,
+                    down: key.down()?,
+                },
+                g::DisplayInputRef::DisplayPointer(pointer) => DisplayInput::Pointer {
+                    x: pointer.x()?,
+                    y: pointer.y()?,
+                    buttons: pointer.buttons()?,
+                },
+            };
+            DisplayAction::Input {
+                control_revision: v.control_revision()?,
+                geometry: DisplayGeometry {
+                    revision: geometry.revision()?,
+                    width: geometry.width()?,
+                    height: geometry.height()?,
+                },
+                input,
+            }
+        }
+        g::DisplayActionRef::DisplayRelease(v) => DisplayAction::Release {
+            control_revision: v.control_revision()?,
+        },
+    };
+    let request = DisplayRequest { target, action };
+    request.validate()?;
+    Ok(request)
+}
+
+pub(super) fn write_response(
+    b: &mut Builder,
+    response: &DisplayResponse,
+    budget: &mut Budget,
+) -> Result<UnionOffset<g::DisplayResponse>> {
+    Ok(match response {
+        DisplayResponse::Opened {} => {
+            let offset = g::DisplayOpened::create(b);
+            g::DisplayResponse::create_display_opened(b, offset)
+        }
+        DisplayResponse::Control { control } => {
+            ensure!(control.revision != 0, "missing display control revision");
+            let holder = match &control.holder {
+                Some(DisplayController::Attachment { client_id }) => {
+                    validate_id(client_id)?;
+                    let client_id = write_text(b, client_id, budget)?;
+                    let offset = g::DisplayAttachment::create(b, client_id);
+                    Some(g::DisplayController::create_display_attachment(b, offset))
+                }
+                Some(DisplayController::Agent { agent }) => {
+                    let offset = write_agent(b, agent, budget)?;
+                    Some(g::DisplayController::create_display_agent(b, offset))
+                }
+                None => None,
+            };
+            let geometry = control
+                .geometry
+                .map(|v| {
+                    v.validate()?;
+                    Ok::<_, anyhow::Error>(g::DisplayGeometry::create(
+                        b, v.revision, v.width, v.height,
+                    ))
+                })
+                .transpose()?;
+            let offset = g::DisplayControl::create(b, control.revision, holder, geometry);
+            g::DisplayResponse::create_display_control(b, offset)
+        }
+        DisplayResponse::Applied {} => {
+            let offset = g::DisplayApplied::create(b);
+            g::DisplayResponse::create_display_applied(b, offset)
+        }
+    })
+}
+
+pub(super) fn read_response(
+    response: g::DisplayResponseRef<'_>,
+    budget: &mut Budget,
+) -> Result<DisplayResponse> {
+    Ok(match response {
+        g::DisplayResponseRef::DisplayOpened(_) => DisplayResponse::Opened {},
+        g::DisplayResponseRef::DisplayControl(v) => {
+            let revision = v.revision()?;
+            ensure!(revision != 0, "missing display control revision");
+            let holder = match v.holder()? {
+                Some(g::DisplayControllerRef::DisplayAttachment(v)) => {
+                    Some(DisplayController::Attachment {
+                        client_id: read_id(v.client_id()?, budget)?,
+                    })
+                }
+                Some(g::DisplayControllerRef::DisplayAgent(v)) => Some(DisplayController::Agent {
+                    agent: read_agent(v, budget)?,
+                }),
+                None => None,
+            };
+            let geometry = v
+                .geometry()?
+                .map(|geometry| {
+                    let value = DisplayGeometry {
+                        revision: geometry.revision()?,
+                        width: geometry.width()?,
+                        height: geometry.height()?,
+                    };
+                    value.validate()?;
+                    Ok::<_, anyhow::Error>(value)
+                })
+                .transpose()?;
+            DisplayResponse::Control {
+                control: DisplayControl {
+                    revision,
+                    holder,
+                    geometry,
+                },
+            }
+        }
+        g::DisplayResponseRef::DisplayApplied(_) => DisplayResponse::Applied {},
+    })
+}
+
+fn write_agent(
+    b: &mut Builder,
+    agent: &DisplayAgent,
+    budget: &mut Budget,
+) -> Result<Offset<g::DisplayAgent>> {
+    agent.validate()?;
+    let launch = write_text(b, &agent.launch_id, budget)?;
+    Ok(g::DisplayAgent::create(b, launch, agent.binding_generation))
+}
+
+fn read_agent(value: g::DisplayAgentRef<'_>, budget: &mut Budget) -> Result<DisplayAgent> {
+    let agent = DisplayAgent {
+        launch_id: read_id(value.launch_id()?, budget)?,
+        binding_generation: value.binding_generation()?,
+    };
+    agent.validate()?;
+    Ok(agent)
+}
+
+fn read_id(value: &str, budget: &mut Budget) -> Result<String> {
+    validate_id(value)?;
+    read_text(value, budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{
+        self, CAP_DISPLAY_ACCESS, Codec, HEADER_LEN, Kind, MAX_REQUEST, SUPPORTED_CAPABILITIES,
+        framing::frame_payload_len_with_capabilities,
+    };
+    use crate::{AgentRequest, ClientAuthority, Operation, Request};
+
+    fn target() -> DisplayTarget {
+        DisplayTarget {
+            session_instance_id: "runtime".into(),
+            pane_id: "pane".into(),
+            source_id: "source".into(),
+            source_generation: 19,
+        }
+    }
+
+    #[test]
+    fn graphical_stream_open_requires_native_display_capability() {
+        let request = DisplayRequest {
+            target: target(),
+            action: DisplayAction::Open {},
+        };
+        let client = ClientAuthority {
+            client_id: "client".into(),
+            token: "secret".into(),
+        };
+        let mut codec = Codec::new();
+        let body = codec
+            .encode_client_request(
+                &client,
+                &Operation::Display {
+                    request: request.clone(),
+                },
+            )
+            .unwrap();
+        let frame = wire::encode_frame(Kind::Request, body).unwrap();
+        let header = &frame[..HEADER_LEN];
+        assert!(
+            frame_payload_len_with_capabilities(
+                header,
+                Kind::Request,
+                MAX_REQUEST,
+                SUPPORTED_CAPABILITIES
+            )
+            .is_err()
+        );
+        assert!(
+            frame_payload_len_with_capabilities(
+                header,
+                Kind::Request,
+                MAX_REQUEST,
+                SUPPORTED_CAPABILITIES | CAP_DISPLAY_ACCESS
+            )
+            .is_ok()
+        );
+        let decoded = wire::decode_request(body).unwrap();
+        assert!(
+            matches!(decoded.operation, Operation::Client { request: op, .. }
+            if matches!(op.as_ref(), Operation::Display { request: actual } if &request == actual))
+        );
+    }
+
+    #[test]
+    fn typed_agent_input_keeps_both_fences_and_source_coordinates() {
+        let request = DisplayRequest {
+            target: target(),
+            action: DisplayAction::Input {
+                control_revision: 10,
+                geometry: DisplayGeometry {
+                    revision: 3,
+                    width: 640,
+                    height: 480,
+                },
+                input: DisplayInput::Pointer {
+                    x: 639,
+                    y: 479,
+                    buttons: 1,
+                },
+            },
+        };
+        let mut codec = Codec::new();
+        let frame = codec
+            .encode_request(&Request::new(Operation::Agent {
+                launch_id: "launch".into(),
+                token: "secret".into(),
+                guard: None,
+                request: AgentRequest::Display {
+                    request: Box::new(request.clone()),
+                },
+            }))
+            .unwrap();
+        let decoded = wire::decode_request(frame).unwrap();
+        assert!(matches!(decoded.operation, Operation::Agent {
+            request: AgentRequest::Display { request: actual }, ..
+        } if *actual == request));
+    }
+
+    #[test]
+    fn graphical_input_rejects_coordinates_outside_source() {
+        let mut b = Builder::new();
+        let runtime = b.create_string("runtime");
+        let pane = b.create_string("pane");
+        let source = b.create_string("source");
+        let target = g::DisplayTarget::create(&mut b, runtime, pane, source, 1);
+        let geometry = g::DisplayGeometry::create(&mut b, 1, 640, 480);
+        let event = g::DisplayPointer::create(&mut b, 640, 479, 1);
+        let event = g::DisplayInput::create_display_pointer(&mut b, event);
+        let send = g::DisplaySend::create(&mut b, 1, geometry, event);
+        let action = g::DisplayAction::create_display_send(&mut b, send);
+        let display = g::OperationDisplay::create(&mut b, target, action);
+        let operation = g::Operation::create_operation_display(&mut b, display);
+        let root = g::Request::create(&mut b, crate::PROTOCOL_VERSION, operation, false);
+        let err = wire::decode_request(b.finish(root, None)).unwrap_err();
+        assert!(format!("{err:#}").contains("outside the source pixels"));
+    }
+}
