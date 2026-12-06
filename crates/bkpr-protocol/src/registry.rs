@@ -463,7 +463,7 @@ impl LayoutNode {
 }
 
 /// Exact runtime, owner and window revision for registering a graphical pane.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalPlacement {
     /// Runtime instance selected on the owning session endpoint.
@@ -479,7 +479,7 @@ pub struct GraphicalPlacement {
 }
 
 /// Split one visible leaf to make space for the graphical pane.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalSplit {
     /// Existing terminal or graphical leaf in the target window.

@@ -1195,7 +1195,7 @@ table RolePayload { response:RoleResponse (required); }
 table DisplayAttachment { client_id:string (required); }
 union DisplayController { DisplayAttachment, DisplayAgent }
 table DisplayControl { revision:ulong; holder:DisplayController; geometry:DisplayGeometry; }
-table DisplayOpened {}
+table DisplayOpened { geometry:DisplayGeometry; }
 table DisplayApplied {}
 union DisplayResponse { DisplayOpened, DisplayControl, DisplayApplied }
 table DisplayPayload { response:DisplayResponse (required); }

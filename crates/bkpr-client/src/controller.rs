@@ -30,6 +30,22 @@ impl SessionStopTarget {
 pub enum FormKind {
     CreateWorkspace,
     CreateWindow,
+    /// Add a graphical leaf at the exact captured window revision.
+    CreateDisplay {
+        placement: bkpr_protocol::GraphicalPlacement,
+        managed: bool,
+    },
+    /// Remove an external registration or stop the managed graphical app.
+    CloseDisplay {
+        pane: String,
+    },
+    /// Confirm takeover or select one exact live binding for a control grant.
+    DisplayControl {
+        target: bkpr_protocol::display::DisplayTarget,
+        control: bkpr_protocol::display::DisplayControl,
+        agents: Vec<(String, bkpr_protocol::display::DisplayAgent)>,
+        grant: bool,
+    },
     RenameWorkspace,
     RenameWindow,
     RenamePane,
@@ -85,10 +101,15 @@ impl Form {
         use crate::keyguide::Context;
         match self.kind {
             FormKind::CreateWorkspace | FormKind::CreateWindow => Context::Create,
+            FormKind::CreateDisplay { managed: true, .. } => Context::Create,
+            FormKind::CreateDisplay { managed: false, .. } => Context::Edit,
+            FormKind::DisplayControl { grant: true, .. } => Context::Chooser,
+            FormKind::DisplayControl { grant: false, .. } => Context::Confirmation,
             FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane => {
                 Context::Edit
             }
             FormKind::TerminatePane
+            | FormKind::CloseDisplay { .. }
             | FormKind::CloseWorkspace
             | FormKind::CloseWindow
             | FormKind::StopSession(_)
@@ -549,14 +570,33 @@ pub fn split_leaf(
     pane: &str,
     axis: Axis,
 ) -> Option<LayoutNode> {
+    split_owned_leaf(layout, target, pane, axis, false)
+}
+
+pub(crate) fn split_owned_leaf(
+    layout: Option<LayoutNode>,
+    target: &str,
+    pane: &str,
+    axis: Axis,
+    graphical: bool,
+) -> Option<LayoutNode> {
+    let leaf = || {
+        if graphical {
+            LayoutNode::Graphical {
+                pane_id: pane.into(),
+            }
+        } else {
+            LayoutNode::Leaf {
+                pane_id: pane.into(),
+            }
+        }
+    };
     match layout {
         Some(node) if node.pane_id() == Some(target) => Some(LayoutNode::Split {
             axis,
             ratio: 500,
             first: Box::new(node),
-            second: Box::new(LayoutNode::Leaf {
-                pane_id: pane.into(),
-            }),
+            second: Box::new(leaf()),
         }),
         Some(LayoutNode::Split {
             axis: old,
@@ -566,12 +606,22 @@ pub fn split_leaf(
         }) => Some(LayoutNode::Split {
             axis: old,
             ratio,
-            first: Box::new(split_leaf(Some(*first), target, pane, axis)?),
-            second: Box::new(split_leaf(Some(*second), target, pane, axis)?),
+            first: Box::new(split_owned_leaf(
+                Some(*first),
+                target,
+                pane,
+                axis,
+                graphical,
+            )?),
+            second: Box::new(split_owned_leaf(
+                Some(*second),
+                target,
+                pane,
+                axis,
+                graphical,
+            )?),
         }),
-        None => Some(LayoutNode::Leaf {
-            pane_id: pane.into(),
-        }),
+        None => Some(leaf()),
         other => other,
     }
 }
@@ -1038,6 +1088,13 @@ fn focused_tree_pane(
     session: &crate::tree::Session,
     active: crate::tree::Owner,
 ) -> bool {
+    if let crate::tree::Kind::Native(SidebarRowKind::Graphical { index, .. }) = entry.kind {
+        let pane = &session.registry.graphical_panes[index];
+        return entry.owner == active
+            && session.focused.as_ref() == Some(&pane.id)
+            && session.workspace.as_ref() == Some(&pane.workspace_id)
+            && session.window.as_ref() == Some(&pane.window_id);
+    }
     let index = match entry.kind {
         crate::tree::Kind::Native(
             SidebarRowKind::Pane { index, .. } | SidebarRowKind::Detail { index },
@@ -1325,6 +1382,12 @@ fn native_row_label(
             }
             write!(label, "{} {text}", if projected { "●" } else { "◌" }).unwrap();
         }
+        SidebarRowKind::Graphical { index, projected } => {
+            let display = &registry.graphical_panes[index];
+            label.push_str(if projected { "▣ " } else { "□ " });
+            SidebarCaptionPart::fit(&display.title, width.saturating_sub(entry.content_column()))
+                .push_to(&mut label);
+        }
         SidebarRowKind::Detail { index } => {
             let pane = &registry.panes[index];
             label.push_str(&sidebar_branch(
@@ -1518,6 +1581,7 @@ fn render_chrome(
                         SidebarRowKind::Workspace { .. }
                             | SidebarRowKind::Window { .. }
                             | SidebarRowKind::Pane { .. }
+                            | SidebarRowKind::Graphical { .. }
                     )
             )
         {
@@ -1727,7 +1791,7 @@ pub(crate) fn theme_tree_chrome(
         let role = match kind {
             SidebarRowKind::Workspace { .. } => Role::Title,
             SidebarRowKind::Window { .. } => Role::Base,
-            SidebarRowKind::Pane { .. } => {
+            SidebarRowKind::Pane { .. } | SidebarRowKind::Graphical { .. } => {
                 if focused_tree_pane(entry, session, active) {
                     Role::Title
                 } else {
@@ -2058,6 +2122,13 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
     let title = match &form.kind {
         FormKind::CreateWorkspace => "Create workspace",
         FormKind::CreateWindow => "Create terminal window",
+        FormKind::CreateDisplay { managed: true, .. } => "Launch graphical app",
+        FormKind::CreateDisplay { managed: false, .. } => "Attach external display",
+        FormKind::CloseDisplay { .. } => {
+            "Close display? Managed apps stop; external sources stay running."
+        }
+        FormKind::DisplayControl { grant: true, .. } => "Grant exclusive control to an agent",
+        FormKind::DisplayControl { grant: false, .. } => "Take exclusive display control?",
         FormKind::RenameWorkspace => "Rename workspace",
         FormKind::RenameWindow => "Rename window",
         FormKind::RenamePane => "Rename pane",
@@ -2073,6 +2144,7 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
         form.kind,
         FormKind::CreateWorkspace
             | FormKind::CreateWindow
+            | FormKind::CreateDisplay { .. }
             | FormKind::RenameWorkspace
             | FormKind::RenameWindow
             | FormKind::RenamePane
@@ -2083,7 +2155,9 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             title,
             matches!(
                 form.kind,
-                FormKind::CreateWorkspace | FormKind::CreateWindow
+                FormKind::CreateWorkspace
+                    | FormKind::CreateWindow
+                    | FormKind::CreateDisplay { managed: true, .. }
             ),
             form.error.as_deref(),
             form.pending.is_some() || form.ambiguous,
@@ -2141,6 +2215,40 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             "No old program or conversation is resumed",
             false,
         ));
+    } else if let FormKind::DisplayControl {
+        control,
+        agents,
+        grant,
+        ..
+    } = &form.kind
+    {
+        let holder = match &control.holder {
+            Some(bkpr_protocol::display::DisplayController::Agent { agent }) => {
+                agent.launch_id.as_str()
+            }
+            Some(bkpr_protocol::display::DisplayController::Attachment { .. }) => "user attachment",
+            None => "none",
+        };
+        lines.push(line(
+            x,
+            1,
+            width,
+            format!("Current controller: {holder}"),
+            false,
+        ));
+        if *grant {
+            let rows = usize::from(size.rows.saturating_sub(4));
+            let start = form.selection.saturating_sub(rows.saturating_sub(1));
+            for (index, (label, _)) in agents.iter().enumerate().skip(start).take(rows) {
+                lines.push(line(
+                    x,
+                    2 + (index - start) as u16,
+                    width,
+                    label,
+                    index == form.selection,
+                ));
+            }
+        }
     } else if let FormKind::ConfirmClipboardPaths(paths) = &form.kind {
         lines.push(line(
             x,
@@ -2234,6 +2342,7 @@ pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
         form.kind,
         FormKind::CreateWorkspace
             | FormKind::CreateWindow
+            | FormKind::CreateDisplay { .. }
             | FormKind::RenameWorkspace
             | FormKind::RenameWindow
             | FormKind::RenamePane
@@ -2243,7 +2352,9 @@ pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
             theme,
             matches!(
                 form.kind,
-                FormKind::CreateWorkspace | FormKind::CreateWindow
+                FormKind::CreateWorkspace
+                    | FormKind::CreateWindow
+                    | FormKind::CreateDisplay { managed: true, .. }
             ),
             form.error.as_deref(),
             form.pending.is_some() || form.ambiguous,
@@ -2280,6 +2391,7 @@ pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
     if matches!(
         form.kind,
         FormKind::TerminatePane
+            | FormKind::CloseDisplay { .. }
             | FormKind::CloseWorkspace
             | FormKind::CloseWindow
             | FormKind::StopSession(_)

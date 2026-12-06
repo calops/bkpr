@@ -24,6 +24,7 @@ const ADMISSION_LIMIT: usize = 16 * 1024;
 /// view; attachment revocation also closes it and never stops the source.
 pub struct DisplayStream {
     stream: tokio::net::UnixStream,
+    pub(crate) geometry: Option<bkpr_protocol::display::DisplayGeometry>,
     _inflight: Inflight<Arc<Lease>>,
 }
 
@@ -99,8 +100,9 @@ impl Endpoint {
             dispatched.store(true, Ordering::Relaxed);
             let response = request_frame_async(&mut stream, frame, ADMISSION_LIMIT).await?;
             match checked_payload_response(response)? {
-                Payload::Display(DisplayResponse::Opened {}) => Ok(DisplayStream {
+                Payload::Display(DisplayResponse::Opened { geometry }) => Ok(DisplayStream {
                     stream,
+                    geometry,
                     _inflight: inflight,
                 }),
                 _ => Err(mark_outcome_unknown(anyhow::anyhow!(

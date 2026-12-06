@@ -134048,13 +134048,16 @@ Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
 )]
 pub struct DisplayOpened{
-    }
+    
+        /// The field `geometry` in the table `DisplayOpened`
+        pub geometry: ::core::option::Option<::planus::alloc::boxed::Box<self::DisplayGeometry>>,}
 
 
 #[allow(clippy::derivable_impls)]
 impl ::core::default::Default for DisplayOpened {
     fn default() -> Self {
         Self {
+        geometry: ::core::default::Default::default(),
         
         }
     }
@@ -134071,12 +134074,17 @@ impl DisplayOpened {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         builder: &mut ::planus::Builder,
+        field_geometry: impl ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
         
-    ) -> ::planus::Offset<Self> {
+    ) -> ::planus::Offset<Self> {let prepared_geometry = field_geometry.prepare(builder);
 
-        let table_writer: ::planus::table_writer::TableWriter::<4> = ::core::default::Default::default();
+        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
+        if prepared_geometry.is_some() {table_writer.write_entry::<::planus::Offset<self::DisplayGeometry>>(0);}
+
         unsafe {
-            table_writer.finish(builder, |_table_writer| {});
+            table_writer.finish(builder, |object_writer| {if let ::core::option::Option::Some(prepared_geometry) = prepared_geometry {object_writer.write::<_, _, 4>(&prepared_geometry);}
+                
+            });
         }builder.current_offset()
     }
 }
@@ -134105,6 +134113,10 @@ impl ::planus::WriteAsOffset<DisplayOpened> for DisplayOpened {
         DisplayOpened::create(
             builder,
         
+            
+            &self.geometry,
+            
+        
         )
     }
 }
@@ -134116,11 +134128,56 @@ impl ::planus::WriteAsOffset<DisplayOpened> for DisplayOpened {
 #[must_use]
 pub struct DisplayOpenedBuilder<State>(State);
 
+impl<
+    
+> DisplayOpenedBuilder
+<
+    (
+    
+    )
+>
+{
+    /// Setter for the [`geometry` field](DisplayOpened#structfield.geometry).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn geometry<T0>(self, value: T0) -> DisplayOpenedBuilder<(
+    
+        T0,
+    
+    )>
+    where T0: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>
+    {
+        DisplayOpenedBuilder((
+            
+            value,
+        ))
+    }
+
+    
+
+    
+    /// Sets the [`geometry` field](DisplayOpened#structfield.geometry) to null.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn geometry_as_null(self) -> DisplayOpenedBuilder<(
+        
+        (),
+    )>
+    {
+        self.geometry(())
+    }
+    
+}
+
 
 
 impl<
     
+        T0,
+    
 > DisplayOpenedBuilder<(
+    
+        T0,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [DisplayOpened].
@@ -134134,7 +134191,11 @@ impl<
 
 impl<
     
+        T0: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
 > ::planus::WriteAs<::planus::Offset<DisplayOpened>> for DisplayOpenedBuilder<(
+    
+        T0,
     
 )> {
     type Prepared = ::planus::Offset<DisplayOpened>;
@@ -134147,7 +134208,11 @@ impl<
 
 impl<
     
+        T0: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<DisplayOpened>> for DisplayOpenedBuilder<(
+    
+        T0,
     
 )> {
     type Prepared = ::planus::Offset<DisplayOpened>;
@@ -134160,13 +134225,24 @@ impl<
 
 impl<
     
+        T0: ::planus::WriteAsOptional<::planus::Offset<self::DisplayGeometry>>,
+    
 > ::planus::WriteAsOffset<DisplayOpened> for DisplayOpenedBuilder<(
+    
+        T0,
     
 )> {
     #[inline]
     fn prepare(&self, builder: &mut ::planus::Builder) -> ::planus::Offset<DisplayOpened> {
-        DisplayOpened::create(
+        
+        let (
+            
+                v0,
+            
+        ) = &self.0;DisplayOpened::create(
             builder,
+            
+                v0,
             
         )
     }
@@ -134181,12 +134257,27 @@ pub struct DisplayOpenedRef<'a>(
 
 impl<'a> DisplayOpenedRef<'a> {
     
+        /// Getter for the [`geometry` field](DisplayOpened#structfield.geometry).
+        #[inline]
+        pub fn geometry(&self) -> ::planus::Result<::core::option::Option<self::DisplayGeometryRef<'a>>> {
+            
+            
+              
+              self.0.access(0, "DisplayOpened", "geometry")
+              
+            
+            
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for DisplayOpenedRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("DisplayOpenedRef");
-        
+        if let ::core::option::Option::Some(field_geometry) = self.geometry().transpose() {
+                f.field("geometry", &field_geometry);
+            }
         f.finish()
     }
 }
@@ -134195,10 +134286,17 @@ impl<'a> ::core::convert::TryFrom<DisplayOpenedRef<'a>> for DisplayOpened {
     type Error = ::planus::Error;
 
 
-    fn try_from(_value: DisplayOpenedRef<'a>) -> ::planus::Result<Self> {
+    #[allow(unreachable_code)]
+    fn try_from(value: DisplayOpenedRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            
+            geometry: 
+                                if let ::core::option::Option::Some(geometry) = value.geometry()? {
+                                    ::core::option::Option::Some(::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(geometry)?))
+                                } else {
+                                    ::core::option::Option::None
+                                }
+                            ,
         })
     }
 }

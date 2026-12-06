@@ -1973,8 +1973,19 @@ viewer rights are recoverable. Register the source again explicitly.
 
 Native callers must opt in to graphical layout data. An older client gets a
 terminal-only projection. It can still use terminals, but cannot replace or
-close a document that owns a hidden graphical pane. This backend operation does
-not add TUI display or input.
+close a document that owns a hidden graphical pane.
+
+In the TUI, use `Ctrl-b V` to attach an owner-host Unix RFB socket, or
+`Ctrl-b G` to launch a managed app using an explicit JSON argument array.
+Both split the selected leaf. The sidebar menu also offers both actions.
+Closing a graphical pane stops its managed app or releases its external
+registration. Detaching the TUI does neither.
+
+With a managed graphical pane focused, `Ctrl-b C` takes control after
+confirmation and `Ctrl-b A` grants it to a selected live agent binding.
+External sources are observation-only. Input requires a submitted Kitty
+image with current geometry; pointer events use the painted cell centers,
+not the letterbox or overlying controls.
 
 ### Launch a managed X11 app
 

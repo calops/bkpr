@@ -93,6 +93,7 @@ pub(crate) struct Resolved {
 
 pub(crate) struct Viewer {
     source: Arc<GraphicalSource>,
+    geometry: Option<DisplayGeometry>,
     caller: Caller,
     observation: Observation<UnixStream>,
 }
@@ -151,6 +152,13 @@ impl Resolved {
 
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
+        // Take this fence before connecting the observer. Sampling it after
+        // the greeting could stamp an old A baseline with the revision of a
+        // subsequent A–B–A resize.
+        let geometry = match access.state.lock().unwrap().input {
+            Input::Live { geometry, .. } => Some(geometry),
+            _ => None,
+        };
         let observation = tokio::select! {
             biased;
             _ = access.stopped.cancelled() => bail!("display source retired"),
@@ -162,6 +170,7 @@ impl Resolved {
         self.caller.principal()?;
         Ok(Viewer {
             source: self.source,
+            geometry,
             caller: self.caller,
             observation,
         })
@@ -271,6 +280,10 @@ impl Resolved {
 }
 
 impl Viewer {
+    pub(crate) fn geometry(&self) -> Option<DisplayGeometry> {
+        self.geometry
+    }
+
     pub(crate) async fn serve(self, client: UnixStream) -> io::Result<()> {
         let live = async {
             let mut ticker = interval(LIVENESS);

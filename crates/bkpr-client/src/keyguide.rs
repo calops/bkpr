@@ -222,6 +222,14 @@ pub enum Action {
     RenameSelected,
     /// Close the selected product entity, not merely remove it from a layout.
     CloseSelected,
+    /// Attach an existing RFB source to the current window.
+    AttachDisplay,
+    /// Launch an app on a new daemon-owned display.
+    LaunchDisplay,
+    /// Ask to control the focused graphical pane from this attachment.
+    TakeDisplayControl,
+    /// Choose a live agent to control the focused graphical pane.
+    GrantDisplayControl,
     OpenFinder,
     OpenThemes,
     /// Inspect and explicitly resume saved native conversations on their owner.
@@ -328,6 +336,10 @@ impl Action {
             Self::CreateTerminal => "new terminal",
             Self::RenameSelected => "rename",
             Self::CloseSelected => "close",
+            Self::AttachDisplay => "attach display",
+            Self::LaunchDisplay => "launch graphical app",
+            Self::TakeDisplayControl => "take display control",
+            Self::GrantDisplayControl => "grant display control",
             Self::OpenFinder => "find panes",
             Self::OpenThemes => "themes",
             Self::OpenRecovery => "resume conversation",
@@ -1031,6 +1043,10 @@ static BINDINGS: &[Binding] = &[
     text(PREFIX, "g", A::ToggleChrome, 31),
     text(PREFIX, "t", A::OpenThemes, 32),
     text(PREFIX, "r", A::OpenRecovery, 34),
+    text(PREFIX, "V", A::AttachDisplay, 45),
+    text(PREFIX, "G", A::LaunchDisplay, 46),
+    text(PREFIX, "C", A::TakeDisplayControl, 47),
+    text(PREFIX, "A", A::GrantDisplayControl, 48),
     physical(RECOVERY, "KeyR", CTRL, "r", A::RefreshRecovery, 3, false),
     text(PREFIX, "!", A::ShowDiagnostics, 33),
     text(PREFIX, "R", A::ReopenPane, 42),

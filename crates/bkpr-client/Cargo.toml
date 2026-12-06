@@ -16,6 +16,7 @@ bkpr-protocol = { path = "../bkpr-protocol" }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
 termwiz = { version = "=0.23.3", default-features = false }
+xkeysym = { version = "=0.2.1", default-features = false }
 libc = "0.2"
 signal-hook = "0.3"
 unicode-width = "0.2"

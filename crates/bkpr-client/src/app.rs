@@ -174,6 +174,10 @@ mod composer_files;
 mod composer_paste;
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "graphical_input.rs"]
+mod graphical_input;
+#[path = "graphical_ui.rs"]
+mod graphical_ui;
 #[path = "identity_copy.rs"]
 mod identity_copy;
 #[path = "jobs.rs"]
@@ -206,6 +210,7 @@ use sessions::{Coordinator, SessionAction};
 
 enum Background {
     Management(management::Completion),
+    DisplayControl(Box<graphical_ui::Completion>),
     Resize(management::Completion),
     SessionStop(Result<()>),
     Recovery(Box<recovery_ui::Completion>),
@@ -247,6 +252,7 @@ enum PointerCapture {
     Resize,
     SidebarResize { size: Size, offset: i32 },
     Pane(Arc<PointerOrigin>),
+    Graphical,
     Selection(Arc<PointerOrigin>),
     ChatSelection,
     ChatDivider,
@@ -564,6 +570,8 @@ struct App {
     views: HashMap<String, Attached>,
     display_runtime: Option<String>,
     graphical_views: HashMap<String, GraphicalView>,
+    display_input: Option<graphical_input::Input>,
+    submitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
@@ -837,6 +845,9 @@ impl App {
 
     fn begin_modal(&mut self) {
         self.cancel_recovery();
+        if let Some(input) = self.display_input.as_mut() {
+            input.release();
+        }
         self.restore_theme_preview();
         if self.state.form.is_none() && !self.picker_open() {
             self.overlays.remove("ui:modal");
@@ -1011,9 +1022,11 @@ impl App {
         };
         let mut actions = Vec::new();
         let native = matches!(target.node, TreeNode::Native(_));
+        let graphical = matches!(&target.node, TreeNode::Native(SidebarTarget::Pane { pane, .. })
+            if session.registry.graphical_panes.iter().any(|entry| &entry.id == pane));
         if native {
             actions.push(item("󰏌", "Open", Action::ActivateSelected));
-            if !self.options.read_only {
+            if !self.options.read_only && !graphical {
                 actions.push(item("󰏫", "Rename", Action::RenameSelected));
             }
         }
@@ -1049,6 +1062,25 @@ impl App {
                     actions.push(item("󰐕", "New window", Action::CreateTerminal));
                 }
                 _ => {}
+            }
+            if matches!(
+                target.node,
+                TreeNode::Native(SidebarTarget::Pane { .. } | SidebarTarget::Window { .. })
+            ) {
+                actions.push(item("󰍹", "Attach display", Action::AttachDisplay));
+                actions.push(item("󰐕", "Launch graphical app", Action::LaunchDisplay));
+            }
+            if graphical {
+                actions.push(item(
+                    "󰍹",
+                    "Take display control",
+                    Action::TakeDisplayControl,
+                ));
+                actions.push(item(
+                    "󰁍",
+                    "Grant display control",
+                    Action::GrantDisplayControl,
+                ));
             }
             if native {
                 actions.push(item("󰅖", "Close", Action::CloseSelected));
@@ -1133,6 +1165,18 @@ impl App {
 
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
         use crate::keyguide::Action;
+        if matches!(action, Action::AttachDisplay | Action::LaunchDisplay) {
+            return !self.options.read_only
+                && self.display_runtime.is_some()
+                && (self.state.sidebar.active
+                    || self.state.current_window(&self.registry).is_some());
+        }
+        if matches!(
+            action,
+            Action::TakeDisplayControl | Action::GrantDisplayControl
+        ) {
+            return !self.options.read_only && self.focused_display_target().is_some();
+        }
         if action == Action::ShowDiagnostics {
             return self.latest_diagnostic().is_some();
         }
@@ -1344,6 +1388,12 @@ impl App {
                 | FormKind::ConfirmClipboardPaths(_) => ModalContext::Confirmation,
                 FormKind::ProjectDetails => ModalContext::Details,
                 FormKind::ReopenPane { .. } => ModalContext::Chooser,
+                FormKind::CreateDisplay { managed: true, .. } => ModalContext::Create,
+                FormKind::CreateDisplay { managed: false, .. } => ModalContext::Edit,
+                FormKind::CloseDisplay { .. } | FormKind::DisplayControl { grant: false, .. } => {
+                    ModalContext::Confirmation
+                }
+                FormKind::DisplayControl { grant: true, .. } => ModalContext::Chooser,
             })
         } else if self.finder.is_some() {
             Some(ModalContext::Finder)
@@ -1614,6 +1664,8 @@ impl App {
                     FormKind::TerminatePane | FormKind::CloseWorkspace | FormKind::CloseWindow,
                 ) => (88, 9),
                 Some(FormKind::ReopenPane { .. }) => (100, 12),
+                Some(FormKind::CreateDisplay { .. } | FormKind::CloseDisplay { .. }) => (88, 12),
+                Some(FormKind::DisplayControl { .. }) => (96, screen.rows.min(14)),
                 Some(FormKind::StopSession(_)) => (112, 20),
                 Some(FormKind::ConfirmClipboardPaths(_)) => {
                     (screen.cols, screen.rows.saturating_sub(4))
@@ -1698,6 +1750,51 @@ impl App {
         let form = self.state.form.as_mut().unwrap();
         form.fields.inherit_directory(directory);
         form.target = target;
+        Ok(())
+    }
+
+    fn open_display_form(&mut self, managed: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self.options.read_only,
+            "read-only client cannot add displays"
+        );
+        let placement = GraphicalPlacement {
+            session_instance_id: self
+                .display_runtime
+                .clone()
+                .context("display attachment unavailable")?,
+            workspace_id: self
+                .state
+                .current(&self.registry)
+                .context("no owning workspace")?
+                .id
+                .clone(),
+            window_id: self
+                .state
+                .current_window(&self.registry)
+                .context("no owning window")?
+                .id
+                .clone(),
+            expected_revision: self
+                .state
+                .current_window(&self.registry)
+                .context("no owning window")?
+                .revision,
+            split: self.state.focused.clone().map(|pane_id| GraphicalSplit {
+                pane_id,
+                axis: Axis::Horizontal,
+                ratio: 500,
+            }),
+        };
+        self.open_form(
+            FormKind::CreateDisplay { placement, managed },
+            String::new(),
+        )?;
+        self.state.form.as_mut().unwrap().fields.primary_label = Some(if managed {
+            "Arguments (JSON array, including executable)"
+        } else {
+            "Absolute RFB Unix socket on owning host"
+        });
         Ok(())
     }
     fn focus(&mut self, pane: String) {
@@ -1819,6 +1916,9 @@ impl App {
                     | management::Command::Create { .. }
                     | management::Command::CreateWindow { .. }
                     | management::Command::Reopen { .. }
+                    | management::Command::Single(
+                        Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
+                    )
             );
         let scope = match &command {
             management::Command::Spawn { window, .. } => format!("window:{}", window.id),
@@ -1837,6 +1937,14 @@ impl App {
                 | Operation::LayoutUpdate { window_id, .. } => format!("window:{window_id}"),
                 Operation::PaneRename { pane_id, .. } | Operation::PaneTerminate { pane_id } => {
                     format!("pane:{pane_id}")
+                }
+                Operation::GraphicalAttach {
+                    spec: GraphicalAttachSpec { placement, .. },
+                }
+                | Operation::GraphicalLaunch {
+                    spec: GraphicalLaunchSpec { placement, .. },
+                } => {
+                    format!("window:{}", placement.window_id)
                 }
                 _ => bail!("unsupported interactive management operation"),
             },
@@ -1943,11 +2051,15 @@ impl App {
                 &mut projected,
             );
             if projected.contains(&selection.pane)
-                && self.registry.panes.iter().any(|pane| {
+                && (self.registry.panes.iter().any(|pane| {
                     pane.id == selection.pane
                         && pane.workspace_id.as_ref() == Some(&selection.workspace)
                         && pane.window_id.as_ref() == Some(&selection.window)
-                })
+                }) || self.registry.graphical_panes.iter().any(|pane| {
+                    pane.id == selection.pane
+                        && pane.workspace_id == selection.workspace
+                        && pane.window_id == selection.window
+                }))
             {
                 self.chat.close();
                 self.state.switch(selection.workspace, &self.registry);
@@ -2023,6 +2135,11 @@ impl App {
                     }
                     self.accept_management(result, intent);
                     self.notify(format!("{} completed", completion.key));
+                }
+                Ok(Background::DisplayControl(result)) => {
+                    if let Err(error) = self.complete_display_control(*result, form_pending) {
+                        self.report_failure("Couldn't update display control.", &error);
+                    }
                 }
                 Ok(Background::Resize(_)) => bail!("resize completion lost its captured intent"),
                 Ok(Background::SessionStop(_)) => {
@@ -3185,8 +3302,8 @@ impl App {
         }
         self.notify_focus()
     }
-    fn focused_application(&self) -> Option<(String, String)> {
-        if self.host_focused
+    fn application_has_focus(&self) -> bool {
+        self.host_focused
             && self.state.form.is_none()
             && !self.picker_open()
             && self.image_viewer.is_none()
@@ -3195,14 +3312,16 @@ impl App {
             && self.sidebar_menu.is_none()
             && !self.search_open()
             && !self.consent_prompt_open()
-        {
-            self.active()
-        } else {
-            None
-        }
+    }
+
+    fn focused_application(&self) -> Option<(String, String)> {
+        self.application_has_focus()
+            .then(|| self.active())
+            .flatten()
     }
 
     fn notify_focus(&mut self) -> Result<()> {
+        self.settle_display_focus();
         let focused = self.focused_application();
         if focused != self.notified_focus
             && let Some(previous) = self.notified_focus.take()
@@ -3352,20 +3471,32 @@ impl App {
         )
     }
     fn show_existing(&mut self, pane: String) -> Result<()> {
-        let owner = self
+        let display = self
             .registry
-            .panes
+            .graphical_panes
             .iter()
-            .find(|entry| entry.id == pane)
-            .context("terminal no longer exists")?;
-        let workspace_id = owner
-            .workspace_id
-            .clone()
-            .context("administrative terminal has no owning workspace")?;
-        let window_id = owner
-            .window_id
-            .clone()
-            .context("terminal has no owning window")?;
+            .find(|entry| entry.id == pane);
+        let graphical = display.is_some();
+        let (workspace_id, window_id) = if let Some(display) = display {
+            (display.workspace_id.clone(), display.window_id.clone())
+        } else {
+            let owner = self
+                .registry
+                .panes
+                .iter()
+                .find(|entry| entry.id == pane)
+                .context("terminal no longer exists")?;
+            (
+                owner
+                    .workspace_id
+                    .clone()
+                    .context("administrative terminal has no owning workspace")?,
+                owner
+                    .window_id
+                    .clone()
+                    .context("terminal has no owning window")?,
+            )
+        };
         let window = self
             .registry
             .workspaces
@@ -3384,10 +3515,20 @@ impl App {
         leaves(window.layout.as_ref(), &mut visible);
         if !visible.contains(&pane) {
             if self.options.read_only {
-                bail!("read-only client cannot restore a removed terminal projection");
+                bail!("read-only client cannot restore a removed pane projection");
             }
             let target = self.state.focused.as_deref().unwrap_or("");
-            let layout = split_leaf(window.layout, target, &pane, Axis::Horizontal);
+            let layout = if graphical {
+                crate::controller::split_owned_leaf(
+                    window.layout,
+                    target,
+                    &pane,
+                    Axis::Horizontal,
+                    true,
+                )
+            } else {
+                split_leaf(window.layout, target, &pane, Axis::Horizontal)
+            };
             return self.manage(
                 management::Command::Single(Operation::LayoutUpdate {
                     workspace_id: workspace_id.clone(),
@@ -3952,6 +4093,67 @@ impl App {
                     title: form.fields.primary.value,
                 })?;
             }
+            FormKind::CreateDisplay { placement, managed } => {
+                anyhow::ensure!(
+                    !self.options.read_only,
+                    "read-only client cannot add displays"
+                );
+                let operation = if managed {
+                    let argv: Vec<String> = serde_json::from_str(&form.fields.primary.value)
+                        .context("enter a JSON array with executable and arguments")?;
+                    let cwd = form.fields.directory();
+                    Operation::GraphicalLaunch {
+                        spec: GraphicalLaunchSpec {
+                            placement,
+                            title: "Graphical app".into(),
+                            argv,
+                            cwd,
+                            width: 1280,
+                            height: 720,
+                        },
+                    }
+                } else {
+                    Operation::GraphicalAttach {
+                        spec: GraphicalAttachSpec {
+                            placement,
+                            title: "External display".into(),
+                            socket: std::path::PathBuf::from(&form.fields.primary.value),
+                        },
+                    }
+                };
+                self.operation(operation)?;
+            }
+            FormKind::CloseDisplay { pane } => {
+                if form.confirmed && !self.options.read_only {
+                    self.operation(Operation::PaneTerminate { pane_id: pane })?;
+                }
+            }
+            FormKind::DisplayControl {
+                target,
+                control,
+                agents,
+                grant,
+            } => {
+                let action = if grant {
+                    let (_, agent) = agents
+                        .get(form.selection)
+                        .context("no selected agent binding")?;
+                    bkpr_protocol::display::DisplayAction::Grant {
+                        expected_revision: control.revision,
+                        agent: agent.clone(),
+                    }
+                } else {
+                    anyhow::ensure!(form.confirmed, "takeover not confirmed");
+                    bkpr_protocol::display::DisplayAction::Takeover {
+                        expected_revision: control.revision,
+                    }
+                };
+                self.queue_display_control(
+                    target,
+                    action,
+                    graphical_ui::Stage::Changed { takeover: !grant },
+                )?;
+            }
             FormKind::TerminatePane => {
                 if form.confirmed {
                     if self.options.read_only {
@@ -4097,6 +4299,20 @@ impl App {
                 }
             }
             SidebarTarget::Pane { pane, .. } => {
+                if let Some(display) = self
+                    .registry
+                    .graphical_panes
+                    .iter()
+                    .find(|entry| entry.id == *pane && entry.workspace_id == workspace.id)
+                {
+                    anyhow::ensure!(close, "graphical display renaming is not available");
+                    return self.open_form(
+                        FormKind::CloseDisplay {
+                            pane: display.id.clone(),
+                        },
+                        String::new(),
+                    );
+                }
                 let pane = self
                     .registry
                     .panes
@@ -4151,6 +4367,10 @@ impl App {
                 | Action::CreateTerminal
                 | Action::RenameSelected
                 | Action::CloseSelected
+                | Action::AttachDisplay
+                | Action::LaunchDisplay
+                | Action::TakeDisplayControl
+                | Action::GrantDisplayControl
                 | Action::StopSession
                 | Action::ReopenPane
                 | Action::SplitHorizontal
@@ -4197,25 +4417,36 @@ impl App {
                     self.state.switch_window(window.clone(), &self.registry);
                 }
                 SidebarTarget::Pane { workspace, pane } => {
-                    let pane = self
+                    if let Some(display) = self
                         .registry
-                        .panes
+                        .graphical_panes
                         .iter()
-                        .find(|entry| {
-                            entry.id == *pane && entry.workspace_id.as_ref() == Some(workspace)
-                        })
-                        .context("selected terminal no longer exists")?;
-                    let window = pane
-                        .window_id
-                        .clone()
-                        .context("selected terminal has no window")?;
-                    if !self.state.current(&self.registry).is_some_and(|workspace| {
-                        workspace.windows.iter().any(|entry| entry.id == window)
-                    }) {
-                        bail!("selected terminal's owning window no longer exists");
+                        .find(|entry| entry.id == *pane && &entry.workspace_id == workspace)
+                    {
+                        self.state
+                            .switch_window(display.window_id.clone(), &self.registry);
+                        self.state.focus(display.id.clone());
+                    } else {
+                        let pane = self
+                            .registry
+                            .panes
+                            .iter()
+                            .find(|entry| {
+                                entry.id == *pane && entry.workspace_id.as_ref() == Some(workspace)
+                            })
+                            .context("selected terminal no longer exists")?;
+                        let window = pane
+                            .window_id
+                            .clone()
+                            .context("selected terminal has no window")?;
+                        if !self.state.current(&self.registry).is_some_and(|workspace| {
+                            workspace.windows.iter().any(|entry| entry.id == window)
+                        }) {
+                            bail!("selected terminal's owning window no longer exists");
+                        }
+                        self.state.switch_window(window, &self.registry);
+                        self.state.focus(pane.id.clone());
                     }
-                    self.state.switch_window(window, &self.registry);
-                    self.state.focus(pane.id.clone());
                 }
             }
             self.state.sidebar.select(target.clone());
@@ -4228,6 +4459,12 @@ impl App {
             }
             Action::RenameSelected => self.edit_sidebar(false)?,
             Action::CloseSelected => self.edit_sidebar(true)?,
+            Action::AttachDisplay | Action::LaunchDisplay => {
+                self.open_display_form(action == Action::LaunchDisplay)?
+            }
+            Action::TakeDisplayControl | Action::GrantDisplayControl => {
+                self.inspect_display_control(action == Action::GrantDisplayControl)?
+            }
             Action::CreateWorkspace => self.open_form(FormKind::CreateWorkspace, String::new())?,
             Action::CreateTerminal => self.open_form(FormKind::CreateWindow, String::new())?,
             Action::ProjectDetails => self.open_form(FormKind::ProjectDetails, String::new())?,
@@ -4450,6 +4687,7 @@ impl App {
             _ => {}
         }
         if event.action == KeyAction::Release {
+            self.display_key(&event);
             self.search_release(&event.key);
             if let Some(held) = self.held.get_mut(&event.key) {
                 held.release = event;
@@ -4697,6 +4935,7 @@ impl App {
                         project_detail_lines(form_size, form, &self.registry).len()
                     }
                     FormKind::ReopenPane { .. } => 2,
+                    FormKind::DisplayControl { ref agents, .. } => agents.len(),
                     _ => 0,
                 };
                 let last = count.saturating_sub(1);
@@ -4825,6 +5064,10 @@ impl App {
                     self.open_form(FormKind::ProjectDetails, String::new())?
                 }
                 Some(Action::ReopenPane) => self.confirm_reopen()?,
+                Some(Action::AttachDisplay) => self.open_display_form(false)?,
+                Some(Action::LaunchDisplay) => self.open_display_form(true)?,
+                Some(Action::TakeDisplayControl) => self.inspect_display_control(false)?,
+                Some(Action::GrantDisplayControl) => self.inspect_display_control(true)?,
                 Some(Action::SplitHorizontal) => self.spawn(size, Axis::Horizontal)?,
                 Some(Action::SplitVertical) => self.spawn(size, Axis::Vertical)?,
                 Some(Action::RemovePaneFromLayout) => {
@@ -4905,6 +5148,15 @@ impl App {
             return Ok(false);
         }
         if self.history_key(&event, rects)? {
+            return Ok(false);
+        }
+        if self
+            .state
+            .focused
+            .as_ref()
+            .is_some_and(|id| self.graphical_views.contains_key(id))
+        {
+            self.display_key(&event);
             return Ok(false);
         }
         if !self.options.read_only {
@@ -5025,6 +5277,28 @@ impl App {
             (event_button, action)
         });
         let point = (mouse.x, mouse.y);
+        if matches!(self.pointer_capture, Some(PointerCapture::Graphical)) {
+            if !wheel {
+                self.last_button = button;
+            }
+            if self
+                .display_input
+                .as_ref()
+                .is_some_and(|input| input.pointer_held())
+                && let Some(pane) = self.state.focused.clone()
+            {
+                self.display_pointer(hits, &pane, point, event_button, action);
+            }
+            if action == MouseAction::Release
+                && self
+                    .display_input
+                    .as_ref()
+                    .is_none_or(|input| !input.pointer_held())
+            {
+                self.pointer_capture = None;
+            }
+            return Ok(());
+        }
         let scene_target = hits.hit_test(mouse.x, mouse.y);
         let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
@@ -5731,6 +6005,21 @@ impl App {
         let Some((pane, rect)) = target else {
             return Ok(());
         };
+        if origin.is_none() && self.graphical_views.contains_key(pane) {
+            if action == MouseAction::Press && event_button == MouseButton::Left {
+                self.leave_sidebar();
+                self.focus(pane.clone());
+            }
+            self.display_pointer(hits, pane, point, event_button, action);
+            if self
+                .display_input
+                .as_ref()
+                .is_some_and(|input| input.pointer_held())
+            {
+                self.pointer_capture = Some(PointerCapture::Graphical);
+            }
+            return Ok(());
+        }
         if origin.is_none()
             && action == MouseAction::Motion
             && event_button == MouseButton::None
@@ -6085,6 +6374,8 @@ impl App {
             views: HashMap::new(),
             display_runtime: None,
             graphical_views: HashMap::new(),
+            display_input: None,
+            submitted_display: None,
             pane_feedback: HashMap::new(),
             retiring: Vec::new(),
             retiring_candidates: Vec::new(),
@@ -8288,8 +8579,28 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     Some(&tree_artwork),
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
-                if hits.is_none() {
-                    hits = Some(renderer.hit_map(&scene));
+                let submitted_display = app.display_input.as_ref().and_then(|input| {
+                    let pane = &input.target.pane_id;
+                    if !scene.surfaces.iter().enumerate().any(|(index, surface)| {
+                        surface.id == pane && renderer.pixel_view_presented(index)
+                    }) {
+                        return None;
+                    }
+                    let view = app.graphical_views.get(pane)?.view.as_ref()?;
+                    Some((view.scene()?.fit(), view.geometry()?))
+                });
+                let ready_hits = hits.is_none().then(|| renderer.hit_map(&scene));
+                if ready_hits.is_some() {
+                    if submitted_display != app.submitted_display
+                        && let Some(input) = app.display_input.as_mut()
+                    {
+                        input.release();
+                    }
+                    app.submitted_display = submitted_display;
+                    app.settle_display_focus();
+                }
+                if let Some(ready_hits) = ready_hits {
+                    hits = Some(ready_hits);
                     if chat_rect.is_some() {
                         app.chat.attend(
                             chat_focused
@@ -8706,7 +9017,11 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         app.popover.refresh_receipt(owner, &target, known);
                         accumulate_cleanup(&mut cleanup, result.context(completion.key));
                     }
-                    Ok(Background::Management(_) | Background::Resize(_)) => {}
+                    Ok(
+                        Background::Management(_)
+                        | Background::Resize(_)
+                        | Background::DisplayControl(_),
+                    ) => {}
                     Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
@@ -9028,6 +9343,8 @@ pub(super) mod tests {
                 views: HashMap::new(),
                 display_runtime: None,
                 graphical_views: HashMap::new(),
+                display_input: None,
+                submitted_display: None,
                 pane_feedback: HashMap::new(),
                 retiring: Vec::new(),
                 retiring_candidates: Vec::new(),

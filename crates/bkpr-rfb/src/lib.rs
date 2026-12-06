@@ -101,6 +101,8 @@ pub struct Update<'a> {
     pub size: Size,
     /// The desktop changed dimensions during this update (also true for the initial update).
     pub size_changed: bool,
+    /// The server sent DesktopSize in this update, even if the final dimensions match.
+    pub resized: bool,
     /// Whether this update supplied a cursor shape or hid the cursor.
     pub cursor_changed: bool,
     /// Current server-provided cursor shape, if any.
@@ -131,6 +133,7 @@ pub struct Client {
     requested: bool,
     applying: bool,
     size_changed: bool,
+    resized: bool,
     cursor_changed: bool,
     baseline: bool,
 }
@@ -193,6 +196,7 @@ impl Client {
             requested: true,
             applying: false,
             size_changed: true,
+            resized: false,
             cursor_changed: false,
             baseline: false,
         })
@@ -222,11 +226,13 @@ impl Client {
             return Err(error);
         }
         let size_changed = std::mem::take(&mut self.size_changed);
+        let resized = std::mem::take(&mut self.resized);
         let cursor_changed = std::mem::take(&mut self.cursor_changed);
         let frame = self.frame();
         Ok(Update {
             size: self.size,
             size_changed,
+            resized,
             cursor_changed,
             cursor: self.cursor.as_ref().map(|(rect, rgba)| Cursor {
                 size: Size {
@@ -299,6 +305,7 @@ impl Client {
                     }
                 }
                 VncEvent::SetResolution(screen) => {
+                    self.resized = true;
                     let size = Size {
                         width: screen.width,
                         height: screen.height,

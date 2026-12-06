@@ -134,8 +134,9 @@ pub(super) fn write_response(
     budget: &mut Budget,
 ) -> Result<UnionOffset<g::DisplayResponse>> {
     Ok(match response {
-        DisplayResponse::Opened {} => {
-            let offset = g::DisplayOpened::create(b);
+        DisplayResponse::Opened { geometry } => {
+            let geometry = write_geometry(b, *geometry)?;
+            let offset = g::DisplayOpened::create(b, geometry);
             g::DisplayResponse::create_display_opened(b, offset)
         }
         DisplayResponse::Control { control } => {
@@ -153,15 +154,7 @@ pub(super) fn write_response(
                 }
                 None => None,
             };
-            let geometry = control
-                .geometry
-                .map(|v| {
-                    v.validate()?;
-                    Ok::<_, anyhow::Error>(g::DisplayGeometry::create(
-                        b, v.revision, v.width, v.height,
-                    ))
-                })
-                .transpose()?;
+            let geometry = write_geometry(b, control.geometry)?;
             let offset = g::DisplayControl::create(b, control.revision, holder, geometry);
             g::DisplayResponse::create_display_control(b, offset)
         }
@@ -177,7 +170,9 @@ pub(super) fn read_response(
     budget: &mut Budget,
 ) -> Result<DisplayResponse> {
     Ok(match response {
-        g::DisplayResponseRef::DisplayOpened(_) => DisplayResponse::Opened {},
+        g::DisplayResponseRef::DisplayOpened(v) => DisplayResponse::Opened {
+            geometry: read_geometry(v.geometry()?)?,
+        },
         g::DisplayResponseRef::DisplayControl(v) => {
             let revision = v.revision()?;
             ensure!(revision != 0, "missing display control revision");
@@ -192,18 +187,7 @@ pub(super) fn read_response(
                 }),
                 None => None,
             };
-            let geometry = v
-                .geometry()?
-                .map(|geometry| {
-                    let value = DisplayGeometry {
-                        revision: geometry.revision()?,
-                        width: geometry.width()?,
-                        height: geometry.height()?,
-                    };
-                    value.validate()?;
-                    Ok::<_, anyhow::Error>(value)
-                })
-                .transpose()?;
+            let geometry = read_geometry(v.geometry()?)?;
             DisplayResponse::Control {
                 control: DisplayControl {
                     revision,
@@ -214,6 +198,32 @@ pub(super) fn read_response(
         }
         g::DisplayResponseRef::DisplayApplied(_) => DisplayResponse::Applied {},
     })
+}
+
+fn write_geometry(
+    b: &mut Builder,
+    geometry: Option<DisplayGeometry>,
+) -> Result<Option<Offset<g::DisplayGeometry>>> {
+    geometry
+        .map(|v| {
+            v.validate()?;
+            Ok(g::DisplayGeometry::create(b, v.revision, v.width, v.height))
+        })
+        .transpose()
+}
+
+fn read_geometry(value: Option<g::DisplayGeometryRef<'_>>) -> Result<Option<DisplayGeometry>> {
+    value
+        .map(|v| {
+            let geometry = DisplayGeometry {
+                revision: v.revision()?,
+                width: v.width()?,
+                height: v.height()?,
+            };
+            geometry.validate()?;
+            Ok(geometry)
+        })
+        .transpose()
 }
 
 fn write_agent(

@@ -347,6 +347,43 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
     let expected = operation.clone();
     let result = request(socket, operation, "operation")?;
     let registry = &result.registry;
+    if let Operation::GraphicalAttach {
+        spec: GraphicalAttachSpec { placement, .. },
+    }
+    | Operation::GraphicalLaunch {
+        spec: GraphicalLaunchSpec { placement, .. },
+    } = &expected
+    {
+        let selection = (|| -> Result<Selection> {
+            let window = owned_window(registry, &placement.workspace_id, &placement.window_id)?;
+            let pane = result
+                .pane_id
+                .as_deref()
+                .context("missing created graphical pane")?;
+            let mut projected = Vec::new();
+            leaves(window.layout.as_ref(), &mut projected);
+            anyhow::ensure!(
+                projected.iter().any(|id| id == pane)
+                    && placement.expected_revision.checked_add(1) == Some(window.revision)
+                    && registry.graphical_panes.iter().any(|display| {
+                        display.id == pane
+                            && display.window_id == placement.window_id
+                            && display.workspace_id == placement.workspace_id
+                    }),
+                "creation did not confirm the graphical pane and exact window change"
+            );
+            Ok(Selection {
+                workspace: placement.workspace_id.clone(),
+                window: placement.window_id.clone(),
+                pane: pane.into(),
+            })
+        })()
+        .map_err(transport::mark_outcome_unknown)?;
+        return Ok(Completion {
+            registry: result.registry,
+            selection: Some(selection),
+        });
+    }
     let confirmation = (|| -> Result<()> {
         match expected {
             Operation::LayoutUpdate {
@@ -364,6 +401,13 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
                 let mut projected = Vec::new();
                 leaves(window.layout.as_ref(), &mut projected);
                 for pane in projected {
+                    if registry.graphical_panes.iter().any(|display| {
+                        display.id == pane
+                            && display.workspace_id == workspace_id
+                            && display.window_id == window_id
+                    }) {
+                        continue;
+                    }
                     let pane = registry
                         .panes
                         .iter()
@@ -457,7 +501,11 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
                         && (pane.status == PaneStatus::Running
                             || pane.workspace_id.is_some()
                             || pane.window_id.is_some())
-                }) {
+                }) || registry
+                    .graphical_panes
+                    .iter()
+                    .any(|pane| pane.id == pane_id)
+                {
                     bail!("close response retained a running or owned target terminal");
                 }
             }

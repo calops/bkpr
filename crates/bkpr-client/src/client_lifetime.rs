@@ -1974,7 +1974,8 @@ mod tests {
             assert!(matches!(*request, Operation::Display {
                 request: DisplayRequest { target, action: DisplayAction::Open {} }
             } if target == expected));
-            let mut bytes = payload_response(Payload::Display(DisplayResponse::Opened {}));
+            let mut bytes =
+                payload_response(Payload::Display(DisplayResponse::Opened { geometry: None }));
             bytes.extend_from_slice(b"RFB 003.008\n");
             viewer.write_all(&bytes).unwrap();
             assert_eq!(viewer.read(&mut [0]).unwrap(), 0);

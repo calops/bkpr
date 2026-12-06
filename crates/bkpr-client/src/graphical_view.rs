@@ -3,7 +3,10 @@ use crate::{
     transport::Endpoint,
 };
 use anyhow::{Context, Result};
-use bkpr_protocol::{PixelFormat, Size, display::DisplayTarget};
+use bkpr_protocol::{
+    PixelFormat, Size,
+    display::{DisplayGeometry, DisplayTarget},
+};
 use bkpr_rfb::{Client, CursorMode, Frame, Size as SourceSize};
 use bkpr_tui_framework::{
     PreparedTransport,
@@ -25,6 +28,7 @@ pub(crate) struct View {
     viewport: watch::Sender<Viewport>,
     worker: Option<Observer<Update>>,
     scene: Option<pixel_view::View>,
+    geometry: Option<DisplayGeometry>,
     too_large: bool,
 }
 
@@ -37,6 +41,7 @@ impl View {
             move |endpoint, mut publisher| async move {
                 let result = async {
                     let stream = endpoint.open_display(target, &publisher.cancellation).await?;
+                    let geometry = stream.geometry;
                     let client = tokio::select! {
                         biased;
                         _ = publisher.cancellation.cancelled() => return Ok(()),
@@ -45,7 +50,7 @@ impl View {
                             client.context("negotiating display observation")?
                         },
                     };
-                    present(&endpoint, &publisher, client, sizes).await
+                    present(&endpoint, &publisher, client, sizes, geometry).await
                 }
                 .await;
                 if let Err(error) = result {
@@ -57,6 +62,7 @@ impl View {
             viewport,
             worker: Some(worker),
             scene: None,
+            geometry: None,
             too_large: false,
         })
     }
@@ -71,6 +77,7 @@ impl View {
             true
         }) {
             self.scene = None;
+            self.geometry = None;
             self.too_large = false;
         }
     }
@@ -88,12 +95,14 @@ impl View {
             Err(error) => {
                 self.worker = None;
                 self.scene = None;
+                self.geometry = None;
                 return Err(error);
             }
         };
         if update.viewport != *self.viewport.borrow() {
             return Ok(());
         }
+        self.geometry = update.geometry;
         self.too_large = matches!(update.presentation, Present::TooLarge);
         match update.presentation {
             Present::WaitingForBaseline | Present::TooLarge => self.scene = None,
@@ -120,10 +129,15 @@ impl View {
     pub(crate) fn scene(&self) -> Option<&pixel_view::View> {
         self.scene.as_ref()
     }
+
+    pub(crate) fn geometry(&self) -> Option<DisplayGeometry> {
+        self.scene.as_ref().and(self.geometry)
+    }
 }
 
 struct Update {
     viewport: Viewport,
+    geometry: Option<DisplayGeometry>,
     presentation: Present,
 }
 
@@ -210,7 +224,11 @@ async fn present(
     publisher: &Publisher<Update>,
     mut client: Client,
     mut viewport: watch::Receiver<Viewport>,
+    geometry: Option<DisplayGeometry>,
 ) -> Result<()> {
+    let handshake = client.size();
+    let mut geometry =
+        geometry.filter(|stamp| (stamp.width, stamp.height) == (handshake.width, handshake.height));
     let mut size = *viewport.borrow_and_update();
     let mut source = None;
     let mut plan = Plan::Unavailable(None);
@@ -230,7 +248,7 @@ async fn present(
             slot = publisher.reserve(endpoint), if pending => {
                 let Some(slot) = slot else { return Ok(()) };
                 if let Some(update) = plan.rasterize(client.frame())?
-                    && !slot.publish(Ok(Update { viewport: size, presentation: update }))
+                    && !slot.publish(Ok(Update { viewport: size, geometry, presentation: update }))
                 {
                     return Ok(());
                 }
@@ -238,7 +256,10 @@ async fn present(
             update = client.next_update() => {
                 let update = update.context("reading graphical pane update")?;
                 let observed = update.frame.map(Frame::size);
-                if update.size_changed || source != observed {
+                if update.resized {
+                    geometry = None;
+                }
+                if update.resized || update.size_changed || source != observed {
                     source = observed;
                     plan = Plan::new(source, size.size);
                 } else if let Plan::Image { damage, pending, .. } = &mut plan {

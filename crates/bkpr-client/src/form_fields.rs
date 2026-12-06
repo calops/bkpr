@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct FormFields {
     pub primary: TextInput,
     pub directory: TextInput,
+    pub(crate) primary_label: Option<&'static str>,
     active_directory: bool,
     inherited_directory: PathBuf,
 }
@@ -17,6 +18,7 @@ impl FormFields {
         Self {
             primary: TextInput::new(value, crate::TEXT_INPUT_LIMIT),
             directory: TextInput::new(String::new(), crate::TEXT_INPUT_LIMIT),
+            primary_label: None,
             active_directory: false,
             inherited_directory,
         }
@@ -110,6 +112,8 @@ impl FormFields {
                 1,
                 if showing_directory {
                     "Working directory".into()
+                } else if let Some(label) = self.primary_label {
+                    label.into()
                 } else if creation {
                     "Name (blank chooses automatically)".into()
                 } else {
