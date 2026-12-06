@@ -17,7 +17,7 @@ use std::{
 
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
 const PAIR_WAITING: &str = "Waiting for encrypted confirmation…";
-const CHANGE_UNKNOWN: &str = "Host change unconfirmed. Refresh paired devices before trying again.";
+const CHANGE_UNKNOWN: &str = "Host change unconfirmed. View devices before trying again.";
 
 /// One installed UnifiedPush distributor offered in the device's settings.
 pub struct PushDistributor {
@@ -726,7 +726,7 @@ impl PaneBrowser {
                         state.confirmed = Some(receipt_revision);
                         state.note = "";
                     } else {
-                        state.note = "Host proof accepted; device confirmation was not saved. Refresh paired devices.";
+                        state.note = "Host proof accepted; device confirmation was not saved. View devices.";
                     }
                     push.dirty = true;
                 }
@@ -795,7 +795,7 @@ impl PaneBrowser {
                     }
                     state.note = match local {
                         Some(true) => "Destination revoked. Already dispatched notifications cannot be recalled.",
-                        _ => "Host destination revoked; local distributor unregister was not confirmed. Refresh paired devices.",
+                        _ => "Host destination revoked; local distributor unregister was not confirmed. View devices.",
                     };
                     push.dirty = true;
                 }
@@ -861,8 +861,8 @@ impl PaneBrowser {
                 _ if confirmed => "Notifications paired.",
                 _ if has_active => "Host destination is active, but device proof has not been verified.",
                 _ if state.is_some_and(|s| s.registration.as_deref() == Some("ready") && s.destinations.is_empty()) =>
-                    "Distributor registered. Refresh paired devices to verify or complete pairing.",
-                _ => "Refresh to see paired devices, or choose Pair notifications to opt in.",
+                    "Distributor registered. View devices to verify or complete pairing.",
+                _ => "Pair this phone for alerts, or view devices to check or revoke an existing pairing.",
             };
             PushHost {
                 id: target.id().into(),
@@ -1167,7 +1167,7 @@ fn error_note(error: &anyhow::Error) -> &'static str {
             "This host needs a Bkpr version with mobile notification management."
         }
         Some(PushHostError::Rejected) => {
-            "The host did not accept the notification request. Refresh paired devices before trying again."
+            "The host did not accept the notification request. View devices before trying again."
         }
         Some(PushHostError::Unknown) => CHANGE_UNKNOWN,
         _ => "Host notifications are unavailable.",

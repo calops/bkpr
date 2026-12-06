@@ -1,4 +1,4 @@
-import { BackButton, Caps, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { ActionSurface, BackButton, Caps, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 
@@ -93,7 +93,7 @@ export component SettingsCard inherits RouteCard {
                 color: Theme.secondary; font-size: 14px; wrap: word-wrap;
             }
             for host in root.hosts: Panel {
-                preferred-height: actions.preferred-height;
+                height: actions.preferred-height;
                 actions := VerticalLayout {
                     padding: 10px; spacing: 8px;
                     HostLabel { host: host.label; }
@@ -102,15 +102,17 @@ export component SettingsCard inherits RouteCard {
                         accessible-live-region: polite;
                     }
                     HorizontalLayout {
-                        alignment: start; spacing: 7px;
+                        alignment: center; spacing: 7px;
                         if host.can-pair: PillButton {
                             caption: host.pair-label; label: self.caption + " on " + host.label;
+                            icon: @image-url("../icons/add.svg"); primary: true;
                             enabled: scroll.enabled && !root.push-busy;
                             activated => { root.pairing-host = root.pairing-host == host.id ? "" : host.id; root.revoke-host = ""; }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
                         PillButton {
-                            caption: "Refresh paired devices"; label: self.caption + " on " + host.label;
+                            caption: "View devices"; label: "View notification devices on " + host.label;
+                            icon: @image-url("../icons/retry.svg");
                             enabled: scroll.enabled && !root.push-busy;
                             activated => { root.push-list(host.id); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
@@ -118,6 +120,7 @@ export component SettingsCard inherits RouteCard {
                     }
                     if root.pairing-host == host.id: picker := VerticalLayout {
                         private property <bool> advanced;
+                        private property <string> allowed-networks;
                         spacing: 7px;
                         Caps { text: "Installed distributors"; }
                         for distributor in root.distributors: PillButton {
@@ -126,23 +129,30 @@ export component SettingsCard inherits RouteCard {
                                 enabled: scroll.enabled && !root.push-busy;
                                 activated => {
                                     self.focus-action();
-                                    root.push-pair(host.id, distributor.id, picker.advanced ? private-cidrs.text : "");
+                                    root.push-pair(host.id, distributor.id, picker.advanced ? picker.allowed-networks : "");
                                     root.pairing-host = "";
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
-                        HorizontalLayout {
-                            alignment: start;
-                            PillButton {
-                                caption: picker.advanced ? "Hide advanced options" : "Show advanced options";
-                                label: self.caption;
-                                enabled: scroll.enabled;
-                                activated => { picker.advanced = !picker.advanced; }
-                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        ActionSurface {
+                            height: 40px;
+                            label: picker.advanced ? "Collapse advanced options" : "Expand advanced options";
+                            enabled: scroll.enabled;
+                            activated => { picker.advanced = !picker.advanced; }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            HorizontalLayout {
+                                alignment: start; spacing: 6px; padding-left: 4px;
+                                Text {
+                                    text: "›"; color: Theme.secondary; font-size: 19px;
+                                    vertical-alignment: center;
+                                    transform-rotation: picker.advanced ? 90deg : 0deg;
+                                    animate transform-rotation { duration: Theme.feedback; easing: Theme.curve; }
+                                }
+                                Text { text: "Advanced options"; font-size: 14px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
                             }
                         }
-                        private-cidrs := FormField {
-                            visible: picker.advanced;
+                        if picker.advanced: FormField {
+                            text <=> picker.allowed-networks;
                             label: "Trusted private push server IP range (CIDR)";
                             enabled: picker.advanced && scroll.enabled && !root.push-busy;
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }

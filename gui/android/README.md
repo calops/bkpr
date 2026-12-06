@@ -156,7 +156,7 @@ installed, push is unavailable. There is no polling or background SSH fallback.
 
 The host must run a compatible native daemon and a Bkpr executable with the
 notification helper. Keep the app in the foreground for encrypted confirmation
-over the saved pinned SSH profile. **Refresh paired devices** lists what the host
+over the saved pinned SSH profile. **View devices** lists what the host
 actually retained and reconciles interrupted pairing. **Revoke** stops future
 delivery through that destination; revoke before editing or deleting a saved
 host if the route should also be removed from its daemon.
