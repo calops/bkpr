@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import type { ProtocolHandler } from '@oh-my-pi/pi-coding-agent/internal-urls';
 import * as ompTimeout from '@oh-my-pi/pi-coding-agent/mcp/timeout';
 import { spawn } from 'node:child_process';
@@ -168,8 +168,7 @@ function toolResult(name: string, reply: Json) {
   const text = object(first);
   const isError = reply.isError;
   if (text.type !== 'text' || typeof text.text !== 'string') throw new Error(malformed);
-  const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] =
-    [{ type: 'text', text: isError ? `Error: ${text.text}` : text.text }];
+  const content: AgentToolResult['content'] = [{ type: 'text', text: isError ? `Error: ${text.text}` : text.text }];
   if (reply.content.length === 2) {
     const image = object(second);
     if (isError || image.type !== 'image' || image.mimeType !== 'image/png' ||
