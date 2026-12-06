@@ -6,6 +6,8 @@ mod back;
 mod device_key;
 #[cfg(feature = "foreground")]
 mod foreground;
+#[cfg(feature = "foreground")]
+mod push;
 
 #[cfg(not(feature = "foreground"))]
 fn offline(app: slint::android::AndroidApp) -> Result<(), String> {

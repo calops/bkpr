@@ -7,7 +7,7 @@ import { Theme } from "theme.slint";
 import { RouteCard } from "route-card.slint";
 import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
 
-export enum CatalogRoute { sessions, manage, opening-session, workspaces, pane }
+export enum CatalogRoute { sessions, manage, settings, opening-session, workspaces, pane }
 
 export struct CatalogSessions {
     host: RemoteHost,
@@ -49,22 +49,18 @@ export struct RemoteConnection {
 component CatalogHeader inherits HorizontalLayout {
     in property <string> title;
     in property <string> host;
-    in property <bool> logo;
+    in property <bool> home;
     in property <bool> back;
     height: 53px;
     spacing: 10px;
     if root.back: Rectangle { width: 44px; }
     Text {
-        text: root.title; color: Theme.ink; font-size: root.logo ? 32px : 24px;
+        text: root.title; color: Theme.ink; font-size: root.home ? 32px : 24px;
         font-weight: 650; letter-spacing: -0.5px; vertical-alignment: center;
         horizontal-stretch: 1; min-width: 0px; overflow: elide;
     }
     if root.host != "": HostLabel { host: root.host; }
-    if root.logo: Image {
-        width: parent.height;
-        source: Theme.dark ? @image-url("../../../assets/logo/bkpr-logo-dark.svg") : @image-url("../../../assets/logo/bkpr-logo-light.svg");
-        image-fit: contain;
-    }
+    @children
 }
 
 component CatalogStatus inherits GlassSurface {
@@ -90,6 +86,7 @@ export component ForegroundCatalog inherits Rectangle {
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
     in property <string> catalog-status;
+    in property <string> notification-notice;
     in property <bool> enabled;
     in property <float> manage-back-openness: -1;
     in property <float> workspace-back-openness: -1;
@@ -106,6 +103,7 @@ export component ForegroundCatalog inherits Rectangle {
     in property <string> key-fingerprint;
     in property <string> device-public-key;
     callback manage-sessions();
+    callback open-settings();
     callback toggle-session(string, string, bool);
     callback open-session(string, string, string);
     callback open-pane(string, string);
@@ -147,7 +145,15 @@ export component ForegroundCatalog inherits Rectangle {
         directory := VerticalLayout {
             y: 0px; width: session-list.width; height: self.preferred-height;
             padding: root.gutter; padding-bottom: manage-button.height + 30px; spacing: 13px;
-            CatalogHeader { title: "Sessions"; logo: true; }
+            CatalogHeader {
+                title: "Sessions"; home: true;
+                GlassIconButton {
+                    label: "Settings"; icon: @image-url("../icons/settings.svg"); icon-only: true;
+                    enabled: session-list.enabled;
+                    activated => { root.open-settings(); }
+                }
+            }
+            if root.notification-notice != "": CatalogStatus { message: root.notification-notice; }
             if root.connection-notice != "": CatalogStatus { message: root.connection-notice; }
             if root.connection-notice == "" && !root.has-shown-sessions(root.connected-hosts): Text {
                 text: "No attached sessions. Open Manage sessions to choose one.";
@@ -175,7 +181,7 @@ export component ForegroundCatalog inherits Rectangle {
         }
     }
     manage-button := GlassIconButton {
-        label: "Manage sessions"; icon: @image-url("../icons/settings.svg");
+        label: "Manage sessions"; icon: @image-url("../icons/server.svg");
         x: session-list.x + session-list.width - self.width - root.gutter;
         y: parent.height - self.height - 16px;
         visible: session-list.visible; enabled: session-list.enabled;

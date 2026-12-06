@@ -177,6 +177,33 @@ fn predictive_back_only_pops_the_route_that_started_it() {
 }
 
 #[test]
+fn suspending_for_permission_retires_visits_without_closing_settings() {
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.view.set_manual_connection(true);
+    owner.replace_saved(store.saved().entries());
+    owner.set_identity(Some(KEY.into()));
+    owner.resume_focus();
+    owner.complete_discovery(
+        id,
+        begin(&owner, id, 0),
+        connected(&remote, vec![session("kept", "first label", "daemon")]),
+    );
+    owner.view.invoke_open_settings();
+    assert_eq!(owner.view.get_route(), CatalogRoute::Settings);
+    owner.view.set_can_connect(false);
+    owner.suspend();
+    assert_eq!(owner.view.get_route(), CatalogRoute::Settings);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    owner.view.set_can_connect(true);
+    owner.resume_focus();
+    owner.view.invoke_back_invoked();
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+}
+
+#[test]
 fn committed_picks_restore_only_after_confirmed_discovery_even_across_off_and_restart() {
     use RemoteConnectionStatus::{Connected, Connecting, Off};
     let store = Settings::new();

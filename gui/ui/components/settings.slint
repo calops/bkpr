@@ -1,0 +1,189 @@
+import { BackButton, Caps, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { RouteCard } from "route-card.slint";
+import { Theme } from "theme.slint";
+
+export struct PushDistributor { id: string, label: string }
+export struct PushDestination {
+    id: string,
+    generation: string,
+    label: string,
+    state: string,
+    revocable: bool,
+}
+export struct PushHost {
+    id: string,
+    label: string,
+    status: string,
+    pair-label: string,
+    can-pair: bool,
+    destinations: [PushDestination],
+}
+
+export component SettingsCard inherits RouteCard {
+    in property <bool> enabled;
+    in property <bool> push-supported;
+    in property <bool> push-busy;
+    in property <bool> hosts-ready;
+    in property <bool> permission-needed;
+    in property <string> push-status;
+    in property <[PushDistributor]> distributors;
+    in property <[PushHost]> hosts;
+    callback push-permission();
+    callback push-pair(string, string, string);
+    callback push-list(string);
+    callback push-revoke(string, string, string);
+    callback back();
+    private property <string> pairing-host;
+    private property <string> revoke-host;
+    private property <string> revoke-id;
+    private property <string> revoke-generation;
+    changed open => {
+        if (!root.open) {
+            root.pairing-host = "";
+            root.revoke-host = "";
+        }
+    }
+
+    scroll := SceneScroll {
+        x: (parent.width - self.width) / 2;
+        width: min(parent.width, 574px); height: parent.height;
+        enabled: root.open && root.enabled;
+        background: Theme.backdrop; clip: true;
+        body-height: content.preferred-height;
+        changed body-height => { self.scroll-by(0px); }
+        content := VerticalLayout {
+            y: 0px; width: scroll.width; height: self.preferred-height;
+            padding: root.width < 345px ? 14px : 18px; spacing: 13px;
+            HorizontalLayout {
+                height: 53px; spacing: 10px;
+                Rectangle { width: 44px; }
+                Text { text: "Settings"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            Text { text: "Notifications"; color: Theme.ink; font-size: 19px; font-weight: 650; }
+            Text {
+                text: !root.push-supported ? "Push notifications are available in the Android foreground app."
+                    : "Opt in for each SSH host. Android receives encrypted session and status alerts through your UnifiedPush distributor without leaving an SSH connection open.";
+                color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+            }
+            if root.push-status != "": Text {
+                text: root.push-status; color: Theme.ink; font-size: 14px; wrap: word-wrap;
+                accessible-live-region: polite;
+            }
+            if root.push-supported && root.permission-needed: HorizontalLayout {
+                alignment: start;
+                PillButton {
+                    caption: "Allow notifications"; label: self.caption;
+                    enabled: scroll.enabled && !root.push-busy;
+                    activated => { root.push-permission(); }
+                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+            if root.push-supported && root.hosts-ready && root.hosts.length == 0: Text {
+                text: "Add a saved SSH host and authorize this device key in Manage sessions first.";
+                color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+            }
+            for host in root.hosts: Panel {
+                preferred-height: actions.preferred-height;
+                actions := VerticalLayout {
+                    padding: 10px; spacing: 8px;
+                    HostLabel { host: host.label; }
+                    if host.status != "": Text {
+                        text: host.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        accessible-live-region: polite;
+                    }
+                    HorizontalLayout {
+                        alignment: start; spacing: 7px;
+                        if host.can-pair: PillButton {
+                            caption: host.pair-label; label: self.caption + " on " + host.label;
+                            enabled: scroll.enabled && !root.push-busy;
+                            activated => { root.pairing-host = root.pairing-host == host.id ? "" : host.id; root.revoke-host = ""; }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        PillButton {
+                            caption: "Refresh destinations"; label: self.caption + " on " + host.label;
+                            enabled: scroll.enabled && !root.push-busy;
+                            activated => { root.push-list(host.id); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                    if root.pairing-host == host.id: VerticalLayout {
+                        spacing: 7px;
+                        Caps { text: "Choose a UnifiedPush distributor"; }
+                        private-cidrs := FormField {
+                            label: "Allowed private CIDRs (optional)";
+                            enabled: scroll.enabled && !root.push-busy;
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        Text {
+                            text: "Leave blank for public HTTPS. Only enter trusted private distributor networks.";
+                            color: Theme.secondary; font-size: 12px; wrap: word-wrap;
+                        }
+                        for distributor in root.distributors: HorizontalLayout {
+                            alignment: start;
+                            button := PillButton {
+                                caption: distributor.label; label: "Pair with " + distributor.label;
+                                enabled: scroll.enabled && !root.push-busy;
+                                activated => {
+                                    self.focus-action();
+                                    root.push-pair(host.id, distributor.id, private-cidrs.text);
+                                    root.pairing-host = "";
+                                }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                    }
+                    for destination in host.destinations: VerticalLayout {
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: destination.label + " · " + destination.state;
+                                color: Theme.ink; font-size: 13px; wrap: word-wrap;
+                                horizontal-stretch: 1; vertical-alignment: center;
+                            }
+                            if destination.revocable: PillButton {
+                                caption: "Revoke"; label: "Revoke " + destination.label + " generation " + destination.generation;
+                                enabled: scroll.enabled && !root.push-busy;
+                                activated => {
+                                    root.pairing-host = "";
+                                    root.revoke-host = host.id;
+                                    root.revoke-id = destination.id;
+                                    root.revoke-generation = destination.generation;
+                                }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                        if root.revoke-host == host.id && root.revoke-id == destination.id && root.revoke-generation == destination.generation: VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "Stop future alerts to this destination? Already dispatched notifications cannot be recalled.";
+                                color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                alignment: start; spacing: 7px;
+                                PillButton {
+                                    caption: "Cancel"; label: self.caption; enabled: scroll.enabled;
+                                    activated => { root.revoke-host = ""; }
+                                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                }
+                                PillButton {
+                                    caption: "Confirm revoke"; label: self.caption; enabled: scroll.enabled && !root.push-busy;
+                                    activated => {
+                                        root.revoke-host = "";
+                                        root.push-revoke(host.id, destination.id, destination.generation);
+                                    }
+                                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BackButton {
+        page-offset: scroll.x;
+        visible: scroll.visible; enabled: scroll.enabled; label: "Back to sessions";
+        activated => { root.back(); }
+    }
+}

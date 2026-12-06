@@ -112,7 +112,7 @@ pub async fn list_existing_sessions(
             .eof()
             .await
             .context("closing session catalog stdin")?;
-        let stdout = collect_session_output(async || channel.wait().await).await?;
+        let stdout = collect_exec_output(ExecCommand::List, async || channel.wait().await).await?;
         disconnect_ssh(ssh).await?;
         decode_session_rows(&stdout)
     })
@@ -169,9 +169,11 @@ pub async fn list_existing_panes(
     })
 }
 
-async fn collect_session_output(
+pub(super) async fn collect_exec_output(
+    kind: ExecCommand,
     mut next: impl AsyncFnMut() -> Option<ChannelMsg>,
 ) -> Result<Vec<u8>> {
+    let label = kind.label();
     let mut stdout = Vec::new();
     let mut stderr_len = 0;
     let mut eof = false;
@@ -180,10 +182,7 @@ async fn collect_session_output(
         match next().await {
             Some(ChannelMsg::Data { data }) if !eof => {
                 let size = stdout.len() + data.len();
-                ensure!(
-                    size <= MAX_LIST_STDOUT,
-                    "session catalog stdout exceeds limit"
-                );
+                ensure!(size <= MAX_LIST_STDOUT, "{label} stdout exceeds limit");
                 if size > stdout.capacity() {
                     let capacity = size.max(stdout.capacity() * 2).min(MAX_LIST_STDOUT);
                     stdout.try_reserve_exact(capacity - stdout.len())?;
@@ -194,33 +193,30 @@ async fn collect_session_output(
                 stderr_len += data.len();
                 ensure!(
                     stderr_len <= MAX_LIST_STDERR,
-                    "session catalog stderr exceeds limit"
+                    "{label} stderr exceeds limit"
                 );
             }
             Some(ChannelMsg::ExitStatus { exit_status }) if !exited => {
-                ensure!(
-                    exit_status == 0,
-                    "Bkpr session catalog exited with status {exit_status}"
-                );
+                if exit_status != 0 {
+                    return Err(anyhow::Error::new(super::ExecExit(exit_status))
+                        .context(format!("Bkpr {label} exited with status {exit_status}")));
+                }
                 exited = true;
             }
             Some(ChannelMsg::ExitSignal { .. }) => {
-                bail!("Bkpr session catalog terminated by a signal")
+                bail!("Bkpr {label} terminated by a signal")
             }
             Some(ChannelMsg::Eof) if !eof => eof = true,
             Some(ChannelMsg::WindowAdjusted { .. }) => {}
             // Exit status can precede the final data. Drain in channel order,
             // including queued stdout and stderr, before accepting any rows.
             Some(ChannelMsg::Close) => {
-                ensure!(
-                    exited,
-                    "SSH channel closed before session catalog exit status"
-                );
+                ensure!(exited, "SSH channel closed before {label} exit status");
                 return Ok(stdout);
             }
-            None => bail!("SSH channel lost before session catalog completion"),
+            None => bail!("SSH channel lost before {label} completion"),
             Some(message) => bail!(
-                "unexpected SSH session catalog message: {:?}",
+                "unexpected SSH {label} message: {:?}",
                 std::mem::discriminant(&message)
             ),
         }
@@ -404,7 +400,7 @@ mod tests {
             ChannelMsg::Close,
         ]
         .into_iter();
-        let stdout = collect_session_output(async || messages.next())
+        let stdout = collect_exec_output(ExecCommand::List, async || messages.next())
             .await
             .unwrap();
         assert!(decode_session_rows(&stdout).unwrap().is_empty());
@@ -431,7 +427,7 @@ mod tests {
             ),
         ] {
             let mut messages = std::iter::once(data(b"[]")).chain(ending);
-            let error = collect_session_output(async || messages.next())
+            let error = collect_exec_output(ExecCommand::List, async || messages.next())
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);
@@ -467,7 +463,7 @@ mod tests {
                 ChannelMsg::Close,
             ]
             .into_iter();
-            let error = collect_session_output(async || messages.next())
+            let error = collect_exec_output(ExecCommand::List, async || messages.next())
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);

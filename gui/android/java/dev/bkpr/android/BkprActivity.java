@@ -17,9 +17,11 @@ public final class BkprActivity extends NativeActivity {
     private static final int PROGRESSED = 1;
     private static final int CANCELLED = 2;
     private static final int INVOKED = 3;
+    private static final int NOTIFICATION_PERMISSION = 31;
 
     private BackRegistration back;
     private boolean resumed;
+    private Runnable notificationPermissionChanged;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -60,6 +62,33 @@ public final class BkprActivity extends NativeActivity {
                 back.update();
             }
         });
+    }
+
+    void requestNotificationPermission(Runnable changed) {
+        runOnUiThread(() -> {
+            if (!resumed || !hasWindowFocus() || isDestroyed()) {
+                changed.run();
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                if (notificationPermissionChanged == null) {
+                    notificationPermissionChanged = changed;
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                            NOTIFICATION_PERMISSION);
+                }
+            } else {
+                changed.run();
+            }
+        });
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == NOTIFICATION_PERMISSION && notificationPermissionChanged != null) {
+            Runnable changed = notificationPermissionChanged;
+            notificationPermissionChanged = null;
+            changed.run();
+        }
     }
 
     private static native void dispatchBack(long owner, int phase, int edge, float progress,

@@ -553,6 +553,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "yamux",
@@ -565,8 +566,11 @@ dependencies = [
  "anyhow",
  "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
+ "bkpr-protocol",
  "i-slint-backend-android-activity",
  "jni 0.22.4",
+ "serde",
+ "serde_json",
  "slint",
 ]
 

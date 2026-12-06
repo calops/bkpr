@@ -1,0 +1,465 @@
+use super::{
+    Config, ExecCommand, ExecExit, HostPin, PaneCatalog, SessionEntry, SshExec, UserIdentity,
+    catalog::collect_exec_output, list_existing_panes, list_existing_sessions, open_exec,
+    prepare_exec, validate_identity,
+};
+use anyhow::{Result, ensure};
+use bkpr_protocol::{
+    NotificationPage, NotificationQuery, NotificationRequest, NotificationScope, Operation,
+    PROTOCOL_VERSION, Payload, PushDestinationInfo, PushDestinationPage, PushEndpointPolicy,
+    PushEnrollmentReceipt, PushMutationReceipt, PushPublicKey, PushRequest, PushRevision,
+    PushSubscription, Request, Response,
+};
+use serde::de::DeserializeOwned;
+use std::{cell::Cell, fmt, time::Duration};
+use tokio::time::timeout;
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// Redacted failure from the foreground notification management exchange.
+#[derive(Debug)]
+pub enum PushHostError {
+    /// The pinned SSH authority was rejected before dispatch.
+    Authority,
+    /// The installed remote executable does not support the helper.
+    Unsupported,
+    /// The helper could not obtain a verified reply for a read or a pre-dispatch failure.
+    Unavailable,
+    /// The host did not report success. Refresh before deciding whether to make a new mutation.
+    Rejected,
+    /// An admitted write may have committed; never replay it automatically.
+    Unknown,
+}
+
+impl fmt::Display for PushHostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Authority => "Pinned SSH host or account could not be verified.",
+            Self::Unsupported => "This host needs a Bkpr version with mobile notification management.",
+            Self::Unavailable => "Host notifications are unavailable.",
+            Self::Rejected => "The host did not accept the notification request. Refresh destinations before trying again.",
+            Self::Unknown => "Host change unconfirmed. Refresh destinations before trying again.",
+        })
+    }
+}
+
+impl std::error::Error for PushHostError {}
+
+/// One pinned SSH enrollment used for finite host notification requests, never session attach.
+pub struct HostPush<'a> {
+    config: &'a Config,
+    pin: &'a HostPin,
+    identity: &'a UserIdentity,
+}
+
+impl<'a> HostPush<'a> {
+    /// Retain the selected endpoint and credentials; construction performs no I/O.
+    pub fn new(config: &'a Config, pin: &'a HostPin, identity: &'a UserIdentity) -> Self {
+        Self {
+            config,
+            pin,
+            identity,
+        }
+    }
+
+    /// Retrieve the host's public application-server key before registering a distributor.
+    pub async fn public_key(&self) -> Result<String> {
+        let key: PushPublicKey = self.push(PushRequest::PublicKey {}, false).await?;
+        ensure!(
+            key.public_key.len() == 87
+                && key
+                    .public_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            PushHostError::Unavailable
+        );
+        Ok(key.public_key)
+    }
+
+    /// List current and retained generations without returning subscription capability material.
+    pub async fn list(&self) -> Result<Vec<PushDestinationInfo>> {
+        let page: PushDestinationPage = self.push(PushRequest::List {}, false).await?;
+        ensure!(
+            page.retained_limit <= 128
+                && page.destinations.len() <= usize::from(page.retained_limit),
+            PushHostError::Unavailable
+        );
+        for (index, row) in page.destinations.iter().enumerate() {
+            ensure!(
+                PushRequest::Revoke {
+                    destination_id: row.destination_id.clone(),
+                    generation: row.generation
+                }
+                .validate()
+                .is_ok()
+                    && matches!(
+                        row.state.as_str(),
+                        "pending" | "active" | "revoked" | "expired"
+                    )
+                    && row.device_label.as_ref().is_none_or(
+                        |label| label.len() <= 160 && !label.chars().any(char::is_control)
+                    )
+                    && !page.destinations[..index]
+                        .iter()
+                        .any(|previous| previous.destination_id == row.destination_id
+                            && previous.generation == row.generation),
+                PushHostError::Unavailable
+            );
+        }
+        Ok(page.destinations)
+    }
+
+    /// Admit one encrypted challenge; acceptance does not activate the destination.
+    pub async fn enroll(
+        &self,
+        request_id: String,
+        subscription: PushSubscription,
+        policy: PushEndpointPolicy,
+        replaces: Option<PushRevision>,
+        device_label: String,
+    ) -> Result<PushEnrollmentReceipt> {
+        let receipt: PushEnrollmentReceipt = self
+            .push(
+                PushRequest::Enroll {
+                    request_id,
+                    subscription,
+                    policy,
+                    scope: NotificationScope::default(),
+                    kinds: bkpr_protocol::NotificationPolicy::default().kinds,
+                    replaces,
+                    device_label: Some(device_label),
+                },
+                true,
+            )
+            .await?;
+        ensure!(
+            receipt.state == "pending"
+                && receipt.challenge_expires_at_ms != 0
+                && PushRequest::Revoke {
+                    destination_id: receipt.destination_id.clone(),
+                    generation: receipt.generation
+                }
+                .validate()
+                .is_ok(),
+            PushHostError::Unknown
+        );
+        Ok(receipt)
+    }
+
+    /// Confirm only the matched pending generation with its decrypted challenge nonce.
+    pub async fn confirm(&self, revision: PushRevision, nonce: String) -> Result<()> {
+        self.change(
+            PushRequest::Confirm {
+                destination_id: revision.destination_id.clone(),
+                generation: revision.generation,
+                nonce,
+            },
+            revision,
+            "active",
+        )
+        .await
+    }
+
+    /// Revoke the selected generation once. This cannot retract an admitted provider dispatch.
+    pub async fn revoke(&self, revision: PushRevision) -> Result<()> {
+        self.change(
+            PushRequest::Revoke {
+                destination_id: revision.destination_id.clone(),
+                generation: revision.generation,
+            },
+            revision,
+            "revoked",
+        )
+        .await
+    }
+
+    async fn change(
+        &self,
+        request: PushRequest,
+        revision: PushRevision,
+        state: &str,
+    ) -> Result<()> {
+        let receipt: PushMutationReceipt = self.push(request, true).await?;
+        ensure!(
+            receipt.destination_id == revision.destination_id
+                && receipt.generation == revision.generation
+                && receipt.state == state,
+            PushHostError::Unknown
+        );
+        Ok(())
+    }
+
+    async fn push<T: DeserializeOwned>(&self, request: PushRequest, mutation: bool) -> Result<T> {
+        self.request(
+            NotificationRequest::Push {
+                request: Box::new(request),
+            },
+            mutation,
+        )
+        .await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        request: NotificationRequest,
+        mutation: bool,
+    ) -> Result<T> {
+        request.validate().map_err(|_| PushHostError::Rejected)?;
+        let request = serde_json::to_vec(&Request::new(Operation::Notifications { request }))
+            .map_err(|_| PushHostError::Rejected)?;
+        let exec = prepare_exec(self.config, self.pin, ExecCommand::Notifications)
+            .map_err(|_| PushHostError::Unavailable)?;
+        let writing = Cell::new(false);
+        let outcome = timeout(DEADLINE, async {
+            let SshExec {
+                mut channel,
+                owned: _owned,
+                ssh: _ssh,
+            } = open_exec(self.config, self.identity, exec, None).await?;
+            writing.set(true);
+            channel.data(request.as_slice()).await?;
+            channel.eof().await?;
+            let stdout =
+                collect_exec_output(ExecCommand::Notifications, async || channel.wait().await)
+                    .await?;
+            decode_reply(&stdout, mutation)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) if err.is::<super::AuthorityChanged>() => {
+                Err(PushHostError::Authority.into())
+            }
+            Ok(Err(err))
+                if err
+                    .downcast_ref::<ExecExit>()
+                    .is_some_and(|exit| exit.0 == 2) =>
+            {
+                Err(PushHostError::Unsupported.into())
+            }
+            Ok(Err(err)) if err.is::<PushHostError>() => Err(err),
+            _ if writing.get() && mutation => Err(PushHostError::Unknown.into()),
+            _ => Err(PushHostError::Unavailable.into()),
+        }
+    }
+}
+
+fn decode_reply<T: DeserializeOwned>(stdout: &[u8], mutation: bool) -> Result<T> {
+    let response: Response = serde_json::from_slice(stdout)?;
+    ensure!(
+        response.version == PROTOCOL_VERSION,
+        "host response version mismatch"
+    );
+    if !response.ok {
+        // The native failure envelope does not establish that storage was untouched.
+        return Err(if mutation {
+            PushHostError::Unknown
+        } else {
+            PushHostError::Rejected
+        }
+        .into());
+    }
+    ensure!(
+        response.error.is_none() && response.failure.is_none(),
+        "contradictory host receipt"
+    );
+    let Some(Payload::Control(value)) = response.result else {
+        anyhow::bail!("host response omitted its payload");
+    };
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Create an unpredictable per-enrollment deduplication key without credentials or network I/O.
+pub fn new_push_request_id() -> Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| PushHostError::Unavailable)?;
+    Ok(format!("android-{:032x}", u128::from_ne_bytes(random)))
+}
+
+/// Resolve an explicit notification tap only to its original still-running session instance.
+/// No terminal scene, pane view, input grant or background work is admitted by this lookup.
+pub async fn notification_catalog(
+    host: HostPush<'_>,
+    device_label: &str,
+    confirmed: &PushRevision,
+    store_id: &str,
+    session_id: &str,
+    notification_id: &str,
+) -> Result<(Vec<SessionEntry>, PaneCatalog, Option<String>)> {
+    validate_identity(store_id, "notification store ID")?;
+    validate_identity(session_id, "notification session ID")?;
+    validate_identity(notification_id, "notification ID")?;
+    timeout(DEADLINE, async {
+        let destinations = host.list().await?;
+        let mut active = destinations.iter().filter(|row| {
+            row.device_label.as_deref() == Some(device_label) && row.state == "active"
+        });
+        ensure!(
+            active
+                .next()
+                .is_some_and(|row| row.destination_id == confirmed.destination_id
+                    && row.generation == confirmed.generation)
+                && active.next().is_none(),
+            "notification pairing is not uniquely active"
+        );
+        let page: NotificationPage = host
+            .request(
+                NotificationRequest::Inspect {
+                    query: NotificationQuery {
+                        scope: NotificationScope {
+                            session_id: Some(session_id.into()),
+                            ..Default::default()
+                        },
+                        include_channel_attention: true,
+                        ..Default::default()
+                    },
+                    after: None,
+                },
+                false,
+            )
+            .await?;
+        let notification = tap_record(&page, store_id, session_id, notification_id)?;
+        let session = notification.source.session();
+        let sessions =
+            list_existing_sessions(host.config, host.pin, host.identity, DEADLINE).await?;
+        let selected = sessions
+            .iter()
+            .find(|row| {
+                row.running
+                    && row.session_id == session.session_id
+                    && row.name == session.name
+                    && row.daemon_id.as_deref() == Some(session.daemon_id.as_str())
+            })
+            .ok_or_else(|| anyhow::anyhow!("notification session is retired"))?;
+        let panes = list_existing_panes(
+            host.config,
+            host.pin,
+            host.identity,
+            selected,
+            Some(&session.session_instance_id),
+            DEADLINE,
+        )
+        .await?;
+        ensure!(
+            &panes.session == session,
+            "notification session was replaced"
+        );
+        Ok((
+            sessions,
+            panes,
+            notification.source.workspace_id().map(str::to_owned),
+        ))
+    })
+    .await?
+}
+
+fn tap_record<'a>(
+    page: &'a NotificationPage,
+    store_id: &str,
+    session_id: &str,
+    notification_id: &str,
+) -> Result<&'a bkpr_protocol::Notification> {
+    page.cursor.validate()?;
+    ensure!(
+        page.cursor.store_id == store_id
+            && page.notifications.len() <= usize::from(bkpr_protocol::MAX_NOTIFICATION_LIMIT),
+        "notification store or page mismatch"
+    );
+    let mut exact = page
+        .notifications
+        .iter()
+        .filter(|notification| notification.id == notification_id);
+    let notification = exact
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("notification record is no longer available"))?;
+    ensure!(
+        exact.next().is_none() && notification.source.session().session_id == session_id,
+        "notification source is ambiguous"
+    );
+    notification.validate()?;
+    Ok(notification)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bkpr_protocol::{
+        HarnessKind, Notification, NotificationCursor, NotificationHealth, NotificationKind,
+        NotificationSource, PaneNotificationSource, ProcessIdentity, SessionInfo,
+    };
+
+    #[test]
+    fn a_failed_exchange_never_discloses_diagnostics_or_proves_no_mutation() {
+        let response = serde_json::to_vec(&Response {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("private endpoint".into()),
+            failure: None,
+        })
+        .unwrap();
+        let mutation = decode_reply::<PushMutationReceipt>(&response, true).unwrap_err();
+        assert!(matches!(
+            mutation.downcast_ref(),
+            Some(PushHostError::Unknown)
+        ));
+        assert!(!format!("{mutation:#}").contains("private endpoint"));
+        let read = decode_reply::<PushDestinationPage>(&response, false).unwrap_err();
+        assert!(matches!(read.downcast_ref(), Some(PushHostError::Rejected)));
+    }
+
+    #[test]
+    fn tap_requires_one_record_in_its_original_host_store_and_session() {
+        let record = Notification {
+            sequence: 1,
+            id: "notification-1".into(),
+            source: NotificationSource::Pane(PaneNotificationSource {
+                session: SessionInfo {
+                    name: "same-label".into(),
+                    session_id: "session-a".into(),
+                    daemon_id: "host-incarnation".into(),
+                    session_instance_id: "original-session-runtime".into(),
+                },
+                workspace_id: Some("workspace-a".into()),
+                window_id: Some("window-a".into()),
+                pane_id: "pane-a".into(),
+                harness: HarnessKind::Omp,
+                process: ProcessIdentity {
+                    pid: 7,
+                    birth: "birth".into(),
+                },
+                launch_id: None,
+                binding_generation: None,
+            }),
+            kind: NotificationKind::Done,
+            attention_kind: None,
+            observed_at_ms: 1,
+            expires_at_ms: 2,
+        };
+        let mut page = NotificationPage {
+            notifications: vec![record.clone()],
+            cursor: NotificationCursor {
+                store_id: "original-store".into(),
+                sequence: 1,
+                loss_generation: 0,
+            },
+            gap: false,
+            has_more: false,
+            health: NotificationHealth {
+                healthy: true,
+                error: None,
+                dropped_observations: 0,
+                retained: 1,
+            },
+        };
+        assert_eq!(
+            tap_record(&page, "original-store", "session-a", "notification-1").unwrap(),
+            &record
+        );
+        assert!(tap_record(&page, "different-store", "session-a", "notification-1").is_err());
+        assert!(tap_record(&page, "original-store", "session-b", "notification-1").is_err());
+        assert!(tap_record(&page, "original-store", "session-a", "retired").is_err());
+        page.notifications.push(record);
+        assert!(tap_record(&page, "original-store", "session-a", "notification-1").is_err());
+    }
+}

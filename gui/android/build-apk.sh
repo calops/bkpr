@@ -49,12 +49,102 @@ mkdir -p "$CARGO_TARGET_DIR"
 stage=$(mktemp -d "$CARGO_TARGET_DIR/apk.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-mkdir "$stage/classes"
-javac --release 8 -classpath "$ANDROID_JAR" -d "$stage/classes" \
-    java/dev/bkpr/android/BkprActivity.java
+mkdir -p "$stage/classes" "$stage/assets/licenses" "$stage/res/drawable-nodpi"
+cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
+    ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
+    "$stage/assets/licenses/"
+cp -R res/. "$stage/res/"
+manifest=AndroidManifest.xml
+java_sources=(java/dev/bkpr/android/BkprActivity.java)
+java_deps=()
+extra_link=()
+if [[ $flavor == foreground ]]; then
+    cache="$CARGO_TARGET_DIR/unifiedpush"
+    mkdir -p "$cache" "$stage/connector" "$stage/generated"
+    while read -r sha path; do
+        [[ $sha && $sha != \#* ]] || continue
+        case "$path" in
+            https://dl.google.com/dl/android/maven2/com/android/tools/r8/*) url=$path ;;
+            *) url="https://repo.maven.apache.org/maven2/$path" ;;
+        esac
+        file=${path##*/}
+        if [[ ! -f $cache/$file ]] || ! printf '%s  %s\n' "$sha" "$cache/$file" | sha256sum --status -c; then
+            curl --fail --silent --show-error --proto '=https' \
+                --output "$stage/$file" "$url"
+            printf '%s  %s\n' "$sha" "$stage/$file" | sha256sum -c
+            mv -f -- "$stage/$file" "$cache/$file"
+        fi
+        case "$file" in
+            *.aar)
+                unzip -q "$cache/$file" 'classes.jar' 'AndroidManifest.xml' 'res/*' -d "$stage/connector"
+                java_deps+=("$stage/connector/classes.jar")
+                cp -R "$stage/connector/res/." "$stage/res/"
+                ;;
+            r8-*.jar) ANDROID_D8_JAR="$cache/$file" ;;
+            *.jar) java_deps+=("$cache/$file") ;;
+        esac
+    done < unifiedpush-maven.lock
+    cp unifiedpush-NOTICE.txt unifiedpush-maven.lock "$stage/assets/licenses/"
+    manifest="$stage/AndroidManifest.xml"
+    python3 - "$manifest" "$stage/connector/AndroidManifest.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+ET.register_namespace("tools", "http://schemas.android.com/tools")
+android = "{" + ns + "}"
+tree = ET.parse("AndroidManifest.xml")
+root = tree.getroot()
+root.set("package", "dev.bkpr.foreground")
+app = root.find("application")
+app.set(android + "label", "Bkpr Foreground Lab")
+for permission in ("INTERNET", "POST_NOTIFICATIONS"):
+    root.insert(1, ET.Element("uses-permission", {android + "name": "android.permission." + permission}))
+
+# Carry the verified AAR's receiver, package-visibility queries and library permissions
+# into the foreground flavor. The offline flavor never downloads or links the AAR.
+connector = ET.parse(sys.argv[2]).getroot()
+for node in connector:
+    if node.tag in ("uses-permission", "queries"):
+        root.insert(1, node)
+    elif node.tag == "application":
+        for component in node:
+            app.append(component)
+    elif node.tag != "uses-sdk":
+        sys.exit(f"Review new UnifiedPush manifest entry: {node.tag}")
+service = ET.SubElement(app, "service", {
+    android + "name": "dev.bkpr.android.BkprPushService", android + "exported": "false",
+})
+intent = ET.SubElement(service, "intent-filter")
+ET.SubElement(intent, "action", {android + "name": "org.unifiedpush.android.connector.PUSH_EVENT"})
+ET.SubElement(app, "activity", {
+    android + "name": "dev.bkpr.android.PushTapActivity", android + "exported": "false",
+    android + "excludeFromRecents": "true", android + "theme": "@android:style/Theme.NoDisplay",
+})
+tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
+PY
+    java_sources+=(java/dev/bkpr/android/{BkprPushService,PushBridge,PushPayload,PushTapActivity}.java)
+    extra_link=(--java "$stage/generated" --extra-packages org.unifiedpush.android.connector)
+    rsvg-convert --width=72 --height=72 \
+        --output="$stage/res/drawable-nodpi/notification_bee.png" ../../assets/logo/bkpr-notification.svg
+fi
+
+# Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
+rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
+    --left=92 --top=92 --output="$stage/res/drawable-nodpi/launcher_bee.png" \
+    ../../assets/logo/bkpr-notification.svg
+"$build_tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
+"$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" "${extra_link[@]}" \
+    -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
+if [[ $flavor == foreground ]]; then
+    java_sources+=("$stage/generated/"{dev/bkpr/foreground,org/unifiedpush/android/connector}/R.java)
+fi
+classpath=$(IFS=:; printf '%s' "$ANDROID_JAR${java_deps[*]:+:}${java_deps[*]}")
+javac --release 8 -classpath "$classpath" -d "$stage/classes" "${java_sources[@]}"
 jar --create --file "$stage/classes.jar" -C "$stage/classes" .
 java -cp "$ANDROID_D8_JAR" com.android.tools.r8.D8 --min-api 26 --lib "$ANDROID_JAR" \
-    --output "$stage" "$stage/classes.jar"
+    --output "$stage" "$stage/classes.jar" "${java_deps[@]}"
 
 # Apply the native Android Back patches to private copies of the pinned Slint crates.
 # Cargo's paths override preserves the locked registry graph; never patch its cache.
@@ -98,43 +188,12 @@ python3 -c 'import json, sys; print("paths=" + json.dumps(sys.argv[1:], ensure_a
 cargo ndk --target "$abi" --platform 26 rustc --config "$stage/cargo.toml" --locked --lib --jobs 8 \
     "${features[@]}" -- -C link-arg=-Wl,-z,defs
 
-mkdir -p "$stage/assets/licenses"
-cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
-    ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
-    "$stage/assets/licenses/"
-manifest=AndroidManifest.xml
-if [[ $flavor == foreground ]]; then
-    manifest="$stage/AndroidManifest.xml"
-    python3 - "$manifest" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-
-ns = "http://schemas.android.com/apk/res/android"
-ET.register_namespace("android", ns)
-tree = ET.parse("AndroidManifest.xml")
-root = tree.getroot()
-root.set("package", "dev.bkpr.foreground")
-app = root.find("application")
-app.set(f"{{{ns}}}label", "Bkpr Foreground Lab")
-root.insert(1, ET.Element("uses-permission", {f"{{{ns}}}name": "android.permission.INTERNET"}))
-tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
-PY
-fi
-cp -R res "$stage/res"
-mkdir -p "$stage/res/drawable-nodpi"
-# Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
-rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
-    --left=92 --top=92 --output="$stage/res/drawable-nodpi/launcher_bee.png" \
-    ../../assets/logo/bkpr-notification.svg
-"$build_tools/aapt2" compile --dir "$stage/res" -o "$stage/resources.zip"
-"$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" \
-    -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
 library="lib/$abi/libbkpr_mobile_android.so"
 mkdir -p "$stage/$(dirname "$library")"
 ln -s "$CARGO_TARGET_DIR/$triple/debug/libbkpr_mobile_android.so" "$stage/$library"
 (
     cd "$stage"
-    zip -q unaligned.apk classes.dex
+    zip -q unaligned.apk classes*.dex
     zip -q -0 unaligned.apk "$library"
 )
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/preview.apk"

@@ -9,7 +9,7 @@ mod session;
 
 use anyhow::{Context, Result, bail};
 use bkpr_client::{Options, SessionTarget, SpawnDefaults};
-use bkpr_protocol::{Operation, Request};
+use bkpr_protocol::{NotificationRequest, Operation, PushRequest, Request};
 use std::{io::IsTerminal, path::PathBuf};
 
 fn main() -> Result<()> {
@@ -61,6 +61,9 @@ fn main() -> Result<()> {
     if command == "list" {
         println!("{}", serde_json::to_string(&session::list(&roots)?)?);
         return Ok(());
+    }
+    if command == "__remote-notifications" {
+        return remote_notifications(&roots);
     }
     if command == "daemon" {
         let mut host = roots.host()?;
@@ -162,6 +165,32 @@ fn read_request(payload: &str, input: impl std::io::Read) -> Result<Request> {
         "request exceeds native request bound"
     );
     serde_json::from_slice(&bytes).context("decoding typed request from stdin")
+}
+
+fn remote_notifications(roots: &session::Roots) -> Result<()> {
+    let request = read_request("-", std::io::stdin().lock())
+        .map_err(|_| anyhow::anyhow!("invalid notification helper request"))?;
+    let allowed = match &request.operation {
+        Operation::Notifications {
+            request: NotificationRequest::Push { request },
+        } => matches!(
+            **request,
+            PushRequest::PublicKey {}
+                | PushRequest::List {}
+                | PushRequest::Enroll { .. }
+                | PushRequest::Confirm { .. }
+                | PushRequest::Revoke { .. }
+        ),
+        Operation::Notifications {
+            request: NotificationRequest::Inspect { query, after },
+        } => query.scope.session_id.is_some() && after.is_none(),
+        _ => false,
+    };
+    anyhow::ensure!(allowed, "operation unavailable in notification helper");
+    let response = session::request_host(&roots.host()?.socket, &request)
+        .map_err(|_| anyhow::anyhow!("host notification endpoint unavailable"))?;
+    println!("{}", serde_json::to_string(&response)?);
+    Ok(())
 }
 
 fn run_request(matches: &clap::ArgMatches, roots: &session::Roots) -> Result<()> {

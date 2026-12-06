@@ -145,16 +145,16 @@ class AndroidLab:
 
     def check_apk(self, apk: Path) -> None:
         permissions = self.command("inspect APK permissions", self.aapt2, "dump", "permissions", apk).decode()
-        requested = [line.strip() for line in permissions.splitlines() if line.strip().startswith("uses-permission")]
+        expected = ["android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"]
+        requested = sorted(line.strip() for line in permissions.splitlines() if line.strip().startswith("uses-permission"))
         badging = self.command("inspect APK identity", self.aapt2, "dump", "badging", apk).decode().splitlines()
-        if (requested != ["uses-permission: name='android.permission.INTERNET'"]
+        if (requested != [f"uses-permission: name='{name}'" for name in expected]
                 or not badging or not badging[0].startswith(f"package: name='{PACKAGE}' ")
                 or "application-debuggable" not in badging
                 or not any(line.startswith(f"launchable-activity: name='{ACTIVITY_CLASS}'")
                            for line in badging)):
-            raise RuntimeError("APK must be the debuggable foreground NativeActivity with only INTERNET")
-        self.receipt["apk"] = {"package": PACKAGE, "sha256": digest(apk),
-                               "permissions": ["android.permission.INTERNET"]}
+            raise RuntimeError("APK must be the debuggable foreground NativeActivity with the exact push permission set")
+        self.receipt["apk"] = {"package": PACKAGE, "sha256": digest(apk), "permissions": expected}
 
     def installed(self) -> bool:
         packages = self.shell("check package presence", "pm", "list", "packages", "-u", "--user", 0, PACKAGE)

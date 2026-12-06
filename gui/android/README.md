@@ -129,7 +129,7 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 ## Foreground SSH lab
 
-`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`, requesting only `INTERNET`. It remembers enabled remotes and selected sessions, not open terminal views.
+`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`. It uses `INTERNET` for foreground SSH, `POST_NOTIFICATIONS` for notification presentation and UnifiedPush's `WAKE_LOCK` during reception. It remembers enabled remotes and selected sessions, not open terminal views.
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. Use **Copy public key** to authorize the device on your own SSH host. The private key never leaves AndroidKeyStore. Forgetting this identity on the device does not revoke the corresponding line on the server.
 2. In **Manage sessions**, add a remote with its numeric IP and port, SSH username, absolute path to the remote `bkpr` executable, and that server’s Ed25519 OpenSSH **public host key** obtained through an independent trusted channel. Saving does not contact the host. You can add another remote without disconnecting the first.
@@ -142,6 +142,39 @@ Scroll toward the top of a chat to load earlier posts without losing your place.
 A temporary focus loss stops network activity. Leaving the app closes active watches. On return or restart, enabled remotes are rediscovered using the saved server pin and current device identity; selected sessions reappear only if that remote still reports the same session IDs. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
 
 The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
+
+### UnifiedPush notifications
+
+Install and configure an external UnifiedPush distributor yourself. The app
+does not bundle Firebase or register automatically. In **Sessions → Settings**
+(top-right gear), use **Notifications** to opt in on a saved SSH host. Enable
+Android notification permission, choose **Pair notifications**, then select
+the distributor. Leave **Allowed private CIDRs** blank for public HTTPS; if you
+run a private provider, enter only the exact trusted provider networks. All
+enrolled remotes use the same explicitly selected distributor. If none is
+installed, push is unavailable. There is no polling or background SSH fallback.
+
+The host must run a compatible native daemon and a Bkpr executable with the
+notification helper. Keep the app in the foreground for encrypted confirmation
+over the saved pinned SSH profile. **Refresh destinations** lists what the host
+actually retained and reconciles interrupted pairing. **Revoke** stops future
+delivery through that destination; revoke before editing or deleting a saved
+host if the route should also be removed from its daemon.
+
+An alert displays the session name and a semantic status without opening SSH.
+Tapping it opens the workspace list for the original still-running session
+without attaching a terminal, sending input or changing Home preferences.
+Retired or unverified sessions are reported unavailable. Android permission or
+channel settings can prevent display even after pairing; provider acceptance is
+not evidence of display.
+
+The foreground builder checks the Maven artifacts in
+[`unifiedpush-maven.lock`](unifiedpush-maven.lock), including the maintained
+[UnifiedPush Android connector](https://central.sonatype.com/artifact/org.unifiedpush.android/connector/3.3.6)
+and a Kotlin-compatible D8 compiler, before caching them under
+`target/gui-android/unifiedpush`. The offline preview does not fetch or package them.
+
+### Emulator exercise
 
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
 

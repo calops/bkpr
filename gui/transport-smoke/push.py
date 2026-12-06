@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Private Android UnifiedPush acceptance using the unmodified F-Droid ntfy release.
+
+Run on Linux as a non-root user with the repo's API 35 x86_64 emulator SDK,
+KVM, network/user namespaces, Pillow, English Tesseract, OpenSSH and OpenSSL.
+Fetch and verify the upstream release APK and server before entering isolation:
+  ntfy-1.25.2-fdroid-release.apk (ntfy-android v1.25.2)
+  ntfy_2.38.3_linux_amd64.tar.gz (ntfy v2.38.3)
+Pass the untouched archive, not an installed ntfy service. The new AVD and all
+services are disposable and have no uplink. No existing ADB server is queried.
+
+  python3 gui/transport-smoke/push.py --sdk SDK --pair BIN_DIR --apk BKPR_APK \
+      --distributor NTFY_APK --server NTFY_ARCHIVE --out NEW_DIR
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from xml.etree import ElementTree
+
+from run import SIZE, private_env, require, wait_for
+from android import ACTIVITY, AVD, PACKAGE, SERIAL, AndroidLab
+from push_host import Host, PROMPT, SESSION, SSH_PORT, WORKSPACE, ssh_connections, ssh_listening
+from runtime import OwnedProcesses, digest, native, write_json
+from watch import label_control, label_matches
+
+DISTRO = "io.heckel.ntfy"
+DISTRO_APK_SHA256 = "8a1075c0963caa1e0dc404996531bc641cb2b982f92a4bc692d4999f9eb53f39"
+SERVER_SHA256 = "b47bbfb7f93f0993aa19fc0412a686f11ea350644fcea598b8c37bcae3ced9e8"
+SERVER_MEMBER = "ntfy_2.38.3_linux_amd64/ntfy"
+HTTPS_PORT = 8443
+ADB_PORT = 5038
+ORIGIN = f"https://127.0.0.1:{HTTPS_PORT}"
+
+
+def command(*argv, env=None, data=None, timeout=30):
+    return subprocess.run(argv, env=env, input=data, capture_output=True, timeout=timeout, check=True).stdout
+
+
+def certificate(root: Path, owned: OwnedProcesses):
+    openssl = native("openssl")
+    ca, ca_key = root / "ca.pem", root / "ca.key"
+    cert, key = root / "ntfy.pem", root / "ntfy.key"
+    csr = root / "ntfy.csr"
+    extensions = root / "ntfy.ext"
+    extensions.write_text("""basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+""")
+    owned.command([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                   "-subj", "/CN=Bkpr private UnifiedPush CA", "-addext", "basicConstraints=critical,CA:TRUE",
+                   "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", ca_key, "-out", ca])
+    owned.command([openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1",
+                   "-keyout", key, "-out", csr])
+    owned.command([openssl, "x509", "-req", "-days", "1", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                   "-CAcreateserial", "-extfile", extensions, "-out", cert])
+    return ca, cert, key
+
+
+def listen(port: int) -> bool:
+    with socket.socket() as connection:
+        connection.settimeout(0.2)
+        return connection.connect_ex(("127.0.0.1", port)) == 0
+
+
+def private_network() -> dict:
+    require(os.getuid() != 0, "Use the current non-root host UID")
+    uid = str(os.getuid())
+    require(Path("/proc/self/uid_map").read_text().split() == [uid, uid, "1"], "No private user namespace")
+    ip = native("ip")
+    command(ip, "link", "set", "lo", "up")
+    links = json.loads(command(ip, "-j", "link", "show"))
+    require([link["ifname"] for link in links] == ["lo"], "Fixture network is not loopback-only")
+    require(not command(ip, "route") and not command(ip, "-6", "route", "show", "default"),
+            "Fixture must not have an uplink route")
+    return {"interfaces": ["lo"], "uplink": False, "namespace": os.readlink("/proc/self/ns/net")}
+
+
+def run_server(args, root, owned, ca, cert, key):
+    server = root / "ntfy"
+    with tarfile.open(args.server, "r:gz") as archive, server.open("xb") as output:
+        with archive.extractfile(SERVER_MEMBER) as member:
+            shutil.copyfileobj(member, output)
+    server.chmod(0o500)
+    config = root / "ntfy.yml"
+    config.write_text(f"""base-url: {ORIGIN}
+listen-http: "-"
+listen-https: "127.0.0.1:{HTTPS_PORT}"
+cert-file: {cert}
+key-file: {key}
+cache-file: {root / 'ntfy.db'}
+enable-web: false
+log-file: {root / 'ntfy-private.log'}
+log-level: ERROR
+""")
+    process = owned.start("ntfy", [server, "serve", "--config", config])
+    wait_for(lambda: listen(HTTPS_PORT) or process.poll() is not None, "ntfy HTTPS listener")
+    health = json.loads(command(native("curl"), "--noproxy", "*", "--cacert", ca,
+                                "-fsS", f"{ORIGIN}/v1/health"))
+    require(health.get("healthy") is True, "Private ntfy HTTPS health did not pass")
+    return {"version": "v2.38.3", "archive_sha256": digest(args.server), "https_health": health}
+
+
+def boot_device(args, root, owned, log):
+    avd_root = root / "avd"
+    avd = avd_root / f"{AVD}.avd"
+    avd.mkdir(parents=True)
+    (avd_root / f"{AVD}.ini").write_text(f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-35\n")
+    (avd / "config.ini").write_text(f"""AvdId={AVD}
+abi.type=x86_64
+hw.cpu.arch=x86_64
+hw.device.name=pixel_6
+hw.gpu.enabled=yes
+hw.keyboard=yes
+hw.lcd.height=2160
+hw.lcd.width=1080
+hw.lcd.density=420
+hw.mainKeys=no
+image.sysdir.1=system-images/android-35/default/x86_64/
+PlayStore.enabled=false
+""")
+    device_env = {**owned.env, "ANDROID_HOME": str(args.sdk), "ANDROID_SDK_ROOT": str(args.sdk),
+                  "ANDROID_USER_HOME": owned.env["HOME"], "ANDROID_AVD_HOME": str(avd_root),
+                  "ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0"}
+    adb = args.sdk / "platform-tools/adb"
+    previous, owned.env = owned.env, device_env
+    try:
+        adb_server = owned.start("adb", [adb, "-L", f"tcp:{ADB_PORT}", "--one-device", SERIAL,
+                                        "server", "nodaemon"])
+        def ready():
+            require(adb_server.poll() is None, "Owned ADB server exited before binding")
+            return listen(ADB_PORT)
+        wait_for(ready, "owned loopback ADB readiness")
+        emulator = owned.start("emulator", [args.sdk / "emulator/emulator", "-avd", AVD, "-port", "5556",
+                                             "-accel", "on", "-gpu", "swiftshader", "-no-window", "-noaudio",
+                                             "-no-boot-anim", "-no-snapshot", "-cores", "2", "-memory", "2048"])
+    finally:
+        owned.env = previous
+    ocr = Path(shutil.which(args.ocr) or args.ocr).resolve(strict=True)
+    lab = AndroidLab(adb, Path("/dev/null"), ocr, ADB_PORT, device_env, log, SIZE, {},
+                     serial=SERIAL, local=False, keyboard=None, terminal_only=True)
+    def device_ready():
+        require(emulator.poll() is None, "Owned emulator exited before Android was ready")
+        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
+            return lab.command("wait for Android boot", *lab.adb_server, "-s", SERIAL, "shell", "-T",
+                               "getprop", "sys.boot_completed", timeout=3).strip() == b"1"
+        return False
+    wait_for(device_ready, "boot of new owned emulator", 180)
+    lab.verify_emulator()
+    require(lab.receipt["sdk"] == "35", "Expected disposable Android API 35")
+    lab.shell("set portrait geometry", "wm", "size", "1080x2160")
+    lab.shell("set portrait density", "wm", "density", "420")
+    lab.shell("wake emulator", "input", "keyevent", "KEYCODE_WAKEUP")
+    lab.shell("unlock emulator", "wm", "dismiss-keyguard")
+    lab.shell("keep owned screen awake", "svc", "power", "stayon", "true")
+    for animation in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        lab.shell("stabilize Android fixture controls", "settings", "put", "global", animation, 0)
+    return lab
+
+
+def start_distributor_settings(lab, owned, ca, apk):
+    install(lab, apk, DISTRO)
+    lab.shell("allow the fixture distributor notification", "pm", "grant", DISTRO, "android.permission.POST_NOTIFICATIONS")
+    lab.shell("allow the fixture distributor background service", "dumpsys", "deviceidle", "whitelist", f"+{DISTRO}")
+    hash_name = owned.command([native("openssl"), "x509", "-subject_hash_old", "-noout", "-in", ca]).stdout.strip().decode()
+    require(re.fullmatch(r"[a-f0-9]{8}", hash_name), "Invalid fixture CA subject hash")
+    labs = (*lab.adb_server, "-s", lab.serial)
+    restart_adbd(lab, labs, "root", 0)
+    destination = f"/data/misc/user/0/cacerts-added/{hash_name}.0"
+    lab.shell("create fixture Android trust store", "mkdir", "-p", str(Path(destination).parent))
+    lab.command("push private fixture CA to owned emulator", *lab.adb, "push", ca, destination)
+    lab.shell("apply trust-store ownership and label", "sh", "-c", shlex.quote(
+        f"chown system:system {destination} && chmod 644 {destination} && restorecon {destination}"))
+    # Open the pinned upstream app's unexported Settings only on this owned AVD.
+    # The preference is submitted and verified through the normal visible UI.
+    launched = lab.shell("open owned upstream distributor settings", "am", "start", "-W", "-n",
+                         f"{DISTRO}/.ui.SettingsActivity")
+    require("Status: ok" in launched, "ntfy Settings did not launch")
+    restart_adbd(lab, labs, "unroot", 2000)
+    lab.command("reverse fixture HTTPS loopback", *lab.adb, "reverse", f"tcp:{HTTPS_PORT}", f"tcp:{HTTPS_PORT}")
+
+
+def restart_adbd(lab, labs, verb, uid):
+    restart = subprocess.run([*labs, verb], env=lab.env, capture_output=True, timeout=15)
+    if restart.returncode:
+        # adbd can close the transport before ADB receives the advisory status.
+        unclean = restart.stderr.decode(errors="replace").strip()
+        require("closed" in unclean or "offline" in unclean, f"Could not {verb} private adbd: {unclean}")
+    lab.command("wait for restarted owned adbd", *labs, "wait-for-device")
+    lab.verify_emulator()
+    require(lab.shell("verify private adbd uid", "id", "-u") == str(uid), f"Owned adbd did not reach UID {uid}")
+
+
+def native_xml(lab):
+    path = "/data/local/tmp/bkpr-push-window.xml"
+    lab.shell("inspect accessible native Android UI", "uiautomator", "dump", path, timeout=15)
+    return ElementTree.fromstring(lab.shell("read UI hierarchy", "cat", path))
+
+
+def native_tap(lab, label, predicate, timeout=18):
+    def node():
+        tree = native_xml(lab)
+        return next((element.attrib for element in tree.iter("node") if predicate(element.attrib)), None)
+    element = wait_for(node, label, timeout)
+    tap_native_element(lab, element, label)
+
+
+def tap_native_element(lab, element, label):
+    left, top, right, bottom = map(int, re.findall(r"\d+", element["bounds"]))
+    require(right > left and bottom > top, "Native Android control has empty bounds")
+    lab.shell(label, "input", "tap", (left + right) // 2, (top + bottom) // 2)
+
+
+def select_text(lab, label, *, resource=None, timeout=18):
+    native_tap(lab, f"tap native {label}", lambda row: row.get("text", "").casefold() == label.casefold()
+               and (resource is None or row.get("resource-id", "").endswith(resource)), timeout=timeout)
+
+
+def install(lab, apk, package):
+    packages = lab.shell("check uninstalled package", "pm", "list", "packages", "-u", "--user", 0, package)
+    require(f"package:{package}" not in packages.splitlines(), "Expected a pristine fixture package")
+    status = lab.command(f"install {package}", *lab.adb, "install", apk, timeout=90)
+    require(b"Success" in status.splitlines(), f"APK install did not confirm {package}")
+
+
+def configure_ntfy(lab):
+    control = screen_control(lab, "Default server")
+    lab.shell("open ntfy Default server", "input", "tap", *control["tap"])
+    edit = "io.heckel.ntfy:id/default_server_dialog_url"
+    native_tap(lab, "focus ntfy default server field", lambda row: row.get("resource-id") == edit)
+    lab.shell("select previous ntfy URL", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+    lab.shell("type private HTTPS URL", "input", "text", ORIGIN)
+    save = "io.heckel.ntfy:id/default_server_dialog_action_save"
+    native_tap(lab, "save private ntfy server", lambda row: row.get("resource-id") == save)
+    wait_for(lambda: any(node.attrib.get("text") == ORIGIN for node in native_xml(lab).iter("node")),
+             "ntfy Settings retained the private default server")
+    return lab.save("private-ntfy-server", lab.screenshot()[0])
+
+
+def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=None, beside=None, text_only=False):
+    def control():
+        if activity is None or lab.focused_activity() == activity:
+            png, screen, _ = lab.screenshot()
+            top = screen.height * 3 // 4 if edge == "bottom" else 0
+            bottom = screen.height // 4 if edge == "top" else screen.height
+            words = lab.words(screen.crop((0, top, screen.width, bottom)))
+            if edge == "top":
+                words = min(label_matches(words, label), key=lambda match: int(match[0]["top"]), default=[])
+            if text_only and label_matches(words, label):
+                return {"label": label}, png
+            if result := label_control(words, label, 0, top, beside=beside):
+                return result, png
+        return None
+
+    result, png = wait_for(control, f"Android did not render {label!r}", timeout)
+    if save:
+        lab.save(save, png)
+    return result
+
+
+def foreground_control(lab, label, **kwargs):
+    return screen_control(lab, label, activity=ACTIVITY, **kwargs)
+
+
+def background(lab):
+    lab.key("HOME")
+
+    def inactive():
+        current, resumed = lab.focused_activity(), lab.top_resumed_activity()
+        if current and resumed and PACKAGE not in current and PACKAGE not in resumed:
+            return {"focused": current, "top_resumed": resumed}
+        return None
+
+    state = wait_for(inactive, "Android Home did not background Bkpr")
+    wait_for(lambda: not ssh_connections(), "foreground SSH remained after backgrounding")
+    return state
+
+
+def active_alerts(lab):
+    report = lab.shell("read Android active notification records", "dumpsys", "notification", "--noredact")
+    _, _, listing = report.partition("  Notification List:")
+    active = listing.partition("\n  mMaxPackageEnqueueRate=")[0]
+    return [record for record in re.split(r"(?m)(?=^\s*NotificationRecord\()", active)
+            if re.match(r"\s*NotificationRecord\([^\n]*\bpkg=" + re.escape(PACKAGE) + r"\b", record)]
+
+
+def accept(args, lab, owned, root, ca, receipt):
+    apk = root / "bkpr.apk"
+    shutil.copyfile(args.apk, apk)
+    apk.chmod(0o400)
+    receipt["apk_sha256"] = digest(apk)
+    host = Host(args.pair, owned, root, ca, receipt)
+
+    def tap(label, **options):
+        lab.tap(foreground_control(lab, label, **options))
+
+    def settings():
+        title = foreground_control(lab, "Sessions", edge="top")
+        _, screen, _ = lab.screenshot()
+        # The icon-only action shares the title row; the trailing gutter and
+        # half button width are measured in Android logical pixels.
+        center = round(screen.width - 42 * lab.display_scale())
+        lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
+        foreground_control(lab, "Settings", edge="top")
+        foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
+
+    install(lab, apk, PACKAGE)
+    lab.launch()
+    tap("Manage sessions", save="bkpr-home", edge="bottom")
+    require(lab.device_key() is None, "Fresh Bkpr unexpectedly had a device key")
+    tap("Create device key")
+    public = wait_for(lab.device_key, "Public device key export")
+    config, pin = host.prepare_ssh(public)
+    sshd = host.start_ssh("sshd")
+    ssh_bridge = f"tcp:{SSH_PORT}"
+    lab.command("open owned SSH transport", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
+    lab.edit_host(config, pin, replace=False, label="bkpr-private-host")
+    tap("Off", save="bkpr-enable-remote")
+    foreground_control(lab, SESSION, save="bkpr-verified-sessions")
+    lab.key("BACK")
+    require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
+    require(not active_alerts(lab), "Bkpr posted before explicit pairing")
+    settings()
+    tap("Allow notifications")
+    select_text(lab, "Allow", resource=":id/permission_allow_button")
+    wait_for(lambda: lab.focused_activity() == ACTIVITY, "Android permission flow did not return to Bkpr")
+    _, screen, _ = lab.screenshot()
+    if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
+        settings()
+    tap("Pair notifications", save="bkpr-explicit-pair", beside="Refresh destinations")
+    private_cidrs = foreground_control(lab, "Allowed private CIDRs")
+    private_cidrs["tap"][1] += round(27 * lab.display_scale())
+    lab.tap(private_cidrs)
+    lab.shell("type narrow HTTPS exception", "input", "text", "127.0.0.1/32")
+    if lab.keyboard_visible():
+        lab.key("BACK")
+    tap("ntfy", save="bkpr-select-ntfy")
+
+    def destination(state):
+        return next((row for row in host.push("list")["destinations"] if row["state"] == state), None)
+
+    try:
+        active = wait_for(lambda: destination("active"), "Encrypted challenge did not prove the real distributor route", 65)
+    finally:
+        receipt["enrollment_diagnostics"] = host.push("diagnostics")
+        receipt["enrollment_destinations"] = host.push("list")["destinations"]
+    receipt["enrollment"] = active
+    challenges = [job for job in receipt["enrollment_diagnostics"]["jobs"] if job["kind"] == "challenge"]
+    require(len(challenges) == 1 and challenges[0]["state"] == "accepted"
+            and challenges[0]["destination_id"] == active["destination_id"],
+            "Proven enrollment lacked the expected owned HTTPS challenge acceptance")
+    foreground_control(lab, "Notifications paired", save="bkpr-paired", text_only=True)
+    require(not active_alerts(lab), "Encrypted challenge should not create OS notification content")
+    receipt["background"] = background(lab)
+    sshd.terminate()
+    sshd.wait(timeout=15)
+    lab.command("remove Android SSH route while backgrounded", *lab.adb, "reverse", "--remove", ssh_bridge)
+    require(not ssh_listening() and not ssh_connections(), "SSH is still available during push delivery")
+    receipt["background"].update(ssh_listener=False, android_ssh_route=False, established_ssh=0)
+    lab.save("background-launcher", lab.screenshot()[0])
+
+    require(not host.records(), "Fixture source had preexisting attention notifications")
+    host.emit("attention")
+    record, = wait_for(host.records, "Canonical OSC question did not produce durable attention")
+    require(record["source"]["pane_id"] == host.pane and record["attention_kind"] == "question",
+            "Unexpected authority or semantic status on durable attention")
+
+    def accepted_job():
+        matches = [row for row in host.push("diagnostics")["jobs"]
+                   if row["kind"] == "notification" and row["state"] == "accepted"]
+        return matches[0] if len(matches) == 1 else None
+
+    job = wait_for(accepted_job, "Owned HTTPS provider did not accept the notification")
+    require(job["destination_id"] == active["destination_id"] and job["generation"] == active["generation"],
+            "Notification job targeted a different enrollment")
+    alert, = wait_for(lambda: active_alerts(lab), "Background Bkpr did not post a native Android notification", 45)
+    heading, text = SESSION, "Question needs attention"
+    require(heading in alert and text in alert and PROMPT not in alert, "Android title/status privacy did not match")
+    require(not ssh_listening() and not ssh_connections() and PACKAGE not in (lab.top_resumed_activity() or ""),
+            "Android notification was not delivered with Bkpr backgrounded and SSH offline")
+    receipt["attention"] = {"record": record, "provider_job": job, "android_notification_posted": True}
+    lab.shell("open Android notification shade", "cmd", "statusbar", "expand-notifications")
+
+    def displayed():
+        nodes = list(native_xml(lab).iter("node"))
+        if any(node.get("text") == text for node in nodes):
+            return next((node.attrib for node in nodes if node.get("text") == heading), None)
+        return None
+
+    shade = wait_for(displayed, "Real Android notification shade did not render the title and fixed status")
+    receipt["visible_notification"] = {**lab.save("android-notification-shade", lab.screenshot()[0]),
+                                       "title": heading, "text": text}
+    host.start_ssh("sshd-for-explicit-tap")
+    lab.command("restore Android SSH route for explicit tap", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
+    tap_native_element(lab, shade, "tap actual Android notification")
+    foreground_control(lab, WORKSPACE, save="bkpr-notification-tap-destination", timeout=40)
+    receipt["tap"] = {"session_id": host.session["session_id"], "workspace": WORKSPACE}
+    require(not active_alerts(lab), "OS notification still active after the actual tap")
+
+    lab.key("BACK")
+    settings()
+    tap("Refresh destinations")
+    tap("Revoke", save="bkpr-revoke-exact-destination")
+    tap("Confirm revoke", save="bkpr-confirm-revoke")
+    revoked = wait_for(lambda: destination("revoked"), "Visible Android Revoke did not retire the enrollment")
+    require(revoked["destination_id"] == active["destination_id"], "Revoked a different destination")
+    receipt["revocation"] = revoked
+    baseline = host.push("diagnostics")
+    background(lab)
+    host.emit("working")
+    host.emit("attention")
+    later = wait_for(lambda: rows if len(rows := host.records()) == 2 else None,
+                     "A distinct post-revocation attention was not durably recorded")
+    second, = [row for row in later if row["id"] != record["id"]]
+    require(second["source"]["pane_id"] == host.pane and second["sequence"] > record["sequence"],
+            "Post-revocation event did not belong to the original source")
+    # The durable commit fixes outbox admission; also observe the OS for late replay.
+    time.sleep(8)
+    require(host.push("diagnostics") == baseline and not active_alerts(lab),
+            "Revoked destination admitted or displayed another push")
+    receipt["revocation_after_attention"] = {"record": second, "new_push_jobs": 0, "android_notification_posted": False}
+    host.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ("sdk", "pair", "apk", "distributor", "server", "out"):
+        parser.add_argument(f"--{arg}", type=lambda path: Path(path).absolute(), required=True)
+    parser.add_argument("--ocr", default="tesseract")
+    parser.add_argument("--preflight", action="store_true", help="Boot the owned emulator and configure the real private distributor only")
+    parser.add_argument("--fixture-root", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.fixture_root is None:
+        require(digest(args.distributor) == DISTRO_APK_SHA256 and digest(args.server) == SERVER_SHA256,
+                "Expected exact upstream ntfy Android v1.25.2 and ntfy server v2.38.3 releases")
+        require(os.access("/dev/kvm", os.R_OK | os.W_OK), "Owned emulator requires KVM access")
+        args.out.mkdir(mode=0o700, parents=True)
+        with tempfile.TemporaryDirectory(prefix="bp-", dir="/tmp") as root:
+            argv = [native("unshare"), "--map-current-user", "--keep-caps", "--mount", "--propagation", "private",
+                    "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "--", sys.executable, __file__,
+                    *sys.argv[1:], "--fixture-root", root]
+            subprocess.run(argv, timeout=900, check=True)
+        path = args.out / "acceptance.json"
+        receipt = json.loads(path.read_text())
+        receipt.update(passed=not args.preflight, private_root_removed=not Path(root).exists())
+        write_json(path, receipt)
+        return
+    receipt = {"passed": False, "preflight": args.preflight, "network": private_network(),
+               "upstream_distributor_sha256": digest(args.distributor)}
+    root = args.fixture_root
+    require(root.is_dir() and not any(root.iterdir()), "Expected empty owned fixture root")
+    owned = OwnedProcesses(private_env(root / "e"), args.out)
+    owned.env["PATH"] = os.defpath
+    lab = None
+    try:
+        ca, cert, key = certificate(root, owned)
+        receipt["provider"] = run_server(args, root, owned, ca, cert, key)
+        lab = boot_device(args, root, owned, args.out)
+        start_distributor_settings(lab, owned, ca, args.distributor)
+        receipt["emulator"] = lab.receipt
+        receipt["private_configuration"] = configure_ntfy(lab)
+        if not args.preflight:
+            accept(args, lab, owned, root, ca, receipt)
+    except BaseException:
+        if lab is not None:
+            with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+                lab.save("last-android", lab.screenshot()[0])
+        raise
+    finally:
+        try:
+            receipt["cleanup"] = owned.close()
+        finally:
+            write_json(args.out / "acceptance.json", receipt)
+
+
+if __name__ == "__main__":
+    main()

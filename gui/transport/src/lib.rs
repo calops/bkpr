@@ -41,8 +41,13 @@ mod chat;
 mod observer;
 mod pane_input;
 mod profile;
+mod push;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
+pub use bkpr_protocol::{
+    NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
+    PushEndpointPolicy, PushRevision, PushSubscription,
+};
 pub use catalog::{
     PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,
     list_existing_sessions,
@@ -57,6 +62,7 @@ pub use pane_input::{
     PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
     pane_input_channel,
 };
+pub use push::{HostPush, PushHostError, new_push_request_id, notification_catalog};
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 const MAX_ACK: usize = 64 * 1024;
@@ -345,6 +351,7 @@ fn prepare<'a>(
 enum ExecCommand {
     Helper,
     List,
+    Notifications,
 }
 
 impl ExecCommand {
@@ -352,9 +359,21 @@ impl ExecCommand {
         match self {
             Self::Helper => "existing-session helper",
             Self::List => "session catalog",
+            Self::Notifications => "notification helper",
         }
     }
 }
+
+#[derive(Debug)]
+struct ExecExit(u32);
+
+impl std::fmt::Display for ExecExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SSH exec exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ExecExit {}
 
 struct PreparedExec {
     command: String,
@@ -397,7 +416,7 @@ async fn open_exec(
         },
         ..Default::default()
     };
-    if matches!(kind, ExecCommand::List) {
+    if matches!(kind, ExecCommand::List | ExecCommand::Notifications) {
         // The byte budgets in the collector also apply to messages read before
         // completion. Keep Russh's separately queued payloads bounded.
         ssh_config.channel_buffer_size = 1;
@@ -745,6 +764,7 @@ fn exec_command(executable: &str, kind: ExecCommand) -> Result<String> {
     command.push_str(match kind {
         ExecCommand::Helper => "' __remote-helper --stdio",
         ExecCommand::List => "' list",
+        ExecCommand::Notifications => "' __remote-notifications --stdio",
     });
     Ok(command)
 }

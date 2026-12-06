@@ -1,6 +1,7 @@
 //! Foreground-only navigation of authenticated SSH endpoints.
 
 mod chat;
+mod push;
 mod reconnect;
 use super::{
     AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneInput, PaneRequest,
@@ -21,10 +22,13 @@ use std::{
     sync::Arc,
 };
 
+pub use push::{PushChallenge, PushDistributor, PushPlatform, PushTap};
+
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
     Manage,
+    Settings,
     FindingPanes,
     Workspaces,
     LoadingChannels,
@@ -107,6 +111,7 @@ fn matches_session(panes: &PaneCatalog, entry: &SessionEntry) -> bool {
 struct Catalog {
     row: ConnectedRemote,
     endpoint: Arc<EndpointRequest>,
+    notification_only: bool,
     sessions: Vec<SessionEntry>,
     visits: VecDeque<WorkspaceVisit>,
     panes: Option<Arc<PaneCatalog>>,
@@ -137,6 +142,7 @@ impl Catalog {
         Self {
             row,
             endpoint,
+            notification_only: false,
             sessions,
             visits: VecDeque::new(),
             panes: None,
@@ -397,6 +403,7 @@ pub struct PaneBrowser {
     runtime: RefCell<ForegroundRuntime>,
     remotes: RefCell<Remotes>,
     connections: RefCell<Connections>,
+    push: RefCell<push::Notifications>,
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
@@ -412,6 +419,7 @@ impl PaneBrowser {
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
             remotes: RefCell::new(Remotes::default()),
             connections: RefCell::new(Connections::default()),
+            push: RefCell::new(push::Notifications::default()),
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
@@ -501,6 +509,7 @@ impl PaneBrowser {
             }
         });
         Self::bind_connections(&owner);
+        Self::bind_push_controls(&owner);
         Self::bind_chat(&owner);
         Ok(owner)
     }
@@ -534,6 +543,7 @@ impl PaneBrowser {
     pub fn pause_focus(&self) {
         self.view.invoke_back_interrupted();
         self.pause_discovery();
+        self.pause_push();
         if self.pause_pane_focus() {
             return;
         }
@@ -552,6 +562,7 @@ impl PaneBrowser {
     /// chat after transient focus loss. Never resume a pane automatically.
     pub fn resume_focus(self: &Rc<Self>) {
         self.resume_discovery();
+        self.push_platform_changed();
         if self.resume_chat.replace(false)
             && self.view.get_can_connect()
             && self.page.get() == Page::History
@@ -565,8 +576,9 @@ impl PaneBrowser {
     pub fn suspend(&self) {
         self.view.invoke_back_interrupted();
         self.pause_discovery();
+        self.pause_push();
         self.view.set_profile_open(false);
-        if self.remotes.borrow().connected.is_empty() {
+        if self.remotes.borrow().connected.is_empty() && self.page.get() != Page::FindingPanes {
             return;
         }
         let notice = self.retirement_notice();
@@ -576,7 +588,11 @@ impl PaneBrowser {
         self.remotes.take();
         self.clear_session_projection();
         self.view.set_catalog_status("".into());
-        self.show(Page::Home);
+        // Android's permission dialog can pause the activity. It retires SSH
+        // visits just like backgrounding, but does not close app-local Settings.
+        if self.page.get() != Page::Settings {
+            self.show(Page::Home);
+        }
         if !notice.is_empty() {
             self.pane_message("Remote visit paused.".into(), notice);
         }
@@ -592,6 +608,7 @@ impl PaneBrowser {
     /// Cancel and join the shared watch worker after the event loop exits.
     pub fn shutdown(self) -> Result<()> {
         self.pause_discovery();
+        self.pause_push();
         self.runtime.into_inner().shutdown()
     }
 
@@ -670,6 +687,7 @@ impl PaneBrowser {
         self.view.set_route(match page {
             Page::Home => CatalogRoute::Sessions,
             Page::Manage => CatalogRoute::Manage,
+            Page::Settings => CatalogRoute::Settings,
             Page::FindingPanes => CatalogRoute::OpeningSession,
             Page::Workspaces | Page::LoadingChannels | Page::History => CatalogRoute::Workspaces,
             Page::Watching | Page::PausedPane => CatalogRoute::Pane,
@@ -685,6 +703,7 @@ impl PaneBrowser {
         if self.page.get() != Page::Home || !self.view.get_can_connect() {
             return;
         }
+        self.cancel_pending_tap();
         self.show(Page::Manage);
         let hosts: VecDeque<_> = self
             .remotes
@@ -795,6 +814,7 @@ impl PaneBrowser {
         if self.page.get() != Page::Home || !self.view.get_can_connect() {
             return;
         }
+        self.cancel_pending_tap();
         let mut borrowed = self.remotes.borrow_mut();
         let Some(c) = borrowed.get_mut(host) else {
             return;
@@ -1134,6 +1154,7 @@ impl PaneBrowser {
     fn back(&self, preserve_paint: bool) {
         match self.page.get() {
             Page::Home => (),
+            Page::Settings => self.show(Page::Home),
             Page::Manage => {
                 if self.refreshing.take().is_some() {
                     self.runtime.borrow_mut().pause();
@@ -1185,7 +1206,19 @@ impl PaneBrowser {
     }
 
     fn back_to_home(&self, preserve_paint: bool) {
-        self.remotes.borrow_mut().selected = None;
+        let removed = {
+            let mut remotes = self.remotes.borrow_mut();
+            let selected = remotes.selected.take();
+            selected.is_some_and(|host| {
+                remotes
+                    .get(&host)
+                    .is_some_and(|catalog| catalog.notification_only)
+                    && remotes.remove(&host)
+            })
+        };
+        if removed {
+            self.publish_remotes();
+        }
         if !preserve_paint {
             self.clear_session_projection();
             self.view.set_catalog_status("".into());

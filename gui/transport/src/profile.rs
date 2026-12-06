@@ -211,6 +211,17 @@ impl SavedProfile {
         self.id == other.id && self.revision == other.revision && self.profile == other.profile
     }
 
+    /// Opaque Android distributor slot scoped to this enrollment and SSH key, never a secret.
+    pub fn notification_instance(&self, credential: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"bkpr mobile push v1:");
+        hash.update(self.id.as_bytes());
+        hash.update(self.revision.to_be_bytes());
+        hash.update(credential.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
     /// Read preferences only for the current SSH user key's OpenSSH SHA-256 fingerprint.
     /// A missing or different fingerprint defaults to Off with no selected sessions.
     pub fn preferences(&self, credential: &str) -> Option<&RemotePreferences> {

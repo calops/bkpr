@@ -1,7 +1,11 @@
-use crate::{back, device_key::DeviceKeys};
+use crate::{back, device_key::DeviceKeys, push::PushPlatform};
 use anyhow::{Context, Result, ensure};
 use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
+use bkpr_foreground_runtime::{
+    PushChallenge, PushDistributor, PushPlatform as RuntimePush, PushSubscription, PushTap,
+};
 use bkpr_mobile_preview::ForegroundPane;
+use bkpr_protocol::PushRevision;
 use slint::ComponentHandle as _;
 use slint::android::{
     AndroidApp,
@@ -16,8 +20,107 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
+
+impl RuntimePush for PushPlatform {
+    fn distributors(&self) -> Result<Vec<PushDistributor>> {
+        Ok(PushPlatform::distributors(self)?
+            .into_iter()
+            .map(|d| PushDistributor {
+                id: d.id,
+                label: d.label,
+            })
+            .collect())
+    }
+
+    fn notifications_allowed(&self) -> Result<bool> {
+        PushPlatform::notifications_allowed(self)
+    }
+
+    fn request_permission(&self) -> Result<()> {
+        PushPlatform::request_permission(self)
+    }
+
+    fn register(&self, instance: &str, distributor: &str, vapid: &str) -> Result<()> {
+        PushPlatform::register(self, instance, distributor, vapid)
+    }
+
+    fn unregister(&self, instance: &str) -> Result<()> {
+        PushPlatform::unregister(self, instance)
+    }
+
+    fn registration_status(&self, instance: &str) -> Result<Option<String>> {
+        PushPlatform::registration_status(self, instance)
+    }
+
+    fn endpoint(&self, instance: &str) -> Result<Option<PushSubscription>> {
+        PushPlatform::endpoint(self, instance)
+    }
+
+    fn challenge(
+        &self,
+        instance: &str,
+        destination: &str,
+        generation: u64,
+    ) -> Result<Option<PushChallenge>> {
+        Ok(
+            PushPlatform::challenge(self, instance, destination, generation)?.map(|c| {
+                PushChallenge {
+                    nonce: c.nonce,
+                    expires_at_ms: c.expires_at_ms,
+                }
+            }),
+        )
+    }
+
+    fn confirmed_destination(&self, instance: &str) -> Result<Option<PushRevision>> {
+        PushPlatform::confirmed_destination(self, instance)
+    }
+
+    fn mark_confirmed(&self, instance: &str, destination: &str, generation: u64) -> Result<()> {
+        PushPlatform::mark_confirmed(self, instance, destination, generation)
+    }
+
+    fn take_tap(&self) -> Result<Option<PushTap>> {
+        Ok(PushPlatform::take_tap(self)?.map(|tap| PushTap {
+            instance: tap.instance,
+            store_id: tap.store_id,
+            session_id: tap.session_id,
+            notification_id: tap.notification_id,
+        }))
+    }
+}
+
+fn bind_push(app: &AndroidApp, view: &ForegroundPane, browser: &Rc<PaneBrowser>) {
+    let Ok(platform) = PushPlatform::new(app) else {
+        view.set_push_supported(true);
+        view.set_push_status("Android UnifiedPush connector unavailable.".into());
+        return;
+    };
+    let view = view.as_weak();
+    let pending = Arc::new(AtomicBool::new(false));
+    platform.on_change(move || {
+        if pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let queued = pending.clone();
+        if view
+            .upgrade_in_event_loop(move |view| {
+                queued.store(false, Ordering::Release);
+                view.invoke_push_platform_changed();
+            })
+            .is_err()
+        {
+            pending.store(false, Ordering::Release);
+        }
+    });
+    browser.configure_push(platform);
+}
 
 fn load_identity(keys: &DeviceKeys, fingerprint: &str) -> Result<UserIdentity> {
     let key = keys.load()?.context("Device key no longer enrolled")?;
@@ -225,6 +328,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     view.set_manual_connection(true);
     view.set_device_key_controls(true);
     view.set_can_connect(false);
+    bind_push(&app, &view, &browser);
     view.set_message("Foreground pane browser".into());
     let _back = back::Binding::new(app, &view).map_err(|error| error.to_string())?;
     let host = Rc::new(Host {

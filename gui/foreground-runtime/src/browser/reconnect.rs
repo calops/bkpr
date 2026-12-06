@@ -10,7 +10,7 @@ use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 const RETRY_SECONDS: [u64; 5] = [1, 2, 4, 8, 16];
 
-type LoadEndpoint = dyn Fn(SavedProfile, &str) -> Result<EndpointRequest> + Send + Sync;
+pub(super) type LoadEndpoint = dyn Fn(SavedProfile, &str) -> Result<EndpointRequest> + Send + Sync;
 type DiscoveryResult = Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>;
 
 struct Binding {
@@ -113,6 +113,7 @@ impl Connection {
 pub(super) struct Connections {
     binding: Option<Binding>,
     saved: Vec<SavedProfile>,
+    profiles_loaded: bool,
     credential: Option<String>,
     enabled: HashMap<SharedString, Connection>,
     disabling: HashMap<SharedString, u64>,
@@ -121,6 +122,28 @@ pub(super) struct Connections {
 }
 
 impl Connections {
+    pub(super) fn notification_targets(&self) -> Option<Vec<super::push::Target>> {
+        let credential = self.credential.as_ref()?;
+        let binding = self.binding.as_ref()?;
+        self.profiles_loaded.then(|| {
+            self.saved
+                .iter()
+                .map(|saved| {
+                    super::push::Target::new(
+                        saved.clone(),
+                        credential.clone(),
+                        binding.load.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn notification_visit_picks(&mut self, host: &str) -> Option<&[String]> {
+        self.enabled.get_mut(host)?.phase = Phase::Connected;
+        Some(self.picks(host))
+    }
+
     fn saved(&self, id: &str) -> Option<&SavedProfile> {
         self.saved.iter().find(|saved| saved.id() == id)
     }
@@ -185,7 +208,12 @@ impl PaneBrowser {
         for host in invalidated {
             self.invalidate_remote(&host);
         }
-        self.connections.borrow_mut().saved = profiles.to_vec();
+        {
+            let mut connections = self.connections.borrow_mut();
+            connections.saved = profiles.to_vec();
+            connections.profiles_loaded = true;
+        }
+        self.publish_push_profiles();
         self.reconcile_connections();
     }
 
@@ -193,6 +221,7 @@ impl PaneBrowser {
     /// its saved authority. Wait for a new committed snapshot before using it.
     pub fn invalidate_remote(&self, host: &str) {
         {
+            self.invalidate_push_host(host);
             let mut connections = self.connections.borrow_mut();
             connections.saved.retain(|saved| saved.id() != host);
             connections.enabled.remove(host);
@@ -206,15 +235,18 @@ impl PaneBrowser {
     /// Record the current independently loaded device credential, or None while
     /// no usable device credential is available. Never adopt another key's picks.
     pub fn set_identity(self: &Rc<Self>, credential: Option<String>) {
-        {
+        let retired = {
             let mut connections = self.connections.borrow_mut();
             if connections.credential == credential {
                 return;
             }
+            let retired = connections.notification_targets().unwrap_or_default();
             connections.credential = credential;
             connections.enabled.clear();
             connections.disabling.clear();
-        }
+            retired
+        };
+        self.invalidate_push_identity(retired);
         let hosts: Vec<_> = self
             .remotes
             .borrow()
@@ -226,6 +258,7 @@ impl PaneBrowser {
             self.retire_remote(&host);
         }
         self.reconcile_connections();
+        self.push_platform_changed();
     }
 
     fn reconcile_connections(self: &Rc<Self>) {
@@ -270,6 +303,9 @@ impl PaneBrowser {
         {
             let connections = self.connections.borrow();
             for catalog in &mut self.remotes.borrow_mut().connected {
+                if catalog.notification_only {
+                    continue;
+                }
                 catalog.apply_picks(connections.picks(&catalog.row.id));
             }
         }

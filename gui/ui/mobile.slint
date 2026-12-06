@@ -20,6 +20,8 @@ import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, Conn
 export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
+import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
+export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 
 component TerminalHeader inherits Rectangle {
     in property <string> session-name;
@@ -45,7 +47,7 @@ component TerminalHeader inherits Rectangle {
     @children
 }
 
-enum BackPage { none, workspaces, manage, profile, profile-confirmation, new-workspace, picker, pane, chat, channels }
+enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, new-workspace, picker, pane, chat, channels }
 enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
@@ -255,17 +257,19 @@ export component AppWindow inherits PhoneWindow {
 
     back-page: root.listing ? BackPage.none
         : root.configuring ? BackPage.profile : root.attaching ? BackPage.manage
+        : root.showing-settings ? BackPage.settings
         : root.naming-workspace ? BackPage.new-workspace : root.picking-agent ? BackPage.picker
         : root.showing-pane ? BackPage.pane
         : root.chatting ? (chat.channels-open ? BackPage.channels : BackPage.chat)
         : BackPage.workspaces;
     back-parent: root.configuring ? BackPage.manage
-        : root.attaching || root.view == -1 ? BackPage.none
+        : root.attaching || root.showing-settings || root.view == -1 ? BackPage.none
         : root.chatting && chat.channels-open ? BackPage.chat : BackPage.workspaces;
     page-openness: root.motion-page == BackPage.channels ? chat.normal-menu-openness
         : root.motion-page == BackPage.picker ? picker.normal-openness
         : root.motion-page == BackPage.profile ? fixture-profile.normal-openness
         : root.motion-page == BackPage.manage ? fixture-manage.normal-openness
+        : root.motion-page == BackPage.settings ? fixture-settings.normal-openness
         : root.motion-page == BackPage.new-workspace ? fixture-new-workspace.normal-openness
         : root.motion-page == BackPage.pane ? fixture-pane.normal-openness
         : root.motion-page == BackPage.chat ? fixture-chat.normal-openness : fixture-workspaces.normal-openness;
@@ -297,6 +301,8 @@ export component AppWindow inherits PhoneWindow {
     private property <int> attach-route: root.sessions-route - 2;
     private property <int> host-route: root.sessions-route - 3;
     private property <int> new-workspace-route: root.sessions-route - 4;
+    private property <int> settings-route: root.sessions-route - 5;
+    private property <bool> showing-settings: root.view == root.settings-route;
     private property <bool> naming-workspace: root.view == root.new-workspace-route;
     private property <bool> configuring: root.view == root.host-route;
     private property <bool> attaching: root.view == root.attach-route;
@@ -406,7 +412,7 @@ export component AppWindow inherits PhoneWindow {
 
     public function show-view(workspace: int, pane: int) {
         if (workspace < 0 || workspace >= root.workspaces.length) { return; }
-        if (pane < root.new-workspace-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
+        if (pane < root.settings-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
         if (root.listing || pane == root.sessions-route || pane == root.workspace-entry) {
             root.entry-workspace = pane == root.workspace-entry ? workspace : -1;
             root.selected-pane = -1;
@@ -440,7 +446,7 @@ export component AppWindow inherits PhoneWindow {
             chat.focus-back();
         } else {
             let parent-route = root.configuring ? root.attach-route
-                : root.view == -1 || root.attaching ? root.sessions-route : -1;
+                : root.view == -1 || root.attaching || root.showing-settings ? root.sessions-route : -1;
             root.navigate(root.selected-workspace, parent-route);
         }
         return true;
@@ -475,7 +481,11 @@ export component AppWindow inherits PhoneWindow {
                 HorizontalLayout {
                     height: root.compact ? 43px : 53px;
                     Text { text: "Sessions"; color: Theme.ink; font-size: root.compact ? 27px : 32px; font-weight: 650; letter-spacing: -1px; vertical-alignment: center; horizontal-stretch: 1; }
-                    Image { width: parent.height; source: Theme.dark ? @image-url("../../assets/logo/bkpr-logo-dark.svg") : @image-url("../../assets/logo/bkpr-logo-light.svg"); image-fit: contain; }
+                    GlassIconButton {
+                        label: "Settings"; icon: @image-url("icons/settings.svg"); icon-only: true;
+                        enabled: root.listing;
+                        activated => { root.navigate(root.selected-workspace, root.settings-route); }
+                    }
                 }
                 if root.attached.length == 0: Text {
                     text: "No attached sessions. Open Manage sessions to choose one.";
@@ -493,16 +503,23 @@ export component AppWindow inherits PhoneWindow {
         }
 
         attach-button := GlassIconButton {
-            label: "Manage sessions"; icon: @image-url("icons/settings.svg");
+            label: "Manage sessions"; icon: @image-url("icons/server.svg");
             x: session-list.x + session-list.width - self.width - root.gutter;
             y: parent.height - self.height - 16px;
             visible: session-list.visible; enabled: root.listing;
             activated => { root.navigate(root.selected-workspace, root.attach-route); }
         }
 
+        fixture-settings := SettingsCard {
+            width: parent.width; height: parent.height;
+            open: root.showing-settings; enabled: root.navigation-ready;
+            back-openness: root.back-openness(BackPage.settings);
+            back => { root.request-back(); }
+        }
+
         fixture-workspaces := RouteCard {
             width: parent.width; height: parent.height;
-            open: !root.listing && !root.attaching && !root.configuring;
+            open: !root.listing && !root.attaching && !root.configuring && !root.showing-settings;
             back-openness: root.back-openness(BackPage.workspaces);
             overview := SceneScroll {
                 x: (parent.width - self.width) / 2;
@@ -809,6 +826,20 @@ export component ForegroundPane inherits PhoneWindow {
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
     in property <string> catalog-status;
+    in property <string> notification-notice;
+    in property <bool> push-supported;
+    in property <bool> push-busy;
+    in property <bool> push-hosts-ready;
+    in property <bool> push-permission-needed;
+    in property <string> push-status;
+    in property <[PushDistributor]> push-distributors;
+    in property <[PushHost]> push-hosts;
+    callback open-settings();
+    callback push-platform-changed();
+    callback push-permission();
+    callback push-pair(string, string, string);
+    callback push-list(string);
+    callback push-revoke(string, string, string);
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
@@ -909,6 +940,7 @@ export component ForegroundPane inherits PhoneWindow {
         : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
         : root.watching ? BackPage.pane
         : root.route == CatalogRoute.manage ? BackPage.manage
+        : root.route == CatalogRoute.settings ? BackPage.settings
         : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
     back-parent: root.back-page == BackPage.profile-confirmation ? BackPage.profile
         : root.back-page == BackPage.profile ? BackPage.manage
@@ -919,7 +951,8 @@ export component ForegroundPane inherits PhoneWindow {
         : root.motion-page == BackPage.channels ? connected-chat.normal-menu-openness
         : root.motion-page == BackPage.chat ? live-chat.normal-openness
         : root.motion-page == BackPage.pane ? live-pane.normal-openness
-        : root.motion-page == BackPage.manage ? catalog.manage-openness : catalog.workspace-openness;
+        : root.motion-page == BackPage.manage ? catalog.manage-openness
+        : root.motion-page == BackPage.settings ? live-settings.normal-openness : catalog.workspace-openness;
     back-allowed: root.can-connect && (!root.profile-open || !root.profile-busy);
     commit-back => {
         if (root.profile-open) {
@@ -969,6 +1002,7 @@ export component ForegroundPane inherits PhoneWindow {
         closing-opening-session: root.leaving(BackPage.workspaces) && root.outgoing-opening;
         saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
         host-connections: root.host-connections; catalog-status: root.catalog-status;
+        notification-notice: root.notification-notice;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
         workspace-scroll <=> root.workspace-scroll;
         active: root.active;
@@ -978,6 +1012,7 @@ export component ForegroundPane inherits PhoneWindow {
         key-busy: root.key-busy; key-error: root.key-error;
         key-fingerprint: root.key-fingerprint; device-public-key: root.device-public-key;
         manage-sessions => { root.manage-sessions(); }
+        open-settings => { root.open-settings(); }
         toggle-session(host, id, attached) => { root.toggle-session(host, id, attached); }
         open-session(host, id, workspace) => { root.open-session(host, id, workspace); }
         open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
@@ -992,6 +1027,20 @@ export component ForegroundPane inherits PhoneWindow {
         remote-notice(hosts) => { return root.remote-notice(hosts); }
         has-shown-sessions(hosts) => { return root.has-shown-sessions(hosts); }
         manage-key(forget) => { root.manage-key(forget); }
+        back => { root.request-back(); }
+    }
+    live-settings := SettingsCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.manual-connection && root.route == CatalogRoute.settings;
+        enabled: root.can-connect && root.navigation-ready;
+        back-openness: root.back-openness(BackPage.settings);
+        push-supported: root.push-supported; push-busy: root.push-busy;
+        hosts-ready: root.push-hosts-ready; permission-needed: root.push-permission-needed;
+        push-status: root.push-status; distributors: root.push-distributors; hosts: root.push-hosts;
+        push-permission => { root.push-permission(); }
+        push-pair(host, distributor, cidrs) => { root.push-pair(host, distributor, cidrs); }
+        push-list(host) => { root.push-list(host); }
+        push-revoke(host, destination, generation) => { root.push-revoke(host, destination, generation); }
         back => { root.request-back(); }
     }
     live-pane := RouteCard {
