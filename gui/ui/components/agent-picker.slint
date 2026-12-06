@@ -32,7 +32,7 @@ component AgentChoice inherits ActionSurface {
 
 export component AgentPicker inherits Rectangle {
     in property <bool> open;
-    in property <float> back-progress;
+    in property <float> back-openness: -1;
     in property <duration> navigation-duration: Theme.navigation;
     in property <string> workspace-name;
     in property <[Harness]> agents;
@@ -46,14 +46,14 @@ export component AgentPicker inherits Rectangle {
         }
     }
 
-    private property <float> openness: root.open ? 1 : 0;
-    private property <float> progress: root.openness * (1 - root.back-progress);
+    out property <float> normal-openness: root.open ? 1 : 0;
+    private property <float> progress: root.back-openness >= 0 ? root.back-openness : root.normal-openness;
     private property <length> margin: root.width < 345px || root.height < 270px ? 8px : 14px;
     private property <length> sheet-inset: 10px;
     private property <length> header-height: 52px;
     private property <length> header-gap: 4px;
     private property <length> choice-height: 44px;
-    animate openness { duration: root.navigation-duration; easing: Theme.curve; }
+    animate normal-openness { duration: root.navigation-duration; easing: Theme.curve; }
 
     visible: root.open || root.progress > 0;
     clip: true;

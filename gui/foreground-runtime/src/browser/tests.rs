@@ -1,9 +1,9 @@
 use super::*;
 use crate::{HostProfile, UserIdentity, browser::Refresh};
 use bkpr_foreground_transport::HostProfiles;
-use bkpr_mobile_preview::{CatalogRoute, ForegroundPane};
+use bkpr_mobile_preview::{CatalogRoute, ForegroundPane, Recording};
 use slint::{
-    Model, PlatformError,
+    ComponentHandle, Model, PlatformError,
     platform::{
         Platform, WindowAdapter, set_platform,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
@@ -143,6 +143,37 @@ fn shown(owner: &PaneBrowser, id: &str) -> Vec<i32> {
         .shown
         .iter()
         .collect()
+}
+
+#[test]
+fn predictive_back_only_pops_the_route_that_started_it() {
+    let owner = browser();
+    let view = &owner.view;
+    view.set_manual_connection(true);
+    owner.show(Page::Watching);
+    view.global::<Recording>().set_columns(80);
+
+    view.invoke_back_started(1);
+    view.invoke_back_progressed(0.7);
+    view.invoke_back_cancelled();
+    assert_eq!(view.get_route(), CatalogRoute::Pane);
+    assert_eq!(view.global::<Recording>().get_columns(), 80);
+
+    view.invoke_back_interrupted();
+    view.invoke_back_started(0);
+    owner.show(Page::Workspaces);
+    view.invoke_back_invoked();
+    assert_eq!(view.get_route(), CatalogRoute::Workspaces);
+
+    view.invoke_back_interrupted();
+    owner.show(Page::Watching);
+    view.invoke_back_invoked();
+    assert_eq!(view.get_route(), CatalogRoute::Workspaces);
+    assert_eq!(view.global::<Recording>().get_columns(), 80);
+    view.invoke_back_invoked();
+    assert_eq!(view.get_route(), CatalogRoute::Workspaces);
+    view.invoke_back_interrupted();
+    assert_eq!(view.global::<Recording>().get_columns(), 0);
 }
 
 #[test]

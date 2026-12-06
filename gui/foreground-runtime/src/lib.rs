@@ -315,9 +315,13 @@ impl ForegroundRuntime {
     /// This does not wait for the worker. No further poll or retry is requested; the worker
     /// may still be performing the transport's bounded detach.
     pub fn pause(&mut self) {
-        if self.revoke()
-            && let Some(view) = self.view.upgrade()
-        {
+        if self.revoke() {
+            self.clear_projection();
+        }
+    }
+
+    fn clear_projection(&self) {
+        if let Some(view) = self.view.upgrade() {
             clear(view);
         }
     }

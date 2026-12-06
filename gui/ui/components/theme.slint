@@ -37,4 +37,34 @@ export global Theme {
     out property <duration> feedback: 240ms;
     out property <duration> navigation: 300ms;
     out property <easing> curve: cubic-bezier(0.22, 0.80, 0.18, 1);
+
+    // Sample and invert the same Bezier as `curve` so a gesture can resume
+    // part-way through it. Slint requires literal control points above.
+    pure function bezier(t: float, p: float, q: float) -> float {
+        let u = 1 - t;
+        return t * (3 * u * (u * p + t * q) + t * t);
+    }
+
+    pure function refine(t: float, value: float, p: float, q: float) -> float {
+        let u = 1 - t;
+        let slope = 3 * (p * u * u + 2 * (q - p) * u * t + (1 - q) * t * t);
+        return clamp(t + (value - Theme.bezier(t, p, q)) / max(0.001, slope), 0, 1);
+    }
+
+    pure function parameter(value: float, p: float, q: float, guess: float) -> float {
+        let a = Theme.refine(guess, value, p, q);
+        let b = Theme.refine(a, value, p, q);
+        let c = Theme.refine(b, value, p, q);
+        return Theme.refine(c, value, p, q);
+    }
+
+    public pure function navigation-phase(travel: float) -> float {
+        if (travel <= 0 || travel >= 1) { return clamp(travel, 0, 1); }
+        return Theme.bezier(Theme.parameter(travel, 0.80, 1, 1 - Math.sqrt(1 - travel)), 0.22, 0.18);
+    }
+
+    public pure function navigation-travel(phase: float) -> float {
+        if (phase <= 0 || phase >= 1) { return clamp(phase, 0, 1); }
+        return Theme.bezier(Theme.parameter(phase, 0.22, 0.18, phase), 0.80, 1);
+    }
 }

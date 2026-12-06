@@ -143,7 +143,7 @@ pub(super) fn activity_event(event: &PollEvent<'_>) {
 fn cancel() {
     let view = ROUTE.with_borrow(|current| current.as_ref().and_then(|route| route.view.upgrade()));
     if let Some(view) = view {
-        view.invoke_back_cancelled();
+        view.invoke_back_interrupted();
     }
 }
 

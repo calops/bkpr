@@ -526,24 +526,29 @@ class Smoke:
         before = self.wait_screen("back-05-before-drag", PANE, "cargo run", frame=2)
         before_shot, before_text, _ = before
 
-        def marker_x(text):
-            return center(text.find(PANE))[0]
+        def marker(text):
+            return center(text.find(PANE))
 
-        start = marker_x(before_text)
-        shift = round(before_shot.width * 0.035)
+        def receded(previous):
+            x, y = marker(previous)
+            return lambda _, text: (
+                marker(text)[0] > x + before_shot.width * 0.005
+                and marker(text)[1] > y + before_shot.height * 0.005
+            )
+
+        start = marker(before_text)
         with self.edge_drag(before_shot) as move:
             move(0.32)
-            _, near, _ = self.wait_screen("back-06-held-near", PANE,
-                                         where=lambda _, text: marker_x(text) > start + shift)
+            _, near, _ = self.wait_screen("back-06-held-near", PANE, where=receded(before_text))
             move(0.66)
-            _, far, _ = self.wait_screen("back-07-held-far", PANE, "Native",
-                                        where=lambda _, text: marker_x(text) > marker_x(near) + shift)
+            _, far, _ = self.wait_screen("back-07-held-far", PANE, where=receded(near))
         cancelled = self.wait_screen("back-08-cancelled", PANE, "cargo run",
                                      absent=("Open chat",), frame=2,
-                                     where=lambda _, text: abs(marker_x(text) - start) <= 1)
+                                     where=lambda _, text: all(
+                                         abs(a - b) <= 1 for a, b in zip(marker(text), start, strict=True)))
         require(not self.kitty_delta("back-cancelled", before, cancelled)[1],
                 "Cancel changed the recorded pane content")
-        self.report["predictive_back"]["pane_marker_x"] = [start, marker_x(near), marker_x(far)]
+        self.report["predictive_back"]["pane_marker_xy"] = [start, marker(near), marker(far)]
 
         with self.edge_drag(cancelled[0], commit=True) as move:
             move(0.66)

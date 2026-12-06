@@ -1,0 +1,27 @@
+import { Theme } from "theme.slint";
+
+// A destination stays laid out at full size; only its painted surface recedes.
+// Its parent underneath never participates in the transform.
+export component RouteCard inherits Rectangle {
+    in property <bool> open;
+    in property <float> back-openness: -1;
+    in property <color> surface: Theme.backdrop;
+    out property <float> openness: root.back-openness >= 0 ? root.back-openness : root.normal-openness;
+    out property <float> normal-openness: root.open ? 1 : 0;
+    animate normal-openness { duration: root.open ? Theme.navigation : 0ms; easing: Theme.curve; }
+
+    visible: root.open || root.openness > 0;
+    background: black.with-alpha(root.openness * 0.16);
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        x: min(24px, parent.width * 0.035) * (1 - root.openness);
+        transform-scale: 0.9 + 0.1 * root.openness;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        border-radius: 22px * (1 - root.openness);
+        clip: true;
+        opacity: min(1, root.openness / 0.42);
+        background: root.surface;
+        @children
+    }
+}

@@ -442,12 +442,20 @@ impl PaneBrowser {
     }
 
     pub(super) fn clear_reader(&self) {
+        self.leave_reader();
+        self.clear_reader_projection();
+    }
+
+    pub(super) fn leave_reader(&self) {
         self.cancel_post();
         self.resume_chat.set(false);
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat = Chat::default();
         }
         self.view.set_reading_chat(false);
+    }
+
+    pub(super) fn clear_reader_projection(&self) {
         self.view.set_chat_channels(Default::default());
         self.view.set_chat_channels_action_label("".into());
         self.view.set_chat_history(Default::default());

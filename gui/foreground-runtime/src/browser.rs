@@ -8,8 +8,8 @@ use super::{
 };
 use anyhow::Result;
 use bkpr_mobile_preview::{
-    CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, PaneFixture,
-    RemoteHost, SessionFixture, WorkspaceFixture,
+    CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, OutgoingPage,
+    PaneFixture, RemoteHost, SessionFixture, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
 use reconnect::Connections;
@@ -484,7 +484,20 @@ impl PaneBrowser {
         let weak = Rc::downgrade(&owner);
         view.on_navigate_back(move || {
             if let Some(owner) = weak.upgrade() {
-                owner.back();
+                owner.back(true);
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_outgoing_finished(move |page| {
+            if let Some(owner) = weak.upgrade() {
+                match page {
+                    OutgoingPage::Pane => owner.runtime.borrow().clear_projection(),
+                    OutgoingPage::Chat => owner.clear_reader_projection(),
+                    OutgoingPage::Workspaces => {
+                        owner.clear_session_projection();
+                        owner.view.set_catalog_status("".into());
+                    }
+                }
             }
         });
         Self::bind_connections(&owner);
@@ -519,6 +532,7 @@ impl PaneBrowser {
     /// Cancel I/O when the current surface temporarily loses focus. Only a
     /// previously selected chat is eligible for automatic foreground resync.
     pub fn pause_focus(&self) {
+        self.view.invoke_back_interrupted();
         self.pause_discovery();
         if self.pause_pane_focus() {
             return;
@@ -529,7 +543,7 @@ impl PaneBrowser {
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
             Page::LoadingChannels => self.pause_channel_catalog(),
-            Page::FindingPanes => self.back(),
+            Page::FindingPanes => self.back(false),
             _ => (),
         }
     }
@@ -549,6 +563,7 @@ impl PaneBrowser {
     /// End every visit on actual background or surface loss, keeping durable
     /// enabled intent and exact session picks for a subsequent foreground visit.
     pub fn suspend(&self) {
+        self.view.invoke_back_interrupted();
         self.pause_discovery();
         self.view.set_profile_open(false);
         if self.remotes.borrow().connected.is_empty() {
@@ -593,6 +608,7 @@ impl PaneBrowser {
     }
 
     fn retire_remote(&self, host: &str) -> bool {
+        self.view.invoke_back_interrupted();
         let selected = self.is_selected_remote(host);
         let notice = if selected {
             self.retirement_notice()
@@ -1115,7 +1131,7 @@ impl PaneBrowser {
         }
     }
 
-    fn back(&self) {
+    fn back(&self, preserve_paint: bool) {
         match self.page.get() {
             Page::Home => (),
             Page::Manage => {
@@ -1128,14 +1144,14 @@ impl PaneBrowser {
             }
             Page::FindingPanes => {
                 self.runtime.borrow_mut().pause();
-                self.back_to_home();
+                self.back_to_home(preserve_paint);
             }
             Page::Workspaces => {
                 self.save_workspace_scroll();
                 if self.refreshing.take().is_some() {
                     self.runtime.borrow_mut().pause();
                 }
-                self.back_to_home();
+                self.back_to_home(preserve_paint);
             }
             Page::Watching | Page::PausedPane => {
                 let notice: SharedString = if self.page.get() == Page::Watching {
@@ -1143,7 +1159,13 @@ impl PaneBrowser {
                 } else {
                     self.view.get_terminal_input_status()
                 };
-                self.runtime.borrow_mut().pause();
+                // Fence writes and stop projection now. Only the already-painted
+                // scene stays until the outgoing card is hidden.
+                if preserve_paint {
+                    self.runtime.borrow_mut().revoke();
+                } else {
+                    self.runtime.borrow_mut().pause();
+                }
                 self.finish_pane("".into(), &notice);
             }
             Page::LoadingChannels | Page::History => {
@@ -1151,17 +1173,23 @@ impl PaneBrowser {
                 if self.page.get() == Page::History {
                     self.retain_reader();
                 }
-                self.clear_reader();
+                if preserve_paint {
+                    self.leave_reader();
+                } else {
+                    self.clear_reader();
+                }
                 self.view.set_message("".into());
                 self.show(Page::Workspaces);
             }
         }
     }
 
-    fn back_to_home(&self) {
+    fn back_to_home(&self, preserve_paint: bool) {
         self.remotes.borrow_mut().selected = None;
-        self.clear_session_projection();
-        self.view.set_catalog_status("".into());
+        if !preserve_paint {
+            self.clear_session_projection();
+            self.view.set_catalog_status("".into());
+        }
         self.view.set_message("".into());
         self.show(Page::Home);
     }
