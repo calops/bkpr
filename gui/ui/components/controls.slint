@@ -194,7 +194,7 @@ export component ButtonFace inherits Rectangle {
     background: root.primary ? root.ink.with-alpha(Theme.dark ? 0.14 : 0.08) : Theme.pill-tint;
     contents := HorizontalLayout {
         alignment: center; spacing: 6px;
-        Image { width: 15px; source: root.icon; colorize: root.ink; image-fit: contain; accessible-role: none; }
+        if root.icon.width > 0: Image { width: 15px; source: root.icon; colorize: root.ink; image-fit: contain; accessible-role: none; }
         Text {
             text: root.caption; color: root.ink; font-size: 14px; font-weight: 600;
             vertical-alignment: center; accessible-role: none;

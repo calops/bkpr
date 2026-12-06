@@ -246,15 +246,17 @@ export component ForegroundCatalog inherits Rectangle {
                         }
                         PillButton {
                             label: self.caption; caption: "Copy public key";
+                            icon: @image-url("../icons/copy.svg");
                             enabled: manage.enabled && !root.key-busy;
                             activated => { key-line.select-all(); key-line.copy(); }
                             focused => { manage.reveal(self.absolute-position.y, self.height); }
                         }
                     }
                     if root.device-key-controls && !root.key-ready: HorizontalLayout {
-                        alignment: start;
+                        alignment: center;
                         PillButton {
                             caption: root.key-busy ? "Opening key…" : root.key-error ? "Reload key" : "Create device key";
+                            icon: root.key-error ? @image-url("../icons/retry.svg") : @image-url("../icons/key.svg");
                             label: self.caption;
                             enabled: manage.enabled && !root.key-busy && !root.active;
                             activated => { root.manage-key(false); }
@@ -262,9 +264,10 @@ export component ForegroundCatalog inherits Rectangle {
                         }
                     }
                     if root.device-key-controls && root.key-ready: HorizontalLayout {
-                        alignment: start;
+                        alignment: center;
                         PillButton {
                             caption: root.confirm-forget ? "Confirm forget" : "Forget key"; label: self.caption;
+                            icon: @image-url("../icons/trash.svg");
                             enabled: manage.enabled && !root.active;
                             activated => {
                                 if (root.confirm-forget) { root.manage-key(true); }

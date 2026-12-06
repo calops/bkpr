@@ -87,9 +87,10 @@ export component HostCard inherits Panel {
         }
         HorizontalLayout {
             padding-left: 8px; padding-right: 8px; spacing: 6px;
-            alignment: start;
+            alignment: center;
             if root.failed: PillButton {
                 caption: "Retry"; label: "Retry " + root.identity;
+                icon: @image-url("../icons/retry.svg");
                 primary: true;
                 enabled: root.enabled && root.editable;
                 activated => {
@@ -100,12 +101,14 @@ export component HostCard inherits Panel {
             }
             PillButton {
                 caption: "Edit"; label: "Edit remote " + root.identity;
+                icon: @image-url("../icons/edit.svg");
                 enabled: root.enabled && root.editable;
                 activated => { root.edit(); }
                 focused => { root.reveal(self.absolute-position.y, self.height); }
             }
             delete-button := PillButton {
                 caption: "Delete"; label: "Delete remote " + root.identity;
+                icon: @image-url("../icons/trash.svg");
                 enabled: root.enabled && root.editable && !root.confirming;
                 activated => { root.confirming-id = root.host-id; }
                 focused => { root.reveal(self.absolute-position.y, self.height); }
@@ -120,9 +123,10 @@ export component HostCard inherits Panel {
                 accessible-live-region: polite;
             }
             HorizontalLayout {
-                alignment: end; spacing: 6px;
+                alignment: center; spacing: 6px;
                 PillButton {
                     caption: "Cancel"; label: "Cancel deleting remote " + root.identity;
+                    icon: @image-url("../icons/cancel.svg");
                     enabled: root.enabled && root.editable;
                     init => { self.focus-action(); }
                     activated => {
@@ -133,6 +137,7 @@ export component HostCard inherits Panel {
                 }
                 PillButton {
                     caption: "Delete remote"; label: "Confirm deleting remote " + root.identity;
+                    icon: @image-url("../icons/trash.svg");
                     enabled: root.enabled && root.editable;
                     activated => {
                         root.confirming-id = "";
