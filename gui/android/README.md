@@ -44,13 +44,13 @@ The emulator window is interactive. The AVD and its app data are disposable; clo
 
 The local and streamed emulators expose a physical keyboard by default. Launch with `BKPR_ANDROID_HARDWARE_KEYBOARD=no` to exercise the touch-only terminal footer instead. This changes the virtual device configuration, not the app or the saved Android IME preference.
 
-For the interactive SSH lab, build its disposable non-root host image with Docker and resolve the native pair tested in CI:
+For the interactive SSH lab, build its disposable non-root host image with Docker and use this checkout's native pair so the host includes the notification-management helper:
 
 ```sh
 docker build --build-arg FIXTURE_UID="$(id -u)" --build-arg FIXTURE_GID="$(id -g)" \
   -t bkpr-ssh-fixture:manual - < gui/android/smoke/Dockerfile
 pair=$(nix build --accept-flake-config --no-link --print-out-paths \
-  github:calops/bkpr/7bf14f973d2cffc03479407bb9b745e5273c999e#bkpr.binaries)
+  .#bkpr.binaries)
 ```
 
 Append this callback after the two APK arguments in the launcher command:

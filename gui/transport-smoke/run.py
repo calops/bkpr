@@ -459,7 +459,10 @@ def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, hando
     audit = root / "helper-entered"
     shell = root / "forced-shell"
     executable = "'" + str(bkpr).replace("'", "'\\''") + "'"
-    commands = {f"exec {executable} {' '.join(argv)}": route for route, argv in FIXED_SSH_ARGV.items()
+    routes = FIXED_SSH_ARGV
+    if handoff is None:
+        routes = {**routes, b"notifications": ("__remote-notifications", "--stdio")}
+    commands = {f"exec {executable} {' '.join(argv)}": route for route, argv in routes.items()
                 if route == b"helper" or catalog}
     if file_key and catalog:
         # The released user console uses the same fixed helper without an `exec` prefix.
@@ -477,7 +480,7 @@ if route is None:
 """
     if handoff is None:
         shell_body += f"""
-argv = {str(bkpr)!r}, *{FIXED_SSH_ARGV!r}[route]
+argv = {str(bkpr)!r}, *{routes!r}[route]
 os.chdir({owned.env['HOME']!r})
 os.execve(argv[0], argv, {owned.env!r})
 """
