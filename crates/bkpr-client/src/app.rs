@@ -8826,6 +8826,7 @@ pub(super) mod tests {
 
     pub(super) fn fixture() -> (App, updates::Capture) {
         let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 0,
             workspaces: Vec::new(),
             panes: Vec::new(),
@@ -11762,6 +11763,7 @@ pub(super) mod tests {
             }],
         };
         let older = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 3,
             workspaces: vec![old.clone()],
             panes: app.registry.panes.clone(),
@@ -11771,6 +11773,7 @@ pub(super) mod tests {
         new_pane.workspace_id = Some("new".into());
         new_pane.window_id = Some("new-window".into());
         let newer = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 7,
             workspaces: vec![old, new],
             panes: vec![app.registry.panes[0].clone(), new_pane],

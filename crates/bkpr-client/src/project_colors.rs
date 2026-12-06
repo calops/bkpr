@@ -339,6 +339,7 @@ mod tests {
 
     fn registry(projects: impl IntoIterator<Item = ProjectSnapshot>) -> Arc<RegistrySnapshot> {
         Arc::new(RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: Vec::new(),
             panes: projects

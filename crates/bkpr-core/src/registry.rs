@@ -9,6 +9,7 @@ mod context;
 mod control;
 mod directories;
 pub(crate) mod files;
+mod graphical;
 mod legacy_channels;
 pub(crate) mod notification_capture;
 mod project;
@@ -100,7 +101,7 @@ struct DurableRecord<'a> {
 #[derive(Serialize)]
 struct DurableRegistry<'a> {
     revision: u64,
-    workspaces: &'a [Workspace],
+    workspaces: std::borrow::Cow<'a, [Workspace]>,
     panes: DurablePanes<'a>,
 }
 struct DurablePanes<'a>(&'a [PaneInfo]);
@@ -144,6 +145,7 @@ impl Serialize for DurablePanes<'_> {
 struct State {
     record: Record,
     live: BTreeMap<String, Pane>,
+    graphical_sources: BTreeMap<String, Arc<graphical::ExternalSource>>,
     spawning: usize,
     spawn_workspaces: BTreeSet<String>,
     spawn_workspace_names: BTreeMap<String, String>,
@@ -266,6 +268,7 @@ enum SpawnTarget {
         window_id: Option<String>,
         expected_revision: Option<u64>,
         layout: Option<SpawnLayoutNode>,
+        supports_graphical: bool,
     },
     Reopen {
         workspace_id: String,
@@ -321,6 +324,7 @@ impl SpawnTarget {
                 window_id,
                 expected_revision,
                 layout,
+                supports_graphical,
             } => {
                 check_spawn_window(
                     r,
@@ -328,6 +332,14 @@ impl SpawnTarget {
                     window_id.as_deref(),
                     *expected_revision,
                 )?;
+                if let Some(workspace_id) = workspace_id {
+                    graphical::guard_graphical_window(
+                        r,
+                        *supports_graphical,
+                        workspace_id,
+                        window_id.as_deref(),
+                    )?;
+                }
                 ensure!(
                     layout.is_some() == workspace_id.is_some(),
                     "bound spawn requires a complete layout; unowned spawn requires no layout"
@@ -592,6 +604,7 @@ impl Registry {
                 revision: 0,
                 workspaces: Vec::new(),
                 panes: Vec::new(),
+                graphical_panes: Vec::new(),
             },
         });
         validate_record(&record)?;
@@ -640,6 +653,7 @@ impl Registry {
                 state: Mutex::new(State {
                     record,
                     live: BTreeMap::new(),
+                    graphical_sources: BTreeMap::new(),
                     spawning: 0,
                     spawn_workspaces: BTreeSet::new(),
                     spawn_workspace_names: BTreeMap::new(),
@@ -925,7 +939,14 @@ impl Registry {
     /// Close conflicts may carry [`RegistryBusy`]. A failed lifecycle operation
     /// may already have changed executions; an error does not imply rollback.
     pub fn request(&self, request: Request) -> Result<Payload> {
-        self.request_for_client(request, None)
+        self.request_for_client(request, None, true)
+    }
+    pub(crate) fn request_native(
+        &self,
+        request: Request,
+        supports_graphical: bool,
+    ) -> Result<Payload> {
+        self.request_for_client(request, None, supports_graphical)
     }
     pub(crate) fn request_channels(
         &self,
@@ -1093,14 +1114,20 @@ impl Registry {
         &self,
         request: Request,
         client: Option<Arc<sessions::ClientLease>>,
+        supports_graphical: bool,
     ) -> Result<Payload> {
-        self.request_for_origin(request, client, None)
+        let mut result = self.request_for_origin(request, client, None, supports_graphical)?;
+        if !supports_graphical && let Payload::Control(value) = &mut result {
+            graphical::project_legacy_result(value);
+        }
+        Ok(result)
     }
     fn request_for_origin(
         &self,
         request: Request,
         client: Option<Arc<sessions::ClientLease>>,
         control: Option<&control::ControlOrigin<'_>>,
+        supports_graphical: bool,
     ) -> Result<Payload> {
         ensure!(
             request.version == PROTOCOL_VERSION,
@@ -1132,6 +1159,7 @@ impl Registry {
             Operation::SessionInfo => Ok(json!({
                 "session": self.inner.session,
                 "spawn_defaults": self.inner.spawn_defaults.get(),
+                "supports_graphical_panes": true,
             })),
             Operation::DaemonInfo | Operation::SessionOpen { .. } | Operation::DaemonShutdown { .. } => {
                 bail!("host operations require the host control endpoint")
@@ -1145,14 +1173,14 @@ impl Registry {
             }
             Operation::Inspect => Ok(json!({"registry":self.snapshot()?})),
             Operation::ControlInspect { query } => {
-                self.control_inspect(&query, control)
+                self.control_inspect(&query, control, supports_graphical)
             }
             Operation::ControlPaneRead { pane_id, query } => {
                 let pane = {
                     let state = self.inner.state.lock().unwrap();
                     healthy(&state)?;
                     state.live.get(&pane_id).cloned()
-                        .context("pane is stopped; terminal contents were not recovered")?
+                        .with_context(|| terminal_unavailable(&state, &pane_id))?
                 };
                 return self.control_pane_read(&pane, &query, control, client);
             }
@@ -1251,7 +1279,7 @@ impl Registry {
             Operation::WorkspaceClose {
                 workspace_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, None, expected_revision, control),
+            } => self.close_documents(&workspace_id, None, expected_revision, control, supports_graphical),
             Operation::WindowCreate {
                 workspace_id,
                 expected_revision,
@@ -1292,7 +1320,7 @@ impl Registry {
                 workspace_id,
                 window_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control),
+            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control, supports_graphical),
             Operation::LayoutUpdate {
                 workspace_id,
                 window_id,
@@ -1300,10 +1328,7 @@ impl Registry {
                 layout,
             } => {
                 let registry = self.mutate_inner(Some(&workspace_id), control, |r| {
-                    if let Some(node) = &layout {
-                        let panes = r.panes.iter().map(|pane| (pane.id.as_str(), pane)).collect();
-                        validate_owned_layout(node, &panes, &workspace_id, &window_id)?;
-                    }
+                    graphical::guard_graphical_window(r, supports_graphical, &workspace_id, Some(&window_id))?;
                     let w = r
                         .workspaces
                         .iter_mut()
@@ -1317,6 +1342,11 @@ impl Registry {
                 })?;
                 Ok(json!({"registry":registry}))
             }
+            Operation::GraphicalAttach { spec } => {
+                ensure!(control.is_none(), "graphical registration requires user authority");
+                graphical::require_graphical_support(supports_graphical)?;
+                self.attach_external_graphical(spec, client.as_deref())
+            }
             Operation::PaneSpawn {
                 workspace_id,
                 window_id,
@@ -1329,6 +1359,7 @@ impl Registry {
                     window_id,
                     expected_revision,
                     layout,
+                    supports_graphical,
                 },
                 panes,
                 None,
@@ -1400,6 +1431,11 @@ impl Registry {
                 Ok(json!({"registry":registry}))
             }
             Operation::PaneTerminate { pane_id } => {
+                if control.is_none()
+                    && let Some(result) = self.close_graphical(&pane_id, supports_graphical)?
+                {
+                    return Ok(Payload::Control(result));
+                }
                 self.observe_control(control)?;
                 {
                     let _transaction = self.inner.transaction.lock().unwrap();
@@ -1432,7 +1468,7 @@ impl Registry {
                         .live
                         .get(&pane_id)
                         .cloned()
-                        .context("pane is stopped; terminal contents were not recovered")?
+                        .with_context(|| terminal_unavailable(&state, &pane_id))?
                 };
                 if matches!(&request, PaneRequest::Attach { .. })
                     && pane
@@ -1587,18 +1623,11 @@ impl Registry {
             });
         }
         let id = infos[0].id.clone();
-        let layout = match &target {
-            SpawnTarget::Place {
-                layout: Some(layout),
-                ..
-            } => Some(resolve_spawn_layout(layout, &created_panes)?),
-            _ => None,
-        };
         if let Some((launch, peer)) = origin {
             crate::harness::validate_callback(peer, launch)?;
         }
         self.observe_control(control)?;
-        let (workspace, candidate) = {
+        let (workspace, candidate, layout) = {
             let _transaction = self.inner.transaction.lock().unwrap();
             self.authorize_control(control)?;
             if let Some((launch, _)) = origin {
@@ -1629,13 +1658,17 @@ impl Registry {
                 return Ok(json!({"registry":response_snapshot(&state, control)}));
             }
             target.check(&state)?;
-            if let SpawnTarget::Place {
-                layout: Some(layout),
-                ..
-            } = &target
-            {
-                validate_spawn_existing(layout, &state.record.registry.panes)?;
-            }
+            let layout = match &target {
+                SpawnTarget::Place {
+                    layout: Some(layout),
+                    ..
+                } => Some(resolve_spawn_layout(
+                    layout,
+                    &created_panes,
+                    &state.record.registry,
+                )?),
+                _ => None,
+            };
             if let Some(resume) = &resume {
                 recovery::check_resume(&state, &self.inner.captures.lock().unwrap(), resume)?;
             }
@@ -1703,7 +1736,7 @@ impl Registry {
                 state.resuming.insert(id.clone(), resume.clone());
             }
             state.spawning += count;
-            (workspace, candidate)
+            (workspace, candidate, layout)
         };
         let mut reservation = SpawnReservation {
             inner: self.inner.clone(),
@@ -2188,6 +2221,7 @@ impl Registry {
         window_id: Option<&str>,
         revision: u64,
         control: Option<&control::ControlOrigin<'_>>,
+        supports_graphical: bool,
     ) -> Result<Value> {
         self.observe_control(control)?;
         let (panes, closing_documents, reserves_workspace) = {
@@ -2200,6 +2234,12 @@ impl Registry {
                 SessionClosing("session is closing")
             );
             workspace_available(&state, workspace_id)?;
+            graphical::guard_graphical_window(
+                &state.record.registry,
+                supports_graphical,
+                workspace_id,
+                window_id,
+            )?;
             let w = state
                 .record
                 .registry
@@ -2278,6 +2318,18 @@ impl Registry {
                         && window_id.is_none_or(|id| pane.window_id.as_deref() == Some(id))
                 })
                 .map(|pane| pane.id.clone())
+                .chain(
+                    state
+                        .record
+                        .registry
+                        .graphical_panes
+                        .iter()
+                        .filter(|pane| {
+                            pane.workspace_id == workspace_id
+                                && window_id.is_none_or(|id| pane.window_id == id)
+                        })
+                        .map(|pane| pane.id.clone()),
+                )
                 .collect::<BTreeSet<_>>();
             ensure!(
                 !state.resuming.iter().any(|(id, attempt)| removed.contains(&attempt.source) && !removed.contains(id)),
@@ -2339,6 +2391,9 @@ impl Registry {
                     pane.window_id = None;
                 }
             }
+            next.registry
+                .graphical_panes
+                .retain(|pane| !closing_documents.contains(&pane.id));
             if let Some(window_id) = window_id {
                 let w = next
                     .registry
@@ -2370,7 +2425,10 @@ impl Registry {
             commit_projected(
                 &self.inner,
                 next,
-                |_| {
+                |state| {
+                    state
+                        .graphical_sources
+                        .retain(|id, _| !closing_documents.contains(id));
                     if workspace_removed {
                         self.inner.channels.retire_workspace();
                     }
@@ -2459,6 +2517,7 @@ impl Registry {
             let _transaction = self.inner.transaction.lock().unwrap();
             let mut state = self.inner.state.lock().unwrap();
             state.closing = true;
+            state.graphical_sources.clear();
             let mut captures = self.inner.captures.lock().unwrap();
             for launch in captures.launches.values() {
                 launch.control.revoke();
@@ -2552,9 +2611,18 @@ fn workspace_creation_available(state: &State) -> Result<()> {
 fn next_revision(revision: u64) -> Result<u64> {
     revision.checked_add(1).context("revision exhausted")
 }
+fn terminal_unavailable(state: &State, pane_id: &str) -> &'static str {
+    if state.graphical_sources.contains_key(pane_id) {
+        "graphical pane does not have a terminal, scrollback or terminal view"
+    } else {
+        "pane is stopped; terminal contents were not recovered"
+    }
+}
 fn layout_references(layout: &LayoutNode, pane_id: &str) -> bool {
     match layout {
-        LayoutNode::Leaf { pane_id: leaf } => leaf == pane_id,
+        LayoutNode::Leaf { pane_id: leaf } | LayoutNode::Graphical { pane_id: leaf } => {
+            leaf == pane_id
+        }
         LayoutNode::Split { first, second, .. } => {
             layout_references(first, pane_id) || layout_references(second, pane_id)
         }
@@ -2562,8 +2630,8 @@ fn layout_references(layout: &LayoutNode, pane_id: &str) -> bool {
 }
 fn remove_layout_pane(layout: LayoutNode, pane_id: &str) -> Option<LayoutNode> {
     match layout {
-        LayoutNode::Leaf { pane_id: leaf } => {
-            (leaf != pane_id).then_some(LayoutNode::Leaf { pane_id: leaf })
+        LayoutNode::Leaf { pane_id: ref leaf } | LayoutNode::Graphical { pane_id: ref leaf } => {
+            (leaf != pane_id).then_some(layout)
         }
         LayoutNode::Split {
             axis,
@@ -2734,6 +2802,7 @@ fn replace_layout_pane(layout: &mut LayoutNode, old: &str, new: &str) {
                 *pane_id = new.to_owned();
             }
         }
+        LayoutNode::Graphical { .. } => {}
         LayoutNode::Split { first, second, .. } => {
             replace_layout_pane(first, old, new);
             replace_layout_pane(second, old, new);
@@ -2836,9 +2905,11 @@ fn valid_name(name: &str) -> Result<()> {
 }
 fn existing_spawn_layout(node: &LayoutNode) -> SpawnLayoutNode {
     match node {
-        LayoutNode::Leaf { pane_id } => SpawnLayoutNode::Existing {
-            pane_id: pane_id.clone(),
-        },
+        LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
+            SpawnLayoutNode::Existing {
+                pane_id: pane_id.clone(),
+            }
+        }
         LayoutNode::Split {
             axis,
             ratio,
@@ -2895,18 +2966,36 @@ fn validate_spawn_spec(spec: &PaneSpawnSpec) -> Result<String> {
 fn resolve_spawn_layout(
     node: &SpawnLayoutNode,
     refs: &BTreeMap<String, String>,
+    registry: &RegistrySnapshot,
 ) -> Result<LayoutNode> {
     fn walk(
         node: &SpawnLayoutNode,
         refs: &BTreeMap<String, String>,
+        registry: &RegistrySnapshot,
         seen: &mut BTreeSet<String>,
         depth: usize,
     ) -> Result<LayoutNode> {
         ensure!(depth <= MAX_LAYOUT_DEPTH, "layout depth limit");
         Ok(match node {
-            SpawnLayoutNode::Existing { pane_id } => LayoutNode::Leaf {
-                pane_id: pane_id.clone(),
-            },
+            SpawnLayoutNode::Existing { pane_id } => {
+                if registry
+                    .graphical_panes
+                    .iter()
+                    .any(|pane| &pane.id == pane_id)
+                {
+                    LayoutNode::Graphical {
+                        pane_id: pane_id.clone(),
+                    }
+                } else {
+                    ensure!(
+                        registry.panes.iter().any(|pane| &pane.id == pane_id),
+                        "layout refers to unknown existing pane"
+                    );
+                    LayoutNode::Leaf {
+                        pane_id: pane_id.clone(),
+                    }
+                }
+            }
             SpawnLayoutNode::New { reference } => {
                 let pane_id = refs.get(reference).context("unknown pane reference")?;
                 ensure!(
@@ -2930,61 +3019,57 @@ fn resolve_spawn_layout(
                 LayoutNode::Split {
                     axis: *axis,
                     ratio: *ratio,
-                    first: Box::new(walk(first, refs, seen, depth + 1)?),
-                    second: Box::new(walk(second, refs, seen, depth + 1)?),
+                    first: Box::new(walk(first, refs, registry, seen, depth + 1)?),
+                    second: Box::new(walk(second, refs, registry, seen, depth + 1)?),
                 }
             }
         })
     }
     let mut seen = BTreeSet::new();
-    let layout = walk(node, refs, &mut seen, 0)?;
+    let layout = walk(node, refs, registry, &mut seen, 0)?;
     ensure!(
         seen.len() == refs.len(),
         "layout must include every new pane exactly once"
     );
     Ok(layout)
 }
-fn validate_spawn_existing(node: &SpawnLayoutNode, panes: &[PaneInfo]) -> Result<()> {
-    match node {
-        SpawnLayoutNode::Existing { pane_id } => ensure!(
-            panes.iter().any(|pane| &pane.id == pane_id),
-            "layout refers to unknown existing pane"
-        ),
-        SpawnLayoutNode::New { .. } => {}
-        SpawnLayoutNode::Split { first, second, .. } => {
-            validate_spawn_existing(first, panes)?;
-            validate_spawn_existing(second, panes)?;
-        }
-    }
-    Ok(())
-}
 fn validate_owned_layout(
     node: &LayoutNode,
     panes: &BTreeMap<&str, &PaneInfo>,
+    graphical: &BTreeMap<&str, &GraphicalPaneInfo>,
     workspace_id: &str,
     window_id: &str,
 ) -> Result<()> {
     fn walk<'a>(
         node: &'a LayoutNode,
         panes: &BTreeMap<&str, &PaneInfo>,
+        graphical: &BTreeMap<&str, &GraphicalPaneInfo>,
         workspace_id: &str,
         window_id: &str,
         seen: &mut BTreeSet<&'a str>,
         depth: usize,
     ) -> Result<()> {
         ensure!(depth <= MAX_LAYOUT_DEPTH, "layout depth limit");
+        if let Some(pane_id) = node.pane_id() {
+            ensure!(seen.insert(pane_id), "duplicate pane in workspace layout");
+        }
         match node {
             LayoutNode::Leaf { pane_id } => {
                 let pane = panes
                     .get(pane_id.as_str())
                     .context("layout refers to unknown pane")?;
                 ensure!(
-                    seen.insert(pane_id.as_str()),
-                    "duplicate pane in workspace layout"
-                );
-                ensure!(
                     pane.workspace_id.as_deref() == Some(workspace_id)
                         && pane.window_id.as_deref() == Some(window_id),
+                    "layout pane belongs to another workspace/window"
+                );
+            }
+            LayoutNode::Graphical { pane_id } => {
+                let pane = graphical
+                    .get(pane_id.as_str())
+                    .context("layout refers to unknown graphical pane")?;
+                ensure!(
+                    pane.workspace_id == workspace_id && pane.window_id == window_id,
                     "layout pane belongs to another workspace/window"
                 );
             }
@@ -2998,8 +3083,24 @@ fn validate_owned_layout(
                     (1..1000).contains(ratio),
                     "split ratio must be 1..999 thousandths"
                 );
-                walk(first, panes, workspace_id, window_id, seen, depth + 1)?;
-                walk(second, panes, workspace_id, window_id, seen, depth + 1)?;
+                walk(
+                    first,
+                    panes,
+                    graphical,
+                    workspace_id,
+                    window_id,
+                    seen,
+                    depth + 1,
+                )?;
+                walk(
+                    second,
+                    panes,
+                    graphical,
+                    workspace_id,
+                    window_id,
+                    seen,
+                    depth + 1,
+                )?;
             }
         }
         Ok(())
@@ -3007,6 +3108,7 @@ fn validate_owned_layout(
     walk(
         node,
         panes,
+        graphical,
         workspace_id,
         window_id,
         &mut BTreeSet::new(),
@@ -3023,11 +3125,18 @@ fn workspace_exists(state: &State, workspace_id: &str) -> bool {
 }
 
 fn close_membership(r: &mut RegistrySnapshot, pane_id: &str) -> Result<bool> {
-    let Some(pane) = r.panes.iter_mut().find(|p| p.id == pane_id) else {
-        return Ok(false);
-    };
-    let (Some(workspace_id), Some(window_id)) = (pane.workspace_id.take(), pane.window_id.take())
-    else {
+    let (workspace_id, window_id) = if let Some(pane) = r.panes.iter_mut().find(|p| p.id == pane_id)
+    {
+        let (Some(workspace_id), Some(window_id)) =
+            (pane.workspace_id.take(), pane.window_id.take())
+        else {
+            return Ok(false);
+        };
+        (workspace_id, window_id)
+    } else if let Some(index) = r.graphical_panes.iter().position(|pane| pane.id == pane_id) {
+        let pane = r.graphical_panes.remove(index);
+        (pane.workspace_id, pane.window_id)
+    } else {
         return Ok(false);
     };
     let w = r
@@ -3048,7 +3157,11 @@ fn close_membership(r: &mut RegistrySnapshot, pane_id: &str) -> Result<bool> {
     if !r.panes.iter().any(|p| {
         p.workspace_id.as_deref() == Some(&workspace_id)
             && p.window_id.as_deref() == Some(&window_id)
-    }) {
+    }) && !r
+        .graphical_panes
+        .iter()
+        .any(|p| p.workspace_id == workspace_id && p.window_id == window_id)
+    {
         w.windows.retain(|w| w.id != window_id);
     }
     w.revision = next_revision(w.revision)?;
@@ -3057,6 +3170,10 @@ fn close_membership(r: &mut RegistrySnapshot, pane_id: &str) -> Result<bool> {
             .panes
             .iter()
             .any(|p| p.workspace_id.as_deref() == Some(&workspace_id))
+        && !r
+            .graphical_panes
+            .iter()
+            .any(|p| p.workspace_id == workspace_id)
     {
         r.workspaces.retain(|w| w.id != workspace_id);
         return Ok(true);
@@ -3080,6 +3197,16 @@ fn validate_record(record: &Record) -> Result<()> {
             pane.cwd.is_absolute() && pane.home.is_absolute(),
             "invalid persisted pane paths"
         );
+    }
+    let mut graphical = BTreeMap::new();
+    for pane in &r.graphical_panes {
+        ensure!(
+            Uuid::parse_str(&pane.id).is_ok()
+                && !panes.contains_key(pane.id.as_str())
+                && graphical.insert(pane.id.as_str(), pane).is_none(),
+            "invalid or duplicate graphical pane id"
+        );
+        valid_name(&pane.title)?;
     }
     ensure!(
         record
@@ -3149,7 +3276,7 @@ fn validate_record(record: &Record) -> Result<()> {
             );
             valid_name(&window.name)?;
             if let Some(node) = &window.layout {
-                validate_owned_layout(node, &panes, &w.id, &window.id)?;
+                validate_owned_layout(node, &panes, &graphical, &w.id, &window.id)?;
             }
         }
         workspaces.insert(w.id.as_str(), window_ids);
@@ -3165,6 +3292,15 @@ fn validate_record(record: &Record) -> Result<()> {
             (None, None) => {}
             _ => bail!("pane requires paired workspace/window membership"),
         }
+    }
+    for pane in &r.graphical_panes {
+        let windows = workspaces
+            .get(pane.workspace_id.as_str())
+            .context("unknown graphical workspace")?;
+        ensure!(
+            windows.contains(pane.window_id.as_str()),
+            "unknown graphical window"
+        );
     }
     Ok(())
 }
@@ -3257,6 +3393,7 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
                             referenced.insert(pane_id.clone());
                             true
                         }
+                        LayoutNode::Graphical { .. } => false,
                         LayoutNode::Split { first, second, .. } => {
                             owned(first, panes, id, referenced)
                                 && owned(second, panes, id, referenced)
@@ -3305,6 +3442,10 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
         value["automatic"] = json!({});
     }
     let record: Record = serde_json::from_value(value).context("decode registry metadata")?;
+    ensure!(
+        record.registry.graphical_panes.is_empty(),
+        "recovery records cannot contain graphical registrations"
+    );
     validate_record(&record)?;
     if upgraded {
         persist(root, &record)?;
@@ -3322,7 +3463,7 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
         channel_participants: &record.channel_participants,
         registry: DurableRegistry {
             revision: record.registry.revision,
-            workspaces: &record.registry.workspaces,
+            workspaces: graphical::durable_workspaces(&record.registry),
             panes: DurablePanes(&record.registry.panes),
         },
     }

@@ -756,6 +756,7 @@ mod tests {
             panes.push(pane("first-sibling", "one"));
         }
         let registry = Arc::new(RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "workspace".into(),

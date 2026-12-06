@@ -1425,6 +1425,7 @@ mod tests {
             harness_status_changed_at_ms: None,
         };
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "w".into(),

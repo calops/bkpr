@@ -97,7 +97,7 @@ pub fn encode_request(family: u32, operation: &Operation) -> Result<Vec<u8>> {
             g::Operation::create_operation_daemon_shutdown(&mut builder, offset)
         }
     };
-    let root = g::Request::create(&mut builder, family, operation);
+    let root = g::Request::create(&mut builder, family, operation, false);
     frame(family, 1, builder.finish(root, None))
 }
 

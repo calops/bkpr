@@ -242,6 +242,11 @@ pub enum Operation {
         /// Complete replacement tree, or `None` to clear the layout only.
         layout: Option<LayoutNode>,
     },
+    /// Register a privately owned external Unix RFB socket as a graphical pane.
+    GraphicalAttach {
+        /// Target window, explicit placement and owner-host source locator.
+        spec: GraphicalAttachSpec,
+    },
     /// Route a terminal operation to one pane.
     Pane {
         /// Exact pane identity.
@@ -283,6 +288,7 @@ impl std::fmt::Debug for Operation {
                     request: crate::NotificationRequest::Push { .. },
                 } => Some("Operation::Notifications(Push([REDACTED]))"),
                 Operation::Channels { .. } => Some("Operation::Channels([REDACTED])"),
+                Operation::GraphicalAttach { .. } => Some("Operation::GraphicalAttach([REDACTED])"),
                 Operation::Client { request, .. } => private_operation(request),
                 _ => None,
             }
@@ -295,7 +301,7 @@ impl std::fmt::Debug for Operation {
             match value {
                 serde_json::Value::Object(fields) => {
                     for (key, value) in fields {
-                        if key == "token" || key == "agent_socket" {
+                        if matches!(key.as_str(), "token" | "agent_socket" | "socket") {
                             *value = serde_json::Value::String("[REDACTED]".into());
                         } else {
                             redact(value);
@@ -378,6 +384,9 @@ pub struct RegistrySnapshot {
     pub workspaces: Vec<Workspace>,
     /// Pane records, including ownership and live metadata.
     pub panes: Vec<PaneInfo>,
+    /// Currently registered graphical panes; terminal records remain in `panes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graphical_panes: Vec<GraphicalPaneInfo>,
 }
 /// Session-owned collection of windows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,9 +416,14 @@ pub struct Window {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayoutNode {
-    /// Display one pane.
+    /// Display a terminal pane.
     Leaf {
         /// Pane owned by the containing window.
+        pane_id: String,
+    },
+    /// Display a graphical pane without a terminal execution or size lease.
+    Graphical {
+        /// Graphical pane owned by the containing window.
         pane_id: String,
     },
     /// Divide the region between two children.
@@ -424,6 +438,89 @@ pub enum LayoutNode {
         /// Child receiving the remaining share.
         second: Box<LayoutNode>,
     },
+}
+impl LayoutNode {
+    /// Return the identity of either kind of leaf, or `None` for a split.
+    pub fn pane_id(&self) -> Option<&str> {
+        match self {
+            Self::Leaf { pane_id } | Self::Graphical { pane_id } => Some(pane_id),
+            Self::Split { .. } => None,
+        }
+    }
+}
+
+/// Exact runtime, owner and window revision for registering a graphical pane.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphicalPlacement {
+    /// Runtime instance selected on the owning session endpoint.
+    pub session_instance_id: String,
+    /// Owning workspace.
+    pub workspace_id: String,
+    /// Owning window.
+    pub window_id: String,
+    /// Revision required for changing that window's layout.
+    pub expected_revision: u64,
+    /// Omit for an empty layout; otherwise select an existing leaf to split.
+    pub split: Option<GraphicalSplit>,
+}
+
+/// Split one visible leaf to make space for the graphical pane.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphicalSplit {
+    /// Existing terminal or graphical leaf in the target window.
+    pub pane_id: String,
+    /// Arrangement, with the new pane second.
+    pub axis: Axis,
+    /// Existing leaf's share, in thousandths (1–999).
+    pub ratio: u16,
+}
+
+/// User-authorized registration of a private external Unix RFB socket on the owner host.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphicalAttachSpec {
+    /// Exact runtime and layout placement.
+    pub placement: GraphicalPlacement,
+    /// Explicit display label, not a process or window title observation.
+    pub title: String,
+    /// Absolute owner-host locator, not a capability; never published or persisted.
+    #[serde(with = "crate::path_wire")]
+    pub socket: PathBuf,
+}
+impl std::fmt::Debug for GraphicalAttachSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphicalAttachSpec")
+            .field("placement", &self.placement)
+            .field("title", &self.title)
+            .field("socket", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Public identity of one live source registration, not a grant to open it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphicalSourceIdentity {
+    /// Fresh opaque source identity.
+    pub id: String,
+    /// Registration generation within the owning session runtime.
+    pub generation: u64,
+}
+
+/// Runtime-only registry metadata for a graphical pane.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphicalPaneInfo {
+    /// Opaque pane identity in the same namespace as terminal panes.
+    pub id: String,
+    /// Owning workspace.
+    pub workspace_id: String,
+    /// Owning window.
+    pub window_id: String,
+    /// Explicit display label.
+    pub title: String,
+    /// Exact live registration, scoped to this pane and runtime.
+    pub source: GraphicalSourceIdentity,
 }
 /// Direction in which a split arranges its two children.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]

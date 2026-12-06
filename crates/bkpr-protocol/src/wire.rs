@@ -87,11 +87,21 @@ impl<'a> Budget<'a> {
 #[derive(Default)]
 pub struct Codec {
     builder: Builder,
+    graphical_panes: bool,
 }
 impl Codec {
     /// Create an encoder with empty reusable storage.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opt in to graphical layout nodes and metadata in replies to encoded requests.
+    ///
+    /// Older family-11 daemons ignore the advertisement; check `SessionInfo` for
+    /// their support before presenting graphical pane operations.
+    pub fn with_graphical_panes(mut self) -> Self {
+        self.graphical_panes = true;
+        self
     }
 
     /// Encode an unframed request, rejecting unsupported versions or exceeded codec limits.
@@ -104,7 +114,12 @@ impl Codec {
         let mut budget = Budget::new(MAX_REQUEST);
         let operation =
             operations::write_operation(&mut self.builder, &request.operation, &mut budget, 0)?;
-        let root = g::Request::create(&mut self.builder, request.version, operation);
+        let root = g::Request::create(
+            &mut self.builder,
+            request.version,
+            operation,
+            self.graphical_panes,
+        );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
         Ok(bytes)
@@ -124,7 +139,12 @@ impl Codec {
         let operation = operations::write_operation(&mut self.builder, request, &mut budget, 1)?;
         let client = g::OperationClient::create(&mut self.builder, authority, operation);
         let operation = g::Operation::create_operation_client(&mut self.builder, client);
-        let root = g::Request::create(&mut self.builder, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(
+            &mut self.builder,
+            PROTOCOL_VERSION,
+            operation,
+            self.graphical_panes,
+        );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
         Ok(bytes)
@@ -235,7 +255,7 @@ impl Codec {
 
 /// Decode an unframed request into owned fields with version, traversal and allocation limits.
 pub fn decode_request(bytes: &[u8]) -> Result<Request> {
-    decode_request_inner(bytes, None)
+    decode_request_inner(bytes, None).map(|(request, _)| request)
 }
 
 /// Decode a request while charging owned-data budget bytes before allocation or copying.
@@ -244,13 +264,21 @@ pub fn decode_request_charged(
     bytes: &[u8],
     charge: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Request> {
+    decode_request_inner(bytes, Some(charge)).map(|(request, _)| request)
+}
+
+/// Decode and charge a request, returning its graphical metadata opt-in separately.
+pub fn decode_request_with_graphical_support(
+    bytes: &[u8],
+    charge: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<(Request, bool)> {
     decode_request_inner(bytes, Some(charge))
 }
 
 fn decode_request_inner(
     bytes: &[u8],
     charge: Option<&mut dyn FnMut(usize) -> Result<()>>,
-) -> Result<Request> {
+) -> Result<(Request, bool)> {
     ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
     let root = g::RequestRef::read_as_root(bytes)?;
     let version = root.version()?;
@@ -261,7 +289,10 @@ fn decode_request_inner(
     let mut budget = Budget::new(MAX_REQUEST);
     budget.charge = charge;
     let operation = operations::read_operation(root.operation()?, &mut budget, 0)?;
-    Ok(Request { version, operation })
+    Ok((
+        Request { version, operation },
+        root.supports_graphical_panes()?,
+    ))
 }
 /// Decode an unframed response with version and codec limits, copying binary payload bytes.
 /// Scene contents require separate [`crate::scene_wire::decode`] validation.

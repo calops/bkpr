@@ -359,11 +359,11 @@ impl Registry {
         stream: &UnixStream,
     ) -> Result<Arc<ClientLease>> {
         let client = self.client_lease(authority, operation, stream)?;
-        Self::admit_channel_client(&client)?;
+        Self::admit_user_client(&client)?;
         Ok(client)
     }
 
-    fn admit_channel_client(client: &ClientLease) -> Result<()> {
+    fn admit_user_client(client: &ClientLease) -> Result<()> {
         client.ensure_active()?;
         client.owner.ensure_external_to_daemon()
     }
@@ -373,6 +373,7 @@ impl Registry {
         authority: ClientAuthority,
         operation: Operation,
         stream: &UnixStream,
+        supports_graphical: bool,
     ) -> Result<Payload> {
         let client = self.client_lease(&authority, &operation, stream)?;
         match operation {
@@ -392,16 +393,20 @@ impl Registry {
                     && crate::transport::lifetime_connected(&client.lifetime)
             }),
             Operation::Channels { request } => {
-                Self::admit_channel_client(&client)?;
+                Self::admit_user_client(&client)?;
                 self.request_channels(request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
                 })
             }
             Operation::Roles { request } => {
-                Self::admit_channel_client(&client)?;
+                Self::admit_user_client(&client)?;
                 self.request_roles(&client, request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
                 })
+            }
+            operation @ Operation::GraphicalAttach { .. } => {
+                Self::admit_user_client(&client)?;
+                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }
@@ -415,7 +420,9 @@ impl Registry {
             | Operation::Agent { .. } => {
                 bail!("operation is not available through a managed client")
             }
-            operation => self.request_for_client(Request::new(operation), Some(client)),
+            operation => {
+                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
+            }
         }
     }
     fn activate_client(

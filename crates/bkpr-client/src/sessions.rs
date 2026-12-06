@@ -594,6 +594,7 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
 
 fn empty_registry() -> RegistrySnapshot {
     RegistrySnapshot {
+        graphical_panes: Vec::new(),
         revision: 0,
         workspaces: Vec::new(),
         panes: Vec::new(),

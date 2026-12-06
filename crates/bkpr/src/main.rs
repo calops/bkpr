@@ -230,7 +230,11 @@ fn run_request(matches: &clap::ArgMatches, roots: &session::Roots) -> Result<()>
             false,
         )?;
         session::validate_target(&paths)?;
-        bkpr_client::transport::request(&paths.socket, &request)?
+        bkpr_client::transport::request_using(
+            &paths.socket,
+            &request,
+            bkpr_protocol::wire::Codec::new().with_graphical_panes(),
+        )?
     };
     println!("{}", serde_json::to_string(&response)?);
     Ok(())

@@ -85,7 +85,7 @@ impl Registry {
             self.authorize_control(Some(&origin))?;
         }
         let result = self
-            .request_for_origin(Request::new(operation), None, Some(&origin))?
+            .request_for_origin(Request::new(operation), None, Some(&origin), false)?
             .into_json()?;
         let result = scope_control_result(result, origin.workspace.as_deref());
         match reply {
@@ -98,6 +98,7 @@ impl Registry {
         &self,
         query: &InspectQuery,
         origin: Option<&ControlOrigin<'_>>,
+        supports_graphical: bool,
     ) -> Result<Value> {
         self.observe_control(origin)?;
         let _transaction = self.inner.transaction.lock().unwrap();
@@ -108,6 +109,7 @@ impl Registry {
             &state,
             query,
             origin.and_then(|origin| origin.workspace.as_deref()),
+            supports_graphical,
         )
     }
 
@@ -283,6 +285,7 @@ impl Registry {
 
 // Every mutation, including guarded recovery, uses the same response fence.
 pub(super) fn scope_control_result(mut result: Value, workspace: Option<&str>) -> Value {
+    graphical::project_legacy_result(&mut result);
     if let Some(workspace) = workspace
         && let Some(registry) = result.get_mut("registry")
     {
@@ -481,7 +484,12 @@ impl TextPage {
     }
 }
 
-fn inspect_page<'a>(state: &'a State, query: &InspectQuery, scope: Option<&str>) -> Result<Value> {
+fn inspect_page<'a>(
+    state: &'a State,
+    query: &InspectQuery,
+    scope: Option<&str>,
+    supports_graphical: bool,
+) -> Result<Value> {
     query.validate()?;
     let registry = &state.record.registry;
     let workspace_visible = |id: &str| {
@@ -497,6 +505,7 @@ fn inspect_page<'a>(state: &'a State, query: &InspectQuery, scope: Option<&str>)
         Workspace(&'b Workspace),
         Window(&'b Workspace, &'b Window),
         Pane(&'b PaneInfo),
+        Graphical(&'b GraphicalPaneInfo),
     }
     let limit = query.limit.unwrap_or(10);
     let after = query.after.as_deref().map(|cursor| {
@@ -564,6 +573,19 @@ fn inspect_page<'a>(state: &'a State, query: &InspectQuery, scope: Option<&str>)
         }
         add(0, &pane.id, Item::Pane(pane));
     }
+    if supports_graphical {
+        for pane in &registry.graphical_panes {
+            if workspace_visible(&pane.workspace_id)
+                && query
+                    .window_id
+                    .as_ref()
+                    .is_none_or(|id| id == &pane.window_id)
+                && query.pane_id.as_ref().is_none_or(|id| id == &pane.id)
+            {
+                add(0, &pane.id, Item::Graphical(pane));
+            }
+        }
+    }
     let has_more = candidates.len() > limit;
     let mut items = Vec::with_capacity(candidates.len().min(limit));
     let mut last = None;
@@ -581,6 +603,16 @@ fn inspect_page<'a>(state: &'a State, query: &InspectQuery, scope: Option<&str>)
                 if query.detail {
                     value["name"] = json!(window.name);
                     value["layout"] = json!(window.layout);
+                    if !supports_graphical && !registry.graphical_panes.is_empty() {
+                        graphical::prune_wire_layout(&mut value["layout"]);
+                    }
+                }
+                value
+            }
+            Item::Graphical(pane) => {
+                let mut value = json!({"kind":"pane","id":pane.id,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id});
+                if query.detail {
+                    value["detail"] = json!(pane);
                 }
                 value
             }
@@ -732,6 +764,9 @@ fn validate_targets(
     fn layout(node: &LayoutNode, check: &impl Fn(&str) -> Result<()>) -> Result<()> {
         match node {
             LayoutNode::Leaf { pane_id } => check(pane_id),
+            LayoutNode::Graphical { .. } => {
+                bail!("graphical layout editing requires user authority")
+            }
             LayoutNode::Split { first, second, .. } => {
                 layout(first, check)?;
                 layout(second, check)

@@ -57,6 +57,15 @@ pub(super) fn write_operation(
             let offset = g::OperationRoles::create(builder, request);
             g::Operation::create_operation_roles(builder, offset)
         }
+        Operation::GraphicalAttach { spec } => {
+            let placement = write_graphical_placement(builder, &spec.placement, budget, depth + 1)?;
+            let title = write_text(builder, &spec.title, budget)?;
+            let socket = path_bytes(&spec.socket)?;
+            budget.bytes(socket.len())?;
+            let socket = builder.create_vector(socket.as_ref());
+            let offset = g::OperationGraphicalAttach::create(builder, placement, title, socket);
+            g::Operation::create_operation_graphical_attach(builder, offset)
+        }
         Operation::SessionInfo => {
             let offset = g::OperationSessionInfo::create(builder);
             g::Operation::create_operation_session_info(builder, offset)
@@ -615,6 +624,17 @@ pub(super) fn read_operation(
         g::OperationRef::OperationRoles(value) => Operation::Roles {
             request: super::roles::read_request(value.request()?, budget, depth + 1)?,
         },
+        g::OperationRef::OperationGraphicalAttach(value) => {
+            let socket = value.socket()?;
+            budget.bytes(socket.len())?;
+            Operation::GraphicalAttach {
+                spec: GraphicalAttachSpec {
+                    placement: read_graphical_placement(value.placement()?, budget, depth + 1)?,
+                    title: read_text(value.title()?, budget)?,
+                    socket: read_path(socket)?,
+                },
+            }
+        }
         g::OperationRef::OperationSessionInfo(_value) => Operation::SessionInfo,
         g::OperationRef::OperationClientRegister(value) => Operation::ClientRegister {
             session_id: {
@@ -1017,6 +1037,11 @@ pub(super) fn write_layout_node(
             let offset = g::LayoutNodeLeaf::create(builder, pane_id);
             g::LayoutNode::create_layout_node_leaf(builder, offset)
         }
+        LayoutNode::Graphical { pane_id } => {
+            let pane_id = write_text(builder, pane_id, budget)?;
+            let offset = g::LayoutNodeGraphical::create(builder, pane_id);
+            g::LayoutNode::create_layout_node_graphical(builder, offset)
+        }
         LayoutNode::Split {
             axis,
             ratio,
@@ -1047,12 +1072,74 @@ pub(super) fn read_layout_node(
                 text.to_owned()
             },
         },
+        g::LayoutNodeRef::LayoutNodeGraphical(value) => LayoutNode::Graphical {
+            pane_id: read_text(value.pane_id()?, budget)?,
+        },
         g::LayoutNodeRef::LayoutNodeSplit(value) => LayoutNode::Split {
             axis: read_axis(value.axis()?),
             ratio: value.ratio()?,
             first: Box::new(read_layout_node(value.first()?, budget, depth + 1)?),
             second: Box::new(read_layout_node(value.second()?, budget, depth + 1)?),
         },
+    })
+}
+
+fn write_graphical_placement(
+    builder: &mut Builder,
+    value: &GraphicalPlacement,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<planus::Offset<g::GraphicalPlacement>> {
+    budget.node(depth)?;
+    let runtime = write_text(builder, &value.session_instance_id, budget)?;
+    let workspace = write_text(builder, &value.workspace_id, budget)?;
+    let window = write_text(builder, &value.window_id, budget)?;
+    let split = value
+        .split
+        .as_ref()
+        .map(|split| {
+            budget.node(depth + 1)?;
+            let pane = write_text(builder, &split.pane_id, budget)?;
+            Ok::<_, anyhow::Error>(g::GraphicalSplit::create(
+                builder,
+                pane,
+                write_axis(split.axis),
+                split.ratio,
+            ))
+        })
+        .transpose()?;
+    Ok(g::GraphicalPlacement::create(
+        builder,
+        runtime,
+        workspace,
+        window,
+        value.expected_revision,
+        split,
+    ))
+}
+
+fn read_graphical_placement(
+    value: g::GraphicalPlacementRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<GraphicalPlacement> {
+    budget.node(depth)?;
+    Ok(GraphicalPlacement {
+        session_instance_id: read_text(value.session_instance_id()?, budget)?,
+        workspace_id: read_text(value.workspace_id()?, budget)?,
+        window_id: read_text(value.window_id()?, budget)?,
+        expected_revision: value.expected_revision()?,
+        split: value
+            .split()?
+            .map(|split| {
+                budget.node(depth + 1)?;
+                Ok::<_, anyhow::Error>(GraphicalSplit {
+                    pane_id: read_text(split.pane_id()?, budget)?,
+                    axis: read_axis(split.axis()?),
+                    ratio: split.ratio()?,
+                })
+            })
+            .transpose()?,
     })
 }
 

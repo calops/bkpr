@@ -680,7 +680,7 @@ impl BoundSocket {
                     let mut response_target = None;
                     let mut service = None;
                     let result = (|| -> Result<Option<Payload>> {
-                        let (request, request_buffer) = incoming?;
+                        let (request, supports_graphical, request_buffer) = incoming?;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
                         let service = service.as_ref().context("endpoint is shutting down")?;
@@ -762,7 +762,7 @@ impl BoundSocket {
                                 Payload::Control(response)
                             }
                             Operation::Client { authority, request: operation } => {
-                                registry.client_request(authority, *operation, &stream)?
+                                registry.client_request(authority, *operation, &stream, supports_graphical)?
                             }
                             operation @ Operation::HarnessEvent {
                                 event: bkpr_protocol::CaptureEvent::StatusEnroll { .. }, ..
@@ -787,7 +787,12 @@ impl BoundSocket {
                                 let peer = authenticated_peer(&stream)?;
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream))?
                             }
-                            operation => registry.request(Request::new(operation))?,
+                            operation => {
+                                if matches!(&operation, Operation::GraphicalAttach { .. }) {
+                                    ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
+                                }
+                                registry.request_native(Request::new(operation), supports_graphical)?
+                            }
                         };
                         subscription = requested_subscription.and_then(|(launch_id, receiver_id)| {
                             let Payload::Control(value) = &result else { return None; };

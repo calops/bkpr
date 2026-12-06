@@ -314,7 +314,7 @@ fn spawn_layout(
     };
     match layout {
         None => new(),
-        Some(LayoutNode::Leaf { pane_id }) => {
+        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
             let existing = SpawnLayoutNode::Existing {
                 pane_id: pane_id.clone(),
             };
@@ -523,6 +523,7 @@ mod tests {
 
     fn registry(revision: u64, workspace: Workspace, panes: &[&str]) -> RegistrySnapshot {
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision,
             workspaces: vec![workspace],
             panes: panes

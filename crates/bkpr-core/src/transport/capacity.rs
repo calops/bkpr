@@ -46,8 +46,8 @@ impl FrameBuffers {
     }
 }
 impl BufferReservation<'_> {
-    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<Request> {
-        wire::decode_request_charged(bytes, &mut |owned| {
+    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<(Request, bool)> {
+        wire::decode_request_with_graphical_support(bytes, &mut |owned| {
             // Charge before each decoder reserve/copy. The lock covers only an
             // integer update, never parsing, allocation, network I/O or dispatch.
             let mut current = self.used.lock().unwrap();
@@ -138,10 +138,12 @@ pub(super) fn read_request<'a>(
     let mut header = [0; wire::HEADER_LEN];
     stream.read_exact(&mut header)?;
     read_native(stream, buffers, decode_work, &header)
+        .map(|(request, _, reservation)| (request, reservation))
 }
 
+type NativeRequest<'a> = (Request, bool, BufferReservation<'a>);
 pub(super) enum Incoming<'a> {
-    Native(Result<(Request, BufferReservation<'a>)>),
+    Native(Result<NativeRequest<'a>>),
     Administration(
         Result<(
             bkpr_protocol::administration::Request,
@@ -193,7 +195,7 @@ fn read_native<'a>(
     buffers: &'a FrameBuffers,
     decode_work: &WorkStages,
     header: &[u8],
-) -> Result<(Request, BufferReservation<'a>)> {
+) -> Result<NativeRequest<'a>> {
     // No worker gate is held while the peer supplies its header or body.
     let length = wire::frame_payload_len(header, Kind::Request, MAX_REQUEST)?;
     let mut reservation = buffers
@@ -206,11 +208,11 @@ fn read_native<'a>(
     bytes.resize(length, 0);
     stream.read_exact(&mut bytes)?;
     let work = decode_work.enter_cancellable()?;
-    let request = reservation.decode(&bytes)?;
+    let (request, supports_graphical) = reservation.decode(&bytes)?;
     drop(bytes);
     reservation.release_raw(length);
     drop(work);
-    Ok((request, reservation))
+    Ok((request, supports_graphical, reservation))
 }
 
 #[cfg(test)]

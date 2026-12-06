@@ -572,6 +572,23 @@ table RoleRequestSet {
 }
 union RoleRequest { RoleRequestActivity, RoleRequestSnapshot, RoleRequestDecide, RoleRequestSet }
 table OperationRoles { request:RoleRequest (required); }
+table GraphicalSplit {
+  pane_id:string (required);
+  axis:Axis;
+  ratio:ushort;
+}
+table GraphicalPlacement {
+  session_instance_id:string (required);
+  workspace_id:string (required);
+  window_id:string (required);
+  expected_revision:ulong;
+  split:GraphicalSplit;
+}
+table OperationGraphicalAttach {
+  placement:GraphicalPlacement (required);
+  title:string (required);
+  socket:[ubyte] (required);
+}
 union Operation {
   OperationSessionInfo,
   OperationClientRegister,
@@ -609,7 +626,8 @@ union Operation {
   OperationDaemonShutdown,
   OperationNotifications,
   OperationChannels,
-  OperationRoles
+  OperationRoles,
+  OperationGraphicalAttach
 }
 table PaneRequestInspect {
 
@@ -727,7 +745,10 @@ table LayoutNodeSplit {
   first:LayoutNode (required);
   second:LayoutNode (required);
 }
-union LayoutNode { LayoutNodeLeaf, LayoutNodeSplit }
+table LayoutNodeGraphical {
+  pane_id:string (required);
+}
+union LayoutNode { LayoutNodeLeaf, LayoutNodeSplit, LayoutNodeGraphical }
 table SpawnLayoutNodeExisting {
   pane_id:string (required);
 }
@@ -1129,7 +1150,11 @@ table RoleResponseUpdated { grant:RoleGrant; }
 union RoleResponse { RoleResponseActivity, RoleResponseSnapshot, RoleResponseUpdated }
 table RolePayload { response:RoleResponse (required); }
 union Payload { ControlPayload, PanePayload, ImageResourcePayload, ChannelPayload, RolePayload }
-table Request { version:uint; operation:Operation (required); }
+table Request {
+  version:uint;
+  operation:Operation (required);
+  supports_graphical_panes:bool;
+}
 table OptionalPayload { value:Payload (required); }
 table OptionalFailure { value:RequestFailure (required); }
 table Response { version:uint; ok:bool; result:OptionalPayload; error:string; failure:OptionalFailure; }

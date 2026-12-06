@@ -505,7 +505,7 @@ fn initial_window<'a>(workspace: &'a Workspace, registry: &RegistrySnapshot) -> 
 
 fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
     match layout {
-        Some(LayoutNode::Leaf { pane_id }) => pane_id == pane,
+        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => pane_id == pane,
         Some(LayoutNode::Split { first, second, .. }) => {
             contains_leaf(Some(first), pane) || contains_leaf(Some(second), pane)
         }
@@ -519,6 +519,10 @@ fn has_running_projection(layout: Option<&LayoutNode>, registry: &RegistrySnapsh
             .panes
             .iter()
             .any(|pane| pane.id == *pane_id && pane.status == PaneStatus::Running),
+        Some(LayoutNode::Graphical { pane_id }) => registry
+            .graphical_panes
+            .iter()
+            .any(|pane| pane.id == *pane_id),
         Some(LayoutNode::Split { first, second, .. }) => {
             has_running_projection(Some(first), registry)
                 || has_running_projection(Some(second), registry)
@@ -529,7 +533,9 @@ fn has_running_projection(layout: Option<&LayoutNode>, registry: &RegistrySnapsh
 
 pub fn leaves(layout: Option<&LayoutNode>, result: &mut Vec<String>) {
     match layout {
-        Some(LayoutNode::Leaf { pane_id }) => result.push(pane_id.clone()),
+        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
+            result.push(pane_id.clone())
+        }
         Some(LayoutNode::Split { first, second, .. }) => {
             leaves(Some(first), result);
             leaves(Some(second), result);
@@ -544,10 +550,10 @@ pub fn split_leaf(
     axis: Axis,
 ) -> Option<LayoutNode> {
     match layout {
-        Some(LayoutNode::Leaf { pane_id }) if pane_id == target => Some(LayoutNode::Split {
+        Some(node) if node.pane_id() == Some(target) => Some(LayoutNode::Split {
             axis,
             ratio: 500,
-            first: Box::new(LayoutNode::Leaf { pane_id }),
+            first: Box::new(node),
             second: Box::new(LayoutNode::Leaf {
                 pane_id: pane.into(),
             }),
@@ -571,7 +577,7 @@ pub fn split_leaf(
 }
 pub fn remove_leaf(layout: Option<LayoutNode>, target: &str) -> Option<LayoutNode> {
     match layout {
-        Some(LayoutNode::Leaf { pane_id }) if pane_id == target => None,
+        Some(node) if node.pane_id() == Some(target) => None,
         Some(LayoutNode::Split {
             axis,
             ratio,
@@ -593,18 +599,27 @@ pub fn remove_leaf(layout: Option<LayoutNode>, target: &str) -> Option<LayoutNod
     }
 }
 pub fn exchange_leaves(layout: &mut LayoutNode, first_id: &str, second_id: &str) {
-    match layout {
-        LayoutNode::Leaf { pane_id } if pane_id == first_id => {
-            *pane_id = second_id.to_owned();
+    fn find<'a>(
+        node: &'a mut LayoutNode,
+        first_id: &str,
+        second_id: &str,
+    ) -> (Option<&'a mut LayoutNode>, Option<&'a mut LayoutNode>) {
+        if node.pane_id() == Some(first_id) {
+            return (Some(node), None);
         }
-        LayoutNode::Leaf { pane_id } if pane_id == second_id => {
-            *pane_id = first_id.to_owned();
+        if node.pane_id() == Some(second_id) {
+            return (None, Some(node));
         }
-        LayoutNode::Split { first, second, .. } => {
-            exchange_leaves(first, first_id, second_id);
-            exchange_leaves(second, first_id, second_id);
+        if let LayoutNode::Split { first, second, .. } = node {
+            let (left_first, left_second) = find(first, first_id, second_id);
+            let (right_first, right_second) = find(second, first_id, second_id);
+            (left_first.or(right_first), left_second.or(right_second))
+        } else {
+            (None, None)
         }
-        LayoutNode::Leaf { .. } => {}
+    }
+    if let (Some(first), Some(second)) = find(layout, first_id, second_id) {
+        std::mem::swap(first, second);
     }
 }
 
@@ -616,7 +631,9 @@ pub fn layout_rects(layout: Option<&LayoutNode>, rect: Rect, result: &mut Vec<(S
         return;
     }
     match layout {
-        Some(LayoutNode::Leaf { pane_id }) => result.push((pane_id.clone(), rect)),
+        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
+            result.push((pane_id.clone(), rect))
+        }
         Some(LayoutNode::Split {
             axis,
             ratio,
@@ -3914,6 +3931,7 @@ mod tests {
     #[test]
     fn passive_guide_reservation_bounds_items_and_hits() {
         let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: (0..20)
                 .map(|index| Workspace {
@@ -4047,6 +4065,7 @@ mod tests {
         live.workspace_id = Some("current".into());
         live.window_id = Some("current-window".into());
         let mut registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {
@@ -4090,6 +4109,7 @@ mod tests {
             pane
         };
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {
@@ -4145,6 +4165,50 @@ mod tests {
         assert_eq!(other_client.focused.as_deref(), Some("a"));
         state.switch_window("third".into(), &registry);
         assert_eq!(state.window.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn graphical_leaf_can_receive_focus_without_moving_another_clients_focus() {
+        let mut registry = selection_registry();
+        let mut state = Controller::new(&registry);
+        let other_client = Controller::new(&registry);
+        let pane_id = "display";
+        let first = &mut registry.workspaces[0].windows[0];
+        let display = LayoutNode::Graphical {
+            pane_id: pane_id.into(),
+        };
+        first.layout = Some(LayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(leaf("a")),
+            second: Box::new(display.clone()),
+        });
+        registry
+            .graphical_panes
+            .push(bkpr_protocol::GraphicalPaneInfo {
+                id: pane_id.into(),
+                workspace_id: registry.workspaces[0].id.clone(),
+                window_id: registry.workspaces[0].windows[0].id.clone(),
+                title: "Display".into(),
+                source: bkpr_protocol::GraphicalSourceIdentity {
+                    id: "external".into(),
+                    generation: 1,
+                },
+            });
+        state.reconcile(&registry);
+        state.cycle_pane(&registry);
+        assert_eq!(state.focused.as_deref(), Some(pane_id));
+        assert_eq!(other_client.focused.as_deref(), Some("a"));
+
+        let layout = registry.workspaces[0].windows[0].layout.as_mut().unwrap();
+        exchange_leaves(layout, "a", pane_id);
+        let LayoutNode::Split { first, second, .. } = layout else {
+            panic!("split lost");
+        };
+        assert_eq!(**first, display);
+        assert_eq!(**second, leaf("a"));
+        state.reconcile(&registry);
+        assert_eq!(state.focused.as_deref(), Some(pane_id));
     }
 
     #[test]
@@ -4254,6 +4318,7 @@ mod tests {
     #[test]
     fn modal_cancel_restores_focus() {
         let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 0,
             workspaces: Vec::new(),
             panes: Vec::new(),
@@ -4292,6 +4357,7 @@ mod tests {
         })
         .collect();
         let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "work".into(),
@@ -4399,6 +4465,7 @@ mod tests {
 
     fn capture_registry(pane: &PaneInfo) -> RegistrySnapshot {
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "work".into(),

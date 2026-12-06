@@ -294,7 +294,7 @@ fn legacy_channel_requests_cannot_receive_or_replace_unknown_settings() {
         // False omits the capability field, as in the pre-feature wrapper.
         let wrapper = g::OperationChannels::create(&mut b, inner, false);
         let operation = g::Operation::create_operation_channels(&mut b, wrapper);
-        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
         let decoded = decode_request(b.finish(root, None));
         if requires_upgrade {
             let error = decoded.unwrap_err().to_string();
@@ -1095,7 +1095,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
         let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
-        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
         assert!(decode_request(b.finish(root, None)).is_err());
     }
 }
@@ -1116,7 +1116,7 @@ fn malformed_native_channel_vectors_fail_before_expansion() {
     let channels = g::OperationChannels::create(&mut b, request, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     assert_eq!(operation.tag(), 36);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     let encoded = b.finish(root, None);
     let mut charged = 0;
     let error = decode_request_charged(encoded, &mut |bytes| {
@@ -1159,7 +1159,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
     assert_eq!(request.tag(), 18);
     let channels = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     let error = decode_request(b.finish(root, None)).unwrap_err();
     assert!(
         error
@@ -1226,7 +1226,7 @@ fn legacy_channel_byte_paths_reject_bulk_files() {
     let request = g::ChannelRequest::create_channel_request_upload_attachment(&mut b, request);
     let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     assert!(
         decode_request(b.finish(root, None))
             .unwrap_err()
@@ -1508,7 +1508,7 @@ fn resolve_attachment_appends_an_observational_native_request() {
     assert_eq!(request.tag(), 21);
     let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
     else {
         panic!("expected channel operation");
@@ -1534,7 +1534,7 @@ fn thumbnail_request_appends_an_observational_native_request() {
     assert_eq!(request.tag(), 25);
     let operation = g::OperationChannels::create(&mut b, request, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
     else {
         panic!("expected channel operation");
@@ -2082,7 +2082,7 @@ fn native_post_rejects_malformed_mention_spans() {
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
         let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
-        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
         let error = decode_request(b.finish(root, None))
             .unwrap_err()
             .to_string();

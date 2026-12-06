@@ -225,6 +225,66 @@ fn unavailable(registry: &Registry, workspace_id: &str, home: &Path) -> (String,
 }
 
 #[test]
+fn graphical_source_resolution_rejects_replaced_socket_and_retired_registration() {
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let workspace_id = create(registry, "External");
+    let (terminal, window_id) = unavailable(registry, &workspace_id, fixture._root.path());
+    let runtime = &registry.inner.session.session_instance_id;
+    let path = fixture.home("display.sock");
+    let _original = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let attach = Operation::GraphicalAttach {
+        spec: GraphicalAttachSpec {
+            placement: GraphicalPlacement {
+                session_instance_id: runtime.clone(),
+                workspace_id,
+                window_id,
+                expected_revision: 1,
+                split: Some(GraphicalSplit {
+                    pane_id: terminal,
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                }),
+            },
+            title: "External".into(),
+            socket: path.clone(),
+        },
+    };
+    send(registry, attach);
+    let snapshot = registry.snapshot().unwrap();
+    let pane = &snapshot.graphical_panes[0];
+    let lookup = || registry.external_graphical_socket(runtime, &pane.id, &pane.source);
+    assert_eq!(lookup().unwrap().as_ref(), fs::canonicalize(&path).unwrap());
+    assert!(
+        registry
+            .external_graphical_socket(
+                runtime,
+                &pane.id,
+                &GraphicalSourceIdentity {
+                    generation: pane.source.generation + 1,
+                    ..pane.source.clone()
+                }
+            )
+            .is_err()
+    );
+
+    fs::rename(&path, fixture.home("original.sock")).unwrap();
+    let _replacement = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(lookup().unwrap_err().to_string().contains("replaced"));
+    send(
+        registry,
+        Operation::PaneTerminate {
+            pane_id: pane.id.clone(),
+        },
+    );
+    assert!(lookup().unwrap_err().to_string().contains("not current"));
+}
+
+#[test]
 fn workspace_revisions_fail_closed_and_metadata_survives_restart() {
     let root = private_tempdir();
     let registry = Registry::open(root.path()).unwrap();

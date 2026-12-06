@@ -19,7 +19,7 @@ adapter uses the pinned `libghostty-rs` SDK over libghostty-vt.
 - [Sidebar and presentation](#sidebar-popups-and-presentation)
 - [Workspace, window and pane controls](#workspace-window-and-pane-controls)
 - [Resizing](#resizing-panes), [scrollback](#scrollback-navigation), [copy](#selection-and-copy) and [search](#terminal-search)
-- [Ownership](#workspace-and-session-ownership) and [atomic pane placement](#atomic-pane-creation-and-placement)
+- [Ownership](#workspace-and-session-ownership), [external graphical panes](#register-an-external-graphical-pane) and [atomic pane placement](#atomic-pane-creation-and-placement)
 - [Requests and shutdown](#requests-and-explicit-shutdown)
 - [Tests](#tests), [screenshot maintenance](#screenshot-maintenance) and [packaging](#packaging-and-releases)
 
@@ -1911,20 +1911,62 @@ capped; allocation/lifetime profiling is tracked in [issue #6](https://github.co
 
 ### Workspace and session ownership
 
-A named session owns its workspaces. Each workspace owns independent windows,
-their layouts and their terminals; a layout cannot borrow a terminal from another
-window or workspace. Clients choose active windows independently.
+A named session owns its workspaces. Each workspace owns its windows and their
+terminal and graphical panes. A layout cannot borrow a pane from another window
+or workspace. Clients choose active windows and focus independently.
 
-Closing a window terminates all its owned terminals, including terminals absent
-from its displayed layout. Closing the last terminal, including normal shell
-exit, closes its workspace. Closing the last workspace closes the session and its
-attachments, not the host daemon. Detaching a client or removing a layout projection
-does not terminate a program. A host with zero sessions remains idle and available
-until explicit host shutdown.
+Closing a window terminates its terminals and unregisters its graphical panes,
+even when they are absent from its displayed layout. Bkpr does not stop an
+external display. Closing the last owned pane, including normal shell exit,
+retires its window and, if empty, its workspace. Closing the last workspace
+closes the session and its attachments, not the host daemon. Detaching a client
+or removing a layout projection does not close a pane.
 
 Whole-workspace references across sessions or remote endpoints are still planned,
 not implemented routing. They will allow normal use through the owner, not
 read-only display; assume the same user without a new permissions framework.
+
+### Register an external graphical pane
+
+On the window's owning host, use `bkpr --session NAME request -` from a user
+process outside the daemon's pane tree. Read `session_info` for the
+`session.session_instance_id` and `supports_graphical_panes`. Read `inspect` for
+the current workspace and window IDs, window revision and split target.
+
+```json
+{
+  "version": 11,
+  "op": "graphical_attach",
+  "spec": {
+    "placement": {
+      "session_instance_id": "SESSION_INSTANCE_ID",
+      "workspace_id": "WORKSPACE_ID",
+      "window_id": "WINDOW_ID",
+      "expected_revision": 7,
+      "split": { "pane_id": "VISIBLE_PANE_ID", "axis": "horizontal", "ratio": 500 }
+    },
+    "title": "External display",
+    "socket": "/absolute/private/path/rfb.sock"
+  }
+}
+```
+
+Omit `split` only when the target window has no layout. The socket and its
+parent must be private and owned by the daemon user. The response includes the
+new `pane_id` and `registry.graphical_panes`; it does not expose the socket
+locator. `pane_terminate` with the returned ID unregisters the pane without
+touching the external display. The attach receipt means registration, not a
+successful RFB handshake or a grant to view or control the source.
+
+The registration is runtime-only. On restart Bkpr restores the terminal layout
+with graphical branches removed. Graphical-only windows and workspaces are not
+recreated. No socket locator, credentials, framebuffer, source generation or
+viewer rights are recoverable. Register the source again explicitly.
+
+Native callers must opt in to graphical layout data. An older client gets a
+terminal-only projection. It can still use terminals, but cannot replace or
+close a document that owns a hidden graphical pane. This backend operation does
+not add TUI display or input.
 
 ### Atomic pane creation and placement
 
