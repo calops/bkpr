@@ -65,6 +65,18 @@ export component HostLabel inherits HorizontalLayout {
     Caps { text: root.host; color: Theme.secondary; min-width: 0px; }
 }
 
+export component CardReveal inherits Rectangle {
+    in property <bool> expanded;
+    in property <length> content-height;
+    private property <float> progress: root.expanded ? 1 : 0;
+    animate progress { duration: Theme.navigation; easing: Theme.curve; }
+    out property <bool> presenting: root.expanded || root.progress > 0;
+    height: root.content-height * root.progress;
+    visible: root.presenting;
+    clip: true;
+    @children
+}
+
 export component Panel inherits Rectangle {
     background: Theme.card-face;
     border-radius: Theme.card-radius;

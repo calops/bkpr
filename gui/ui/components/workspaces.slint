@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { ActionSurface, Caps, CardDivider, Panel, PillButton } from "controls.slint";
+import { ActionSurface, Caps, CardDivider, CardReveal, Panel, PillButton } from "controls.slint";
 
 export enum Harness { codex, claude, shell }
 export enum PaneState { waiting, running, idle }
@@ -226,8 +226,6 @@ export component WorkspaceCard inherits Panel {
     private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
     private property <bool> narrow: root.width < 260px;
     private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
-    private property <float> disclosure: root.expanded ? 1 : 0;
-    animate disclosure { duration: Theme.navigation; easing: Theme.curve; }
 
     changed restore-pane => {
         if (root.enabled && root.restore-pane == -3) { chat-action.focus-action(); }
@@ -329,14 +327,14 @@ export component WorkspaceCard inherits Panel {
             }
         }
 
-        Rectangle {
-            height: details.preferred-height * root.disclosure;
-            clip: true;
+        reveal := CardReveal {
+            expanded: root.expanded;
+            content-height: details.preferred-height;
             details := VerticalLayout {
                 y: 0px;
                 height: self.preferred-height;
                 CardDivider {}
-                for index in (root.expanded || root.disclosure > 0 ? root.pane-count : 0): PaneRow {
+                for index in (reveal.presenting ? root.pane-count : 0): PaneRow {
                     pane: index < root.workspace.panes.length ? root.workspace.panes[index]
                         : root.added-panes[index - root.workspace.panes.length];
                     read-only: root.read-only;

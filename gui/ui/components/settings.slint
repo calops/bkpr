@@ -1,4 +1,4 @@
-import { ActionSurface, BackButton, Caps, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { ActionSurface, BackButton, Caps, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 
@@ -118,48 +118,63 @@ export component SettingsCard inherits RouteCard {
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
                     }
-                    if root.pairing-host == host.id: picker := VerticalLayout {
-                        private property <bool> advanced;
-                        private property <string> allowed-networks;
-                        spacing: 7px;
-                        Caps { text: "Installed distributors"; }
-                        for distributor in root.distributors: PillButton {
+                    pairing := CardReveal {
+                        expanded: root.pairing-host == host.id;
+                        content-height: picker.preferred-height;
+                        changed presenting => {
+                            if (!self.presenting) { picker.advanced = false; picker.allowed-networks = ""; }
+                        }
+                        picker := VerticalLayout {
+                            height: self.preferred-height; y: 0px;
+                            private property <bool> advanced;
+                            private property <string> allowed-networks;
+                            spacing: 7px;
+                            Caps { text: "Installed distributors"; }
+                            for distributor in root.distributors: PillButton {
                                 caption: "Pair with " + distributor.label; label: self.caption;
                                 icon: distributor.icon; full-color: true;
-                                enabled: scroll.enabled && !root.push-busy;
+                                enabled: pairing.expanded && scroll.enabled && !root.push-busy;
                                 activated => {
                                     self.focus-action();
                                     root.push-pair(host.id, distributor.id, picker.advanced ? picker.allowed-networks : "");
                                     root.pairing-host = "";
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                        }
-                        ActionSurface {
-                            height: 40px;
-                            label: picker.advanced ? "Collapse advanced options" : "Expand advanced options";
-                            enabled: scroll.enabled;
-                            activated => { picker.advanced = !picker.advanced; }
-                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                            HorizontalLayout {
-                                alignment: start; spacing: 6px; padding-left: 4px;
-                                Text {
-                                    text: "›"; color: Theme.secondary; font-size: 19px;
-                                    vertical-alignment: center;
-                                    transform-rotation: picker.advanced ? 90deg : 0deg;
-                                    animate transform-rotation { duration: Theme.feedback; easing: Theme.curve; }
-                                }
-                                Text { text: "Advanced options"; font-size: 14px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
                             }
-                        }
-                        if picker.advanced: FormField {
-                            text <=> picker.allowed-networks;
-                            label: "Trusted private push server IP range (CIDR)";
-                            enabled: picker.advanced && scroll.enabled && !root.push-busy;
-                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                        }
-                        if picker.advanced: Text {
-                            text: "Only for a self-hosted push server on a private network. For example, 192.168.1.42/32 allows that one IP. Leave blank for ntfy.sh.";
-                            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                            ActionSurface {
+                                height: 40px;
+                                label: picker.advanced ? "Collapse advanced options" : "Expand advanced options";
+                                enabled: pairing.expanded && scroll.enabled;
+                                activated => { picker.advanced = !picker.advanced; }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                HorizontalLayout {
+                                    alignment: start; spacing: 6px; padding-left: 4px;
+                                    Text {
+                                        text: "›"; color: Theme.secondary; font-size: 19px;
+                                        vertical-alignment: center;
+                                        transform-rotation: picker.advanced ? 90deg : 0deg;
+                                        animate transform-rotation { duration: Theme.feedback; easing: Theme.curve; }
+                                    }
+                                    Text { text: "Advanced options"; font-size: 14px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
+                                }
+                            }
+                            advanced-fields := CardReveal {
+                                expanded: picker.advanced;
+                                content-height: fields.preferred-height;
+                                fields := VerticalLayout {
+                                    height: self.preferred-height; y: 0px; spacing: 7px;
+                                    FormField {
+                                        text <=> picker.allowed-networks;
+                                        label: "Trusted private push server IP range (CIDR)";
+                                        enabled: pairing.expanded && picker.advanced && scroll.enabled && !root.push-busy;
+                                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                    }
+                                    Text {
+                                        text: "Only for a self-hosted push server on a private network. For example, 192.168.1.42/32 allows that one IP. Leave blank for ntfy.sh.";
+                                        color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                                    }
+                                }
+                            }
                         }
                     }
                     for destination in host.destinations: VerticalLayout {
@@ -183,26 +198,31 @@ export component SettingsCard inherits RouteCard {
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
                             }
                         }
-                        if root.revoke-host == host.id && root.revoke-id == destination.id && root.revoke-generation == destination.generation: VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: "Stop future alerts to this destination? Already dispatched notifications cannot be recalled.";
-                                color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                alignment: start; spacing: 7px;
-                                PillButton {
-                                    caption: "Cancel"; label: self.caption; enabled: scroll.enabled;
-                                    activated => { root.revoke-host = ""; }
-                                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        confirmation := CardReveal {
+                            expanded: root.revoke-host == host.id && root.revoke-id == destination.id && root.revoke-generation == destination.generation;
+                            content-height: confirm-body.preferred-height;
+                            confirm-body := VerticalLayout {
+                                height: self.preferred-height; y: 0px;
+                                spacing: 4px;
+                                Text {
+                                    text: "Stop future alerts to this destination? Already dispatched notifications cannot be recalled.";
+                                    color: Theme.secondary; font-size: 13px; wrap: word-wrap;
                                 }
-                                PillButton {
-                                    caption: "Confirm revoke"; label: self.caption; enabled: scroll.enabled && !root.push-busy;
-                                    activated => {
-                                        root.revoke-host = "";
-                                        root.push-revoke(host.id, destination.id, destination.generation);
+                                HorizontalLayout {
+                                    alignment: start; spacing: 7px;
+                                    PillButton {
+                                        caption: "Cancel"; label: self.caption; enabled: confirmation.expanded && scroll.enabled;
+                                        activated => { root.revoke-host = ""; }
+                                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
                                     }
-                                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                    PillButton {
+                                        caption: "Confirm revoke"; label: self.caption; enabled: confirmation.expanded && scroll.enabled && !root.push-busy;
+                                        activated => {
+                                            root.revoke-host = "";
+                                            root.push-revoke(host.id, destination.id, destination.generation);
+                                        }
+                                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                                    }
                                 }
                             }
                         }
