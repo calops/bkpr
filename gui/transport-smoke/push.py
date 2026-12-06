@@ -342,7 +342,8 @@ def accept(args, lab, owned, root, ca, receipt):
     if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
         settings()
     tap("Pair notifications", save="bkpr-explicit-pair", beside="Refresh destinations")
-    private_cidrs = foreground_control(lab, "Allowed private CIDRs")
+    tap("Show advanced options")
+    private_cidrs = foreground_control(lab, "Trusted private push server")
     private_cidrs["tap"][1] += round(27 * lab.display_scale())
     lab.tap(private_cidrs)
     lab.shell("type narrow HTTPS exception", "input", "text", "127.0.0.1/32")
