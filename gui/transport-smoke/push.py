@@ -341,7 +341,7 @@ def accept(args, lab, owned, root, ca, receipt):
     _, screen, _ = lab.screenshot()
     if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
         settings()
-    tap("Pair notifications", save="bkpr-explicit-pair", beside="View devices")
+    tap("Pair notifications", save="bkpr-explicit-pair", beside="View paired devices")
     tap("Advanced options")
     private_cidrs = foreground_control(lab, "Trusted private push server")
     private_cidrs["tap"][1] += round(27 * lab.display_scale())
@@ -414,7 +414,7 @@ def accept(args, lab, owned, root, ca, receipt):
 
     lab.key("BACK")
     settings()
-    tap("View devices")
+    tap("View paired devices")
     tap("Revoke", save="bkpr-revoke-exact-destination")
     tap("Confirm revoke", save="bkpr-confirm-revoke")
     revoked = wait_for(lambda: destination("revoked"), "Visible Android Revoke did not retire the enrollment")

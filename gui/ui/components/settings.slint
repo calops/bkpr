@@ -111,8 +111,8 @@ export component SettingsCard inherits RouteCard {
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
                         PillButton {
-                            caption: "View devices"; label: "View notification devices on " + host.label;
-                            icon: @image-url("../icons/retry.svg");
+                            caption: "View paired devices"; label: self.caption + " on " + host.label;
+                            icon: @image-url("../icons/devices.svg");
                             enabled: scroll.enabled && !root.push-busy;
                             activated => { root.push-list(host.id); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
