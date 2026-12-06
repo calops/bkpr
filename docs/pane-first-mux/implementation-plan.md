@@ -2,7 +2,7 @@
 
 ## Direction and branch scope
 
-`feat/pane-first-mux` is a replacement branch, not a compatibility track. `bkpr` is the user entrypoint and terminal frontend; the separate `bkprd` daemon owns panes and backend state. The seven crates below replace the former combined prototype. The previous launcher, Zellij/WASI plugin, runtime input and release packaging are removed. Old APIs and implementation tests are not compatibility requirements; restoring user-visible TUI and harness capabilities from `main` is the current delivery priority.
+`feat/pane-first-mux` is a replacement branch, not a compatibility track. `bkpr` is the user entrypoint and terminal frontend; the separate `bkprd` daemon owns panes and backend state. The native workspace replaces the former combined prototype. The previous launcher, Zellij/WASI plugin, runtime input and release packaging are removed. Old APIs and implementation tests are not compatibility requirements; restoring user-visible TUI and harness capabilities from `main` is the current delivery priority.
 
 `main` and the retained Zellij fork are starting material, not specifications. Inspect relevant current source as a subsystem comes into scope; keep useful code immediately where it forms a coherent module, refactor poor boundaries, and replace designs where better alternatives fit. Do not retain dormant legacy trees merely to preserve them. Record provenance and applicable notices when substantial code is copied. The source ledger below identifies places to look, not mandatory implementations.
 
@@ -12,7 +12,7 @@ The [initial experiment report](engine-proof.md) records historical evidence at 
 
 ## Agreed Cargo workspace
 
-The workspace uses these seven packages, without compatibility aliases or empty placeholder crates. The responsibilities below also identify where later agent, metadata, recovery and remote features belong; their presence in this table does not mean those features are implemented.
+The workspace uses these packages, without compatibility aliases or empty placeholder crates. The responsibilities below also identify where later agent, metadata, recovery and remote features belong; their presence in this table does not mean those features are implemented.
 
 | Package/crate | Kind | Executable | Responsibility |
 | --- | --- | --- | --- |
@@ -23,6 +23,7 @@ The workspace uses these seven packages, without compatibility aliases or empty 
 | `bkpr-core` | Library | — | Backend pane/process lifecycle, multiplexing, workspace/layout registry, harnesses, agent communication, Git/CI and project metadata, persistence/recovery and authority. |
 | `bkpr-protocol` | Library | — | Shared identities, requests/responses, events, capabilities, errors and terminal scene types. No frontend or backend implementation dependencies. |
 | `bkpr-terminal-engine` | Library | — | Backend terminal-emulation adapter: ingest application output, extract canonical state, encode input and expose terminal effects. Adopt compatible upstream Ghostty Rust bindings; do not maintain a parallel generic SDK. |
+| `bkpr-rfb` | Library | — | Decode lossless RFB into a bounded framebuffer over a connected stream. Publish completed updates and send typed input. See [crate guidance](../../crates/bkpr-rfb/AGENTS.md) for dependency evidence and verification. |
 
 Separate crates do not imply separate processes. `bkpr` calls the terminal client library in-process; `bkprd` runs separately. Bare `bkpr` connects to or starts the local daemon and opens the TUI. Management commands remain usable without initializing terminal drawing or requiring a TTY. Closing the client does not terminate backend-owned panes. Remote hosts will run their own server after the endpoint transport and trust contracts are implemented.
 
