@@ -90,6 +90,11 @@ export component ForegroundCatalog inherits Rectangle {
     in-out property <length> workspace-scroll;
     in property <string> catalog-status;
     in property <bool> enabled;
+    in property <bool> preview-sessions;
+    in property <bool> preview-workspaces;
+    in property <length> manage-offset;
+    in property <length> workspace-offset;
+    in property <duration> navigation-duration: Theme.navigation;
     in property <bool> active;
     in property <string> message;
     in property <bool> profile-busy;
@@ -128,15 +133,16 @@ export component ForegroundCatalog inherits Rectangle {
     private property <ConnectedRemote> no-visit;
     private property <bool> confirm-forget;
     private property <string> connection-notice: root.remote-notice(root.host-connections);
-    animate manage-progress, workspace-progress { duration: Theme.navigation; easing: Theme.curve; }
+    animate manage-progress, workspace-progress { duration: root.navigation-duration; easing: Theme.curve; }
     changed enabled => { if (!root.enabled) { root.confirm-forget = false; } }
     changed active => { root.confirm-forget = false; }
     changed managing => { root.confirm-forget = false; }
 
     session-list := SceneScroll {
-        x: (parent.width - self.width) / 2 - max(root.manage-progress, root.workspace-progress) * parent.width;
+        x: (parent.width - self.width) / 2 - (root.preview-sessions ? 0
+            : max(root.manage-progress, root.workspace-progress)) * parent.width;
         width: min(parent.width, 574px); height: parent.height;
-        visible: max(root.manage-progress, root.workspace-progress) < 1;
+        visible: !root.preview-workspaces && (root.preview-sessions || max(root.manage-progress, root.workspace-progress) < 1);
         enabled: root.listing && root.enabled;
         background: Theme.backdrop; clip: true;
         body-height: directory.preferred-height;
@@ -180,7 +186,7 @@ export component ForegroundCatalog inherits Rectangle {
     }
 
     manage := SceneScroll {
-        x: (parent.width - self.width) / 2 + (1 - root.manage-progress) * parent.width;
+        x: (parent.width - self.width) / 2 + (1 - root.manage-progress) * parent.width + root.manage-offset;
         width: min(parent.width, 574px); height: parent.height;
         visible: root.manage-progress > 0;
         enabled: root.managing && root.enabled;
@@ -301,9 +307,10 @@ export component ForegroundCatalog inherits Rectangle {
     }
 
     workspace-list := SceneScroll {
-        x: (parent.width - self.width) / 2 + (1 - root.workspace-progress) * parent.width;
+        x: (parent.width - self.width) / 2 + (root.preview-workspaces ? 0px
+            : (1 - root.workspace-progress) * parent.width + root.workspace-offset);
         width: min(parent.width, 574px); height: parent.height;
-        visible: root.workspace-progress > 0;
+        visible: root.preview-workspaces || root.workspace-progress > 0;
         enabled: root.browsing && root.enabled;
         background: Theme.backdrop; clip: true;
         body-height: workspaces.preferred-height;
@@ -316,10 +323,10 @@ export component ForegroundCatalog inherits Rectangle {
                 title: root.opening ? "Workspaces" : root.overview.session-name;
                 host: root.opening ? "" : root.sessions.host.address; back: true;
             }
-            if root.opening || root.message != "": Text {
+            if root.opening || (root.browsing && root.message != ""): Text {
                 text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
             }
-            if root.browsing && root.overview.workspaces.length == 0: Text {
+            if (root.browsing || root.preview-workspaces) && root.overview.workspaces.length == 0: Text {
                 text: "No workspaces in this session."; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
             }
             for entry[index] in root.overview.workspaces: WorkspaceCard {
@@ -350,7 +357,7 @@ export component ForegroundCatalog inherits Rectangle {
         visible: workspace-list.visible; enabled: (root.browsing || root.opening) && root.enabled;
         label: "Back to sessions"; activated => { root.back(); }
     }
-    if root.browsing: CatalogStatus {
+    if root.browsing || root.preview-workspaces: CatalogStatus {
         x: workspace-list.x + root.gutter;
         y: parent.height - self.height - 16px;
         width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));

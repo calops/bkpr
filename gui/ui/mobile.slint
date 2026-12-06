@@ -44,10 +44,83 @@ component TerminalHeader inherits Rectangle {
     @children
 }
 
+enum BackPage { none, workspaces, manage, profile, profile-confirmation, new-workspace, picker, pane, chat, channels }
+
 component PhoneWindow inherits Window {
-    in property <bool> handle-back;
-    in property <bool> dismiss-keyboard-on-back;
+    in property <bool> native-back-enabled;
+    in property <BackPage> back-page;
+    in property <bool> preview-back: true;
+    out property <bool> can-handle-back: root.back-page != BackPage.none;
+    changed can-handle-back => {
+        if (!root.can-handle-back) { root.cancel-back-gesture(); }
+    }
+
     private property <bool> back-started-with-keyboard;
+    private property <bool> back-tracking;
+    private property <bool> back-valid;
+    private property <BackPage> back-origin;
+    private property <int> back-direction: 1;
+    private property <float> drag-progress;
+    private property <float> peek-progress: root.drag-progress;
+    private property <bool> back-committed;
+    private property <BackPage> back-destination;
+    animate peek-progress {
+        duration: root.back-tracking ? 0ms : Theme.feedback; easing: Theme.curve;
+    }
+
+    changed back-page => {
+        if (root.back-tracking && root.back-origin != root.back-page) {
+            root.back-valid = false;
+            root.drag-progress = 0;
+        }
+    }
+
+    protected function start-back-gesture(edge: int) {
+        root.back-origin = root.back-page;
+        root.back-direction = edge == 1 ? -1 : 1;
+        root.back-committed = false;
+        root.back-valid = root.can-handle-back && root.virtual-keyboard-size.height == 0px;
+        root.back-tracking = true;
+        root.drag-progress = 0;
+    }
+
+    protected function update-back-gesture(progress: float) {
+        if (root.back-tracking && root.back-valid && root.preview-back && root.back-origin == root.back-page) {
+            root.drag-progress = clamp(progress, 0, 1);
+        }
+    }
+
+    protected function cancel-back-gesture() {
+        root.back-tracking = false;
+        root.back-valid = false;
+        root.drag-progress = 0;
+    }
+
+    protected function deliver-back() {
+        // Button navigation has no start event. A gesture that did start stays
+        // bound to its original page, even if an asynchronous update moves us.
+        let commit = root.can-handle-back && root.virtual-keyboard-size.height == 0px
+            && (!root.back-tracking || (root.back-valid && root.back-origin == root.back-page));
+        root.back-committed = commit && root.back-tracking && root.drag-progress > 0;
+        root.cancel-back-gesture();
+        if (commit) {
+            root.commit-back();
+            root.back-destination = root.back-page;
+        }
+    }
+
+    protected pure function back-progress-for(page: BackPage) -> float {
+        return root.back-origin == page && root.back-page == page && !root.back-committed ? root.peek-progress : 0;
+    }
+
+    protected pure function back-offset(page: BackPage) -> length {
+        return root.usable-width * 0.55 * root.back-direction * root.back-progress-for(page);
+    }
+
+    // The destination is already visible at commit. Don't replay the ordinary
+    // slide from its beginning or keep a retired terminal on screen.
+    out property <duration> route-animation: root.back-committed && root.back-destination == root.back-page
+        && root.peek-progress > 0 ? 0ms : Theme.navigation;
     callback commit-back();
     public function focus-navigation() { route-keys.focus(); }
     out property <length> usable-width: max(0px, self.width - self.safe-area-insets.left - self.safe-area-insets.right);
@@ -62,13 +135,13 @@ component PhoneWindow inherits Window {
         route-keys := FocusScope {
             focus-on-tab-navigation: false;
             capture-key-pressed(event) => {
-                if (event.text != Key.Back || !root.handle-back) { return reject; }
-                if (!event.repeat) { root.back-started-with-keyboard = root.dismiss-keyboard-on-back; }
+                if (event.text != Key.Back || root.native-back-enabled || !root.can-handle-back) { return reject; }
+                if (!event.repeat) { root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px; }
                 return accept;
             }
             capture-key-released(event) => {
-                if (event.text == Key.Back && root.handle-back) {
-                    if (root.back-started-with-keyboard || root.dismiss-keyboard-on-back) { root.focus-navigation(); }
+                if (event.text == Key.Back && !root.native-back-enabled && root.can-handle-back) {
+                    if (root.back-started-with-keyboard || root.virtual-keyboard-size.height > 0px) { root.focus-navigation(); }
                     else { root.commit-back(); }
                     root.back-started-with-keyboard = false;
                     return accept;
@@ -76,7 +149,7 @@ component PhoneWindow inherits Window {
                 return reject;
             }
             key-pressed(event) => {
-                if (event.text == Key.Escape && root.handle-back) { root.commit-back(); return accept; }
+                if (event.text == Key.Escape && root.can-handle-back) { root.commit-back(); return accept; }
                 return reject;
             }
             @children
@@ -86,7 +159,22 @@ component PhoneWindow inherits Window {
 }
 
 export component AppWindow inherits PhoneWindow {
-    handle-back: !root.listing;
+    in property <bool> platform-back;
+    native-back-enabled: root.platform-back;
+    out property <bool> handle-back: root.can-handle-back;
+    callback back-availability-changed(bool);
+    changed handle-back => { root.back-availability-changed(root.handle-back); }
+    public function back-started(edge: int) { root.start-back-gesture(edge); }
+    public function back-progressed(progress: float) { root.update-back-gesture(progress); }
+    public function back-cancelled() { root.cancel-back-gesture(); }
+    public function back-invoked() { root.deliver-back(); }
+
+    back-page: root.listing ? BackPage.none
+        : root.configuring ? BackPage.profile : root.attaching ? BackPage.manage
+        : root.naming-workspace ? BackPage.new-workspace : root.picking-agent ? BackPage.picker
+        : root.showing-pane ? BackPage.pane
+        : root.chatting ? (chat.channels-open ? BackPage.channels : BackPage.chat)
+        : BackPage.workspaces;
     commit-back => { root.go-back(); }
     callback show-recording(int);
     callback replay-selected(int);
@@ -160,8 +248,13 @@ export component AppWindow inherits PhoneWindow {
     private property <int> selected-pane: -1;
     private property <float> navigation-progress: root.showing-pane || root.chatting ? 1 : 0;
     animate naming-progress, host-progress, attach-progress, list-progress, navigation-progress {
-        duration: Theme.navigation; easing: Theme.curve;
+        duration: root.route-animation; easing: Theme.curve;
     }
+    private property <bool> reveal-sessions: root.back-progress-for(BackPage.workspaces) > 0
+        || root.back-progress-for(BackPage.manage) > 0;
+    private property <bool> reveal-workspaces: root.back-progress-for(BackPage.pane) > 0
+        || root.back-progress-for(BackPage.chat) > 0;
+    private property <bool> reveal-manage: root.back-progress-for(BackPage.profile) > 0;
 
     private property <ProjectFixture> mux-project: { name: "bkpr", accent: ProjectAccent.blue };
     private property <ProjectFixture> browser-project: { name: "kittybrowser", accent: ProjectAccent.violet };
@@ -288,8 +381,8 @@ export component AppWindow inherits PhoneWindow {
         }
 
         session-list := SceneScroll {
-            x: (parent.width - self.width) / 2 - root.list-progress * parent.width;
-            width: min(parent.width, 574px); visible: root.list-progress < 1;
+            x: (parent.width - self.width) / 2 - (root.reveal-sessions ? 0 : root.list-progress) * parent.width;
+            width: min(parent.width, 574px); visible: root.reveal-sessions || root.list-progress < 1;
             enabled: root.listing; clip: true; background: Theme.backdrop;
             body-height: directory.preferred-height;
             changed body-height => { self.scroll-by(0px); }
@@ -321,14 +414,15 @@ export component AppWindow inherits PhoneWindow {
             label: "Manage sessions"; icon: @image-url("icons/settings.svg");
             x: session-list.x + session-list.width - self.width - root.gutter;
             y: parent.height - self.height - 16px;
-            visible: root.list-progress < 1; enabled: root.listing;
+            visible: session-list.visible; enabled: root.listing;
             activated => { root.navigate(root.selected-workspace, root.attach-route); }
         }
 
         overview := SceneScroll {
-            x: (parent.width - self.width) / 2 + (1 - root.list-progress - root.navigation-progress) * parent.width;
+            x: (parent.width - self.width) / 2 + (root.reveal-workspaces ? 0px
+                : (1 - root.list-progress - root.navigation-progress) * parent.width + root.back-offset(BackPage.workspaces));
             width: min(parent.width, 574px);
-            visible: root.list-progress > 0 && root.navigation-progress < 1;
+            visible: root.reveal-workspaces || (root.list-progress > 0 && root.navigation-progress < 1);
             background: Theme.backdrop;
             clip: true;
 
@@ -361,7 +455,7 @@ export component AppWindow inherits PhoneWindow {
                     HostLabel { host: root.session.host; }
                 }
 
-                for index in (root.listing || root.naming-workspace ? [] : root.members[root.session-index]): WorkspaceCard {
+                for index in (root.listing ? [] : root.members[root.session-index]): WorkspaceCard {
                     workspace: root.workspaces[index];
                     init => {
                         self.expanded = root.entry-workspace == index;
@@ -405,7 +499,7 @@ export component AppWindow inherits PhoneWindow {
         }
 
         Rectangle {
-            x: (1 - root.navigation-progress) * parent.width;
+            x: (1 - root.navigation-progress) * parent.width + root.back-offset(BackPage.pane);
             width: parent.width; height: parent.height;
             visible: root.selected-pane >= 0 && (root.showing-pane || root.navigation-progress > 0);
             property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
@@ -451,10 +545,12 @@ export component AppWindow inherits PhoneWindow {
         }
 
         chat := WorkspaceChat {
-            x: (1 - root.navigation-progress) * parent.width;
+            x: (1 - root.navigation-progress) * parent.width + root.back-offset(BackPage.chat);
             width: parent.width; height: parent.height;
             visible: root.selected-pane <= root.desk-route && (root.chatting || root.navigation-progress > 0);
             active: root.chatting;
+            back-progress: root.back-progress-for(BackPage.channels);
+            navigation-duration: root.route-animation;
             property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
             workspace-name: self.workspace.name;
             samples: root.channel == 0 ? self.workspace.desk : root.channel == 1 ? self.workspace.team : [];
@@ -473,7 +569,8 @@ export component AppWindow inherits PhoneWindow {
         }
 
         attach-page := SceneScroll {
-            x: (parent.width - self.width) / 2 + (1 - root.attach-progress - root.host-progress) * parent.width;
+            x: (parent.width - self.width) / 2 + (root.reveal-manage ? 0px
+                : (1 - root.attach-progress - root.host-progress) * parent.width + root.back-offset(BackPage.manage));
             width: min(parent.width, 574px); visible: root.attach-progress > 0;
             enabled: root.attaching; background: Theme.backdrop; clip: true;
             body-height: attach-content.preferred-height;
@@ -524,7 +621,7 @@ export component AppWindow inherits PhoneWindow {
             label: "Add remote"; icon: @image-url("icons/add.svg");
             x: attach-page.x + attach-page.width - self.width - root.gutter;
             y: parent.height - self.height - 16px;
-            visible: root.attach-progress > 0 && root.host-progress < 1;
+            visible: root.attach-progress > 0 && (root.reveal-manage || root.host-progress < 1);
             enabled: root.attaching;
             activated => {
                 root.editing-remote = root.blank-remote;
@@ -534,7 +631,7 @@ export component AppWindow inherits PhoneWindow {
 
         host-form := PreviewRemotePage {
             width: min(parent.width, 574px); height: parent.height;
-            x: (parent.width - self.width) / 2 + (1 - root.host-progress) * parent.width;
+            x: (parent.width - self.width) / 2 + (1 - root.host-progress) * parent.width + root.back-offset(BackPage.profile);
             visible: root.host-progress > 0; active: root.configuring;
             initial: root.editing-remote;
             cancel => { root.go-back(); }
@@ -544,7 +641,7 @@ export component AppWindow inherits PhoneWindow {
 
         workspace-form := NewWorkspacePage {
             width: min(parent.width, 574px); height: parent.height;
-            x: (parent.width - self.width) / 2 + (1 - root.naming-progress) * parent.width;
+            x: (parent.width - self.width) / 2 + (1 - root.naming-progress) * parent.width + root.back-offset(BackPage.new-workspace);
             visible: root.naming-progress > 0; active: root.naming-workspace;
             session-name: root.session.name;
             cancel => { root.go-back(); }
@@ -560,6 +657,8 @@ export component AppWindow inherits PhoneWindow {
 
         picker := AgentPicker {
             open: root.picking-agent;
+            back-progress: root.back-progress-for(BackPage.picker);
+            navigation-duration: root.route-animation;
             workspace-name: root.workspaces[root.selected-workspace].name;
             agents: root.available-agents;
             chosen(harness) => { root.launch(root.selected-workspace, harness); }
@@ -569,6 +668,16 @@ export component AppWindow inherits PhoneWindow {
 }
 
 export component ForegroundPane inherits PhoneWindow {
+    in property <bool> platform-back;
+    native-back-enabled: root.platform-back;
+    out property <bool> handle-back: root.can-handle-back;
+    callback back-availability-changed(bool);
+    changed handle-back => { root.back-availability-changed(root.handle-back); }
+    public function back-started(edge: int) { root.start-back-gesture(edge); }
+    public function back-progressed(progress: float) { root.update-back-gesture(progress); }
+    public function back-cancelled() { root.cancel-back-gesture(); }
+    public function back-invoked() { root.deliver-back(); }
+
     in property <bool> manual-connection;
     in property <bool> device-key-controls;
     in property <bool> active;
@@ -604,7 +713,7 @@ export component ForegroundPane inherits PhoneWindow {
     callback open-workspace-chat(string);
     in property <bool> reading-chat;
     private property <float> chat-progress: root.reading-chat ? 1 : 0;
-    animate chat-progress { duration: Theme.navigation; easing: Theme.curve; }
+    animate chat-progress { duration: root.route-animation; easing: Theme.curve; }
     in property <string> chat-session;
     in property <string> chat-workspace;
     in property <string> chat-channel-id;
@@ -674,7 +783,8 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> key-error;
     private property <bool> watching: root.route == CatalogRoute.pane;
     private property <float> profile-progress: root.profile-open ? 1 : 0;
-    animate profile-progress { duration: Theme.navigation; easing: Theme.curve; }
+    animate profile-progress { duration: root.route-animation; easing: Theme.curve; }
+    private property <bool> reveal-workspaces: root.back-progress-for(BackPage.pane) > 0;
     callback manage-key(bool);
     callback toggle-connection(string, bool);
     callback retry-connection(string);
@@ -686,10 +796,16 @@ export component ForegroundPane inherits PhoneWindow {
     preferred-width: 430px;
     preferred-height: 840px;
     background: Theme.inset;
-    dismiss-keyboard-on-back: root.terminal-keyboard-visible;
-    handle-back: root.manual-connection && root.route != CatalogRoute.sessions && !root.profile-open;
+    back-page: !root.manual-connection ? BackPage.none
+        : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
+        : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
+        : root.watching ? BackPage.pane
+        : root.route == CatalogRoute.manage ? BackPage.manage
+        : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
+    preview-back: !root.profile-open || (!root.profile-busy && root.can-connect);
     commit-back => {
-        if (root.reading-chat) { connected-chat.go-back(); }
+        if (root.profile-open) { profile.go-back(); }
+        else if (root.reading-chat) { connected-chat.go-back(); }
         else { root.navigate-back(); }
     }
     changed route => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
@@ -697,9 +813,14 @@ export component ForegroundPane inherits PhoneWindow {
     public function restore-navigation-focus() { root.focus-navigation(); }
     if root.manual-connection: ForegroundCatalog {
         width: root.usable-width; height: root.usable-height;
-        visible: !root.watching;
+        visible: !root.watching || root.reveal-workspaces;
         enabled: root.can-connect && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
+        preview-sessions: root.back-progress-for(BackPage.manage) > 0 || root.back-progress-for(BackPage.workspaces) > 0;
+        preview-workspaces: root.reveal-workspaces;
+        manage-offset: root.back-offset(BackPage.manage);
+        workspace-offset: root.back-offset(BackPage.workspaces);
+        navigation-duration: root.route-animation;
         saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
         host-connections: root.host-connections; catalog-status: root.catalog-status;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
@@ -726,7 +847,14 @@ export component ForegroundPane inherits PhoneWindow {
         manage-key(forget) => { root.manage-key(forget); }
         back => { root.navigate-back(); }
     }
-    VerticalLayout {
+    Rectangle {
+        x: pane-surface.x; y: pane-surface.y;
+        visible: root.reveal-workspaces;
+        width: pane-surface.width; height: pane-surface.height;
+        background: Theme.inset;
+    }
+    pane-surface := VerticalLayout {
+        x: root.back-offset(BackPage.pane);
         visible: root.pane-visible;
         width: root.usable-width; height: root.usable-height;
         TerminalHeader {
@@ -792,10 +920,12 @@ export component ForegroundPane inherits PhoneWindow {
         }
     }
     connected-chat := WorkspaceChat {
-        x: (1 - root.chat-progress) * root.usable-width;
+        x: (1 - root.chat-progress) * root.usable-width + root.back-offset(BackPage.chat);
         width: root.usable-width; height: root.usable-height;
         visible: root.chat-progress > 0;
         active: root.reading-chat && root.can-connect;
+        back-progress: root.back-progress-for(BackPage.channels);
+        navigation-duration: root.route-animation;
         connected: true; writable: root.chat-writable;
         draft-editable: root.chat-draft-editable;
         native-focus-commits-preedit: root.native-focus-commits-preedit;
@@ -817,11 +947,12 @@ export component ForegroundPane inherits PhoneWindow {
         newer => { root.read-page(1); }
         retry => { root.retry-chat(); }
     }
-    HostProfilePage {
-        x: (1 - root.profile-progress) * root.usable-width;
+    profile := HostProfilePage {
+        x: (1 - root.profile-progress) * root.usable-width + root.back-offset(BackPage.profile);
         width: root.usable-width; height: root.usable-height;
         visible: root.profile-progress > 0;
         active: root.profile-open; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
+        confirmation-back-progress: root.back-progress-for(BackPage.profile-confirmation);
         error-message: root.profile-error;
         save(value) => { root.save-profile(value); }
         cancel => { root.cancel-profile(); }

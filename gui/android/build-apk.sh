@@ -39,15 +39,65 @@ if ! grep -Fxq "Pkg.Revision = $ndk_version" "$ANDROID_NDK_HOME/source.propertie
     printf 'The pinned Skia Android binaries require NDK %s; got %s\n' "$ndk_version" "$ANDROID_NDK_HOME" >&2
     exit 1
 fi
-cargo ndk --target "$abi" --platform 26 rustc --locked --lib --jobs 8 "${features[@]}" -- -C link-arg=-Wl,-z,defs
 case "$abi" in
     arm64-v8a) triple=aarch64-linux-android ;;
     x86_64) triple=x86_64-linux-android ;;
 esac
 
 umask 077
+mkdir -p "$CARGO_TARGET_DIR"
 stage=$(mktemp -d "$CARGO_TARGET_DIR/apk.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+
+mkdir "$stage/classes"
+javac --release 8 -classpath "$ANDROID_JAR" -d "$stage/classes" \
+    java/dev/bkpr/android/BkprActivity.java
+jar --create --file "$stage/classes.jar" -C "$stage/classes" .
+java -cp "$ANDROID_D8_JAR" com.android.tools.r8.D8 --min-api 26 --lib "$ANDROID_JAR" \
+    --output "$stage" "$stage/classes.jar"
+
+# Apply the native Android Back patches to private copies of the pinned Slint crates.
+# Cargo's paths override preserves the locked registry graph; never patch its cache.
+slint_version=1.19.1
+slint_crates=(i-slint-backend-android-activity i-slint-core)
+slint_patches=("slint-android-$slint_version-back.patch" "slint-core-$slint_version-touch-cancel.patch")
+manifests=$(
+    cargo metadata --locked --format-version 1 --filter-platform "$triple" "${features[@]}" |
+        python3 -c '
+import json
+import sys
+
+version, *names = sys.argv[1:]
+manifests = {
+    package["name"]: package["manifest_path"]
+    for package in json.load(sys.stdin)["packages"]
+    if package["version"] == version
+}
+for name in names:
+    if name not in manifests:
+        sys.exit(f"Review the Android Back patch for the new {name} version")
+    print(manifests[name])
+' "$slint_version" "${slint_crates[@]}"
+)
+mapfile -t slint_manifests <<< "$manifests"
+slint_overrides=()
+for index in "${!slint_crates[@]}"; do
+    slint_patch=${slint_patches[index]}
+    read -r patch_hash _ < <(sha256sum "$slint_patch")
+    slint_override="$CARGO_TARGET_DIR/${slint_crates[index]}-$slint_version-$patch_hash"
+    if [[ ! -d $slint_override ]]; then
+        mkdir "$stage/slint"
+        cp -R -- "$(dirname "${slint_manifests[index]}")/." "$stage/slint"
+        patch --directory "$stage/slint" --strip=1 --forward --fuzz=0 < "$slint_patch"
+        mv -T -- "$stage/slint" "$slint_override"
+    fi
+    slint_overrides+=("$slint_override")
+done
+python3 -c 'import json, sys; print("paths=" + json.dumps(sys.argv[1:], ensure_ascii=False))' \
+    "${slint_overrides[@]}" > "$stage/cargo.toml"
+cargo ndk --target "$abi" --platform 26 rustc --config "$stage/cargo.toml" --locked --lib --jobs 8 \
+    "${features[@]}" -- -C link-arg=-Wl,-z,defs
+
 mkdir -p "$stage/assets/licenses"
 cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
     ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
@@ -82,7 +132,11 @@ rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
 library="lib/$abi/libbkpr_mobile_android.so"
 mkdir -p "$stage/$(dirname "$library")"
 ln -s "$CARGO_TARGET_DIR/$triple/debug/libbkpr_mobile_android.so" "$stage/$library"
-(cd "$stage" && zip -q -0 unaligned.apk "$library")
+(
+    cd "$stage"
+    zip -q unaligned.apk classes.dex
+    zip -q -0 unaligned.apk "$library"
+)
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/preview.apk"
 
 keystore="$CARGO_TARGET_DIR/debug.keystore"

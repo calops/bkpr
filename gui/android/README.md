@@ -22,6 +22,8 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 nix develop --impure
 
 Build `x86_64` instead for an existing x86-64 emulator. The APK and its private debug keystore go under `target/gui-android/`. Keep the keystore to reinstall with `adb install -r`; do not share it. The build does not install or launch the app. It can fetch developer dependencies on a cold build; the installed APK runs offline.
 
+Both flavors launch `dev.bkpr.android.BkprActivity`, a small `NativeActivity` subclass, and still render with Slint. The APK builder applies the [Slint Android Back patch](slint-android-1.19.1-back.patch) and [touch cancellation fix](slint-core-1.19.1-touch-cancel.patch) to private copies of the locked Slint 1.19.1 sources. The native patch leaves Android in charge at the app root and lets touchscreen moves reach `DecorView`, where Android 15+ generates gesture progress. Once Android starts Back, Slint yields its touch stream; the core patch ensures a cancelled touch never acts like a tap, including when Android dismisses or restores the IME. Slint still handles keyboard input, IME composition and insets. Use the APK builder rather than invoking Cargo directly for Android.
+
 The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 debug APKs, verifies NativeActivity, signatures and permissions, then starts a disposable x86-64 API 35 emulator. The offline exercise captures navigation, replay, rotation, Back and Home/resume. APK artifacts are retained for three days; emulator screenshots and receipts for seven. It never uploads to Play.
 
 The workflow runs on PRs and pushes to `main`, `unstable` or a `v0.*` release tag. New runs cancel older runs of this workflow for the same ref. **Android preview** also supports manual dispatch.
@@ -105,10 +107,19 @@ serial=YOUR_TEST_DEVICE_SERIAL
 adb -s "$serial" shell getprop ro.product.cpu.abilist
 adb -s "$serial" shell getprop ro.build.version.sdk
 adb -s "$serial" install -r "$apk"
-adb -s "$serial" shell am start -W -n dev.bkpr.preview/android.app.NativeActivity
+adb -s "$serial" shell am start -W -n dev.bkpr.preview/dev.bkpr.android.BkprActivity
 ```
 
 With network disabled on the test device, confirm **Sessions** appears. Open **Workbench**, expand a workspace, then tap a pane. Confirm **Recorded pane · offline**, the prompt glyphs and the Kitty image. Step forward through the recording: look for a sparse text change, scroll, full redraw and image move, replacement and removal. Step back and restart from the frame counter, then use the in-app Back button to return. Rotate the device and reopen the pane: the grid should scale without reflow, and controls should still respond to touch. For launch errors, inspect `adb -s "$serial" logcat -d` for `Bkpr mobile preview` or `AndroidRuntime`.
+
+On Android 14+ with gesture navigation, drag slowly from either system edge on a nested page to reveal the previous page. Reverse and release below the commit threshold: the same pane, scroll position, editor draft or other active content must remain. Complete the gesture to go back once. At **Sessions**, Back belongs to Android (including its back-to-home animation when available). Android 13 and three-button navigation invoke Back without progress; Android 8–12 use the legacy Back key. In the foreground app, while an IME is open, the first Back must hide it without sending or losing the draft; the next Back performs navigation.
+
+On an already launched private `bkpr-local` emulator showing **Sessions**, the isolated offline gesture proof can capture screenshots and receipts without reinstalling. The launcher callback environment must supply `HOME`, `ANDROID_USER_HOME`, `ANDROID_ADB_SERVER_PORT`, `ANDROID_SERIAL`, and `adb` on `PATH`; install Python Pillow and English Tesseract for the controller.
+
+```sh
+python3 -I gui/android/smoke/offline.py --installed-predictive-back \
+  --serial "$ANDROID_SERIAL" --apk PATH --out NEW_DIR
+```
 
 When finished, remove only the preview from the selected test device:
 

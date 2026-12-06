@@ -1,0 +1,274 @@
+Slint 1.19.1 (5d235f5fbf237c74d18c1c6af4dd1821fe46acd0),
+internal/backends/android-activity. Source files retain their upstream SPDX
+GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0.
+
+The Bkpr Android host registers Android Back only for its active inner route.
+Remove Slint's unconditional commit-only registration and its finish() fallback
+so Android keeps ownership at the root. Preserve legacy keys, IME and insets.
+On API 35+, keep the native queue from swallowing the touchscreen moves that
+DecorView needs to generate progress. When Android confirms Back, cancel Slint's
+partial recognizer stream instead of exposing an app release or tap.
+
+--- a/java/SlintAndroidJavaHelper.java
++++ b/java/SlintAndroidJavaHelper.java
+@@ -40,7 +40,6 @@
+ import android.widget.FrameLayout;
+ import android.widget.ImageView;
+ import android.widget.PopupWindow;
+-import android.window.OnBackInvokedDispatcher;
+ import java.util.List;
+ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.FutureTask;
+@@ -512,12 +511,6 @@
+         } else {
+             rootView.getViewTreeObserver().addOnGlobalLayoutListener(this::dispatchLayoutInsets);
+         }
+-        // On API 34+, Back arrives via OnBackInvokedDispatcher; forward
+-        // it into Slint's key-event pipeline.
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+-            mActivity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, SlintAndroidJavaHelper::onBackInvoked);
+-        }
+     }
+ 
+     private View rootView() {
+@@ -596,13 +589,6 @@
+         });
+     }
+ 
+-    // Called from Rust when an OnBackInvokedCallback fires and Slint's key
+-    // dispatch reports the Back key as unhandled — preserves the legacy
+-    // Back-closes-the-activity default.
+-    public void finish_activity() {
+-        mActivity.runOnUiThread(mActivity::finish);
+-    }
+-
+     public static native void updateText(String text, int cursorPosition, int anchorPosition, int preeditStart,
+             int preeditEnd);
+ 
+@@ -612,8 +598,6 @@
+ 
+     public static native void setFontScale(float fontScale);
+ 
+-    public static native void onBackInvoked();
+-
+     public static native void moveCursorHandle(int id, int posX, int posY);
+ 
+     public static native void popupMenuAction(int id);
+--- a/javahelper.rs
++++ b/javahelper.rs
+@@ -20,7 +20,7 @@
+ use i_slint_core::item_rendering::HasFont;
+ use i_slint_core::items::{CapitalizationMode, ColorScheme, InputType};
+ use i_slint_core::lengths::{LogicalLength, PhysicalEdges};
+-use i_slint_core::platform::{Key, WindowAdapter, WindowEvent, WindowEventDispatchResult};
++use i_slint_core::platform::WindowAdapter;
+ use jni::objects::{JClass, JClassLoader, JString, LoaderContext};
+ use jni::sys::{jfloat, jint};
+ use jni::{Env, JavaVM, bind_java_type};
+@@ -80,12 +80,8 @@
+         fn get_view_rect {
+             name = "get_view_rect",
+             sig = () -> AndroidRect,
+         },
+-        fn finish_activity {
+-            name = "finish_activity",
+-            sig = (),
+-        },
+         fn hide_keyboard {
+             name = "hide_keyboard",
+             sig = (),
+         },
+@@ -140,12 +136,8 @@
+         pub static fn move_cursor_handle {
+             sig = (id: jint, pos_x: jint, pos_y: jint) -> (),
+             fn = callback_move_cursor_handle,
+         },
+-        pub static fn on_back_invoked {
+-            sig = () -> (),
+-            fn = callback_on_back_invoked,
+-        },
+         pub static fn popup_menu_action {
+             sig = (id: jint) -> (),
+             fn = callback_popup_menu_action,
+         },
+@@ -687,14 +679,6 @@
+             Ok((!text.is_null()).then(|| text.to_string()))
+         })
+     }
+-
+-    /// Ask the Activity to finish. Used from `callback_on_back_invoked` when
+-    /// Slint's key dispatch reports the Back key as unhandled so we preserve
+-    /// the legacy Back-closes-the-activity behavior even under the
+-    /// OnBackInvokedCallback flow.
+-    pub fn finish_activity(&self) -> Result<(), jni::errors::Error> {
+-        self.with_jni_env(|env, helper| helper.finish_activity(env))
+-    }
+ }
+ 
+ fn callback_update_text<'local>(
+@@ -931,32 +915,6 @@
+     Ok(())
+ }
+ 
+-fn callback_on_back_invoked<'local>(
+-    _env: &mut Env<'local>,
+-    _class: JClass<'local>,
+-) -> Result<(), jni::errors::Error> {
+-    // Forward Back as a Key.Back KeyPressed + KeyReleased pair; fall back to
+-    // Activity.finish() if unhandled.
+-    let _ = i_slint_core::api::invoke_from_event_loop(move || {
+-        if let Some(adaptor) = CURRENT_WINDOW.with_borrow(|x| x.upgrade()) {
+-            let text: SharedString = Key::Back.into();
+-            let pressed = adaptor
+-                .window
+-                .dispatch_event_with_result(WindowEvent::KeyPressed { text: text.clone() });
+-            let released =
+-                adaptor.window.dispatch_event_with_result(WindowEvent::KeyReleased { text });
+-            let handled = matches!(pressed, Ok(WindowEventDispatchResult::Accepted))
+-                || matches!(released, Ok(WindowEventDispatchResult::Accepted));
+-            if !handled {
+-                if let Err(e) = adaptor.java_helper.finish_activity() {
+-                    i_slint_core::debug_log!("finish_activity failed: {e:#?}");
+-                }
+-            }
+-        }
+-    });
+-    Ok(())
+-}
+-
+ fn callback_set_insets<'local>(
+     _env: &mut Env<'local>,
+     _class: JClass<'local>,
+--- a/lib.rs
++++ b/lib.rs
+@@ -39,6 +39,14 @@
+     static CURRENT_WINDOW: RefCell<Weak<AndroidWindowAdapter>> = RefCell::new(Default::default());
+ }
+ 
++/// Yield the current Slint touch stream after Android starts a touchscreen Back gesture.
++/// Call on the Slint event thread; the next sample cancels Slint's touch without releasing it.
++pub fn yield_touch_to_system_back() {
++    if let Some(window) = CURRENT_WINDOW.with_borrow(Weak::upgrade) {
++        window.yield_touch_to_system_back();
++    }
++}
++
+ pub struct AndroidPlatform {
+     app: AndroidApp,
+     window: Rc<AndroidWindowAdapter>,
+--- a/androidwindowadapter.rs
++++ b/androidwindowadapter.rs
+@@ -26,6 +26,14 @@
+ use std::rc::Rc;
+ use std::sync::Arc;
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum TouchRoute {
++    Idle,
++    Slint,
++    CancelSlint,
++    Android,
++}
++
+ struct LongPressDetection {
+     _timer: Timer,
+     position: LogicalPosition,
+@@ -52,6 +60,8 @@
+     /// Whether a long press selected text and the text selection menu waits for the finger to lift.
+     show_menu_on_release: Cell<bool>,
+     last_pressed_state: Cell<ButtonState>,
++    touch_route: Cell<TouchRoute>,
++    decor_back_progress: bool,
+ 
+     /// Pending dead-key accent from `KeyMapChar::CombiningAccent`, composed with
+     /// the next Unicode key.
+@@ -229,10 +239,18 @@
+             long_press: RefCell::default(),
+             show_menu_on_release: Cell::new(false),
+             last_pressed_state: Cell::new(ButtonState(0)),
++            touch_route: Cell::new(TouchRoute::Idle),
++            decor_back_progress: AndroidApp::sdk_version() >= 35,
+             pending_dead_key: Cell::new(None),
+         })
+     }
+ 
++    pub(super) fn yield_touch_to_system_back(&self) {
++        if self.touch_route.get() == TouchRoute::Slint {
++            self.touch_route.set(TouchRoute::CancelSlint);
++        }
++    }
++
+     pub fn process_event(&self, event: &PollEvent<'_>) -> Result<ControlFlow<()>, PlatformError> {
+         let queue = std::mem::take(&mut *self.event_queue.lock().unwrap());
+         for e in queue {
+@@ -343,6 +361,32 @@
+                     None => InputStatus::Unhandled,
+                 },
+                 InputEvent::MotionEvent(motion_event) => {
++                    let mut action = motion_event.action();
++                    let touchscreen =
++                        motion_event.source() == android_activity::input::Source::Touchscreen;
++                    let mut handing_off = false;
++                    if touchscreen {
++                        let route = self.touch_route.get();
++                        match action {
++                            MotionAction::Down => self.touch_route.set(TouchRoute::Slint),
++                            MotionAction::Up | MotionAction::Cancel | MotionAction::Outside => {
++                                self.touch_route.set(TouchRoute::Idle);
++                            }
++                            _ if route == TouchRoute::CancelSlint => {
++                                self.touch_route.set(TouchRoute::Android);
++                            }
++                            _ => {}
++                        }
++                        if action != MotionAction::Down {
++                            if route == TouchRoute::Android {
++                                return InputStatus::Unhandled;
++                            }
++                            if route == TouchRoute::CancelSlint {
++                                action = MotionAction::Cancel;
++                                handing_off = true;
++                            }
++                        }
++                    }
+                     let offset = self.offset.get();
+                     let scale = self.window.scale_factor();
+                     let touch_pos = |x: f32, y: f32| {
+@@ -360,7 +404,7 @@
+                             touch_pos(p.x(), p.y())
+                         };
+ 
+-                    match motion_event.action() {
++                    match action {
+                         MotionAction::ButtonPress => {
+                             result = self
+                                 .window
+@@ -494,7 +538,13 @@
+                                     },
+                                 ));
+                             }
+-                            InputStatus::Handled
++                            // Android 15+ generates Back progress in DecorView, after the
++                            // native input queue. Finish touchscreen moves unhandled.
++                            if touchscreen && self.decor_back_progress {
++                                InputStatus::Unhandled
++                            } else {
++                                InputStatus::Handled
++                            }
+                         }
+                         MotionAction::PointerDown => {
+                             // A second finger means no long-press.
+@@ -559,7 +609,11 @@
+                                     },
+                                 ));
+                             }
+-                            InputStatus::Handled
++                            if handing_off {
++                                InputStatus::Unhandled
++                            } else {
++                                InputStatus::Handled
++                            }
+                         }
+                         MotionAction::Scroll => {
+                             let scroll_factors = self

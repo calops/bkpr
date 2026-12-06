@@ -20,7 +20,8 @@ if TYPE_CHECKING:
     from PIL.Image import Image
 
 PACKAGE = "dev.bkpr.foreground"
-ACTIVITY = f"{PACKAGE}/android.app.NativeActivity"
+ACTIVITY_CLASS = "dev.bkpr.android.BkprActivity"
+ACTIVITY = f"{PACKAGE}/{ACTIVITY_CLASS}"
 SERIAL = "emulator-5556"
 AVD = "bkpr-ci"
 DEVICE_KEY_TYPE = b"ecdsa-sha2-nistp256"
@@ -149,7 +150,7 @@ class AndroidLab:
         if (requested != ["uses-permission: name='android.permission.INTERNET'"]
                 or not badging or not badging[0].startswith(f"package: name='{PACKAGE}' ")
                 or "application-debuggable" not in badging
-                or not any(line.startswith("launchable-activity: name='android.app.NativeActivity'")
+                or not any(line.startswith(f"launchable-activity: name='{ACTIVITY_CLASS}'")
                            for line in badging)):
             raise RuntimeError("APK must be the debuggable foreground NativeActivity with only INTERNET")
         self.receipt["apk"] = {"package": PACKAGE, "sha256": digest(apk),

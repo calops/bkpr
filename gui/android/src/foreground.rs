@@ -1,4 +1,4 @@
-use crate::device_key::DeviceKeys;
+use crate::{back, device_key::DeviceKeys};
 use anyhow::{Context, Result, ensure};
 use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
 use bkpr_mobile_preview::ForegroundPane;
@@ -181,7 +181,8 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let configuration = app.config();
     let initial_keyboard = hardware_keyboard(&configuration);
     let events = listener.clone();
-    slint::android::init_with_event_listener(app, move |event| {
+    slint::android::init_with_event_listener(app.clone(), move |event| {
+        back::activity_event(event);
         if let Some(host) = events.borrow().upgrade() {
             if matches!(event, PollEvent::Main(MainEvent::ConfigChanged { .. })) {
                 host.view
@@ -225,6 +226,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     view.set_device_key_controls(true);
     view.set_can_connect(false);
     view.set_message("Foreground pane browser".into());
+    let _back = back::Binding::new(app, &view).map_err(|error| error.to_string())?;
     let host = Rc::new(Host {
         view,
         browser,

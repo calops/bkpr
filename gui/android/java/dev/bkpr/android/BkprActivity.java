@@ -1,0 +1,161 @@
+package dev.bkpr.android;
+
+import android.app.NativeActivity;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.FrameLayout;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
+
+/** Android owns gesture recognition, IME Back and Back at the root. */
+public final class BkprActivity extends NativeActivity {
+    private static final int STARTED = 0;
+    private static final int PROGRESSED = 1;
+    private static final int CANCELLED = 2;
+    private static final int INVOKED = 3;
+
+    private BackRegistration back;
+    private boolean resumed;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            back = new BackRegistration(this);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        refreshBack();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        refreshBack();
+        super.onPause();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        refreshBack();
+    }
+
+    private void refreshBack() {
+        if (back != null) {
+            back.update();
+        }
+    }
+
+    // Called on the Slint thread; only the Android UI thread may change registration.
+    private void setBackRoute(long owner, boolean enabled) {
+        runOnUiThread(() -> {
+            if (back != null && !isDestroyed()) {
+                back.owner = owner;
+                back.enabled = enabled;
+                back.update();
+            }
+        });
+    }
+
+    private static native void dispatchBack(long owner, int phase, int edge, float progress,
+            boolean fromTouch);
+
+    // Keep references to post-32 Android APIs out of the NativeActivity's legacy path.
+    private static final class BackRegistration {
+        private final BkprActivity activity;
+        private final OnBackInvokedDispatcher dispatcher;
+        private long owner;
+        private boolean enabled;
+        private boolean imeVisible;
+        private Entry current;
+
+        BackRegistration(BkprActivity activity) {
+            this.activity = activity;
+            dispatcher = activity.getOnBackInvokedDispatcher();
+            View insetsObserver = new View(activity);
+            // Slint already observes the decor insets. Observe on a child without replacing
+            // its listener or consuming the IME's insets.
+            insetsObserver.setOnApplyWindowInsetsListener((view, insets) -> {
+                imeVisible = insets.isVisible(WindowInsets.Type.ime());
+                update();
+                return insets;
+            });
+            activity.addContentView(insetsObserver, new FrameLayout.LayoutParams(0, 0));
+        }
+
+        void update() {
+            boolean shouldRegister = enabled && activity.resumed && activity.hasWindowFocus()
+                    && !imeVisible;
+            if (current != null && (!shouldRegister || current.owner != owner)) {
+                Entry retiring = current;
+                current = null;
+                dispatcher.unregisterOnBackInvokedCallback(retiring);
+                retiring.cancel();
+            }
+            if (shouldRegister && current == null) {
+                current = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                        ? new AnimatedEntry(this) : new Entry(this);
+                dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        current);
+            }
+        }
+    }
+
+    private static class Entry implements OnBackInvokedCallback {
+        final BackRegistration registration;
+        final long owner;
+        boolean started;
+
+        Entry(BackRegistration registration) {
+            this.registration = registration;
+            owner = registration.owner;
+        }
+
+        @Override public void onBackInvoked() {
+            if (registration.current == this) {
+                started = false;
+                dispatchBack(owner, INVOKED, 0, 0, false);
+            }
+        }
+
+        void cancel() {
+            if (started) {
+                started = false;
+                dispatchBack(owner, CANCELLED, 0, 0, false);
+            }
+        }
+    }
+
+    private static final class AnimatedEntry extends Entry implements OnBackAnimationCallback {
+        AnimatedEntry(BackRegistration registration) {
+            super(registration);
+        }
+
+        @Override public void onBackStarted(BackEvent event) {
+            if (registration.current == this) {
+                started = true;
+                float x = event.getTouchX();
+                float y = event.getTouchY();
+                // Button dispatch can report the origin rather than NaN on Android 15.
+                boolean fromTouch = Float.isFinite(x) && Float.isFinite(y) && (x != 0 || y != 0);
+                dispatchBack(owner, STARTED, event.getSwipeEdge() == BackEvent.EDGE_RIGHT ? 1 : 0,
+                        0, fromTouch);
+            }
+        }
+
+        @Override public void onBackProgressed(BackEvent event) {
+            if (started && registration.current == this) {
+                dispatchBack(owner, PROGRESSED, 0, event.getProgress(), false);
+            }
+        }
+
+        @Override public void onBackCancelled() {
+            cancel();
+        }
+    }
+}

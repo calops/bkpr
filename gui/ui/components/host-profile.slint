@@ -13,12 +13,13 @@ export component HostProfilePage inherits Rectangle {
     in property <bool> active;
     in property <bool> busy;
     in property <string> error-message;
+    in property <float> confirmation-back-progress;
     callback save(HostDraft);
     callback cancel();
 
     private property <bool> has-profile: root.initial.address != "";
     private property <bool> available: root.active && !root.busy;
-    private property <bool> confirming-replacement;
+    out property <bool> confirming-replacement;
     private property <bool> editing: !root.confirming-replacement;
     private property <bool> focus-on-open;
 
@@ -48,7 +49,7 @@ export component HostProfilePage inherits Rectangle {
         scroll.scroll-by(-scroll.body-height);
     }
 
-    function back() {
+    public function go-back() {
         if (root.available) {
             if (root.editing) { root.cancel(); }
             else { root.confirming-replacement = false; }
@@ -78,8 +79,8 @@ export component HostProfilePage inherits Rectangle {
         height: parent.height;
         focus-on-tab-navigation: false;
         key-pressed(event) => {
-            if (root.active && (event.text == Key.Escape || event.text == Key.Back)) {
-                root.back();
+            if (root.active && event.text == Key.Escape) {
+                root.go-back();
                 return accept;
             }
             return reject;
@@ -188,6 +189,7 @@ export component HostProfilePage inherits Rectangle {
                             wrap: char-wrap;
                         }
                         if !root.editing: Text {
+                            opacity: 1 - root.confirmation-back-progress;
                             text: "Replace this saved SSH profile? This updates its endpoint and trusted public key on this device.";
                             min-width: 0px;
                             color: Theme.ink;
@@ -197,12 +199,13 @@ export component HostProfilePage inherits Rectangle {
 
                         HorizontalLayout {
                             spacing: 8px;
+                            opacity: 1 - root.confirmation-back-progress;
                             PillButton {
                                 caption: root.editing ? "Cancel" : "Replace";
                                 label: root.editing ? "Cancel editing" : "Confirm replacement of the saved SSH profile";
                                 enabled: root.available;
                                 activated => {
-                                    if (root.editing) { root.back(); }
+                                    if (root.editing) { root.go-back(); }
                                     else {
                                         root.confirming-replacement = false;
                                         root.submit();
@@ -217,7 +220,7 @@ export component HostProfilePage inherits Rectangle {
                                 primary: root.editing;
                                 enabled: root.available;
                                 activated => {
-                                    if (!root.editing) { root.back(); }
+                                    if (!root.editing) { root.go-back(); }
                                     else if (root.has-profile) { root.confirm-replacement(); }
                                     else { root.submit(); }
                                 }
@@ -233,7 +236,7 @@ export component HostProfilePage inherits Rectangle {
             page-offset: scroll.x;
             label: root.editing ? "Back to manage sessions" : "Keep editing SSH profile";
             enabled: root.available;
-            activated => { root.back(); }
+            activated => { root.go-back(); }
         }
     }
 }

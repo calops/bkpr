@@ -565,6 +565,7 @@ dependencies = [
  "anyhow",
  "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
+ "i-slint-backend-android-activity",
  "jni 0.22.4",
  "slint",
 ]

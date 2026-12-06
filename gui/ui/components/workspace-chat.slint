@@ -99,6 +99,8 @@ export component WorkspaceChat inherits Rectangle {
     in property <[string]> posted;
     in property <string> draft;
     in property <bool> active;
+    in property <float> back-progress;
+    in property <duration> navigation-duration: Theme.navigation;
     in property <bool> connected;
     in property <bool> writable;
     in property <bool> draft-editable: true;
@@ -173,8 +175,9 @@ export component WorkspaceChat inherits Rectangle {
     private property <int> applied-history-revision;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
     in-out property <bool> channels-open;
-    private property <float> menu-progress: root.channels-open ? 1 : 0;
-    animate menu-progress { duration: Theme.navigation; easing: Theme.curve; }
+    private property <float> menu-openness: root.channels-open ? 1 : 0;
+    private property <float> menu-progress: root.menu-openness * (1 - root.back-progress);
+    animate menu-openness { duration: root.navigation-duration; easing: Theme.curve; }
     function set-scroll-position(y: length) {
         root.user-scrolling = false;
         root.observed-scroll-y = clamp(y, thread.bottom, thread.top);

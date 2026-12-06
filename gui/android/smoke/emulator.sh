@@ -32,7 +32,7 @@ export ADB_USB=0 ADB_MDNS=0 ADB_EMU=0
 [[ -x "$ANDROID_HOME/emulator/emulator" && -s "$ANDROID_HOME/system-images/android-35/default/x86_64/system.img" ]]
 printf 'no\n' | "$avdmanager" create avd --name bkpr-ci --package "$image" --device pixel_6
 config="$ANDROID_AVD_HOME/bkpr-ci.avd/config.ini"
-{ grep -v '^hw\.keyboard=' "$config"; printf 'hw.keyboard=%s\n' "$keyboard"; } > "$config.new"
+{ grep -vE '^hw\.(keyboard|mainKeys)=' "$config"; printf 'hw.keyboard=%s\nhw.mainKeys=no\n' "$keyboard"; } > "$config.new"
 mv -- "$config.new" "$config"
 # adb emu reads this emulator's console token from HOME. Share only the
 # disposable home with the test drivers, never the CI account's home.

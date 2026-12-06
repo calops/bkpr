@@ -87,6 +87,7 @@ avd.ini.displayname=Bkpr Android Lab
 abi.type=x86_64
 hw.cpu.arch=x86_64
 hw.keyboard=$keyboard
+hw.mainKeys=no
 hw.lcd.width=1080
 hw.lcd.height=2160
 hw.lcd.density=420
@@ -138,7 +139,7 @@ if [[ $foreground ]]; then
     device install "$foreground"
     app=dev.bkpr.foreground
 fi
-launch=$(device shell am start -W -n "$app/android.app.NativeActivity")
+launch=$(device shell am start -W -n "$app/dev.bkpr.android.BkprActivity")
 printf '%s\n' "$launch"
 [[ $launch == *'Status: ok'* ]] || fail "Could not launch $app."
 echo "Private ADB: adb -P $ANDROID_ADB_SERVER_PORT -s $ANDROID_SERIAL (keep this launcher running)." >&2
