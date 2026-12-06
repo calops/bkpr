@@ -322,6 +322,7 @@ version = "0.12.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
+ "bkpr-rfb",
  "bkpr-tui-framework",
  "devicons",
  "dirs",

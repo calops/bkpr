@@ -217,6 +217,7 @@ impl Connector for LocalConnector {
 pub struct Endpoint {
     connector: Arc<dyn Connector>,
     lease: Arc<Lease>,
+    graphical_panes: bool,
 }
 
 impl Endpoint {
@@ -242,6 +243,21 @@ impl Endpoint {
                     requests: HashMap::new(),
                 }),
             }),
+            graphical_panes: false,
+        }
+    }
+
+    pub(crate) fn with_graphical_panes(mut self) -> Self {
+        self.graphical_panes = true;
+        self
+    }
+
+    fn codec(&self) -> wire::Codec {
+        let codec = wire::Codec::new();
+        if self.graphical_panes {
+            codec.with_graphical_panes()
+        } else {
+            codec
         }
     }
 
@@ -411,7 +427,7 @@ impl Endpoint {
                 dispatched.set(true);
                 let response = match &self.lease.authority {
                     Some(authority) => super::request_client_async(
-                        &mut stream, authority, &operation,
+                        &mut stream, authority, &operation, self.codec(),
                     ).await,
                     None => super::request_async(
                         &mut stream, &Request::new(operation), wire::MAX_RESPONSE,
@@ -498,7 +514,9 @@ impl Endpoint {
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let _inflight = self.track_request(&stream, is_observation)?;
             let response = match &self.lease.authority {
-                Some(authority) => request_client_stream(&mut stream, authority, &operation)?,
+                Some(authority) => {
+                    request_client_stream(&mut stream, authority, &operation, self.codec())?
+                }
                 None => request_stream(&mut stream, &Request::new(operation))?,
             };
             checked_payload_response(response)
@@ -876,7 +894,7 @@ impl RegisteredClient {
                     },
                     response = async {
                         dispatched.set(true);
-                        super::request_client_async(&mut stream, authority, &operation).await
+                        super::request_client_async(&mut stream, authority, &operation, self.endpoint.codec()).await
                     } => checked_response(response?),
                 }
             })?;

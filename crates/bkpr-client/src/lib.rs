@@ -15,6 +15,7 @@ mod desktop;
 mod download_paths;
 mod finder;
 mod form_fields;
+mod graphical_view;
 mod keyguide;
 mod metadata;
 mod notification_updates;

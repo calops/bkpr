@@ -22,6 +22,7 @@
 - `diagnostics.rs` retains bounded approved technical incidents independently of toast expiry. Failure identities survive cached input rejection and completion reports; allocate them only on failure, not per key. Unknown outcomes stay typed through completion context and never authorize replay. Details is a separate read-only modal, preserving pending/ambiguous forms, paste suppression and full pointer-gesture ownership.
 - Pane and offline session notices center a short status and next step in their own content area. Error popups don't own focus or input. The offline Details shortcut resolves the displayed session's retained incident, never another session's latest failure. Keep SSH stderr and protocol error chains in diagnostics.
 - `observation.rs` owns bounded cancellable live subscriptions outside management jobs. `notification_updates.rs` and `catalog_updates.rs` establish fresh baselines per attachment and skip empty-page wakes. Catalog resets drop the projection, not drafts; no subscription error replays work.
+- The TUI advertises graphical layout support on its own registered endpoint clones, including the initial registry read and later waits. `graphical_view.rs` opens read-only observation for the selected layout and exact runtime/source. It drains completed RFB updates in order while bounding publication to one slot; viewport revisions discard work from a superseded fit. Hidden, replaced and detached views drop the observer and must reopen from a baseline. No graphical view acquires a terminal lease.
 
 ## Presentation and authority
 

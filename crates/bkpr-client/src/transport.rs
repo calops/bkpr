@@ -58,8 +58,8 @@ pub(crate) async fn request_client_async(
     stream: &mut tokio::net::UnixStream,
     authority: &ClientAuthority,
     operation: &Operation,
+    mut codec: Codec,
 ) -> Result<Response> {
-    let mut codec = Codec::new();
     let frame = wire::encode_frame(
         Kind::Request,
         codec.encode_client_request(authority, operation)?,
@@ -213,8 +213,8 @@ fn request_client_stream(
     stream: &mut UnixStream,
     authority: &ClientAuthority,
     operation: &Operation,
+    mut codec: Codec,
 ) -> Result<Response> {
-    let mut codec = Codec::new();
     let payload = codec.encode_client_request(authority, operation)?;
     request_encoded_stream(stream, payload)
 }
@@ -406,6 +406,7 @@ mod tests {
                     },
                 },
             },
+            Codec::new(),
         )
         .unwrap_err();
         assert!(!outcome_unknown(&error));
