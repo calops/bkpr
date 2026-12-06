@@ -50,6 +50,7 @@ enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
 component PhoneWindow inherits Window {
+    background: Theme.backdrop;
     in property <bool> native-back-enabled;
     in property <BackPage> back-page;
     in property <BackPage> back-parent;
@@ -286,7 +287,6 @@ export component AppWindow inherits PhoneWindow {
     min-width: 260px;
     min-height: 200px;
     default-font-size: 14px;
-    background: Theme.inset;
     forward-focus: navigation-keys;
 
     private property <bool> compact: root.usable-height < 630px;
@@ -904,7 +904,6 @@ export component ForegroundPane inherits PhoneWindow {
     title: "Bkpr · Foreground pane";
     preferred-width: 430px;
     preferred-height: 840px;
-    background: Theme.inset;
     back-page: !root.manual-connection ? BackPage.none
         : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
         : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
