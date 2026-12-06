@@ -270,11 +270,15 @@ impl<'a> Surface<'a> {
         }
     }
 
+    fn interactive(&self) -> bool {
+        !matches!(
+            self.content,
+            SurfaceContent::Graphics | SurfaceContent::Annotation(_)
+        )
+    }
+
     fn interaction_rect(&self) -> Option<Rect> {
-        match self.content {
-            SurfaceContent::Graphics | SurfaceContent::Annotation(_) => None,
-            _ => self.cell_rect(),
-        }
+        self.interactive().then(|| self.cell_rect()).flatten()
     }
 }
 
@@ -335,14 +339,25 @@ impl Scene<'_> {
             regions: self
                 .surfaces
                 .iter()
-                .filter_map(|s| s.interaction_rect().map(|rect| (s.id.to_owned(), rect)))
+                .filter_map(|s| {
+                    s.cell_rect().map(|rect| HitRegion {
+                        id: s.id.to_owned(),
+                        rect,
+                        interactive: s.interactive(),
+                    })
+                })
                 .collect(),
         }
     }
 }
 /// Owned event geometry from the exact scene submitted to the renderer.
 pub struct HitMap {
-    regions: Vec<(String, Rect)>,
+    regions: Vec<HitRegion>,
+}
+struct HitRegion {
+    id: String,
+    rect: Rect,
+    interactive: bool,
 }
 impl HitMap {
     /// Return the topmost captured interactive cell surface at the point.
@@ -350,8 +365,18 @@ impl HitMap {
         self.regions
             .iter()
             .rev()
-            .find(|(_, r)| r.contains(x, y))
-            .map(|(id, _)| id.as_str())
+            .find(|region| region.interactive && region.rect.contains(x, y))
+            .map(|region| region.id.as_str())
+    }
+
+    /// Return the topmost cell layer that covers earlier content, including
+    /// passive annotations. Graphics-only surfaces do not mask this lookup.
+    pub fn cell_cover(&self, x: u16, y: u16) -> Option<(&str, Rect)> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|region| region.rect.contains(x, y))
+            .map(|region| (region.id.as_str(), region.rect))
     }
 }
 /// An unadorned terminal-default style with fallback RGB values.

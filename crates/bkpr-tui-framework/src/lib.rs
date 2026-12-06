@@ -27,6 +27,7 @@ mod raster_cache;
 pub use navigation::{Navigation, NavigationRow, scrollbar_thumb};
 pub mod notification;
 pub mod overlay;
+pub mod pixel_view;
 pub mod picker;
 pub mod search_list;
 mod spinner;
