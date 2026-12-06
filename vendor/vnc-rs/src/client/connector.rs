@@ -29,7 +29,18 @@ where
         self,
     ) -> Pin<Box<dyn Future<Output = Result<Self, VncError>> + Send + Sync + 'static>> {
         Box::pin(async move {
-            match self {
+            let connector = self.authenticate(None).await?;
+            Ok(Self::Connected(connector.start_authenticated().await?))
+        })
+    }
+
+    async fn authenticate(
+        self,
+        required: Option<SecurityType>,
+    ) -> Result<VncConnector<S, F>, VncError> {
+        let mut state = self;
+        loop {
+            match state {
                 VncState::Handshake(mut connector) => {
                     // Read the rfbversion informed by the server
                     let (server_version, raw_version) =
@@ -60,11 +71,19 @@ where
                     connector.rfb_version = rfbversion;
                     trace!("Negotiated rfb version: {:?}", rfbversion);
                     rfbversion.write(&mut connector.stream).await?;
-                    Ok(VncState::Authenticate(connector).try_start().await?)
+                    state = Self::Authenticate(connector);
                 }
                 VncState::Authenticate(mut connector) => {
-                    let security_types =
+                    let mut security_types =
                         SecurityType::read(&mut connector.stream, &connector.rfb_version).await?;
+                    if let Some(required) = required {
+                        if !security_types.contains(&required) {
+                            return Err(VncError::General(format!(
+                                "server does not offer required RFB security type {required:?}"
+                            )));
+                        }
+                        security_types.retain(|kind| *kind == required);
+                    }
 
                     if security_types.is_empty() {
                         return Err(VncError::ConnectError);
@@ -91,15 +110,7 @@ where
                                 return Err(VncError::ArdAuthFailed(reason));
                             }
                             info!("Apple ARD auth done, client connected");
-                            return Ok(VncState::Connected(
-                                VncClient::new(
-                                    connector.stream,
-                                    connector.allow_shared,
-                                    connector.pixel_format,
-                                    connector.encodings,
-                                )
-                                .await?,
-                            ));
+                            return Ok(connector);
                         }
                         // ARD is not on offer; only fall back to a legacy
                         // method when one could actually complete.
@@ -197,19 +208,11 @@ where
                     }
                     info!("auth done, client connected");
 
-                    Ok(VncState::Connected(
-                        VncClient::new(
-                            connector.stream,
-                            connector.allow_shared,
-                            connector.pixel_format,
-                            connector.encodings,
-                        )
-                        .await?,
-                    ))
+                    return Ok(connector);
                 }
-                _ => unreachable!(),
+                VncState::Connected(_) => return Err(VncError::ConnectError),
             }
-        })
+        }
     }
 
     pub fn finish(self) -> Result<VncClient, VncError> {
@@ -405,15 +408,57 @@ where
         self
     }
 
+    /// Negotiate security and return the original stream before sending ClientInit.
+    ///
+    /// Requires VncAuth when an auth callback is configured, or None without one.
+    /// No other security type is selected.
+    pub async fn into_authenticated_stream(self) -> Result<S, VncError> {
+        Ok(self.authenticate_required().await?.stream)
+    }
+
+    /// Negotiate the same strict security policy as [`Self::into_authenticated_stream`],
+    /// then initialize the configured viewer on the original stream.
+    pub async fn start_required(self) -> Result<VncClient, VncError> {
+        self.validate_configuration()?;
+        self.authenticate_required()
+            .await?
+            .start_authenticated()
+            .await
+    }
+
+    async fn authenticate_required(self) -> Result<Self, VncError> {
+        let required = if self.auth_methond.is_some() {
+            SecurityType::VncAuth
+        } else {
+            SecurityType::None
+        };
+        VncState::Handshake(self).authenticate(Some(required)).await
+    }
+
+    async fn start_authenticated(self) -> Result<VncClient, VncError> {
+        VncClient::new(
+            self.stream,
+            self.allow_shared,
+            self.pixel_format,
+            self.encodings,
+        )
+        .await
+    }
+
     /// Complete the client configuration
     ///
     pub fn build(self) -> Result<VncState<S, F>, VncError> {
+        self.validate_configuration()?;
+        Ok(VncState::Handshake(self))
+    }
+
+    fn validate_configuration(&self) -> Result<(), VncError> {
         if self.encodings.is_empty() {
             return Err(VncError::NoEncoding);
         }
         if let Some(format) = &self.pixel_format {
             format.validate()?;
         }
-        Ok(VncState::Handshake(self))
+        Ok(())
     }
 }

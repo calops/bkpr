@@ -31,6 +31,35 @@ impl From<vnc::VncError> for Error {
     }
 }
 
+/// Negotiate RFB security and return the same stream before sending `ClientInit`.
+///
+/// `Some(password)` requires legacy VNC authentication; `None` requires the
+/// unauthenticated security type. Existing stream buffers stay intact. The caller
+/// must authenticate the endpoint, protect the transport, set any deadline, and
+/// continue with `ClientInit`. Error or cancellation drops the stream.
+pub async fn authenticate_stream<S>(stream: S, password: Option<String>) -> Result<S, Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    Ok(connector(stream, password)
+        .into_authenticated_stream()
+        .await?)
+}
+
+fn connector<S>(
+    stream: S,
+    password: Option<String>,
+) -> VncConnector<S, std::future::Ready<Result<String, vnc::VncError>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    let connector = VncConnector::new(stream);
+    match password {
+        Some(password) => connector.set_auth_method(std::future::ready(Ok(password))),
+        None => connector,
+    }
+}
+
 /// One ordered input event. Clipboard and desktop resizing are not supported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Input {
@@ -102,14 +131,14 @@ impl Client {
     ///
     /// Use a Tokio runtime. The caller owns endpoints, transport protection and timeouts;
     /// RFB None and legacy VNC authentication do not encrypt or authenticate the server.
-    /// `password` is used if the server requires legacy VNC authentication. The source
-    /// is always opened shared, with lossless pixels and no clipboard or resize requests.
+    /// `Some(password)` requires legacy VNC authentication; `None` requires no authentication.
+    /// The source is always opened shared, with lossless pixels and no clipboard or resize requests.
     /// Dropping the negotiation future drops the stream. Negotiation or I/O errors are returned.
     pub async fn connect<S>(stream: S, password: Option<String>) -> Result<Self, Error>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
-        let mut connector = VncConnector::new(stream)
+        let connection = connector(stream, password)
             .allow_shared(true)
             .set_pixel_format(PixelFormat::rgba())
             .add_encoding(VncEncoding::Zrle)
@@ -117,11 +146,9 @@ impl Client {
             .add_encoding(VncEncoding::Raw)
             .add_encoding(VncEncoding::DesktopSizePseudo)
             .add_encoding(VncEncoding::CursorPseudo)
-            .add_encoding(VncEncoding::LastRectPseudo);
-        if let Some(password) = password {
-            connector = connector.set_auth_method(std::future::ready(Ok(password)));
-        }
-        let connection = connector.build()?.try_start().await?.finish()?;
+            .add_encoding(VncEncoding::LastRectPseudo)
+            .start_required()
+            .await?;
         let VncEvent::SetResolution(initial) = connection.recv_event().await? else {
             return Err(Error::Protocol("initial desktop size missing".into()));
         };
