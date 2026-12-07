@@ -264,7 +264,7 @@ enum Mutation {
     PasteContents(String, Vec<ClipboardContent>, ClipboardLocation, bool),
     Key(String, KeyEvent),
     Mouse(MouseEvent),
-    Focus(bool),
+    Focus(String, bool),
     Scroll {
         view_id: String,
         delta: i64,
@@ -297,7 +297,7 @@ fn release_cleanup(mutation: &Mutation) -> bool {
         ) | Mutation::Mouse(MouseEvent {
             action: bkpr_protocol::MouseAction::Release,
             ..
-        }) | Mutation::Focus(false)
+        }) | Mutation::Focus(_, false)
     )
 }
 enum CommandOutcome {
@@ -341,7 +341,7 @@ fn completed_command(published: &Published, mutation: &Mutation) -> CommandResul
         published.lifecycle.as_str(),
         "draining" | "exited" | "terminated"
     ) {
-        if matches!(mutation, Mutation::Terminate | Mutation::Focus(_))
+        if matches!(mutation, Mutation::Terminate | Mutation::Focus(..))
             || matches!(mutation, Mutation::Mouse(event)
                 if event.action == bkpr_protocol::MouseAction::Release)
             || matches!(mutation, Mutation::Key(_, event)
@@ -1080,7 +1080,7 @@ impl Pane {
             }
             Request::Focus { view_id, focused } => {
                 self.shared.authority.lock().unwrap().input(&view_id)?;
-                Ok(command(Mutation::Focus(focused))?.response())
+                Ok(command(Mutation::Focus(view_id, focused))?.response())
             }
             Request::Scroll { view_id, delta } => {
                 self.shared
@@ -1883,6 +1883,7 @@ fn run_pane(
         let mut next_image_tick = None;
         let mut current_size = spec.size;
         let mut colors = AppliedColors::default();
+        let mut focused_view: Option<String> = None;
         let mut pending_output = None;
         let no_output = crossbeam_channel::never();
         loop {
@@ -2218,10 +2219,17 @@ fn run_pane(
                                     write_id = Some(enqueue(bytes, false, None)?);
                                 }
                             }
-                            Mutation::Focus(focused) => {
-                                let bytes = terminal.encode_focus(focused)?;
-                                if !bytes.is_empty() {
-                                    write_id = Some(enqueue(bytes, false, None)?);
+                            Mutation::Focus(view_id, focused) => {
+                                let is_current = focused_view.as_ref() == Some(&view_id);
+                                if focused != is_current {
+                                    if focused {
+                                        shared.authority.lock().unwrap().input(&view_id)?;
+                                    }
+                                    let bytes = terminal.encode_focus(focused)?;
+                                    if !bytes.is_empty() {
+                                        write_id = Some(enqueue(bytes, false, Some(&view_id))?);
+                                    }
+                                    focused_view = focused.then_some(view_id);
                                 }
                             }
                             Mutation::Scroll { view_id, delta } => {
