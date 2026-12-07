@@ -32,6 +32,10 @@ jobs:
           extra_nix_config: |
             max-jobs = 1
             cores = 8
+      - uses: actions/cache@v4
+        with:
+          path: target/gui-android/unifiedpush
+          key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
       - name: Build and verify both debug packages with the runner SDK
         run: |
           for flavor in offline foreground; do
@@ -45,10 +49,13 @@ jobs:
             grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
             "$tools/apksigner" verify --print-certs "$apk"
             "$tools/aapt2" dump permissions "$apk" > "$RUNNER_TEMP/preview-permissions"
-            permissions=$(sed -n "s/^[[:space:]]*uses-permission[^:]*: name='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/preview-permissions")
-            expected=
-            if [ "$flavor" = foreground ]; then expected=android.permission.INTERNET; fi
-            test "$permissions" = "$expected"
+            sed -n '/^[[:space:]]*uses-permission/{s/^[[:space:]]*//;p;}' "$RUNNER_TEMP/preview-permissions" |
+              LC_ALL=C sort > "$RUNNER_TEMP/requested"
+            : > "$RUNNER_TEMP/expected"
+            if [ "$flavor" = foreground ]; then
+              printf "uses-permission: name='android.permission.%s'\n" INTERNET POST_NOTIFICATIONS WAKE_LOCK > "$RUNNER_TEMP/expected"
+            fi
+            diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/requested"
           done
       - uses: actions/upload-artifact@v4
         with:

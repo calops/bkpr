@@ -69,7 +69,7 @@ if [[ $flavor == foreground ]]; then
         esac
         file=${path##*/}
         if [[ ! -f $cache/$file ]] || ! printf '%s  %s\n' "$sha" "$cache/$file" | sha256sum --status -c; then
-            curl --fail --silent --show-error --proto '=https' \
+            curl --fail --silent --show-error --proto '=https' --retry 3 --retry-max-time 90 \
                 --output "$stage/$file" "$url"
             printf '%s  %s\n' "$sha" "$stage/$file" | sha256sum -c
             mv -f -- "$stage/$file" "$cache/$file"
