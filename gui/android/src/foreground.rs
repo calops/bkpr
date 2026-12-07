@@ -255,7 +255,7 @@ impl Host {
                 match result {
                     Ok(Some((fingerprint, line))) => {
                         view.set_device_public_key(line.into());
-                        view.set_message(slint::format!("Foreground pane browser\nDevice key: {fingerprint}"));
+                        view.set_message("".into());
                         view.set_key_fingerprint(fingerprint.into());
                     }
                     Ok(None) => {
@@ -334,7 +334,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     view.set_device_key_controls(true);
     view.set_can_connect(false);
     bind_push(&app, &view, &browser);
-    view.set_message("Foreground pane browser".into());
+    view.set_message("".into());
     let _back = back::Binding::new(app, &view).map_err(|error| error.to_string())?;
     let host = Rc::new(Host {
         view,

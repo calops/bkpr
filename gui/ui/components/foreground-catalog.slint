@@ -1,4 +1,4 @@
-import { BackButton, Caps, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { BackButton, Caps, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
 import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
@@ -253,6 +253,11 @@ export component ForegroundCatalog inherits Rectangle {
                             accessible-label: "Device SSH public key";
                             color: Theme.secondary; font-family: Theme.mono;
                         }
+                        if root.key-fingerprint != "": Caps { text: "Fingerprint"; }
+                        if root.key-fingerprint != "": Text {
+                            text: root.key-fingerprint; color: Theme.secondary; font-family: Theme.mono;
+                            font-size: 13px; wrap: char-wrap;
+                        }
                         HorizontalLayout {
                             alignment: center; spacing: 6px;
                             if root.device-public-key != "": PillButton {
@@ -271,14 +276,35 @@ export component ForegroundCatalog inherits Rectangle {
                                 focused => { manage.reveal(self.absolute-position.y, self.height); }
                             }
                             if root.device-key-controls && root.key-ready: PillButton {
-                                caption: root.confirm-forget ? "Confirm forget" : "Forget key"; label: self.caption;
+                                caption: "Delete key"; label: "Delete device SSH key";
                                 icon: @image-url("../icons/trash.svg");
-                                enabled: manage.enabled && !root.active;
-                                activated => {
-                                    if (root.confirm-forget) { root.manage-key(true); }
-                                    root.confirm-forget = !root.confirm-forget;
-                                }
+                                enabled: manage.enabled && !root.key-busy;
+                                activated => { root.confirm-forget = true; }
                                 focused => { manage.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                        CardReveal {
+                            expanded: root.confirm-forget && root.key-ready;
+                            content-height: warning.preferred-height;
+                            warning := VerticalLayout {
+                                y: 0px; height: self.preferred-height; spacing: 5px;
+                                Text {
+                                    text: root.active ? "Disconnect your remotes before deleting this device’s SSH key." : "Permanently delete this device’s SSH key and clear its remote and session switches? Saved hosts stay. You’ll need to authorize a new key to reconnect.";
+                                    color: Theme.ink; font-size: 13px; wrap: word-wrap; accessible-live-region: polite;
+                                }
+                                HorizontalLayout {
+                                    alignment: center; spacing: 6px;
+                                    PillButton {
+                                        caption: "Cancel"; label: self.caption; icon: @image-url("../icons/cancel.svg");
+                                        enabled: manage.enabled && root.confirm-forget;
+                                        activated => { root.confirm-forget = false; }
+                                    }
+                                    if !root.active: PillButton {
+                                        caption: "Confirm deletion"; label: self.caption; icon: @image-url("../icons/trash.svg");
+                                        enabled: manage.enabled && root.confirm-forget && !root.key-busy;
+                                        activated => { root.confirm-forget = false; root.manage-key(true); }
+                                    }
+                                }
                             }
                         }
                     }
