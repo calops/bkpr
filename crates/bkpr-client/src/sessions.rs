@@ -236,9 +236,14 @@ impl Session {
     fn record_failure(&mut self, error: &anyhow::Error, now: Instant) -> diagnostics::Outcome {
         let rejected =
             error.downcast_ref::<IdentityRejection>() == Some(&IdentityRejection::Replacement);
+        let incompatible = error.downcast_ref::<crate::remote::RemoteIncompatibleBuild>();
+        let auto_retry =
+            !rejected && incompatible.is_none() && self.ever_active && self.stop == StopState::None;
         let outcome = diagnostics::Outcome::from_error(error);
         self.status = if rejected {
             "This name now belongs to a different session. Bkpr did not switch to it.".into()
+        } else if let Some(incompatible) = incompatible {
+            incompatible.to_string()
         } else if error.is::<crate::remote::RemoteSessionMissing>()
             && let SessionTarget::Remote(target) = &self.target
         {
@@ -255,13 +260,11 @@ impl Session {
             self.status
                 .push_str("\nThe last operation may already have happened.");
         }
-        self.status.push_str(
-            if !rejected && self.ever_active && self.stop == StopState::None {
-                "\nRetrying automatically. Press R in Sessions to retry now."
-            } else {
-                "\nPress R in Sessions to retry."
-            },
-        );
+        self.status.push_str(if auto_retry {
+            "\nRetrying automatically. Press R in Sessions to retry now."
+        } else {
+            "\nPress R in Sessions to retry."
+        });
         self.status.push_str("\nCtrl-b !  Details");
         self.phase = if rejected {
             Phase::Rejected
@@ -269,8 +272,7 @@ impl Session {
             Phase::Offline
         };
         self.failures = self.failures.saturating_add(1);
-        self.next_attempt = (self.ever_active && !rejected && self.stop == StopState::None)
-            .then(|| now + retry_delay(self.failures));
+        self.next_attempt = auto_retry.then(|| now + retry_delay(self.failures));
         outcome
     }
 

@@ -16,6 +16,7 @@ use std::{
     fmt::Write as _,
     io::Read,
     net::Shutdown,
+    num::NonZeroU32,
     os::unix::net::UnixStream,
     path::PathBuf,
     pin::Pin,
@@ -54,6 +55,38 @@ const HEARTBEAT_MS: u32 = 1000;
 const LEASE_MS: u32 = 5000;
 
 const ABSENT_SESSION_REASON: &str = "session runtime directory is absent";
+const LEGACY_FAMILY_REFUSAL: &str = "unsupported remote native wire family";
+
+#[derive(Debug)]
+pub(crate) struct RemoteIncompatibleBuild {
+    client_family: u32,
+    helper_family: Option<NonZeroU32>,
+}
+
+impl std::fmt::Display for RemoteIncompatibleBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Incompatible Bkpr builds over SSH.")?;
+        write!(f, "\nNative protocol: client {}", self.client_family)?;
+        if let Some(family) = self.helper_family {
+            write!(f, ", helper {family}")?;
+        } else {
+            f.write_str(", helper version unknown")?;
+        }
+        f.write_str(".\nUse matching Bkpr builds locally and on the SSH host.")
+    }
+}
+
+impl std::error::Error for RemoteIncompatibleBuild {}
+
+#[derive(Debug)]
+struct NoWelcome;
+impl std::fmt::Display for NoWelcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("remote helper closed without sending a Welcome or Failure")
+    }
+}
+
+impl std::error::Error for NoWelcome {}
 
 /// The selected remote session is absent, rather than merely unreachable.
 #[derive(Debug)]
@@ -842,9 +875,32 @@ async fn open_mux(opens: &mpsc::Sender<MuxOpen>) -> Result<yamux::Stream> {
         .context("remote multiplexer stopped opening stream")?
 }
 async fn read_control(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Control> {
+    read_control_inner(stream, false).await
+}
+
+async fn read_control_inner(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    awaiting_welcome: bool,
+) -> Result<Control> {
     let mut header = [0; remote_wire::HEADER_LEN];
+    let start = if awaiting_welcome {
+        let received = stream
+            .read(&mut header)
+            .await
+            .context("reading remote control header")?;
+        if received == 0 {
+            return Err(anyhow::Error::new(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            ))
+            .context("reading remote control header")
+            .context(NoWelcome));
+        }
+        received
+    } else {
+        0
+    };
     stream
-        .read_exact(&mut header)
+        .read_exact(&mut header[start..])
         .await
         .context("reading remote control header")?;
     let length = remote_wire::frame_payload_len(&header)?;
@@ -930,6 +986,7 @@ async fn run_ssh(
             }
         }
     });
+    let client_family = hello.native_family;
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(anyhow::anyhow!("owned SSH transport cancelled")),
@@ -953,14 +1010,18 @@ async fn run_ssh(
         if !*starts_at_line {
             lines.next();
         }
+        let mut reasons = lines.filter_map(|line| {
+            line.strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .and_then(|line| line.strip_prefix("Error: "))
+        });
+        // Pre-extension helpers reject in the decoder and print this exact
+        // diagnostic. Mere EOF, a fragment or a framed reply is not that refusal.
+        let legacy =
+            error.is::<NoWelcome>() && reasons.clone().any(|line| line == LEGACY_FAMILY_REFUSAL);
         let missing = status.mode == HandshakeMode::Existing
             && error.is::<HandshakeInterrupted>()
-            && lines.any(|line| {
-                line.strip_suffix('\n')
-                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
-                    .and_then(|line| line.strip_prefix("Error: "))
-                    == Some(ABSENT_SESSION_REASON)
-            });
+            && reasons.any(|line| line == ABSENT_SESSION_REASON);
         let text: String = text
             .chars()
             .map(|c| {
@@ -972,7 +1033,15 @@ async fn run_ssh(
             })
             .collect();
         let error = error.context(format!("owned SSH transport ended; bounded stderr: {text}"));
-        if missing {
+        if legacy {
+            status
+                .awaiting_startup_receipt
+                .store(false, Ordering::Relaxed);
+            error.context(RemoteIncompatibleBuild {
+                client_family,
+                helper_family: None,
+            })
+        } else if missing {
             error.context(RemoteSessionMissing)
         } else {
             error
@@ -1042,7 +1111,7 @@ where
             .flush()
             .await
             .map_err(|error| classify_handshake_io(error.into()))?;
-        let welcome = match read_control(&mut control)
+        let welcome = match read_control_inner(&mut control, true)
             .await
             .map_err(classify_handshake_io)?
         {
@@ -1051,8 +1120,17 @@ where
                 status
                     .awaiting_startup_receipt
                     .store(false, Ordering::Relaxed);
+                let incompatible_native_family = error.incompatible_native_family;
                 let missing = error.message == ABSENT_SESSION_REASON;
                 let error = anyhow::anyhow!("remote helper rejected connection: {}", error.message);
+                if let Some(family) =
+                    incompatible_native_family.filter(|family| family.get() != hello.native_family)
+                {
+                    return Err(error.context(RemoteIncompatibleBuild {
+                        client_family: hello.native_family,
+                        helper_family: Some(family),
+                    }));
+                }
                 return Err(if missing {
                     error.context(RemoteSessionMissing)
                 } else {
@@ -1203,10 +1281,16 @@ async fn helper_transport(
         .compat();
     let hello = match timeout(HANDSHAKE_TIMEOUT, read_control(&mut control))
         .await
-        .context("remote Hello deadline")??
+        .context("remote Hello deadline")?
     {
-        Control::Hello(hello) => hello,
-        _ => bail!("first remote control must be Hello"),
+        Ok(Control::Hello(hello)) => hello,
+        Ok(_) => bail!("first remote control must be Hello"),
+        Err(error) => {
+            if let Some(&mismatch) = error.downcast_ref::<remote_wire::NativeFamilyMismatch>() {
+                write_refusal(&mut control, remote_wire::Failure::incompatible(mismatch)).await;
+            }
+            return Err(error);
+        }
     };
     let (hello, resolved) = {
         let cancellation = CancellationToken::new();
@@ -1236,14 +1320,10 @@ async fn helper_transport(
         // end the transport without one; the client already tracks dispatch.
         Err(error) if crate::transport::outcome_unknown(&error) => return Err(error),
         Err(error) => {
-            let failure = Control::Failure(remote_wire::Failure::new(format!("{error:#}")));
-            let _ = timeout(OPEN_TIMEOUT, async {
-                write_control(&mut control, &failure).await?;
-                // Yamux flush only queues the frame. Let the mux deliver it
-                // before dropping its worker and closing the SSH transport.
-                let _ = control.read_u8().await;
-                Ok::<_, anyhow::Error>(())
-            })
+            write_refusal(
+                &mut control,
+                remote_wire::Failure::new(format!("{error:#}")),
+            )
             .await;
             return Err(error);
         }
@@ -1294,6 +1374,19 @@ async fn helper_transport(
             }
         }
     }
+}
+
+async fn write_refusal(
+    control: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    failure: remote_wire::Failure,
+) {
+    let _ = timeout(OPEN_TIMEOUT, async {
+        write_control(control, &Control::Failure(failure)).await?;
+        // Yamux flush queues bytes; keep the driver alive until the peer closes.
+        let _ = control.read_u8().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
 }
 
 fn socket_bounds(socket: &impl std::os::fd::AsRawFd) -> Result<()> {
@@ -1575,6 +1668,44 @@ mod handshake_tests {
     }
 
     #[tokio::test]
+    async fn framed_family_refusal_is_known_even_when_bootstrap_was_requested() {
+        let family = NonZeroU32::new(PROTOCOL_VERSION + 1).unwrap();
+        let (mut client, ready, io) = start_handshake(HandshakeMode::Bootstrap, PROTOCOL_VERSION);
+        let (opens, open_rx) = mpsc::channel(1);
+        let (incoming, mut incoming_rx) = mpsc::channel(1);
+        let mux = tokio::spawn(drive_mux(
+            yamux::Connection::new(io.compat(), mux_config(), yamux::Mode::Server),
+            open_rx,
+            incoming,
+        ));
+        let mut control = timeout(OPEN_TIMEOUT, incoming_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .compat();
+        let Control::Hello(hello) = read_control(&mut control).await.unwrap() else {
+            panic!("expected client Hello")
+        };
+        let refusal = remote_wire::Failure::incompatible(remote_wire::NativeFamilyMismatch {
+            client_family: hello.native_family,
+            helper_family: family,
+        });
+        write_control(&mut control, &Control::Failure(refusal))
+            .await
+            .unwrap();
+        let error = tokio::task::spawn_blocking(move || client.await_welcome(ready, OPEN_TIMEOUT))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let mismatch = error.downcast_ref::<RemoteIncompatibleBuild>().unwrap();
+        assert_eq!(mismatch.client_family, hello.native_family);
+        assert_eq!(mismatch.helper_family, Some(family));
+        assert!(!crate::transport::outcome_unknown(&error));
+        drop(opens);
+        mux.abort();
+    }
+
+    #[tokio::test]
     async fn helper_failure_requires_the_exact_absent_session_reason() {
         for (reason, missing) in [
             (ABSENT_SESSION_REASON, true),
@@ -1613,6 +1744,7 @@ mod handshake_tests {
             .unwrap()
             .unwrap_err();
         assert!(error.is::<HandshakeInterrupted>());
+        assert!(!error.is::<RemoteIncompatibleBuild>());
         assert!(crate::transport::outcome_unknown(&error));
         assert!(crate::transport::outcome_unknown(
             &helper.await.unwrap().unwrap_err()
