@@ -1,6 +1,13 @@
 import { Theme } from "theme.slint";
 
 
+export component SectionTitle inherits Text {
+    font-weight: 700;
+    font-size: 16px;
+    color: Theme.ink;
+    wrap: word-wrap;
+}
+
 export component Caps inherits Text {
     font-family: Theme.mono;
     font-weight: 700;

@@ -1,4 +1,4 @@
-import { ActionSurface, BackButton, Caps, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { ActionSurface, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
@@ -63,7 +63,7 @@ export component SettingsCard inherits RouteCard {
                 Rectangle { width: 44px; }
                 Text { text: "Settings"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
             }
-            Text { text: "Notifications"; color: Theme.ink; font-size: 19px; font-weight: 650; }
+            SectionTitle { text: "Notifications"; }
             Text {
                 text: !root.push-supported ? "Push notifications are available in the Android foreground app."
                     : "Opt in for each SSH host. Android receives encrypted session and status alerts through your UnifiedPush distributor without leaving an SSH connection open.";
@@ -139,7 +139,7 @@ export component SettingsCard inherits RouteCard {
                             private property <bool> advanced;
                             private property <string> allowed-networks;
                             spacing: 7px;
-                            Caps { text: "Installed distributors"; }
+                            SectionTitle { text: "Installed distributors"; }
                             for distributor in root.distributors: PillButton {
                                 caption: "Pair with " + distributor.label; label: self.caption;
                                 icon: distributor.icon; full-color: true;
@@ -186,7 +186,7 @@ export component SettingsCard inherits RouteCard {
                             }
                         }
                     }
-                    if host.show-devices: Caps { text: "Paired devices"; }
+                    if host.show-devices: SectionTitle { text: "Paired devices"; }
                     if host.show-devices && host.destinations.length == 0: Text {
                         text: "No paired devices."; color: Theme.secondary; font-size: 13px;
                     }

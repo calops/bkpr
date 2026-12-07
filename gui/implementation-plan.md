@@ -4,6 +4,8 @@ The Android app is a client of an existing Bkpr session. It does not own the pan
 
 GUI screens own content, commands and product-specific decisions. Shared Slint components own how controls look and behave, including layout, motion in both directions, focus, hit targets and accessibility. For example, Settings decides when pairing is available; `CardReveal` decides how its contents expand and collapse. Before writing a screen-local interaction, check `gui/ui/components/` for its owner. Extend that component for a shared need; keep behavior local only when the screen actually requires different semantics. Do not add speculative variants for hypothetical consumers.
 
+Use `SectionTitle` for section headings and pass only the text. It owns the proportional font, emphasis, wrapping and theme contrast. `Caps` is for compact metadata, not headings; SSH keys and fingerprints keep their monospace styling as values.
+
 | Gate | Implementation | Evidence required to advance |
 |---|---|---|
 | Recorded frame | Decode a native engine snapshot with `bkpr-protocol`; draw the recorded cells, spans, cursor and image placement in Slint. Ship the licensed mono Nerd Font. | Prompt icons, wide and combining glyphs and a cropped image visible on the actual surface. Resize without local reflow. |

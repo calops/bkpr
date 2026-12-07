@@ -1,4 +1,4 @@
-import { BackButton, Caps, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll } from "controls.slint";
+import { BackButton, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
@@ -244,7 +244,7 @@ export component ForegroundCatalog inherits Rectangle {
                     preferred-height: key-settings.preferred-height;
                     key-settings := VerticalLayout {
                         padding: 10px; spacing: 4px;
-                        Caps { text: "Device SSH key"; }
+                        SectionTitle { text: "Device SSH key"; }
                         key-line := TextInput {
                             visible: root.device-public-key != "";
                             min-width: 0px; read-only: true; wrap: char-wrap;
@@ -253,7 +253,7 @@ export component ForegroundCatalog inherits Rectangle {
                             accessible-label: "Device SSH public key";
                             color: Theme.secondary; font-family: Theme.mono;
                         }
-                        if root.key-fingerprint != "": Caps { text: "Fingerprint"; }
+                        if root.key-fingerprint != "": SectionTitle { text: "Fingerprint"; }
                         if root.key-fingerprint != "": Text {
                             text: root.key-fingerprint; color: Theme.secondary; font-family: Theme.mono;
                             font-size: 13px; wrap: char-wrap;
