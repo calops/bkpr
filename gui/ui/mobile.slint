@@ -52,7 +52,9 @@ enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
 component PhoneWindow inherits Window {
-    background: Theme.backdrop;
+    background: root.back-page == BackPage.chat || root.back-page == BackPage.channels ? Theme.card-face
+        : root.back-page == BackPage.pane ? Theme.inset : Theme.backdrop;
+    animate background { duration: Theme.navigation; easing: Theme.curve; }
     in property <bool> native-back-enabled;
     in property <BackPage> back-page;
     in property <BackPage> back-parent;
