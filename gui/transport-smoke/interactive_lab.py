@@ -34,10 +34,10 @@ def discover_stream():
                     and info.st_uid == os.getuid() and attention_socket(path).is_socket()):
                 candidates.append(path)
     if not candidates:
-        raise SystemExit("No ready Android test lab found. For a custom stream directory, run just android-notify DIRECTORY.")
+        raise SystemExit("No ready Android test lab found. Start the lab or pass its printed stream directory.")
     if len(candidates) != 1:
         paths = "\n".join(map(str, candidates))
-        raise SystemExit(f"Multiple Android test labs found. Run just android-notify DIRECTORY:\n{paths}")
+        raise SystemExit(f"Multiple Android test labs found. Pass one of these paths to just android-notify:\n{paths}")
     return candidates[0]
 
 
@@ -72,7 +72,11 @@ def serve_attention(stream_dir, host):
 def send_attention(stream_dir):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(60)
-        connection.connect(str(attention_socket(stream_dir)))
+        try:
+            connection.connect(str(attention_socket(stream_dir)))
+        except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+            raise SystemExit(f"No running Android test lab at {stream_dir}. "
+                             "Run just android-notify without a path to auto-detect it.") from None
         connection.sendall(b"attention\n")
         with connection.makefile("rb") as response:
             reply = json.load(response)
