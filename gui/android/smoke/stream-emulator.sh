@@ -59,6 +59,11 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [[ $lab && ! ${BKPR_STREAM_DIR:-} ]]; then
+    stream_dir=$(mktemp -d /tmp/bkpr-mobile-lab.XXXXXXXX)
+    created_dir=1
+fi
+
 while [[ $stream_dir != / && $stream_dir == */ ]]; do stream_dir=${stream_dir%/}; done
 if mkdir -m 700 -- "$stream_dir" 2>/dev/null; then
     created_dir=1

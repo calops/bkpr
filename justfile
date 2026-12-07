@@ -135,3 +135,7 @@ screenshot bkpr_bin="target/debug/bkpr" bkprd_bin="target/debug/bkprd" output="t
           --fixture-project-trust allow --fixture-broker-tools allow)
     if [[ -n "$4" ]]; then args+=(--frontend "$4"); fi
     exec nix develop .#showcase --command python3 scripts/showcase/capture.py "${args[@]}"
+
+# Send test attention to the running Android lab (or specify its stream directory).
+android-notify *stream_dir:
+    @python3 -B gui/transport-smoke/interactive_lab.py notify "$@"

@@ -94,15 +94,14 @@ Build the `x86_64 foreground` APK as above. Then launch the lab with a matching 
 
 ```sh
 pair=$(nix build --accept-flake-config --no-link --print-out-paths .#bkpr)
-stream_dir=$(mktemp -d)
-BKPR_STREAM_DIR="$stream_dir" NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
   nix develop --impure .#mobile-android-lab -c bash gui/android/smoke/stream-emulator.sh \
   --test-lab target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk "$pair/bin"
 ```
 
 This mode needs KVM and unprivileged user, mount, PID and network namespaces on x86-64 Linux. It installs only the foreground APK and the pinned upstream F-Droid ntfy APK. It creates fresh SSH keys and a test CA, starts private OpenSSH, `bkprd` and HTTPS ntfy, seeds `#desk`, and pairs the foreground app through the real Android flow. The emulator and services have no uplink. Only the password-protected browser stream is exposed on host loopback.
 
-Open the printed stream as above once the launcher says **Android test lab ready**. **Sessions** contains `push-source` → **Push observatory**. For background delivery, go to Android Home, then run the printed **Send test attention** command from another terminal. Its receipt confirms the daemon committed attention; check Android's notification shade for delivery. Closing the emulator discards the device, keys and services. Use the plain stream launcher to test first-run setup without preconfiguration.
+Open the printed stream as above once the launcher says **Android test lab ready**. **Sessions** contains `push-source` → **Push observatory**. For background delivery, go to Android Home, then run `just android-notify` from the checkout. If several labs are running or you set `BKPR_STREAM_DIR`, use `just android-notify DIRECTORY` with the printed stream directory. The receipt confirms the daemon committed attention; check Android's notification shade for delivery. Closing the emulator discards the device, keys and services. Use the plain stream launcher to test first-run setup without preconfiguration.
 
 ## Verify on an owned device or emulator
 

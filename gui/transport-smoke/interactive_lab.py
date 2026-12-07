@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -22,6 +23,22 @@ from push import (ADB_PORT, SERIAL, SIZE, SSH_PORT, SESSION, WORKSPACE, AndroidL
 
 def attention_socket(stream_dir):
     return stream_dir.resolve() / ".active/attention.sock"
+
+
+def discover_stream():
+    candidates = []
+    for path in sorted(Path("/tmp").glob("bkpr-mobile-lab.*")):
+        with contextlib.suppress(FileNotFoundError, PermissionError):
+            info = path.lstat()
+            if (stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+                    and info.st_uid == os.getuid() and attention_socket(path).is_socket()):
+                candidates.append(path)
+    if not candidates:
+        raise SystemExit("No ready Android test lab found. For a custom stream directory, run just android-notify DIRECTORY.")
+    if len(candidates) != 1:
+        paths = "\n".join(map(str, candidates))
+        raise SystemExit(f"Multiple Android test labs found. Run just android-notify DIRECTORY:\n{paths}")
+    return candidates[0]
 
 
 def serve_attention(stream_dir, host):
@@ -47,7 +64,7 @@ def serve_attention(stream_dir, host):
 
     path = attention_socket(stream_dir)
     with socketserver.UnixStreamServer(str(path), Attention) as server:
-        command = shlex.join([sys.executable, "-B", str(Path(__file__).resolve()), "notify", str(stream_dir)])
+        command = shlex.join(["just", "android-notify", str(stream_dir)])
         print(f"Android test lab ready: {SESSION} / {WORKSPACE}; ntfy paired.\nSend test attention: {command}", flush=True)
         server.serve_forever()
 
@@ -135,10 +152,10 @@ def main():
     start.add_argument("pair", type=Path)
     start.add_argument("stream_dir", type=Path)
     notify = subparsers.add_parser("notify")
-    notify.add_argument("stream_dir", type=Path)
+    notify.add_argument("stream_dir", type=Path, nargs="?")
     args = parser.parse_args()
     if args.action == "notify":
-        send_attention(args.stream_dir)
+        send_attention(args.stream_dir or discover_stream())
     else:
         run(args.pair.resolve(), args.stream_dir.resolve())
 
