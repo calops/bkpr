@@ -290,6 +290,7 @@ fn append_sample(
         Harness::Codex => "Codex",
         Harness::Claude => "Claude",
         Harness::Shell => "Shell",
+        _ => return None,
     };
     append_row(&added, seed.row_count(), expected, |row| PaneFixture {
         title: slint::format!("{name} sample {}", row + 1),
@@ -578,6 +579,7 @@ fn install_fixtures(app: &AppWindow) {
                 PaneState::Waiting => slint::format!("{name} is ready for your review."),
                 PaneState::Running => slint::format!("Checks are running on {}.", pane.branch),
                 PaneState::Idle => slint::format!("{name} is parked. The worktree is clean."),
+                _ => SharedString::default(),
             },
         );
         workspace.team = fixture_history(
@@ -611,7 +613,7 @@ fn install_session_summary(app: &AppWindow) {
                     break;
                 }
                 PaneState::Running => state = PaneState::Running,
-                PaneState::Idle => {}
+                _ => {}
             }
         }
         waiting[session] += i32::from(state == PaneState::Waiting);

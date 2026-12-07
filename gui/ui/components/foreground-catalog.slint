@@ -92,6 +92,9 @@ export component ForegroundCatalog inherits Rectangle {
     callback open-pane(string, string);
     callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
+    in property <bool> creating;
+    in-out property <bool> workspace-form-open;
+    callback create-shell(string);
     callback toggle-connection(string, bool);
     callback retry-connection(string);
     callback edit-remote(string);
@@ -322,7 +325,7 @@ export component ForegroundCatalog inherits Rectangle {
         workspace-list := SceneScroll {
             x: (parent.width - self.width) / 2;
             width: min(parent.width, 574px); height: parent.height;
-            enabled: root.browsing && root.enabled;
+            enabled: root.browsing && root.enabled && !root.workspace-form-open && !root.creating;
             background: Theme.backdrop; clip: true;
             body-height: workspaces.preferred-height;
             scroll-y <=> root.workspace-scroll;
@@ -330,6 +333,7 @@ export component ForegroundCatalog inherits Rectangle {
             workspaces := VerticalLayout {
                 y: 0px; width: workspace-list.width; height: self.preferred-height;
                 padding: root.gutter; padding-top: Theme.back-inset; spacing: 13px;
+                padding-bottom: new-workspace.height + 30px;
                 PageHeader {
                     title: root.showing-opening ? "Workspaces" : root.overview.session-name;
                     host: root.showing-opening ? "" : root.sessions.host.address; back: true;
@@ -355,6 +359,8 @@ export component ForegroundCatalog inherits Rectangle {
                     workspace: entry; pane-windows: root.overview.pane-windows[index];
                     enabled: workspace-list.enabled;
                     read-only: true; compact: root.height < 630px;
+                    can-create-shell: true; creating: root.creating;
+                    new-shell => { root.create-shell(self.workspace-id); }
                     expanded: root.expanded-workspaces[index];
                     toggle-expanded => { root.toggle-workspace(self.workspace-id, !self.expanded); }
                     open-chat => { root.open-workspace-chat(self.workspace-id); }
@@ -368,9 +374,16 @@ export component ForegroundCatalog inherits Rectangle {
             visible: workspace-list.visible; enabled: (root.browsing || root.opening) && root.enabled;
             label: "Back to sessions"; activated => { root.back(); }
         }
+        new-workspace := GlassIconButton {
+            x: workspace-list.x + workspace-list.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
+            visible: root.browsing; enabled: workspace-list.enabled;
+            icon: @image-url("../icons/add.svg"); label: "New workspace";
+            activated => { root.workspace-form-open = true; }
+        }
         CatalogStatus {
             x: workspace-list.x + root.gutter;
-            y: parent.height - self.height - 16px;
+            y: new-workspace.y - self.height - 8px;
             width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));
             message: root.catalog-status;
         }

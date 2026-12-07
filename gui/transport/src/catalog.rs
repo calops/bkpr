@@ -3,7 +3,7 @@ use super::{
     control_payload, disconnect_ssh, exchange, open_exec, prepare, prepare_exec, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
-use bkpr_protocol::{Operation, PaneStatus, SessionInfo, remote_wire, valid_session_name};
+use bkpr_protocol::{Operation, PaneSpawnSpec, PaneStatus, SessionInfo, Size, SpawnDefaults, remote_wire, valid_session_name};
 use russh::ChannelMsg;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -86,6 +86,23 @@ pub struct PaneEntry {
     pub pane_id: String,
     /// Effective pane title; presentation only.
     pub title: String,
+    /// Observed harness family, not inferred from the title.
+    pub harness: Option<bkpr_protocol::HarnessKind>,
+    /// State from authenticated program status, when reported.
+    pub program_state: Option<String>,
+    /// Backend-observed Git repository name and branch, when available.
+    pub repository: Option<PaneRepository>,
+}
+
+/// Display-only Git metadata from a pane's backend project snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PaneRepository {
+    /// Shared Git identity across worktrees.
+    pub common_dir: std::path::PathBuf,
+    /// Repository display name.
+    pub name: String,
+    /// Current branch, absent for detached HEAD.
+    pub branch: Option<String>,
 }
 
 /// Run only the fixed, read-only `bkpr list` over pinned SSH; never start a daemon.
@@ -167,6 +184,57 @@ pub async fn list_existing_panes(
         session,
         workspaces,
     })
+}
+
+/// Create a workspace with its first shell, or a new shell window in an existing workspace.
+/// The request is sent once to the exact selected session instance. A transport failure
+/// after dispatch does not establish whether the creation committed.
+pub async fn create_shell(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    workspace: Option<&str>,
+    name: Option<String>,
+    size: Size,
+    deadline: Duration,
+) -> Result<PaneCatalog> {
+    let prepared = prepare(config, pin, session.name.clone(), Some(SessionFence {
+        session_id: &session.session_id,
+        daemon_id: &session.daemon_id,
+        session_instance_id: Some(&session.session_instance_id),
+    }))?;
+    let (session, workspaces) = timeout(deadline, exchange(config, identity, prepared, None, async |client, _| {
+        let info = control_payload(client.request(&Operation::SessionInfo, MAX_METADATA).await?)?;
+        let defaults: SpawnDefaults = serde_json::from_value(
+            info.get("spawn_defaults").context("Session has no spawn defaults")?.clone(),
+        )?;
+        let spec = PaneSpawnSpec {
+            argv: defaults.argv,
+            cwd: defaults.cwd,
+            home: defaults.home,
+            isolated_environment: defaults.isolated_environment,
+            size,
+            title: None,
+        };
+        let operation = if let Some(id) = workspace {
+            let current = control_payload(client.request(&Operation::Inspect, MAX_METADATA).await?)?;
+            let revision = current.pointer("/registry/workspaces").and_then(Value::as_array)
+                .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id)))
+                .and_then(|row| row["revision"].as_u64()).context("Workspace no longer exists")?;
+            Operation::WindowCreate { workspace_id: id.into(), expected_revision: revision, name, spec }
+        } else {
+            Operation::WorkspaceCreate { name, initial: Some(spec) }
+        };
+        let created = control_payload(client.request(&operation, MAX_METADATA).await?)
+            .context("Creation not confirmed; refresh before trying again")?;
+        let pane = created["pane_id"].as_str().context("Creation receipt omitted the new pane")?;
+        let workspaces = project_panes(created.clone())?;
+        ensure!(workspaces.iter().any(|entry| workspace.is_none_or(|id| entry.workspace_id == id)
+            && entry.panes.iter().any(|entry| entry.pane_id == pane)), "Creation receipt did not confirm the requested pane owner");
+        Ok(workspaces)
+    })).await.context("Creation deadline expired; refresh before trying again")??;
+    Ok(PaneCatalog { session, workspaces })
 }
 
 pub(super) async fn collect_exec_output(
@@ -322,6 +390,32 @@ struct PaneMetadata {
     workspace_id: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     window_id: Option<String>,
+    harness: Option<HarnessMetadata>,
+    harness_status: Option<StatusMetadata>,
+    project: Option<ProjectMetadata>,
+}
+
+#[derive(Deserialize)]
+struct HarnessMetadata {
+    kind: bkpr_protocol::HarnessKind,
+}
+
+#[derive(Deserialize)]
+struct StatusMetadata {
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct ProjectMetadata {
+    repository: Option<RepositoryMetadata>,
+}
+
+#[derive(Deserialize)]
+struct RepositoryMetadata {
+    #[serde(with = "bkpr_protocol::path_wire")]
+    common_dir: std::path::PathBuf,
+    name: String,
+    branch: Option<String>,
 }
 
 fn project_panes(value: Value) -> Result<Vec<WorkspaceEntry>> {
@@ -373,6 +467,11 @@ fn project_panes(value: Value) -> Result<Vec<WorkspaceEntry>> {
                     window_name: name.clone(),
                     pane_id: pane.id,
                     title: pane.title,
+                    harness: pane.harness.map(|harness| harness.kind),
+                    program_state: pane.harness_status.map(|status| status.state),
+                    repository: pane.project.and_then(|project| project.repository).map(|repo| PaneRepository {
+                        common_dir: repo.common_dir, name: repo.name, branch: repo.branch,
+                    }),
                 });
             }
             _ => bail!("running pane has incomplete registry ownership"),
@@ -541,7 +640,9 @@ mod tests {
             ],
             "panes": [
                 {"id": "running", "title": "Tab", "status": "running",
-                 "workspace_id": "workspace-b", "window_id": "window-b", "cwd": "/remote"},
+                 "workspace_id": "workspace-b", "window_id": "window-b", "cwd": "/remote",
+                 "harness": {"kind":"claude"}, "harness_status":{"state":"blocked"},
+                 "project":{"repository":{"name":"Sample", "branch":"topic", "common_dir":"/remote/.git"}}},
                 {"id": "stopped", "title": "Tab", "status": "stopped",
                  "workspace_id": "workspace-b", "window_id": "window-b"},
                 {"id": "exited", "title": "Tab", "status": "exited",
@@ -558,7 +659,9 @@ mod tests {
             serde_json::to_value(project_panes(registry()).unwrap()).unwrap(),
             json!([{"workspace_id":"workspace-a","workspace_name":"Same name","panes":[]},
                 {"workspace_id":"workspace-b","workspace_name":"Same name",
-                 "panes":[{"window_id":"window-b","window_name":"Terminal","pane_id":"running","title":"Tab"}]}])
+                 "panes":[{"window_id":"window-b","window_name":"Terminal","pane_id":"running","title":"Tab",
+                           "harness":"claude", "program_state":"blocked",
+                           "repository":{"name":"Sample","branch":"topic","common_dir":"/remote/.git"}}]}])
         );
         let mut changed_owner = registry();
         changed_owner["registry"]["panes"][0]["workspace_id"] = json!("workspace-a");

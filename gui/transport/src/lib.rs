@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     ClientAuthority, Operation, PROTOCOL_VERSION, PaneRequest, Payload, Request, Response,
-    SessionInfo, Size,
+    SessionInfo,
     remote_wire::{self, Control, Hello, Welcome},
     scene_wire,
     wire::{self, Kind},
@@ -45,12 +45,12 @@ mod push;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::{
-    NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
-    PushEndpointPolicy, PushRevision, PushSubscription,
+    HarnessKind, NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
+    PushEndpointPolicy, PushRevision, PushSubscription, Size,
 };
 pub use catalog::{
-    PaneCatalog, PaneEntry, SessionEntry, WorkspaceEntry, list_existing_panes,
-    list_existing_sessions,
+    PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry, create_shell,
+    list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
     ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MAX_POST_BYTES,

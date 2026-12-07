@@ -857,6 +857,11 @@ export component ForegroundPane inherits PhoneWindow {
     callback open-pane(string, string);
     callback toggle-workspace(string, bool);
     callback open-workspace-chat(string);
+    in property <bool> creating-workspace-content;
+    in property <string> workspace-creation-error;
+    in-out property <bool> workspace-form-open;
+    callback create-shell(string);
+    callback create-workspace(string) -> string;
     in property <bool> reading-chat;
     in property <string> chat-session;
     in property <string> chat-workspace;
@@ -945,6 +950,7 @@ export component ForegroundPane inherits PhoneWindow {
     preferred-height: 840px;
     back-page: !root.manual-connection ? BackPage.none
         : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
+        : root.workspace-form-open ? BackPage.new-workspace
         : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
         : root.watching ? BackPage.pane
         : root.route == CatalogRoute.manage ? BackPage.manage
@@ -952,18 +958,22 @@ export component ForegroundPane inherits PhoneWindow {
         : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
     back-parent: root.back-page == BackPage.profile-confirmation ? BackPage.profile
         : root.back-page == BackPage.profile ? BackPage.manage
+        : root.back-page == BackPage.new-workspace ? BackPage.workspaces
         : root.back-page == BackPage.channels ? BackPage.chat
         : root.back-page == BackPage.pane || root.back-page == BackPage.chat ? BackPage.workspaces : BackPage.none;
     page-openness: root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
         : root.motion-page == BackPage.profile ? live-profile.normal-openness
+        : root.motion-page == BackPage.new-workspace ? live-workspace-form.normal-openness
         : root.motion-page == BackPage.channels ? connected-chat.normal-menu-openness
         : root.motion-page == BackPage.chat ? live-chat.normal-openness
         : root.motion-page == BackPage.pane ? live-pane.normal-openness
         : root.motion-page == BackPage.manage ? catalog.manage-openness
         : root.motion-page == BackPage.settings ? live-settings.normal-openness : catalog.workspace-openness;
-    back-allowed: root.can-connect && (!root.profile-open || !root.profile-busy);
+    back-allowed: root.can-connect && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy);
     commit-back => {
-        if (root.profile-open) {
+        if (root.workspace-form-open) {
+            root.workspace-form-open = false;
+        } else if (root.profile-open) {
             profile.go-back();
         } else if (root.reading-chat && connected-chat.channels-open) {
             connected-chat.channels-open = false;
@@ -1026,6 +1036,9 @@ export component ForegroundPane inherits PhoneWindow {
         open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
         toggle-workspace(id, expanded) => { root.toggle-workspace(id, expanded); }
         open-workspace-chat(id) => { root.open-workspace-chat(id); }
+        creating: root.creating-workspace-content;
+        workspace-form-open <=> root.workspace-form-open;
+        create-shell(id) => { root.create-shell(id); }
         toggle-connection(id, desired) => { root.toggle-connection(id, desired); }
         retry-connection(id) => { root.retry-connection(id); }
         edit-remote(id) => { root.edit-remote(id); }
@@ -1036,6 +1049,20 @@ export component ForegroundPane inherits PhoneWindow {
         has-shown-sessions(hosts) => { return root.has-shown-sessions(hosts); }
         manage-key(forget) => { root.manage-key(forget); }
         back => { root.request-back(); }
+    }
+    live-workspace-form := RouteCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.workspace-form-open;
+        back-openness: root.back-openness(BackPage.new-workspace);
+        NewWorkspacePage {
+            width: parent.width; height: parent.height;
+            session-name: root.catalog-overview.session-name;
+            active: root.workspace-form-open && root.can-connect;
+            busy: root.creating-workspace-content;
+            live: true; server-error: root.workspace-creation-error;
+            create(name) => { return root.create-workspace(name); }
+            cancel => { root.request-back(); }
+        }
     }
     live-settings := SettingsCard {
         width: root.usable-width; height: root.usable-height;

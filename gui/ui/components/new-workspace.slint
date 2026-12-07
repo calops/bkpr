@@ -4,11 +4,14 @@ import { Theme } from "theme.slint";
 export component NewWorkspacePage inherits Rectangle {
     in property <string> session-name;
     in property <bool> active;
+    in property <bool> live;
+    in property <bool> busy;
+    in property <string> server-error;
     callback create(string) -> string;
     callback cancel();
     private property <string> error-message;
     public function focus-name() { field.focus-entry(); }
-    function submit() { if (root.active) { root.error-message = root.create(field.text); } }
+    function submit() { if (root.active && !root.busy) { root.error-message = root.create(field.text); } }
     changed active => { if (root.active) { field.text = ""; root.error-message = ""; } }
     background: Theme.backdrop;
     scroll := SceneScroll {
@@ -24,11 +27,11 @@ export component NewWorkspacePage inherits Rectangle {
                 preferred-height: form.preferred-height;
                 form := VerticalLayout {
                     padding: 14px; spacing: 12px;
-                    Text { text: "Add a workspace to " + root.session-name + " with one sample shell."; wrap: word-wrap; color: Theme.secondary; font-size: 14px; }
-                    field := FormField { label: "Workspace name"; enabled: root.active; accepted => { root.submit(); } focused => { scroll.reveal(self.absolute-position.y, self.height); } }
-                    if root.error-message != "": Text { text: root.error-message; color: Theme.ink; wrap: word-wrap; }
+                    Text { text: "Add a workspace to " + root.session-name + (root.live ? " with its default shell." : " with one sample shell."); wrap: word-wrap; color: Theme.secondary; font-size: 14px; }
+                    field := FormField { label: "Workspace name"; enabled: root.active && !root.busy; accepted => { root.submit(); } focused => { scroll.reveal(self.absolute-position.y, self.height); } }
+                    if root.error-message != "" || root.server-error != "": Text { text: root.error-message != "" ? root.error-message : root.server-error; color: Theme.ink; wrap: word-wrap; }
                     HorizontalLayout { alignment: end;
-                        PillButton { label: "Create workspace"; caption: "Create"; icon: @image-url("../icons/add.svg"); primary: true; enabled: root.active; activated => { root.submit(); } }
+                        PillButton { label: "Create workspace"; caption: root.busy ? "Creating…" : "Create"; icon: @image-url("../icons/add.svg"); primary: true; enabled: root.active && !root.busy; activated => { root.submit(); } }
                     }
                 }
             }

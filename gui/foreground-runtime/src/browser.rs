@@ -10,7 +10,7 @@ use super::{
 use anyhow::Result;
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, OutgoingPage,
-    PaneFixture, RemoteHost, SessionFixture, WorkspaceFixture,
+    Harness, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost, SessionFixture, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
 use reconnect::Connections;
@@ -18,6 +18,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::Arc,
 };
@@ -372,13 +373,56 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
                 .iter()
                 .map(|w| w.workspace_id.as_str().into()),
         ),
-        workspaces: rows(panes.workspaces.iter().map(|w| WorkspaceFixture {
-            name: w.workspace_name.as_str().into(),
-            panes: rows(w.panes.iter().map(|p| PaneFixture {
-                title: p.title.as_str().into(),
+        workspaces: rows(panes.workspaces.iter().map(|w| {
+            use bkpr_foreground_transport::HarnessKind;
+            let mut seen = HashSet::new();
+            let mut projects = Vec::new();
+            let pane_rows = rows(w.panes.iter().map(|p| {
+                let project = p.repository.as_ref().map(|repo| {
+                    let mut hasher = DefaultHasher::new();
+                    repo.common_dir.hash(&mut hasher);
+                    let project = ProjectFixture {
+                        name: repo.name.as_str().into(),
+                        accent: [ProjectAccent::Blue, ProjectAccent::Violet, ProjectAccent::Green][(hasher.finish() % 3) as usize],
+                    };
+                    if seen.insert(&repo.common_dir) { projects.push(project.clone()); }
+                    project
+                }).unwrap_or_default();
+                PaneFixture {
+                    title: p.title.as_str().into(),
+                    status: match p.program_state.as_deref() {
+                        Some("working") => PaneState::Running,
+                        Some("blocked") => PaneState::Waiting,
+                        Some("done") => PaneState::Done,
+                        Some("error") => PaneState::Failed,
+                        Some("idle") => PaneState::Idle,
+                        _ => PaneState::Unknown,
+                    },
+                    harness: match p.harness {
+                        Some(HarnessKind::Claude) => Harness::Claude,
+                        Some(HarnessKind::Codex) => Harness::Codex,
+                        Some(HarnessKind::Omp) => Harness::Omp,
+                        Some(HarnessKind::Agy) => Harness::Agy,
+                        Some(HarnessKind::Opencode) => Harness::Opencode,
+                        Some(HarnessKind::Cursor) => Harness::Cursor,
+                        Some(HarnessKind::Copilot) => Harness::Copilot,
+                        Some(HarnessKind::Aider) => Harness::Aider,
+                        Some(HarnessKind::Cline) => Harness::Cline,
+                        Some(HarnessKind::Goose) => Harness::Goose,
+                        Some(HarnessKind::Pi) => Harness::Pi,
+                        None => Harness::Unknown,
+                    },
+                    branch: p.repository.as_ref().and_then(|repo| repo.branch.as_deref()).unwrap_or_default().into(),
+                    project,
+                    ..Default::default()
+                }
+            }));
+            WorkspaceFixture {
+                name: w.workspace_name.as_str().into(),
+                panes: pane_rows,
+                projects: ModelRc::new(VecModel::from(projects)),
                 ..Default::default()
-            })),
-            ..Default::default()
+            }
         })),
         pane_ids: rows(
             panes
@@ -457,6 +501,23 @@ impl PaneBrowser {
             if let Some(owner) = weak.upgrade() {
                 owner.toggle_workspace(&id, expanded);
             }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_create_shell(move |id| {
+            if let Some(owner) = weak.upgrade() {
+                owner.create_shell(Some(id), None);
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_create_workspace(move |name| {
+            let name = name.trim();
+            if name.is_empty() || name.chars().any(char::is_control) {
+                return "Enter a workspace name.".into();
+            }
+            if let Some(owner) = weak.upgrade() {
+                owner.create_shell(None, Some(name.to_owned()));
+            }
+            "".into()
         });
         let weak = Rc::downgrade(&owner);
         view.on_resume_pane(move || {
@@ -550,6 +611,11 @@ impl PaneBrowser {
         self.runtime.borrow_mut().pause();
         self.cancel_post();
         self.cancel_refresh();
+        if self.view.get_creating_workspace_content() {
+            self.view.set_creating_workspace_content(false);
+            self.view.set_workspace_creation_error("Creation not confirmed. Go back and reopen the session before trying again.".into());
+            self.view.set_catalog_status("Creation not confirmed. Reopen this session before trying again.".into());
+        }
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
             Page::LoadingChannels => self.pause_channel_catalog(),
@@ -677,6 +743,11 @@ impl PaneBrowser {
 
     fn show(&self, page: Page) {
         self.page.set(page);
+        if page != Page::Workspaces {
+            self.view.set_workspace_form_open(false);
+            self.view.set_creating_workspace_content(false);
+            self.view.set_workspace_creation_error("".into());
+        }
         if !matches!(page, Page::Watching | Page::PausedPane) {
             self.selected_pane.take();
             self.view.set_pane_session("".into());
@@ -874,6 +945,55 @@ impl PaneBrowser {
 
     fn is_selected_remote(&self, host: &str) -> bool {
         self.remotes.borrow().selected.as_deref() == Some(host)
+    }
+
+    fn create_shell(self: &Rc<Self>, workspace: Option<SharedString>, name: Option<String>) {
+        if self.page.get() != Page::Workspaces || !self.view.get_can_connect()
+            || self.view.get_creating_workspace_content() || self.refreshing.borrow().is_some() {
+            return;
+        }
+        let remotes = self.remotes.borrow();
+        let Some(remote) = remotes.selected.as_deref().and_then(|id| remotes.connected.iter().find(|c| c.row.id == id)) else { return };
+        let Some(panes) = remote.panes.clone() else { return };
+        let host = remote.row.id.clone();
+        let endpoint = remote.endpoint.clone();
+        drop(remotes);
+        self.view.set_creating_workspace_content(true);
+        self.view.set_workspace_creation_error("".into());
+        self.view.set_catalog_status("Creating…".into());
+        let weak = Rc::downgrade(self);
+        let requested = workspace.clone().unwrap_or_default();
+        let result = self.runtime.borrow_mut().lookup(
+            move || async move {
+                bkpr_foreground_transport::create_shell(
+                    &endpoint.config, &endpoint.pin, &endpoint.identity, &panes.session,
+                    workspace.as_deref(), name,
+                    bkpr_foreground_transport::Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+                    std::time::Duration::from_secs(30),
+                ).await
+            },
+            move |result| {
+                if let Some(owner) = weak.upgrade() && owner.is_selected_remote(&host) {
+                    owner.finish_creation(result, requested);
+                }
+            },
+        );
+        if let Err(error) = result { self.finish_creation(Err(error), "".into()); }
+    }
+
+    fn finish_creation(&self, result: Result<PaneCatalog>, requested: SharedString) {
+        self.view.set_creating_workspace_content(false);
+        match result {
+            Ok(panes) => {
+                self.view.set_workspace_form_open(false);
+                self.apply_workspaces(panes, requested, false);
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.view.set_workspace_creation_error(message.as_str().into());
+                self.view.set_catalog_status(message.into());
+            }
+        }
     }
 
     fn apply_workspaces(

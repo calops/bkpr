@@ -1,8 +1,8 @@
 import { Theme } from "theme.slint";
 import { ActionSurface, Caps, CardDivider, CardReveal, Panel, PillButton } from "controls.slint";
 
-export enum Harness { codex, claude, shell }
-export enum PaneState { waiting, running, idle }
+export enum Harness { codex, claude, shell, unknown, omp, agy, opencode, cursor, copilot, aider, cline, goose, pi }
+export enum PaneState { waiting, running, idle, unknown, done, failed }
 export enum ProjectAccent { blue, violet, green }
 
 export struct ProjectFixture {
@@ -40,22 +40,33 @@ export global PaneStyle {
     }
 
     pure public function harness-name(harness: Harness) -> string {
-        return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude" : "Shell";
+        return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude"
+            : harness == Harness.shell ? "Shell" : harness == Harness.omp ? "Omp"
+            : harness == Harness.agy ? "Antigravity" : harness == Harness.opencode ? "OpenCode"
+            : harness == Harness.cursor ? "Cursor" : harness == Harness.copilot ? "Copilot"
+            : harness == Harness.aider ? "Aider" : harness == Harness.cline ? "Cline"
+            : harness == Harness.goose ? "Goose" : harness == Harness.pi ? "Pi" : "";
     }
 
     pure public function status-name(status: PaneState) -> string {
-        return status == PaneState.waiting ? "Waiting" : status == PaneState.running ? "Running" : "Idle";
+        return status == PaneState.waiting ? "Waiting" : status == PaneState.running ? "Running"
+            : status == PaneState.done ? "Done" : status == PaneState.failed ? "Error"
+            : status == PaneState.idle ? "Idle" : "";
     }
 
     pure public function status-tint(status: PaneState) -> color {
-        return status == PaneState.waiting ? Theme.amber : status == PaneState.running ? Theme.green : Theme.muted;
+        return status == PaneState.waiting ? Theme.amber
+            : status == PaneState.running || status == PaneState.done ? Theme.green
+            : status == PaneState.failed ? Theme.error : Theme.muted;
     }
 }
 
 export component HarnessMark inherits Image {
     in property <Harness> harness;
     source: root.harness == Harness.shell ? @image-url("../icons/terminal.svg")
-        : root.harness == Harness.claude ? @image-url("../icons/claude.svg") : @image-url("../icons/openai.svg");
+        : root.harness == Harness.claude ? @image-url("../icons/claude.svg")
+        : root.harness == Harness.codex ? @image-url("../icons/openai.svg")
+        : @image-url("../../../crates/bkpr-client/assets/bee.svg");
     colorize: Theme.secondary;
     accessible-role: none;
 }
@@ -118,10 +129,12 @@ component PaneRow inherits ActionSurface {
     private property <length> content-y: (root.height - root.content-height) / 2;
     private property <length> state-width: 65px;
 
-    label: root.pane.title + (root.read-only
-        ? (root.window-name == "" ? "" : ", window " + root.window-name)
-        : ", " + PaneStyle.harness-name(root.pane.harness) + ", " + PaneStyle.status-name(root.pane.status)
-            + ", " + root.pane.project.name + (root.has-branch ? ", branch " + root.pane.branch : ""));
+    label: root.pane.title
+        + (root.window-name == "" ? "" : ", window " + root.window-name)
+        + (root.pane.harness == Harness.unknown ? "" : ", " + PaneStyle.harness-name(root.pane.harness))
+        + (root.pane.status == PaneState.unknown ? "" : ", " + PaneStyle.status-name(root.pane.status))
+        + (root.pane.project.name == "" ? "" : ", " + root.pane.project.name)
+        + (root.has-branch ? ", branch " + root.pane.branch : "");
     height: root.compact ? 49px : 53px;
     border-radius: Theme.card-radius;
 
@@ -131,11 +144,11 @@ component PaneRow inherits ActionSurface {
 
     Rectangle {
         x: 9px; width: 30px; height: 30px; border-radius: 10px;
-        background: (root.read-only ? Theme.secondary : PaneStyle.project-tint(root.pane.project)).with-alpha(Theme.dark ? 0.13 : 0.07);
+        background: (root.pane.project.name == "" ? Theme.secondary : PaneStyle.project-tint(root.pane.project)).with-alpha(Theme.dark ? 0.13 : 0.07);
         PaneMark {
             height: self.size;
-            shell: root.read-only || root.pane.harness == Harness.shell;
-            tint: root.read-only ? Theme.secondary : PaneStyle.project-tint(root.pane.project);
+            shell: root.pane.harness == Harness.unknown || root.pane.harness == Harness.shell;
+            tint: root.pane.project.name == "" ? Theme.secondary : PaneStyle.project-tint(root.pane.project);
         }
     }
 
@@ -163,7 +176,7 @@ component PaneRow inherits ActionSurface {
                 accessible-role: none;
             }
 
-            if !root.read-only: StatusBadge {
+            if root.pane.status != PaneState.unknown: StatusBadge {
                 status: root.pane.status;
                 width: root.state-width;
                 height: root.title-line-height;
@@ -175,7 +188,7 @@ component PaneRow inherits ActionSurface {
             spacing: 6px;
 
             Text {
-                text: root.read-only ? root.window-name : root.pane.branch;
+                text: root.has-branch ? root.pane.branch : root.window-name;
                 color: Theme.muted;
                 font-family: Theme.mono;
                 font-size: 12px;
@@ -186,8 +199,8 @@ component PaneRow inherits ActionSurface {
                 accessible-role: none;
             }
 
-            if !root.read-only: HorizontalLayout {
-                width: root.state-width; spacing: 4px; alignment: start;
+            if root.pane.harness != Harness.unknown: HorizontalLayout {
+                width: max(root.state-width, self.preferred-width); spacing: 4px; alignment: start;
                 HarnessMark { harness: root.pane.harness; width: 14px; height: root.metadata-line-height; }
                 Text {
                     text: PaneStyle.harness-name(root.pane.harness);
@@ -211,6 +224,9 @@ export component WorkspaceCard inherits Panel {
     in property <bool> compact;
     in property <bool> enabled: true;
     in property <bool> read-only;
+    in property <bool> can-create-shell: !root.read-only;
+    in property <bool> can-create-agent: !root.read-only;
+    in property <bool> creating;
     in property <[string]> pane-windows;
     in property <int> restore-pane: -1;
     in-out property <bool> expanded;
@@ -351,19 +367,19 @@ export component WorkspaceCard inherits Panel {
                     horizontal-alignment: center; vertical-alignment: center;
                 }
 
-                if !root.read-only: HorizontalLayout {
+                if root.can-create-shell || root.can-create-agent: HorizontalLayout {
                     height: 53px; alignment: center;
                     padding-top: 4px; padding-bottom: 5px;
                     spacing: 8px;
-                    PillButton {
+                    if root.can-create-shell: PillButton {
                         icon: @image-url("../icons/terminal.svg");
                         caption: "New shell";
                         label: self.caption + " in " + root.workspace.name;
-                        enabled: root.enabled && root.expanded;
+                        enabled: root.enabled && root.expanded && !root.creating;
                         activated => { root.new-shell(); }
                         focused => { root.reveal(self.absolute-position.y, self.height); }
                     }
-                    PillButton {
+                    if root.can-create-agent: PillButton {
                         private property <bool> restore-focus: root.enabled && root.restore-pane == -2;
                         changed restore-focus => { if (self.restore-focus) { self.focus-action(); } }
                         icon: @image-url("../../../crates/bkpr-client/assets/bee.svg");
