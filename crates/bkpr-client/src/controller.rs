@@ -558,7 +558,7 @@ fn initial_window<'a>(workspace: &'a Workspace, registry: &RegistrySnapshot) -> 
         .or_else(|| workspace.windows.first())
 }
 
-fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
+pub(super) fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
     match layout {
         Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => pane_id == pane,
         Some(LayoutNode::Split { first, second, .. }) => {

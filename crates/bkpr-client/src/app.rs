@@ -1863,6 +1863,45 @@ impl App {
         });
         Ok(())
     }
+    fn apply_registry_update(&mut self, update: RegistryUpdate, selected: bool) {
+        let selection = update.gui_selection.filter(|hint| {
+            selected
+                && self.host_focused
+                && !self.backgrounded
+                && !self.options.read_only
+                && self.colors.graphics.supported()
+                && self.state.form.is_none()
+                && !self.chat.visible()
+                && self.sidebar_menu.is_none()
+                && self.state.workspace.as_ref() == Some(&hint.workspace_id)
+                && self.state.focused.as_ref() == Some(&hint.from_pane)
+                && hint.from_view.as_ref().is_none_or(|id| {
+                    self.views
+                        .get(&hint.from_pane)
+                        .is_some_and(|view| view.view == *id && !view.retirement_requested)
+                })
+                && update
+                    .registry
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == hint.workspace_id)
+                    .and_then(|ws| ws.windows.iter().find(|win| win.id == hint.window_id))
+                    .is_some_and(|win| {
+                        crate::controller::contains_leaf(win.layout.as_ref(), &hint.pane_id)
+                    })
+        });
+        self.observe_resize(&update.registry);
+        self.registry = update.registry;
+        if let Some(hint) = selection {
+            if self.state.window.as_ref() != Some(&hint.window_id) {
+                self.switch_window(hint.window_id);
+            }
+            self.focus(hint.pane_id);
+            self.activate_layout();
+        }
+        self.state.reconcile(&self.registry);
+    }
+
     fn focus(&mut self, pane: String) {
         self.select_pane(pane);
         self.select_current_lease();
@@ -2840,6 +2879,7 @@ impl App {
             visible: true,
             input: !self.options.read_only,
             clipboard: !self.options.read_only && self.options.clipboard_policy != "deny",
+            kitty_graphics: self.colors.graphics.supported(),
         }
     }
     fn rects(&self, size: Size) -> Vec<(String, Rect)> {
@@ -3416,6 +3456,7 @@ impl App {
                     || attached.spec.interactive != spec.interactive
                     || attached.spec.input != spec.input
                     || attached.spec.clipboard != spec.clipboard
+                    || attached.spec.kitty_graphics != spec.kitty_graphics
                     || self.lease_pending.contains(id)
                 {
                     let view = attached.view.clone();

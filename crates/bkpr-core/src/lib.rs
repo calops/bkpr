@@ -2249,17 +2249,16 @@ fn run_pane(
                                     }
                                     write_id = Some(enqueue(bytes, false, Some(&view_id))?);
                                     if let Some(activity) = activity {
-                                        if shared
-                                            .authority
-                                            .lock()
-                                            .unwrap()
-                                            .activate_view(&view_id, activity)
-                                        {
+                                        let mut authority = shared.authority.lock().unwrap();
+                                        let activated = authority.activate_view(&view_id, activity);
+                                        if take_focus {
+                                            authority.set_terminal_focus(Some(&view_id), activity);
+                                            focused_view = Some(view_id.clone());
+                                        }
+                                        drop(authority);
+                                        if activated {
                                             let _ = shared.resize_wake.try_send(());
                                             shared.changes.notify();
-                                        }
-                                        if take_focus {
-                                            focused_view = Some(view_id.clone());
                                         }
                                         if take_focus
                                             || fresh && focused_view.as_ref() == Some(&view_id)
@@ -2291,6 +2290,10 @@ fn run_pane(
                                             write_id = Some(enqueue(bytes, false, Some(&view_id))?);
                                         }
                                         focused_view = focused.then_some(view_id);
+                                        shared.authority.lock().unwrap().set_terminal_focus(
+                                            focused_view.as_deref(),
+                                            activity.unwrap_or_default(),
+                                        );
                                     }
                                     if let Some(activity) = activity {
                                         focus_activity = activity;

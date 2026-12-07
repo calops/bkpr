@@ -728,6 +728,7 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
         automatic_titles: BTreeSet::new(),
         recovery_titles: BTreeMap::new(),
         channel_participants: BTreeMap::new(),
+        gui_replacements: BTreeMap::new(),
         registry: RegistrySnapshot {
             graphical_panes: Vec::new(),
             revision: 1,

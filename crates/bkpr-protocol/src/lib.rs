@@ -65,6 +65,9 @@ pub struct ViewSpec {
     pub input: bool,
     /// Whether this view may handle clipboard requests.
     pub clipboard: bool,
+    /// Positive Kitty graphics evidence for this exact attached frontend.
+    #[serde(default)]
+    pub kitty_graphics: bool,
 }
 /// Reject zero or excessive grid and cell-pixel dimensions.
 pub fn valid_size(size: Size) -> Result<()> {

@@ -1041,6 +1041,7 @@ mod tests {
                     visible: false,
                     interactive: false,
                     clipboard: false,
+                    kitty_graphics: false,
                     input: true,
                 },
             )
@@ -1366,6 +1367,7 @@ mod tests {
             visible: false,
             interactive: false,
             clipboard: false,
+            kitty_graphics: false,
             input: true,
         };
         let policies = (0..MAX_POLICY_REQUESTS)

@@ -197,6 +197,19 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("launch")
+                .about("Run a graphical app from the foreground of the current pane")
+                .args([
+                    Arg::new("replace").long("replace").action(ArgAction::SetTrue).help("Temporarily replace this pane (default)"),
+                    Arg::new("right").long("right").action(ArgAction::SetTrue).help("Split to the right"),
+                    Arg::new("down").long("down").action(ArgAction::SetTrue).help("Split below"),
+                    Arg::new("window").long("window").action(ArgAction::SetTrue).help("Open in a new window"),
+                    Arg::new("argv").last(true).required(true).num_args(1..).value_name("PROGRAM ARGS")
+                        .help("Executable and arguments, passed unchanged after --"),
+                ])
+                .group(clap::ArgGroup::new("placement").args(["replace", "right", "down", "window"])),
+        )
+        .subcommand(
             Command::new("resume")
                 .about("List saved conversations, or resume one with --pane ID"),
         )

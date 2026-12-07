@@ -111,7 +111,7 @@ struct Validated {
 struct Active {
     validated: Validated,
     registry: RegistrySnapshot,
-    registry_pump: Pump<RegistrySnapshot>,
+    registry_pump: Pump<RegistryUpdate>,
     input: InputPump,
 }
 enum Admission {
@@ -179,7 +179,7 @@ struct Session {
     owner: Option<Attachment>,
     app: Option<App>,
     reconnect_window: Option<DisplayedWindow>,
-    registry: Option<Pump<RegistrySnapshot>>,
+    registry: Option<Pump<RegistryUpdate>>,
     notifications: Option<crate::observation::Observer<bkpr_protocol::NotificationPage>>,
     catalog: Option<crate::observation::Observer<crate::catalog_updates::Update>>,
     notifications_attempted: bool,
@@ -837,7 +837,7 @@ impl Coordinator {
         let remote = matches!(&validated.owner, Attachment::Remote(_));
         self.publish(index, generation, move || {
             let initialized =
-                (|| -> Result<(RegistrySnapshot, Pump<RegistrySnapshot>, InputPump)> {
+                (|| -> Result<(RegistrySnapshot, Pump<RegistryUpdate>, InputPump)> {
                     validated.owner.activate(detach_others, &cancellation)?;
                     anyhow::ensure!(!cancellation.is_cancelled(), "session activation cancelled");
                     let endpoint = validated.owner.endpoint();
@@ -1591,12 +1591,10 @@ impl Coordinator {
                     app.expire_devices()?;
                     let keys = app.flush_key_releases();
                     app.scope_input_result(keys)?;
-                    if let Some(registry) = session.registry.as_mut().unwrap().latest()?
-                        && registry.revision >= app.registry.revision
+                    if let Some(update) = session.registry.as_mut().unwrap().latest()?
+                        && update.registry.revision >= app.registry.revision
                     {
-                        app.observe_resize(&registry);
-                        app.registry = registry;
-                        app.state.reconcile(&app.registry);
+                        app.apply_registry_update(update, index == self.selected);
                     }
                     if index != self.selected {
                         // Complete late attaches directly into retirement, never

@@ -49,6 +49,7 @@ fn policy_spec(cols: u16) -> ViewSpec {
         interactive: true,
         input: false,
         clipboard: false,
+        kitty_graphics: false,
     }
 }
 fn geometry(registry: &Registry, pane_id: &str, view_id: &str) -> (u16, u16) {

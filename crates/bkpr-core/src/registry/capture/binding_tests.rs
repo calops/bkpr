@@ -320,6 +320,7 @@ fn guarded_control_rechecks_after_observation_and_revokes_inflight_native_input(
                         visible: true,
                         input: true,
                         clipboard: false,
+                        kitty_graphics: false,
                     }
                 },
                 &lease

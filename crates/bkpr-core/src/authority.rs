@@ -52,6 +52,13 @@ impl ViewRecord {
         }
     }
 }
+
+pub(crate) struct TerminalFocus {
+    pub(crate) client: Arc<crate::registry::sessions::ClientLease>,
+    pub(crate) view: String,
+    pub(crate) activity: u64,
+}
+
 /// View registry and desired size lease for one pane.
 #[derive(Default)]
 pub struct Authority {
@@ -60,10 +67,42 @@ pub struct Authority {
     /// Explicit size lease, or `None` for latest-eligible arbitration.
     pub pinned: Option<(String, Size)>,
     latest_activation: u64,
+    terminal_focus: Option<(String, u64)>,
     /// Revision of accepted attachment and lease changes.
     pub generation: u64,
 }
 impl Authority {
+    pub(crate) fn set_terminal_focus(&mut self, view: Option<&str>, activity: u64) {
+        self.terminal_focus = view.map(|view| (view.to_owned(), activity));
+    }
+
+    pub(crate) fn terminal_focus(&self) -> Option<TerminalFocus> {
+        let (id, activity) = self.terminal_focus.as_ref()?;
+        let view = self.views.get(id)?;
+        let client = view.client.as_ref()?;
+        (view.spec.input && view.spec.kitty_graphics && eligible(view)).then(|| TerminalFocus {
+            client: client.clone(),
+            view: id.clone(),
+            activity: *activity,
+        })
+    }
+
+    pub(crate) fn matches_terminal_focus(&self, stamp: &TerminalFocus) -> bool {
+        self.terminal_focus.as_ref().is_some_and(|(id, activity)| {
+            id == &stamp.view
+                && *activity == stamp.activity
+                && self.views.get(id).is_some_and(|view| {
+                    view.spec.input
+                        && view.spec.kitty_graphics
+                        && eligible(view)
+                        && view
+                            .client
+                            .as_ref()
+                            .is_some_and(|client| Arc::ptr_eq(client, &stamp.client))
+                })
+        })
+    }
+
     /// Refresh liveness; reject unknown views or a revoked client attachment.
     pub fn touch(&mut self, id: &str) -> Result<()> {
         let view = self
@@ -151,6 +190,15 @@ impl Authority {
         {
             self.latest_activation = activity;
             view.activity = activity;
+        }
+        if let Some((focused, generation)) = &mut self.terminal_focus
+            && focused == id
+            && (view.spec.kitty_graphics != spec.kitty_graphics
+                || view.spec.input != spec.input
+                || view.spec.visible != spec.visible
+                || view.spec.interactive != spec.interactive)
+        {
+            *generation = next_activity();
         }
         view.spec = spec;
         view.last_seen = Instant::now();
@@ -352,6 +400,7 @@ mod tests {
             visible: true,
             input: false,
             clipboard: false,
+            kitty_graphics: false,
         }
     }
     #[test]

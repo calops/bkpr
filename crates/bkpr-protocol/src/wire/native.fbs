@@ -35,6 +35,7 @@ table ViewSpec {
   visible:bool;
   input:bool;
   clipboard:bool;
+  kitty_graphics:bool;
 }
 table ClientAuthority {
   client_id:string (required);
@@ -599,6 +600,12 @@ table OperationGraphicalLaunch {
   height:ushort;
   shell_command:string;
 }
+enum GuiPlacement:ubyte { Replace, Right, Down, Window }
+table OperationPaneGuiLaunch {
+  placement:GuiPlacement = Replace;
+  argv:[string] (required);
+  cwd:[ubyte] (required);
+}
 table DisplayTarget {
   session_instance_id:string (required);
   pane_id:string (required);
@@ -679,7 +686,8 @@ union Operation {
   OperationRoles,
   OperationGraphicalAttach,
   OperationGraphicalLaunch,
-  OperationDisplay
+  OperationDisplay,
+  OperationPaneGuiLaunch
 }
 table PaneRequestInspect {
 

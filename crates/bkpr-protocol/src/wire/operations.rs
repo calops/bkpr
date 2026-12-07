@@ -90,6 +90,24 @@ pub(super) fn write_operation(
             );
             g::Operation::create_operation_graphical_launch(builder, offset)
         }
+        Operation::PaneGuiLaunch {
+            placement,
+            argv,
+            cwd,
+        } => {
+            let placement = match placement {
+                GuiPlacement::Replace => g::GuiPlacement::Replace,
+                GuiPlacement::Right => g::GuiPlacement::Right,
+                GuiPlacement::Down => g::GuiPlacement::Down,
+                GuiPlacement::Window => g::GuiPlacement::Window,
+            };
+            let argv = write_argv(builder, argv, budget)?;
+            let cwd = path_bytes(cwd)?;
+            budget.bytes(cwd.len())?;
+            let cwd = builder.create_vector(cwd.as_ref());
+            let offset = g::OperationPaneGuiLaunch::create(builder, placement, argv, cwd);
+            g::Operation::create_operation_pane_gui_launch(builder, offset)
+        }
         Operation::Display { request } => {
             let offset = super::display::write_request(builder, request, budget, depth + 1)?;
             g::Operation::create_operation_display(builder, offset)
@@ -679,6 +697,20 @@ pub(super) fn read_operation(
                         .map(|command| read_text(command, budget))
                         .transpose()?,
                 },
+            }
+        }
+        g::OperationRef::OperationPaneGuiLaunch(value) => {
+            let cwd = value.cwd()?;
+            budget.bytes(cwd.len())?;
+            Operation::PaneGuiLaunch {
+                placement: match value.placement()? {
+                    g::GuiPlacement::Replace => GuiPlacement::Replace,
+                    g::GuiPlacement::Right => GuiPlacement::Right,
+                    g::GuiPlacement::Down => GuiPlacement::Down,
+                    g::GuiPlacement::Window => GuiPlacement::Window,
+                },
+                argv: read_argv(value.argv()?, budget)?,
+                cwd: read_path(cwd)?,
             }
         }
         g::OperationRef::OperationDisplay(value) => Operation::Display {

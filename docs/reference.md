@@ -1985,7 +1985,7 @@ quoting, pipes or redirections, and optionally a working directory. Bkpr runs th
 line with the owning session's shell (`shell -c`), even over SSH and even if
 the default terminal command is not a shell. It does not use the viewer's shell.
 If the owning session has no configured shell, the launch fails before starting
-an app. Native CLI and control requests still take an explicit argument array.
+an app. `bkpr launch` and native control requests instead take explicit argv.
 Both TUI actions split the selected leaf and are also available in the sidebar menu.
 External attach and close don't need terminal spawn defaults. Closing a
 graphical pane stops its managed app or releases its external registration.
@@ -2040,6 +2040,25 @@ as for `graphical_attach`:
 not the host desktop or its session bus. This is not an OS sandbox. Xvnc offers
 only an authenticated private Unix RFB socket; clipboard and viewer-driven
 desktop resize are disabled.
+
+From the foreground job in a Bkpr terminal pane, run:
+
+```sh
+bkpr launch -- firefox --private-window
+bkpr launch --right -- xterm -title "Private display"
+```
+
+`bkpr launch` runs on the pane's owning host, in your current directory, even
+when the pane is displayed over SSH. Arguments after `--` are passed literally.
+By default, `--replace` parks your shell in the window without closing its PTY
+or clearing its scrollback. It requires a focused writable view with confirmed
+Kitty graphics. `--right`, `--down`, and `--window` keep the shell visible and
+can launch without a graphical viewer.
+
+Closing the app or its pane restores the same shell in the app's current slot
+in the original window. Removing the app from the layout, showing the shell
+separately, or closing the shell disarms restoration. Closing the owner window,
+workspace, or session stops both. Other attachments keep their own selection.
 
 An interactive attach or deliberate show claims sizing for the eligible panes
 it displays and application focus for the selected writable pane. This does

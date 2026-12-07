@@ -361,6 +361,7 @@ pub(super) fn write_view_spec(
         visible,
         input,
         clipboard,
+        value.kitty_graphics,
     ))
 }
 
@@ -376,6 +377,7 @@ pub(super) fn read_view_spec(
         visible: value.visible()?,
         input: value.input()?,
         clipboard: value.clipboard()?,
+        kitty_graphics: value.kitty_graphics()?,
     })
 }
 

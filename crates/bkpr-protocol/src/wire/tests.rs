@@ -847,6 +847,18 @@ fn every_operation_and_optional_presence_roundtrips() {
         expected_revision: u64::MAX,
         layout: None,
     });
+    for placement in [
+        GuiPlacement::Replace,
+        GuiPlacement::Right,
+        GuiPlacement::Down,
+        GuiPlacement::Window,
+    ] {
+        assert_request(Operation::PaneGuiLaunch {
+            placement,
+            argv: vec!["xterm".into(), "".into(), "$(literal); --flag".into()],
+            cwd: "/tmp/native".into(),
+        });
+    }
     assert_request(Operation::Pane {
         pane_id: "日本語\0🦀".into(),
         request: PaneRequest::Inspect,
@@ -1055,6 +1067,7 @@ fn every_nested_request_variant_roundtrips() {
                 visible: true,
                 input: true,
                 clipboard: true,
+                kitty_graphics: true,
             },
         },
     });
@@ -1073,6 +1086,7 @@ fn every_nested_request_variant_roundtrips() {
                 visible: true,
                 input: true,
                 clipboard: true,
+                kitty_graphics: false,
             },
         },
     });

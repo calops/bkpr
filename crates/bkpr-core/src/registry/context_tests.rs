@@ -291,6 +291,7 @@ fn live_labels_and_execution_membership_ignore_projection_removal_and_borrowed_v
                         interactive: false,
                         input: false,
                         clipboard: false,
+                        kitty_graphics: false,
                     },
                 },
             },

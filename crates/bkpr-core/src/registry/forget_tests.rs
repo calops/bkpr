@@ -57,7 +57,8 @@ fn forget_requires_retirement_no_layout_references_and_never_touches_running_pan
                     interactive: false,
                     visible: true,
                     input: false,
-                    clipboard: false
+                    clipboard: false,
+                    kitty_graphics: false
                 }
             })
             .unwrap_err()

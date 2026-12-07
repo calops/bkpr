@@ -1110,6 +1110,7 @@ fn view_detach_during_termination_durability_never_strands_live_capture_or_loses
                     interactive: true,
                     input: true,
                     clipboard: true,
+                    kitty_graphics: false,
                 },
             },
         }))

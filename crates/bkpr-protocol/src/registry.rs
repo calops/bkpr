@@ -254,6 +254,16 @@ pub enum Operation {
         /// Target window, display geometry and owner-host command.
         spec: GraphicalLaunchSpec,
     },
+    /// Launch an application from the foreground job of the transport peer's own pane.
+    PaneGuiLaunch {
+        /// Placement relative to the verified caller's terminal.
+        placement: GuiPlacement,
+        /// Executable and arguments, passed without shell evaluation.
+        argv: Vec<String>,
+        /// Absolute working directory on the owning host.
+        #[serde(with = "crate::path_wire")]
+        cwd: PathBuf,
+    },
     /// Route a terminal operation to one pane.
     Pane {
         /// Exact pane identity.
@@ -302,6 +312,7 @@ impl std::fmt::Debug for Operation {
                 Operation::Channels { .. } => Some("Operation::Channels([REDACTED])"),
                 Operation::GraphicalAttach { .. } => Some("Operation::GraphicalAttach([REDACTED])"),
                 Operation::GraphicalLaunch { .. } => Some("Operation::GraphicalLaunch([REDACTED])"),
+                Operation::PaneGuiLaunch { .. } => Some("Operation::PaneGuiLaunch([REDACTED])"),
                 Operation::Client { request, .. } => private_operation(request),
                 _ => None,
             }
@@ -516,6 +527,21 @@ impl std::fmt::Debug for GraphicalAttachSpec {
     }
 }
 
+/// Layout placement for a foreground pane's managed graphical application.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuiPlacement {
+    /// Temporarily replace the calling pane in its layout without closing it.
+    #[default]
+    Replace,
+    /// Split the calling pane and place the graphical pane on the right.
+    Right,
+    /// Split the calling pane and place the graphical pane below it.
+    Down,
+    /// Create a graphical-only window in the calling pane's workspace.
+    Window,
+}
+
 /// User-authorized launch of an application on a private Linux Xvnc display.
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -680,6 +706,33 @@ pub enum RequestOutcome {
     /// Dispatch began; failure does not prove that the request had no effects.
     Unknown,
 }
+/// An optional focus handoff for one exact registered attachment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiSelection {
+    /// Registry commit that published the target.
+    pub revision: u64,
+    /// Pane that must still be selected locally.
+    pub from_pane: String,
+    /// Exact terminal view for launch, absent when restoring from a GUI.
+    pub from_view: Option<String>,
+    /// Workspace containing the target.
+    pub workspace_id: String,
+    /// Window containing the target.
+    pub window_id: String,
+    /// Pane to select if it is still displayed.
+    pub pane_id: String,
+}
+
+/// Registry wait result, optionally carrying a handoff for its authenticated reader.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistryUpdate {
+    /// Current authoritative registry.
+    pub registry: RegistrySnapshot,
+    /// Selection change offered only to the initiating attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui_selection: Option<GuiSelection>,
+}
+
 /// Registry mutation result with any newly created identities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegistryResult {

@@ -68,6 +68,18 @@ impl Registry {
                 pane_id: Some(pane_id),
             } => self.pane_context(&pane_id),
             Operation::Context { pane_id: None } => self.context_for_peer(peer),
+            Operation::PaneGuiLaunch { placement, argv, cwd } => {
+                graphical::require_graphical_support(supports_graphical)?;
+                #[cfg(target_os = "linux")]
+                {
+                    self.launch_pane_gui(peer, placement, argv, cwd)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (placement, argv, cwd);
+                    bail!("managed Xvnc displays require a Linux host");
+                }
+            }
             Operation::Agent {
                 launch_id,
                 token,

@@ -116,6 +116,7 @@ fn queued_control_input_cannot_outlive_end_retirement_or_either_process_root() {
                     interactive: true,
                     input: true,
                     clipboard: true,
+                    kitty_graphics: false,
                 },
             })
             .unwrap()

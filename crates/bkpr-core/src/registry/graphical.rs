@@ -5,6 +5,112 @@ use std::os::unix::{fs::FileTypeExt, net::SocketAddr};
 const MAX_GRAPHICAL_PANES: usize = 128;
 #[cfg(target_os = "linux")]
 const MAX_MANAGED_STARTUPS: usize = 4;
+const REPLACE_NEEDS_GRAPHICS: &str = "replacing this pane requires a focused Kitty-capable Bkpr view; use --right, --down, or --window";
+
+struct GuiOrigin<'a> {
+    peer: &'a crate::harness::Peer,
+    execution: context::ForegroundPane,
+    mode: GuiPlacement,
+    workspace_revision: u64,
+    focus: Option<crate::authority::TerminalFocus>,
+}
+
+impl GuiOrigin<'_> {
+    fn focus(&self) -> Option<&crate::authority::TerminalFocus> {
+        let captured = self.focus.as_ref()?;
+        self.execution
+            .pane
+            .shared
+            .authority
+            .lock()
+            .unwrap()
+            .matches_terminal_focus(captured)
+            .then_some(captured)
+    }
+
+    fn check(&self, state: &State, placement: &GraphicalPlacement) -> Result<()> {
+        let terminal = self.execution.current(state)?;
+        ensure!(
+            terminal.workspace_id.as_deref() == Some(&placement.workspace_id)
+                && terminal.window_id.as_deref() == Some(&placement.window_id),
+            "launching pane changed ownership"
+        );
+        let workspace = state
+            .record
+            .registry
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == placement.workspace_id)
+            .context("unknown workspace")?;
+        if self.mode == GuiPlacement::Window {
+            ensure!(
+                workspace.revision == self.workspace_revision,
+                "stale graphical workspace revision"
+            );
+        }
+        let window = workspace
+            .windows
+            .iter()
+            .find(|win| win.id == placement.window_id)
+            .context("unknown window")?;
+        ensure!(
+            window.revision == placement.expected_revision,
+            "stale graphical window revision"
+        );
+        ensure!(
+            window
+                .layout
+                .as_ref()
+                .is_some_and(|node| contains_leaf(node, &terminal.id)),
+            "launching terminal is not displayed in its owning window"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct GuiReplacement {
+    pub(super) shell_id: String,
+    shell: std::sync::Weak<crate::Shared>,
+    window_id: String,
+    recipient: std::sync::Weak<sessions::ClientLease>,
+}
+
+impl GuiReplacement {
+    pub(super) fn is_placed(&self, registry: &RegistrySnapshot, id: &str) -> bool {
+        let Some(gui) = registry.graphical_panes.iter().find(|pane| pane.id == id) else {
+            return false;
+        };
+        gui.window_id == self.window_id
+            && registry.panes.iter().any(|pane| {
+                pane.id == self.shell_id
+                    && pane.workspace_id.as_deref() == Some(&gui.workspace_id)
+                    && pane.window_id.as_deref() == Some(&gui.window_id)
+            })
+            && registry
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == gui.workspace_id)
+                .and_then(|ws| ws.windows.iter().find(|win| win.id == gui.window_id))
+                .and_then(|win| win.layout.as_ref())
+                .is_some_and(|layout| {
+                    contains_leaf(layout, id) && !contains_leaf(layout, &self.shell_id)
+                })
+    }
+
+    fn can_restore(&self, state: &State, gui: &str) -> bool {
+        self.is_placed(&state.record.registry, gui)
+            && !state.closing_panes.contains(&self.shell_id)
+            && !state.closing_document_panes.contains(&self.shell_id)
+            && state.live.get(&self.shell_id).is_some_and(|pane| {
+                !pane
+                    .shared
+                    .finished
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && self.shell.ptr_eq(&Arc::downgrade(&pane.shared))
+            })
+    }
+}
 
 pub(super) fn display_target(pane: &GraphicalPaneInfo, session_instance_id: &str) -> DisplayTarget {
     DisplayTarget {
@@ -173,7 +279,91 @@ impl Registry {
             #[cfg(target_os = "linux")]
             managed: None,
         };
-        self.register_graphical(placement, title, Arc::new(source), client, None)
+        self.register_graphical(placement, title, Arc::new(source), client, None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn launch_pane_gui(
+        &self,
+        peer: &crate::harness::Peer,
+        mode: GuiPlacement,
+        argv: Vec<String>,
+        cwd: PathBuf,
+    ) -> Result<Value> {
+        let execution = self.foreground_pane(peer)?;
+        let focus = execution
+            .pane
+            .shared
+            .authority
+            .lock()
+            .unwrap()
+            .terminal_focus();
+        ensure!(
+            mode != GuiPlacement::Replace || focus.is_some(),
+            REPLACE_NEEDS_GRAPHICS
+        );
+        let (placement, workspace_revision) = {
+            let state = self.inner.state.lock().unwrap();
+            let info = execution.current(&state)?;
+            let workspace = state
+                .record
+                .registry
+                .workspaces
+                .iter()
+                .find(|ws| Some(&ws.id) == info.workspace_id.as_ref())
+                .context("launching pane has no owning workspace")?;
+            let window = workspace
+                .windows
+                .iter()
+                .find(|win| Some(&win.id) == info.window_id.as_ref())
+                .context("launching pane has no owning window")?;
+            let split = match mode {
+                GuiPlacement::Right => Some(Axis::Horizontal),
+                GuiPlacement::Down => Some(Axis::Vertical),
+                GuiPlacement::Replace | GuiPlacement::Window => None,
+            }
+            .map(|axis| GraphicalSplit {
+                pane_id: info.id.clone(),
+                axis,
+                ratio: 500,
+            });
+            (
+                GraphicalPlacement {
+                    session_instance_id: self.inner.session.session_instance_id.clone(),
+                    workspace_id: workspace.id.clone(),
+                    window_id: window.id.clone(),
+                    expected_revision: window.revision,
+                    split,
+                },
+                workspace.revision,
+            )
+        };
+        let basename = argv
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_name(name).is_ok());
+        let spec = GraphicalLaunchSpec {
+            placement,
+            title: basename.unwrap_or("Graphical app").to_owned(),
+            argv,
+            cwd,
+            width: 1280,
+            height: 720,
+            shell_command: None,
+        };
+        self.launch_graphical(
+            spec,
+            None,
+            None,
+            Some(GuiOrigin {
+                peer,
+                execution,
+                mode,
+                workspace_revision,
+                focus,
+            }),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -182,6 +372,17 @@ impl Registry {
         spec: GraphicalLaunchSpec,
         client: Option<&sessions::ClientLease>,
         control: Option<&control::ControlOrigin<'_>>,
+    ) -> Result<Value> {
+        self.launch_graphical(spec, client, control, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn launch_graphical(
+        &self,
+        spec: GraphicalLaunchSpec,
+        client: Option<&sessions::ClientLease>,
+        control: Option<&control::ControlOrigin<'_>>,
+        origin: Option<GuiOrigin<'_>>,
     ) -> Result<Value> {
         let GraphicalLaunchSpec {
             placement,
@@ -234,7 +435,11 @@ impl Registry {
             self.authorize_control(control)?;
             let mut state = self.inner.state.lock().unwrap();
             self.check_graphical_admission(&state, &placement, client, false)?;
-            check_placement(&state.record.registry, &placement)?;
+            if let Some(origin) = &origin {
+                origin.check(&state, &placement)?;
+            } else {
+                check_placement(&state.record.registry, &placement)?;
+            }
             ensure!(
                 state.spawning_graphical < MAX_MANAGED_STARTUPS,
                 "managed display startup capacity reached"
@@ -274,7 +479,7 @@ impl Registry {
                 access: Arc::new(display_access::Access::new(controller)),
                 managed: Some(display.clone()),
             });
-            self.register_graphical(placement, title, source, client, control)
+            self.register_graphical(placement, title, source, client, control, origin.as_ref())
         })();
         if result.is_err() {
             display.request_stop();
@@ -325,12 +530,23 @@ impl Registry {
         source: Arc<GraphicalSource>,
         client: Option<&sessions::ClientLease>,
         control: Option<&control::ControlOrigin<'_>>,
+        origin: Option<&GuiOrigin<'_>>,
     ) -> Result<Value> {
         let transaction = self.inner.transaction.lock().unwrap();
         self.authorize_control(control)?;
+        if let Some(origin) = origin {
+            origin.execution.check_peer(origin.peer)?;
+        }
         let mut next = {
             let state = self.inner.state.lock().unwrap();
             self.check_graphical_admission(&state, &placement, client, source.is_managed())?;
+            if let Some(origin) = origin {
+                origin.check(&state, &placement)?;
+            }
+            ensure!(
+                origin.is_none() || !source.exited(),
+                "managed display exited before registration"
+            );
             state.record.clone()
         };
         let GraphicalPlacement {
@@ -348,11 +564,46 @@ impl Registry {
             .iter_mut()
             .find(|w| w.id == workspace_id)
             .context("unknown workspace")?;
-        let window = window(owner, &window_id, expected_revision)?;
+        let (window, window_id) =
+            if origin.is_some_and(|origin| origin.mode == GuiPlacement::Window) {
+                let name = available_name(
+                    None,
+                    "Graphical app",
+                    owner.windows.iter().map(|window| window.name.as_str()),
+                )?;
+                let id = Uuid::new_v4().to_string();
+                owner.windows.push(Window {
+                    id: id.clone(),
+                    name,
+                    revision: 0,
+                    layout: None,
+                });
+                (owner.windows.last_mut().expect("new graphical window"), id)
+            } else {
+                (window(owner, &window_id, expected_revision)?, window_id)
+            };
         let leaf = LayoutNode::Graphical {
             pane_id: pane_id.clone(),
         };
         match (window.layout.as_mut(), split) {
+            (Some(layout), None)
+                if origin.is_some_and(|origin| origin.mode == GuiPlacement::Replace) =>
+            {
+                let origin = origin.expect("replacement origin");
+                let focus = origin.focus().context(REPLACE_NEEDS_GRAPHICS)?;
+                let target = find_leaf(layout, &origin.execution.id)
+                    .context("launching pane is no longer displayed")?;
+                *target = leaf;
+                next.gui_replacements.insert(
+                    pane_id.clone(),
+                    GuiReplacement {
+                        shell_id: origin.execution.id.clone(),
+                        shell: Arc::downgrade(&origin.execution.pane.shared),
+                        window_id: window_id.clone(),
+                        recipient: Arc::downgrade(&focus.client),
+                    },
+                );
+            }
             (None, None) => window.layout = Some(leaf),
             (Some(layout), Some(split)) => {
                 ensure!(
@@ -403,6 +654,24 @@ impl Registry {
                 state
                     .graphical_sources
                     .insert(pane_id.clone(), source.clone());
+                if let Some(origin) = origin
+                    && let Some(focus) = origin.focus()
+                {
+                    let pane = state
+                        .record
+                        .registry
+                        .graphical_panes
+                        .last()
+                        .expect("registered display");
+                    *focus.client.gui_selection.lock().unwrap() = Some(GuiSelection {
+                        revision: generation,
+                        from_pane: origin.execution.id.clone(),
+                        from_view: Some(focus.view.clone()),
+                        workspace_id: pane.workspace_id.clone(),
+                        window_id: pane.window_id.clone(),
+                        pane_id: pane_id.clone(),
+                    });
+                }
             },
             |state| json!({"registry": registry_snapshot(state), "pane_id": pane_id, "display_target": target}),
         )?;
@@ -496,7 +765,7 @@ impl Registry {
         exact: Option<&Arc<GraphicalSource>>,
     ) -> Result<Option<Value>> {
         let transaction = self.inner.transaction.lock().unwrap();
-        let (mut next, info, source) = {
+        let (mut next, info, source, restore) = {
             let state = self.inner.state.lock().unwrap();
             healthy(&state)?;
             let Some(info) = state
@@ -529,8 +798,28 @@ impl Registry {
             );
             workspace_available(&state, &info.workspace_id)?;
             window_available(&state, &info.window_id)?;
-            (state.record.clone(), info.clone(), source.clone())
+            let restore = state
+                .record
+                .gui_replacements
+                .get(id)
+                .is_some_and(|entry| entry.can_restore(&state, id));
+            (state.record.clone(), info.clone(), source.clone(), restore)
         };
+        let restored = next.gui_replacements.remove(id).filter(|_| restore);
+        if let Some(entry) = &restored {
+            let slot = next
+                .registry
+                .workspaces
+                .iter_mut()
+                .find(|ws| ws.id == info.workspace_id)
+                .and_then(|ws| ws.windows.iter_mut().find(|win| win.id == info.window_id))
+                .and_then(|win| win.layout.as_mut())
+                .and_then(|layout| find_leaf(layout, id))
+                .context("replacement leaf disappeared during close")?;
+            *slot = LayoutNode::Leaf {
+                pane_id: entry.shell_id.clone(),
+            };
+        }
         let retired_workspace = close_membership(&mut next.registry, id)?;
         {
             let state = self.inner.state.lock().unwrap();
@@ -553,12 +842,26 @@ impl Registry {
             }
         }
         next.registry.revision = next_revision(next.registry.revision)?;
+        let generation = next.registry.revision;
         validate_record(&next)?;
         let receipt = commit_projected(
             &self.inner,
             next,
             |state| {
                 state.graphical_sources.remove(id);
+                if let Some(entry) = &restored
+                    && let Some(client) = entry.recipient.upgrade()
+                    && client.is_active()
+                {
+                    *client.gui_selection.lock().unwrap() = Some(GuiSelection {
+                        revision: generation,
+                        from_pane: id.to_owned(),
+                        from_view: None,
+                        workspace_id: info.workspace_id.clone(),
+                        window_id: info.window_id.clone(),
+                        pane_id: entry.shell_id.clone(),
+                    });
+                }
                 if retired_workspace {
                     self.inner.channels.retire_workspace();
                 }
@@ -628,7 +931,6 @@ fn check_placement(registry: &RegistrySnapshot, placement: &GraphicalPlacement) 
     }
 }
 
-#[cfg(target_os = "linux")]
 fn contains_leaf(layout: &LayoutNode, id: &str) -> bool {
     match layout {
         LayoutNode::Split { first, second, .. } => {
@@ -674,7 +976,7 @@ pub(super) fn guard_graphical_window(
     Ok(())
 }
 
-pub(super) struct DurableWorkspaces<'a>(pub(super) &'a RegistrySnapshot);
+pub(super) struct DurableWorkspaces<'a>(pub(super) &'a Record);
 
 impl Serialize for DurableWorkspaces<'_> {
     fn serialize<S: serde::Serializer>(
@@ -682,7 +984,7 @@ impl Serialize for DurableWorkspaces<'_> {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let registry = self.0;
+        let registry = &self.0.registry;
         if registry.graphical_panes.is_empty() {
             return registry.workspaces.serialize(serializer);
         }
@@ -700,6 +1002,7 @@ impl Serialize for DurableWorkspaces<'_> {
                 workspace_id: &workspace.id,
                 windows: &workspace.windows,
                 registry,
+                replacements: &self.0.gui_replacements,
             };
             if windows.retained().next().is_some() {
                 sequence.serialize_element(&DurableWorkspace {
@@ -726,6 +1029,7 @@ struct DurableWindows<'a> {
     workspace_id: &'a str,
     windows: &'a [Window],
     registry: &'a RegistrySnapshot,
+    replacements: &'a BTreeMap<String, GuiReplacement>,
 }
 
 impl<'a> DurableWindows<'a> {
@@ -758,7 +1062,10 @@ impl Serialize for DurableWindows<'_> {
                     id: &window.id,
                     name: &window.name,
                     revision: window.revision,
-                    layout: window.layout.as_ref().and_then(terminal_layout),
+                    layout: window
+                        .layout
+                        .as_ref()
+                        .and_then(|layout| terminal_layout(layout, self.replacements, &window.id)),
                 })?;
             } else {
                 sequence.serialize_element(window)?;
@@ -780,6 +1087,10 @@ struct DurableWindow<'a> {
 #[serde(untagged)]
 enum DurableLayout<'a> {
     Borrowed(&'a LayoutNode),
+    Shell {
+        kind: &'static str,
+        pane_id: &'a str,
+    },
     Split(Box<DurableSplit<'a>>),
 }
 
@@ -792,16 +1103,29 @@ struct DurableSplit<'a> {
     second: DurableLayout<'a>,
 }
 
-fn terminal_layout(node: &LayoutNode) -> Option<DurableLayout<'_>> {
+fn terminal_layout<'a>(
+    node: &'a LayoutNode,
+    replacements: &'a BTreeMap<String, GuiReplacement>,
+    window_id: &str,
+) -> Option<DurableLayout<'a>> {
     match node {
-        LayoutNode::Graphical { .. } => None,
+        LayoutNode::Graphical { pane_id } => replacements
+            .get(pane_id)
+            .filter(|entry| entry.window_id == window_id)
+            .map(|entry| DurableLayout::Shell {
+                kind: "leaf",
+                pane_id: &entry.shell_id,
+            }),
         LayoutNode::Leaf { .. } => Some(DurableLayout::Borrowed(node)),
         LayoutNode::Split {
             axis,
             ratio,
             first,
             second,
-        } => match (terminal_layout(first), terminal_layout(second)) {
+        } => match (
+            terminal_layout(first, replacements, window_id),
+            terminal_layout(second, replacements, window_id),
+        ) {
             (Some(DurableLayout::Borrowed(left)), Some(DurableLayout::Borrowed(right)))
                 if std::ptr::eq(left, first.as_ref()) && std::ptr::eq(right, second.as_ref()) =>
             {
@@ -852,5 +1176,45 @@ pub(super) fn prune_wire_layout(layout: &mut Value) {
             }
         }
         _ => {}
+    }
+}
+#[cfg(test)]
+mod durable_layout_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_restores_the_replaced_shell_but_not_ordinary_graphical_leaves() {
+        let layout = LayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 400,
+            first: Box::new(LayoutNode::Graphical {
+                pane_id: "replacement".into(),
+            }),
+            second: Box::new(LayoutNode::Graphical {
+                pane_id: "external".into(),
+            }),
+        };
+        let replacements = BTreeMap::from([(
+            "replacement".into(),
+            GuiReplacement {
+                shell_id: "original-shell".into(),
+                shell: Default::default(),
+                window_id: "original-window".into(),
+                recipient: Default::default(),
+            },
+        )]);
+        let recover = |window| {
+            serde_json::from_value::<Option<LayoutNode>>(
+                serde_json::to_value(terminal_layout(&layout, &replacements, window)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            recover("original-window"),
+            Some(LayoutNode::Leaf {
+                pane_id: "original-shell".into()
+            })
+        );
+        assert_eq!(recover("another-window"), None);
     }
 }

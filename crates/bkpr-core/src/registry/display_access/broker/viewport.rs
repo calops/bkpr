@@ -105,6 +105,7 @@ impl Viewport {
                         interactive: true,
                         input: false,
                         clipboard: false,
+                        kitty_graphics: false,
                     },
                     Some(self.client.clone()),
                     if activate {

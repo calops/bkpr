@@ -191,7 +191,47 @@ fn spec() -> ViewSpec {
         interactive: true,
         input: true,
         clipboard: true,
+        kitty_graphics: false,
     }
+}
+
+#[test]
+fn graphical_replacement_confirmation_cannot_follow_a_focus_handoff() {
+    use crate::authority::{Authority, next_activity};
+
+    let server = Server::new("launch-focus");
+    let first = server.register();
+    let second = server.register();
+    assert_eq!(server.activate(&first, false)["ok"], true);
+    assert_eq!(server.activate(&second, false)["ok"], true);
+    let lease = |client: &Client| {
+        server.registry.inner.clients.lock().unwrap()[&client.authority.client_id].clone()
+    };
+    let mut authority = Authority::default();
+    let mut terminal = spec();
+    terminal.kitty_graphics = true;
+    let a = authority
+        .attach_at(terminal.clone(), Some(lease(&first)), next_activity())
+        .unwrap();
+    let b = authority
+        .attach_at(terminal.clone(), Some(lease(&second)), next_activity())
+        .unwrap();
+    authority.set_terminal_focus(Some(&a), next_activity());
+    let original = authority.terminal_focus().unwrap();
+    assert!(authority.matches_terminal_focus(&original));
+
+    authority.update(&a, spec(), None).unwrap();
+    assert!(authority.terminal_focus().is_none());
+    authority.update(&a, terminal, None).unwrap();
+    assert!(!authority.matches_terminal_focus(&original));
+
+    let reconfirmed = authority.terminal_focus().unwrap();
+    authority.set_terminal_focus(Some(&b), next_activity());
+    assert!(!authority.matches_terminal_focus(&reconfirmed));
+    assert!(Arc::ptr_eq(
+        &authority.terminal_focus().unwrap().client,
+        &lease(&second)
+    ));
 }
 
 #[test]
