@@ -24,20 +24,20 @@ Build `x86_64` instead for an existing x86-64 emulator. The APK and its private 
 
 Both flavors launch `dev.bkpr.android.BkprActivity`, a small `NativeActivity` subclass, and still render with Slint. The APK builder applies the [Slint Android Back patch](slint-android-1.19.1-back.patch) and [touch cancellation fix](slint-core-1.19.1-touch-cancel.patch) to private copies of the locked Slint 1.19.1 sources. The native patch leaves Android in charge at the app root and lets touchscreen moves reach `DecorView`, where Android 15+ generates gesture progress. Once Android starts Back, Slint yields its touch stream; the core patch ensures a cancelled touch never acts like a tap, including when Android dismisses or restores the IME. Slint still handles keyboard input, IME composition and insets. Use the APK builder rather than invoking Cargo directly for Android.
 
-The **Android preview** GitHub Actions workflow builds both ARM64 and x86-64 debug APKs, verifies NativeActivity, signatures and permissions, then starts a disposable x86-64 API 35 emulator. The offline exercise captures navigation, replay, rotation, Back and Home/resume. APK artifacts are retained for three days; emulator screenshots and receipts for seven. It never uploads to Play.
+The **Android preview** GitHub Actions workflow builds the offline and foreground ARM64 debug APKs, verifies the NativeActivity entrypoint, signatures and permissions, and retains both APKs for three days. It does not run an emulator or upload to Play.
 
 The workflow runs on PRs and pushes to `main`, `unstable` or a `v0.*` release tag. New runs cancel older runs of this workflow for the same ref. **Android preview** also supports manual dispatch.
 
-## Try the actual apps on Linux without building them
+## Try the apps in a local Linux emulator
 
-On x86-64 Linux with `/dev/kvm` and X11 or Xwayland, download the **x86_64** preview and foreground debug APK artifacts from the same successful Android preview run. This shell uses only the official emulator, platform tools and one API 35 x86_64 AOSP image. It doesn't need Studio, Play services, Gradle, a JDK, an NDK or a local Rust build.
+On x86-64 Linux with `/dev/kvm` and X11 or Xwayland, build the emulator APKs in the `mobile-android` shell with `bash gui/android/build-apk.sh x86_64 offline` and `bash gui/android/build-apk.sh x86_64 foreground`. The separate emulator shell uses the official emulator, platform tools and one API 35 x86_64 AOSP image.
 
 After you accept the [Android SDK License Agreement](https://developer.android.com/studio/terms), run from the checkout:
 
 ```sh
 NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
   nix develop --impure .#mobile-android-emulator -c bash gui/android/smoke/local-emulator.sh \
-  path/to/bkpr-mobile-preview-x86_64-debug.apk path/to/bkpr-mobile-foreground-x86_64-debug.apk
+  target/gui-android/bkpr-mobile-preview-x86_64-debug.apk target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk
 ```
 
 The emulator window is interactive. The AVD and its app data are disposable; closing it discards profiles and device keys. The downloaded SDK stays available in Nix. The preview needs no SSH host. Use the separate foreground app to interact with a real session over SSH.
@@ -176,8 +176,6 @@ and a Kotlin-compatible D8 compiler, before caching them under
 
 ### Emulator exercise
 
-The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. CI uses the pinned native Bkpr 0.12.0 fixture pair, not a daemon on the developer’s host. Build and packaging are not proof that this exercise passed; use the workflow’s emulator receipts.
-
-The hosted runner keeps its user-namespace policy intact. The foreground controller, SSH server and native Bkpr pair run as a dedicated non-root account in a disposable, read-only container with all capabilities dropped. They share the runner’s network for the private ADB server and emulator loopback; the checkout scripts, APK, SDK tools and private emulator home are mounted read-only. No host account, SSH agent or Docker socket is mounted.
+The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. Use its local receipts to verify runtime behavior; a successful ARM64 CI build only verifies packaging.
 
 The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal and that restoring an enabled remote does not reopen a backgrounded pane.
