@@ -1,6 +1,7 @@
 use crate::tiling;
 use crate::{metadata::ProjectSpan, project_colors::ProjectPalette};
 use bkpr_protocol::*;
+use bkpr_tui_framework::button::{ChoiceLabels, ChoiceRow};
 use bkpr_tui_framework::tree_guides::{Focus, Prefix};
 use bkpr_tui_framework::{BackgroundSpan, ForegroundSpan, Rect, Role, RoleSpan, Theme, UiSurface};
 use std::collections::HashMap;
@@ -66,6 +67,26 @@ pub enum FormKind {
     ConfirmClipboardPaths(std::sync::Arc<[(std::path::PathBuf, String)]>),
     ProjectDetails,
 }
+
+impl FormKind {
+    pub(crate) fn choices(&self) -> Option<ChoiceLabels> {
+        let affirm = match self {
+            Self::TerminatePane
+            | Self::CloseDisplay { .. }
+            | Self::CloseWindow
+            | Self::CloseWorkspace => "Close",
+            Self::StopSession(_) => "Stop session",
+            Self::ConfirmClipboardPaths(_) => "Attach",
+            Self::DisplayControl { grant: false, .. } => "Take control",
+            _ => return None,
+        };
+        Some(ChoiceLabels {
+            cancel: "Cancel",
+            affirm,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Form {
     pub kind: FormKind,
@@ -74,6 +95,7 @@ pub struct Form {
     pub pending: Option<String>,
     pub ambiguous: bool,
     pub confirmed: bool,
+    pub(crate) choices: ChoiceRow,
     pub selection: usize,
     pub restore: Option<String>,
     pub target: Option<(SidebarTarget, u64)>,
@@ -87,6 +109,7 @@ impl Form {
             pending: None,
             ambiguous: false,
             confirmed: false,
+            choices: ChoiceRow::default(),
             selection: 0,
             restore,
             target: None,
@@ -95,6 +118,13 @@ impl Form {
     /// Coordinator-owned stops continue after their presentation is dismissed.
     pub(crate) fn can_dismiss(&self) -> bool {
         matches!(self.kind, FormKind::StopSession(_)) || (self.pending.is_none() && !self.ambiguous)
+    }
+
+    pub(crate) fn can_affirm(&self, read_only: bool) -> bool {
+        !read_only
+            && self.pending.is_none()
+            && !self.ambiguous
+            && (!matches!(self.kind, FormKind::StopSession(_)) || self.error.is_none())
     }
 
     pub fn context(&self) -> crate::keyguide::Context {

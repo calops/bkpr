@@ -371,6 +371,7 @@ fn startup_defaults_are_authenticated_read_only_before_activation() {
         cwd: std::ffi::OsString::from_vec(b"/absent/cwd-\xff".to_vec()).into(),
         home: std::ffi::OsString::from_vec(b"/absent/home-\xfe".to_vec()).into(),
         isolated_environment: true,
+        shell: Some(std::ffi::OsString::from_vec(b"/owner/shell-\xfd".to_vec()).into()),
     };
     server
         .registry
@@ -511,6 +512,7 @@ fn registered_defaults_query_survives_real_persistence_poison() {
             cwd: "/daemon/cwd".into(),
             home: "/daemon/home".into(),
             isolated_environment: false,
+            shell: None,
         })
         .unwrap();
     let client = server.register();
@@ -549,6 +551,7 @@ fn invalid_startup_defaults_do_not_publish_or_consume_configuration() {
         cwd: "/nonexistent/cwd".into(),
         home: "/nonexistent/home".into(),
         isolated_environment: false,
+        shell: Some("/owner/shell".into()),
     };
     let mut invalid = Vec::new();
     for argv in [

@@ -227,6 +227,7 @@ fn same_name_opening_is_single_flight_and_does_not_lock_unrelated_startup() {
                 cwd: fixture.root.path().to_owned(),
                 home: fixture.root.path().join("other-home"),
                 isolated_environment: true,
+                shell: None,
             }),
             Some(fixture.spec("printf replayed >> runs; exec sleep 60")),
         )
@@ -384,6 +385,7 @@ fn malformed_open_intents_are_rejected_before_creating_or_reconfiguring_a_sessio
         cwd: fixture.root.path().to_owned(),
         home: fixture.root.path().join("home"),
         isolated_environment: true,
+        shell: None,
     };
     for name in ["active", "new"] {
         assert!(

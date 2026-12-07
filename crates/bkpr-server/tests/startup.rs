@@ -357,6 +357,7 @@ fn explicit_fresh_bootstrap_creates_a_usable_pane_and_second_daemon_cannot_reset
             cwd: fixture.cwd.clone(),
             home: fixture.home.clone(),
             isolated_environment: true,
+            shell: None,
         })
     );
     let before = daemon.snapshot();
@@ -476,7 +477,8 @@ fn headless_startup_captures_daemon_environment_without_running_its_shell() {
     assert_eq!(
         daemon.spawn_defaults(),
         Some(SpawnDefaults {
-            argv: vec![shell.into_os_string().into_string().unwrap()],
+            argv: vec![shell.to_str().unwrap().into()],
+            shell: Some(shell),
             cwd: fixture.cwd.clone(),
             home: fixture.home.clone(),
             isolated_environment: false,
@@ -506,7 +508,8 @@ fn configured_headless_restart_uses_current_daemon_inputs_not_saved_panes() {
     assert_eq!(
         daemon.spawn_defaults(),
         Some(SpawnDefaults {
-            argv: vec![shell.into_os_string().into_string().unwrap()],
+            argv: vec![shell.to_str().unwrap().into()],
+            shell: Some(shell),
             cwd: fixture.cwd.clone(),
             home: fixture.home.clone(),
             isolated_environment: true,
@@ -662,6 +665,7 @@ fn explicit_loaded_bootstrap_restores_owned_layout_with_current_shell_and_latest
             cwd: fixture.cwd.clone(),
             home: fixture.home.clone(),
             isolated_environment: true,
+            shell: None,
         })
     );
     wait_for(&fixture.cwd.join("current-runs"), b"current");

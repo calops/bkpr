@@ -1278,8 +1278,10 @@ Creation has name and directory fields; Tab changes fields and a blank directory
 keeps the exact inherited native path. Blank workspace/window names are chosen
 atomically by the backend together with their first terminal.
 Name fields support cursor movement, Home/End, Backspace/Delete, Ctrl-u and paste.
-Enter submits, Esc cancels, and close confirmations also accept `y`/`n`. Failed
-submissions retain their fields and diagnostics; an unknown outcome blocks blind
+Enter submits editable fields; Esc cancels. Confirmation dialogs offer clickable
+buttons. Tab or Left/Right moves between them; Enter activates the selected button,
+which defaults to the non-affirmative choice. `y`/`n` remain direct shortcuts.
+Failed submissions retain their fields and diagnostics; an unknown outcome blocks blind
 resubmission. Modal targets stay bound to their original identities through
 background focus or registry changes.
 
@@ -1976,8 +1978,13 @@ terminal-only projection. It can still use terminals, but cannot replace or
 close a document that owns a hidden graphical pane.
 
 In the TUI, use `Ctrl-b V` to attach an owner-host Unix RFB socket, or
-`Ctrl-b G` to launch a managed app using an explicit JSON argument array.
-Both split the selected leaf. The sidebar menu also offers both actions.
+`Ctrl-b G` to launch a managed app. Enter a shell command line, including any
+quoting, pipes or redirections, and optionally a working directory. Bkpr runs the
+line with the owning session's shell (`shell -c`), even over SSH and even if
+the default terminal command is not a shell. It does not use the viewer's shell.
+If the owning session has no configured shell, the launch fails before starting
+an app. Native CLI and control requests still take an explicit argument array.
+Both TUI actions split the selected leaf and are also available in the sidebar menu.
 Closing a graphical pane stops its managed app or releases its external
 registration. Detaching the TUI does neither.
 

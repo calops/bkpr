@@ -50,7 +50,7 @@ struct Cli {
     /// Restore saved owned panes/layout using this current shell command.
     /// Without argv, startup executes nothing; daemon SHELL only configures future panes.
     #[arg(last = true)]
-    argv: Vec<String>,
+    argv: Vec<std::ffi::OsString>,
 }
 fn main() {
     if let Err(error) = run(Cli::parse()) {
@@ -89,14 +89,24 @@ fn run(cli: Cli) -> Result<()> {
                 .clone()
                 .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
                 .context("HOME is unavailable; supply --home")?;
+            let shell = std::env::var_os("SHELL")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
             let argv = if initial_requested {
                 cli.argv
+                    .into_iter()
+                    .map(|arg| {
+                        arg.into_string()
+                            .map_err(|_| anyhow::anyhow!("default pane argv must be UTF-8"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
             } else {
                 vec![
-                    std::env::var("SHELL")
-                        .ok()
-                        .filter(|shell| !shell.is_empty())
-                        .context("SHELL is unavailable for future panes")?,
+                    shell
+                        .as_ref()
+                        .and_then(|path| path.to_str())
+                        .context("SHELL is unavailable or not UTF-8 for future panes")?
+                        .into(),
                 ]
             };
             let defaults = SpawnDefaults {
@@ -107,6 +117,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 home,
                 isolated_environment: cli.home.is_some(),
+                shell,
             };
             bkpr_core::registry::validate_spawn_defaults(&defaults)?;
             Ok(defaults)

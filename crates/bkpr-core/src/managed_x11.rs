@@ -22,7 +22,7 @@ enum Startup {
 pub fn run_managed_x11_supervisor(
     cwd: PathBuf,
     geometry: String,
-    argv: Vec<String>,
+    argv: Vec<std::ffi::OsString>,
 ) -> anyhow::Result<()> {
     supervisor::run(cwd, geometry, argv)
 }

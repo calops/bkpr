@@ -135,6 +135,15 @@ pub(crate) enum FormControlFace {
     Recessed { focused: bool },
 }
 
+impl From<bkpr_tui_framework::button::Choice> for FormControlFace {
+    fn from(choice: bkpr_tui_framework::button::Choice) -> Self {
+        match choice {
+            bkpr_tui_framework::button::Choice::Cancel => Self::Neutral,
+            bkpr_tui_framework::button::Choice::Affirm => Self::Action,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SplitGeometry {
     workspace: PaneGeometry,

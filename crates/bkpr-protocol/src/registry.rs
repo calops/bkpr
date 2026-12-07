@@ -31,7 +31,7 @@ pub enum Operation {
         /// Exact logical session name, not a filesystem path.
         name: String,
         /// Defaults for a newly opened session; never replaces an active policy.
-        defaults: Option<crate::SpawnDefaults>,
+        defaults: Option<Box<crate::SpawnDefaults>>,
         /// Explicit bootstrap/restoration command; absence executes nothing.
         initial: Option<PaneSpawnSpec>,
     },
@@ -524,7 +524,7 @@ pub struct GraphicalLaunchSpec {
     pub placement: GraphicalPlacement,
     /// Explicit display label.
     pub title: String,
-    /// Exact executable and argument vector, without shell evaluation.
+    /// Exact executable and arguments, without shell evaluation; empty only with `shell_command`.
     pub argv: Vec<String>,
     /// Absolute working directory on the owning host.
     #[serde(with = "crate::path_wire")]
@@ -533,6 +533,9 @@ pub struct GraphicalLaunchSpec {
     pub width: u16,
     /// Source framebuffer height in pixels (1–4096).
     pub height: u16,
+    /// Registered user command line evaluated by the owner's noninteractive shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_command: Option<String>,
 }
 
 impl std::fmt::Debug for GraphicalLaunchSpec {

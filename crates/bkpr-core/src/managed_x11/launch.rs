@@ -37,7 +37,11 @@ pub(crate) struct ManagedX11 {
 }
 
 impl ManagedX11 {
-    pub(crate) fn launch(cwd: &Path, geometry: (u16, u16), argv: &[String]) -> Result<Self> {
+    pub(crate) fn launch(
+        cwd: &Path,
+        geometry: (u16, u16),
+        argv: &[impl AsRef<std::ffi::OsStr>],
+    ) -> Result<Self> {
         let (control, child) =
             UnixStream::pair().context("creating private Xvnc control stream")?;
         control.set_read_timeout(Some(START_TIMEOUT + CLEANUP_TIMEOUT))?;

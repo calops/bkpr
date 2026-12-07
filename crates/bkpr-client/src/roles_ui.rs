@@ -4,14 +4,19 @@ use anyhow::{Result, anyhow};
 use bkpr_protocol::roles::{
     APPROVAL_TIMEOUT_MS, RoleApproval, RoleRequest, RoleRequestId, RoleResponse, WorkspaceRole,
 };
-use bkpr_protocol::{Operation, Payload, Size};
-use bkpr_tui_framework::button::{Button, State as ButtonState};
+use bkpr_protocol::{MouseAction, MouseButton, Operation, Payload, Size};
+use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow, State as ButtonState};
 use bkpr_tui_framework::{Rect, Role, Theme, UiSurface, safe_text, scrollbar_thumb};
 use std::time::{Duration, Instant};
 
 pub(super) const ACTIVITY: &str = "roles:activity";
 pub(super) const SNAPSHOT: &str = "roles:snapshot";
 pub(super) const DECISION: &str = "roles:decision";
+
+const LABELS: ChoiceLabels = ChoiceLabels {
+    cancel: "No",
+    affirm: "Yes",
+};
 
 const OBSERVATION_BACKOFF: [Duration; 3] = [
     Duration::from_millis(100),
@@ -90,7 +95,7 @@ pub(super) struct State {
     snapshot_epoch: Option<u64>,
     surface_open: bool,
     presented: bool,
-    pressed: Option<bool>,
+    pub(super) choices: ChoiceRow,
     scroll: usize,
     painted_scroll: usize,
     painted_geometry: Option<(u16, u16)>,
@@ -188,6 +193,7 @@ impl State {
     }
 
     fn reset_view(&mut self) {
+        self.choices = ChoiceRow::default();
         self.scroll = 0;
         self.painted_scroll = 0;
         self.painted_geometry = None;
@@ -282,10 +288,14 @@ impl State {
         }
     }
 
+    pub(super) fn prompt_choices(&mut self) -> (&RoleApproval, &mut ChoiceRow) {
+        (&self.approvals[0], &mut self.choices)
+    }
+
     pub(super) fn mark_presented(&mut self, present: bool) {
         self.presented = present;
         if !present {
-            self.pressed = None;
+            self.choices.cancel_press();
         }
     }
 
@@ -293,13 +303,12 @@ impl State {
         View {
             scroll: self.scroll,
             geometry: self.painted_geometry,
-            pressed: self.pressed,
         }
     }
 
     pub(super) fn present(&mut self, presentation: Presentation) {
         if self.painted_geometry != presentation.geometry {
-            self.pressed = None;
+            self.choices.cancel_press();
         }
         self.painted_geometry = presentation.geometry;
         self.painted_scroll = presentation.scroll;
@@ -336,13 +345,15 @@ impl State {
             self.reset_view();
         }
     }
-    pub(super) fn pointer(&mut self, hit: Option<bool>, release: bool) -> Option<bool> {
-        if release {
-            let pressed = self.pressed.take();
-            return hit.filter(|choice| self.presented && pressed == Some(*choice));
-        }
-        self.pressed = hit.filter(|_| self.presented);
-        None
+    pub(super) fn pointer(
+        &mut self,
+        point: Option<(u16, u16)>,
+        button: MouseButton,
+        action: MouseAction,
+    ) -> Option<bool> {
+        self.choices
+            .pointer(point, button, action, [self.presented; 2])
+            .map(|choice| choice == Choice::Affirm)
     }
 
     pub(super) fn decision(&self, approve: bool) -> Option<RoleRequest> {
@@ -511,7 +522,7 @@ impl App {
                 _ => {}
             },
             DECISION => {
-                self.roles.pressed = None;
+                self.roles.choices.cancel_press();
                 let result = decision_receipt(result);
                 let unknown = result.as_ref().is_err_and(transport::outcome_unknown);
                 self.roles.complete_decision(unknown);
@@ -554,7 +565,6 @@ pub(super) fn finish(completion: jobs::Completion<Background>) -> Result<()> {
 pub(super) struct View {
     scroll: usize,
     geometry: Option<(u16, u16)>,
-    pressed: Option<bool>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -609,18 +619,19 @@ impl Paint {
     pub(super) fn paint(
         &mut self,
         surface: &mut UiSurface,
-        size: Size,
+        (body, screen): (Rect, Size),
         theme: &Theme,
         prompt: &RoleApproval,
         view: View,
-        (pointer, mut place): (
-            Option<(u16, u16)>,
-            impl FnMut(&mut bkpr_protocol::Frame, Rect, ButtonState) -> bool,
+        (choices, place): (
+            &mut ChoiceRow,
+            impl FnMut(&mut bkpr_protocol::Frame, Rect, ButtonState, Choice) -> bool,
         ),
     ) -> Presentation {
+        let size = body.size(screen);
         self.wrap(prompt, size.cols);
         let geometry = Some((size.cols, size.rows));
-        let has_buttons = size.cols >= 10 && size.rows >= 2;
+        let has_buttons = LABELS.fits(body);
         let page = size.rows - u16::from(has_buttons);
         let scroll_max = self.lines.len().saturating_sub(usize::from(page));
         let same_geometry = geometry == view.geometry;
@@ -663,26 +674,14 @@ impl Paint {
             surface.apply_theme(theme, Role::Panel, &[]);
             self.rendered = Some(key);
         }
-        if has_buttons {
-            for (rect, label, choice) in buttons(size.cols, size.rows) {
-                let state = if actionable {
-                    ButtonState::at(rect, pointer, same_geometry && view.pressed == Some(choice))
-                } else {
-                    ButtonState::Disabled
-                };
-                let graphical = place(&mut surface.frame, rect, state);
-                Button::new(label).paint(
-                    &mut surface.frame,
-                    rect,
-                    theme.style(Role::Panel),
-                    state,
-                    graphical,
-                );
-                surface.frame.rows[usize::from(rect.y)].cells[usize::from(rect.x + 1)]
-                    .style
-                    .bold = true;
-            }
-        }
+        choices.paint(
+            &mut surface.frame,
+            body,
+            LABELS,
+            theme.style(Role::Accent),
+            [actionable; 2],
+            place,
+        );
         Presentation {
             geometry,
             scroll,
@@ -691,31 +690,6 @@ impl Paint {
             actionable,
         }
     }
-}
-
-pub(super) fn buttons(width: u16, height: u16) -> [(Rect, &'static str, bool); 2] {
-    let x = width.saturating_sub(10) / 2;
-    let y = height.saturating_sub(1);
-    [
-        (
-            Rect {
-                x,
-                width: 5,
-                ..line(y, width)
-            },
-            "Yes",
-            true,
-        ),
-        (
-            Rect {
-                x: x + 6,
-                width: 4,
-                ..line(y, width)
-            },
-            "No",
-            false,
-        ),
-    ]
 }
 
 fn question(prompt: &RoleApproval) -> String {
@@ -882,17 +856,55 @@ mod tests {
         state.next_snapshot().unwrap();
         let mut approval = prompt();
         state.apply_snapshot(1, vec![approval.clone()]);
-        state.mark_presented(true);
-        assert_eq!(state.pointer(Some(true), false), None);
+        let point = (7, 2);
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 3,
+        };
+        let mut frame = UiSurface::new(Size {
+            cols: body.width,
+            rows: body.height,
+            cell_width: 8,
+            cell_height: 16,
+        })
+        .frame;
+        let render = |state: &mut State, frame: &mut bkpr_protocol::Frame| {
+            state.choices.paint(
+                frame,
+                body,
+                LABELS,
+                Theme::default().style(Role::Accent),
+                [true; 2],
+                |_, _, _, _| false,
+            );
+            state.mark_presented(true);
+        };
+        render(&mut state, &mut frame);
+        assert_eq!(
+            state.pointer(Some(point), MouseButton::Left, MouseAction::Press),
+            None
+        );
 
         state.invalidate(2);
         state.next_snapshot().unwrap();
         approval.decision_generation += 1;
         state.apply_snapshot(2, vec![approval]);
-        state.mark_presented(true);
-        assert_eq!(state.pointer(Some(true), true), None);
-        assert_eq!(state.pointer(Some(false), false), None);
-        assert_eq!(state.pointer(Some(false), true), Some(false));
+        render(&mut state, &mut frame);
+        assert_eq!(
+            state.pointer(Some(point), MouseButton::Left, MouseAction::Release),
+            None
+        );
+        let no = Some((2, 2));
+        assert_eq!(
+            state.pointer(no, MouseButton::Left, MouseAction::Press),
+            None
+        );
+        assert_eq!(
+            state.pointer(no, MouseButton::Left, MouseAction::Release),
+            Some(false)
+        );
         assert!(state.decision(false).is_some());
     }
 
@@ -974,17 +986,23 @@ mod tests {
         let mut surface = UiSurface::new(size);
         let mut paint = Paint::default();
         let theme = Theme::default();
-        let button = buttons(size.cols, size.rows)[0].0;
-        let pointer = Some((button.x, button.y));
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
         let mut states = Vec::new();
         let mut render = |state: &mut State| {
+            let view = state.view();
+            let (prompt, choices) = state.prompt_choices();
             let presentation = paint.paint(
                 &mut surface,
-                size,
+                (body, size),
                 &theme,
-                state.prompt().unwrap(),
-                state.view(),
-                (pointer, |_: &mut bkpr_protocol::Frame, _, state| {
+                prompt,
+                view,
+                (choices, |_: &mut bkpr_protocol::Frame, _, state, _| {
                     states.push(state);
                     false
                 }),
@@ -1008,7 +1026,10 @@ mod tests {
         assert!(state.decision(true).is_none());
         render(&mut state);
         assert!(state.decision(true).is_some());
-        assert_eq!(state.pointer(Some(true), false), None);
+        assert_eq!(
+            state.pointer(Some((6, 2)), MouseButton::Left, MouseAction::Press),
+            None
+        );
         render(&mut state);
         assert_eq!(
             &states[..2],
@@ -1019,8 +1040,8 @@ mod tests {
             &[
                 ButtonState::Hover,
                 ButtonState::Idle,
+                ButtonState::Hover,
                 ButtonState::Pressed,
-                ButtonState::Idle
             ],
         );
     }

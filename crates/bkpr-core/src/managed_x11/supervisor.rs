@@ -23,7 +23,7 @@ const TOOL: &str = "bkpr-xvnc-host";
 const TERM_GRACE: Duration = Duration::from_secs(1);
 const KILL_RESCAN: Duration = Duration::from_millis(50);
 
-pub(super) fn run(cwd: std::path::PathBuf, geometry: String, argv: Vec<String>) -> Result<()> {
+pub(super) fn run(cwd: std::path::PathBuf, geometry: String, argv: Vec<OsString>) -> Result<()> {
     let mut reply = Some(io::stdout().lock());
     let result = (|| {
         let (program, args) = argv.split_first().context("missing application argv")?;

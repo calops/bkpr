@@ -211,6 +211,193 @@ impl State {
     }
 }
 
+/// An affirmative or non-affirmative action in a two-button dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Choice {
+    /// Dismiss the dialog or explicitly deny what it offers.
+    #[default]
+    Cancel,
+    /// Perform the operation explicitly offered by the dialog.
+    Affirm,
+}
+
+/// Semantic captions for a dialog's action and dismissal buttons.
+#[derive(Clone, Copy)]
+pub struct ChoiceLabels {
+    /// Caption of the dismissal button.
+    pub cancel: &'static str,
+    /// Caption of the affirmative button.
+    pub affirm: &'static str,
+}
+
+impl ChoiceLabels {
+    fn captions(self) -> [&'static str; 2] {
+        [self.cancel, self.affirm]
+    }
+
+    /// Return whether both full labels and a row of content fit.
+    pub fn fits(self, body: Rect) -> bool {
+        let [cancel, affirm] = self.captions().map(|label| Button::new(label).width());
+        body.height >= 2 && body.width >= cancel.saturating_add(affirm).saturating_add(1)
+    }
+}
+
+/// Shared dialog footer. Cancel has keyboard focus by default; pointer
+/// activation requires a release on the same painted, enabled button.
+#[derive(Clone, Debug)]
+pub struct ChoiceRow {
+    selected: Option<Choice>,
+    pressed: Option<Choice>,
+    pointer: Option<(u16, u16)>,
+    layout: Option<(Rect, [Rect; 2])>,
+}
+
+impl Default for ChoiceRow {
+    fn default() -> Self {
+        Self {
+            selected: Some(Choice::Cancel),
+            ..Self::unselected()
+        }
+    }
+}
+
+impl ChoiceRow {
+    /// Start with keyboard focus in another control, such as a path field.
+    pub const fn unselected() -> Self {
+        Self {
+            selected: None,
+            pressed: None,
+            pointer: None,
+            layout: None,
+        }
+    }
+
+    /// Retire the captured mouse gesture without changing keyboard focus.
+    pub fn cancel_press(&mut self) {
+        self.pressed = None;
+        self.pointer = None;
+    }
+
+    /// Select another painted choice. Disabled buttons can be selected but not activated.
+    pub fn cycle(&mut self) {
+        if self.layout.is_some() {
+            self.selected = Some(if self.selected == Some(Choice::Cancel) {
+                Choice::Affirm
+            } else {
+                Choice::Cancel
+            });
+        }
+    }
+
+    /// Return the selected choice, with dismissal as the safe fallback.
+    pub fn selected(&self) -> Choice {
+        self.selected.unwrap_or_default()
+    }
+
+    /// Route an event from the dialog owner. An absent point retires a release outside the dialog.
+    pub fn pointer(
+        &mut self,
+        point: Option<(u16, u16)>,
+        button: bkpr_protocol::MouseButton,
+        action: bkpr_protocol::MouseAction,
+        enabled: [bool; 2],
+    ) -> Option<Choice> {
+        use bkpr_protocol::{MouseAction, MouseButton};
+        self.pointer = point;
+        let hit = self.layout.and_then(|(_, bounds)| {
+            let (x, y) = point?;
+            [Choice::Cancel, Choice::Affirm]
+                .into_iter()
+                .zip(bounds)
+                .zip(enabled)
+                .find_map(|((choice, rect), ready)| {
+                    (ready && rect.contains(x, y)).then_some(choice)
+                })
+        });
+        match (button, action) {
+            (MouseButton::Left, MouseAction::Press) => self.pressed = hit,
+            (MouseButton::Left, MouseAction::Release) => {
+                return self.pressed.take().filter(|choice| Some(*choice) == hit);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Lay out and paint both choices on the final content row. `body` locates
+    /// the frame in the caller's pointer space. A layout change retires capture.
+    pub fn paint(
+        &mut self,
+        frame: &mut Frame,
+        body: Rect,
+        labels: ChoiceLabels,
+        ink: &Style,
+        enabled: [bool; 2],
+        mut place: impl FnMut(&mut Frame, Rect, State, Choice) -> bool,
+    ) {
+        let buttons = labels.captions().map(Button::new);
+        let [cancel, affirm] = buttons.each_ref().map(Button::width);
+        let width = cancel.saturating_add(affirm).saturating_add(1);
+        let layout = (body.width >= width && body.height >= 2).then(|| {
+            let x = body.x + (body.width - width) / 2;
+            let y = body.y + body.height - 1;
+            (
+                body,
+                [
+                    Rect {
+                        x,
+                        y,
+                        width: cancel,
+                        height: 1,
+                    },
+                    Rect {
+                        x: x + cancel + 1,
+                        y,
+                        width: affirm,
+                        height: 1,
+                    },
+                ],
+            )
+        });
+        if self.layout != layout {
+            self.cancel_press();
+            self.layout = layout;
+        }
+        let Some((_, bounds)) = layout else { return };
+        for (((choice, button), rect), ready) in [Choice::Cancel, Choice::Affirm]
+            .into_iter()
+            .zip(buttons)
+            .zip(bounds)
+            .zip(enabled)
+        {
+            let focused = ready && self.selected == Some(choice);
+            let mut state = State::at(rect, self.pointer, self.pressed == Some(choice));
+            if !ready {
+                state = State::Disabled;
+            } else if state == State::Idle && focused {
+                state = State::Hover;
+            }
+            let local = Rect {
+                x: rect.x - body.x,
+                y: rect.y - body.y,
+                ..rect
+            };
+            let graphical = place(frame, local, state, choice);
+            let focused_ink;
+            let ink = if focused {
+                focused_ink = Style {
+                    underline: 1,
+                    ..ink.clone()
+                };
+                &focused_ink
+            } else {
+                ink
+            };
+            button.paint(frame, local, ink, state, graphical);
+        }
+    }
+}
+
 /// Reusable, shadowless face materials for one host cell size and palette.
 #[derive(Clone, Copy)]
 pub struct Materials {

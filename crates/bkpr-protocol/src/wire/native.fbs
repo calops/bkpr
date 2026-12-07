@@ -53,6 +53,7 @@ table SpawnDefaults {
   cwd:[ubyte] (required);
   home:[ubyte] (required);
   isolated_environment:bool;
+  shell:[ubyte];
 }
 table HarnessRecovery {
   kind:HarnessKind;
@@ -596,6 +597,7 @@ table OperationGraphicalLaunch {
   cwd:[ubyte] (required);
   width:ushort;
   height:ushort;
+  shell_command:string;
 }
 table DisplayTarget {
   session_instance_id:string (required);

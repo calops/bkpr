@@ -11,6 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use bkpr_protocol::*;
+use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow};
 use bkpr_tui_framework::overlay::{
     OverlayStack, Placement as OverlayPlacement, PointerPhase, PointerRoute,
     Policy as OverlayPolicy,
@@ -388,7 +389,13 @@ impl Attached {
             .map(Some)
     }
 }
+const CLIPBOARD_CHOICES: ChoiceLabels = ChoiceLabels {
+    cancel: "Deny",
+    affirm: "Allow",
+};
+
 struct DeviceConsent {
+    choices: ChoiceRow,
     pane: String,
     view: String,
     state: Consent,
@@ -638,6 +645,13 @@ impl App {
         self.chat.cancel_button_press();
         self.chat.cancel_editor_press();
         self.recovery.cancel_button_press();
+        if let Some(form) = &mut self.state.form {
+            form.choices.cancel_press();
+        }
+        if let Some(consent) = &mut self.consent {
+            consent.choices.cancel_press();
+        }
+        self.roles.choices.cancel_press();
         if let Some(finder) = &mut self.finder {
             finder.cancel_copy_press();
         }
@@ -1217,6 +1231,13 @@ impl App {
         if self.image_viewer.is_some() {
             return action == Action::Cancel;
         }
+        if matches!(action, Action::CycleChoice | Action::ActivateChoice) {
+            return self.consent_prompt_open()
+                || self.state.form.as_ref().is_some_and(|form| {
+                    form.kind.choices().is_some()
+                        && (form.can_dismiss() || form.can_affirm(self.options.read_only))
+                });
+        }
         if let Some(form) = &self.state.form {
             if action == Action::Cancel {
                 return form.can_dismiss();
@@ -1791,7 +1812,7 @@ impl App {
             String::new(),
         )?;
         self.state.form.as_mut().unwrap().fields.primary_label = Some(if managed {
-            "Arguments (JSON array, including executable)"
+            "Shell command (on owning host)"
         } else {
             "Absolute RFB Unix socket on owning host"
         });
@@ -3825,6 +3846,7 @@ impl App {
             let allowed = self.options.clipboard_policy == "allow"
                 || matches!(pending.request.operation, ClipboardOperation::Write { .. });
             self.consent = Some(DeviceConsent {
+                choices: ChoiceRow::default(),
                 pane,
                 view,
                 reply: None,
@@ -3866,6 +3888,7 @@ impl App {
                     .context("enhanced paste listing lost its origin")?;
                 consent.allowed = true;
                 self.consent = Some(DeviceConsent {
+                    choices: ChoiceRow::default(),
                     pane,
                     view,
                     state: consent,
@@ -3923,6 +3946,59 @@ impl App {
         }
         Ok(())
     }
+    fn choose_clipboard(&mut self, choice: Choice) -> Result<()> {
+        if self.clipboard_prompt_open() {
+            match choice {
+                Choice::Cancel => self.finish_consent(ClipboardResponse::denied())?,
+                Choice::Affirm => {
+                    let consent = self.consent.as_mut().unwrap();
+                    consent.choices.cancel_press();
+                    consent.state.allowed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn form_choice_enabled(form: &Form, size: Size, read_only: bool) -> [bool; 2] {
+        let visible = match &form.kind {
+            FormKind::ConfirmClipboardPaths(paths) => clipboard_paths_visible(size, paths),
+            _ => true,
+        };
+        [form.can_dismiss(), form.can_affirm(read_only) && visible]
+    }
+
+    fn choose_form(&mut self, choice: Choice, size: Size) {
+        match choice {
+            Choice::Cancel => self.cancel_modal(),
+            Choice::Affirm => {
+                let local = self.modal_geometry(size).1.size(size);
+                if let Some(form) = &mut self.state.form
+                    && Self::form_choice_enabled(form, local, self.options.read_only)[1]
+                {
+                    form.choices.cancel_press();
+                    form.confirmed = true;
+                    self.submit_form(size);
+                }
+            }
+        }
+    }
+
+    fn submit_form(&mut self, size: Size) {
+        if let Err(error) = self.apply_form(size) {
+            let ambiguous = transport::outcome_unknown(&error);
+            self.report_failure("Couldn't complete this action.", &error);
+            if let Some(form) = &mut self.state.form {
+                form.ambiguous |= ambiguous;
+                form.error = Some(if ambiguous {
+                    "The result couldn't be confirmed. Don't repeat this action.".into()
+                } else {
+                    "Couldn't complete this action. Ctrl-b ! opens diagnostics.".into()
+                });
+            }
+        }
+    }
+
     fn apply_form(&mut self, size: Size) -> Result<()> {
         let Some(form) = self.state.form.as_ref().cloned() else {
             return Ok(());
@@ -4099,14 +4175,17 @@ impl App {
                     "read-only client cannot add displays"
                 );
                 let operation = if managed {
-                    let argv: Vec<String> = serde_json::from_str(&form.fields.primary.value)
-                        .context("enter a JSON array with executable and arguments")?;
+                    anyhow::ensure!(
+                        !form.fields.primary.value.trim().is_empty(),
+                        "enter a shell command"
+                    );
                     let cwd = form.fields.directory();
                     Operation::GraphicalLaunch {
                         spec: GraphicalLaunchSpec {
                             placement,
                             title: "Graphical app".into(),
-                            argv,
+                            argv: Vec::new(),
+                            shell_command: Some(form.fields.primary.value),
                             cwd,
                             width: 1280,
                             height: 720,
@@ -4825,12 +4904,21 @@ impl App {
             use crate::keyguide::{self, Action, Context};
             self.state.suppressed.insert(event.key.clone());
             match keyguide::lookup(Context::ClipboardConsent, &event) {
-                Some(Action::AllowClipboard) => {
-                    self.consent.as_mut().unwrap().state.allowed = true;
-                    self.begin_consent(out)?;
+                Some(Action::AllowClipboard) => self.choose_clipboard(Choice::Affirm)?,
+                Some(Action::DenyClipboard) => self.choose_clipboard(Choice::Cancel)?,
+                Some(Action::CycleChoice) => self.consent.as_mut().unwrap().choices.cycle(),
+                Some(Action::ActivateChoice) => {
+                    let choice = self.consent.as_ref().unwrap().choices.selected();
+                    self.choose_clipboard(choice)?;
                 }
-                Some(Action::DenyClipboard) => self.finish_consent(ClipboardResponse::denied())?,
                 _ => {}
+            }
+            if self
+                .consent
+                .as_ref()
+                .is_some_and(|consent| consent.state.allowed)
+            {
+                self.begin_consent(out)?;
             }
             return Ok(false);
         }
@@ -4852,6 +4940,10 @@ impl App {
                     Some(Action::History(HistoryAction::PageDown)) => self.roles.scroll(1, true),
                     Some(Action::ApproveRole) => self.decide_role(true),
                     Some(Action::DenyRole) => self.decide_role(false),
+                    Some(Action::CycleChoice) => self.roles.choices.cycle(),
+                    Some(Action::ActivateChoice) => {
+                        self.decide_role(self.roles.choices.selected() == Choice::Affirm);
+                    }
                     _ => {}
                 }
             }
@@ -4903,6 +4995,15 @@ impl App {
                 self.cancel_modal();
                 return Ok(false);
             }
+            if context == Context::Confirmation {
+                match action {
+                    Some(Action::Submit) => self.choose_form(Choice::Affirm, size),
+                    Some(Action::ActivateChoice) => self.choose_form(form.choices.selected(), size),
+                    Some(Action::CycleChoice) => self.state.form.as_mut().unwrap().choices.cycle(),
+                    _ => {}
+                }
+                return Ok(false);
+            }
             if form.pending.is_some()
                 || form.ambiguous
                 || (matches!(form.kind, FormKind::StopSession(_)) && form.error.is_some())
@@ -4910,21 +5011,7 @@ impl App {
                 return Ok(false);
             }
             if action == Some(Action::Submit) {
-                if context == Context::Confirmation {
-                    self.state.form.as_mut().unwrap().confirmed = true;
-                }
-                if let Err(error) = self.apply_form(size) {
-                    let ambiguous = transport::outcome_unknown(&error);
-                    self.report_failure("Couldn't complete this action.", &error);
-                    if let Some(form) = &mut self.state.form {
-                        form.ambiguous |= ambiguous;
-                        form.error = Some(if ambiguous {
-                            "The result couldn't be confirmed. Don't repeat this action.".into()
-                        } else {
-                            "Couldn't complete this action. Ctrl-b ! opens diagnostics.".into()
-                        });
-                    }
-                }
+                self.submit_form(size);
                 return Ok(false);
             }
             let form_size = self.modal_geometry(size).1.size(size);
@@ -5538,51 +5625,60 @@ impl App {
             let route = self
                 .overlays
                 .route_pointer(mouse.x, mouse.y, phase, event_button);
-            if self.role_prompt().is_some()
-                && matches!(
-                    route,
-                    PointerRoute::Target {
-                        id: "ui:modal",
-                        content: true
+            let in_modal = matches!(
+                route,
+                PointerRoute::Target {
+                    id: "ui:modal",
+                    content: true
+                }
+            ) && scene_target == Some("ui:modal");
+            let modal_point = in_modal.then_some(point);
+            if self.clipboard_prompt_open() {
+                let consent = self.consent.as_mut().unwrap();
+                if let Some(choice) =
+                    consent
+                        .choices
+                        .pointer(modal_point, event_button, action, [true; 2])
+                {
+                    self.choose_clipboard(choice)?;
+                }
+                if in_modal {
+                    return Ok(());
+                }
+            } else if self.role_prompt().is_some() {
+                if in_modal {
+                    match event_button {
+                        MouseButton::WheelUp => self.roles.scroll(-3, false),
+                        MouseButton::WheelDown => self.roles.scroll(3, false),
+                        _ => {}
                     }
-                )
-            {
-                self.button_pointer = Some(("ui:modal", point));
-                match event_button {
-                    MouseButton::WheelUp => self.roles.scroll(-3, false),
-                    MouseButton::WheelDown => self.roles.scroll(3, false),
-                    _ => {}
+                }
+                if let Some(approve) = self.roles.pointer(modal_point, event_button, action) {
+                    self.decide_role(approve);
+                }
+                if in_modal {
+                    return Ok(());
                 }
             }
-            if self.role_prompt().is_some()
-                && event_button == MouseButton::Left
-                && matches!(action, MouseAction::Press | MouseAction::Release)
+            if !consent_open
+                && let Some(form) = self.state.form.as_mut()
+                && form.kind.choices().is_some()
             {
-                let hit = self.overlays.layer("ui:modal").and_then(|layer| {
-                    if !matches!(
-                        route,
-                        PointerRoute::Target {
-                            id: "ui:modal",
-                            content: true
-                        }
-                    ) {
-                        return None;
-                    }
-                    let body = layer.placement.content;
-                    if !body.contains(mouse.x, mouse.y) {
-                        return None;
-                    }
-                    roles_ui::buttons(body.width, body.height)
-                        .into_iter()
-                        .find_map(|(rect, _, choice)| {
-                            rect.contains(mouse.x - body.x, mouse.y - body.y)
-                                .then_some(choice)
-                        })
-                });
-                if let Some(choice) = self.roles.pointer(hit, action == MouseAction::Release) {
-                    self.decide_role(choice);
+                let local = self
+                    .overlays
+                    .layer("ui:modal")
+                    .map(|layer| layer.placement.content.size(size))
+                    .unwrap_or(size);
+                let enabled = Self::form_choice_enabled(form, local, self.options.read_only);
+                if let Some(choice) =
+                    form.choices
+                        .pointer(modal_point, event_button, action, enabled)
+                {
+                    self.choose_form(choice, size);
                 }
-                return Ok(());
+                if in_modal {
+                    return Ok(());
+                }
             }
             if primary_release
                 && (consent_open
@@ -7172,14 +7268,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let pointer = app.button_pointer.and_then(|(id, (x, y))| {
                     (id == "ui:modal" && inner.contains(x, y)).then(|| (x - inner.x, y - inner.y))
                 });
-                if let Some(prompt) = app.role_prompt() {
+                let mut place = graphics.form_control_painter();
+                let mut choice_face = |frame: &mut Frame, rect, state, choice: Choice| {
+                    place(frame, rect, state, choice.into())
+                };
+                if role_open {
+                    let view = app.roles.view();
+                    let (prompt, choices) = app.roles.prompt_choices();
                     role_presented = Some(role_paint.paint(
                         &mut popup_surface,
-                        local,
+                        (inner, size),
                         &theme,
                         prompt,
-                        app.roles.view(),
-                        (pointer, graphics.button_painter(true)),
+                        view,
+                        (choices, &mut choice_face),
                     ));
                 } else if consent_open {
                     popup_surface.paint(
@@ -7208,6 +7310,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             },
                             role: Role::Warning,
                         }],
+                    );
+                    app.consent.as_mut().unwrap().choices.paint(
+                        &mut popup_surface.frame,
+                        inner,
+                        CLIPBOARD_CHOICES,
+                        theme.style(Role::Accent),
+                        [true; 2],
+                        &mut choice_face,
                     );
                 } else if let Some(picker) = &mut app.theme_picker {
                     picker.paint(
@@ -7257,9 +7367,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         app.options.read_only,
                         &graphics,
                     );
-                } else if let Some(form) = &app.state.form {
+                } else if let Some(form) = &mut app.state.form {
                     modal(&mut popup_surface, local, form, &app.registry);
                     theme_modal(&mut popup_surface, form_palette, form);
+                    if let Some(labels) = form.kind.choices() {
+                        let enabled = App::form_choice_enabled(form, local, app.options.read_only);
+                        form.choices.paint(
+                            &mut popup_surface.frame,
+                            inner,
+                            labels,
+                            form_palette.style(Role::Accent),
+                            enabled,
+                            choice_face,
+                        );
+                    }
                 }
             }
             let menu_placement = if placement.is_none() && app.diagnostic_view.is_none() {
@@ -9335,6 +9456,7 @@ pub(super) mod tests {
                     cwd: PathBuf::from("/fixture"),
                     home: PathBuf::from("/fixture/home"),
                     isolated_environment: true,
+                    shell: Some("/bin/sh".into()),
                 }),
                 registry,
                 state,
@@ -10231,6 +10353,7 @@ pub(super) mod tests {
     }
     fn consent(paste: bool) -> DeviceConsent {
         DeviceConsent {
+            choices: ChoiceRow::default(),
             pane: "origin-pane".into(),
             view: "origin-view".into(),
             reply: None,
