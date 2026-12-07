@@ -248,6 +248,38 @@
                 inherit (emulator) BKPR_ANDROID_EMULATOR_SDK;
               }
             );
+          mobile-android-lab =
+            let
+              stream = self.devShells.${system}.mobile-android-stream;
+              tesseract = pkgs.tesseract.override { enableLanguages = [ "eng" ]; };
+            in
+            pkgs.mkShell (
+              {
+                name = "bkpr-mobile-android-lab";
+                inputsFrom = [ stream ];
+                packages = [
+                  (pkgs.python3.withPackages (ps: [ ps.pillow ]))
+                  tesseract
+                  pkgs.curl
+                  pkgs.openssh
+                  pkgs.openssl
+                  pkgs.util-linux
+                ];
+                inherit (stream) BKPR_ANDROID_NOVNC_WEB_ROOT;
+                TESSDATA_PREFIX = "${tesseract}/share/tessdata";
+                BKPR_ANDROID_NTFY_APK = pkgs.fetchurl {
+                  url = "https://github.com/binwiederhier/ntfy-android/releases/download/v1.25.2/ntfy-1.25.2-fdroid-release.apk";
+                  hash = "sha256-ihB1wJY8qh4NxASZZTG8ZByyuYL5KkvGktSZn561Pzk=";
+                };
+                BKPR_ANDROID_NTFY_SERVER = pkgs.fetchurl {
+                  url = "https://github.com/binwiederhier/ntfy/releases/download/v2.38.3/ntfy_2.38.3_linux_amd64.tar.gz";
+                  hash = "sha256-tHu/t/k/CZOqGfwEEqaG8R6jUGRPzqWYuMN7yuPO2eg=";
+                };
+              }
+              // pkgs.lib.optionalAttrs (stream ? BKPR_ANDROID_EMULATOR_SDK) {
+                inherit (stream) BKPR_ANDROID_EMULATOR_SDK;
+              }
+            );
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           showcase = pkgs.mkShell {

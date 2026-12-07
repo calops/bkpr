@@ -3,7 +3,7 @@ set -euo pipefail
 
 fail() { echo "stream-emulator: $*" >&2; exit 1; }
 
-(( $# )) || fail 'Usage: stream-emulator.sh PREVIEW_APK [FOREGROUND_APK] [-- COMMAND [ARG...]]'
+(( $# )) || fail 'Usage: stream-emulator.sh PREVIEW_APK [FOREGROUND_APK] [-- COMMAND [ARG...]], or --test-lab FOREGROUND_APK BKPR_BIN_DIR'
 [[ ${BKPR_ANDROID_EMULATOR_SDK:-} && ${BKPR_ANDROID_NOVNC_WEB_ROOT:-} ]] \
     || fail 'Enter .#mobile-android-stream after explicitly accepting the Android SDK license.'
 [[ -f $BKPR_ANDROID_NOVNC_WEB_ROOT/vnc.html ]] || fail 'The noVNC web assets are incomplete.'
@@ -11,22 +11,25 @@ for tool in Xvnc vncpasswd xauth xdpyinfo xdotool xrandr cvt websockify ss; do
     command -v "$tool" >/dev/null || fail "$tool is missing from the emulator shell."
 done
 launcher="$(dirname -- "${BASH_SOURCE[0]}")/local-emulator.sh"
+lab=
+if [[ $1 == --test-lab ]]; then
+    (( $# == 3 )) || fail 'Usage: stream-emulator.sh --test-lab FOREGROUND_APK BKPR_BIN_DIR'
+    [[ -r ${BKPR_ANDROID_NTFY_APK:-} && -r ${BKPR_ANDROID_NTFY_SERVER:-} ]] \
+        || fail 'Enter .#mobile-android-lab to run the test lab.'
+    [[ -f $2 && -x $3/bkpr && -x $3/bkprd ]] || fail 'Expected a foreground APK and matching bkpr/bkprd binaries.'
+    lab=1
+    foreground=$(realpath -- "$2")
+    pair=$(realpath -- "$3")
+fi
 
 umask 077
-root=$(mktemp -d /tmp/bkpr-android-stream.XXXXXXXX)
+root=$(mktemp -d /tmp/bk.XXXXXXXX)
 stream_dir=${BKPR_STREAM_DIR:-$root/share}
 created_dir= claimed_dir= xvnc_pid= proxy_pid= launcher_pid=
 cleanup() {
     status=$?
     trap - EXIT
     trap '' HUP INT TERM
-    if [[ $claimed_dir ]]; then
-        rm -f -- "$stream_dir/url" "$stream_dir/password" "$stream_dir/.active/url" || true
-        rmdir -- "$stream_dir/.active" || true
-    fi
-    if [[ $created_dir ]]; then
-        rmdir -- "$stream_dir" 2>/dev/null || true
-    fi
     for pid in "$proxy_pid" "$launcher_pid"; do
         [[ ! $pid ]] || kill -TERM "$pid" 2>/dev/null || true
     done
@@ -35,6 +38,14 @@ cleanup() {
     for pid in "$xvnc_pid" "$proxy_pid"; do
         [[ ! $pid ]] || wait "$pid" 2>/dev/null || true
     done
+    if [[ $claimed_dir ]]; then
+        rm -f -- "$stream_dir/url" "$stream_dir/password" "$stream_dir/.active/url" \
+            "$stream_dir/.active/attention.sock" || true
+        rmdir -- "$stream_dir/.active" || true
+    fi
+    if [[ $created_dir ]]; then
+        rmdir -- "$stream_dir" 2>/dev/null || true
+    fi
     if (( status != 0 && status != 129 && status != 130 && status != 143 )); then
         for log in "$root/xvnc.log" "$root/websockify.log"; do
             [[ ! -s $log ]] || tail -n 40 -- "$log" >&2
@@ -118,7 +129,19 @@ printf 'Private noVNC URL and password files: %s/{url,password}\n' "$stream_dir"
 
 # Preserve terminal stdin for the optional local-emulator callback.
 exec 3<&0
-bash "$launcher" "$@" <&3 3<&- &
+if [[ $lab ]]; then
+    mkdir -- "$root/device" "$root/host"
+    # Keep the host root short enough for native session sockets. X11 connects over its filesystem socket.
+    BKPR_ANDROID_LAB_ROOT="$root/host" TMPDIR="$root/device" unshare \
+        --map-current-user --keep-caps --mount --propagation private \
+        --net --pid --fork --kill-child=TERM --mount-proc -- bash -eu -c '
+            ip link set lo up
+            exec bash "$@"
+        ' lab "$launcher" --foreground-only "$foreground" -- \
+        python3 -B "$PWD/gui/transport-smoke/interactive_lab.py" run "$pair" "$stream_dir" <&3 3<&- &
+else
+    bash "$launcher" "$@" <&3 3<&- &
+fi
 launcher_pid=$!
 exec 3<&-
 

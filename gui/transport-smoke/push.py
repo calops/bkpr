@@ -298,12 +298,7 @@ def active_alerts(lab):
             if re.match(r"\s*NotificationRecord\([^\n]*\bpkg=" + re.escape(PACKAGE) + r"\b", record)]
 
 
-def accept(args, lab, owned, root, ca, receipt):
-    apk = root / "bkpr.apk"
-    shutil.copyfile(args.apk, apk)
-    apk.chmod(0o400)
-    receipt["apk_sha256"] = digest(apk)
-    host = Host(args.pair, owned, root, ca, receipt)
+def enroll(lab, host, receipt, *, enable_session=False):
 
     def tap(label, **options):
         lab.tap(foreground_control(lab, label, **options))
@@ -318,7 +313,7 @@ def accept(args, lab, owned, root, ca, receipt):
         foreground_control(lab, "Settings", edge="top")
         foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
 
-    install(lab, apk, PACKAGE)
+    lab.shell("keep owned screen awake", "svc", "power", "stayon", "true")
     lab.launch()
     tap("Manage sessions", save="bkpr-home", edge="bottom")
     require(lab.device_key() is None, "Fresh Bkpr unexpectedly had a device key")
@@ -331,6 +326,8 @@ def accept(args, lab, owned, root, ca, receipt):
     lab.edit_host(config, pin, replace=False, label="bkpr-private-host")
     tap("Off", save="bkpr-enable-remote")
     foreground_control(lab, SESSION, save="bkpr-verified-sessions")
+    if enable_session:
+        tap(SESSION)
     lab.key("BACK")
     require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
     require(not active_alerts(lab), "Bkpr posted before explicit pairing")
@@ -341,7 +338,7 @@ def accept(args, lab, owned, root, ca, receipt):
     _, screen, _ = lab.screenshot()
     if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
         settings()
-    tap("Pair notifications", save="bkpr-explicit-pair", beside="View paired devices")
+    tap("Pair notifications", save="bkpr-explicit-pair")
     tap("Advanced options")
     private_cidrs = foreground_control(lab, "Trusted private push server")
     private_cidrs["tap"][1] += round(27 * lab.display_scale())
@@ -366,6 +363,17 @@ def accept(args, lab, owned, root, ca, receipt):
             "Proven enrollment lacked the expected owned HTTPS challenge acceptance")
     foreground_control(lab, "Notifications paired", save="bkpr-paired", text_only=True)
     require(not active_alerts(lab), "Encrypted challenge should not create OS notification content")
+    return sshd, ssh_bridge
+
+
+def accept(args, lab, owned, root, ca, receipt):
+    apk = root / "bkpr.apk"
+    shutil.copyfile(args.apk, apk)
+    apk.chmod(0o400)
+    receipt["apk_sha256"] = digest(apk)
+    install(lab, apk, PACKAGE)
+    host = Host(args.pair, owned, root, ca, receipt)
+    sshd, ssh_bridge = enroll(lab, host, receipt)
     receipt["background"] = background(lab)
     sshd.terminate()
     sshd.wait(timeout=15)

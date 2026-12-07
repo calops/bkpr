@@ -147,7 +147,7 @@ class Host:
         result = self.owned.command([*self.prefix, self.bkpr, "request", "--socket", endpoint, "-"],
                                     input=payload, timeout=35)
         reply = json.loads(result.stdout)
-        require(reply.get("ok") is True, f"Fixture native {op} failed")
+        require(reply.get("ok") is True, f"Fixture native {op} failed: {reply.get('error')}")
         return reply["result"]
 
     def notifications(self, method, **fields):
@@ -194,6 +194,7 @@ class Host:
         login = root / "ssh-login"
         routes = (("list",), ("__remote-helper", "--stdio"), ("__remote-notifications", "--stdio"))
         accepted = {f"exec '{bkpr}' {' '.join(argv)}": argv for argv in routes}
+        accepted[f"'{bkpr}' __remote-helper --stdio"] = ("__remote-helper", "--stdio")
         login.write_text(f"""#!{native(sys.executable)} -IS
 import os
 import sys

@@ -86,7 +86,7 @@ def read_device_public_key(shell) -> bytes | None:
 class AndroidLab:
     def __init__(self, adb: Path, aapt2: Path, ocr: Path, port: int, env: dict[str, str],
                  output: Path, grid: dict[str, int], receipt: dict, *, serial: str, local: bool,
-                 keyboard: str | None, terminal_only: bool):
+                 keyboard: str | None, terminal_only: bool, avd: str = AVD):
         try:
             from PIL import Image, ImageOps
         except ImportError as error:
@@ -96,6 +96,7 @@ class AndroidLab:
         self.image_ops = ImageOps
         self.adb_server = (adb, "-H", "127.0.0.1", "-P", str(port))
         self.serial = serial
+        self.avd = avd
         self.local = local
         self.aapt2 = aapt2
         self.expected_keyboard = keyboard
@@ -119,7 +120,7 @@ class AndroidLab:
         return self.command(label, *self.adb, "shell", "-T", *map(str, args), **kwargs).decode().strip()
 
     def verify_emulator(self) -> None:
-        self.adb, identity = select_emulator(self.command, self.adb_server, self.serial, AVD)
+        self.adb, identity = select_emulator(self.command, self.adb_server, self.serial, self.avd)
         if self.local:
             packages = self.shell("check pristine local AVD", "pm", "list", "packages", "-u", "--user", 0)
             if identity["sdk"] != "35" or any(pkg in packages.splitlines() for pkg in (

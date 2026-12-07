@@ -2,24 +2,31 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: local-emulator.sh PREVIEW_APK [FOREGROUND_APK] [-- COMMAND [ARG...]]' >&2
+    echo 'Usage: local-emulator.sh {PREVIEW_APK [FOREGROUND_APK] | --foreground-only FOREGROUND_APK} [-- COMMAND [ARG...]]' >&2
     exit 2
 }
 fail() { echo "local-emulator: $*" >&2; exit 1; }
 
 (( $# )) || usage
-preview=$1
-shift
-foreground=
-if (( $# )) && [[ $1 != -- ]]; then
-    foreground=$1
+preview= foreground=
+if [[ $1 == --foreground-only ]]; then
+    (( $# >= 2 )) || usage
+    foreground=$2
+    shift 2
+else
+    preview=$1
     shift
+    if (( $# )) && [[ $1 != -- ]]; then
+        foreground=$1
+        shift
+    fi
 fi
 if (( $# )); then
     [[ $1 == -- ]] && (( $# > 1 )) || usage
     shift
 fi
-[[ -f $preview ]] || fail "Preview APK not found: $preview"
+[[ ! $preview || -f $preview ]] || fail "Preview APK not found: $preview"
+[[ $preview || $foreground ]] || usage
 [[ ! $foreground || -f $foreground ]] || fail "Foreground APK not found: $foreground"
 keyboard=${BKPR_ANDROID_HARDWARE_KEYBOARD:-yes}
 [[ $keyboard == yes || $keyboard == no ]] || fail 'BKPR_ANDROID_HARDWARE_KEYBOARD must be yes or no.'
@@ -133,7 +140,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/avd-keyboard.sh"
 configure_avd_keyboard "$keyboard" "$adb" "$ANDROID_ADB_SERVER_PORT" "$ANDROID_SERIAL" "$avd"
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
-device install "$preview"
+if [[ $preview ]]; then device install "$preview"; fi
 app=dev.bkpr.preview
 if [[ $foreground ]]; then
     device install "$foreground"
