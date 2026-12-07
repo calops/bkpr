@@ -214,10 +214,7 @@ impl Registry {
             validate_spawn_command(&argv, &cwd)?;
             None
         };
-        ensure!(
-            (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "managed display geometry must be 1..4096 pixels per axis"
-        );
+        crate::managed_x11::validate_geometry(width, height)?;
         ensure!(
             control.is_none_or(|origin| origin.launch.binding_guard.is_some()),
             "agent graphical launch requires an exact native binding guard"

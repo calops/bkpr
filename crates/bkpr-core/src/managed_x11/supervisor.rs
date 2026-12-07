@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{START_TIMEOUT, Startup};
+use super::{START_TIMEOUT, Startup, validate_geometry};
 
 const CONTROL_FD: RawFd = libc::STDIN_FILENO;
 const TOOL: &str = "bkpr-xvnc-host";
@@ -26,6 +26,10 @@ const KILL_RESCAN: Duration = Duration::from_millis(50);
 pub(super) fn run(cwd: std::path::PathBuf, geometry: String, argv: Vec<OsString>) -> Result<()> {
     let mut reply = Some(io::stdout().lock());
     let result = (|| {
+        let (width, height) = geometry.split_once('x').context("invalid Xvnc geometry")?;
+        let (width, height) = (width.parse()?, height.parse()?);
+        validate_geometry(width, height)?;
+        let geometry = format!("{width}x{height}");
         let (program, args) = argv.split_first().context("missing application argv")?;
         let host_path = std::env::var_os("PATH").context("daemon PATH is unavailable")?;
         let host_tool = std::env::split_paths(&host_path)
