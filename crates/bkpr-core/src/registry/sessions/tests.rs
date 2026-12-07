@@ -667,11 +667,11 @@ fn managed_native_poll_delivers_binary_scene_through_dispatch_and_framing() {
     assert!(!response.ok);
 }
 
-fn acknowledge_native_turn(pane: &crate::Pane) {
+fn acknowledge_native_turn(pane: &crate::Pane, view_id: &str) {
     let (result, receive) = std::sync::mpsc::sync_channel(1);
     pane.commands
         .try_send(crate::Command {
-            mutation: crate::Mutation::Focus(false),
+            mutation: crate::Mutation::Focus(view_id.into(), false),
             client: None,
             control: None,
             result,
@@ -997,7 +997,7 @@ fn queued_native_commands_lose_client_grant_but_accepted_releases_remain_cleanup
         view_id: view_id.clone(),
         inspection_epoch: epoch,
     });
-    let release = queued(crate::Mutation::Focus(false));
+    let release = queued(crate::Mutation::Focus(view_id.clone(), false));
     pane.shared.paste.lock().unwrap().origins.insert(
         10_000,
         crate::PasteOrigin {
@@ -1351,7 +1351,7 @@ fn takeover_retires_a_captured_sizing_lease_before_native_resize() {
             Operation::Pane {
                 pane_id: pane_id.clone(),
                 request: PaneRequest::Update {
-                    view_id,
+                    view_id: view_id.clone(),
                     spec: changed
                 },
             }
@@ -1368,7 +1368,7 @@ fn takeover_retires_a_captured_sizing_lease_before_native_resize() {
     let newcomer = server.register();
     assert_eq!(server.activate(&newcomer, true)["ok"], true);
     resume.send(()).unwrap();
-    acknowledge_native_turn(&pane);
+    acknowledge_native_turn(&pane, &view_id);
     let snapshot = wire(
         &server.socket,
         Operation::Pane {
@@ -1454,14 +1454,14 @@ fn expiry_driven_resize_cannot_outlive_its_managed_client_or_view() {
                     &client,
                     Operation::Pane {
                         pane_id: pane_id.clone(),
-                        request: PaneRequest::Detach { view_id },
+                        request: PaneRequest::Detach { view_id: view_id.clone() },
                     }
                 )["ok"],
                 true
             );
         }
         resume.send(()).unwrap();
-        acknowledge_native_turn(&pane);
+        acknowledge_native_turn(&pane, &view_id);
         assert_eq!(
             pane.request(PaneRequest::Inspect)
                 .unwrap()
