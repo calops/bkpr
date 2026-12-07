@@ -29,8 +29,9 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
             bulk: Arc::new(Semaphore::new(1)),
             displays: Arc::new(Semaphore::new(1)),
         };
-        let first = connector.reserve(ConnectionPurpose::Display).await.unwrap();
-        assert!(connector.reserve(ConnectionPurpose::Display).await.is_err());
+        let display = ConnectionPurpose::Display { rebaseline: false };
+        let first = connector.reserve(display).await.unwrap();
+        assert!(connector.reserve(display).await.is_err());
         let bulk = connector.reserve(ConnectionPurpose::Bulk).await.unwrap();
         assert!(connector.reserve(ConnectionPurpose::Bulk).await.is_err());
         let second = connector.reserve(ConnectionPurpose::Observation);
@@ -60,6 +61,104 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
                 .is_err()
         );
         assert!(connector.reserve(ConnectionPurpose::Control).await.is_ok());
+    });
+}
+
+#[test]
+fn remote_display_rebaseline_waits_for_retiring_route_while_both_viewports_stay_open() {
+    use crate::transport::test_wire::{read_request, write_response};
+    use bkpr_protocol::display::{DisplayAction, DisplayGeometry, DisplayResponse, DisplayTarget};
+    use bkpr_protocol::{Operation, Payload, Response};
+
+    async fn admit(
+        admission: &mut mpsc::Receiver<OpenPair>,
+        result: Payload,
+    ) -> ((UnixStream, StreamPermit), Operation) {
+        let pair = timeout(OPEN_TIMEOUT, admission.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        pair.stream.set_read_timeout(Some(OPEN_TIMEOUT)).unwrap();
+        // Keep the relay's permits after its opener has received the native reply.
+        pair.reply.send(Ok(())).unwrap();
+        let (stream, permit) = (pair.stream, pair.permit);
+        tokio::task::spawn_blocking(move || {
+            let mut stream = stream;
+            let request = read_request(&mut stream).unwrap();
+            write_response(
+                &mut stream,
+                &Response {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                    result: Some(result),
+                    error: None,
+                    failure: None,
+                },
+            )
+            .unwrap();
+            ((stream, permit), request.operation)
+        })
+        .await
+        .unwrap()
+    }
+
+    runtime().block_on(async {
+        let (sender, mut admission) = mpsc::channel(1);
+        let connector = Arc::new(RemoteConnector {
+            sender,
+            lifetime: Arc::new(Semaphore::new(1)),
+            control: Arc::new(Semaphore::new(1)),
+            observations: Arc::new(Semaphore::new(4)),
+            bulk: Arc::new(Semaphore::new(1)),
+            displays: Arc::new(Semaphore::new(2)),
+        });
+        let session = SessionInfo {
+            name: "remote".into(), session_id: "session".into(), daemon_id: "daemon".into(),
+            session_instance_id: "running-session".into(),
+        };
+        let register = tokio::task::spawn_blocking({
+            let connector = connector.clone();
+            let session = session.clone();
+            move || RegisteredClient::register_connector(connector, session, None).unwrap()
+        });
+        let (lifetime, _) = admit(&mut admission, serde_json::json!({
+            "session": session, "client": {"client_id": "viewer", "token": "test-token"}
+        }).into()).await;
+        let client = register.await.unwrap();
+        let endpoint = client.endpoint();
+        let cancel = CancellationToken::new();
+        let target = |pane: &str| DisplayTarget {
+            session_instance_id: session.session_instance_id.clone(), pane_id: pane.into(),
+            source_id: format!("{pane}-source"), source_generation: 1,
+        };
+        let initial = DisplayGeometry { revision: 1, width: 800, height: 600 };
+        let opened = |geometry| Payload::Display(DisplayResponse::Opened { geometry: Some(geometry) });
+        let mut active = Vec::new();
+        for pane in [target("top"), target("lower")] {
+            let (reader, (rfb_relay, _)) = tokio::join!(
+                endpoint.open_display(pane.clone(), &cancel),
+                admit(&mut admission, opened(initial)),
+            );
+            let (sizing, (viewport_relay, operation)) = tokio::join!(
+                endpoint.open_viewport(pane.clone(), &cancel),
+                admit(&mut admission, Payload::Display(DisplayResponse::ViewportOpened {})),
+            );
+            assert!(matches!(operation, Operation::Client { request, .. }
+                if matches!(request.as_ref(), Operation::Display { request }
+                    if request.target == pane && matches!(request.action, DisplayAction::Viewport {}))));
+            active.push((reader.unwrap(), rfb_relay, sizing.unwrap(), viewport_relay));
+        }
+        let (top_reader, top_relay, _top_sizing, _top_viewport) = active.remove(0);
+        drop(top_reader);
+        let reopen = endpoint.reopen_display(target("top"), &cancel);
+        tokio::pin!(reopen);
+        assert!(futures::poll!(reopen.as_mut()).is_pending());
+        assert!(admission.try_recv().is_err());
+        drop(top_relay);
+        let resized = DisplayGeometry { revision: 2, width: 640, height: 480 };
+        let (reopened, (_reopened_relay, _)) = tokio::join!(reopen, admit(&mut admission, opened(resized)));
+        assert_eq!(reopened.unwrap().geometry, Some(resized));
+        drop((active, lifetime));
     });
 }
 

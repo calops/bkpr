@@ -14,7 +14,7 @@
 * **tui:** accept a shell command line for managed graphical apps and run it using the owning session's shell, including over SSH. Confirmation dialogs share keyboard and mouse buttons that default to the non-affirmative choice.
 * **agents:** discover graphical panes, launch managed Xvnc apps, capture PNG screenshots without a TUI, and send typed input with an exact controller grant ([#158](https://github.com/calops/bkpr/issues/158)).
 * **tui:** give managed graphical pane control to the last writable client that deliberately focuses or interacts with it, without a confirmation dialog ([#168](https://github.com/calops/bkpr/issues/168)).
-* **tui:** size managed graphical panes to the foreground Kitty view's content pixels. Other views fit locally, and detached displays keep the last size ([#170](https://github.com/calops/bkpr/issues/170)).
+* **tui:** size managed graphical panes to the foreground Kitty view's content pixels locally and over SSH. Other views fit locally, and detached displays keep the last size ([#170](https://github.com/calops/bkpr/issues/170)).
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).

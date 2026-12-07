@@ -247,11 +247,11 @@ async fn observe(
     target: &DisplayTarget,
     sizes: watch::Receiver<Viewport>,
 ) -> Result<()> {
+    let mut observation = sizes.borrow().observation;
+    let mut stream = endpoint
+        .open_display(target.clone(), &publisher.cancellation)
+        .await?;
     loop {
-        let observation = sizes.borrow().observation;
-        let stream = endpoint
-            .open_display(target.clone(), &publisher.cancellation)
-            .await?;
         let geometry = stream.geometry;
         let client = tokio::select! {
             biased;
@@ -271,6 +271,10 @@ async fn observe(
         {
             return Ok(());
         }
+        observation = sizes.borrow().observation;
+        stream = endpoint
+            .reopen_display(target.clone(), &publisher.cancellation)
+            .await?;
     }
 }
 

@@ -70,8 +70,27 @@ impl Endpoint {
         target: DisplayTarget,
         cancellation: &CancellationToken,
     ) -> Result<DisplayStream> {
-        self.open_display_stream(target, DisplayAction::Open {}, cancellation)
-            .await
+        self.open_display_stream(
+            target,
+            DisplayAction::Open {},
+            ConnectionPurpose::Display { rebaseline: false },
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn reopen_display(
+        &self,
+        target: DisplayTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<DisplayStream> {
+        self.open_display_stream(
+            target,
+            DisplayAction::Open {},
+            ConnectionPurpose::Display { rebaseline: true },
+            cancellation,
+        )
+        .await
     }
 
     pub(crate) async fn open_viewport(
@@ -79,14 +98,20 @@ impl Endpoint {
         target: DisplayTarget,
         cancellation: &CancellationToken,
     ) -> Result<DisplayStream> {
-        self.open_display_stream(target, DisplayAction::Viewport {}, cancellation)
-            .await
+        self.open_display_stream(
+            target,
+            DisplayAction::Viewport {},
+            ConnectionPurpose::Observation,
+            cancellation,
+        )
+        .await
     }
 
     async fn open_display_stream(
         &self,
         target: DisplayTarget,
         action: DisplayAction,
+        purpose: ConnectionPurpose,
         cancellation: &CancellationToken,
     ) -> Result<DisplayStream> {
         let sizing = matches!(action, DisplayAction::Viewport {});
@@ -99,10 +124,7 @@ impl Endpoint {
         target.validate()?;
         let dispatched = AtomicBool::new(false);
         let open = async {
-            let stream = self
-                .connector
-                .connect_async(ConnectionPurpose::Display, cancellation)
-                .await?;
+            let stream = self.connector.connect_async(purpose, cancellation).await?;
             let inflight = Inflight::new(self.lease.clone(), &stream, true)?;
             stream.set_nonblocking(true)?;
             let mut stream = tokio::net::UnixStream::from_std(stream)?;
