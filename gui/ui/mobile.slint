@@ -23,6 +23,29 @@ export { HostDraft } from "components/host-profile.slint";
 import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 
+component TerminalWell inherits Rectangle {
+    background: Theme.backdrop;
+    Rectangle {
+        x: 6px; y: 3px; width: max(0px, parent.width - 12px); height: max(0px, parent.height - 10px);
+        border-radius: Theme.card-radius;
+        background: Theme.ink.with-alpha(Theme.dark ? 0.13 : 0.3);
+        Rectangle {
+            y: 0px; width: parent.width; height: max(0px, parent.height - 1px);
+            border-radius: Theme.card-radius; clip: true;
+            background: Theme.inset;
+            Rectangle {
+                x: 5px; y: 5px; width: max(0px, parent.width - 10px); height: max(0px, parent.height - 10px);
+                clip: true;
+                @children
+            }
+            Rectangle {
+                y: -7px; height: 7px; width: parent.width; background: Theme.backdrop;
+                drop-shadow-offset-y: 1px; drop-shadow-blur: 5px; drop-shadow-color: black.with-alpha(0.65);
+            }
+        }
+    }
+}
+
 component TerminalHeader inherits Rectangle {
     in property <string> session-name;
     in property <string> workspace-name;
@@ -53,7 +76,7 @@ export enum OutgoingPage { workspaces, pane, chat }
 
 component PhoneWindow inherits Window {
     background: root.back-page == BackPage.chat || root.back-page == BackPage.channels ? Theme.card-face
-        : root.back-page == BackPage.pane ? Theme.inset : Theme.backdrop;
+        : Theme.backdrop;
     animate background { duration: Theme.navigation; easing: Theme.curve; }
     in property <bool> native-back-enabled;
     in property <BackPage> back-page;
@@ -606,7 +629,6 @@ export component AppWindow inherits PhoneWindow {
             width: parent.width; height: parent.height;
             open: root.showing-pane;
             back-openness: root.back-openness(BackPage.pane);
-            surface: Theme.inset;
             changed open => { if (self.open) { root.show-recording(root.replay-index); } }
             Rectangle {
                 width: parent.width; height: parent.height;
@@ -614,9 +636,10 @@ export component AppWindow inherits PhoneWindow {
                 property <PaneFixture> pane: root.selected-pane < self.workspace.panes.length
                     ? self.workspace.panes[root.selected-pane]
                     : root.added-panes[root.selected-workspace][root.selected-pane - self.workspace.panes.length];
-                TerminalScene {
+                TerminalWell {
                     y: replay-header.height;
                     width: parent.width; height: max(0px, parent.height - self.y);
+                    TerminalScene {}
                 }
                 replay-header := TerminalHeader {
                     x: 0px; y: 0px; width: parent.width; height: 108px;
@@ -1051,7 +1074,6 @@ export component ForegroundPane inherits PhoneWindow {
         width: root.usable-width; height: root.usable-height;
         open: root.watching || !root.manual-connection;
         back-openness: root.back-openness(BackPage.pane);
-        surface: Theme.inset;
         property <bool> retiring: root.leaving(BackPage.pane);
         property <bool> paused: self.retiring ? root.outgoing-paused : root.pane-paused;
         property <string> input-status: self.retiring ? root.outgoing-status : root.terminal-input-status;
@@ -1071,8 +1093,7 @@ export component ForegroundPane inherits PhoneWindow {
                 enabled: root.hardware-input;
                 text-input(text) => { root.terminal-text(text); }
                 named-key(name, modifiers, repeat) => { root.terminal-key(name, modifiers, repeat); }
-                Rectangle {
-                    clip: true;
+                TerminalWell {
                     if Recording.columns > 0: TerminalScene {}
                     if Recording.columns == 0: VerticalLayout {
                         x: 16px; width: max(0px, parent.width - 32px);
