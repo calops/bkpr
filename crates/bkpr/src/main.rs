@@ -345,7 +345,7 @@ mod tests {
         );
         let oversized = vec![b' '; bkpr_protocol::wire::MAX_REQUEST + 1];
         assert!(read_request("-", oversized.as_slice()).is_err());
-        assert!(read_request("-", br#"{"version":11,"op":"notifications","request":{"method":"push","request":{"method":"public_key","unexpected":"secret"}}}"#.as_slice()).is_err());
+        assert!(read_request("-", br#"{"version":12,"op":"notifications","request":{"method":"push","request":{"method":"public_key","unexpected":"secret"}}}"#.as_slice()).is_err());
     }
 
     use std::os::{

@@ -97,6 +97,7 @@ impl Principal<'_> {
 
 pub(super) struct Control {
     revision: u64,
+    focus_activity: u64,
     holder: Option<Holder>,
     gesture: Gesture,
 }
@@ -110,6 +111,7 @@ impl Control {
         });
         Self {
             revision: 1,
+            focus_activity: 0,
             holder,
             gesture: Gesture::default(),
         }
@@ -173,6 +175,7 @@ impl Control {
     pub(super) fn focus(
         &mut self,
         client: &Arc<ClientLease>,
+        activity: u64,
         observed: Option<DisplayGeometry>,
         current: DisplayGeometry,
         first: Option<(DisplayModifiers, DisplayInput)>,
@@ -182,6 +185,7 @@ impl Control {
             observed.is_none_or(|stamp| stamp == current),
             "stale display geometry"
         );
+        ensure!(activity > self.focus_activity, "stale display activation");
         Principal::Attachment(client).ensure_live()?;
         let revision = self
             .revision
@@ -207,6 +211,7 @@ impl Control {
             send(&events[..count])?;
         }
         self.revision = revision;
+        self.focus_activity = activity;
         self.holder = Some(Holder::Attachment(client.clone()));
         self.gesture = next;
         Ok(self.snapshot())
@@ -405,9 +410,11 @@ mod tests {
             buttons: 1,
         };
         let mut writes = Vec::new();
+        let first_activity = crate::authority::next_activity();
         let initial = control
             .focus(
                 &first,
+                first_activity,
                 Some(geometry),
                 geometry,
                 Some((DisplayModifiers::default(), old_press)),
@@ -421,6 +428,7 @@ mod tests {
             control
                 .focus(
                     &second,
+                    crate::authority::next_activity(),
                     Some(stale),
                     geometry,
                     Some((DisplayModifiers::default(), new_press)),
@@ -447,6 +455,7 @@ mod tests {
             control
                 .focus(
                     &second,
+                    crate::authority::next_activity(),
                     Some(geometry),
                     geometry,
                     Some((modifiers, new_press)),
@@ -469,6 +478,7 @@ mod tests {
         let newer = control
             .focus(
                 &second,
+                crate::authority::next_activity(),
                 Some(geometry),
                 geometry,
                 Some((modifiers, new_press)),
@@ -479,6 +489,19 @@ mod tests {
                 },
             )
             .unwrap();
+        assert!(
+            control
+                .focus(
+                    &first,
+                    first_activity,
+                    Some(geometry),
+                    geometry,
+                    Some((DisplayModifiers::default(), old_press)),
+                    |_| { panic!("a displaced activity sent input") }
+                )
+                .is_err()
+        );
+        assert_eq!(control.snapshot(), newer);
         assert_eq!(
             writes,
             [old_press, old_release, shift, control_right, new_press]
@@ -615,6 +638,7 @@ mod tests {
                 },
             )
             .unwrap();
+        second_socket.shutdown(std::net::Shutdown::Both).unwrap();
         drop(second_socket);
         control
             .revoke_retired(current, |event| {

@@ -25,7 +25,7 @@ Existing stores retain their saved policy, including an earlier default. To expl
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
-  '{"version":11,"op":"notifications","request":{"method":"policy_set","policy":{"scope":{},"kinds":["attention","error","idle","done"]}}}'
+  '{"version":12,"op":"notifications","request":{"method":"policy_set","policy":{"scope":{},"kinds":["attention","error","idle","done"]}}}'
 ```
 
 More-specific saved rules still override the host rule. This changes event eligibility, not the TUI's local focused-pane suppression.

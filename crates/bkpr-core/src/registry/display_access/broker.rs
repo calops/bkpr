@@ -10,6 +10,7 @@ use super::{
 
 mod viewport;
 use crate::{
+    authority::next_activity,
     control_lease::ControlLease,
     registry::{Registry, graphical::GraphicalSource},
 };
@@ -319,6 +320,11 @@ impl Resolved {
     pub(crate) async fn request(self) -> Result<DisplayResponse> {
         let access = &self.source.access;
         let inspect = matches!(self.action, DisplayAction::Inspect {});
+        let activity = matches!(
+            &self.action,
+            DisplayAction::Focus { .. } | DisplayAction::ModifiedFocus { .. }
+        )
+        .then(next_activity);
         if !self.source.supports_control() {
             ensure!(inspect, "external display supports observation only");
             self.caller.principal()?;
@@ -457,7 +463,14 @@ impl Resolved {
                         _ => unreachable!("focus action matched above"),
                     };
                     ensure!(observed.is_none() || !resizing, "stale display geometry");
-                    control.focus(client, observed, geometry, first, &mut send)?
+                    control.focus(
+                        client,
+                        activity.expect("focus activity"),
+                        observed,
+                        geometry,
+                        first,
+                        &mut send,
+                    )?
                 }
                 DisplayAction::Input {
                     control_revision,
@@ -485,6 +498,12 @@ impl Resolved {
         if send_failed {
             state.retire_input(generation);
             access.geometry_changed.notify_waiters();
+        }
+        drop(state);
+        if result.is_ok()
+            && let (Some(activity), Caller::Attachment(client)) = (activity, &self.caller)
+        {
+            access.sizing.activate(client, activity);
         }
         result
     }

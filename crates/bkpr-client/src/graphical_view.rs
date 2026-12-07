@@ -298,7 +298,7 @@ async fn send_sizes(
                     if changed.is_err() {
                         return Ok(());
                     }
-                    if desired.borrow_and_update().is_none_or(|size| size.activation != activation) {
+                    if desired.borrow_and_update().is_none() {
                         continue 'activations;
                     }
                 }
@@ -310,12 +310,15 @@ async fn send_sizes(
             let Some(request) = *desired.borrow_and_update() else {
                 break;
             };
-            if request.activation != activation {
-                break;
-            }
-            if sent != Some(request.size) {
-                stream.write_all(&encode_viewport(request.size)).await?;
-                sent = Some(request.size);
+            if sent != Some(request) {
+                let previous = sent.map_or(activation, |previous: Sizing| previous.activation);
+                stream
+                    .write_all(&encode_viewport(
+                        request.size,
+                        request.activation != previous,
+                    ))
+                    .await?;
+                sent = Some(request);
             }
             tokio::select! {
                 biased;

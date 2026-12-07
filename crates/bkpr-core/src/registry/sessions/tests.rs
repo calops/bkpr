@@ -671,7 +671,7 @@ fn acknowledge_native_turn(pane: &crate::Pane, view_id: &str) {
     let (result, receive) = std::sync::mpsc::sync_channel(1);
     pane.commands
         .try_send(crate::Command {
-            mutation: crate::Mutation::Focus(view_id.into(), false),
+            mutation: crate::Mutation::Focus(view_id.into(), None),
             client: None,
             control: None,
             result,
@@ -997,7 +997,7 @@ fn queued_native_commands_lose_client_grant_but_accepted_releases_remain_cleanup
         view_id: view_id.clone(),
         inspection_epoch: epoch,
     });
-    let release = queued(crate::Mutation::Focus(view_id.clone(), false));
+    let release = queued(crate::Mutation::Focus(view_id.clone(), None));
     pane.shared.paste.lock().unwrap().origins.insert(
         10_000,
         crate::PasteOrigin {
@@ -1499,7 +1499,13 @@ fn managed_views_follow_the_client_lifetime_not_a_poll_heartbeat() {
     server.activate(&client, false);
     let lease = server.registry.inner.clients.lock().unwrap()[&client.authority.client_id].clone();
     let mut authority = crate::authority::Authority::default();
-    let view = authority.attach_owned(spec(), Some(lease.clone())).unwrap();
+    let view = authority
+        .attach_at(
+            spec(),
+            Some(lease.clone()),
+            crate::authority::next_activity(),
+        )
+        .unwrap();
     let now = Instant::now();
     authority.views.get_mut(&view).unwrap().last_seen = now - Duration::from_secs(60);
     assert!(authority.expire(now).is_empty());

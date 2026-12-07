@@ -311,6 +311,7 @@ struct OfferOrigin {
 pub(super) struct Coordinator {
     sessions: Vec<Session>,
     selected: usize,
+    activate_on_admission: Option<usize>,
     offline: App,
     options: Options,
     jobs: jobs::Scope<Background>,
@@ -649,6 +650,7 @@ impl Coordinator {
         Ok(Self {
             sessions,
             selected: 0,
+            activate_on_admission: Some(0),
             offline,
             options,
             jobs,
@@ -1281,6 +1283,7 @@ impl Coordinator {
         if target.node == Node::Session && action == Action::ActivateSelected {
             self.select(index, size)?;
             if self.selected == index {
+                self.activate_selected_session();
                 self.app_mut().finish_sidebar(preserve_hover);
             }
             return Ok(());
@@ -1288,9 +1291,13 @@ impl Coordinator {
         if self.sessions[index].app.is_none() {
             return Ok(());
         }
+        let changed_session = self.selected != index;
         self.select(index, size)?;
         if self.selected != index {
             return Ok(());
+        }
+        if changed_session {
+            self.activate_selected_session();
         }
         let app = self.app_mut();
         app.synchronize_tree_focus();
@@ -1306,6 +1313,14 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    fn activate_selected_session(&mut self) {
+        if let Some(app) = self.sessions[self.selected].app.as_mut() {
+            app.activate_layout();
+        } else {
+            self.activate_on_admission = Some(self.selected);
+        }
     }
 
     fn select(&mut self, index: usize, size: Size) -> Result<()> {
@@ -1333,10 +1348,10 @@ impl Coordinator {
             self.offline.host_focused = host_focused;
         }
         self.selected = index;
+        self.activate_on_admission = None;
         if let Some(app) = self.sessions[index].app.as_mut() {
             transfer_terminal(&mut self.offline, app);
             app.backgrounded = false;
-            app.activate_layout();
         }
         Ok(())
     }
@@ -1494,7 +1509,7 @@ impl Coordinator {
                     app.notification_source = Some(self.sessions[index].target.label());
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);
-                        if !self.sessions[index].ever_active {
+                        if self.activate_on_admission.take() == Some(index) {
                             app.activate_layout();
                         }
                     } else {

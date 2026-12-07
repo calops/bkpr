@@ -43,7 +43,7 @@ pub use payload::*;
 pub mod remote_wire;
 pub mod wire;
 /// Native wire family; peers with a different family are rejected.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Maximum aggregate input, paste or clipboard-response payload accepted per request.
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum UTF-8 query bytes; rejected rather than truncated.
@@ -85,12 +85,20 @@ pub enum PaneRequest {
         /// Initial view policy.
         spec: ViewSpec,
     },
-    /// Accept policy changes independently of blocked native input or device callbacks.
+    /// Replace policy without claiming sizing activity; does not wait for native resize.
     Update {
         /// Attachment whose policy is being replaced.
         view_id: String,
         #[serde(flatten)]
         /// Complete replacement policy.
+        spec: ViewSpec,
+    },
+    /// Replace a visible view's policy and claim sizing activity after deliberate interaction.
+    Activate {
+        /// Exact attachment being activated.
+        view_id: String,
+        #[serde(flatten)]
+        /// Complete visible, sizing-eligible view policy.
         spec: ViewSpec,
     },
     /// Revoke the view and release admission immediately; never terminates the pane.

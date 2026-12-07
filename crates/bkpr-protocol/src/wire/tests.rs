@@ -1544,7 +1544,7 @@ fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
 }
 
 #[test]
-fn family_eleven_retired_agent_message_tags_fail_closed() {
+fn retired_agent_message_tags_fail_closed() {
     use crate::channels::{ChannelId, MessageId};
 
     let request = Request::new(Operation::Agent {
@@ -1562,8 +1562,6 @@ fn family_eleven_retired_agent_message_tags_fail_closed() {
     let (_, tag) = table_field(&encoded, indirect(&encoded, operation), 2);
     for retired in [5, 6, 7, 8, 13] {
         encoded[tag] = retired;
-        let frame = encode_frame(Kind::Request, &encoded).unwrap();
-        assert_eq!(u32::from_le_bytes(frame[4..8].try_into().unwrap()), 11);
         let error = decode_request(&encoded).unwrap_err();
         assert_eq!(error.to_string(), "retired agent messaging request");
     }

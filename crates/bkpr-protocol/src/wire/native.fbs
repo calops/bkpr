@@ -774,7 +774,11 @@ table PaneRequestImageResource {
   view_id:string (required);
   key:ImageKey (required);
 }
-union PaneRequest { PaneRequestInspect, PaneRequestAttach, PaneRequestUpdate, PaneRequestDetach, PaneRequestPoll, PaneRequestPin, PaneRequestInput, PaneRequestPaste, PaneRequestPasteContents, PaneRequestKey, PaneRequestMouse, PaneRequestFocus, PaneRequestScroll, PaneRequestSelect, PaneRequestCopySelection, PaneRequestSearch, PaneRequestClipboard, PaneRequestColors, PaneRequestTerminate, PaneRequestShutdown, PaneRequestImageResource }
+table PaneRequestActivate {
+  view_id:string (required);
+  spec:ViewSpec (required);
+}
+union PaneRequest { PaneRequestInspect, PaneRequestAttach, PaneRequestUpdate, PaneRequestDetach, PaneRequestPoll, PaneRequestPin, PaneRequestInput, PaneRequestPaste, PaneRequestPasteContents, PaneRequestKey, PaneRequestMouse, PaneRequestFocus, PaneRequestScroll, PaneRequestSelect, PaneRequestCopySelection, PaneRequestSearch, PaneRequestClipboard, PaneRequestColors, PaneRequestTerminate, PaneRequestShutdown, PaneRequestImageResource, PaneRequestActivate }
 table SearchActionQuery {
   text:string (required);
 }

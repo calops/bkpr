@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum framebuffer axis for a managed display, including at launch.
 pub const MANAGED_DISPLAY_MAX_AXIS: u16 = 4096;
+const VIEWPORT_ACTIVATE: u16 = 1 << 15;
 
 /// Encoded content-rectangle size on an admitted viewport-only stream.
 ///
@@ -12,26 +13,28 @@ pub const MANAGED_DISPLAY_MAX_AXIS: u16 = 4096;
 /// Closing it withdraws the view; it does not change the last size on its own.
 pub type DisplayViewportPacket = [u8; 12];
 
-/// Encode a desired content rectangle in physical cells for the viewport stream.
-pub fn encode_viewport(size: crate::Size) -> DisplayViewportPacket {
+/// Encode a desired content rectangle and whether a deliberate action reclaimed sizing.
+pub fn encode_viewport(size: crate::Size, activate: bool) -> DisplayViewportPacket {
     let mut packet = [0; 12];
-    packet[..2].copy_from_slice(&size.cols.to_be_bytes());
+    let columns = size.cols | if activate { VIEWPORT_ACTIVATE } else { 0 };
+    packet[..2].copy_from_slice(&columns.to_be_bytes());
     packet[2..4].copy_from_slice(&size.rows.to_be_bytes());
     packet[4..8].copy_from_slice(&size.cell_width.to_be_bytes());
     packet[8..].copy_from_slice(&size.cell_height.to_be_bytes());
     packet
 }
 
-/// Decode and validate one content rectangle and its managed pixel extent.
-pub fn decode_viewport(bytes: DisplayViewportPacket) -> Result<crate::Size> {
+/// Decode and validate one content rectangle and its sizing activation flag.
+pub fn decode_viewport(bytes: DisplayViewportPacket) -> Result<(crate::Size, bool)> {
+    let columns = u16::from_be_bytes([bytes[0], bytes[1]]);
     let size = crate::Size {
-        cols: u16::from_be_bytes([bytes[0], bytes[1]]),
+        cols: columns & !VIEWPORT_ACTIVATE,
         rows: u16::from_be_bytes([bytes[2], bytes[3]]),
         cell_width: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         cell_height: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
     };
     viewport_pixels(size)?;
-    Ok(size)
+    Ok((size, columns & VIEWPORT_ACTIVATE != 0))
 }
 
 /// Return the exact managed framebuffer extent, or reject an unsupported rectangle.

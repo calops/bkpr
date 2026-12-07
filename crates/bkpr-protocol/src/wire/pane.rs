@@ -22,14 +22,19 @@ pub(super) fn write_pane_request(
             let offset = g::PaneRequestAttach::create(builder, spec);
             g::PaneRequest::create_pane_request_attach(builder, offset)
         }
-        PaneRequest::Update { view_id, spec } => {
+        PaneRequest::Update { view_id, spec } | PaneRequest::Activate { view_id, spec } => {
             let view_id = {
                 budget.bytes(view_id.len())?;
                 builder.create_string(view_id.as_str())
             };
             let spec = write_view_spec(builder, spec, budget, depth + 1)?;
-            let offset = g::PaneRequestUpdate::create(builder, view_id, spec);
-            g::PaneRequest::create_pane_request_update(builder, offset)
+            if matches!(value, PaneRequest::Activate { .. }) {
+                let offset = g::PaneRequestActivate::create(builder, view_id, spec);
+                g::PaneRequest::create_pane_request_activate(builder, offset)
+            } else {
+                let offset = g::PaneRequestUpdate::create(builder, view_id, spec);
+                g::PaneRequest::create_pane_request_update(builder, offset)
+            }
         }
         PaneRequest::Detach { view_id } => {
             let view_id = {
@@ -300,6 +305,14 @@ pub(super) fn read_pane_request(
             spec: read_view_spec(value.spec()?, budget, depth + 1)?,
         },
         g::PaneRequestRef::PaneRequestUpdate(value) => PaneRequest::Update {
+            view_id: {
+                let text = value.view_id()?;
+                budget.bytes(text.len())?;
+                text.to_owned()
+            },
+            spec: read_view_spec(value.spec()?, budget, depth + 1)?,
+        },
+        g::PaneRequestRef::PaneRequestActivate(value) => PaneRequest::Activate {
             view_id: {
                 let text = value.view_id()?;
                 budget.bytes(text.len())?;

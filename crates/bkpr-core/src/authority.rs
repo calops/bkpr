@@ -3,10 +3,19 @@ use anyhow::{Result, bail};
 use bkpr_protocol::{Size, ViewInfo, ViewSpec, valid_size};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_activity() -> u64 {
+    ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// Retained attachment policy and local activity/inspection state.
 pub struct ViewRecord {
@@ -50,7 +59,7 @@ pub struct Authority {
     pub views: BTreeMap<String, ViewRecord>,
     /// Explicit size lease, or `None` for latest-eligible arbitration.
     pub pinned: Option<(String, Size)>,
-    clock: u64,
+    latest_activation: u64,
     /// Revision of accepted attachment and lease changes.
     pub generation: u64,
 }
@@ -82,26 +91,33 @@ impl Authority {
     }
     /// Add an unowned local view; reject invalid terminal dimensions.
     pub fn attach(&mut self, spec: ViewSpec) -> Result<String> {
-        self.attach_owned(spec, None)
+        self.attach_at(spec, None, next_activity())
     }
-    pub(crate) fn attach_owned(
+
+    pub(crate) fn attach_at(
         &mut self,
         spec: ViewSpec,
         client: Option<Arc<crate::registry::sessions::ClientLease>>,
+        activity: u64,
     ) -> Result<String> {
         if let Some(client) = &client {
             client.ensure_active()?;
         }
         valid_size(spec.size)?;
         let id = Uuid::new_v4().to_string();
-        self.clock += 1;
+        let activity = if spec.visible && spec.interactive {
+            activity
+        } else {
+            0
+        };
+        self.latest_activation = self.latest_activation.max(activity);
         self.views.insert(
             id.clone(),
             ViewRecord {
                 id: id.clone(),
                 client,
                 spec,
-                activity: self.clock,
+                activity,
                 inspection_epoch: 1,
                 scrollback_offset: 0,
                 last_seen: Instant::now(),
@@ -110,9 +126,11 @@ impl Authority {
         self.generation += 1;
         Ok(id)
     }
-    /// Replace policy and refresh activity; reject invalid size, unknown views or revoked clients.
-    pub fn update(&mut self, id: &str, spec: ViewSpec) -> Result<()> {
+    pub(crate) fn update(&mut self, id: &str, spec: ViewSpec, activity: Option<u64>) -> Result<()> {
         valid_size(spec.size)?;
+        if activity.is_some() && (!spec.visible || !spec.interactive) {
+            bail!("activation requires a visible, sizing-eligible view");
+        }
         let view = self
             .views
             .get_mut(id)
@@ -126,9 +144,15 @@ impl Authority {
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("view inspection epoch exhausted"))?;
         }
-        self.clock += 1;
+        if !spec.visible || !spec.interactive {
+            view.activity = 0;
+        } else if let Some(activity) = activity
+            && activity > self.latest_activation
+        {
+            self.latest_activation = activity;
+            view.activity = activity;
+        }
         view.spec = spec;
-        view.activity = self.clock;
         view.last_seen = Instant::now();
         if self.pinned.as_ref().is_some_and(|(owner, _)| owner == id) && !eligible(view) {
             self.pinned = None;
@@ -136,6 +160,61 @@ impl Authority {
         self.generation += 1;
         Ok(())
     }
+    pub(crate) fn activate_view(&mut self, id: &str, activity: u64) -> bool {
+        let Some(view) = self.views.get_mut(id).filter(|view| eligible(view)) else {
+            return false;
+        };
+        Self::activate(
+            view,
+            activity,
+            &mut self.latest_activation,
+            &mut self.generation,
+        )
+    }
+
+    pub(crate) fn activate_client(
+        &mut self,
+        client: &Arc<crate::registry::sessions::ClientLease>,
+        activity: u64,
+    ) -> bool {
+        let Some(view) = self
+            .views
+            .values_mut()
+            .filter(|view| {
+                eligible(view)
+                    && view
+                        .client
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, client))
+            })
+            .max_by_key(|view| view.activity)
+        else {
+            return false;
+        };
+        Self::activate(
+            view,
+            activity,
+            &mut self.latest_activation,
+            &mut self.generation,
+        )
+    }
+
+    fn activate(
+        view: &mut ViewRecord,
+        activity: u64,
+        latest: &mut u64,
+        generation: &mut u64,
+    ) -> bool {
+        if activity <= *latest {
+            return false;
+        }
+        let changed = view.activity == 0 || view.activity != *latest;
+        view.activity = activity;
+        *latest = activity;
+        *generation += u64::from(changed);
+        changed
+    }
+
     pub(crate) fn resize_without_activity(&mut self, id: &str, size: Size) -> Result<()> {
         valid_size(size)?;
         let view = self
@@ -171,7 +250,7 @@ impl Authority {
         }
         self.views
             .values()
-            .filter(|v| eligible(v))
+            .filter(|v| eligible(v) && v.activity != 0)
             .max_by_key(|v| v.activity)
             .map(|v| (v.id.as_str(), v.spec.size))
     }
@@ -225,7 +304,7 @@ impl Authority {
     pub fn clipboard_owner(&self) -> Option<String> {
         self.views
             .values()
-            .filter(|v| eligible(v) && v.spec.clipboard)
+            .filter(|v| eligible(v) && v.spec.clipboard && v.activity != 0)
             .max_by_key(|v| v.activity)
             .map(|v| v.id.clone())
     }
@@ -282,14 +361,32 @@ mod tests {
         let second = a.attach(spec(40)).unwrap();
         assert_eq!(a.owner().unwrap().0, second);
         a.pin(&first, Some(spec(90).size)).unwrap();
-        a.update(&second, spec(50)).unwrap();
+        a.update(&second, spec(50), Some(next_activity())).unwrap();
         assert_eq!(a.owner().unwrap().1.cols, 90);
         a.detach(&first).unwrap();
         assert_eq!(a.owner().unwrap().0, second);
         let mut hidden = spec(20);
         hidden.visible = false;
-        a.update(&second, hidden).unwrap();
+        a.update(&second, hidden, None).unwrap();
         assert!(a.owner().is_none());
+    }
+
+    #[test]
+    fn late_geometry_and_old_activation_cannot_displace_a_new_owner() {
+        let mut authority = Authority::default();
+        let admitted_earlier = next_activity();
+        let owner = authority.attach(spec(92)).unwrap();
+        let delayed = authority
+            .attach_at(spec(61), None, admitted_earlier)
+            .unwrap();
+        authority.update(&delayed, spec(62), None).unwrap();
+        authority
+            .resize_without_activity(&delayed, spec(63).size)
+            .unwrap();
+        assert_eq!(authority.owner(), Some((owner.as_str(), spec(92).size)));
+        assert!(!authority.activate_view(&delayed, admitted_earlier));
+        assert!(authority.activate_view(&delayed, next_activity()));
+        assert_eq!(authority.owner(), Some((delayed.as_str(), spec(63).size)));
     }
 
     #[test]
@@ -324,7 +421,7 @@ mod tests {
         assert_eq!(a.owner().unwrap().0, reader);
         a.detach(&writer).unwrap();
         assert!(a.input(&writer).is_err());
-        assert!(a.update(&writer, spec(90)).is_err());
+        assert!(a.update(&writer, spec(90), None).is_err());
     }
     #[test]
     fn expired_pinned_owner_releases_to_live_view_without_input_grant() {

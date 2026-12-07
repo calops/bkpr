@@ -633,10 +633,16 @@ struct App {
     fancy_chrome_available: bool,
     pane_padding: u16,
     notified_focus: Option<(String, String)>,
+    focus_intent: Option<FocusIntent>,
     focus_out_pending: HashSet<(String, String)>,
     lease_pending: HashSet<String>,
-    layout_activation_pending: bool,
+    layout_activation_pending: Option<u64>,
     host_focused: bool,
+}
+
+struct FocusIntent {
+    pane: String,
+    pending: bool,
 }
 
 struct GraphicalView {
@@ -1858,6 +1864,11 @@ impl App {
         Ok(())
     }
     fn focus(&mut self, pane: String) {
+        self.select_pane(pane);
+        self.select_current_lease();
+    }
+
+    fn select_pane(&mut self, pane: String) {
         self.chat.close();
         if self.state.focused.as_ref() != Some(&pane) {
             self.retire_resize();
@@ -1865,7 +1876,6 @@ impl App {
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.state.focus(pane);
-        self.select_current_lease();
     }
     fn switch(&mut self, workspace: String) {
         self.chat.close();
@@ -1951,7 +1961,10 @@ impl App {
     fn chat_effect(&mut self, effect: chat::Effect) {
         match effect {
             chat::Effect::None => {}
-            chat::Effect::Native => self.chat.close(),
+            chat::Effect::Native => {
+                self.chat.close();
+                self.activate_layout();
+            }
             chat::Effect::Notify(message) => self.notify(message.into()),
             chat::Effect::Submit(kind, job) => self.submit_chat(kind, job),
         }
@@ -1962,10 +1975,26 @@ impl App {
         {
             self.lease_pending.insert(pane.clone());
         }
+        self.request_pane_focus();
+    }
+
+    fn request_pane_focus(&mut self) {
+        if self.options.read_only {
+            return;
+        }
+        match (&mut self.focus_intent, &self.state.focused) {
+            (Some(current), Some(pane)) if current.pane == *pane => {}
+            (_, pane) => {
+                self.focus_intent = pane.clone().map(|pane| FocusIntent {
+                    pane,
+                    pending: false,
+                });
+            }
+        }
     }
 
     fn activate_layout(&mut self) {
-        self.layout_activation_pending = true;
+        self.layout_activation_pending = Some(self.selection_epoch);
     }
     fn manage(
         &mut self,
@@ -2655,6 +2684,7 @@ impl App {
         }
         if focused {
             self.activate_layout();
+            self.request_pane_focus();
         }
         self.notify_focus()
     }
@@ -3246,14 +3276,40 @@ impl App {
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
         self.lease_pending.retain(|pane| visible.contains(pane));
-        if self.backgrounded {
-            self.layout_activation_pending = false;
-        }
-        if foreground && !visible.is_empty() && std::mem::take(&mut self.layout_activation_pending)
+        if self
+            .focus_intent
+            .as_ref()
+            .is_some_and(|intent| !visible.contains(&intent.pane))
         {
-            self.lease_pending.extend(visible.iter().cloned());
+            self.focus_intent = None;
         }
+        if self.backgrounded || self.layout_activation_pending != Some(self.selection_epoch) {
+            self.layout_activation_pending = None;
+        }
+        if foreground && !visible.is_empty() && self.layout_activation_pending.take().is_some() {
+            self.lease_pending.extend(visible.iter().cloned());
+            self.request_pane_focus();
+        }
+        let activate_display = self.state.focused.as_ref().is_some_and(|id| {
+            self.lease_pending.contains(id)
+                && self
+                    .registry
+                    .graphical_panes
+                    .iter()
+                    .any(|pane| pane.id == *id && pane.managed)
+        });
         self.sync_graphical_views(size, rects, &visible, foreground);
+        if activate_display
+            && self.state.focused.as_ref().is_some_and(|id| {
+                !self.lease_pending.contains(id)
+                    && self
+                        .graphical_views
+                        .get(id)
+                        .is_some_and(|view| view.view.is_some())
+            })
+        {
+            self.claim_display_focus();
+        }
         self.pane_feedback.retain(|pane, _| visible.contains(pane));
         let removed = self
             .views
@@ -3363,15 +3419,29 @@ impl App {
                     || self.lease_pending.contains(id)
                 {
                     let view = attached.view.clone();
-                    if self.queue_control(
-                        id,
+                    let activate = self.lease_pending.contains(id) && spec.interactive;
+                    let request = if activate {
+                        PaneRequest::Activate {
+                            view_id: view,
+                            spec: spec.clone(),
+                        }
+                    } else {
                         PaneRequest::Update {
                             view_id: view,
                             spec: spec.clone(),
-                        },
-                    )? {
+                        }
+                    };
+                    let reassert_focus =
+                        activate && spec.input && self.state.focused.as_ref() == Some(id);
+                    if self.queue_control(id, request)? {
                         self.views.get_mut(id).unwrap().spec = spec;
                         self.lease_pending.remove(id);
+                        if reassert_focus
+                            && let Some(intent) = &mut self.focus_intent
+                            && intent.pane == *id
+                        {
+                            intent.pending = true;
+                        }
                     }
                 }
             } else if !self.view_failures.contains_key(id)
@@ -3393,7 +3463,6 @@ impl App {
                     }) {
                         self.fail_view(id.clone(), "Couldn't start loading this pane.", &error);
                     } else {
-                        self.lease_pending.remove(id);
                         self.begin_pane_attach(id, local);
                     }
                 }
@@ -3414,6 +3483,21 @@ impl App {
     }
 
     fn focused_application(&self) -> Option<(String, String)> {
+        let selected = self.state.focused.as_ref()?;
+        let intended = self
+            .focus_intent
+            .as_ref()
+            .is_some_and(|intent| &intent.pane == selected);
+        let incumbent = self.notified_focus.as_ref().is_some_and(|(pane, view)| {
+            pane == selected
+                && self
+                    .views
+                    .get(pane)
+                    .is_some_and(|attached| attached.view == *view)
+        });
+        if !intended && !incumbent {
+            return None;
+        }
         self.application_has_focus()
             .then(|| self.active())
             .flatten()
@@ -3447,7 +3531,11 @@ impl App {
                 self.focus_out_pending.remove(&(pane, view));
             }
         }
-        if focused != self.notified_focus
+        if (focused != self.notified_focus
+            || self
+                .focus_intent
+                .as_ref()
+                .is_some_and(|intent| intent.pending))
             && let Some((pane, view)) = &focused
             && (self.options.read_only
                 || self.queue_control(
@@ -3459,6 +3547,9 @@ impl App {
                 )?)
         {
             self.notified_focus = focused;
+            if let Some(intent) = &mut self.focus_intent {
+                intent.pending = false;
+            }
         }
         Ok(())
     }
@@ -4670,7 +4761,7 @@ impl App {
                         1
                     },
                 );
-                self.select_current_lease();
+                self.activate_layout();
             }
             Action::NextPane => {
                 self.chat.close();
@@ -4682,16 +4773,6 @@ impl App {
             Action::StartResize => self.begin_keyboard_resize(size)?,
             Action::OpenFinder => self.begin_finder(),
             _ => bail!("action is not available for a native tree target"),
-        }
-        if matches!(
-            action,
-            Action::ActivateSelected
-                | Action::FocusPane(_)
-                | Action::PreviousWorkspace
-                | Action::NextWorkspace
-                | Action::NextPane
-        ) {
-            self.claim_display_focus();
         }
         Ok(())
     }
@@ -5282,14 +5363,14 @@ impl App {
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, -1);
-                    self.select_current_lease();
+                    self.activate_layout();
                 }
                 Some(Action::NextWorkspace) => {
                     self.chat.close();
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, 1);
-                    self.select_current_lease();
+                    self.activate_layout();
                 }
                 Some(Action::NextPane) => {
                     self.chat.close();
@@ -5305,17 +5386,6 @@ impl App {
                 Some(Action::Cancel) => {}
                 _ => self.notify("Unknown Ctrl-b command; press Ctrl-b for bindings".into()),
             };
-            if matches!(
-                action,
-                Some(
-                    Action::FocusPane(_)
-                        | Action::PreviousWorkspace
-                        | Action::NextWorkspace
-                        | Action::NextPane
-                )
-            ) {
-                self.claim_display_focus();
-            }
             if self.state.form.is_some() {
                 self.retire_resize();
                 self.selection_focus_lost();
@@ -5351,6 +5421,9 @@ impl App {
             .as_ref()
             .is_some_and(|id| self.graphical_views.contains_key(id))
         {
+            if self.options.read_only && event.action == KeyAction::Press {
+                self.select_current_lease();
+            }
             self.display_key(&event);
             return Ok(false);
         }
@@ -5380,6 +5453,14 @@ impl App {
                             },
                         )
                     });
+                let focus_view = (event.action == KeyAction::Press
+                    && self.application_has_focus()
+                    && !self.backgrounded
+                    && self
+                        .focus_intent
+                        .as_ref()
+                        .is_none_or(|intent| intent.pane != pane))
+                .then(|| view.clone());
                 self.enqueue(
                     &pane,
                     PaneRequest::Key {
@@ -5390,7 +5471,16 @@ impl App {
                 if let Some((key, target)) = held {
                     self.held.insert(key, target);
                 }
+                if let Some(view) = focus_view {
+                    self.focus_intent = Some(FocusIntent {
+                        pane: pane.clone(),
+                        pending: false,
+                    });
+                    self.notified_focus = Some((pane, view));
+                }
             }
+        } else if event.action == KeyAction::Press {
+            self.select_current_lease();
         }
         Ok(false)
     }
@@ -6213,7 +6303,10 @@ impl App {
         if origin.is_none() && self.graphical_views.contains_key(pane) {
             if action == MouseAction::Press {
                 self.leave_sidebar();
-                self.focus(pane.clone());
+                self.select_pane(pane.clone());
+                if self.options.read_only {
+                    self.select_current_lease();
+                }
             }
             self.display_pointer(hits, pane, point, event_button, action, mouse.modifiers);
             if self
@@ -6248,6 +6341,16 @@ impl App {
         if origin.is_none() && button == MouseButton::Left && action == MouseAction::Press {
             self.leave_sidebar();
             self.focus(pane.clone());
+        } else if origin.is_none()
+            && action == MouseAction::Press
+            && button != MouseButton::None
+            && self.pane_content(*rect).contains(mouse.x, mouse.y)
+        {
+            if self.state.focused.as_ref() == Some(pane) {
+                self.select_current_lease();
+            } else {
+                self.lease_pending.insert(pane.clone());
+            }
         }
         self.notify_focus()?;
         if !(self.input_enabled(pane) || origin.is_some() && action == MouseAction::Release) {
@@ -6636,7 +6739,8 @@ impl App {
             notified_focus: None,
             focus_out_pending: HashSet::new(),
             lease_pending: HashSet::new(),
-            layout_activation_pending: false,
+            layout_activation_pending: None,
+            focus_intent: None,
             host_focused: true,
         }
     }
@@ -8903,6 +9007,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 if size != input_size {
                     app.external_warning_presented = false;
                     app.invalidate_display_submission();
+                    if terminal.observed_focus() != Some(false) {
+                        app.activate_layout();
+                    }
                 }
                 composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
@@ -9639,7 +9746,8 @@ pub(super) mod tests {
                 notified_focus: None,
                 focus_out_pending: HashSet::new(),
                 lease_pending: HashSet::new(),
-                layout_activation_pending: false,
+                layout_activation_pending: None,
+                focus_intent: None,
                 host_focused: true,
             },
             received,
@@ -11037,6 +11145,10 @@ pub(super) mod tests {
         );
         app.state.focused = Some(pane.into());
         app.notified_focus = Some((pane.into(), view.into()));
+        app.focus_intent = Some(FocusIntent {
+            pane: pane.into(),
+            pending: false,
+        });
     }
     #[test]
     fn rejected_scene_keeps_metadata_frame_resources_and_clipboard_unchanged() {
@@ -12110,9 +12222,6 @@ pub(super) mod tests {
             assert!(!app.held.contains_key("KeyD"));
             assert!(app.input_failures.is_empty());
             app.key(key("KeyA"), &mut Vec::new(), size(), &[]).unwrap();
-            assert!(matches!(capture.try_recv().unwrap(), Operation::Pane {
-                pane_id, request: PaneRequest::Focus { focused: true, .. },
-            } if pane_id == "beta"));
             assert!(matches!(capture.try_recv().unwrap(), Operation::Pane {
                 pane_id, request: PaneRequest::Key { event, .. },
             } if pane_id == "beta" && event.action == KeyAction::Press));

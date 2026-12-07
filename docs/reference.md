@@ -1946,7 +1946,7 @@ the current workspace and window IDs, window revision and split target.
 
 ```json
 {
-  "version": 11,
+  "version": 12,
   "op": "graphical_attach",
   "spec": {
     "placement": {
@@ -2016,7 +2016,7 @@ as for `graphical_attach`:
 
 ```json
 {
-  "version": 11,
+  "version": 12,
   "op": "graphical_launch",
   "spec": {
     "placement": {
@@ -2041,13 +2041,20 @@ not the host desktop or its session bus. This is not an OS sandbox. Xvnc offers
 only an authenticated private Unix RFB socket; clipboard and viewer-driven
 desktop resize are disabled.
 
-The last eligible foreground Kitty view sets the managed display to its content
-rectangle in physical pixels, excluding Bkpr chrome. This is independent of
-keyboard and pointer control: a read-only Kitty view can own sizing. Other
-views fit the existing source locally, as do views outside the supported
-viewport limits (32–4096 pixels per axis and the normal pane grid limits).
-If no eligible view remains, the display keeps its last size. External RFB
-sources are never resized.
+An interactive attach or deliberate show claims sizing for the eligible panes
+it displays and application focus for the selected writable pane. This does
+not require an initial terminal focus report. Input into a pane can reclaim it
+from another client. Resizing the focused terminal or hiding and showing a pane
+again also reclaims it. Repainting, layout updates from another client, and
+headless observation do not claim ownership.
+
+PTY panes use their content grid. Managed graphical panes use the content
+rectangle in physical pixels, excluding Bkpr chrome. Input and sizing remain
+independent: a read-only view can size but cannot send input, and a PTY size pin
+still overrides activity. Other graphical viewers fit the existing source
+locally, as do views outside the supported viewport limits (32–4096 pixels per
+axis and the normal pane grid limits). If no eligible view remains, the display
+keeps its last size. External RFB sources are never resized.
 
 Bkpr applies the new size through the private X11 server and fits its primary
 window within the app's size hints. Fixed windows and dialogs stay unchanged.
@@ -2179,7 +2186,7 @@ permission approval.
 
 ### Requests and explicit shutdown
 
-Native client/server connections use binary Planus wire family 11. Host control
+Native client/server connections use binary Planus wire family 12. Host control
 opens named sessions and handles explicit whole-host shutdown; independent session
 endpoints serve registry, pane and attachment operations. Registration pins persistent
 session ID, host daemon incarnation and fresh session instance. Active-window selection
@@ -2193,6 +2200,9 @@ types, and permanently retire removed slots. Older daemons ignore additional
 table fields. New operations may be unsupported; mandatory semantics need an
 explicit required capability, not silent field omission. Ordinary attachment
 still rejects a different native family without replacing or restarting its owner.
+Family 12 separates geometry-only updates from pane activation. Upgrade the
+client and daemon together on each host. To replace a running family-11 daemon,
+stop it explicitly with `bkpr daemon stop` before starting the matching pair.
 
 `bkpr stop` does not require data-plane compatibility. Frozen `BKPA` administration
 version 1 shares the private Unix endpoint and existing bounded admission/drain,
@@ -2218,7 +2228,7 @@ Source paths are ephemeral, redacted from request debug output and never session
   --socket "$BKPR_RUN/control.sock" --state-root "$BKPR_RUN/state"
 "$CARGO_TARGET_DIR/debug/bkpr" request \
   --socket "$BKPR_RUN/control.sock" --state-root "$BKPR_RUN/state" \
-  '{"version":11,"op":"inspect"}'
+  '{"version":12,"op":"inspect"}'
 "$CARGO_TARGET_DIR/debug/bkpr" stop \
   --socket "$BKPR_RUN/control.sock" --state-root "$BKPR_RUN/state"
 "$CARGO_TARGET_DIR/debug/bkpr" daemon stop --socket "$BKPR_RUN/control.sock"
@@ -2251,7 +2261,7 @@ stopped. Older metadata upgrades without inventing active native bindings;
 ambiguous foreign-workspace ownership is rejected without replacing the record.
 
 Retired metadata can be explicitly forgotten with
-`{"version":11,"op":"pane_forget","pane_id":"RETURNED_PANE_ID"}` after the process
+`{"version":12,"op":"pane_forget","pane_id":"RETURNED_PANE_ID"}` after the process
 has stopped, every layout reference has been removed and all its views detached.
 This removes its retained metadata and stored bytes; it is not termination or automatic history pruning.
 
@@ -2712,7 +2722,7 @@ session:
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
-  '{"version":11,"op":"notifications","request":{"method":"health"}}'
+  '{"version":12,"op":"notifications","request":{"method":"health"}}'
 ```
 
 The request methods are `health`, `inspect`, `subscribe`, `policy_get` and
@@ -2727,7 +2737,7 @@ disables that exact scope.
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
-  '{"version":11,"op":"notifications","request":{"method":"inspect","query":{"scope":{},"kinds":[],"limit":16},"after":null}}'
+  '{"version":12,"op":"notifications","request":{"method":"inspect","query":{"scope":{},"kinds":[],"limit":16},"after":null}}'
 ```
 
 `inspect` without `after` returns the newest matching retained page, ordered by
@@ -2761,7 +2771,7 @@ failure semantics, desktop presentation and the selected UnifiedPush publisher.
 
 Push management requires the host control socket, never a session socket. It
 does not open an HTTP enrollment listener. Requests use the nested shape
-`{"version":11,"op":"notifications","request":{"method":"push","request":{...}}}`.
+`{"version":12,"op":"notifications","request":{"method":"push","request":{...}}}`.
 
 | Inner method | Contract |
 | --- | --- |
@@ -2778,7 +2788,7 @@ Read the public key:
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
-  '{"version":11,"op":"notifications","request":{"method":"push","request":{"method":"public_key"}}}'
+  '{"version":12,"op":"notifications","request":{"method":"push","request":{"method":"public_key"}}}'
 ```
 
 Subscription endpoints/authentication and confirmation nonces are secrets. Send

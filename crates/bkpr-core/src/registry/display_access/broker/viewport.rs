@@ -2,7 +2,10 @@ use super::{
     ADMISSION, Access, Admission, Connection, ConnectionIo, FENCE_BEFORE, FENCE_REQUEST,
     GraphicalSource, Input, LIVENESS, State, send_fence,
 };
-use crate::{authority::Authority, registry::sessions::ClientLease};
+use crate::{
+    authority::{Authority, next_activity},
+    registry::sessions::ClientLease,
+};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     Size, ViewSpec,
@@ -36,6 +39,7 @@ pub(crate) struct Viewport {
     source: Arc<GraphicalSource>,
     client: Arc<ClientLease>,
     id: Option<String>,
+    activity: u64,
 }
 
 impl Viewport {
@@ -44,6 +48,7 @@ impl Viewport {
             source,
             client,
             id: None,
+            activity: next_activity(),
         }
     }
 
@@ -74,21 +79,25 @@ impl Viewport {
                         return Ok(());
                     }
                     stream.read_exact(&mut packet[count..]).await?;
-                    self.update(decode_viewport(packet)?)?;
+                    let (size, activate) = decode_viewport(packet)?;
+                    self.update(size, activate)?;
                 }
             } => result,
         }
     }
 
-    fn update(&mut self, size: Size) -> Result<()> {
+    fn update(&mut self, size: Size, activate: bool) -> Result<()> {
         ensure!(self.client.role_connected(), "display attachment ended");
         let sizing = &self.source.access.sizing;
         {
             let mut authority = sizing.authority.lock().unwrap();
             if let Some(id) = &self.id {
                 authority.resize_without_activity(id, size)?;
+                if activate {
+                    authority.activate_view(id, next_activity());
+                }
             } else {
-                self.id = Some(authority.attach_owned(
+                self.id = Some(authority.attach_at(
                     ViewSpec {
                         size,
                         visible: true,
@@ -97,6 +106,11 @@ impl Viewport {
                         clipboard: false,
                     },
                     Some(self.client.clone()),
+                    if activate {
+                        next_activity()
+                    } else {
+                        self.activity
+                    },
                 )?);
             }
         }
@@ -132,6 +146,17 @@ impl Drop for Viewport {
 }
 
 impl Sizing {
+    pub(super) fn activate(&self, client: &Arc<ClientLease>, activity: u64) {
+        if self
+            .authority
+            .lock()
+            .unwrap()
+            .activate_client(client, activity)
+        {
+            self.changed.notify_one();
+        }
+    }
+
     async fn run(&self, source: &GraphicalSource) -> Result<()> {
         let access = &source.access;
         let mut host = source.open_viewport_host()?;
