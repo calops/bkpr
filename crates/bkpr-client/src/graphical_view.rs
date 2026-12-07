@@ -111,19 +111,14 @@ impl View {
         })
     }
 
-    pub(crate) fn resize(&mut self, size: Size, foreground: bool) {
+    pub(crate) fn resize(&mut self, size: Size, foreground: bool, activate: bool) {
         if let Some(sizing) = &self.sizing {
             sizing.send_if_modified(|current| {
-                if current.is_some_and(|previous| foreground && previous.size == size) {
-                    return false;
-                }
-                let mut next = desired_size(size, foreground, self.activation);
-                if let Some(next) = &mut next
-                    && current.is_none()
-                {
+                let active = foreground && (activate || current.is_some());
+                if activate {
                     self.activation += 1;
-                    next.activation = self.activation;
                 }
+                let next = desired_size(size, active, self.activation);
                 if next == *current {
                     return false;
                 }

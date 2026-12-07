@@ -1336,6 +1336,7 @@ impl Coordinator {
         if let Some(app) = self.sessions[index].app.as_mut() {
             transfer_terminal(&mut self.offline, app);
             app.backgrounded = false;
+            app.activate_layout();
         }
         Ok(())
     }
@@ -1493,6 +1494,9 @@ impl Coordinator {
                     app.notification_source = Some(self.sessions[index].target.label());
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);
+                        if !self.sessions[index].ever_active {
+                            app.activate_layout();
+                        }
                     } else {
                         app.host_focused = false;
                         app.role_activity(Some(false), false);

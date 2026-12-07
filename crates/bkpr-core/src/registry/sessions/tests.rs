@@ -1454,7 +1454,9 @@ fn expiry_driven_resize_cannot_outlive_its_managed_client_or_view() {
                     &client,
                     Operation::Pane {
                         pane_id: pane_id.clone(),
-                        request: PaneRequest::Detach { view_id: view_id.clone() },
+                        request: PaneRequest::Detach {
+                            view_id: view_id.clone()
+                        },
                     }
                 )["ok"],
                 true

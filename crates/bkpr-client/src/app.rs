@@ -635,6 +635,7 @@ struct App {
     notified_focus: Option<(String, String)>,
     focus_out_pending: HashSet<(String, String)>,
     lease_pending: HashSet<String>,
+    layout_activation_pending: bool,
     host_focused: bool,
 }
 
@@ -1874,7 +1875,7 @@ impl App {
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.state.switch(workspace, &self.registry);
-        self.select_current_lease();
+        self.activate_layout();
     }
     fn switch_window(&mut self, window: String) {
         self.chat.close();
@@ -1884,7 +1885,7 @@ impl App {
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.state.switch_window(window, &self.registry);
-        self.select_current_lease();
+        self.activate_layout();
     }
     fn open_chat(&mut self, workspace: String) {
         if self.chat.workspace() != Some(workspace.as_str()) {
@@ -1961,6 +1962,10 @@ impl App {
         {
             self.lease_pending.insert(pane.clone());
         }
+    }
+
+    fn activate_layout(&mut self) {
+        self.layout_activation_pending = true;
     }
     fn manage(
         &mut self,
@@ -2648,8 +2653,8 @@ impl App {
             self.selection_focus_lost();
             self.close_search();
         }
-        if focused && let Some((pane, _)) = self.active() {
-            self.lease_pending.insert(pane);
+        if focused {
+            self.activate_layout();
         }
         self.notify_focus()
     }
@@ -3177,9 +3182,13 @@ impl App {
                 continue;
             }
             let viewport = self.pane_content(*outer).size(size);
+            let activate = foreground && self.lease_pending.contains(pane);
             if let Some(graphical) = self.graphical_views.get_mut(pane) {
                 if let Some(view) = graphical.view.as_mut() {
-                    view.resize(viewport, foreground);
+                    view.resize(viewport, foreground, activate);
+                    if activate {
+                        self.lease_pending.remove(pane);
+                    }
                 }
                 continue;
             }
@@ -3202,7 +3211,7 @@ impl App {
                 target,
                 viewport,
                 info.managed,
-                foreground,
+                activate,
             ) {
                 Ok(view) => Some(view),
                 Err(error) => {
@@ -3210,6 +3219,9 @@ impl App {
                     None
                 }
             };
+            if activate {
+                self.lease_pending.remove(pane);
+            }
             self.graphical_views.insert(
                 pane.clone(),
                 GraphicalView {
@@ -3233,6 +3245,14 @@ impl App {
             })
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
+        self.lease_pending.retain(|pane| visible.contains(pane));
+        if self.backgrounded {
+            self.layout_activation_pending = false;
+        }
+        if foreground && !visible.is_empty() && std::mem::take(&mut self.layout_activation_pending)
+        {
+            self.lease_pending.extend(visible.iter().cloned());
+        }
         self.sync_graphical_views(size, rects, &visible, foreground);
         self.pane_feedback.retain(|pane, _| visible.contains(pane));
         let removed = self
@@ -3373,6 +3393,7 @@ impl App {
                     }) {
                         self.fail_view(id.clone(), "Couldn't start loading this pane.", &error);
                     } else {
+                        self.lease_pending.remove(id);
                         self.begin_pane_attach(id, local);
                     }
                 }
@@ -6615,6 +6636,7 @@ impl App {
             notified_focus: None,
             focus_out_pending: HashSet::new(),
             lease_pending: HashSet::new(),
+            layout_activation_pending: false,
             host_focused: true,
         }
     }
@@ -6920,7 +6942,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
             app.poll_graphical_views(&mut graphical_transports);
-            app.sync_views(size, &rects, terminal.observed_focus() == Some(true))?;
+            app.sync_views(size, &rects, terminal.observed_focus() != Some(false))?;
             app.poll_views();
             app.sync_pane_feedback(size, &rects);
             let search = app.flush_search();
@@ -9617,6 +9639,7 @@ pub(super) mod tests {
                 notified_focus: None,
                 focus_out_pending: HashSet::new(),
                 lease_pending: HashSet::new(),
+                layout_activation_pending: false,
                 host_focused: true,
             },
             received,
