@@ -52,6 +52,13 @@ enum Input {
     Uncertain,
 }
 
+#[derive(Clone, Copy)]
+enum Admission {
+    Passive,
+    Focus,
+    AtRevision(u64),
+}
+
 struct Connection {
     io: Arc<ConnectionIo>,
     generation: u64,
@@ -248,10 +255,11 @@ impl Resolved {
 
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
-        if matches!(&self.caller, Caller::Agent { .. }) && self.source.supports_control() {
-            // Cold capture can obtain geometry without activating or repairing input.
+        if self.source.supports_control() {
+            // Observation needs a geometry fence before its baseline, not a lease.
+            // A broken managed input channel must not prevent read-only viewing.
             let _ = access
-                .ensure_input(None, self.source.connect_display())
+                .ensure_input(Admission::Passive, self.source.connect_display())
                 .await;
         }
         // Take this fence before connecting the observer. Sampling it after
@@ -308,16 +316,22 @@ impl Resolved {
             }
             return Ok(DisplayResponse::Control { control });
         }
-        let activate = match &self.action {
+        let admission = match &self.action {
+            DisplayAction::Inspect {} => Some(Admission::Passive),
             DisplayAction::Grant {
                 expected_revision, ..
             }
-            | DisplayAction::Takeover { expected_revision } => Some(*expected_revision),
+            | DisplayAction::Takeover { expected_revision } => {
+                Some(Admission::AtRevision(*expected_revision))
+            }
+            DisplayAction::Focus { .. } if matches!(&self.caller, Caller::Attachment(_)) => {
+                Some(Admission::Focus)
+            }
             _ => None,
         };
-        if inspect || activate.is_some() {
+        if let Some(admission) = admission {
             access
-                .ensure_input(activate, self.source.connect_display())
+                .ensure_input(admission, self.source.connect_display())
                 .await?;
         }
         if let DisplayAction::Release { control_revision } = self.action {
@@ -385,6 +399,15 @@ impl Resolved {
                         geometry,
                         &mut send,
                     )?
+                }
+                DisplayAction::Focus {
+                    geometry: observed,
+                    input,
+                } => {
+                    let Caller::Attachment(client) = &self.caller else {
+                        bail!("display focus requires a user attachment")
+                    };
+                    control.focus(client, observed, geometry, input, &mut send)?
                 }
                 DisplayAction::Input {
                     control_revision,
@@ -459,7 +482,7 @@ impl Access {
 
     async fn ensure_input(
         self: &Arc<Self>,
-        activation: Option<u64>,
+        activation: Admission,
         connect: impl Future<Output = Result<UnixStream>>,
     ) -> Result<()> {
         if !self.needs_input(activation)? {
@@ -538,23 +561,24 @@ impl Access {
         Ok(())
     }
 
-    fn needs_input(&self, activation: Option<u64>) -> Result<bool> {
+    fn needs_input(&self, activation: Admission) -> Result<bool> {
         ensure!(!self.stopped.is_cancelled(), "display source retired");
         let state = self.state.lock().unwrap();
         match state.input {
             Input::Live(_) => Ok(false),
             Input::Unopened => Ok(true),
             Input::Uncertain => Err(uncertain_previous_input()),
-            Input::Closed => {
-                let Some(expected) = activation else {
-                    return Ok(false);
-                };
-                ensure!(
-                    expected == state.control.snapshot().revision,
-                    "stale display control revision"
-                );
-                Ok(true)
-            }
+            Input::Closed => match activation {
+                Admission::Passive => Ok(false),
+                Admission::Focus => Ok(true),
+                Admission::AtRevision(expected) => {
+                    ensure!(
+                        expected == state.control.revision,
+                        "stale display control revision"
+                    );
+                    Ok(true)
+                }
+            },
         }
     }
 

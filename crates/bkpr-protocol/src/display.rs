@@ -1,6 +1,6 @@
 //! Input and geometry for a Bkpr-owned display access session.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Exact display identity in the owning session runtime.
@@ -127,6 +127,13 @@ pub enum DisplayAction {
         /// Fence observed by the user when making the decision.
         expected_revision: u64,
     },
+    /// Acquires control for the registered writable attachment's deliberate focus.
+    Focus {
+        /// Exact submitted geometry, required when this focus carries an input event.
+        geometry: Option<DisplayGeometry>,
+        /// First event of the new gesture, applied under the acquired lease.
+        input: Option<DisplayInput>,
+    },
     /// Writes one event on the controller's ordered input path.
     Input {
         /// Exact controller revision currently held by the caller.
@@ -149,6 +156,16 @@ impl DisplayRequest {
         self.target.validate()?;
         let revision = match &self.action {
             DisplayAction::Open {} | DisplayAction::Inspect {} => return Ok(()),
+            DisplayAction::Focus { geometry, input } => {
+                if let Some(geometry) = geometry {
+                    geometry.validate()?;
+                }
+                if let Some(input) = input {
+                    input
+                        .validate(geometry.context("focusing input requires display geometry")?)?;
+                }
+                return Ok(());
+            }
             DisplayAction::Grant {
                 expected_revision,
                 agent,

@@ -624,8 +624,10 @@ table DisplaySend {
   input:DisplayInput (required);
 }
 table DisplayRelease { control_revision:ulong; }
+table DisplayFocus { geometry:DisplayGeometry; input:DisplayInput; }
 union DisplayAction {
-  DisplayOpen, DisplayInspect, DisplayGrant, DisplayRevoke, DisplayTakeover, DisplaySend, DisplayRelease
+  DisplayOpen, DisplayInspect, DisplayGrant, DisplayRevoke, DisplayTakeover, DisplaySend, DisplayRelease,
+  DisplayFocus
 }
 table OperationDisplay {
   target:DisplayTarget (required);

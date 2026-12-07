@@ -157,6 +157,29 @@ impl Control {
         self.holder = holder;
         Ok(self.snapshot())
     }
+    pub(super) fn focus(
+        &mut self,
+        client: &Arc<ClientLease>,
+        observed: Option<DisplayGeometry>,
+        current: DisplayGeometry,
+        first: Option<DisplayInput>,
+        mut send: impl FnMut(DisplayInput) -> Result<()>,
+    ) -> Result<DisplayControl> {
+        ensure!(
+            observed.is_none_or(|stamp| stamp == current),
+            "stale display geometry"
+        );
+        let control = self.replace(
+            self.revision,
+            Some(Holder::Attachment(client.clone())),
+            current,
+            &mut send,
+        )?;
+        if let Some(first) = first {
+            self.gesture.write(current, first, send)?;
+        }
+        Ok(control)
+    }
 
     pub(super) fn revoke_retired(
         &mut self,
@@ -322,6 +345,84 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn deliberate_focus_applies_first_press_only_if_the_painted_geometry_is_current() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::open(&root.path().join("state")).unwrap();
+        let (first, _first_socket) = registry.test_role_client();
+        let (second, _second_socket) = registry.test_role_client();
+        let mut control = Control::new(None);
+        let geometry = DisplayGeometry {
+            revision: 3,
+            width: 640,
+            height: 480,
+        };
+        let stale = DisplayGeometry {
+            revision: 1,
+            ..geometry
+        };
+        let old_press = DisplayInput::Pointer {
+            x: 80,
+            y: 60,
+            buttons: 1,
+        };
+        let new_press = DisplayInput::Pointer {
+            x: 30,
+            y: 40,
+            buttons: 1,
+        };
+        let mut writes = Vec::new();
+        let initial = control
+            .focus(&first, Some(geometry), geometry, Some(old_press), |event| {
+                writes.push(event);
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            control
+                .focus(&second, Some(stale), geometry, Some(new_press), |_| {
+                    panic!("stale focus sent input or released the controller")
+                })
+                .is_err()
+        );
+        assert_eq!(control.snapshot(), initial);
+        let newer = control
+            .focus(
+                &second,
+                Some(geometry),
+                geometry,
+                Some(new_press),
+                |event| {
+                    writes.push(event);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            writes,
+            [
+                old_press,
+                DisplayInput::Pointer {
+                    x: 80,
+                    y: 60,
+                    buttons: 0
+                },
+                new_press
+            ]
+        );
+        assert_eq!(newer.revision, initial.revision + 1);
+        assert!(
+            control
+                .release(
+                    Principal::Attachment(&first),
+                    initial.revision,
+                    geometry,
+                    |_| { panic!("displaced gesture wrote a release") }
+                )
+                .is_err()
+        );
     }
 
     #[test]

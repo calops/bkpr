@@ -141,7 +141,8 @@ impl Endpoint {
             DisplayAction::Inspect {}
             | DisplayAction::Grant { .. }
             | DisplayAction::Revoke { .. }
-            | DisplayAction::Takeover { .. } => true,
+            | DisplayAction::Takeover { .. }
+            | DisplayAction::Focus { .. } => true,
             DisplayAction::Input { .. } | DisplayAction::Release { .. } => false,
         };
         let payload = self.checked_payload(Operation::Display { request })?;
