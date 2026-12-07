@@ -17,7 +17,7 @@ async fn start(access: &Arc<Access>, activation: Admission) -> UnixStream {
         .ensure_input(activation, ready(Ok(client)))
         .await
         .unwrap();
-    peer.read_exact(&mut [0; 39]).await.unwrap();
+    peer.read_exact(&mut [0; 43]).await.unwrap();
     peer
 }
 

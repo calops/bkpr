@@ -2430,18 +2430,23 @@ impl App {
 
     fn poll_graphical_views(&mut self, transports: &mut Vec<PreparedTransport>) {
         let mut failed = Vec::new();
-        self.graphical_views.retain(|pane, graphical| {
+        let mut sizing_failed = Vec::new();
+        for (pane, graphical) in &mut self.graphical_views {
             let Some(view) = graphical.view.as_mut() else {
-                return true;
+                continue;
             };
             match view.poll(transports) {
-                Ok(reopen) => !reopen,
-                Err(error) => {
-                    failed.push((pane.clone(), error));
-                    true
-                }
+                Ok(graphical_view::Poll::Updated) => {}
+                Ok(graphical_view::Poll::SizingFailed(error)) => sizing_failed.push(error),
+                Err(error) => failed.push((pane.clone(), error)),
             }
-        });
+        }
+        for error in sizing_failed {
+            self.report_failure(
+                "Native display sizing stopped; fitting the source locally.",
+                &error,
+            );
+        }
         for (pane, error) in failed {
             self.fail_view(pane, "The graphical display connection stopped.", &error);
         }
@@ -3144,6 +3149,7 @@ impl App {
         size: Size,
         rects: &[(String, Rect)],
         visible: &HashSet<String>,
+        foreground: bool,
     ) {
         if self.graphical_views.is_empty() && self.registry.graphical_panes.is_empty() {
             return;
@@ -3173,7 +3179,7 @@ impl App {
             let viewport = self.pane_content(*outer).size(size);
             if let Some(graphical) = self.graphical_views.get_mut(pane) {
                 if let Some(view) = graphical.view.as_mut() {
-                    view.resize(viewport);
+                    view.resize(viewport, foreground);
                 }
                 continue;
             }
@@ -3191,7 +3197,13 @@ impl App {
                 source_id: info.source.id.clone(),
                 source_generation: info.source.generation,
             };
-            let view = match graphical_view::View::open(&self.socket, target, viewport) {
+            let view = match graphical_view::View::open(
+                &self.socket,
+                target,
+                viewport,
+                info.managed,
+                foreground,
+            ) {
                 Ok(view) => Some(view),
                 Err(error) => {
                     failed.push((pane.clone(), error));
@@ -3212,7 +3224,7 @@ impl App {
         }
     }
 
-    fn sync_views(&mut self, size: Size, rects: &[(String, Rect)]) -> Result<()> {
+    fn sync_views(&mut self, size: Size, rects: &[(String, Rect)], foreground: bool) -> Result<()> {
         let visible = rects
             .iter()
             .filter(|(_, outer)| {
@@ -3221,7 +3233,7 @@ impl App {
             })
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
-        self.sync_graphical_views(size, rects, &visible);
+        self.sync_graphical_views(size, rects, &visible, foreground);
         self.pane_feedback.retain(|pane, _| visible.contains(pane));
         let removed = self
             .views
@@ -6908,7 +6920,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
             app.poll_graphical_views(&mut graphical_transports);
-            app.sync_views(size, &rects)?;
+            app.sync_views(size, &rects, terminal.observed_focus() == Some(true))?;
             app.poll_views();
             app.sync_pane_feedback(size, &rects);
             let search = app.flush_search();
@@ -10617,7 +10629,7 @@ pub(super) mod tests {
         let (mut app, received) = fixture();
         unavailable_fixture(&mut app);
         let before = serde_json::to_value(&app.registry).unwrap();
-        app.sync_views(size(), &app.rects(size())).unwrap();
+        app.sync_views(size(), &app.rects(size()), true).unwrap();
         assert!(!app.jobs.contains("attach:focused-pane"));
         assert!(app.active().is_none());
         reopen_key(&mut app).unwrap();
@@ -12142,7 +12154,7 @@ pub(super) mod tests {
                 height: size().rows,
             };
             let rects = vec![("focused-pane".into(), rect), ("beta".into(), rect)];
-            app.sync_views(size(), &rects).unwrap();
+            app.sync_views(size(), &rects, true).unwrap();
             assert!(!app.jobs.contains("attach:focused-pane"));
             while let Ok(operation) = capture.try_recv() {
                 assert!(matches!(operation, Operation::Pane { pane_id, .. } if pane_id == "beta"));
@@ -12155,7 +12167,7 @@ pub(super) mod tests {
                 _ => drop(done),
             }
             app.reap_retiring().unwrap();
-            app.sync_views(size(), &rects).unwrap();
+            app.sync_views(size(), &rects, true).unwrap();
             if completion == 0 {
                 assert!(app.jobs.contains("attach:focused-pane"));
                 assert!(!app.view_failures.contains_key("focused-pane"));

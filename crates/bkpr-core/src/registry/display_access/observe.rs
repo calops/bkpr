@@ -55,7 +55,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Observation<S> {
         };
         tokio::select! {
             result = requests => result,
-            result = observe_source::serve(&mut source_read, &mut viewer_write, |_| Ok(())) => result,
+            result = observe_source::serve(&mut source_read, &mut viewer_write, false, |_| Ok(())) => result,
         }
     }
 }
@@ -294,7 +294,7 @@ async fn server_clipboard_is_suppressed_without_dropping_following_pixels() {
             let greeting = observe_source::Greeting::read(&mut upstream).await?;
             let mut relay = relay;
             greeting.write(&mut relay).await?;
-            observe_source::serve(upstream, relay, |_| Ok(())).await
+            observe_source::serve(upstream, relay, false, |_| Ok(())).await
         });
         let mut init = [0; 24];
         init[1] = 2;

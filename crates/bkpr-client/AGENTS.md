@@ -24,6 +24,7 @@
 - `observation.rs` owns bounded cancellable live subscriptions outside management jobs. `notification_updates.rs` and `catalog_updates.rs` establish fresh baselines per attachment and skip empty-page wakes. Catalog resets drop the projection, not drafts; no subscription error replays work.
 - The TUI advertises graphical layout support on its own registered endpoint clones, including the initial registry read and later waits. `graphical_view.rs` opens read-only observation for the selected layout and exact runtime/source. It drains completed RFB updates in order while bounding publication to one slot; viewport revisions discard work from a superseded fit. Hidden, replaced and detached views drop the observer and must reopen from a baseline. No graphical view acquires a terminal lease.
 - The graphical viewer asks the server to paint the pointer into its framebuffer; it doesn't consume RFB shape metadata. Pixel interaction may only use a view admitted in the submitted scene, never the graphics-budget notice.
+- Sizing leases follow the actual physical terminal focus report and the same content rectangle used for image fit. Read-only input does not affect sizing. Retire on focus loss or hidden/replaced views; keep the sizing stream across the managed observation's DesktopSize rebaseline. A local fit or a sizing receipt is not a new input stamp.
 
 ## Presentation and authority
 

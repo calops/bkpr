@@ -1997,8 +1997,8 @@ doesn't take control. `Ctrl-b C` takes control explicitly; `Ctrl-b A` grants
 it to a selected live agent binding. The next deliberate user focus can
 take it back and releases any controls held by the previous controller. Holding
 a modifier alone does not take control; a modified key or click includes its
-modifiers in the first input. Read-only clients and external sources can only
-observe and aren't offered take-control or grant actions. Input requires a
+modifiers in the first input. Read-only clients and external sources cannot
+send input and aren't offered take-control or grant actions. Input requires a
 submitted Kitty image with current geometry; pointer events use the painted
 cell centers, not the letterbox or overlying controls.
 When that presentation changes, Bkpr stops forwarding input until the new
@@ -2040,6 +2040,19 @@ as for `graphical_attach`:
 not the host desktop or its session bus. This is not an OS sandbox. Xvnc offers
 only an authenticated private Unix RFB socket; clipboard and viewer-driven
 desktop resize are disabled.
+
+The last eligible foreground Kitty view sets the managed display to its content
+rectangle in physical pixels, excluding Bkpr chrome. This is independent of
+keyboard and pointer control: a read-only Kitty view can own sizing. Other
+views fit the existing source locally, as do views outside the supported
+viewport limits (32–4096 pixels per axis and the normal pane grid limits).
+If no eligible view remains, the display keeps its last size. External RFB
+sources are never resized.
+
+Bkpr applies the new size through the private X11 server and fits its primary
+window within the app's size hints. Fixed windows and dialogs stay unchanged.
+Input for a previous source geometry is rejected during the resize and until
+the viewer has submitted an image with a fresh geometry fence.
 
 The display outlives the request process and detached clients. `pane_terminate`
 stops Xvnc, the app and its descendants. Normal app exit retires the pane.

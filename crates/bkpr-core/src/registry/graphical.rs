@@ -76,6 +76,15 @@ impl GraphicalSource {
         Ok(bkpr_rfb::authenticate_stream(socket, password).await?)
     }
 
+    pub(super) fn open_viewport_host(&self) -> Result<tokio::net::UnixStream> {
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = &self.managed {
+            ensure!(!owned.display.exited(), "private Xvnc has already exited");
+            return owned.display.open_viewport_host();
+        }
+        bail!("external display cannot be resized")
+    }
+
     pub(super) fn supports_control(&self) -> bool {
         self.is_managed()
     }

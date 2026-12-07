@@ -100,6 +100,12 @@ impl ManagedX11 {
         (&self.socket, &self.password)
     }
 
+    pub(crate) fn open_viewport_host(&self) -> Result<tokio::net::UnixStream> {
+        let control = self.control.try_clone()?;
+        control.set_nonblocking(true)?;
+        Ok(tokio::net::UnixStream::from_std(control)?)
+    }
+
     pub(crate) fn on_exit(&self, handler: impl FnOnce() + Send + 'static) {
         let mut state = self.completion.state.lock().unwrap();
         if state.status.is_some() {

@@ -23,6 +23,14 @@ pub struct Size {
 }
 
 impl Size {
+    /// Return the physical pixel extent, or `None` if the products overflow.
+    pub fn pixel_extent(self) -> Option<(u32, u32)> {
+        Some((
+            u32::from(self.cols).checked_mul(self.cell_width)?,
+            u32::from(self.rows).checked_mul(self.cell_height)?,
+        ))
+    }
+
     /// Fit a measured terminal to the grid and pixel limits of a single pane.
     pub fn bounded_for_pane(self) -> Self {
         Self {

@@ -10,6 +10,7 @@ use tokio::{
 pub(super) struct Workers {
     runtime: LazyLock<io::Result<Runtime>>,
     observers: Semaphore,
+    viewports: Semaphore,
     controls: Semaphore,
 }
 
@@ -24,6 +25,7 @@ impl Default for Workers {
                     .build()
             }),
             observers: Semaphore::new(16),
+            viewports: Semaphore::new(16),
             controls: Semaphore::new(8),
         }
     }
@@ -65,7 +67,10 @@ pub(super) fn serve(
         _ => bail!("invalid display request"),
     };
     let resolved = registry.resolve_display(caller, request)?;
-    let slots = if resolved.is_open() {
+    let sizing = resolved.is_viewport();
+    let slots = if sizing {
+        &workers.viewports
+    } else if resolved.is_open() {
         &workers.observers
     } else {
         &workers.controls
@@ -81,12 +86,44 @@ pub(super) fn serve(
         .runtime
         .as_ref()
         .map_err(|error| anyhow::anyhow!("starting graphical display workers: {error}"))?;
+    if sizing {
+        let viewport = resolved.viewport()?;
+        return serve_stream(
+            runtime,
+            stream,
+            enter_stream,
+            track_receipt,
+            DisplayResponse::ViewportOpened {},
+            move |stream| viewport.serve(stream),
+        );
+    }
     if !resolved.is_open() {
         return Ok(Some(Payload::Display(
             runtime.block_on(resolved.request())?,
         )));
     }
     let viewer = runtime.block_on(resolved.open())?;
+    let response = DisplayResponse::Opened {
+        geometry: viewer.geometry(),
+    };
+    serve_stream(
+        runtime,
+        stream,
+        enter_stream,
+        track_receipt,
+        response,
+        move |stream| async move { Ok(viewer.serve(stream).await?) },
+    )
+}
+
+fn serve_stream<F: Future<Output = Result<()>>>(
+    runtime: &Runtime,
+    stream: &UnixStream,
+    enter_stream: impl FnOnce(),
+    track_receipt: &dyn Fn() -> Result<PendingResponse>,
+    response: DisplayResponse,
+    serve: impl FnOnce(tokio::net::UnixStream) -> F,
+) -> Result<Option<Payload>> {
     ensure!(
         peer_connected(stream),
         "display connection ended during admission"
@@ -95,17 +132,14 @@ pub(super) fn serve(
     enter_stream();
     {
         let _receipt = track_receipt()?;
-        let response = DisplayResponse::Opened {
-            geometry: viewer.geometry(),
-        };
         if send_native(stream, Ok(Payload::Display(response))).is_err() {
             return Ok(None);
         }
     }
-    // From here on the socket speaks only RFB; never append a native error to it.
+    // Both subprotocols own the socket after admission; never append a native error.
     let _ = runtime.block_on(async {
         io.set_nonblocking(true)?;
-        viewer.serve(tokio::net::UnixStream::from_std(io)?).await
+        serve(tokio::net::UnixStream::from_std(io)?).await
     });
     Ok(None)
 }
