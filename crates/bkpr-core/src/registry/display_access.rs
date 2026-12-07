@@ -144,6 +144,15 @@ impl Control {
         } {
             return Ok(self.snapshot());
         }
+        self.install(holder, geometry, send)
+    }
+
+    fn install(
+        &mut self,
+        holder: Option<Holder>,
+        geometry: DisplayGeometry,
+        send: impl FnMut(DisplayInput) -> Result<()>,
+    ) -> Result<DisplayControl> {
         let revision = self
             .revision
             .checked_add(1)
@@ -157,6 +166,7 @@ impl Control {
         self.holder = holder;
         Ok(self.snapshot())
     }
+
     pub(super) fn focus(
         &mut self,
         client: &Arc<ClientLease>,
@@ -169,12 +179,8 @@ impl Control {
             observed.is_none_or(|stamp| stamp == current),
             "stale display geometry"
         );
-        let control = self.replace(
-            self.revision,
-            Some(Holder::Attachment(client.clone())),
-            current,
-            &mut send,
-        )?;
+        Principal::Attachment(client).ensure_live()?;
+        let control = self.install(Some(Holder::Attachment(client.clone())), current, &mut send)?;
         if let Some(first) = first {
             self.gesture.write(current, first, send)?;
         }

@@ -86,9 +86,10 @@ impl View {
         self.worker.as_ref().map(|worker| worker.wake.as_raw_fd())
     }
 
-    pub(crate) fn poll(&mut self, transports: &mut Vec<PreparedTransport>) -> Result<()> {
+    /// Returns true when the source's resize requires a newly fenced observation.
+    pub(crate) fn poll(&mut self, transports: &mut Vec<PreparedTransport>) -> Result<bool> {
         let Some(update) = self.worker.as_mut().and_then(Observer::next) else {
-            return Ok(());
+            return Ok(false);
         };
         let update = match update {
             Ok(update) => update,
@@ -99,12 +100,16 @@ impl View {
                 return Err(error);
             }
         };
+        if matches!(update.presentation, Present::Reopen) {
+            return Ok(true);
+        }
         if update.viewport != *self.viewport.borrow() {
-            return Ok(());
+            return Ok(false);
         }
         self.geometry = update.geometry;
         self.too_large = matches!(update.presentation, Present::TooLarge);
         match update.presentation {
+            Present::Reopen => unreachable!("reopen handled before viewport checks"),
             Present::WaitingForBaseline | Present::TooLarge => self.scene = None,
             Present::Tiles {
                 fit,
@@ -119,7 +124,7 @@ impl View {
                 }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn too_large(&self) -> bool {
@@ -143,6 +148,7 @@ struct Update {
 
 enum Present {
     WaitingForBaseline,
+    Reopen,
     TooLarge,
     Tiles {
         fit: Fit,
@@ -227,7 +233,7 @@ async fn present(
     geometry: Option<DisplayGeometry>,
 ) -> Result<()> {
     let handshake = client.size();
-    let mut geometry =
+    let geometry =
         geometry.filter(|stamp| (stamp.width, stamp.height) == (handshake.width, handshake.height));
     let mut size = *viewport.borrow_and_update();
     let mut source = None;
@@ -256,8 +262,11 @@ async fn present(
             update = client.next_update() => {
                 let update = update.context("reading graphical pane update")?;
                 let observed = update.frame.map(Frame::size);
-                if update.resized {
-                    geometry = None;
+                if update.resized && geometry.is_some() {
+                    if let Some(slot) = publisher.reserve(endpoint).await {
+                        slot.publish(Ok(Update { viewport: size, geometry: None, presentation: Present::Reopen }));
+                    }
+                    return Ok(());
                 }
                 if update.resized || update.size_changed || source != observed {
                     source = observed;

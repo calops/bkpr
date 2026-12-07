@@ -1991,11 +1991,14 @@ External attach and close don't need terminal spawn defaults. Closing a
 graphical pane stops its managed app or releases its external registration.
 Detaching the TUI does neither.
 
-With a managed graphical pane focused, `Ctrl-b C` takes control after
-confirmation and `Ctrl-b A` grants it to a selected live agent binding.
-External sources are observation-only. Input requires a submitted Kitty
-image with current geometry; pointer events use the painted cell centers,
-not the letterbox or overlying controls.
+A writable client that deliberately focuses or interacts with a managed
+graphical pane takes exclusive control without a prompt. An idle viewer
+doesn't take control. `Ctrl-b C` takes control explicitly; `Ctrl-b A` grants
+it to a selected live agent binding. The next deliberate user focus can
+take it back and releases any controls held by the previous controller.
+Read-only clients and external sources can only observe. Input requires a
+submitted Kitty image with current geometry; pointer events use the painted
+cell centers, not the letterbox or overlying controls.
 When that presentation changes, Bkpr stops forwarding input until the new
 image is submitted and releases any held keys or buttons. If a release can't
 be confirmed, the TUI reports it.

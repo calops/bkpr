@@ -579,7 +579,7 @@ struct App {
     graphical_views: HashMap<String, GraphicalView>,
     display_input: Option<graphical_input::Input>,
     display_release_error: Arc<Mutex<Option<anyhow::Error>>>,
-    submitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
+    admitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
@@ -640,6 +640,7 @@ struct App {
 struct GraphicalView {
     source: GraphicalSourceIdentity,
     view: Option<graphical_view::View>,
+    submitted: std::cell::Cell<Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>>,
 }
 impl App {
     fn cancel_button_presses(&mut self) {
@@ -1430,10 +1431,8 @@ impl App {
                 FormKind::ReopenPane { .. } => ModalContext::Chooser,
                 FormKind::CreateDisplay { managed: true, .. } => ModalContext::Create,
                 FormKind::CreateDisplay { managed: false, .. } => ModalContext::Edit,
-                FormKind::CloseDisplay { .. } | FormKind::DisplayControl { grant: false, .. } => {
-                    ModalContext::Confirmation
-                }
-                FormKind::DisplayControl { grant: true, .. } => ModalContext::Chooser,
+                FormKind::CloseDisplay { .. } => ModalContext::Confirmation,
+                FormKind::DisplayControl { .. } => ModalContext::Chooser,
             })
         } else if self.finder.is_some() {
             Some(ModalContext::Finder)
@@ -2424,13 +2423,18 @@ impl App {
 
     fn poll_graphical_views(&mut self, transports: &mut Vec<PreparedTransport>) {
         let mut failed = Vec::new();
-        for (pane, graphical) in &mut self.graphical_views {
-            if let Some(view) = graphical.view.as_mut()
-                && let Err(error) = view.poll(transports)
-            {
-                failed.push((pane.clone(), error));
+        self.graphical_views.retain(|pane, graphical| {
+            let Some(view) = graphical.view.as_mut() else {
+                return true;
+            };
+            match view.poll(transports) {
+                Ok(reopen) => !reopen,
+                Err(error) => {
+                    failed.push((pane.clone(), error));
+                    true
+                }
             }
-        }
+        });
         for (pane, error) in failed {
             self.fail_view(pane, "The graphical display connection stopped.", &error);
         }
@@ -3191,6 +3195,7 @@ impl App {
                 GraphicalView {
                     source: info.source.clone(),
                     view,
+                    submitted: std::cell::Cell::new(None),
                 },
             );
         }
@@ -4250,27 +4255,15 @@ impl App {
                 target,
                 control,
                 agents,
-                grant,
             } => {
-                let action = if grant {
-                    let (_, agent) = agents
-                        .get(form.selection)
-                        .context("no selected agent binding")?;
-                    bkpr_protocol::display::DisplayAction::Grant {
-                        expected_revision: control.revision,
-                        agent: agent.clone(),
-                    }
-                } else {
-                    anyhow::ensure!(form.confirmed, "takeover not confirmed");
-                    bkpr_protocol::display::DisplayAction::Takeover {
-                        expected_revision: control.revision,
-                    }
+                let (_, agent) = agents
+                    .get(form.selection)
+                    .context("no selected agent binding")?;
+                let action = bkpr_protocol::display::DisplayAction::Grant {
+                    expected_revision: control.revision,
+                    agent: agent.clone(),
                 };
-                self.queue_display_control(
-                    target,
-                    action,
-                    graphical_ui::Stage::Changed { takeover: !grant },
-                )?;
+                self.queue_display_control(target, action, graphical_ui::Stage::Granted)?;
             }
             FormKind::TerminatePane => {
                 if form.confirmed {
@@ -4580,9 +4573,11 @@ impl App {
             Action::AttachDisplay | Action::LaunchDisplay => {
                 self.open_display_form(action == Action::LaunchDisplay)?
             }
-            Action::TakeDisplayControl | Action::GrantDisplayControl => {
-                self.inspect_display_control(action == Action::GrantDisplayControl)?
+            Action::TakeDisplayControl => {
+                self.leave_sidebar();
+                self.claim_display_focus();
             }
+            Action::GrantDisplayControl => self.inspect_display_grant()?,
             Action::CreateWorkspace => self.open_form(FormKind::CreateWorkspace, String::new())?,
             Action::CreateTerminal => self.open_form(FormKind::CreateWindow, String::new())?,
             Action::ProjectDetails => self.open_form(FormKind::ProjectDetails, String::new())?,
@@ -4646,6 +4641,16 @@ impl App {
             Action::StartResize => self.begin_keyboard_resize(size)?,
             Action::OpenFinder => self.begin_finder(),
             _ => bail!("action is not available for a native tree target"),
+        }
+        if matches!(
+            action,
+            Action::ActivateSelected
+                | Action::FocusPane(_)
+                | Action::PreviousWorkspace
+                | Action::NextWorkspace
+                | Action::NextPane
+        ) {
+            self.claim_display_focus();
         }
         Ok(())
     }
@@ -5200,8 +5205,8 @@ impl App {
                 Some(Action::ReopenPane) => self.confirm_reopen()?,
                 Some(Action::AttachDisplay) => self.open_display_form(false)?,
                 Some(Action::LaunchDisplay) => self.open_display_form(true)?,
-                Some(Action::TakeDisplayControl) => self.inspect_display_control(false)?,
-                Some(Action::GrantDisplayControl) => self.inspect_display_control(true)?,
+                Some(Action::TakeDisplayControl) => self.claim_display_focus(),
+                Some(Action::GrantDisplayControl) => self.inspect_display_grant()?,
                 Some(Action::SplitHorizontal) => self.spawn(size, Axis::Horizontal)?,
                 Some(Action::SplitVertical) => self.spawn(size, Axis::Vertical)?,
                 Some(Action::RemovePaneFromLayout) => {
@@ -5255,6 +5260,17 @@ impl App {
                 Some(Action::Cancel) => {}
                 _ => self.notify("Unknown Ctrl-b command; press Ctrl-b for bindings".into()),
             };
+            if matches!(
+                action,
+                Some(
+                    Action::FocusPane(_)
+                        | Action::PreviousWorkspace
+                        | Action::NextWorkspace
+                        | Action::NextPane
+                )
+            ) {
+                self.claim_display_focus();
+            }
             if self.state.form.is_some() {
                 self.retire_resize();
                 self.selection_focus_lost();
@@ -6150,7 +6166,7 @@ impl App {
             return Ok(());
         };
         if origin.is_none() && self.graphical_views.contains_key(pane) {
-            if action == MouseAction::Press && event_button == MouseButton::Left {
+            if action == MouseAction::Press {
                 self.leave_sidebar();
                 self.focus(pane.clone());
             }
@@ -6520,7 +6536,7 @@ impl App {
             graphical_views: HashMap::new(),
             display_input: None,
             display_release_error: Default::default(),
-            submitted_display: None,
+            admitted_display: None,
             pane_feedback: HashMap::new(),
             retiring: Vec::new(),
             retiring_candidates: Vec::new(),
@@ -6878,9 +6894,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 0
             };
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
+            app.poll_graphical_views(&mut graphical_transports);
             app.sync_views(size, &rects)?;
             app.poll_views();
-            app.poll_graphical_views(&mut graphical_transports);
             app.sync_pane_feedback(size, &rects);
             let search = app.flush_search();
             app.scope_input_result(search)?;
@@ -8753,30 +8769,24 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     Some(&tree_artwork),
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
-                let submitted_display = app.display_input.as_ref().and_then(|input| {
-                    let pane = &input.target.pane_id;
-                    if !scene.surfaces.iter().enumerate().any(|(index, surface)| {
-                        surface.id == pane && renderer.pixel_view_presented(index)
-                    }) {
-                        return None;
+                for graphical in app.graphical_views.values() {
+                    graphical.submitted.set(None);
+                }
+                for (index, surface) in scene.surfaces.iter().enumerate() {
+                    if renderer.pixel_view_presented(index)
+                        && let Some(graphical) = app.graphical_views.get(surface.id)
+                        && let Some(view) = graphical.view.as_ref()
+                        && let (Some(scene), Some(geometry)) = (view.scene(), view.geometry())
+                    {
+                        graphical.submitted.set(Some((scene.fit(), geometry)));
                     }
-                    let view = app.graphical_views.get(pane)?.view.as_ref()?;
-                    Some((view.scene()?.fit(), view.geometry()?))
-                });
+                }
                 let ready_hits = hits.is_none().then(|| renderer.hit_map(&scene));
                 app.external_warning_presented = external_warning_visible
                     && app.image_viewer.is_none()
                     && !app.diagnostic_active();
-                if ready_hits.is_some() {
-                    if submitted_display != app.submitted_display
-                        && let Some(input) = app.display_input.as_mut()
-                    {
-                        input.release();
-                    }
-                    app.submitted_display = submitted_display;
-                    app.settle_display_focus();
-                }
                 if let Some(ready_hits) = ready_hits {
+                    app.settle_display_focus();
                     hits = Some(ready_hits);
                     if chat_rect.is_some() {
                         app.chat.attend(
@@ -9527,7 +9537,7 @@ pub(super) mod tests {
                 graphical_views: HashMap::new(),
                 display_input: None,
                 display_release_error: Default::default(),
-                submitted_display: None,
+                admitted_display: None,
                 pane_feedback: HashMap::new(),
                 retiring: Vec::new(),
                 retiring_candidates: Vec::new(),
