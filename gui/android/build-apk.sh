@@ -127,7 +127,7 @@ PY
     java_sources+=(java/dev/bkpr/android/{BkprPushService,PushBridge,PushPayload,PushTapActivity}.java)
     extra_link=(--java "$stage/generated" --extra-packages org.unifiedpush.android.connector)
     rsvg-convert --width=72 --height=72 \
-        --output="$stage/res/drawable-nodpi/notification_bee.png" ../../assets/logo/bkpr-notification.svg
+        --output="$stage/res/drawable-nodpi/notification_bee.png" ../../crates/bkpr-client/assets/bee.svg
 fi
 
 # Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
