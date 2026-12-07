@@ -1,6 +1,7 @@
 //! Launch-authenticated agent tools and bounded newline-delimited MCP transport.
 use super::Capture;
 use anyhow::{Context, Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bkpr_client::channel_files::TransferClient;
 use bkpr_protocol::{
     AgentBindingGuard, AgentRequest, AgentScope, ConversationSource, HarnessKind,
@@ -11,6 +12,7 @@ use bkpr_protocol::{
         MAX_NAME_BYTES, MAX_POST_BYTES, MembershipMode, ParticipantId,
     },
     control::{self, ControlAction},
+    display::{DisplayAction, DisplayTarget},
     roles::WorkspaceRole,
 };
 use serde::Deserialize;
@@ -26,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "agent_attachments.rs"]
 mod attachments;
+#[path = "agent_display.rs"]
+mod display;
 #[path = "agent_file_relay.rs"]
 pub(super) mod file_relay;
 #[path = "mcp_output.rs"]
@@ -87,6 +91,7 @@ pub(super) fn tools() -> Value {
         {"name":"whoami","description":"Current authenticated launch, binding, ownership revisions and readiness. detail:true adds project/context.","inputSchema":{"type":"object","properties":{"detail":{"type":"boolean"}},"additionalProperties":false}},
         {"name":"control","description":format!("Inspect/mutate native state. Compact receipts; detail/full is opt-in. api.help and api.schema are available on demand. {}. Open a managed Omp window (substitute your workspace ID, revision, and paths). Use the receipt's workspace_revision as expected_revision for the next window.create in that workspace: {WINDOW_CREATE_EXAMPLE}",control::common_signatures()),"inputSchema":envelope},
         {"name":"terminal_input","description":"User-authorized input.* only. Exact pane ID; no implicit Enter, unknown-outcome replay or peer-message delivery. Use api.schema for unfamiliar arguments.","inputSchema":envelope},
+        {"name":"display_input","description":"Send a typed key/pointer event or release held controls with display.input or display.release. Requires an exact current controller; input also requires the geometry from display.screenshot. Use control api.schema for arguments. Never replay an uncertain write.","inputSchema":envelope},
         {"name":"set_title","description":"Set launch discovery label, not pane title/status; ≤160 UTF-8 bytes.","inputSchema":{"type":"object","properties":{"title":{"type":"string","maxLength":160}},"required":["title"],"additionalProperties":false}},
         {"name":"discover_agents","description":"Page live peers in scope, not channel membership or mention IDs. Use exact launch_id or pane_id and detail:true when you need facts about a selected peer. Pass next_cursor as after to continue.","inputSchema":{"type":"object","properties":{"scope":scope,"detail":{"type":"boolean","default":false},"launch_id":{"type":"string"},"pane_id":{"type":"string"},"after":{"type":"string"},"limit":limit},"additionalProperties":false}},
         {"name":"read_result","description":"Expand oversized tool output by opaque result_id and UTF-8 byte offset. Launch/conversation-bound, temporary and memory-bounded; expiry is not permission to replay a mutation.","inputSchema":{"type":"object","properties":{"result_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":4,"maximum":2048}},"required":["result_id"],"additionalProperties":false}}
@@ -103,6 +108,20 @@ pub(super) fn tools() -> Value {
         }
     }
     tools
+}
+
+fn tools_for(kind: HarnessKind) -> Value {
+    let mut catalog = tools();
+    if !matches!(
+        kind,
+        HarnessKind::Omp | HarnessKind::Opencode | HarnessKind::Agy
+    ) {
+        catalog
+            .as_array_mut()
+            .expect("tool catalog array")
+            .retain(|tool| tool["name"] != "display_input");
+    }
+    catalog
 }
 
 fn page_limit_schema() -> Value {
@@ -265,6 +284,7 @@ pub(super) fn public_tool(name: &str) -> bool {
             "whoami"
                 | "control"
                 | "terminal_input"
+                | "display_input"
                 | "set_title"
                 | "discover_agents"
                 | "read_result"
@@ -284,7 +304,7 @@ pub(super) fn call(
     mut arguments: Value,
     guard: &AgentBindingGuard,
     cancel: &CancellationToken,
-) -> Result<Value> {
+) -> Result<ToolOutput> {
     if !public_tool(name) {
         bail!("unknown Bkpr agent tool");
     }
@@ -297,7 +317,7 @@ pub(super) fn call(
     {
         bail!("tool arguments cannot override method");
     }
-    call_request_guarded(capture, arguments, Some(guard.clone()), cancel)
+    call_request_tool(capture, arguments, guard, cancel)
 }
 
 #[derive(serde::Deserialize)]
@@ -317,7 +337,7 @@ pub(super) fn control_action(
 ) -> Result<Option<(ControlAction, AgentScope, control::ControlReply)>> {
     if !matches!(
         request["method"].as_str(),
-        Some("control" | "terminal_input")
+        Some("control" | "terminal_input" | "display_input")
     ) {
         return Ok(None);
     }
@@ -329,10 +349,19 @@ pub(super) fn control_action(
     if envelope.scope == AgentScope::Repository {
         bail!("control scope is daemon-local; repository scope is unsupported");
     }
-    let input = control::is_input(&envelope.operation);
-    if input != (envelope.method == "terminal_input") {
+    let tool = if control::is_input(&envelope.operation) {
+        if envelope.operation.starts_with("display.") {
+            "display_input"
+        } else {
+            "terminal_input"
+        }
+    } else {
+        "control"
+    };
+    if envelope.method != tool {
         bail!(
-            "input.* requires terminal_input; other operations require control; discover with control api.help"
+            "{} requires {tool}; discover with control api.help",
+            envelope.operation
         );
     }
     Ok(Some((
@@ -350,6 +379,7 @@ pub(super) enum RequestAction {
     Local(Value),
     Native(AgentRequest),
     Attachment(AttachmentToolRequest),
+    Screenshot(DisplayTarget),
 }
 
 impl RequestAction {
@@ -362,6 +392,7 @@ impl RequestAction {
             Self::Local(value) => Ok(value),
             Self::Native(request) => send(request)?.into_json(),
             Self::Attachment(request) => file(request),
+            Self::Screenshot(_) => bail!("display screenshots require a bound MCP client"),
         }
     }
 }
@@ -512,6 +543,17 @@ impl ChannelToolRequest {
 pub(super) fn resolve_request(request: Value) -> Result<RequestAction> {
     match control_action(&request)? {
         Some((ControlAction::Local(value), _, _)) => Ok(RequestAction::Local(value)),
+        Some((ControlAction::Display(request), scope, _)) => {
+            if scope != AgentScope::Workspace {
+                bail!("display access requires workspace scope");
+            }
+            if matches!(request.action, DisplayAction::Open {}) {
+                return Ok(RequestAction::Screenshot(request.target));
+            }
+            Ok(RequestAction::Native(AgentRequest::Display {
+                request: Box::new(request),
+            }))
+        }
         Some((ControlAction::Native(operation), scope, reply)) => {
             Ok(RequestAction::Native(AgentRequest::Control {
                 request: Box::new(operation),
@@ -554,6 +596,9 @@ pub(super) fn resolve_request(request: Value) -> Result<RequestAction> {
             ) {
                 bail!("use the named channel tools");
             }
+            if matches!(request, AgentRequest::Display { .. }) {
+                bail!("use the named display operations in the control catalog");
+            }
             Ok(RequestAction::Native(request))
         }
     }
@@ -569,16 +614,49 @@ fn call_request_guarded(
     guard: Option<AgentBindingGuard>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    dispatch_request(capture, resolve_request(request)?, guard, cancel)
+}
+
+fn call_request_tool(
+    capture: &Capture,
+    request: Value,
+    guard: &AgentBindingGuard,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
+    match resolve_request(request)? {
+        RequestAction::Screenshot(target) => {
+            display::screenshot(capture, guard, target, cancel).map(ToolOutput::Screenshot)
+        }
+        action => {
+            dispatch_request(capture, action, Some(guard.clone()), cancel).map(ToolOutput::Json)
+        }
+    }
+}
+
+fn dispatch_request(
+    capture: &Capture,
+    action: RequestAction,
+    guard: Option<AgentBindingGuard>,
+    cancel: &CancellationToken,
+) -> Result<Value> {
     let operation = |request| Operation::Agent {
         launch_id: capture.grant.launch_id.clone(),
         token: capture.grant.token.clone(),
         guard: guard.clone(),
         request,
     };
-    resolve_request(request)?.dispatch(
+    action.dispatch(
         |request| {
             if matches!(request, AgentRequest::ReceiverSubscribe { .. }) {
                 return subscription(capture, request);
+            }
+            if matches!(&request, AgentRequest::Control { request, .. } if guard.is_some() && matches!(request.as_ref(), Operation::GraphicalLaunch { .. } | Operation::ControlInspect { .. })) {
+                return bkpr_client::transport::checked_payload_using(
+                    &capture.socket,
+                    operation(request),
+                    bkpr_protocol::wire::Codec::new().with_graphical_panes(),
+                )
+                .map_err(|error| super::sanitize_request_error(error, &capture.grant.token));
             }
             capture.request_payload(operation(request))
         },
@@ -815,6 +893,54 @@ pub(super) fn before_dispatch_error(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
+pub(super) enum ToolOutput {
+    Json(Value),
+    Screenshot(display::Screenshot),
+}
+
+impl ToolOutput {
+    pub(super) fn into_json(self) -> Result<Value> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Screenshot(_) => bail!("display screenshots require image presentation"),
+        }
+    }
+}
+
+pub(super) fn present_tool(
+    pages: &output::Pages,
+    result: Result<ToolOutput>,
+    origin: Option<&output::Owner>,
+    authenticate: impl FnOnce() -> Result<output::Owner>,
+) -> Value {
+    match result {
+        Ok(ToolOutput::Screenshot(display::Screenshot { metadata, png })) => {
+            let text = serde_json::to_string(&metadata).expect("serializable screenshot metadata");
+            let mut image = json!({"type":"image","mimeType":"image/png"});
+            image["data"] = Value::String(STANDARD.encode(png));
+            // Some native clients replace content, including images, with structuredContent.
+            let mut envelope = json!({"content":[{"type":"text","text":text}],"isError":false});
+            envelope["content"]
+                .as_array_mut()
+                .expect("MCP content array")
+                .push(image);
+            envelope
+        }
+        result => tool_result(
+            pages,
+            result.and_then(ToolOutput::into_json),
+            origin,
+            authenticate,
+        ),
+    }
+}
+
+pub(super) fn write_tool_result(output: &mut impl Write, id: Value, result: Value) -> Result<()> {
+    let mut response = json!({"jsonrpc":"2.0","id":id});
+    response["result"] = result;
+    write_frame(output, &response)
+}
+
 pub(super) fn tool_result(
     pages: &output::Pages,
     result: Result<Value>,
@@ -991,7 +1117,7 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                 let mut origin = None;
                 let mut dispatched = false;
                 let mut guard = None;
-                let result = (|| -> Result<Value> {
+                let result = (|| -> Result<ToolOutput> {
                     if cancelled.is_cancelled() {
                         bail!("cancelled before dispatch");
                     }
@@ -1012,7 +1138,8 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                     origin = Some(output::Owner::from_identity(&identity)?);
                     if name == "read_result" {
                         return pages
-                            .read(origin.as_ref().expect("authenticated tool origin"), args);
+                            .read(origin.as_ref().expect("authenticated tool origin"), args)
+                            .map(ToolOutput::Json);
                     }
                     let object = args
                         .as_object_mut()
@@ -1021,7 +1148,15 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                         bail!("arguments cannot override method");
                     }
                     dispatched = true;
-                    let result = mcp_request(args, guard.as_ref(), &cancelled);
+                    let result = match guard.as_ref() {
+                        Some(guard) => call_request_tool(
+                            &Capture::from_environment()?,
+                            args,
+                            guard,
+                            &cancelled,
+                        ),
+                        None => request_cancellable(args, &cancelled).map(ToolOutput::Json),
+                    };
                     // File transfers distinguish cancellation before FIN from a drained final receipt.
                     if !attachment_tool(name) && cancelled.is_cancelled() {
                         return Err(super::request_error(
@@ -1036,15 +1171,14 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                 } else {
                     result.map_err(before_dispatch_error)
                 };
-                let presented = tool_result(&pages, result, origin.as_ref(), || {
+                let presented = present_tool(&pages, result, origin.as_ref(), || {
                     output::Owner::from_identity(&mcp_request(
                         json!({"method":"whoami"}),
                         guard.as_ref(),
                         &cancelled,
                     )?)
                 });
-                let response = json!({"jsonrpc":"2.0","id":id,"result":presented});
-                let _ = write_frame(&mut *output.lock().unwrap(), &response);
+                let _ = write_tool_result(&mut *output.lock().unwrap(), id, presented);
                 active.lock().unwrap().remove(&key);
             });
             continue;
@@ -1071,7 +1205,7 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                 "Bkpr integration is inactive outside a managed launch",
             )),
             "tools/list" if initialized => Ok(if authorized {
-                json!({"tools":tools()})
+                json!({"tools":tools_for(kind)})
             } else {
                 json!({"tools":[]})
             }),

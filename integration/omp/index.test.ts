@@ -695,8 +695,9 @@ test('native Omp receives a PNG alongside its geometry metadata without text-enc
   fixture.mcpToolName = 'control';
   await fixture.emit('session_start');
   fixture.holdTools = true;
-  const args = { operation: 'display.screenshot', arguments: { pane_id: 'graphical-pane' } };
-  const metadata = { width: 1, height: 1, source_generation: 3, geometry_generation: 7 };
+  const target = { pane_id: 'graphical-pane', session_instance_id: 'runtime', source_id: 'display', source_generation: 3 };
+  const args = { operation: 'display.screenshot', arguments: { target } };
+  const metadata = { target, width: 1, height: 1, geometry: { width: 1, height: 1, revision: 7 } };
   const text = { type: 'text', text: JSON.stringify(metadata) };
   const image = {
     type: 'image', mimeType: 'image/png',
@@ -706,10 +707,10 @@ test('native Omp receives a PNG alongside its geometry metadata without text-enc
   const pending = tool.execute('image', args, undefined, undefined, fixture.context());
   await settle();
   fixture.reply(fixture.frames.at(-1)!.id!, {
-    result: { content: [text, image], structuredContent: metadata, isError: false },
+    result: { content: [text, image], isError: false },
   });
   await expect(pending).resolves.toMatchObject({
-    content: [text, image], details: { structuredContent: metadata }, isError: false,
+    content: [text, image], isError: false,
   });
 }));
 

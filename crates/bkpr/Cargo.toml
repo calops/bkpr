@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22.1"
 clap = "4.6.7"
 clap_complete = "4.6.11"
 fs2 = "0.4.3"
@@ -16,6 +17,7 @@ libc = "0.2"
 parking_lot = "0.12"
 notify = "8"
 pathdiff = "0.2.3"
+png = "0.18.1"
 rustix = { version = "1", features = ["net"] }
 serde.workspace = true
 signal-hook = "0.3"
@@ -27,9 +29,10 @@ url = "2"
 saphyr = { version = "0.3.4", default-features = false }
 serde_json.workspace = true
 jsonc-parser = { version = "0.34", features = ["serde_json", "cst"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "process", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "process", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 bkpr-client = { path = "../bkpr-client" }
 bkpr-protocol = { path = "../bkpr-protocol" }
+bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }

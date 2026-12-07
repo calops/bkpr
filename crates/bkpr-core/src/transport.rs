@@ -806,7 +806,7 @@ impl BoundSocket {
                             operation @ (Operation::Context { .. } | Operation::HarnessBegin { .. } | Operation::HarnessEvent { .. }
                             | Operation::HarnessContext { .. } | Operation::Agent { .. }) => {
                                 let peer = authenticated_peer(&stream)?;
-                                registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream))?
+                                registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), supports_graphical)?
                             }
                             operation => {
                                 if matches!(

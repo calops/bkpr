@@ -1,5 +1,8 @@
 //! Discoverable CLI/MCP vocabulary mapped to the existing native protocol.
 //! This is deliberately not an arbitrary Operation deserializer.
+use crate::display::{
+    DisplayAction, DisplayGeometry, DisplayInput, DisplayRequest, DisplayResponse, DisplayTarget,
+};
 use crate::{
     HarnessRecovery, KeyEvent, LayoutNode, Operation, PaneRequest, PaneSpawnEntry, PaneSpawnSpec,
     SpawnLayoutNode,
@@ -15,6 +18,8 @@ pub enum ControlAction {
     Local(Value),
     /// Operation requiring backend authorization and dispatch.
     Native(Operation),
+    /// Exact display request through the separate bound-agent display transport.
+    Display(DisplayRequest),
 }
 
 /// Amount of successful mutation detail returned by shared control.
@@ -243,6 +248,8 @@ pub struct InspectItem {
     pub name: Option<String>,
     /// Authoritative window layout, included only with detail.
     pub layout: Option<LayoutNode>,
+    /// Exact display locator for a live graphical pane, never a socket or credential.
+    pub display_target: Option<DisplayTarget>,
     /// Expanded object metadata, included only with detail.
     pub detail: Option<Value>,
 }
@@ -265,6 +272,8 @@ pub struct MutationReceipt {
     pub window_revision: Option<u64>,
     /// Affected or created pane.
     pub pane_id: Option<String>,
+    /// Exact new display identity when a managed application was launched.
+    pub display_target: Option<DisplayTarget>,
     /// Unavailable pane replaced by `pane.reopen`.
     pub replaced_pane_id: Option<String>,
     /// Batch-local references mapped to created pane IDs.
@@ -287,6 +296,19 @@ pub struct MutationReceipt {
     pub started: Option<bool>,
     /// Resulting conversation-binding state, when supplied.
     pub binding: Option<String>,
+}
+
+/// Metadata delivered alongside one unscaled PNG in an MCP image block.
+#[derive(Serialize, JsonSchema)]
+pub struct DisplayScreenshot {
+    /// Source and owning runtime captured by this screenshot.
+    pub target: DisplayTarget,
+    /// Source pixel width.
+    pub width: u16,
+    /// Source pixel height.
+    pub height: u16,
+    /// Exact input geometry, when the observed baseline has a current fence.
+    pub geometry: Option<DisplayGeometry>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -369,6 +391,10 @@ macro_rules! catalog {
                 }, )*
                 _ => return Err(unsupported(operation)),
             };
+            if let Operation::Display { request } = native {
+                request.validate()?;
+                return Ok(ControlAction::Display(request));
+            }
             validate_native(&native)?;
             Ok(ControlAction::Native(native))
         }
@@ -377,6 +403,11 @@ macro_rules! catalog {
 
 catalog! {
     "session.inspect" => InspectArguments { workspace_id:Option<String>, window_id:Option<String>, pane_id:Option<String>, #[serde(default)] detail:bool, #[serde(default)] include_retired:bool, after:Option<String>, limit:Option<usize> }, false, "Page flat IDs/revisions; detail opts into metadata/layout", |a| Operation::ControlInspect { query:InspectQuery { workspace_id:a.workspace_id,window_id:a.window_id,pane_id:a.pane_id,detail:a.detail,include_retired:a.include_retired,after:a.after,limit:a.limit } };
+    "display.launch" => DisplayLaunchArguments { spec: crate::GraphicalLaunchSpec }, false, "Launch a managed Linux Xvnc application in the bound agent's workspace, using explicit argv", |a| Operation::GraphicalLaunch { spec: a.spec };
+    "display.inspect" => DisplayInspectArguments { target: DisplayTarget }, false, "Read the controller revision and input geometry of an exact live display", |a| Operation::Display { request: DisplayRequest { target: a.target, action: DisplayAction::Inspect {} } };
+    "display.screenshot" => DisplayScreenshotArguments { target: DisplayTarget }, false, "Capture a complete unscaled source PNG on demand without a TUI; use only the returned geometry for input", |a| Operation::Display { request: DisplayRequest { target: a.target, action: DisplayAction::Open {} } };
+    "display.input" => DisplayInputArguments { target: DisplayTarget, control_revision: u64, geometry: DisplayGeometry, input: DisplayInput }, true, "Send one ordered graphical key or pointer event; requires the exact controller and screenshot geometry fences", |a| Operation::Display { request: DisplayRequest { target: a.target, action: DisplayAction::Input { control_revision: a.control_revision, geometry: a.geometry, input: a.input } } };
+    "display.release" => DisplayReleaseArguments { target: DisplayTarget, control_revision: u64 }, true, "Release the graphical keys and buttons held by the exact controller", |a| Operation::Display { request: DisplayRequest { target: a.target, action: DisplayAction::Release { control_revision: a.control_revision } } };
     "project.ci.refresh" => CiRefreshArguments { target:crate::CiRefreshTarget }, false, "Queue CI refresh for an exact retained pane project source; never fetch providers during this request", |a| Operation::CiRefresh { target:a.target };
     "recovery.list" => RecoveryArguments {}, false, "List saved native recovery candidates without starting them", |_a| Operation::RecoveryList;
     "pane.resume" => ResumeArguments { pane_id: String, expected: HarnessRecovery }, false, "Resume an exact saved native binding using guarded recovery", |a| Operation::PaneResume { pane_id:a.pane_id, expected:a.expected };
@@ -416,6 +447,7 @@ pub fn validate_native(operation: &Operation) -> Result<()> {
         | Operation::WindowRename { .. }
         | Operation::WindowClose { .. }
         | Operation::PaneSpawn { .. }
+        | Operation::GraphicalLaunch { .. }
         | Operation::PaneReopen { .. }
         | Operation::PaneTerminate { .. }
         | Operation::PaneForget { .. }
@@ -565,6 +597,7 @@ pub fn common_signatures() -> String {
         "pane.create",
         "pane.read",
         "input.key",
+        "display.screenshot",
     ]
     .iter()
     .map(|name| {
@@ -696,6 +729,12 @@ fn receipt_target(operation: &Operation) -> Option<ReceiptTarget<'_>> {
             window_id,
             ..
         } => (Some(workspace_id), Some(window_id), None, "layout.set"),
+        Operation::GraphicalLaunch { spec } => (
+            Some(&spec.placement.workspace_id),
+            Some(&spec.placement.window_id),
+            None,
+            "display.launch",
+        ),
         Operation::CiRefresh { target } => {
             (None, None, Some(&target.pane_id), "project.ci.refresh")
         }
@@ -725,6 +764,7 @@ fn project_receipt(
         "pane_closed",
         "forgotten",
         "source_pane_id",
+        "display_target",
         "policy",
         "started",
         "binding",
@@ -789,6 +829,15 @@ fn project_receipt(
 }
 
 fn result_schema(operation: &str) -> Value {
+    if operation == "display.screenshot" {
+        return serde_json::to_value(schemars::schema_for!(DisplayScreenshot)).expect("schema");
+    }
+    if matches!(
+        operation,
+        "display.inspect" | "display.input" | "display.release"
+    ) {
+        return serde_json::to_value(schemars::schema_for!(DisplayResponse)).expect("schema");
+    }
     if matches!(operation, "pane.read" | "pane.inspect") {
         return serde_json::to_value(schemars::schema_for!(TerminalReadResult))
             .expect("serializable schema");

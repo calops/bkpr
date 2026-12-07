@@ -9,6 +9,7 @@ pub(super) struct ControlOrigin<'a> {
     pub operation: Operation,
     pub lease: crate::ControlLease,
     pub reply: ControlReply,
+    supports_graphical: bool,
 }
 
 impl Registry {
@@ -51,7 +52,12 @@ impl Registry {
                 "live foreground workspace changed"
             );
         }
-        validate_targets(registry, &origin.operation, origin.workspace.as_deref())
+        validate_targets(
+            registry,
+            &origin.operation,
+            origin.workspace.as_deref(),
+            origin.supports_graphical,
+        )
     }
 
     pub(super) fn request_for_control(
@@ -61,6 +67,7 @@ impl Registry {
         peer: &crate::harness::Peer,
         workspace: Option<String>,
         reply: ControlReply,
+        supports_graphical: bool,
     ) -> Result<Value> {
         bkpr_protocol::control::validate_native(&operation)?;
         // Pane authorization needs only the target, not a copy of input bytes.
@@ -78,6 +85,7 @@ impl Registry {
             operation: target,
             lease: launch.control_lease()?,
             reply,
+            supports_graphical,
         };
         self.observe_control(Some(&origin))?;
         {
@@ -85,9 +93,14 @@ impl Registry {
             self.authorize_control(Some(&origin))?;
         }
         let result = self
-            .request_for_origin(Request::new(operation), None, Some(&origin), false)?
+            .request_for_origin(
+                Request::new(operation),
+                None,
+                Some(&origin),
+                supports_graphical,
+            )?
             .into_json()?;
-        let result = scope_control_result(result, origin.workspace.as_deref());
+        let result = scope_control_result(result, origin.workspace.as_deref(), supports_graphical);
         match reply {
             ControlReply::Receipt => mutation_receipt(&origin.operation, result),
             ControlReply::Full => Ok(result),
@@ -110,6 +123,7 @@ impl Registry {
             query,
             origin.and_then(|origin| origin.workspace.as_deref()),
             supports_graphical,
+            &self.inner.session.session_instance_id,
         )
     }
 
@@ -284,8 +298,14 @@ impl Registry {
 }
 
 // Every mutation, including guarded recovery, uses the same response fence.
-pub(super) fn scope_control_result(mut result: Value, workspace: Option<&str>) -> Value {
-    graphical::project_legacy_result(&mut result);
+pub(super) fn scope_control_result(
+    mut result: Value,
+    workspace: Option<&str>,
+    supports_graphical: bool,
+) -> Value {
+    if !supports_graphical {
+        graphical::project_legacy_result(&mut result);
+    }
     if let Some(workspace) = workspace
         && let Some(registry) = result.get_mut("registry")
     {
@@ -293,6 +313,12 @@ pub(super) fn scope_control_result(mut result: Value, workspace: Option<&str>) -
             workspaces.retain(|item| item["id"].as_str() == Some(workspace));
         }
         if let Some(panes) = registry.get_mut("panes").and_then(Value::as_array_mut) {
+            panes.retain(|item| item["workspace_id"].as_str() == Some(workspace));
+        }
+        if let Some(panes) = registry
+            .get_mut("graphical_panes")
+            .and_then(Value::as_array_mut)
+        {
             panes.retain(|item| item["workspace_id"].as_str() == Some(workspace));
         }
     }
@@ -489,6 +515,7 @@ fn inspect_page<'a>(
     query: &InspectQuery,
     scope: Option<&str>,
     supports_graphical: bool,
+    session_instance_id: &str,
 ) -> Result<Value> {
     query.validate()?;
     let registry = &state.record.registry;
@@ -611,6 +638,8 @@ fn inspect_page<'a>(
             }
             Item::Graphical(pane) => {
                 let mut value = json!({"kind":"pane","id":pane.id,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id});
+                value["display_target"] =
+                    json!(graphical::display_target(pane, session_instance_id));
                 if query.detail {
                     value["detail"] = json!(pane);
                 }
@@ -677,6 +706,7 @@ fn validate_targets(
     registry: &RegistrySnapshot,
     operation: &Operation,
     scope: Option<&str>,
+    supports_graphical: bool,
 ) -> Result<()> {
     let workspace = |id: &str| -> Result<()> {
         ensure!(
@@ -814,7 +844,13 @@ fn validate_targets(
                 }
             }
             if let Some(id) = &query.pane_id {
-                pane(id, None)?;
+                if supports_graphical
+                    && let Some(pane) = registry.graphical_panes.iter().find(|pane| pane.id == *id)
+                {
+                    workspace(&pane.workspace_id)?;
+                } else {
+                    pane(id, None)?;
+                }
             }
             Ok(())
         }
@@ -951,13 +987,13 @@ mod ci_scope_tests {
                 checked_ref: None,
             },
         };
-        assert!(validate_targets(&registry, &operation, Some("own")).is_ok());
-        assert!(validate_targets(&registry, &operation, Some("other")).is_err());
-        assert!(validate_targets(&registry, &operation, None).is_ok());
+        assert!(validate_targets(&registry, &operation, Some("own"), false).is_ok());
+        assert!(validate_targets(&registry, &operation, Some("other"), false).is_err());
+        assert!(validate_targets(&registry, &operation, None, false).is_ok());
         let Operation::CiRefresh { target } = &mut operation else {
             unreachable!()
         };
         target.pane_id = "missing".into();
-        assert!(validate_targets(&registry, &operation, None).is_err());
+        assert!(validate_targets(&registry, &operation, None, false).is_err());
     }
 }

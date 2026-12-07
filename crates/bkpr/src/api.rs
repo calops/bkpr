@@ -48,9 +48,14 @@ fn invocation(matches: &ArgMatches) -> Result<(String, Value, Option<String>, Co
 fn execute(matches: &ArgMatches) -> Result<Value> {
     let (operation, arguments, scope, reply) = invocation(matches)?;
     let action = control::resolve(&operation, arguments.clone())?;
-    if let ControlAction::Local(value) = action {
-        return Ok(value);
-    }
+    let operation_request = match action {
+        ControlAction::Local(value) => return Ok(value),
+        ControlAction::Native(bkpr_protocol::Operation::GraphicalLaunch { .. })
+        | ControlAction::Display(_) => {
+            bail!("display control operations require a binding-aware managed MCP client")
+        }
+        ControlAction::Native(operation) => operation,
+    };
     let managed = std::env::var_os("BKPR_CAPTURE_LAUNCH_ID").is_some()
         || std::env::var_os("BKPR_AGENT_RELAY_SOCKET").is_some();
     if managed {
@@ -75,9 +80,7 @@ fn execute(matches: &ArgMatches) -> Result<Value> {
         scope.is_none(),
         "--scope requires an authenticated managed launch"
     );
-    let ControlAction::Native(operation) = action else {
-        unreachable!("local action returned above")
-    };
+    let operation = operation_request;
     let projection = if reply == ControlReply::Receipt {
         control::MutationProjection::for_operation(&operation)
     } else {

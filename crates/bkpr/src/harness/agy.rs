@@ -307,17 +307,14 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 fn respond_to_tool(output: &mut impl Write, id: Value, result: Option<Value>) -> Result<bool> {
-    let response = match result {
-        Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        None => {
-            write_frame(
-                output,
-                &rpc_error(id, -32001, "AGY capture authorization is no longer live"),
-            )?;
-            return Ok(false);
-        }
+    let Some(result) = result else {
+        write_frame(
+            output,
+            &rpc_error(id, -32001, "AGY capture authorization is no longer live"),
+        )?;
+        return Ok(false);
     };
-    write_frame(output, &response)?;
+    agent::write_tool_result(output, id, result)?;
     Ok(true)
 }
 
@@ -328,12 +325,13 @@ fn call_tool(
     mut message: Value,
     cancel: &CancellationToken,
 ) -> Value {
-    let whoami =
-        |guard: &AgentBindingGuard| agent::call(capture, "whoami", json!({}), guard, cancel);
+    let whoami = |guard: &AgentBindingGuard| {
+        agent::call(capture, "whoami", json!({}), guard, cancel)?.into_json()
+    };
     let mut origin = None;
     let mut binding = None;
     let mut dispatched = false;
-    let result = (|| -> Result<Value> {
+    let result = (|| -> Result<agent::ToolOutput> {
         ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
         binding = Some(bind_root(capture, root_metadata(&message)?)?);
         let guard = binding.as_ref().expect("authenticated root binding");
@@ -366,25 +364,25 @@ fn call_tool(
         let ready = identity["notification_ready"] == true;
         ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
         let mut value = if let Some(context) = context {
-            context
+            agent::ToolOutput::Json(context)
         } else if name == "read_result" {
-            pages.read(
+            agent::ToolOutput::Json(pages.read(
                 origin.as_ref().expect("authenticated tool origin"),
                 arguments,
-            )?
+            )?)
         } else if name == "whoami" && arguments.as_object().is_some_and(|value| value.is_empty()) {
-            identity
+            agent::ToolOutput::Json(identity)
         } else {
             dispatched = true;
             // The transfer client distinguishes cancellation before FIN from a missing
             // receipt after FIN. A late cancellation does not overwrite its outcome.
             agent::call(capture, name, arguments, guard, cancel)?
         };
-        if !ready {
+        if !ready && let agent::ToolOutput::Json(value) = &mut value {
             if let Some(object) = value.as_object_mut() {
                 object.insert("receiver_instructions".into(), json!(instructions));
             } else {
-                value = json!({"result":value,"receiver_instructions":instructions});
+                *value = json!({"result":value,"receiver_instructions":instructions});
             }
         }
         Ok(value)
@@ -394,7 +392,7 @@ fn call_tool(
     } else {
         result.map_err(agent::before_dispatch_error)
     };
-    agent::tool_result(pages, result, origin.as_ref(), || {
+    agent::present_tool(pages, result, origin.as_ref(), || {
         let guard = binding
             .as_ref()
             .context("missing authenticated AGY root binding")?;
