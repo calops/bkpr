@@ -35,7 +35,8 @@ component HistoryPosts inherits VerticalLayout {
     }
 }
 
-export component WorkspaceBreadcrumb inherits GlassSurface {
+export component WorkspaceBreadcrumb inherits Rectangle {
+    background: root.has-pane ? transparent : Theme.card-face;
     in property <string> session-name;
     in property <string> workspace-name;
     in property <string> pane-name;
