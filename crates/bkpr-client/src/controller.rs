@@ -83,7 +83,6 @@ impl FormKind {
             | Self::CloseWorkspace => "Close",
             Self::StopSession(_) => "Stop session",
             Self::ConfirmClipboardPaths(_) => "Attach",
-            Self::DisplayControl { grant: false, .. } => "Take control",
             _ => return None,
         };
         Some(ChoiceLabels {
