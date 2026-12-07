@@ -15,10 +15,13 @@ pub(super) struct Observation<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> Observation<S> {
     // The source is already authenticated and waiting for ClientInit.
     // Refused shared connections fail before a viewer receives admission.
-    pub(super) async fn admit(mut source: S) -> io::Result<Self> {
+    pub(super) async fn admit(mut source: S, managed: bool) -> io::Result<Self> {
         source.write_all(&[1]).await?;
         source.flush().await?;
         let greeting = observe_source::Greeting::read(&mut source).await?;
+        if managed {
+            observe_source::admit_resize_safe(&mut source).await?;
+        }
         Ok(Self { source, greeting })
     }
 
@@ -145,7 +148,7 @@ mod tests {
     ];
 
     async fn relay(peer: UnixStream, source: UnixStream) -> io::Result<()> {
-        Observation::admit(source)
+        Observation::admit(source, false)
             .await?
             .serve(peer, Duration::from_secs(3))
             .await
@@ -230,7 +233,7 @@ mod tests {
             let (mut viewer, relay) = UnixStream::pair().unwrap();
             let (mut server, upstream) = UnixStream::pair().unwrap();
             let task = tokio::spawn(async move {
-                Observation::admit(upstream)
+                Observation::admit(upstream, false)
                     .await?
                     .serve(relay, deadline)
                     .await
@@ -247,7 +250,7 @@ mod tests {
             let (mut viewer, relay) = UnixStream::pair().unwrap();
             let (mut server, upstream) = UnixStream::pair().unwrap();
             let task = tokio::spawn(async move {
-                Observation::admit(upstream)
+                Observation::admit(upstream, false)
                     .await?
                     .serve(relay, deadline)
                     .await
@@ -267,10 +270,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_admission_rejects_source_lost_before_resize_support_is_confirmed() {
+        timeout(Duration::from_secs(3), async {
+            let (mut server, upstream) = UnixStream::pair().unwrap();
+            let admit = tokio::spawn(Observation::admit(upstream, true));
+
+            accept_shared(&mut server).await;
+            let mut encodings = [0; 12];
+            // The server received the client's offer but closed before it
+            // acknowledged support; no downstream open may report success.
+            server.read_exact(&mut encodings).await.unwrap();
+            drop(server);
+            assert!(matches!(admit.await.unwrap(), Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn refused_shared_connection_never_leaves_admission() {
         timeout(Duration::from_secs(3), async {
             let (mut server, upstream) = UnixStream::pair().unwrap();
-            let admit = tokio::spawn(Observation::admit(upstream));
+            let admit = tokio::spawn(Observation::admit(upstream, false));
             assert_eq!(server.read_u8().await.unwrap(), 1);
             drop(server);
             assert!(matches!(admit.await.unwrap(), Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));

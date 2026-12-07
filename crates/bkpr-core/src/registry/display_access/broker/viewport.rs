@@ -29,6 +29,7 @@ const COALESCE: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
 pub(super) struct Sizing {
+    pub(super) resize_gate: tokio::sync::Mutex<()>,
     authority: Mutex<Authority>,
     pub(super) changed: Notify,
     failed: CancellationToken,
@@ -167,6 +168,7 @@ impl Sizing {
         loop {
             self.changed.notified().await;
             sleep(COALESCE).await;
+            let _admission = self.resize_gate.lock().await;
             if let Some(next) = self.apply(access, &mut host, applied).await? {
                 applied = Some(next);
             }
@@ -388,20 +390,11 @@ impl Access {
         Ok(true)
     }
 
-    pub(super) async fn observation_geometry(&self) -> Option<DisplayGeometry> {
-        loop {
-            let changed = self.geometry_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let state = self.state.lock().unwrap();
-                match &state.input {
-                    Input::Live(connection) if !state.resizing => return Some(connection.geometry),
-                    Input::Live(_) => {}
-                    _ => return None,
-                }
-            }
-            changed.await;
+    pub(super) fn observation_geometry(&self) -> Option<DisplayGeometry> {
+        let state = self.state.lock().unwrap();
+        match &state.input {
+            Input::Live(connection) if !state.resizing => Some(connection.geometry),
+            _ => None,
         }
     }
 
