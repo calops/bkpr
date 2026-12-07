@@ -1,4 +1,4 @@
-import { BackButton, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { PageHeader, BackButton, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
@@ -44,23 +44,6 @@ export struct RemoteConnection {
     enabled: bool,
     status: RemoteConnectionStatus,
     message: string,
-}
-
-component CatalogHeader inherits HorizontalLayout {
-    in property <string> title;
-    in property <string> host;
-    in property <bool> home;
-    in property <bool> back;
-    height: 53px;
-    spacing: 10px;
-    if root.back: Rectangle { width: 44px; }
-    Text {
-        text: root.title; color: Theme.ink; font-size: root.home ? 32px : 24px;
-        font-weight: 650; letter-spacing: -0.5px; vertical-alignment: center;
-        horizontal-stretch: 1; min-width: 0px; overflow: elide;
-    }
-    if root.host != "": HostLabel { host: root.host; }
-    @children
 }
 
 component CatalogStatus inherits GlassSurface {
@@ -145,7 +128,7 @@ export component ForegroundCatalog inherits Rectangle {
         directory := VerticalLayout {
             y: 0px; width: session-list.width; height: self.preferred-height;
             padding: root.gutter; padding-bottom: manage-button.height + 30px; spacing: 13px;
-            CatalogHeader {
+            PageHeader {
                 title: "Sessions"; home: true;
                 GlassIconButton {
                     label: "Settings"; icon: @image-url("../icons/settings.svg"); icon-only: true;
@@ -201,8 +184,8 @@ export component ForegroundCatalog inherits Rectangle {
             changed body-height => { self.scroll-by(0px); }
             managed := VerticalLayout {
                 y: 0px; width: manage.width; height: self.preferred-height;
-                padding: root.gutter; padding-bottom: primary.height + 30px; spacing: 13px;
-                CatalogHeader { title: "Manage sessions"; back: true; }
+                padding: root.gutter; padding-top: Theme.back-inset; padding-bottom: primary.height + 30px; spacing: 13px;
+                PageHeader { title: "Manage sessions"; back: true; }
                 Text {
                     text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.";
                     color: Theme.secondary; font-size: 14px; wrap: word-wrap;
@@ -346,8 +329,8 @@ export component ForegroundCatalog inherits Rectangle {
             changed body-height => { self.scroll-by(0px); }
             workspaces := VerticalLayout {
                 y: 0px; width: workspace-list.width; height: self.preferred-height;
-                padding: root.gutter; spacing: 13px;
-                CatalogHeader {
+                padding: root.gutter; padding-top: Theme.back-inset; spacing: 13px;
+                PageHeader {
                     title: root.showing-opening ? "Workspaces" : root.overview.session-name;
                     host: root.showing-opening ? "" : root.sessions.host.address; back: true;
                 }

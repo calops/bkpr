@@ -1,5 +1,5 @@
 import { Theme } from "components/theme.slint";
-import { ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
+import { PageHeader, ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { RouteCard } from "components/route-card.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
@@ -561,25 +561,11 @@ export component AppWindow inherits PhoneWindow {
                     height: self.preferred-height;
                     padding-left: root.gutter;
                     padding-right: root.gutter;
-                    padding-top: root.compact ? 11px : 19px;
+                    padding-top: Theme.back-inset;
                     padding-bottom: new-workspace-button.height + 30px;
                     spacing: root.compact ? 9px : 13px;
 
-                    HorizontalLayout {
-                        height: root.compact ? 43px : 53px;
-                        spacing: 12px;
-                        Rectangle { width: session-back.width; }
-                        Text {
-                            text: root.session.name; min-width: 0px; overflow: elide;
-                            color: Theme.ink;
-                            font-size: root.compact ? 27px : 32px;
-                            font-weight: 650;
-                            letter-spacing: -1px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        HostLabel { host: root.session.host; }
-                    }
+                    PageHeader { title: root.session.name; host: root.session.host; back: true; }
 
                     for index in (fixture-workspaces.visible ? root.members[root.session-index] : []): WorkspaceCard {
                         workspace: root.workspaces[index];
@@ -715,12 +701,8 @@ export component AppWindow inherits PhoneWindow {
                 changed body-height => { self.scroll-by(0px); }
                 attach-content := VerticalLayout {
                     y: 0px; width: attach-page.width; height: self.preferred-height;
-                    padding: root.gutter; padding-bottom: add-remote-button.height + 30px; spacing: 14px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Rectangle { width: attach-back.width; height: attach-back.height; }
-                        Text { text: "Manage sessions"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
-                    }
+                    padding: root.gutter; padding-top: Theme.back-inset; padding-bottom: add-remote-button.height + 30px; spacing: 14px;
+                    PageHeader { title: "Manage sessions"; back: true; }
                     Text { text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
                     if root.hosts.length == 0: Text {
                         text: "No saved remotes. Add a remote to get started.";

@@ -1,4 +1,4 @@
-import { ActionSurface, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { PageHeader, ActionSurface, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
@@ -57,12 +57,8 @@ export component SettingsCard inherits RouteCard {
         changed body-height => { self.scroll-by(0px); }
         content := VerticalLayout {
             y: 0px; width: scroll.width; height: self.preferred-height;
-            padding: root.width < 345px ? 14px : 18px; spacing: 13px;
-            HorizontalLayout {
-                height: 53px; spacing: 10px;
-                Rectangle { width: 44px; }
-                Text { text: "Settings"; color: Theme.ink; font-size: 24px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
-            }
+            padding: root.width < 345px ? 14px : 18px; padding-top: Theme.back-inset; spacing: 13px;
+            PageHeader { title: "Settings"; back: true; }
             SectionTitle { text: "Notifications"; }
             Text {
                 text: !root.push-supported ? "Push notifications are available in the Android foreground app."

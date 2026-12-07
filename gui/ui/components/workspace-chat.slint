@@ -36,13 +36,14 @@ component HistoryPosts inherits VerticalLayout {
 }
 
 export component WorkspaceBreadcrumb inherits Rectangle {
-    background: root.has-pane ? transparent : Theme.card-face;
+    in property <bool> floating;
     in property <string> session-name;
     in property <string> workspace-name;
     in property <string> pane-name;
 
     property <bool> has-pane: root.pane-name != "";
     property <length> inner-width: max(0px, root.width - 29px);
+    if root.floating: GlassSurface {}
     crumbs := Rectangle {
         x: 13px; y: root.has-pane ? 3px : 0px;
         width: root.inner-width; height: root.has-pane ? root.height / 2 - 3px : root.height;
@@ -493,6 +494,7 @@ export component WorkspaceChat inherits Rectangle {
         activated => { root.back(); }
     }
     WorkspaceBreadcrumb {
+        floating: true;
         x: back-button.x + back-button.width + 8px; y: back-button.y;
         width: root.width - self.x - back-button.x; height: back-button.height;
         session-name: root.session-name;

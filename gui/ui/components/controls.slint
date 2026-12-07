@@ -72,6 +72,23 @@ export component HostLabel inherits HorizontalLayout {
     Caps { text: root.host; color: Theme.secondary; min-width: 0px; }
 }
 
+export component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> host;
+    in property <bool> home;
+    in property <bool> back;
+    height: root.back ? Theme.back-size : 53px;
+    spacing: 10px;
+    if root.back: Rectangle { width: Theme.back-size; }
+    Text {
+        text: root.title; color: Theme.ink; font-size: root.home ? 32px : 24px;
+        font-weight: 650; letter-spacing: -0.5px; vertical-alignment: center;
+        horizontal-stretch: 1; min-width: 0px; overflow: elide;
+    }
+    if root.host != "": HostLabel { host: root.host; }
+    @children
+}
+
 export component CardReveal inherits Rectangle {
     in property <bool> expanded;
     in property <length> content-height;
@@ -275,10 +292,10 @@ export component GlassIconButton inherits ActionSurface {
 
 export component BackButton inherits GlassIconButton {
     in property <length> page-offset;
-    x: self.page-offset + 14px; y: 14px;
+    x: self.page-offset + Theme.back-inset; y: Theme.back-inset;
     icon: @image-url("../icons/arrow-left.svg");
     icon-only: true;
-    height: 44px;
+    height: Theme.back-size;
 }
 
 export component SceneScroll inherits Rectangle {
