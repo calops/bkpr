@@ -245,28 +245,24 @@ export component ForegroundCatalog inherits Rectangle {
                     key-settings := VerticalLayout {
                         padding: 10px; spacing: 4px;
                         Caps { text: "Device SSH key"; }
-                        if root.device-public-key != "": HorizontalLayout {
-                            spacing: 8px; height: 44px;
-                            key-line := TextInput {
-                                min-width: 0px; horizontal-stretch: 1;
-                                read-only: true; single-line: true;
-                                enabled: manage.enabled;
-                                text: root.device-public-key;
-                                accessible-label: "Device SSH public key";
-                                color: Theme.secondary; font-family: Theme.mono;
-                                vertical-alignment: center;
-                            }
-                            PillButton {
+                        key-line := TextInput {
+                            visible: root.device-public-key != "";
+                            min-width: 0px; read-only: true; wrap: char-wrap;
+                            enabled: manage.enabled;
+                            text: root.device-public-key;
+                            accessible-label: "Device SSH public key";
+                            color: Theme.secondary; font-family: Theme.mono;
+                        }
+                        HorizontalLayout {
+                            alignment: center; spacing: 6px;
+                            if root.device-public-key != "": PillButton {
                                 label: self.caption; caption: "Copy public key";
                                 icon: @image-url("../icons/copy.svg");
                                 enabled: manage.enabled && !root.key-busy;
                                 activated => { key-line.select-all(); key-line.copy(); }
                                 focused => { manage.reveal(self.absolute-position.y, self.height); }
                             }
-                        }
-                        if root.device-key-controls && !root.key-ready: HorizontalLayout {
-                            alignment: center;
-                            PillButton {
+                            if root.device-key-controls && !root.key-ready: PillButton {
                                 caption: root.key-busy ? "Opening key…" : root.key-error ? "Reload key" : "Create device key";
                                 icon: root.key-error ? @image-url("../icons/retry.svg") : @image-url("../icons/key.svg");
                                 label: self.caption;
@@ -274,10 +270,7 @@ export component ForegroundCatalog inherits Rectangle {
                                 activated => { root.manage-key(false); }
                                 focused => { manage.reveal(self.absolute-position.y, self.height); }
                             }
-                        }
-                        if root.device-key-controls && root.key-ready: HorizontalLayout {
-                            alignment: center;
-                            PillButton {
+                            if root.device-key-controls && root.key-ready: PillButton {
                                 caption: root.confirm-forget ? "Confirm forget" : "Forget key"; label: self.caption;
                                 icon: @image-url("../icons/trash.svg");
                                 enabled: manage.enabled && !root.active;
