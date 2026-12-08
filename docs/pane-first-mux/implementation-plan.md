@@ -57,9 +57,12 @@ The display API opens shared, read-only observation on the native session
 endpoint, locally or through a bounded stream of the existing SSH attachment.
 The broker reuses `bkpr-rfb` security negotiation and passes permitted encoded
 rectangles without decoding a framebuffer. It strips clipboard output and
-refuses raw input, clipboard, resize and exclusive mode from viewers. External
-sources must accept the shared observation policy; their registration does not
-establish the private source-side guarantees needed for writable admission.
+refuses raw input, clipboard, resize and exclusive mode from viewers. Bkpr
+enforces shared admission on managed Xvnc. For an external source, honoring
+the mandatory shared request is an operator prerequisite, not a verified
+admission property: RFB cannot report that policy before connecting. An
+external server that ignores the request may disconnect other viewers.
+External registration never grants writable access.
 Display presentation and interactive actions are separate slices of
 [#151](https://github.com/calops/bkpr/issues/151).
 

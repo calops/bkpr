@@ -243,6 +243,8 @@ pub enum Operation {
         layout: Option<LayoutNode>,
     },
     /// Register a privately owned external Unix RFB socket as a graphical pane.
+    /// Before viewing, the operator must configure the source to honor shared
+    /// connections; registration does not verify its sharing policy.
     GraphicalAttach {
         /// Target window, explicit placement and owner-host source locator.
         spec: GraphicalAttachSpec,
@@ -489,6 +491,10 @@ pub struct GraphicalSplit {
 }
 
 /// User-authorized registration of a private external Unix RFB socket on the owner host.
+///
+/// The operator must configure the source to honor shared connections before
+/// viewing. Bkpr cannot verify that policy before opening the stream, and a
+/// server that ignores shared mode may disconnect existing viewers.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalAttachSpec {

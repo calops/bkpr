@@ -60,6 +60,9 @@ impl Endpoint {
     ///
     /// The request uses the existing local or SSH attachment. It cannot name
     /// a socket, forward a password, acquire input authority or replay an open.
+    /// For an external source, the operator must first configure the server to
+    /// honor shared connections. Bkpr cannot verify that before opening, and a
+    /// misconfigured server may disconnect existing viewers.
     /// `cancellation` applies until admission; drop the result to close a view.
     pub async fn open_display(
         &self,
