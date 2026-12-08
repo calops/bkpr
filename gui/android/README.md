@@ -176,9 +176,12 @@ installed, push is unavailable. There is no polling or background SSH fallback.
 The host must run a compatible native daemon and a Bkpr executable with the
 notification helper. Keep the app in the foreground for encrypted confirmation
 over the saved pinned SSH profile. **View paired devices** lists what the host
-actually retained and reconciles interrupted pairing. **Revoke** stops future
-delivery through that destination; revoke before editing or deleting a saved
-host if the route should also be removed from its daemon.
+actually retained and reconciles interrupted pairing or revocation without
+replaying a revoke request. **Revoke** stops future delivery through that destination.
+Revoke before editing or deleting a saved host if the route should also be
+removed from its daemon. A pre-release build's old confirmation is not carried
+over to the durable notification store; if the phone is no longer paired,
+choose **Pair notifications** again.
 
 An alert displays the session name and a semantic status without opening SSH.
 Tapping it opens the workspace list for the original still-running session

@@ -298,20 +298,24 @@ def active_alerts(lab):
             if re.match(r"\s*NotificationRecord\([^\n]*\bpkg=" + re.escape(PACKAGE) + r"\b", record)]
 
 
+def tap_foreground(lab, label, **options):
+    lab.tap(foreground_control(lab, label, **options))
+
+
+def open_settings(lab):
+    title = foreground_control(lab, "Sessions", edge="top")
+    _, screen, _ = lab.screenshot()
+    # The icon-only action shares the title row; the trailing gutter and
+    # half button width are measured in Android logical pixels.
+    center = round(screen.width - 42 * lab.display_scale())
+    lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
+    foreground_control(lab, "Settings", edge="top")
+    foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
+
+
 def enroll(lab, host, receipt, *, enable_session=False):
-
     def tap(label, **options):
-        lab.tap(foreground_control(lab, label, **options))
-
-    def settings():
-        title = foreground_control(lab, "Sessions", edge="top")
-        _, screen, _ = lab.screenshot()
-        # The icon-only action shares the title row; the trailing gutter and
-        # half button width are measured in Android logical pixels.
-        center = round(screen.width - 42 * lab.display_scale())
-        lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
-        foreground_control(lab, "Settings", edge="top")
-        foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
+        tap_foreground(lab, label, **options)
 
     lab.shell("keep owned screen awake", "svc", "power", "stayon", "true")
     lab.launch()
@@ -331,13 +335,17 @@ def enroll(lab, host, receipt, *, enable_session=False):
     lab.key("BACK")
     require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
     require(not active_alerts(lab), "Bkpr posted before explicit pairing")
-    settings()
+    open_settings(lab)
     tap("Allow notifications")
     select_text(lab, "Allow", resource=":id/permission_allow_button")
-    wait_for(lambda: lab.focused_activity() == ACTIVITY, "Android permission flow did not return to Bkpr")
+    try:
+        wait_for(lambda: lab.focused_activity() == ACTIVITY, "Android permission flow did not return to Bkpr")
+    except TimeoutError as error:
+        raise RuntimeError(f"Android permission dialog did not return to Bkpr "
+                           f"(focus={lab.focused_activity()}, resumed={lab.top_resumed_activity()})") from error
     _, screen, _ = lab.screenshot()
     if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
-        settings()
+        open_settings(lab)
     tap("Pair notifications", save="bkpr-explicit-pair")
     tap("Advanced options")
     private_cidrs = foreground_control(lab, "Trusted private push server")
@@ -374,6 +382,19 @@ def accept(args, lab, owned, root, ca, receipt):
     install(lab, apk, PACKAGE)
     host = Host(args.pair, owned, root, ca, receipt)
     sshd, ssh_bridge = enroll(lab, host, receipt)
+    active = receipt["enrollment"]
+    updated = host.push("update", request_id="fixture-filters",
+                        destination_id=active["destination_id"], generation=active["generation"],
+                        scope={"session_id": host.session["session_id"], "workspace_id": None, "pane_id": None},
+                        kinds=["attention"])
+    require(updated["generation"] > active["generation"], "Host filters did not change revision")
+    receipt["filter_update"] = updated
+    lab.shell("stop Bkpr to discard process-local push state", "am", "force-stop", PACKAGE)
+    lab.launch()
+    open_settings(lab)
+    tap_foreground(lab, "View paired devices", beside="Pair notifications")
+    foreground_control(lab, "Notifications paired", save="bkpr-paired-after-restart", text_only=True)
+    receipt["paired_after_restart"] = True
     receipt["background"] = background(lab)
     sshd.terminate()
     sshd.wait(timeout=15)
@@ -394,8 +415,8 @@ def accept(args, lab, owned, root, ca, receipt):
         return matches[0] if len(matches) == 1 else None
 
     job = wait_for(accepted_job, "Owned HTTPS provider did not accept the notification")
-    require(job["destination_id"] == active["destination_id"] and job["generation"] == active["generation"],
-            "Notification job targeted a different enrollment")
+    require(job["destination_id"] == active["destination_id"] and job["generation"] == updated["generation"],
+            "Notification job did not use the updated filters for the original subscription")
     alert, = wait_for(lambda: active_alerts(lab), "Background Bkpr did not post a native Android notification", 45)
     heading, text = SESSION, "Question needs attention"
     require(heading in alert and text in alert and PROMPT not in alert, "Android title/status privacy did not match")
@@ -421,12 +442,22 @@ def accept(args, lab, owned, root, ca, receipt):
     require(not active_alerts(lab), "OS notification still active after the actual tap")
 
     lab.key("BACK")
-    settings()
-    tap("View paired devices")
-    tap("Revoke", save="bkpr-revoke-exact-destination")
-    tap("Confirm revoke", save="bkpr-confirm-revoke")
-    revoked = wait_for(lambda: destination("revoked"), "Visible Android Revoke did not retire the enrollment")
-    require(revoked["destination_id"] == active["destination_id"], "Revoked a different destination")
+    open_settings(lab)
+    tap_foreground(lab, "View paired devices")
+    row = foreground_control(lab, "active", save="bkpr-revoke-exact-destination")
+    _, screen, _ = lab.screenshot()
+    scale = lab.display_scale()
+    width = min(screen.width / scale, 574)
+    gutter = 14 if screen.width / scale < 345 else 18
+    # The trailing icon is centered in its 36px button inside the panel's 10px padding.
+    center = round(screen.width / 2 + (width / 2 - gutter - 10 - 18) * scale)
+    lab.tap({"label": "Revoke exact destination", "tap": (center, row["tap"][1])})
+    tap_foreground(lab, "Confirm revoke", save="bkpr-confirm-revoke")
+    revoked = wait_for(lambda: next((row for row in host.push("list")["destinations"]
+                                    if row["destination_id"] == active["destination_id"]
+                                    and row["generation"] == updated["generation"]
+                                    and row["state"] == "revoked"), None),
+                       "Visible Android Revoke did not retire the updated enrollment")
     receipt["revocation"] = revoked
     baseline = host.push("diagnostics")
     background(lab)
