@@ -3,7 +3,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     ClientAuthority, Operation, PROTOCOL_VERSION, PaneRequest, Payload, Request, Response,
-    SessionInfo,
     remote_wire::{self, Control, Hello, Welcome},
     scene_wire,
     wire::{self, Kind},
@@ -23,7 +22,7 @@ use std::{
     future::Future,
     net::{Shutdown, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     task::Poll,
     time::Duration,
 };
@@ -46,11 +45,11 @@ pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::{
     HarnessKind, NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
-    PushEndpointPolicy, PushRevision, PushSubscription, Size,
+    PushEndpointPolicy, PushRevision, PushSubscription, SessionInfo, Size,
 };
 pub use catalog::{
-    PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry, create_shell,
-    list_existing_panes, list_existing_sessions,
+    CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry,
+    create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
     ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MAX_POST_BYTES,
@@ -184,9 +183,9 @@ impl std::error::Error for AuthorityChanged {}
 
 /// Synchronous access to one non-exportable P-256 identity.
 ///
-/// The transport invokes these methods on blocking workers, never on the async I/O
-/// thread. Dropping the exchange closes its socket but cannot interrupt a provider
-/// call already in progress.
+/// The transport invokes these methods on a bounded worker independent of the SSH
+/// runtime. Dropping the exchange closes its socket and discards any result, but
+/// cannot interrupt a provider call already in progress.
 pub trait SecureSigner: Send + Sync {
     /// Return the identity's public key as DER-encoded SubjectPublicKeyInfo.
     fn public_key_spki_der(&self) -> Result<Vec<u8>>;
@@ -600,14 +599,13 @@ async fn authenticate(
         }
         UserKey::SecureSigner(secure) => {
             let provider = Arc::clone(secure);
-            let key = tokio::task::spawn_blocking(move || {
+            let key = run_secure_job(move || {
                 let spki = provider
                     .public_key_spki_der()
                     .context(AuthorityChanged("loading secure SSH identity"))?;
                 p256_verifying_key(&spki).context(AuthorityChanged("invalid secure SSH identity"))
             })
-            .await
-            .context("loading SSH user public key on the blocking worker")??;
+            .await?;
             let public_key = p256_ssh_key(&key);
             identity.check(&public_key)?;
             let mut signer = P256SshSigner { secure, key };
@@ -622,6 +620,43 @@ async fn authenticate(
         AuthorityChanged("SSH public-key authentication rejected")
     );
     Ok(())
+}
+
+type SecureJob = Box<dyn FnOnce() + Send>;
+
+// Keystore calls may outlive their exchange. A process-owned worker keeps
+// job runtime teardown independent, with at most one call and one queued job.
+static SECURE_WORKER: LazyLock<std::io::Result<mpsc::Sender<SecureJob>>> = LazyLock::new(|| {
+    let (jobs, mut queued) = mpsc::channel::<SecureJob>(1);
+    std::thread::Builder::new()
+        .name("bkpr-ssh-sign".into())
+        .spawn(move || {
+            while let Some(job) = queued.blocking_recv() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        })?;
+    Ok(jobs)
+});
+
+async fn run_secure_job<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let jobs = SECURE_WORKER
+        .as_ref()
+        .context("starting secure SSH identity worker")?;
+    let slot = jobs
+        .reserve()
+        .await
+        .context("secure SSH identity worker stopped")?;
+    let (complete, result) = oneshot::channel();
+    slot.send(Box::new(move || {
+        if !complete.is_closed() {
+            let _ = complete.send(work());
+        }
+    }));
+    result
+        .await
+        .context("secure SSH identity worker did not return a result")?
 }
 
 struct P256SshSigner<'a> {
@@ -639,14 +674,13 @@ impl russh::Signer for P256SshSigner<'_> {
         message: Vec<u8>,
     ) -> Result<Vec<u8>> {
         let secure = Arc::clone(self.secure);
-        let (mut message, der) = tokio::task::spawn_blocking(move || {
+        let (mut message, der) = run_secure_job(move || {
             let der = secure
                 .sign_p256_der(&message)
                 .context(AuthorityChanged("signing SSH user authentication"))?;
-            Ok::<_, anyhow::Error>((message, der))
+            Ok((message, der))
         })
-        .await
-        .context("signing SSH user authentication on the blocking worker")??;
+        .await?;
         let signature = Signature::from_der(&der)
             .context(AuthorityChanged("decoding P-256 SSH signature DER"))?;
         self.key
@@ -1170,10 +1204,13 @@ mod tests {
     };
     use russh::server;
     use std::{
-        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
         thread::{self, ThreadId},
     };
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, task::JoinHandle};
 
     #[test]
     fn helper_uses_existing_session_mode_and_quotes_only_the_path() {
@@ -1378,6 +1415,54 @@ mod tests {
         assert_eq!(verified, 0);
     }
 
+    #[tokio::test]
+    async fn cancelled_secure_signing_does_not_hold_job_runtime_or_socket() {
+        let (config, pin, verified, server) = start_auth_server(true).await;
+        let exec = prepare_exec(&config, &pin, ExecCommand::Helper).unwrap();
+        let (started, entered) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel::<()>(0);
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let (finished, retired) = oneshot::channel();
+        let job = thread::spawn(move || {
+            let identity = UserIdentity::secure_signer(Arc::new(TestSigner::new(
+                SignatureKind::Blocked(Mutex::new(Some(SigningGate { started, blocked }))),
+            )));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => {},
+                    _ = open_exec(&config, &identity, exec, None) => {
+                        panic!("SSH authentication completed before cancellation")
+                    }
+                }
+            });
+            drop(runtime);
+            let _ = finished.send(());
+        });
+
+        let deadline = Duration::from_secs(10);
+        timeout(deadline, entered)
+            .await
+            .expect("pinned SSH did not reach signing")
+            .unwrap();
+        cancel.send(()).unwrap();
+        let teardown = timeout(deadline, async {
+            retired.await.unwrap();
+            server.await.unwrap();
+        })
+        .await;
+        // Release the provider even on the failure path, so the old runtime
+        // behavior would fail the assertion without stranding a test worker.
+        drop(release);
+        job.join().unwrap();
+        teardown.expect("cancelled SSH did not retire while signing was blocked");
+        assert_eq!(verified.load(Relaxed), 0);
+    }
+
     #[test]
     fn replacing_an_ssh_key_cannot_change_the_identity_of_a_connected_visit() {
         let key = ed25519_test_key(3);
@@ -1417,6 +1502,12 @@ mod tests {
         Valid,
         Malformed,
         WrongKey,
+        Blocked(Mutex<Option<SigningGate>>),
+    }
+
+    struct SigningGate {
+        started: oneshot::Sender<()>,
+        blocked: std::sync::mpsc::Receiver<()>,
     }
 
     struct TestSigner {
@@ -1425,6 +1516,18 @@ mod tests {
         io_thread: ThreadId,
         loads: AtomicUsize,
         signatures: AtomicUsize,
+    }
+
+    impl TestSigner {
+        fn new(kind: SignatureKind) -> Self {
+            Self {
+                key: SigningKey::from_slice(&[1; 32]).unwrap(),
+                kind,
+                io_thread: thread::current().id(),
+                loads: AtomicUsize::new(0),
+                signatures: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl SecureSigner for TestSigner {
@@ -1437,10 +1540,16 @@ mod tests {
         fn sign_p256_der(&self, message: &[u8]) -> Result<Vec<u8>> {
             assert_ne!(thread::current().id(), self.io_thread);
             self.signatures.fetch_add(1, Relaxed);
-            let signature: Signature = match self.kind {
+            let signature: Signature = match &self.kind {
                 SignatureKind::Valid => self.key.try_sign(message)?,
                 SignatureKind::Malformed => return Ok(vec![0x30, 0x07, 0x02]),
                 SignatureKind::WrongKey => SigningKey::from_slice(&[2; 32])?.try_sign(message)?,
+                SignatureKind::Blocked(gate) => {
+                    let SigningGate { started, blocked } = gate.lock().unwrap().take().unwrap();
+                    let _ = started.send(());
+                    let _ = blocked.recv();
+                    self.key.try_sign(message)?
+                }
             };
             Ok(signature.to_der().as_bytes().to_vec())
         }
@@ -1461,16 +1570,16 @@ mod tests {
         }
     }
 
-    async fn attempt_secure_auth(
-        kind: SignatureKind,
+    async fn start_auth_server(
         matching_pin: bool,
-    ) -> (anyhow::Error, Arc<TestSigner>, usize) {
+    ) -> (Config, HostPin, Arc<AtomicUsize>, JoinHandle<()>) {
         let key = ed25519_test_key(3);
         let pin = if matching_pin {
-            key.public_key().clone()
+            HostPin::from_key(key.public_key())
         } else {
-            ed25519_test_key(4).public_key().clone()
-        };
+            HostPin::from_key(ed25519_test_key(4).public_key())
+        }
+        .unwrap();
         let server_config = Arc::new(server::Config {
             keys: vec![key],
             ..Default::default()
@@ -1489,13 +1598,15 @@ mod tests {
                 let _ = running.await;
             }
         });
-        let signer = Arc::new(TestSigner {
-            key: SigningKey::from_slice(&[1; 32]).unwrap(),
-            kind,
-            io_thread: thread::current().id(),
-            loads: AtomicUsize::new(0),
-            signatures: AtomicUsize::new(0),
-        });
+        (config, pin, verified, server)
+    }
+
+    async fn attempt_secure_auth(
+        kind: SignatureKind,
+        matching_pin: bool,
+    ) -> (anyhow::Error, Arc<TestSigner>, usize) {
+        let (config, pin, verified, server) = start_auth_server(matching_pin).await;
+        let signer = Arc::new(TestSigner::new(kind));
         let hello = Hello {
             session_name: "unused".into(),
             native_family: PROTOCOL_VERSION,
@@ -1510,12 +1621,7 @@ mod tests {
                 &config,
                 &UserIdentity::secure_signer(signer.clone()),
                 PreparedNative {
-                    exec: prepare_exec(
-                        &config,
-                        &HostPin::from_key(&pin).unwrap(),
-                        ExecCommand::Helper,
-                    )
-                    .unwrap(),
+                    exec: prepare_exec(&config, &pin, ExecCommand::Helper).unwrap(),
                     hello,
                     fence: None,
                 },

@@ -8,6 +8,7 @@ use super::{
     SessionEntry,
 };
 use anyhow::Result;
+use bkpr_foreground_transport::{CreationOutcome, SessionInfo, Size, create_shell};
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, OutgoingPage,
     Harness, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost, SessionFixture, WorkspaceFixture,
@@ -44,6 +45,8 @@ enum Refresh {
 }
 
 const RETAINED_SESSIONS: usize = 4;
+const CREATION_UNKNOWN: &str =
+    "Creation unconfirmed. Reopen this session to check before trying again.";
 
 struct WorkspaceVisit {
     panes: Arc<PaneCatalog>,
@@ -120,6 +123,7 @@ struct Catalog {
     chat: Chat,
     retained_chat: Option<RetainedChat>,
     composer: Composer,
+    unconfirmed_creations: Vec<SessionInfo>,
 }
 
 impl Catalog {
@@ -151,6 +155,7 @@ impl Catalog {
             chat: Chat::default(),
             retained_chat: None,
             composer: Composer::default(),
+            unconfirmed_creations: Vec::new(),
         }
     }
 
@@ -222,6 +227,16 @@ impl Catalog {
                 .get(session)
                 .is_some_and(|&index| sessions[index].daemon_id.as_deref() == Some(daemon))
         });
+        self.unconfirmed_creations.retain(|session| {
+            indices
+                .get(session.session_id.as_str())
+                .is_some_and(|&index| {
+                    let entry = &sessions[index];
+                    entry.running
+                        && entry.name == session.name
+                        && entry.daemon_id.as_deref() == Some(session.daemon_id.as_str())
+                })
+        });
         let (attachment_flags, shown) = session_picks(&sessions, picks);
         let still_known = |panes: &PaneCatalog| {
             indices
@@ -249,6 +264,34 @@ impl Catalog {
         self.visits
             .iter()
             .position(|visit| visit.panes.session.session_id == id)
+    }
+
+    fn cache_workspaces(&mut self, panes: PaneCatalog) -> bool {
+        let previous = self.visit_index(&panes.session.session_id);
+        if previous.is_some_and(|index| *self.visits[index].panes == panes) {
+            return false;
+        }
+        let previous = previous.and_then(|index| self.visits.remove(index));
+        let visit = WorkspaceVisit::new(panes, previous.as_ref());
+        let summaries = &self.row.summaries;
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| matches_session(&visit.panes, session))
+        {
+            summaries.set_row_data(index, visit.overview.clone());
+        }
+        if self.visits.len() == RETAINED_SESSIONS
+            && let Some(evicted) = self.visits.pop_back()
+            && let Some(index) = self
+                .sessions
+                .iter()
+                .position(|session| matches_session(&evicted.panes, session))
+        {
+            summaries.set_row_data(index, CatalogOverview::default());
+        }
+        self.visits.push_front(visit);
+        true
     }
 
     fn select_panes(&mut self, panes: Option<Arc<PaneCatalog>>) {
@@ -608,14 +651,12 @@ impl PaneBrowser {
         if self.pause_pane_focus() {
             return;
         }
-        self.runtime.borrow_mut().pause();
+        let mut runtime = self.runtime.borrow_mut();
+        runtime.pause();
+        runtime.cancel_creation();
+        drop(runtime);
         self.cancel_post();
         self.cancel_refresh();
-        if self.view.get_creating_workspace_content() {
-            self.view.set_creating_workspace_content(false);
-            self.view.set_workspace_creation_error("Creation not confirmed. Go back and reopen the session before trying again.".into());
-            self.view.set_catalog_status("Creation not confirmed. Reopen this session before trying again.".into());
-        }
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
             Page::LoadingChannels => self.pause_channel_catalog(),
@@ -648,7 +689,10 @@ impl PaneBrowser {
             return;
         }
         let notice = self.retirement_notice();
-        self.runtime.borrow_mut().pause();
+        let mut runtime = self.runtime.borrow_mut();
+        runtime.pause();
+        runtime.cancel_creation();
+        drop(runtime);
         self.clear_reader();
         self.refreshing.take();
         self.remotes.take();
@@ -703,7 +747,11 @@ impl PaneBrowser {
             Some(Refresh::Sessions(hosts)) if hosts.front().is_some_and(|id| id == host)
         );
         if selected || refreshing {
-            self.runtime.borrow_mut().pause();
+            let mut runtime = self.runtime.borrow_mut();
+            runtime.pause();
+            if selected {
+                runtime.cancel_creation();
+            }
         }
         if selected {
             self.clear_reader();
@@ -866,6 +914,7 @@ impl PaneBrowser {
     fn cancel_refresh(&self) {
         let status = match self.refreshing.take() {
             Some(Refresh::Sessions(_)) => "Showing cached sessions",
+            Some(Refresh::Workspaces) if self.creation_unconfirmed() => CREATION_UNKNOWN,
             Some(Refresh::Workspaces) => "Showing cached workspaces",
             None => return,
         };
@@ -947,14 +996,35 @@ impl PaneBrowser {
         self.remotes.borrow().selected.as_deref() == Some(host)
     }
 
+    fn creation_unconfirmed(&self) -> bool {
+        self.remotes.borrow().selected().is_some_and(|catalog| {
+            catalog
+                .panes
+                .as_ref()
+                .is_some_and(|panes| catalog.unconfirmed_creations.contains(&panes.session))
+        })
+    }
+
     fn create_shell(self: &Rc<Self>, workspace: Option<SharedString>, name: Option<String>) {
-        if self.page.get() != Page::Workspaces || !self.view.get_can_connect()
-            || self.view.get_creating_workspace_content() || self.refreshing.borrow().is_some() {
+        if self.page.get() != Page::Workspaces
+            || !self.view.get_can_connect()
+            || self.view.get_creating_workspace_content()
+            || self.refreshing.borrow().is_some()
+        {
+            return;
+        }
+        if self.creation_unconfirmed() {
+            self.view.set_workspace_creation_error(CREATION_UNKNOWN.into());
+            self.view.set_catalog_status(CREATION_UNKNOWN.into());
             return;
         }
         let remotes = self.remotes.borrow();
-        let Some(remote) = remotes.selected.as_deref().and_then(|id| remotes.connected.iter().find(|c| c.row.id == id)) else { return };
-        let Some(panes) = remote.panes.clone() else { return };
+        let Some(remote) = remotes.selected() else {
+            return;
+        };
+        let Some(panes) = remote.panes.clone() else {
+            return;
+        };
         let host = remote.row.id.clone();
         let endpoint = remote.endpoint.clone();
         drop(remotes);
@@ -963,37 +1033,111 @@ impl PaneBrowser {
         self.view.set_catalog_status("Creating…".into());
         let weak = Rc::downgrade(self);
         let requested = workspace.clone().unwrap_or_default();
-        let result = self.runtime.borrow_mut().lookup(
-            move || async move {
-                bkpr_foreground_transport::create_shell(
-                    &endpoint.config, &endpoint.pin, &endpoint.identity, &panes.session,
-                    workspace.as_deref(), name,
-                    bkpr_foreground_transport::Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+        let original = panes.clone();
+        let original_endpoint = endpoint.clone();
+        let result = self.runtime.borrow_mut().start_creation(
+            move |cancelled| async move {
+                Ok(create_shell(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    workspace.as_deref(),
+                    name,
+                    Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
                     std::time::Duration::from_secs(30),
-                ).await
+                    async {
+                        let _ = cancelled.await;
+                    },
+                )
+                .await)
             },
             move |result| {
-                if let Some(owner) = weak.upgrade() && owner.is_selected_remote(&host) {
-                    owner.finish_creation(result, requested);
-                }
+                let Some(owner) = weak.upgrade() else {
+                    return;
+                };
+                let outcome =
+                    result.unwrap_or_else(|error| CreationOutcome::Unknown(format!("{error:#}")));
+                owner.complete_creation(&host, &original_endpoint, &original, outcome, requested);
             },
         );
-        if let Err(error) = result { self.finish_creation(Err(error), "".into()); }
+        if let Err(error) = result {
+            self.creation_rejected(format!("{error:#}"));
+        }
     }
 
-    fn finish_creation(&self, result: Result<PaneCatalog>, requested: SharedString) {
-        self.view.set_creating_workspace_content(false);
-        match result {
-            Ok(panes) => {
+    fn complete_creation(
+        &self,
+        host: &str,
+        endpoint: &Arc<EndpointRequest>,
+        original: &Arc<PaneCatalog>,
+        outcome: CreationOutcome,
+        requested: SharedString,
+    ) {
+        let selected = self.is_selected_remote(host) && self.page.get() == Page::Workspaces;
+        let mut remotes = self.remotes.borrow_mut();
+        let Some(catalog) = remotes.get_mut(host).filter(|catalog| {
+            Arc::ptr_eq(&catalog.endpoint, endpoint)
+                && catalog
+                    .sessions
+                    .iter()
+                    .any(|entry| matches_session(original, entry))
+        }) else {
+            return;
+        };
+        let current = selected
+            && catalog
+                .panes
+                .as_ref()
+                .is_some_and(|panes| Arc::ptr_eq(panes, original));
+        match outcome {
+            CreationOutcome::Accepted(panes) if current => {
+                drop(remotes);
+                self.view.set_creating_workspace_content(false);
                 self.view.set_workspace_form_open(false);
                 self.apply_workspaces(panes, requested, false);
             }
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.view.set_workspace_creation_error(message.as_str().into());
-                self.view.set_catalog_status(message.into());
+            CreationOutcome::Accepted(panes) => {
+                // A receipt on the outgoing route can refresh that visit's
+                // retained snapshot, but may not overwrite a later refresh.
+                if catalog
+                    .visit_index(&original.session.session_id)
+                    .is_some_and(|index| Arc::ptr_eq(&catalog.visits[index].panes, original))
+                {
+                    catalog.cache_workspaces(panes);
+                }
             }
+            CreationOutcome::Rejected(error) if current => self.creation_rejected(error),
+            CreationOutcome::Unknown(error) => {
+                if !catalog.unconfirmed_creations.contains(&original.session) {
+                    catalog.unconfirmed_creations.push(original.session.clone());
+                }
+                if selected
+                    && catalog
+                        .panes
+                        .as_ref()
+                        .is_some_and(|panes| panes.session == original.session)
+                {
+                    self.view.set_creating_workspace_content(false);
+                    self.view.set_workspace_creation_error(
+                        slint::format!("{CREATION_UNKNOWN}\n{error}"),
+                    );
+                    self.view.set_catalog_status(CREATION_UNKNOWN.into());
+                }
+            }
+            CreationOutcome::Rejected(_) => (),
         }
+    }
+
+    fn creation_rejected(&self, message: String) {
+        self.view.set_creating_workspace_content(false);
+        self.view.set_workspace_creation_error(message.as_str().into());
+        self.view.set_catalog_status(message.into());
     }
 
     fn apply_workspaces(
@@ -1006,36 +1150,18 @@ impl PaneBrowser {
         let Some(c) = borrowed.selected_mut() else {
             return;
         };
-        let previous = c.visit_index(&panes.session.session_id);
+        c.unconfirmed_creations
+            .retain(|session| session.session_id != panes.session.session_id);
         let requested_exists = requested.is_empty()
             || panes
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.workspace_id == requested.as_str());
-        let unchanged = previous.is_some_and(|index| *c.visits[index].panes == panes);
-        if !unchanged {
-            let previous = previous.and_then(|index| c.visits.remove(index));
-            let visit = WorkspaceVisit::new(panes, previous.as_ref());
-            c.select_panes(Some(visit.panes.clone()));
-            self.publish_overview(&visit);
-            let summaries = &c.row.summaries;
-            if let Some(index) = c
-                .sessions
-                .iter()
-                .position(|session| matches_session(&visit.panes, session))
-            {
-                summaries.set_row_data(index, visit.overview.clone());
-            }
-            if c.visits.len() == RETAINED_SESSIONS
-                && let Some(evicted) = c.visits.pop_back()
-                && let Some(index) = c
-                    .sessions
-                    .iter()
-                    .position(|session| matches_session(&evicted.panes, session))
-            {
-                summaries.set_row_data(index, CatalogOverview::default());
-            }
-            c.visits.push_front(visit);
+        if c.cache_workspaces(panes) {
+            let visit = c.visits.front().expect("new workspace visit");
+            let panes = visit.panes.clone();
+            c.select_panes(Some(panes));
+            self.publish_overview(c.visits.front().expect("new workspace visit"));
         }
         drop(borrowed);
         self.view.set_catalog_status(if requested_exists {
@@ -1108,6 +1234,9 @@ impl PaneBrowser {
 
     fn select_workspace(&self, id: &str) -> bool {
         if self.page.get() != Page::Workspaces || !self.view.get_can_connect() {
+            return false;
+        }
+        if self.view.get_creating_workspace_content() {
             return false;
         }
         let mut borrowed = self.remotes.borrow_mut();
@@ -1326,6 +1455,7 @@ impl PaneBrowser {
     }
 
     fn back_to_home(&self, preserve_paint: bool) {
+        self.runtime.borrow_mut().cancel_creation();
         let removed = {
             let mut remotes = self.remotes.borrow_mut();
             let selected = remotes.selected.take();

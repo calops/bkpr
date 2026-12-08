@@ -1,9 +1,12 @@
 use super::{
-    Config, ExecCommand, HostPin, MAX_METADATA, SessionFence, SshExec, UserIdentity,
-    control_payload, disconnect_ssh, exchange, open_exec, prepare, prepare_exec, validate_identity,
+    Config, ExecCommand, HostPin, MAX_METADATA, SessionFence, SshExec, UserIdentity, control_payload,
+    disconnect_ssh, exchange, native_payload, open_exec, prepare, prepare_exec, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
-use bkpr_protocol::{Operation, PaneSpawnSpec, PaneStatus, SessionInfo, Size, SpawnDefaults, remote_wire, valid_session_name};
+use bkpr_protocol::{
+    Operation, PaneSpawnSpec, PaneStatus, RequestFailure, RequestOutcome, SessionInfo, Size,
+    SpawnDefaults, remote_wire, valid_session_name,
+};
 use russh::ChannelMsg;
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -13,6 +16,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    future::Future,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -186,9 +190,23 @@ pub async fn list_existing_panes(
     })
 }
 
+/// The outcome of one workspace or shell-window creation attempt.
+#[derive(Debug)]
+pub enum CreationOutcome {
+    /// The exact creation receipt was verified, independent of cleanup.
+    Accepted(PaneCatalog),
+    /// It is known that the creation was not dispatched.
+    Rejected(String),
+    /// Creation may have committed; refresh the exact session before another attempt.
+    Unknown(String),
+}
+
 /// Create a workspace with its first shell, or a new shell window in an existing workspace.
-/// The request is sent once to the exact selected session instance. A transport failure
-/// after dispatch does not establish whether the creation committed.
+///
+/// The request is sent once to the exact selected session instance. A verified
+/// receipt survives errors, deadline expiration and cancellation during cleanup.
+/// `cancelled` closes the owned socket; dropping this future forfeits its outcome.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_shell(
     config: &Config,
     pin: &HostPin,
@@ -198,43 +216,143 @@ pub async fn create_shell(
     name: Option<String>,
     size: Size,
     deadline: Duration,
-) -> Result<PaneCatalog> {
-    let prepared = prepare(config, pin, session.name.clone(), Some(SessionFence {
-        session_id: &session.session_id,
-        daemon_id: &session.daemon_id,
-        session_instance_id: Some(&session.session_instance_id),
-    }))?;
-    let (session, workspaces) = timeout(deadline, exchange(config, identity, prepared, None, async |client, _| {
-        let info = control_payload(client.request(&Operation::SessionInfo, MAX_METADATA).await?)?;
-        let defaults: SpawnDefaults = serde_json::from_value(
-            info.get("spawn_defaults").context("Session has no spawn defaults")?.clone(),
+    cancelled: impl Future<Output = ()>,
+) -> CreationOutcome {
+    settle_creation(session, cancelled, async |progress| {
+        let prepared = prepare(
+            config,
+            pin,
+            session.name.clone(),
+            Some(SessionFence {
+                session_id: &session.session_id,
+                daemon_id: &session.daemon_id,
+                session_instance_id: Some(&session.session_instance_id),
+            }),
         )?;
-        let spec = PaneSpawnSpec {
-            argv: defaults.argv,
-            cwd: defaults.cwd,
-            home: defaults.home,
-            isolated_environment: defaults.isolated_environment,
-            size,
-            title: None,
-        };
-        let operation = if let Some(id) = workspace {
-            let current = control_payload(client.request(&Operation::Inspect, MAX_METADATA).await?)?;
-            let revision = current.pointer("/registry/workspaces").and_then(Value::as_array)
-                .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id)))
-                .and_then(|row| row["revision"].as_u64()).context("Workspace no longer exists")?;
-            Operation::WindowCreate { workspace_id: id.into(), expected_revision: revision, name, spec }
-        } else {
-            Operation::WorkspaceCreate { name, initial: Some(spec) }
-        };
-        let created = control_payload(client.request(&operation, MAX_METADATA).await?)
-            .context("Creation not confirmed; refresh before trying again")?;
-        let pane = created["pane_id"].as_str().context("Creation receipt omitted the new pane")?;
-        let workspaces = project_panes(created.clone())?;
-        ensure!(workspaces.iter().any(|entry| workspace.is_none_or(|id| entry.workspace_id == id)
-            && entry.panes.iter().any(|entry| entry.pane_id == pane)), "Creation receipt did not confirm the requested pane owner");
-        Ok(workspaces)
-    })).await.context("Creation deadline expired; refresh before trying again")??;
-    Ok(PaneCatalog { session, workspaces })
+        timeout(
+            deadline,
+            exchange(config, identity, prepared, None, async |client, _| {
+                let mut info =
+                    control_payload(client.request(&Operation::SessionInfo, MAX_METADATA).await?)?;
+                let defaults: SpawnDefaults = serde_json::from_value(
+                    info.as_object_mut()
+                        .and_then(|object| object.remove("spawn_defaults"))
+                        .context("Session has no spawn defaults")?,
+                )?;
+                let spec = PaneSpawnSpec {
+                    argv: defaults.argv,
+                    cwd: defaults.cwd,
+                    home: defaults.home,
+                    isolated_environment: defaults.isolated_environment,
+                    size,
+                    title: None,
+                };
+                let operation = if let Some(id) = workspace {
+                    let current =
+                        control_payload(client.request(&Operation::Inspect, MAX_METADATA).await?)?;
+                    let revision = current
+                        .pointer("/registry/workspaces")
+                        .and_then(Value::as_array)
+                        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id)))
+                        .and_then(|row| row["revision"].as_u64())
+                        .context("Workspace no longer exists")?;
+                    Operation::WindowCreate {
+                        workspace_id: id.into(),
+                        expected_revision: revision,
+                        name,
+                        spec,
+                    }
+                } else {
+                    Operation::WorkspaceCreate {
+                        name,
+                        initial: Some(spec),
+                    }
+                };
+                let response = client
+                    .request_response(&operation, MAX_METADATA, || {
+                        *progress = CreationProgress::Dispatched;
+                        Ok(())
+                    })
+                    .await?;
+                if !response.ok
+                    && response.result.is_none()
+                    && matches!(
+                        response.failure,
+                        Some(RequestFailure::Busy { .. })
+                            | Some(RequestFailure::SessionClosing {
+                                outcome: RequestOutcome::NotDispatched,
+                            })
+                    )
+                {
+                    *progress = CreationProgress::BeforeDispatch;
+                }
+                let created = control_payload(native_payload(response)?)?;
+                *progress = CreationProgress::Verified(creation_receipt(created, workspace)?);
+                Ok(())
+            }),
+        )
+        .await
+        .context("foreground SSH creation deadline expired")??;
+        Ok(())
+    })
+    .await
+}
+
+enum CreationProgress {
+    BeforeDispatch,
+    Dispatched,
+    Verified(Vec<WorkspaceEntry>),
+}
+
+async fn settle_creation(
+    session: &SessionInfo,
+    cancelled: impl Future<Output = ()>,
+    exchange: impl AsyncFnOnce(&mut CreationProgress) -> Result<()>,
+) -> CreationOutcome {
+    let mut progress = CreationProgress::BeforeDispatch;
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => Err(anyhow::anyhow!("foreground SSH creation cancelled")),
+        result = exchange(&mut progress) => result,
+    };
+    match progress {
+        CreationProgress::Verified(workspaces) => CreationOutcome::Accepted(PaneCatalog {
+            session: session.clone(),
+            workspaces,
+        }),
+        CreationProgress::BeforeDispatch => CreationOutcome::Rejected(format!(
+            "{:#}",
+            result.expect_err("the creation exchange ended without a receipt")
+        )),
+        CreationProgress::Dispatched => CreationOutcome::Unknown(format!(
+            "{:#}",
+            result.expect_err("the creation exchange ended without a receipt")
+        )),
+    }
+}
+
+fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<Vec<WorkspaceEntry>> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        workspace_id: String,
+        window_id: String,
+        pane_id: String,
+        registry: RegistryMetadata,
+    }
+    let receipt: Receipt =
+        serde_json::from_value(value).context("decoding the native creation receipt")?;
+    let workspaces = project_registry(receipt.registry)?;
+    ensure!(
+        workspace.is_none_or(|id| id == receipt.workspace_id.as_str())
+            && workspaces.iter().any(|entry| {
+                entry.workspace_id == receipt.workspace_id
+                    && entry.panes.iter().any(|entry| {
+                        entry.window_id == receipt.window_id && entry.pane_id == receipt.pane_id
+                    })
+            }),
+        "Creation receipt did not confirm the requested pane owner"
+    );
+    Ok(workspaces)
 }
 
 pub(super) async fn collect_exec_output(
@@ -419,9 +537,14 @@ struct RepositoryMetadata {
 }
 
 fn project_panes(value: Value) -> Result<Vec<WorkspaceEntry>> {
-    let RegistryReply {
-        registry: RegistryMetadata { workspaces, panes },
-    } = serde_json::from_value(value).context("decoding native pane catalog registry")?;
+    let reply: RegistryReply =
+        serde_json::from_value(value).context("decoding native pane catalog registry")?;
+    project_registry(reply.registry)
+}
+
+fn project_registry(
+    RegistryMetadata { workspaces, panes }: RegistryMetadata,
+) -> Result<Vec<WorkspaceEntry>> {
     let mut workspace_ids = HashSet::with_capacity(workspaces.len());
     for workspace in &workspaces {
         validate_identity(&workspace.id, "workspace ID")?;
@@ -651,6 +774,93 @@ mod tests {
                  "workspace_id": null, "window_id": null}
             ]
         }})
+    }
+
+    fn created_window() -> Value {
+        let mut receipt = registry();
+        receipt["workspace_id"] = json!("workspace-b");
+        receipt["window_id"] = json!("window-b");
+        receipt["pane_id"] = json!("running");
+        receipt
+    }
+
+    #[test]
+    fn creation_receipt_requires_the_exact_workspace_window_and_pane() {
+        assert!(creation_receipt(created_window(), Some("workspace-b")).is_ok());
+        assert!(creation_receipt(created_window(), Some("workspace-a")).is_err());
+        for (field, wrong) in [
+            ("workspace_id", "workspace-a"),
+            ("window_id", "window-a"),
+            ("pane_id", "exited"),
+        ] {
+            let mut receipt = created_window();
+            receipt[field] = json!(wrong);
+            assert!(creation_receipt(receipt, None).is_err());
+        }
+    }
+
+    fn exact_session() -> SessionInfo {
+        SessionInfo {
+            name: "live".into(),
+            session_id: "session".into(),
+            daemon_id: "daemon".into(),
+            session_instance_id: "instance".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_creation_survives_failed_or_cancelled_cleanup() {
+        let session = exact_session();
+        for cancel in [false, true] {
+            let (stop, cancelled) = tokio::sync::oneshot::channel();
+            let outcome = settle_creation(
+                &session,
+                async {
+                    let _ = cancelled.await;
+                },
+                async |progress| {
+                    *progress = CreationProgress::Verified(creation_receipt(
+                        created_window(),
+                        Some("workspace-b"),
+                    )?);
+                    if cancel {
+                        stop.send(()).unwrap();
+                        std::future::pending().await
+                    } else {
+                        bail!("could not detach")
+                    }
+                },
+            )
+            .await;
+            let CreationOutcome::Accepted(catalog) = outcome else {
+                panic!("verified creation was lost: {outcome:?}");
+            };
+            assert_eq!(catalog.session, session);
+            assert_eq!(catalog.workspaces[1].panes[0].pane_id, "running");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_creation_is_unknown_only_if_dispatch_could_have_begun() {
+        let session = exact_session();
+        assert!(matches!(
+            settle_creation(&session, async {}, async |_| panic!("already cancelled")).await,
+            CreationOutcome::Rejected(_)
+        ));
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        assert!(matches!(
+            settle_creation(
+                &session,
+                async { cancelled.await.unwrap() },
+                async |progress| {
+                    *progress = CreationProgress::Dispatched;
+                    stop.send(()).unwrap();
+                    std::future::pending().await
+                },
+            )
+            .await,
+            CreationOutcome::Unknown(_)
+        ));
     }
 
     #[test]

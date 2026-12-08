@@ -65,7 +65,8 @@ pub struct ForegroundRuntime {
     worker: Worker,
     input_generation: Rc<Cell<u64>>,
     chat_lookup: Option<FiniteWork>,
-    chat_post: Option<FiniteWork>,
+    chat_post: Option<WriteWork>,
+    creation: Option<WriteWork>,
 }
 
 impl ForegroundRuntime {
@@ -85,6 +86,7 @@ impl ForegroundRuntime {
             input_generation: Rc::new(Cell::new(0)),
             chat_lookup: None,
             chat_post: None,
+            creation: None,
         })
     }
 
@@ -261,14 +263,26 @@ impl ForegroundRuntime {
 
     fn start_chat_post<T: Send + 'static, F: Future<Output = Result<T>>>(
         &mut self,
-        operation: impl FnOnce() -> F + Send + 'static,
+        operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
         completed: impl FnOnce(Result<T>) + 'static,
     ) -> Result<()> {
-        FiniteWork::start(&mut self.chat_post, operation, completed)
+        WriteWork::start(&mut self.chat_post, operation, completed)
     }
 
     fn cancel_chat_post(&mut self) {
-        FiniteWork::cancel(&mut self.chat_post);
+        WriteWork::stop(&mut self.chat_post);
+    }
+
+    fn start_creation<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        WriteWork::start(&mut self.creation, operation, completed)
+    }
+
+    fn cancel_creation(&mut self) {
+        WriteWork::stop(&mut self.creation);
     }
 
     fn watch_chat<F: Future<Output = Result<()>>>(
@@ -338,11 +352,14 @@ impl ForegroundRuntime {
         };
         self.pause();
         self.cancel_chat_post();
+        self.cancel_creation();
         let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
         let post = self.chat_post.map(|post| post.worker.join());
+        let creation = self.creation.map(|creation| creation.worker.join());
         self.worker.join()?;
         chat.transpose()?;
         post.transpose()?;
+        creation.transpose()?;
         outcome
             .and_then(|state| state.result.borrow_mut().try_recv().ok())
             .unwrap_or(Ok(()))
@@ -406,8 +423,47 @@ impl FiniteWork {
     }
 }
 
+struct WriteWork {
+    task: Option<CatalogTask>,
+    worker: Worker,
+    running: Rc<Cell<bool>>,
+}
+
+impl WriteWork {
+    fn start<T: Send + 'static, F: Future<Output = Result<T>>>(
+        slot: &mut Option<Self>,
+        operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        if slot.is_none() {
+            *slot = Some(Self {
+                task: None,
+                worker: Worker::new()?,
+                running: Rc::new(Cell::new(false)),
+            });
+        }
+        let work = slot.as_mut().expect("finite foreground write worker");
+        anyhow::ensure!(!work.running.get(), "previous write is still being resolved");
+        let running = work.running.clone();
+        work.task = Some(work.worker.finite(operation, move |result| {
+            running.set(false);
+            completed(result);
+        })?);
+        work.running.set(true);
+        Ok(())
+    }
+
+    fn stop(slot: &mut Option<Self>) {
+        // The operation owns the cancellation race and returns its already
+        // verified receipt even if the socket is closed before detach completes.
+        if let Some(task) = slot.as_mut().and_then(|work| work.task.as_mut()) {
+            task.stop.take();
+        }
+    }
+}
+
 struct CatalogTask {
-    _stop: oneshot::Sender<()>,
+    stop: Option<oneshot::Sender<()>>,
     ui: Option<slint::JoinHandle<()>>,
 }
 
@@ -640,6 +696,23 @@ impl Worker {
         operation: impl FnOnce() -> F + Send + 'static,
         completed: impl FnOnce(Result<T>) + 'static,
     ) -> Result<CatalogTask> {
+        self.finite(
+            move |closed| async move {
+                tokio::select! {
+                    biased;
+                    _ = closed => Err(anyhow!("foreground catalog cancelled")),
+                    result = operation() => result,
+                }
+            },
+            completed,
+        )
+    }
+
+    fn finite<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &self,
+        operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<CatalogTask> {
         let (stop, closed) = oneshot::channel::<()>();
         let (finished, result) = oneshot::channel::<Result<T>>();
         let ui = slint::spawn_local(async move {
@@ -651,7 +724,7 @@ impl Worker {
             );
         })?;
         let task = CatalogTask {
-            _stop: stop,
+            stop: Some(stop),
             ui: Some(ui),
         };
         self.submit(move || {
@@ -659,15 +732,7 @@ impl Worker {
                 .enable_all()
                 .build()
                 .map_err(anyhow::Error::from)
-                .and_then(|rt| {
-                    rt.block_on(async move {
-                        tokio::select! {
-                            biased;
-                            _ = closed => Err(anyhow!("foreground catalog cancelled")),
-                            result = operation() => result,
-                        }
-                    })
-                });
+                .and_then(|rt| rt.block_on(async move { operation(closed).await }));
             let _ = finished.send(outcome);
         })?;
         Ok(task)

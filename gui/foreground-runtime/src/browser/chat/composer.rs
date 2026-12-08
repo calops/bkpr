@@ -1,9 +1,10 @@
 use super::{Catalog, PaneBrowser};
+use crate::{EndpointRequest, browser::Page};
 use bkpr_foreground_transport::{
     ChannelEntry, MAX_POST_BYTES, PaneCatalog, PostOutcome, new_post_key, post_channel,
 };
 use slint::SharedString;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 // Refuse a new draft rather than evicting an existing unsent one.
 const MAX_DRAFTS: usize = 32;
@@ -304,67 +305,89 @@ impl PaneBrowser {
         };
         let weak = Rc::downgrade(self);
         let started = self.runtime.borrow_mut().start_chat_post(
-            move || async move {
-                let key = match new_post_key() {
-                    Ok(key) => key,
-                    Err(error) => return Ok(PostOutcome::Rejected(format!("{error:#}"))),
-                };
-                Ok(post_channel(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &panes.session,
-                    &channel,
-                    text.to_string(),
-                    key,
-                    super::LOOKUP_DEADLINE,
-                )
-                .await)
+            {
+                let endpoint = endpoint.clone();
+                move |cancelled| async move {
+                    let key = match new_post_key() {
+                        Ok(key) => key,
+                        Err(error) => return Ok(PostOutcome::Rejected(format!("{error:#}"))),
+                    };
+                    Ok(post_channel(
+                        &endpoint.config,
+                        &endpoint.pin,
+                        &endpoint.identity,
+                        &panes.session,
+                        &channel,
+                        text.to_string(),
+                        key,
+                        super::LOOKUP_DEADLINE,
+                        async {
+                            let _ = cancelled.await;
+                        },
+                    )
+                    .await)
+                }
             },
-            move |result| {
-                if let Some(owner) = weak.upgrade()
-                    && owner.is_selected_remote(&host)
-                {
-                    let outcome =
-                        result.unwrap_or_else(|error| PostOutcome::Unknown(format!("{error:#}")));
-                    owner.complete_post(outcome);
+            {
+                let host = host.clone();
+                let endpoint = endpoint.clone();
+                move |result| {
+                    if let Some(owner) = weak.upgrade() {
+                        let outcome =
+                            result.unwrap_or_else(|error| PostOutcome::Unknown(format!("{error:#}")));
+                        owner.complete_post(&host, &endpoint, outcome);
+                    }
                 }
             },
         );
         if let Err(error) = started {
-            self.complete_post(PostOutcome::Rejected(format!("{error:#}")));
+            self.complete_post(&host, &endpoint, PostOutcome::Rejected(format!("{error:#}")));
         }
     }
 
-    fn complete_post(self: &Rc<Self>, outcome: PostOutcome) {
+    fn complete_post(
+        self: &Rc<Self>,
+        host: &str,
+        endpoint: &Arc<EndpointRequest>,
+        outcome: PostOutcome,
+    ) {
+        let selected = self.is_selected_remote(host);
+        let visible = selected && self.page.get() == Page::History;
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.get_mut(host).filter(|catalog| {
+            Arc::ptr_eq(&catalog.endpoint, endpoint) && catalog.composer.pending().is_some()
+        }) else {
+            return;
+        };
         let phase = match outcome {
             // The live watch alone admits new posts to the timeline.
             PostOutcome::Accepted(_) => Phase::Accepted,
             PostOutcome::Rejected(error) => Phase::Rejected(error),
             PostOutcome::Unknown(_) => Phase::Unknown,
             PostOutcome::CannotPost(error) => {
-                self.reject_post_access(error);
+                self.reject_post_access(catalog, visible, error);
                 return;
             }
             PostOutcome::AuthorityChanged(error) => {
-                if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-                    catalog.composer.finish(Phase::Rejected(error.clone()));
+                let message = slint::format!("Connection authority changed: {error}");
+                catalog.composer.finish(Phase::Rejected(error));
+                drop(borrowed);
+                if selected {
+                    self.selected_authority_failed(message, "");
+                } else {
+                    self.host_failed(host, message, true);
                 }
-                self.selected_authority_failed(
-                    slint::format!("Connection authority changed: {error}"),
-                    "",
-                );
                 return;
             }
         };
-        let mut borrowed = self.remotes.borrow_mut();
-        if let Some(catalog) = borrowed.selected_mut() {
-            let clear_selected = matches!(phase, Phase::Accepted)
-                && catalog.composer.pending().is_some_and(|index| {
-                    writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
-                        == Some(catalog.composer.drafts[index].target())
-                });
-            catalog.composer.finish(phase);
+        let clear_selected = visible
+            && matches!(phase, Phase::Accepted)
+            && catalog.composer.pending().is_some_and(|index| {
+                writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+                    == Some(catalog.composer.drafts[index].target())
+            });
+        catalog.composer.finish(phase);
+        if visible {
             if clear_selected {
                 self.restore_composer_text(catalog);
             }
@@ -372,11 +395,7 @@ impl PaneBrowser {
         }
     }
 
-    fn reject_post_access(&self, error: String) {
-        let mut borrowed = self.remotes.borrow_mut();
-        let Some(catalog) = borrowed.selected_mut() else {
-            return;
-        };
+    fn reject_post_access(&self, catalog: &mut Catalog, visible: bool, error: String) {
         let Some(index) = catalog.composer.pending() else {
             return;
         };
@@ -385,31 +404,40 @@ impl PaneBrowser {
             return;
         };
         let denied_target = denied.target();
-        let selected = catalog.chat.selected.as_mut().is_some_and(|channel| {
+        let mark_read_only = |channel: &mut ChannelEntry| {
             if Target::new(panes, channel) == denied_target {
                 channel.can_post = false;
                 true
             } else {
                 false
             }
-        });
-        if let Some(channels) = &mut catalog.chat.channels {
-            for channel in channels
-                .first
-                .channels
-                .iter_mut()
-                .chain(channels.page.iter_mut().flat_map(|page| &mut page.channels))
-            {
-                if Target::new(panes, channel) == denied_target {
-                    channel.can_post = false;
+        };
+        let mut selected = false;
+        for (index, chat) in std::iter::once(&mut catalog.chat)
+            .chain(catalog.retained_chat.iter_mut().map(|retained| &mut retained.chat))
+            .enumerate()
+        {
+            if chat.selected.as_mut().is_some_and(mark_read_only) && index == 0 {
+                selected = true;
+            }
+            if let Some(channels) = &mut chat.channels {
+                for channel in channels
+                    .first
+                    .channels
+                    .iter_mut()
+                    .chain(channels.page.iter_mut().flat_map(|page| &mut page.channels))
+                {
+                    mark_read_only(channel);
                 }
             }
         }
-        self.publish_composer(catalog);
-        if selected {
-            self.restore_composer_text(catalog);
-            self.view
-                .set_chat_post_status(slint::format!("Not sent: {error}"));
+        if visible {
+            self.publish_composer(catalog);
+            if selected {
+                self.restore_composer_text(catalog);
+                self.view
+                    .set_chat_post_status(slint::format!("Not sent: {error}"));
+            }
         }
     }
 
@@ -428,14 +456,7 @@ impl PaneBrowser {
     }
 
     pub(in crate::browser) fn cancel_post(&self) {
-        let mut borrowed = self.remotes.borrow_mut();
-        if let Some(catalog) = borrowed.selected_mut()
-            && catalog.composer.pending().is_some()
-        {
-            self.runtime.borrow_mut().cancel_chat_post();
-            catalog.composer.finish(Phase::Unknown);
-            self.publish_composer(catalog);
-        }
+        self.runtime.borrow_mut().cancel_chat_post();
     }
 }
 
@@ -450,6 +471,46 @@ mod tests {
             instance: "instance",
             workspace: "workspace",
             channel,
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn late_verified_post_clears_the_draft_after_back_or_focus_loss() {
+        use crate::browser::reconnect::tests::{browser, workspace_visit};
+        use bkpr_foreground_transport::MessageEntry;
+
+        let owner = browser();
+        let (host, endpoint, _) = workspace_visit(&owner);
+        let desk = target("desk");
+        for back in [true, false] {
+            owner.show(Page::History);
+            {
+                let mut remotes = owner.remotes.borrow_mut();
+                let composer = &mut remotes.get_mut(&host).unwrap().composer;
+                composer.edit(desk, "one post".into()).unwrap();
+                assert!(composer.begin(desk).is_some());
+            }
+            if back {
+                owner.back(false);
+            } else {
+                owner.pause_focus();
+            }
+            owner.complete_post(
+                &host,
+                &endpoint,
+                PostOutcome::Accepted(MessageEntry {
+                    author: "User".into(),
+                    text: "one post".into(),
+                    sequence: 1,
+                    attachments: Vec::new(),
+                }),
+            );
+            let remotes = owner.remotes.borrow();
+            let composer = &remotes.get(&host).unwrap().composer;
+            let draft = &composer.drafts[composer.index(desk).unwrap()];
+            assert!(matches!(draft.phase, Phase::Accepted));
+            assert!(draft.text.is_empty());
         }
     }
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::{HostProfile, UserIdentity, browser::Refresh};
-use bkpr_foreground_transport::HostProfiles;
+use bkpr_foreground_transport::{
+    CreationOutcome, HostProfiles, PaneCatalog, SessionInfo, WorkspaceEntry,
+};
 use bkpr_mobile_preview::{CatalogRoute, ForegroundPane, Recording};
 use slint::{
     ComponentHandle, Model, PlatformError,
@@ -27,7 +29,7 @@ impl Platform for Headless {
     }
 }
 
-fn browser() -> Rc<PaneBrowser> {
+pub(in crate::browser) fn browser() -> Rc<PaneBrowser> {
     // No event-loop proxy: drive network completions without wall clock or SSH.
     set_platform(Box::new(Headless)).unwrap();
     window()
@@ -121,6 +123,103 @@ fn connected(profile: &SavedProfile, sessions: Vec<SessionEntry>) -> DiscoveryRe
         }),
         sessions,
     ))
+}
+
+pub(in crate::browser) fn workspace_visit(
+    owner: &PaneBrowser,
+) -> (SharedString, Arc<EndpointRequest>, Arc<PaneCatalog>) {
+    let settings = Settings::new();
+    let profile = settings.add("127.0.0.1");
+    let host: SharedString = profile.id().into();
+    let session = session("session", "local", "daemon");
+    let panes = PaneCatalog {
+        session: SessionInfo {
+            session_id: session.session_id.clone(),
+            name: session.name.clone(),
+            daemon_id: session.daemon_id.clone().unwrap(),
+            session_instance_id: "instance".into(),
+        },
+        workspaces: vec![WorkspaceEntry {
+            workspace_id: "workspace".into(),
+            workspace_name: "Workspace".into(),
+            panes: Vec::new(),
+        }],
+    };
+    let (endpoint, sessions) = connected(&profile, vec![session]).unwrap();
+    {
+        let mut remotes = owner.remotes.borrow_mut();
+        remotes.connected.push(Catalog::new(
+            host.clone(),
+            endpoint.clone(),
+            sessions,
+            &[],
+        ));
+        remotes.selected = Some(host.clone());
+    }
+    owner.view.set_can_connect(true);
+    owner.show(Page::Workspaces);
+    owner.apply_workspaces(panes, "".into(), false);
+    let panes = owner
+        .remotes
+        .borrow()
+        .selected()
+        .unwrap()
+        .panes
+        .clone()
+        .unwrap();
+    (host, endpoint, panes)
+}
+
+#[test]
+fn unknown_creation_blocks_both_write_routes_until_a_fresh_catalog_arrives() {
+    let owner = browser();
+    let (host, endpoint, panes) = workspace_visit(&owner);
+    owner.complete_creation(
+        &host,
+        &endpoint,
+        &panes,
+        CreationOutcome::Unknown("no receipt".into()),
+        "".into(),
+    );
+    owner.back(false);
+    owner.remotes.borrow_mut().selected = Some(host);
+    owner.show(Page::Workspaces);
+    owner.refreshing.replace(Some(Refresh::Workspaces));
+    owner.cancel_refresh();
+    for (workspace, name) in [
+        (None, Some("A workspace".into())),
+        (Some("workspace".into()), None),
+    ] {
+        owner.create_shell(workspace, name);
+        assert!(!owner.view.get_creating_workspace_content());
+        assert!(owner.creation_unconfirmed());
+    }
+    owner.apply_workspaces((*panes).clone(), "".into(), false);
+    assert!(!owner.creation_unconfirmed());
+}
+
+#[test]
+fn late_verified_creation_updates_the_retained_visit_without_navigation() {
+    let owner = browser();
+    let (host, endpoint, panes) = workspace_visit(&owner);
+    owner.back(false);
+    let mut created = (*panes).clone();
+    created.workspaces.push(WorkspaceEntry {
+        workspace_id: "new".into(),
+        workspace_name: "New workspace".into(),
+        panes: Vec::new(),
+    });
+    owner.complete_creation(
+        &host,
+        &endpoint,
+        &panes,
+        CreationOutcome::Accepted(created),
+        "".into(),
+    );
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+    let remotes = owner.remotes.borrow();
+    let visit = remotes.get(&host).unwrap().visits.front().unwrap();
+    assert_eq!(visit.panes.workspaces.last().unwrap().workspace_id, "new");
 }
 
 fn status(owner: &PaneBrowser, id: &str) -> RemoteConnectionStatus {

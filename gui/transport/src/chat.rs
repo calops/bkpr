@@ -11,7 +11,7 @@ use bkpr_protocol::{
         ChannelSubscriptionStatus, ChannelSummary, MAX_PAGE_LIMIT, MAX_WAIT_MS, ParticipantKind,
     },
 };
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -151,11 +151,11 @@ pub fn new_post_key() -> Result<String> {
 
 /// Submit exactly one plain-text user post to the selected live workspace channel.
 ///
-/// The caller supplies and retains the idempotency key and binds it to the original
-/// text and selection. The deadline covers connect through detach, but a validated
-/// commit receipt still counts if cleanup fails. Like other exchanges, dropping
-/// this future closes its socket; once posting could have begun, cancellation is
-/// ambiguous to the caller. No post is automatically replayed.
+/// The caller retains the key bound to the original text and selection. The
+/// deadline and `cancelled` both cover connection through detach; a validated
+/// receipt still counts if cleanup fails or is cancelled. Cancellation closes
+/// the socket and reports ambiguity only if dispatch could have begun. Dropping
+/// the entire future forfeits its outcome. No post is automatically replayed.
 #[allow(clippy::too_many_arguments)]
 pub async fn post_channel(
     config: &Config,
@@ -166,12 +166,12 @@ pub async fn post_channel(
     text: String,
     idempotency_key: String,
     deadline: Duration,
+    cancelled: impl Future<Output = ()>,
 ) -> PostOutcome {
     if !selected.can_post || selected.direct {
         return PostOutcome::CannotPost("selected channel is read-only".to_owned());
     }
-    let mut progress = PostProgress::BeforeDispatch;
-    let result = async {
+    settle_post(cancelled, async |progress| {
         validate_identity(&selected.workspace_id, "workspace ID")?;
         let request = ChannelRequest::PostUser {
             channel_id: selected.id.clone(),
@@ -193,7 +193,7 @@ pub async fn post_channel(
             deadline,
             exchange(config, identity, prepared, None, async |client, _| {
                 if !verify_post_scope(client, selected).await? {
-                    progress = PostProgress::Resolved(PostOutcome::CannotPost(
+                    *progress = PostProgress::Resolved(PostOutcome::CannotPost(
                         "selected channel is now read-only".to_owned(),
                     ));
                     return Ok(());
@@ -201,7 +201,7 @@ pub async fn post_channel(
                 let operation = Operation::Channels { request };
                 let response = client
                     .request_response(&operation, MAX_ACK, || {
-                        progress = PostProgress::Dispatched;
+                        *progress = PostProgress::Dispatched;
                         Ok(())
                     })
                     .await?;
@@ -211,22 +211,34 @@ pub async fn post_channel(
                 else {
                     unreachable!();
                 };
-                progress = PostProgress::Resolved(post_outcome(response, &selected.id, post.text));
+                *progress = PostProgress::Resolved(post_outcome(response, &selected.id, post.text));
                 Ok(())
             }),
         )
         .await
         .context("foreground SSH post deadline expired")??;
         Ok(())
-    }
-    .await;
-    progress.finish(result)
+    })
+    .await
 }
 
 enum PostProgress {
     BeforeDispatch,
     Dispatched,
     Resolved(PostOutcome),
+}
+
+async fn settle_post(
+    cancelled: impl Future<Output = ()>,
+    exchange: impl AsyncFnOnce(&mut PostProgress) -> Result<()>,
+) -> PostOutcome {
+    let mut progress = PostProgress::BeforeDispatch;
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => Err(anyhow::anyhow!("foreground SSH post cancelled")),
+        result = exchange(&mut progress) => result,
+    };
+    progress.finish(result)
 }
 
 impl PostProgress {
@@ -274,7 +286,13 @@ fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> Pos
         && message.sequence != 0
         && message.attachments.is_empty()
         && message.intent == Default::default()
-        && message.mentions.is_empty()
+        && match (&message.coordinator_addressee, message.mentions.as_slice()) {
+            (None, []) => true,
+            (Some(holder), [id]) => {
+                holder.kind == ParticipantKind::Agent && &holder.id == id && !id.as_ref().is_empty()
+            }
+            _ => false,
+        }
         && message.mention_spans.is_empty()
         && message.reply_to.is_none()
         && message.source.is_none()
@@ -937,6 +955,76 @@ mod tests {
                 .finish(Err(anyhow::anyhow!("could not detach"))),
             PostOutcome::Accepted(message) if message.sequence == 4
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_post_cleanup_keeps_the_verified_receipt() {
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let outcome = settle_post(
+            async { cancelled.await.unwrap() },
+            async |progress| {
+                *progress = PostProgress::Resolved(PostOutcome::Accepted(MessageEntry {
+                    author: "Author".into(),
+                    text: "exact text".into(),
+                    sequence: 4,
+                    attachments: Vec::new(),
+                }));
+                stop.send(()).unwrap();
+                std::future::pending().await
+            },
+        )
+        .await;
+        assert!(matches!(outcome, PostOutcome::Accepted(message) if message.sequence == 4));
+    }
+
+    #[test]
+    fn plain_post_receipt_allows_only_the_exact_implicit_coordinator_mention() {
+        let desk = ChannelId("desk".into());
+        let ChannelResponse::History { mut messages, .. } = history(desk.as_ref(), &[7], None, None)
+        else {
+            unreachable!();
+        };
+        let mut message = messages.pop().unwrap().message;
+        let coordinator = Participant {
+            id: ParticipantId("coordinator-id".into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Coordinator".into(),
+        };
+        let outcome = |message| {
+            post_outcome(
+                Response {
+                    version: bkpr_protocol::PROTOCOL_VERSION,
+                    ok: true,
+                    result: Some(Payload::Channels(ChannelResponse::Posted {
+                        channel_id: Some(desk.clone()),
+                        message,
+                        wake_count: 1,
+                        attention: false,
+                    })),
+                    error: None,
+                    failure: None,
+                },
+                &desk,
+                "plain body".into(),
+            )
+        };
+        message.mentions.push(coordinator.id.clone());
+        assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
+        message.coordinator_addressee = Some(coordinator.clone());
+        assert!(matches!(outcome(message.clone()), PostOutcome::Accepted(post)
+            if post.text == "plain body" && post.sequence == 7));
+        message.mentions.clear();
+        assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
+        message.mentions.push(ParticipantId("unrelated-agent".into()));
+        assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
+        message.mentions.push(coordinator.id.clone());
+        assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
+        message.mentions.remove(0);
+        message.coordinator_addressee = Some(Participant {
+            kind: ParticipantKind::User,
+            ..coordinator
+        });
+        assert!(matches!(outcome(message), PostOutcome::Unknown(_)));
     }
 
     #[test]
