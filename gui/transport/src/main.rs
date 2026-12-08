@@ -13,7 +13,7 @@ use std::{io::Write, path::PathBuf, time::Duration};
     group(ArgGroup::new("mode").required(true).args(["session", "list_sessions", "list_panes"])),
 )]
 struct Args {
-    /// JSON with address (IP:port), username, and absolute remote_bkpr_bin.
+    /// JSON with address (DNS name or IP, optional port), username, and optional remote_bkpr_bin.
     #[arg(long)]
     config: PathBuf,
     /// Exact server host key in OpenSSH .pub format, provisioned out of band.
