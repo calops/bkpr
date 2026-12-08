@@ -116,6 +116,7 @@ impl Connection {
             id: id.into(),
             enabled: true,
             status,
+            busy: matches!(self.phase, Phase::Discovering(..)),
             message,
         }
     }
@@ -132,6 +133,7 @@ pub(super) struct Connections {
     foreground: bool,
     generation: u64,
     verification: Option<Verification>,
+    verification_errors: HashMap<SharedString, SharedString>,
 }
 
 impl Connections {
@@ -255,6 +257,7 @@ impl PaneBrowser {
             connections.saved.retain(|saved| saved.id() != host);
             connections.enabled.remove(host);
             connections.disabling.remove(host);
+            connections.verification_errors.remove(host);
         }
         if !self.retire_remote(host) {
             self.publish_connections();
@@ -395,6 +398,7 @@ impl PaneBrowser {
             else {
                 return;
             };
+            connections.verification_errors.remove(host);
             connections.generation += 1;
             let generation = connections.generation;
             let address = profile.profile().address().clone();
@@ -445,8 +449,9 @@ impl PaneBrowser {
         match result {
             Ok(key) => verification.stage = VerificationStage::Awaiting(key),
             Err(error) => {
+                let host = verification.profile.id().into();
                 connections.verification = None;
-                self.report_settings_error(error);
+                connections.verification_errors.insert(host, slint::format!("{error:#}"));
             }
         }
         drop(connections);
@@ -595,6 +600,10 @@ impl PaneBrowser {
         if self.page.get() != Page::Manage || !self.discovery_available() {
             return;
         }
+        if self.connections.borrow().verification_errors.contains_key(host) {
+            self.set_enabled(host, true);
+            return;
+        }
         {
             let mut c = self.connections.borrow_mut();
             let Some(connection) = c.enabled.get_mut(host) else {
@@ -611,13 +620,18 @@ impl PaneBrowser {
     pub(super) fn publish_connections(&self) {
         let c = self.connections.borrow();
         let candidate = c.verification.as_ref().and_then(|v| match &v.stage {
-            VerificationStage::Awaiting(key) => Some((v.profile.id(), key.fingerprint.as_str())),
+            VerificationStage::Awaiting(key) => Some((v.profile.profile(), v.profile.id(), key)),
             VerificationStage::Probing(..) => None,
         });
-        let (host, fingerprint) = candidate.unwrap_or_default();
-        self.view.set_host_verification_id(host.into());
+        let endpoint = candidate.map_or_else(SharedString::default, |(profile, _, _)| {
+            slint::format!("{}@{}", profile.username(), profile.address())
+        });
+        self.view.set_host_verification_endpoint(endpoint);
+        let (host, fingerprint) =
+            candidate.map_or(("", ""), |(_, host, key)| (host, key.fingerprint.as_str()));
         self.view
             .set_host_verification_fingerprint(fingerprint.into());
+        self.view.set_host_verification_id(host.into());
         self.view
             .set_host_connections(rows(c.saved.iter().map(|saved| {
                 if c.verification.as_ref().is_some_and(|v| {
@@ -627,7 +641,16 @@ impl PaneBrowser {
                     return RemoteConnection {
                         id: saved.id().into(),
                         status: RemoteConnectionStatus::Connecting,
+                        busy: true,
                         message: "Reading SSH host fingerprint…".into(),
+                        ..Default::default()
+                    };
+                }
+                if let Some(message) = c.verification_errors.get(saved.id()) {
+                    return RemoteConnection {
+                        id: saved.id().into(),
+                        status: RemoteConnectionStatus::Error,
+                        message: message.clone(),
                         ..Default::default()
                     };
                 }

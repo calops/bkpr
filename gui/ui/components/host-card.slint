@@ -1,6 +1,7 @@
 import { CardDivider, HostLabel, Panel, PillButton, SwitchControl } from "controls.slint";
 import { SessionFixture } from "session-card.slint";
 import { Theme } from "theme.slint";
+import { Spinner } from "std-widgets.slint";
 
 export enum RemoteConnectionStatus { off, connecting, retrying, connected, error }
 
@@ -17,6 +18,7 @@ export component HostCard inherits Panel {
     in property <bool> editable;
     in property <bool> desired-enabled;
     in property <RemoteConnectionStatus> connection-status;
+    in property <bool> connection-busy;
     in property <string> connection-message;
     in property <[bool]> running;
     in property <bool> live;
@@ -77,12 +79,17 @@ export component HostCard inherits Panel {
                 }
             }
         }
-        if root.connection-message != "": HorizontalLayout {
+        if root.connection-busy || root.connection-message != "": HorizontalLayout {
             padding-left: 10px; padding-right: 10px;
+            spacing: 7px;
+            if root.connection-busy && root.enabled: Spinner {
+                width: 18px; height: 18px; indeterminate: true; accessible-role: none;
+            }
             Text {
                 text: root.connection-message;
-                color: Theme.secondary; font-size: 13px; wrap: char-wrap;
+                color: root.failed ? Theme.error : Theme.secondary; font-size: 13px; wrap: char-wrap;
                 min-width: 0px;
+                accessible-live-region: polite;
             }
         }
         HorizontalLayout {

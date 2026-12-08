@@ -324,12 +324,20 @@ def enroll(lab, host, receipt, *, enable_session=False):
     tap("Create device key")
     public = wait_for(lab.device_key, "Public device key export")
     config, _ = host.prepare_ssh(public)
-    sshd = host.start_ssh("sshd")
     ssh_bridge = f"tcp:{SSH_PORT}"
     lab.command("open owned SSH transport", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
     lab.edit_host({"address": f"localhost:{SSH_PORT}", "username": config["username"]}, None,
                   replace=False, label="bkpr-private-host")
-    tap("Off", save="bkpr-enable-remote")
+    with socket.socket() as stalled:
+        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stalled.bind(("127.0.0.1", SSH_PORT))
+        stalled.listen(1)
+        tap("Off", save="bkpr-enable-remote")
+        foreground_control(lab, "Reading SSH host fingerprint…", save="bkpr-host-probe-spinner",
+                           text_only=True, timeout=9)
+        foreground_control(lab, "deadline has elapsed", save="bkpr-host-probe-error", text_only=True)
+    sshd = host.start_ssh("sshd")
+    tap("Retry")
     foreground_control(lab, "Verify SSH host", save="bkpr-first-host-fingerprint", text_only=True)
     wait_for(lambda: not ssh_connections(), "Host probe left an SSH socket open")
     ssh_log = lab.output / "sshd.log"

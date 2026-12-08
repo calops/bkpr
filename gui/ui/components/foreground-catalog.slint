@@ -43,6 +43,7 @@ export struct RemoteConnection {
     id: string,
     enabled: bool,
     status: RemoteConnectionStatus,
+    busy: bool,
     message: string,
 }
 
@@ -67,6 +68,11 @@ export component ForegroundCatalog inherits Rectangle {
     in property <[RemoteConnection]> host-connections;
     in property <string> host-verification-id;
     in property <string> host-verification-fingerprint;
+    in property <string> host-verification-endpoint;
+    in property <float> verification-back-openness: -1;
+    in property <duration> verification-duration: Theme.navigation;
+    out property <float> verification-openness: root.verifying ? 1 : 0;
+    animate verification-openness { duration: root.verification-duration; easing: Theme.curve; }
     callback resolve-host-verification(string, bool);
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
@@ -114,6 +120,9 @@ export component ForegroundCatalog inherits Rectangle {
     private property <bool> managing: root.route == CatalogRoute.manage;
     private property <bool> browsing: root.route == CatalogRoute.workspaces;
     private property <bool> opening: root.route == CatalogRoute.opening-session;
+    private property <bool> verifying: root.managing && root.enabled && root.host-verification-id != ""
+        && root.host-verification-fingerprint != "";
+    changed verifying => { if (root.verifying) { cancel-verification.focus-action(); } }
     private property <bool> key-ready: !root.device-key-controls
         || (!root.key-busy && !root.key-error && root.key-fingerprint != "");
     private property <bool> showing-opening: root.opening || root.closing-opening-session;
@@ -184,7 +193,7 @@ export component ForegroundCatalog inherits Rectangle {
         manage := SceneScroll {
             x: (parent.width - self.width) / 2;
             width: min(parent.width, 574px); height: parent.height;
-            enabled: root.managing && root.enabled;
+            enabled: root.managing && root.enabled && !root.verifying;
             background: Theme.backdrop; clip: true;
             body-height: managed.preferred-height;
             changed body-height => { self.scroll-by(0px); }
@@ -216,6 +225,7 @@ export component ForegroundCatalog inherits Rectangle {
                         live: true; enabled: manage.enabled;
                         desired-enabled: self.connection.enabled;
                         connection-status: self.connection.status;
+                        connection-busy: self.connection.busy;
                         connection-message: self.connection.message;
                         editable: !root.profile-busy;
                         connectable: self.connection.enabled || (!root.profile-busy && root.key-ready);
@@ -226,47 +236,6 @@ export component ForegroundCatalog inherits Rectangle {
                         remove => { root.remove-remote(saved.id); }
                         toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }
                         reveal(y, height) => { manage.reveal(y, height); }
-                    }
-                    if root.host-verification-id != "" && root.host-verification-id == saved.id
-                        && root.host-verification-fingerprint != "": Panel {
-                        preferred-height: verification.preferred-height;
-                        verification := VerticalLayout {
-                            padding: 10px; spacing: 6px;
-                            SectionTitle { text: "Verify SSH host"; }
-                            Text {
-                                text: "SSH endpoint: " + saved.profile.user + "@" + saved.profile.address;
-                                color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
-                            }
-                            Text {
-                                text: "New Ed25519 host fingerprint";
-                                color: Theme.secondary; font-size: 13px;
-                            }
-                            Text {
-                                text: root.host-verification-fingerprint;
-                                color: Theme.ink; font-family: Theme.mono; font-size: 13px;
-                                wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
-                            }
-                            Text {
-                                text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
-                                color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
-                            }
-                            HorizontalLayout {
-                                alignment: start; spacing: 6px;
-                                PillButton {
-                                    caption: "Cancel"; label: "Cancel host verification";
-                                    enabled: manage.enabled;
-                                    activated => { root.resolve-host-verification(saved.id, false); }
-                                    focused => { manage.reveal(self.absolute-position.y, self.height); }
-                                }
-                                PillButton {
-                                    caption: "Trust and connect"; label: self.caption;
-                                    enabled: manage.enabled && root.key-ready && !root.profile-busy;
-                                    primary: true;
-                                    activated => { root.resolve-host-verification(saved.id, true); }
-                                    focused => { manage.reveal(self.absolute-position.y, self.height); }
-                                }
-                            }
-                        }
                     }
                 }
                 if root.profile-error != "" || root.message != "": Text {
@@ -362,6 +331,54 @@ export component ForegroundCatalog inherits Rectangle {
             y: parent.height - self.height - 16px;
             width: min(390px, max(0px, primary.x - self.x - 12px));
             message: root.catalog-status;
+        }
+    }
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        private property <float> openness: root.verification-back-openness >= 0
+            ? root.verification-back-openness : root.verification-openness;
+        visible: root.verifying || self.openness > 0;
+        opacity: self.openness;
+        background: black.with-alpha(Theme.dark ? 0.62 : 0.36);
+        TouchArea { enabled: root.verifying; }
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 + (1 - parent.openness) * 24px;
+            width: max(0px, min(420px, parent.width - 28px));
+            height: verification.preferred-height;
+            verification := VerticalLayout {
+                padding: 14px; spacing: 10px;
+                SectionTitle { text: "Verify SSH host"; }
+                Text {
+                    text: root.host-verification-endpoint;
+                    color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                }
+                Text { text: "Ed25519 host fingerprint"; color: Theme.secondary; font-size: 13px; }
+                Text {
+                    text: root.host-verification-fingerprint;
+                    color: Theme.ink; font-family: Theme.mono; font-size: 13px;
+                    wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
+                }
+                Text {
+                    text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
+                    color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px;
+                    cancel-verification := PillButton {
+                        caption: "Cancel"; label: "Cancel host verification";
+                        enabled: root.verifying;
+                        activated => { root.resolve-host-verification(root.host-verification-id, false); }
+                    }
+                    PillButton {
+                        caption: "Trust and connect"; label: self.caption;
+                        enabled: root.verifying && root.key-ready && !root.profile-busy;
+                        primary: true;
+                        activated => { root.resolve-host-verification(root.host-verification-id, true); }
+                    }
+                }
+            }
         }
     }
 
