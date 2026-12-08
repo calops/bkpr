@@ -194,7 +194,9 @@ class Host:
         login = root / "ssh-login"
         routes = (("list",), ("__remote-helper", "--stdio"), ("__remote-notifications", "--stdio"))
         accepted = {f"exec '{bkpr}' {' '.join(argv)}": argv for argv in routes}
+        accepted.update({f"exec 'bkpr' {' '.join(argv)}": argv for argv in routes})
         accepted[f"'{bkpr}' __remote-helper --stdio"] = ("__remote-helper", "--stdio")
+        accepted["'bkpr' __remote-helper --stdio"] = ("__remote-helper", "--stdio")
         login.write_text(f"""#!{native(sys.executable)} -IS
 import os
 import sys

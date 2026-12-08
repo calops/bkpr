@@ -26,13 +26,13 @@ struct Args {
     pane: Option<String>,
 }
 
-fn endpoint(profile: HostProfile, identity: PathBuf) -> EndpointRequest {
-    let (config, pin) = profile.endpoint();
-    EndpointRequest {
+fn endpoint(profile: HostProfile, identity: PathBuf) -> Result<EndpointRequest> {
+    let (config, pin) = profile.endpoint()?;
+    Ok(EndpointRequest {
         config,
         pin,
         identity: UserIdentity::ed25519_file(identity),
-    }
+    })
 }
 
 fn main() -> Result<()> {
@@ -118,7 +118,7 @@ fn main() -> Result<()> {
                 endpoint: Arc::new(endpoint(
                     HostProfile::load(&args.profile)?.context("No saved host profile")?,
                     args.private_key,
-                )),
+                )?),
                 session: session.into(),
                 pane,
             })

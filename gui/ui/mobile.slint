@@ -832,6 +832,9 @@ export component ForegroundPane inherits PhoneWindow {
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
+    in property <string> host-verification-id;
+    in property <string> host-verification-fingerprint;
+    callback resolve-host-verification(string, bool);
     in property <string> catalog-status;
     in property <string> notification-notice;
     in property <bool> push-supported;
@@ -1020,6 +1023,9 @@ export component ForegroundPane inherits PhoneWindow {
         closing-opening-session: root.leaving(BackPage.workspaces) && root.outgoing-opening;
         saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
         host-connections: root.host-connections; catalog-status: root.catalog-status;
+        host-verification-id: root.host-verification-id;
+        host-verification-fingerprint: root.host-verification-fingerprint;
+        resolve-host-verification(id, trust) => { root.resolve-host-verification(id, trust); }
         notification-notice: root.notification-notice;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
         workspace-scroll <=> root.workspace-scroll;

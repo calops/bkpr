@@ -383,9 +383,9 @@ fn session_picks(sessions: &[SessionEntry], picks: &[String]) -> (ModelRc<bool>,
 }
 
 fn session_cards(endpoint: &EndpointRequest, sessions: &[SessionEntry]) -> CatalogSessions {
-    let address = endpoint.config.address;
+    let address = &endpoint.config.address;
     let host = RemoteHost {
-        address: address.ip().to_string().into(),
+        address: address.host().as_ref().into(),
         port: i32::from(address.port()),
         user: endpoint.config.username.as_str().into(),
     };
@@ -791,7 +791,9 @@ impl PaneBrowser {
     }
 
     fn show(&self, page: Page) {
-        self.page.set(page);
+        if self.page.replace(page) == Page::Manage && page != Page::Manage {
+            self.cancel_host_verification();
+        }
         if page != Page::Workspaces {
             self.view.set_workspace_form_open(false);
             self.view.set_creating_workspace_content(false);

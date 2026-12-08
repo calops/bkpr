@@ -114,7 +114,7 @@ fn begin(owner: &PaneBrowser, host: &str, retry: usize) -> Attempt {
 }
 
 fn connected(profile: &SavedProfile, sessions: Vec<SessionEntry>) -> DiscoveryResult {
-    let (config, pin) = profile.clone().endpoint();
+    let (config, pin) = profile.clone().endpoint().unwrap();
     Ok((
         Arc::new(EndpointRequest {
             config,

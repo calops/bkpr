@@ -296,8 +296,14 @@ class NativeWindow:
             self.command("xdotool", "key", "--clearmodifiers", *keys, deadline=deadline)
         self.click_label(client, window, "Edit" if replace else "Add remote", prefix + "-start", deadline,
                          bottom=not replace)
-        self.click_label(client, window, "IP address and port", prefix + "-form", deadline, field=True)
-        for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
+        self.click_label(client, window, "Address", prefix + "-form", deadline, field=True)
+        for value in (config["address"], config["username"]):
+            press("ctrl+a")
+            self.command("xdotool", "type", "--clearmodifiers", "--delay", "1", "--", value, deadline=deadline)
+            press("Return")
+        self.click_label(client, window, "Advanced options", prefix + "-advanced", deadline)
+        self.click_label(client, window, "Remote Bkpr binary path", prefix + "-binary", deadline, field=True)
+        for value in (config["remote_bkpr_bin"], pin):
             press("ctrl+a")
             self.command("xdotool", "type", "--clearmodifiers", "--delay", "1", "--", value, deadline=deadline)
             press("Return")

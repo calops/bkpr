@@ -1,4 +1,4 @@
-import { PageHeader, ActionSurface, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { PageHeader, AdvancedOptions, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { RouteCard } from "route-card.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
@@ -128,11 +128,10 @@ export component SettingsCard inherits RouteCard {
                         expanded: root.pairing-host == host.id;
                         content-height: picker.preferred-height;
                         changed presenting => {
-                            if (!self.presenting) { picker.advanced = false; picker.allowed-networks = ""; }
+                            if (!self.presenting) { advanced.expanded = false; picker.allowed-networks = ""; }
                         }
                         picker := VerticalLayout {
                             height: self.preferred-height; y: 0px;
-                            private property <bool> advanced;
                             private property <string> allowed-networks;
                             spacing: 7px;
                             SectionTitle { text: "Installed distributors"; }
@@ -142,42 +141,22 @@ export component SettingsCard inherits RouteCard {
                                 enabled: host.can-pair && pairing.expanded && scroll.enabled && !root.push-busy;
                                 activated => {
                                     self.focus-action();
-                                    root.push-pair(host.id, distributor.id, picker.advanced ? picker.allowed-networks : "");
+                                    root.push-pair(host.id, distributor.id, advanced.expanded ? picker.allowed-networks : "");
                                 }
                                 focused => { scroll.reveal(self.absolute-position.y, self.height); }
                             }
-                            ActionSurface {
-                                height: 40px;
-                                label: picker.advanced ? "Collapse advanced options" : "Expand advanced options";
+                            advanced := AdvancedOptions {
                                 enabled: pairing.expanded && scroll.enabled;
-                                activated => { picker.advanced = !picker.advanced; }
-                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                                HorizontalLayout {
-                                    alignment: start; spacing: 6px; padding-left: 4px;
-                                    Text {
-                                        text: "›"; color: Theme.secondary; font-size: 19px;
-                                        vertical-alignment: center;
-                                        transform-rotation: picker.advanced ? 90deg : 0deg;
-                                        animate transform-rotation { duration: Theme.feedback; easing: Theme.curve; }
-                                    }
-                                    Text { text: "Advanced options"; font-size: 14px; font-weight: 650; color: Theme.ink; vertical-alignment: center; }
+                                focused(y, height) => { scroll.reveal(y, height); }
+                                FormField {
+                                    text <=> picker.allowed-networks;
+                                    label: "Trusted private push server IP range (CIDR)";
+                                    enabled: advanced.enabled && advanced.expanded && !root.push-busy;
+                                    focused => { scroll.reveal(self.absolute-position.y, self.height); }
                                 }
-                            }
-                            advanced-fields := CardReveal {
-                                expanded: picker.advanced;
-                                content-height: fields.preferred-height;
-                                fields := VerticalLayout {
-                                    height: self.preferred-height; y: 0px; spacing: 7px;
-                                    FormField {
-                                        text <=> picker.allowed-networks;
-                                        label: "Trusted private push server IP range (CIDR)";
-                                        enabled: pairing.expanded && picker.advanced && scroll.enabled && !root.push-busy;
-                                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                                    }
-                                    Text {
-                                        text: "Only for a self-hosted push server on a private network. For example, 192.168.1.42/32 allows that one IP. Leave blank for ntfy.sh.";
-                                        color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                                    }
+                                Text {
+                                    text: "Only for a self-hosted push server on a private network. For example, 192.168.1.42/32 allows that one IP. Leave blank for ntfy.sh.";
+                                    color: Theme.secondary; font-size: 13px; wrap: word-wrap;
                                 }
                             }
                         }

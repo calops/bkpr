@@ -4,6 +4,7 @@ use crate::{
     read_sessions,
 };
 use anyhow::{Context, Result};
+use bkpr_foreground_transport::{ObservedHostKey, discover_host_key};
 use bkpr_mobile_preview::{RemoteConnection, RemoteConnectionStatus};
 use slint::{SharedString, Timer, TimerMode};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -21,6 +22,17 @@ struct Binding {
 struct Discovery {
     _task: CatalogTask,
     _worker: Worker,
+}
+
+struct Verification {
+    profile: SavedProfile,
+    credential: String,
+    stage: VerificationStage,
+}
+
+enum VerificationStage {
+    Probing(u64, Option<Discovery>),
+    Awaiting(ObservedHostKey),
 }
 
 // Attempt zero is immediate. Later attempts use the numbered backoff slots.
@@ -119,6 +131,7 @@ pub(super) struct Connections {
     disabling: HashMap<SharedString, u64>,
     foreground: bool,
     generation: u64,
+    verification: Option<Verification>,
 }
 
 impl Connections {
@@ -128,6 +141,7 @@ impl Connections {
         self.profiles_loaded.then(|| {
             self.saved
                 .iter()
+                .filter(|saved| !saved.profile().pin_line().is_empty())
                 .map(|saved| {
                     super::push::Target::new(
                         saved.clone(),
@@ -168,6 +182,12 @@ impl PaneBrowser {
         owner.view.on_retry_connection(move |id| {
             if let Some(owner) = weak.upgrade() {
                 owner.retry_connection(&id);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_resolve_host_verification(move |id, trust| {
+            if let Some(owner) = weak.upgrade() {
+                owner.resolve_host_verification(&id, trust);
             }
         });
         let weak = Rc::downgrade(owner);
@@ -220,6 +240,15 @@ impl PaneBrowser {
     /// Revoke the exact visit and cancel its retry before editing or removing
     /// its saved authority. Wait for a new committed snapshot before using it.
     pub fn invalidate_remote(&self, host: &str) {
+        if self
+            .connections
+            .borrow()
+            .verification
+            .as_ref()
+            .is_some_and(|verification| verification.profile.id() == host)
+        {
+            self.cancel_host_verification();
+        }
         {
             self.invalidate_push_host(host);
             let mut connections = self.connections.borrow_mut();
@@ -246,6 +275,7 @@ impl PaneBrowser {
             connections.disabling.clear();
             retired
         };
+        self.cancel_host_verification();
         self.invalidate_push_identity(retired);
         let hosts: Vec<_> = self
             .remotes
@@ -316,6 +346,16 @@ impl PaneBrowser {
         if self.page.get() != Page::Manage || !self.discovery_available() {
             return;
         }
+        if enabled
+            && self
+                .connections
+                .borrow()
+                .saved(host)
+                .is_some_and(|saved| saved.profile().pin_line().is_empty())
+        {
+            self.probe_host_key(host);
+            return;
+        }
         let Some((store, credential)) = self.settings(host) else {
             return;
         };
@@ -337,6 +377,140 @@ impl PaneBrowser {
             if let Some(generation) = disable {
                 self.complete_disable(host, generation, Err(error));
             } else {
+                self.report_settings_error(error);
+            }
+        }
+    }
+
+    fn probe_host_key(self: &Rc<Self>, host: &str) {
+        let (generation, address) = {
+            let mut connections = self.connections.borrow_mut();
+            if connections.verification.is_some() {
+                return;
+            }
+            let Some((profile, credential)) = connections
+                .saved(host)
+                .cloned()
+                .zip(connections.credential.clone())
+            else {
+                return;
+            };
+            connections.generation += 1;
+            let generation = connections.generation;
+            let address = profile.profile().address().clone();
+            connections.verification = Some(Verification {
+                profile,
+                credential,
+                stage: VerificationStage::Probing(generation, None),
+            });
+            (generation, address)
+        };
+        self.view.set_profile_error("".into());
+        let weak = Rc::downgrade(self);
+        match Worker::new().and_then(|worker| {
+            let task = worker.lookup(
+                move || async move { discover_host_key(&address).await },
+                move |result| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.complete_host_probe(generation, result);
+                    }
+                },
+            )?;
+            Ok(Discovery {
+                _task: task,
+                _worker: worker,
+            })
+        }) {
+            Ok(work) => {
+                if let Some(Verification {
+                    stage: VerificationStage::Probing(_, task),
+                    ..
+                }) = &mut self.connections.borrow_mut().verification
+                {
+                    *task = Some(work);
+                }
+                self.publish_connections();
+            }
+            Err(error) => self.complete_host_probe(generation, Err(error)),
+        }
+    }
+
+    fn complete_host_probe(&self, generation: u64, result: Result<ObservedHostKey>) {
+        let mut connections = self.connections.borrow_mut();
+        let Some(verification) = connections.verification.as_mut().filter(|verification| {
+            matches!(verification.stage, VerificationStage::Probing(current, _) if current == generation)
+        }) else {
+            return;
+        };
+        match result {
+            Ok(key) => verification.stage = VerificationStage::Awaiting(key),
+            Err(error) => {
+                connections.verification = None;
+                self.report_settings_error(error);
+            }
+        }
+        drop(connections);
+        self.publish_connections();
+    }
+
+    pub(super) fn cancel_host_verification(&self) {
+        let verification = self.connections.borrow_mut().verification.take();
+        if verification.is_some() {
+            drop(verification);
+            self.publish_connections();
+        }
+    }
+
+    fn resolve_host_verification(self: &Rc<Self>, host: &str, trust: bool) {
+        if self.page.get() != Page::Manage
+            || !self.discovery_available()
+            || self.view.get_profile_open()
+            || self.view.get_profile_busy()
+        {
+            return;
+        }
+        let (store, verification) = {
+            let mut connections = self.connections.borrow_mut();
+            let Some(verification) = connections.verification.as_ref() else {
+                return;
+            };
+            if verification.profile.id() != host
+                || !matches!(verification.stage, VerificationStage::Awaiting(_))
+                || connections.credential.as_deref() != Some(verification.credential.as_str())
+                || !connections
+                    .saved(host)
+                    .is_some_and(|saved| saved.same_enrollment(&verification.profile))
+            {
+                return;
+            }
+            let Some(store) = connections
+                .binding
+                .as_ref()
+                .map(|binding| binding.saved.clone())
+            else {
+                return;
+            };
+            let Some(verification) = connections.verification.take() else {
+                return;
+            };
+            (store, verification)
+        };
+        self.publish_connections();
+        if trust && let VerificationStage::Awaiting(key) = verification.stage {
+            let weak = Rc::downgrade(self);
+            let started = store.trust_and_enable(
+                verification.profile,
+                key.pin_line,
+                verification.credential,
+                move |result| {
+                    if let Err(error) = result
+                        && let Some(owner) = weak.upgrade()
+                    {
+                        owner.report_settings_error(error);
+                    }
+                },
+            );
+            if let Err(error) = started {
                 self.report_settings_error(error);
             }
         }
@@ -436,8 +610,27 @@ impl PaneBrowser {
 
     pub(super) fn publish_connections(&self) {
         let c = self.connections.borrow();
+        let candidate = c.verification.as_ref().and_then(|v| match &v.stage {
+            VerificationStage::Awaiting(key) => Some((v.profile.id(), key.fingerprint.as_str())),
+            VerificationStage::Probing(..) => None,
+        });
+        let (host, fingerprint) = candidate.unwrap_or_default();
+        self.view.set_host_verification_id(host.into());
+        self.view
+            .set_host_verification_fingerprint(fingerprint.into());
         self.view
             .set_host_connections(rows(c.saved.iter().map(|saved| {
+                if c.verification.as_ref().is_some_and(|v| {
+                    v.profile.id() == saved.id()
+                        && matches!(v.stage, VerificationStage::Probing(..))
+                }) {
+                    return RemoteConnection {
+                        id: saved.id().into(),
+                        status: RemoteConnectionStatus::Connecting,
+                        message: "Reading SSH host fingerprint…".into(),
+                        ..Default::default()
+                    };
+                }
                 c.enabled.get(saved.id()).map_or_else(
                     || RemoteConnection {
                         id: saved.id().into(),
@@ -460,6 +653,7 @@ impl PaneBrowser {
     pub(super) fn pause_discovery(&self) {
         let mut connections = self.connections.borrow_mut();
         connections.foreground = false;
+        connections.verification = None;
         for connection in connections.enabled.values_mut() {
             connection.pause();
         }

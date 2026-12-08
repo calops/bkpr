@@ -1,4 +1,7 @@
-use crate::{Config, HostPin, validate_identity, validate_remote_bkpr_bin};
+use crate::{
+    Config, DEFAULT_REMOTE_BKPR_BIN, HostPin, SshAddress, validate_identity,
+    validate_remote_bkpr_bin,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use russh::keys::{PublicKey, ssh_key::Fingerprint};
 use rustix::{
@@ -12,7 +15,6 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions, Permissions},
     io::{Read, Write},
-    net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::Arc,
@@ -24,12 +26,11 @@ const MAX_PROFILES: usize = 16;
 const STORE_VERSION: u32 = 2;
 const MAX_SESSION_PREFERENCES: usize = 1024;
 const LEGACY_ID: &str = "legacy";
-const MAX_ADDRESS_BYTES: usize = 128;
 const MAX_USERNAME_BYTES: usize = 255;
 const MAX_BINARY_BYTES: usize = 4096;
 const MAX_PIN_BYTES: usize = 1024;
 
-/// One validated SSH destination and its out-of-band Ed25519 host public key.
+/// One validated SSH destination with optional explicit Ed25519 host trust.
 ///
 /// Treat these fields as a single snapshot. Building or persisting a profile
 /// does not contact the host, enroll a key, or store SSH user credentials.
@@ -38,13 +39,13 @@ const MAX_PIN_BYTES: usize = 1024;
 pub struct HostProfile {
     fields: ProfileFields,
     #[serde(skip)]
-    pin: HostPin,
+    pin: Option<HostPin>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileFields {
-    address: SocketAddr,
+    address: SshAddress,
     username: String,
     binary: String,
     pin_line: String,
@@ -67,8 +68,7 @@ impl Eq for HostProfile {}
 impl<'de> Deserialize<'de> for HostProfile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut fields = ProfileFields::deserialize(deserializer)?;
-        validate_fields(fields.address, &fields.username, &fields.binary)
-            .map_err(serde::de::Error::custom)?;
+        validate_fields(&fields.username, &fields.binary).map_err(serde::de::Error::custom)?;
         let (pin, pin_line) = parse_pin(&fields.pin_line).map_err(serde::de::Error::custom)?;
         if pin_line.as_ref() != fields.pin_line {
             fields.pin_line = pin_line.into_owned();
@@ -78,19 +78,18 @@ impl<'de> Deserialize<'de> for HostProfile {
 }
 
 impl HostProfile {
-    /// Validate a numeric IP:port, SSH account, absolute remote Bkpr path and
-    /// single OpenSSH Ed25519 public key line. IPv6 addresses require brackets.
-    /// Surrounding whitespace and the optional public-key comment are discarded
-    /// from the pin. Invalid, missing or oversized fields return an error.
+    /// Validate an SSH address, account, optional Bkpr executable override,
+    /// and optional OpenSSH Ed25519 host public key. An empty executable uses
+    /// `bkpr` from the remote PATH; an empty pin requires first-connect review.
+    /// Surrounding whitespace and a public-key comment are discarded from the pin.
     pub fn new(address: &str, username: &str, binary: &str, pin: &str) -> Result<Self> {
-        ensure!(
-            address.len() <= MAX_ADDRESS_BYTES,
-            "SSH address is too long"
-        );
-        let address = address
-            .parse()
-            .context("SSH address must be a numeric IP:port")?;
-        validate_fields(address, username, binary)?;
+        let address = address.parse()?;
+        let binary = if binary.is_empty() {
+            DEFAULT_REMOTE_BKPR_BIN
+        } else {
+            binary
+        };
+        validate_fields(username, binary)?;
         let (pin, pin_line) = parse_pin(pin)?;
         Ok(Self {
             fields: ProfileFields {
@@ -103,9 +102,9 @@ impl HostProfile {
         })
     }
 
-    /// Numeric SSH socket address, including its nonzero port.
-    pub fn address(&self) -> SocketAddr {
-        self.fields.address
+    /// SSH destination (DNS name or IP and optional port).
+    pub fn address(&self) -> &SshAddress {
+        &self.fields.address
     }
 
     /// SSH account for explicit public-key authentication.
@@ -113,26 +112,27 @@ impl HostProfile {
         &self.fields.username
     }
 
-    /// Absolute path to the Bkpr executable on the remote host.
+    /// `bkpr` in the remote PATH, or an absolute remote executable path.
     pub fn binary(&self) -> &str {
         &self.fields.binary
     }
 
-    /// OpenSSH Ed25519 host public key line, without a comment or newline.
+    /// Canonical OpenSSH Ed25519 key line, or empty before verification.
     pub fn pin_line(&self) -> &str {
         &self.fields.pin_line
     }
 
-    /// Snapshot the SSH settings and their matching host pin for transport use.
-    pub fn endpoint(self) -> (Config, HostPin) {
-        (
+    /// Snapshot the SSH settings and their matching host pin, refusing unverified hosts.
+    pub fn endpoint(self) -> Result<(Config, HostPin)> {
+        let pin = self.pin.context("SSH host key has not been verified")?;
+        Ok((
             Config {
-                address: self.address(),
+                address: self.fields.address,
                 username: self.fields.username,
                 remote_bkpr_bin: self.fields.binary,
             },
-            self.pin,
-        )
+            pin,
+        ))
     }
 
     /// Read exactly one saved snapshot for direct (non-chooser) mode.
@@ -201,7 +201,7 @@ impl SavedProfile {
         &self.id
     }
 
-    /// The validated endpoint and pinned host key at this revision.
+    /// The validated endpoint and its trust state at this revision.
     pub fn profile(&self) -> &HostProfile {
         &self.profile
     }
@@ -231,7 +231,7 @@ impl SavedProfile {
     }
 
     /// Convert this snapshot to its paired SSH settings and pinned host key.
-    pub fn endpoint(self) -> (Config, HostPin) {
+    pub fn endpoint(self) -> Result<(Config, HostPin)> {
         self.profile.endpoint()
     }
 }
@@ -321,6 +321,10 @@ impl HostProfiles {
                             store.version == STORE_VERSION,
                             "Unexpected SSH host preferences"
                         );
+                        ensure!(
+                            entry.profile.pin.is_some(),
+                            "Unverified SSH host cannot have preferences"
+                        );
                         preferences.validate()?;
                     }
                 }
@@ -382,6 +386,40 @@ impl HostProfiles {
         })
     }
 
+    /// Atomically enroll the explicitly accepted key and enable the exact
+    /// unverified snapshot for this SSH user key. Never replaces existing trust.
+    /// Performs blocking I/O; after any error, reread before retrying.
+    pub fn trust_and_enable(
+        path: &Path,
+        expected: &SavedProfile,
+        pin_line: &str,
+        credential: &str,
+    ) -> Result<Self> {
+        validate_credential(credential)?;
+        let (pin, pin_line) = parse_pin(pin_line)?;
+        let pin = pin.context("Expected an SSH host key to trust")?;
+        Self::update(path, |current| {
+            let index = current.require_current(expected)?;
+            let entry = &mut current.profiles[index];
+            ensure!(
+                entry.profile.pin.is_none(),
+                "SSH host already has a trusted key"
+            );
+            entry.revision = entry
+                .revision
+                .checked_add(1)
+                .context("SSH host revision exhausted")?;
+            entry.profile.pin = Some(pin);
+            entry.profile.fields.pin_line = pin_line.into_owned();
+            entry.preferences = Some(Arc::new(RemotePreferences {
+                credential: credential.into(),
+                enabled: true,
+                sessions: Vec::new(),
+            }));
+            Ok(true)
+        })
+    }
+
     /// Durably remove only the exact expected entry, without touching credentials.
     /// Returns the published catalog. Performs blocking I/O; reread after errors.
     pub fn remove(path: &Path, expected: &SavedProfile) -> Result<Self> {
@@ -404,6 +442,10 @@ impl HostProfiles {
         validate_credential(credential)?;
         Self::update(path, |current| {
             let index = current.require_current(expected)?;
+            ensure!(
+                !enabled || current.profiles[index].profile.pin.is_some(),
+                "SSH host key has not been verified"
+            );
             let preferences = &mut current.profiles[index].preferences;
             if let Some(existing) = preferences
                 .as_mut()
@@ -541,8 +583,7 @@ fn validate_credential(credential: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_fields(address: SocketAddr, username: &str, binary: &str) -> Result<()> {
-    ensure!(address.port() != 0, "SSH port must be nonzero");
+fn validate_fields(username: &str, binary: &str) -> Result<()> {
     ensure!(
         !username.is_empty()
             && username.len() <= MAX_USERNAME_BYTES
@@ -558,9 +599,12 @@ fn validate_fields(address: SocketAddr, username: &str, binary: &str) -> Result<
     validate_remote_bkpr_bin(binary)
 }
 
-fn parse_pin(input: &str) -> Result<(HostPin, Cow<'_, str>)> {
+fn parse_pin(input: &str) -> Result<(Option<HostPin>, Cow<'_, str>)> {
     ensure!(input.len() <= MAX_PIN_BYTES, "SSH host pin is too long");
     let input = input.trim();
+    if input.is_empty() {
+        return Ok((None, Cow::Borrowed(input)));
+    }
     ensure!(
         !input.chars().any(char::is_control),
         "SSH host pin must be a single OpenSSH public key line"
@@ -573,7 +617,7 @@ fn parse_pin(input: &str) -> Result<(HostPin, Cow<'_, str>)> {
         key.set_comment("");
         Cow::Owned(key.to_openssh().context("encoding SSH host public key")?)
     };
-    Ok((pin, line))
+    Ok((Some(pin), line))
 }
 
 struct ProfileLock {
@@ -684,12 +728,12 @@ mod tests {
     fn validated_endpoint_preserves_address_account_binary_and_pin_together() {
         let profile =
             HostProfile::new(ADDRESS, "operator", BINARY, &format!("{PIN} host\r\n")).unwrap();
-        assert_eq!(profile.address(), ADDRESS.parse::<SocketAddr>().unwrap());
+        assert_eq!(profile.address().to_string(), ADDRESS);
         assert_eq!(profile.username(), "operator");
         assert_eq!(profile.binary(), BINARY);
         assert_eq!(profile.pin_line(), PIN);
-        let (config, pin) = profile.endpoint();
-        assert_eq!(config.address, ADDRESS.parse::<SocketAddr>().unwrap());
+        let (config, pin) = profile.endpoint().unwrap();
+        assert_eq!(config.address.to_string(), ADDRESS);
         assert_eq!(config.username, "operator");
         assert_eq!(config.remote_bkpr_bin, BINARY);
         let expected = HostPin::from_key(&PublicKey::from_openssh(PIN).unwrap()).unwrap();
@@ -703,8 +747,8 @@ mod tests {
         let long_pin = format!("{PIN} {}", "c".repeat(MAX_PIN_BYTES));
         let multiline = format!("{PIN}\n{OTHER_PIN}");
         for (address, username, binary, pin) in [
-            ("localhost:22", "operator", BINARY, PIN),
-            ("127.0.0.1", "operator", BINARY, PIN),
+            ("ssh://localhost:22", "operator", BINARY, PIN),
+            ("user@localhost", "operator", BINARY, PIN),
             ("127.0.0.1:0", "operator", BINARY, PIN),
             (ADDRESS, "", BINARY, PIN),
             (ADDRESS, "user\nname", BINARY, PIN),
@@ -724,6 +768,87 @@ mod tests {
         ] {
             assert!(HostProfile::new(address, username, binary, pin).is_err());
         }
+    }
+
+    #[test]
+    fn unverified_host_saves_without_dns_or_connection_intent() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let profile = HostProfile::new("No-Such-Host.invalid.", "operator", "", "").unwrap();
+        assert_eq!(profile.address().to_string(), "no-such-host.invalid.");
+        assert_eq!(profile.binary(), "bkpr");
+        assert!(profile.pin_line().is_empty());
+        assert!(profile.clone().endpoint().is_err());
+        let initial = HostProfiles::add(&path, profile).unwrap();
+        let entry = &initial.entries()[0];
+        let key = fingerprint(P256_PIN);
+        assert!(entry.clone().endpoint().is_err());
+        assert!(HostProfiles::set_enabled(&path, entry, &key, true).is_err());
+        assert!(HostProfiles::trust_and_enable(&path, entry, "", &key).is_err());
+        assert_eq!(
+            HostProfiles::load(&path).unwrap().entries(),
+            initial.entries()
+        );
+
+        let mut malformed = HostProfiles::load(&path).unwrap();
+        malformed.profiles[0].preferences = Some(Arc::new(RemotePreferences {
+            credential: key,
+            enabled: true,
+            sessions: Vec::new(),
+        }));
+        fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        assert!(HostProfiles::load(&path).is_err());
+    }
+
+    #[test]
+    fn accepting_a_host_key_consumes_only_the_exact_unverified_revision() {
+        let fixture = Fixture::new();
+        let path = fixture.profile_path();
+        let unverified = HostProfile::new("nas.local:2222", "operator", "", "").unwrap();
+        let previous = HostProfiles::add(&path, unverified.clone()).unwrap();
+        let previous = &previous.entries()[0];
+        let edited = HostProfile::new("nas.local:2222", "different", "", "").unwrap();
+        let edited = HostProfiles::replace(&path, previous, edited).unwrap();
+        let restored = HostProfiles::replace(&path, &edited.entries()[0], unverified).unwrap();
+        let expected = &restored.entries()[0];
+        let key = fingerprint(P256_PIN);
+        assert!(HostProfiles::trust_and_enable(&path, previous, PIN, &key).is_err());
+
+        let other = HostProfile::new("other.local", "operator", BINARY, OTHER_PIN).unwrap();
+        let with_other = HostProfiles::add(&path, other).unwrap();
+        let barrier = Barrier::new(2);
+        let winner = thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                HostProfiles::trust_and_enable(&path, expected, PIN, &key)
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                HostProfiles::trust_and_enable(&path, expected, OTHER_PIN, &key)
+            });
+            match (a.join().unwrap(), b.join().unwrap()) {
+                (Ok(_), Err(_)) => PIN,
+                (Err(_), Ok(_)) => OTHER_PIN,
+                _ => panic!("exactly one confirmation must be consumed"),
+            }
+        });
+        let loaded = HostProfiles::load(&path).unwrap();
+        let trusted = loaded.entry(expected.id()).unwrap();
+        assert!(!trusted.same_enrollment(expected));
+        assert_eq!(trusted.profile().pin_line(), winner);
+        assert_eq!(loaded.entries()[1], with_other.entries()[1]);
+        assert!(trusted.preferences(&key).unwrap().enabled());
+        assert!(trusted.preferences(&key).unwrap().sessions().is_empty());
+        assert!(trusted.preferences(&fingerprint(PIN)).is_none());
+        assert!(HostProfiles::trust_and_enable(&path, trusted, PIN, &key).is_err());
+        let (config, pin) = trusted.clone().endpoint().unwrap();
+        assert_eq!(config.remote_bkpr_bin, "bkpr");
+        assert_eq!(
+            pin.0,
+            HostPin::from_key(&PublicKey::from_openssh(winner).unwrap())
+                .unwrap()
+                .0
+        );
     }
 
     #[test]

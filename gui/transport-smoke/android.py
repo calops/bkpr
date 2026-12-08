@@ -419,7 +419,7 @@ class AndroidLab:
         detail = message or stage or "no live scene"
         raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")
 
-    def edit_host(self, config: dict, pin: str, *, replace: bool, label: str | None = None):
+    def edit_host(self, config: dict, pin: str | None, *, replace: bool, label: str | None = None):
         prefix = label or ("android-replace" if replace else "android-add")
         def find(label, text, **kwargs):
             return self.capture(prefix + "-" + label, text, time.monotonic() + 30, row=True, **kwargs)["control"]
@@ -428,28 +428,44 @@ class AndroidLab:
                 raise RuntimeError("Host editor lost focus")
             self.shell("enter fixture field", "input", *args)
         self.tap(find("open", "Edit" if replace else "Add remote", bottom=not replace))
-        address = find("form", "IP address and port")
-        # Form labels are above their fields; convert the 28 logical pixel offset using Android's effective density.
-        density = re.findall(r"(?:Physical|Override) density: (\d+)", self.shell("read density", "wm", "density"))
-        if not density:
-            raise RuntimeError("Missing emulator display density")
-        address["tap"][1] += round(28 * int(density[-1]) / 160)
-        self.tap(address)
-        for value in (config["address"], config["username"], config["remote_bkpr_bin"], pin):
+        def field(id, label):
+            control = find(id, label)
+            control["tap"][1] += round(28 * self.display_scale())
+            self.tap(control)
+
+        def enter(value):
             if replace:
                 key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
-            if value == pin:
+            if value:
+                key("text", shlex.quote(value))
+            elif replace:
+                key("keyevent", "KEYCODE_DEL")
+            key("keyevent", "KEYCODE_ENTER")
+
+        field("form", "Address")
+        for value in (config["address"], config["username"]):
+            enter(value)
+        if pin is not None or config.get("remote_bkpr_bin"):
+            self.tap(find("advanced", "Advanced options"))
+            field("binary", "Remote Bkpr binary path")
+            enter(config.get("remote_bkpr_bin", ""))
+            if pin:
+                if replace:
+                    key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
                 algorithm, encoded = pin.split(" ")
                 key("text", algorithm)
                 key("keyevent", "KEYCODE_SPACE")
                 key("text", encoded)
                 key("keyevent", "KEYCODE_MOVE_HOME")
                 self.save(prefix + "-public-pin", self.screenshot()[0])
+                key("keyevent", "KEYCODE_ENTER")
             else:
-                key("text", shlex.quote(value))
+                enter("")
+            # The pin field's Enter has focused the primary action.
             key("keyevent", "KEYCODE_ENTER")
-        # Enter on the pin field focuses the primary action; activate that same
-        # visible control via keyboard, including when Android dismisses its IME.
-        key("keyevent", "KEYCODE_ENTER")
+        else:
+            if self.keyboard_visible():
+                self.key("BACK")
+            self.tap(find("save", "Replace profile…" if replace else "Save profile"))
         if replace:
             self.tap(find("confirm", "Replace", beside="Keep editing"))

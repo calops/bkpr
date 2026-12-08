@@ -65,6 +65,9 @@ export component ForegroundCatalog inherits Rectangle {
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
+    in property <string> host-verification-id;
+    in property <string> host-verification-fingerprint;
+    callback resolve-host-verification(string, bool);
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
@@ -197,30 +200,74 @@ export component ForegroundCatalog inherits Rectangle {
                     text: "No saved remotes. Add a remote to get started.";
                     color: Theme.muted; font-size: 14px; wrap: word-wrap;
                 }
-                for saved in root.saved-hosts: HostCard {
-                    private property <int> connected-index: root.connected-hosts.length == 0
-                        ? -1 : root.connected-index(root.connected-hosts, saved.id);
-                    private property <ConnectedRemote> visit: self.connected-index >= 0
-                        ? root.connected-hosts[self.connected-index] : root.no-visit;
-                    private property <RemoteConnection> connection: root.remote-connection(root.host-connections, saved.id);
-                    host-id: saved.id;
-                    address: saved.profile.address; user: saved.profile.user;
-                    identity: saved.profile.user + "@" + saved.profile.address;
-                    sessions: self.visit.sessions.sessions; available: self.visit.sessions.rows;
-                    running: self.visit.sessions.running; attachment-flags: self.visit.attachment-flags;
-                    live: true; enabled: manage.enabled;
-                    desired-enabled: self.connection.enabled;
-                    connection-status: self.connection.status;
-                    connection-message: self.connection.message;
-                    editable: !root.profile-busy;
-                    connectable: self.connection.enabled || (!root.profile-busy && root.key-ready);
-                    empty-text: "No sessions on this host.";
-                    toggle-connection(desired) => { root.toggle-connection(saved.id, desired); }
-                    retry-connection => { root.retry-connection(saved.id); }
-                    edit => { root.edit-remote(saved.id); }
-                    remove => { root.remove-remote(saved.id); }
-                    toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }
-                    reveal(y, height) => { manage.reveal(y, height); }
+                for saved in root.saved-hosts: VerticalLayout {
+                    spacing: 6px;
+                    HostCard {
+                        private property <int> connected-index: root.connected-hosts.length == 0
+                            ? -1 : root.connected-index(root.connected-hosts, saved.id);
+                        private property <ConnectedRemote> visit: self.connected-index >= 0
+                            ? root.connected-hosts[self.connected-index] : root.no-visit;
+                        private property <RemoteConnection> connection: root.remote-connection(root.host-connections, saved.id);
+                        host-id: saved.id;
+                        address: saved.profile.address; user: saved.profile.user;
+                        identity: saved.profile.user + "@" + saved.profile.address;
+                        sessions: self.visit.sessions.sessions; available: self.visit.sessions.rows;
+                        running: self.visit.sessions.running; attachment-flags: self.visit.attachment-flags;
+                        live: true; enabled: manage.enabled;
+                        desired-enabled: self.connection.enabled;
+                        connection-status: self.connection.status;
+                        connection-message: self.connection.message;
+                        editable: !root.profile-busy;
+                        connectable: self.connection.enabled || (!root.profile-busy && root.key-ready);
+                        empty-text: "No sessions on this host.";
+                        toggle-connection(desired) => { root.toggle-connection(saved.id, desired); }
+                        retry-connection => { root.retry-connection(saved.id); }
+                        edit => { root.edit-remote(saved.id); }
+                        remove => { root.remove-remote(saved.id); }
+                        toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }
+                        reveal(y, height) => { manage.reveal(y, height); }
+                    }
+                    if root.host-verification-id != "" && root.host-verification-id == saved.id
+                        && root.host-verification-fingerprint != "": Panel {
+                        preferred-height: verification.preferred-height;
+                        verification := VerticalLayout {
+                            padding: 10px; spacing: 6px;
+                            SectionTitle { text: "Verify SSH host"; }
+                            Text {
+                                text: "SSH endpoint: " + saved.profile.user + "@" + saved.profile.address;
+                                color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                            }
+                            Text {
+                                text: "New Ed25519 host fingerprint";
+                                color: Theme.secondary; font-size: 13px;
+                            }
+                            Text {
+                                text: root.host-verification-fingerprint;
+                                color: Theme.ink; font-family: Theme.mono; font-size: 13px;
+                                wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
+                            }
+                            Text {
+                                text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
+                                color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                            }
+                            HorizontalLayout {
+                                alignment: start; spacing: 6px;
+                                PillButton {
+                                    caption: "Cancel"; label: "Cancel host verification";
+                                    enabled: manage.enabled;
+                                    activated => { root.resolve-host-verification(saved.id, false); }
+                                    focused => { manage.reveal(self.absolute-position.y, self.height); }
+                                }
+                                PillButton {
+                                    caption: "Trust and connect"; label: self.caption;
+                                    enabled: manage.enabled && root.key-ready && !root.profile-busy;
+                                    primary: true;
+                                    activated => { root.resolve-host-verification(saved.id, true); }
+                                    focused => { manage.reveal(self.absolute-position.y, self.height); }
+                                }
+                            }
+                        }
+                    }
                 }
                 if root.profile-error != "" || root.message != "": Text {
                     text: root.profile-error != "" ? root.profile-error : root.message;

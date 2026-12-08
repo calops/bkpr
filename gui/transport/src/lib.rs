@@ -16,12 +16,14 @@ use russh::{
     Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, Sig, client, keys,
     keys::ssh_encoding::Encode as _,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::{
+    fmt,
     future::Future,
-    net::{Shutdown, SocketAddr},
+    net::{IpAddr, Shutdown, SocketAddr},
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{Arc, LazyLock, OnceLock},
     task::Poll,
     time::Duration,
@@ -65,20 +67,181 @@ pub use push::{HostPush, PushHostError, new_push_request_id, notification_catalo
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 const MAX_ACK: usize = 64 * 1024;
+const DEFAULT_SSH_PORT: u16 = 22;
+const DEFAULT_REMOTE_BKPR_BIN: &str = "bkpr";
+const HOST_KEY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Explicit connection settings; no OpenSSH config, environment identity or DNS lookup.
+/// A validated SSH destination. Parsing never performs network I/O.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SshAddress(Address);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Address {
+    Socket(SocketAddr),
+    Dns { name: String, port: u16 },
+}
+
+impl FromStr for SshAddress {
+    type Err = anyhow::Error;
+
+    fn from_str(input: &str) -> Result<Self> {
+        // A 253-byte DNS name can also carry a root dot, colon and 5-byte port.
+        ensure!(input.len() <= 260, "SSH address is too long");
+        if let Ok(socket) = input.parse::<SocketAddr>() {
+            ensure!(socket.port() != 0, "SSH port must be nonzero");
+            return Ok(Self(Address::Socket(socket)));
+        }
+
+        // An unbracketed IPv6 literal is always a host, never split for a port.
+        let literal = input
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .filter(|host| host.contains(':'))
+            .unwrap_or(input);
+        if let Ok(ip) = literal.parse::<IpAddr>() {
+            return Ok(Self(Address::Socket(SocketAddr::new(ip, DEFAULT_SSH_PORT))));
+        }
+
+        let (name, port) = match input.split_once(':') {
+            Some((name, port)) => {
+                ensure!(
+                    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()),
+                    "SSH port must be a decimal number (use [IPv6]:port for IPv6)"
+                );
+                let port: u16 = port.parse().context("SSH port must be at most 65535")?;
+                ensure!(port != 0, "SSH port must be nonzero");
+                (name, port)
+            }
+            None => (input, DEFAULT_SSH_PORT),
+        };
+        let domain = name.strip_suffix('.').unwrap_or(name);
+        ensure!(
+            domain.len() <= 253
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                }),
+            "SSH address must be a DNS name or IP address, optionally with a port"
+        );
+        // Don't pass legacy/ambiguous numeric IPv4 spellings (octal,
+        // hexadecimal, shortened or out-of-range) to the system resolver.
+        ensure!(
+            !domain.split('.').all(|label| {
+                label.bytes().all(|byte| byte.is_ascii_digit())
+                    || label
+                        .strip_prefix("0x")
+                        .or_else(|| label.strip_prefix("0X"))
+                        .is_some_and(|hex| {
+                            !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+            }),
+            "Invalid or ambiguous IPv4 address"
+        );
+        Ok(Self(Address::Dns {
+            name: name.to_ascii_lowercase(),
+            port,
+        }))
+    }
+}
+
+impl SshAddress {
+    /// Hostname or numeric IP without the port, for display.
+    pub fn host(&self) -> std::borrow::Cow<'_, str> {
+        match &self.0 {
+            Address::Socket(socket) => socket.ip().to_string().into(),
+            Address::Dns { name, .. } => name.as_str().into(),
+        }
+    }
+
+    /// The nonzero port, including the default port when not supplied.
+    pub fn port(&self) -> u16 {
+        match &self.0 {
+            Address::Socket(socket) => socket.port(),
+            Address::Dns { port, .. } => *port,
+        }
+    }
+}
+
+impl fmt::Display for SshAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Address::Socket(SocketAddr::V6(socket))
+                if socket.port() == DEFAULT_SSH_PORT && socket.scope_id() == 0 =>
+            {
+                fmt::Display::fmt(socket.ip(), formatter)
+            }
+            Address::Socket(SocketAddr::V4(socket)) if socket.port() == DEFAULT_SSH_PORT => {
+                fmt::Display::fmt(socket.ip(), formatter)
+            }
+            Address::Socket(socket) => fmt::Display::fmt(socket, formatter),
+            Address::Dns { name, port } if *port == DEFAULT_SSH_PORT => formatter.write_str(name),
+            Address::Dns { name, port } => write!(formatter, "{name}:{port}"),
+        }
+    }
+}
+
+impl Serialize for SshAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Preserve the numeric address format used by existing profile files.
+        match &self.0 {
+            Address::Socket(socket) => serializer.collect_str(socket),
+            Address::Dns { .. } => serializer.collect_str(self),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SshAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AddressVisitor;
+
+        impl serde::de::Visitor<'_> for AddressVisitor {
+            type Value = SshAddress;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a DNS name or IP address, optionally with a port")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, input: &str) -> Result<Self::Value, E> {
+                input.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(AddressVisitor)
+    }
+}
+
+impl SshAddress {
+    async fn connect(&self) -> std::io::Result<TcpStream> {
+        match &self.0 {
+            Address::Socket(socket) => TcpStream::connect(*socket).await,
+            Address::Dns { name, port } => TcpStream::connect((name.as_str(), *port)).await,
+        }
+    }
+}
+
+/// Explicit connection settings; no OpenSSH config or environment identity.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Numeric SSH socket address, including port.
-    pub address: SocketAddr,
+    /// DNS name or numeric IP, with port 22 as the default.
+    pub address: SshAddress,
     /// SSH account used for explicit public-key authentication.
     pub username: String,
-    /// Absolute UTF-8 path to the remote Bkpr CLI executable.
+    /// `bkpr` in the remote shell's PATH, or an absolute UTF-8 executable path.
+    #[serde(default = "default_remote_bkpr_bin")]
     pub remote_bkpr_bin: String,
 }
 
-/// Out-of-band Ed25519 host trust, frozen for use across SSH connections.
+fn default_remote_bkpr_bin() -> String {
+    DEFAULT_REMOTE_BKPR_BIN.into()
+}
+
+/// Explicitly trusted Ed25519 host key, frozen for use across SSH connections.
 #[derive(Clone, Copy)]
 pub struct HostPin(keys::ssh_key::public::Ed25519PublicKey);
 
@@ -96,6 +259,39 @@ impl HostPin {
             .map(Self)
             .context("SSH host pin must be Ed25519")
     }
+}
+
+/// An untrusted observation from a completed SSH key exchange.
+#[derive(Debug)]
+pub struct ObservedHostKey {
+    /// Canonical OpenSSH Ed25519 host public key line.
+    pub pin_line: String,
+    /// OpenSSH SHA-256 fingerprint for independent comparison.
+    pub fingerprint: String,
+}
+
+/// Observe the key of a server that proved possession during key exchange.
+///
+/// No user identity is consulted or authenticated, and no channel is opened.
+/// The bounded probe always closes its socket and cannot authorize later use.
+pub async fn discover_host_key(address: &SshAddress) -> Result<ObservedHostKey> {
+    timeout(HOST_KEY_PROBE_TIMEOUT, async {
+        let (sender, mut received) = oneshot::channel();
+        let (_ssh, _owned) = connect_ssh(address, ObserveHost(Some(sender)), false)
+            .await
+            .context("negotiating SSH host key discovery")?;
+        // The handler receives the key only after Russh verifies the exchange
+        // signature. Do not publish it until Russh has completed the handshake.
+        let key = received
+            .try_recv()
+            .context("missing verified SSH host key")?;
+        Ok(ObservedHostKey {
+            pin_line: key.to_openssh().context("encoding SSH host public key")?,
+            fingerprint: key.fingerprint(keys::HashAlg::Sha256).to_string(),
+        })
+    })
+    .await
+    .context("SSH host key discovery timed out")?
 }
 
 /// Explicit SSH user credentials, used only after verification of the pinned host.
@@ -396,13 +592,13 @@ struct SshExec {
     owned: AbortSocket,
 }
 
-async fn open_exec(
-    config: &Config,
-    identity: &UserIdentity,
-    PreparedExec { command, pin, kind }: PreparedExec,
-    exit: Option<oneshot::Sender<Result<()>>>,
-) -> Result<SshExec> {
-    let socket = TcpStream::connect(config.address)
+async fn connect_ssh<H: client::Handler<Error = anyhow::Error> + Send + 'static>(
+    address: &SshAddress,
+    handler: H,
+    bounded_channel: bool,
+) -> Result<(client::Handle<H>, AbortSocket)> {
+    let socket = address
+        .connect()
         .await
         .context("connecting to SSH address")?;
     socket.set_nodelay(true)?;
@@ -415,34 +611,42 @@ async fn open_exec(
         },
         ..Default::default()
     };
-    if matches!(kind, ExecCommand::List | ExecCommand::Notifications) {
+    if bounded_channel {
         // The byte budgets in the collector also apply to messages read before
         // completion. Keep Russh's separately queued payloads bounded.
         ssh_config.channel_buffer_size = 1;
         ssh_config.window_size = 64 * 1024;
         ssh_config.maximum_packet_size = 16 * 1024;
     }
-    let mut ssh = client::connect_stream(
-        Arc::new(ssh_config),
-        TcpStream::from_std(socket)?,
-        PinnedHost { pin, exit },
-    )
-    .await
-    .map_err(|error| {
-        if matches!(
-            error.downcast_ref::<russh::Error>(),
-            Some(
-                russh::Error::UnknownKey
-                    | russh::Error::WrongServerSig
-                    | russh::Error::NoCommonAlgo { .. }
-            )
-        ) {
-            error.context(AuthorityChanged("Could not verify the pinned SSH host"))
-        } else {
-            error
-        }
-    })
-    .context("negotiating pinned SSH connection")?;
+    let ssh =
+        client::connect_stream(Arc::new(ssh_config), TcpStream::from_std(socket)?, handler).await?;
+    Ok((ssh, owned))
+}
+
+async fn open_exec(
+    config: &Config,
+    identity: &UserIdentity,
+    PreparedExec { command, pin, kind }: PreparedExec,
+    exit: Option<oneshot::Sender<Result<()>>>,
+) -> Result<SshExec> {
+    let bounded_channel = matches!(kind, ExecCommand::List | ExecCommand::Notifications);
+    let (mut ssh, owned) = connect_ssh(&config.address, PinnedHost { pin, exit }, bounded_channel)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<russh::Error>(),
+                Some(
+                    russh::Error::UnknownKey
+                        | russh::Error::WrongServerSig
+                        | russh::Error::NoCommonAlgo { .. }
+                )
+            ) {
+                error.context(AuthorityChanged("Could not verify the pinned SSH host"))
+            } else {
+                error
+            }
+        })
+        .context("negotiating pinned SSH connection")?;
     authenticate(&mut ssh, &config.username, identity)
         .await
         .map_err(|error| {
@@ -717,6 +921,24 @@ impl Drop for AbortSocket {
     }
 }
 
+struct ObserveHost(Option<oneshot::Sender<keys::PublicKey>>);
+
+impl client::Handler for ObserveHost {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(&mut self, received: &keys::PublicKeyOrCertificate) -> Result<bool> {
+        let keys::PublicKeyOrCertificate::PublicKey { key, .. } = received else {
+            bail!("SSH host certificates are not supported");
+        };
+        HostPin::from_key(key)?;
+        let sender = self.0.take().context("SSH host key was already observed")?;
+        sender
+            .send(key.clone())
+            .map_err(|_| anyhow::anyhow!("SSH host key discovery cancelled"))?;
+        Ok(true)
+    }
+}
+
 struct PinnedHost {
     pin: HostPin,
     exit: Option<oneshot::Sender<Result<()>>>,
@@ -776,8 +998,9 @@ impl client::Handler for PinnedHost {
 
 fn validate_remote_bkpr_bin(executable: &str) -> Result<()> {
     ensure!(
-        Path::new(executable).is_absolute() && !executable.chars().any(char::is_control),
-        "remote_bkpr_bin must be an absolute path without control characters"
+        executable == DEFAULT_REMOTE_BKPR_BIN
+            || (Path::new(executable).is_absolute() && !executable.chars().any(char::is_control)),
+        "remote_bkpr_bin must be 'bkpr' or an absolute path without control characters"
     );
     Ok(())
 }
@@ -1230,6 +1453,145 @@ mod tests {
         );
         assert!(exec_command("relative/bkpr", ExecCommand::List).is_err());
         assert!(exec_command("/no\nnewline", ExecCommand::List).is_err());
+        assert_eq!(
+            exec_command("bkpr", ExecCommand::List).unwrap(),
+            "exec 'bkpr' list"
+        );
+        assert!(exec_command("./bkpr", ExecCommand::List).is_err());
+        assert!(exec_command("bkpr-dev", ExecCommand::List).is_err());
+    }
+
+    #[test]
+    fn ssh_address_parses_dns_and_ip_without_resolving() {
+        for (input, display, wire) in [
+            ("localhost:22", "localhost", "localhost"),
+            ("my-host.Example.", "my-host.example.", "my-host.example."),
+            (
+                "my-host.example.:2222",
+                "my-host.example.:2222",
+                "my-host.example.:2222",
+            ),
+            ("127.0.0.1", "127.0.0.1", "127.0.0.1:22"),
+            ("::1", "::1", "[::1]:22"),
+            ("[::1]:65535", "[::1]:65535", "[::1]:65535"),
+            ("2001:db8::2222", "2001:db8::2222", "[2001:db8::2222]:22"),
+        ] {
+            let address: SshAddress = input.parse().unwrap();
+            assert_eq!(address.to_string(), display);
+            assert_eq!(serde_json::to_value(&address).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<SshAddress>(wire.into()).unwrap(),
+                address
+            );
+        }
+        for input in [
+            "",
+            "a..b",
+            "-host",
+            "host-",
+            "ho_st",
+            "høst",
+            " host",
+            "host/path",
+            "ssh://host:22",
+            "user@host",
+            "host:0",
+            "host:65536",
+            "host:+22",
+            "host:",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "999.1.1.1",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "[::1",
+            "[127.0.0.1]",
+            "2001:db8::1:65535",
+        ] {
+            assert!(input.parse::<SshAddress>().is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_over_dns_closes_before_auth_and_fresh_connection_checks_accepted_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            address: format!("localhost:{}", listener.local_addr().unwrap().port())
+                .parse()
+                .unwrap(),
+            username: "fixture".into(),
+            remote_bkpr_bin: "bkpr".into(),
+        };
+        let key = ed25519_test_key(3);
+        let expected = key.public_key().clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let server = tokio::spawn(async move {
+            for key in [key, ed25519_test_key(4)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let settings = Arc::new(server::Config {
+                    keys: vec![key],
+                    ..Default::default()
+                });
+                let running =
+                    server::run_stream(settings, socket, PreAuthServer(server_requests.clone()))
+                        .await
+                        .unwrap();
+                let _ = running.await;
+            }
+        });
+
+        let observed = discover_host_key(&config.address).await.unwrap();
+        assert_eq!(observed.pin_line, expected.to_openssh().unwrap());
+        assert_eq!(
+            observed.fingerprint,
+            expected.fingerprint(keys::HashAlg::Sha256).to_string()
+        );
+        let pin =
+            HostPin::from_key(&keys::PublicKey::from_openssh(&observed.pin_line).unwrap()).unwrap();
+        let signer = Arc::new(TestSigner::new(SignatureKind::Valid));
+        let deadline = Duration::from_secs(5);
+        let result = timeout(
+            deadline,
+            open_exec(
+                &config,
+                &UserIdentity::secure_signer(signer.clone()),
+                prepare_exec(&config, &pin, ExecCommand::List).unwrap(),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        let Err(error) = result else {
+            panic!("rotated SSH key was accepted");
+        };
+        assert!(error.is::<AuthorityChanged>());
+        assert_eq!(signer.loads.load(Relaxed), 0);
+        timeout(deadline, server).await.unwrap().unwrap();
+        assert_eq!(requests.load(Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_host_key_discovery_closes_a_socket_during_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = SshAddress(Address::Socket(listener.local_addr().unwrap()));
+        let deadline = Duration::from_secs(5);
+        let probe = tokio::spawn(async move { discover_host_key(&address).await });
+        let (mut socket, _) = timeout(deadline, listener.accept()).await.unwrap().unwrap();
+        let mut ident = [0; 4];
+        timeout(deadline, socket.read_exact(&mut ident))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ident, b"SSH-");
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+        let mut remaining = Vec::new();
+        timeout(deadline, socket.read_to_end(&mut remaining))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1555,6 +1917,41 @@ mod tests {
         }
     }
 
+    struct PreAuthServer(Arc<AtomicUsize>);
+
+    impl server::Handler for PreAuthServer {
+        type Error = anyhow::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<server::Auth> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(server::Auth::reject())
+        }
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(server::Auth::reject())
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _: &str,
+            _: server::PublicKeyOffer<'_>,
+        ) -> Result<server::Auth> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(server::Auth::reject())
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<server::Msg>,
+            _: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<()> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(())
+        }
+    }
+
     struct AuthServer(Arc<AtomicUsize>);
 
     impl server::Handler for AuthServer {
@@ -1586,7 +1983,7 @@ mod tests {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
-            address: listener.local_addr().unwrap(),
+            address: SshAddress(Address::Socket(listener.local_addr().unwrap())),
             username: "fixture".into(),
             remote_bkpr_bin: "/unused".into(),
         };

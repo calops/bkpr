@@ -323,13 +323,26 @@ def enroll(lab, host, receipt, *, enable_session=False):
     require(lab.device_key() is None, "Fresh Bkpr unexpectedly had a device key")
     tap("Create device key")
     public = wait_for(lab.device_key, "Public device key export")
-    config, pin = host.prepare_ssh(public)
+    config, _ = host.prepare_ssh(public)
     sshd = host.start_ssh("sshd")
     ssh_bridge = f"tcp:{SSH_PORT}"
     lab.command("open owned SSH transport", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
-    lab.edit_host(config, pin, replace=False, label="bkpr-private-host")
+    lab.edit_host({"address": f"localhost:{SSH_PORT}", "username": config["username"]}, None,
+                  replace=False, label="bkpr-private-host")
     tap("Off", save="bkpr-enable-remote")
+    foreground_control(lab, "Verify SSH host", save="bkpr-first-host-fingerprint", text_only=True)
+    wait_for(lambda: not ssh_connections(), "Host probe left an SSH socket open")
+    ssh_log = lab.output / "sshd.log"
+    pre_auth = wait_for(lambda: text if "preauth" in (text := ssh_log.read_text()) else None,
+                        "OpenSSH did not log the closed pre-authentication probe")
+    require("Accepted" not in pre_auth, "The host-key probe attempted authentication")
+    tap("Cancel", beside="Trust and connect")
+    tap("Off")
+    tap("Trust and connect", save="bkpr-trust-and-connect")
     foreground_control(lab, SESSION, save="bkpr-verified-sessions")
+    require("Accepted publickey" in ssh_log.read_text(), "Trusted host did not authenticate the device key")
+    receipt["ssh_onboarding"] = {"address": f"localhost:{SSH_PORT}", "preauth": True,
+                                 "authenticated_after_explicit_trust": True}
     if enable_session:
         tap(SESSION)
     lab.key("BACK")

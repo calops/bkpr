@@ -1,4 +1,4 @@
-import { BackButton, FormField, Panel, PillButton, SceneScroll } from "controls.slint";
+import { AdvancedOptions, BackButton, FormField, Panel, PillButton, SceneScroll } from "controls.slint";
 import { Theme } from "theme.slint";
 
 export struct HostDraft {
@@ -38,6 +38,7 @@ export component HostProfilePage inherits Rectangle {
 
     function load-draft() {
         root.confirming-replacement = false;
+        advanced.expanded = false;
         address.text = root.initial.address;
         user.text = root.initial.user;
         binary.text = root.initial.binary;
@@ -114,6 +115,7 @@ export component HostProfilePage inherits Rectangle {
             enabled: root.available && root.editing;
             clip: true;
             body-height: content.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
 
             content := VerticalLayout {
                 y: 0px;
@@ -143,13 +145,13 @@ export component HostProfilePage inherits Rectangle {
                         }
 
                         address := FormField {
-                            label: "IP address and port";
+                            label: "Address";
                             enabled: root.available && root.editing;
                             accepted => { user.focus-entry(); }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
                         Text {
-                            text: "Use a numeric IP and port, e.g. 192.0.2.10:22 or [2001:db8::1]:22. Hostnames are not accepted.";
+                            text: "Use a hostname or IP. SSH defaults to port 22; to specify a port, use host:port or [IPv6]:port.";
                             min-width: 0px;
                             color: Theme.muted;
                             font-size: 13px;
@@ -158,30 +160,44 @@ export component HostProfilePage inherits Rectangle {
                         user := FormField {
                             label: "SSH username";
                             enabled: root.available && root.editing;
-                            accepted => { binary.focus-entry(); }
+                            accepted => {
+                                if (advanced.expanded) { binary.focus-entry(); }
+                                else { advanced.focus-disclosure(); }
+                            }
                             focused => { scroll.reveal(self.absolute-position.y, self.height); }
                         }
-                        binary := FormField {
-                            label: "Remote Bkpr binary path";
+                        advanced := AdvancedOptions {
                             enabled: root.available && root.editing;
-                            accepted => { pin.focus-entry(); }
-                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            focused(y, height) => { scroll.reveal(y, height); }
+                            binary := FormField {
+                                label: "Remote Bkpr binary path";
+                                enabled: advanced.enabled && advanced.expanded;
+                                accepted => { pin.focus-entry(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            Text {
+                                text: "Leave blank to run bkpr from the remote PATH, or enter an absolute path on the server.";
+                                min-width: 0px;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            pin := FormField {
+                                label: "Ed25519 public host key (optional)";
+                                enabled: advanced.enabled && advanced.expanded;
+                                accepted => { right-action.focus-action(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            Text {
+                                text: "If you already have the server’s trusted OpenSSH public host key, paste the full ssh-ed25519 line. This is not your device’s SSH key.";
+                                min-width: 0px;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
                         }
                         Text {
-                            text: "Use an absolute path on the server, e.g. /usr/local/bin/bkpr.";
-                            min-width: 0px;
-                            color: Theme.muted;
-                            font-size: 13px;
-                            wrap: word-wrap;
-                        }
-                        pin := FormField {
-                            label: "Ed25519 public host key";
-                            enabled: root.available && root.editing;
-                            accepted => { right-action.focus-action(); }
-                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
-                        }
-                        Text {
-                            text: "Paste the full OpenSSH public host key line, starting with ssh-ed25519, from a source you already trust. A SHA256 fingerprint is not the key. Never paste a private key.";
+                            text: "Without a saved host key, the first connection asks you to compare the server’s fingerprint through a trusted channel.";
                             min-width: 0px;
                             color: Theme.muted;
                             font-size: 13px;

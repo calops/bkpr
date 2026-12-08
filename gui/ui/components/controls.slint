@@ -193,6 +193,43 @@ export component ActionSurface inherits Rectangle {
     }
 }
 
+export component AdvancedOptions inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in-out property <bool> expanded;
+    in property <length> field-spacing: 7px;
+    callback focused(length, length);
+
+    public function focus-disclosure() { disclosure.focus-action(); }
+
+    disclosure := ActionSurface {
+        height: 40px;
+        label: root.expanded ? "Collapse advanced options" : "Expand advanced options";
+        enabled: root.enabled;
+        activated => { root.expanded = !root.expanded; }
+        focused => { root.focused(self.absolute-position.y, self.height); }
+        HorizontalLayout {
+            alignment: start; spacing: 6px; padding-left: 4px;
+            Text {
+                text: "›"; color: Theme.secondary; font-size: 19px;
+                vertical-alignment: center; accessible-role: none;
+                transform-rotation: root.expanded ? 90deg : 0deg;
+                animate transform-rotation { duration: Theme.feedback; easing: Theme.curve; }
+            }
+            SectionTitle {
+                text: "Advanced options"; vertical-alignment: center; accessible-role: none;
+            }
+        }
+    }
+    CardReveal {
+        expanded: root.expanded;
+        content-height: fields.preferred-height;
+        fields := VerticalLayout {
+            y: 0px; height: self.preferred-height; spacing: root.field-spacing;
+            @children
+        }
+    }
+}
+
 export component SwitchControl inherits ActionSurface {
     in property <bool> checked;
     out property <length> track-space: track.width + 16px;

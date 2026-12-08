@@ -56,6 +56,7 @@ enum Change {
     Edit(SavedProfile, HostProfile),
     Remove(SavedProfile),
     Enabled(SavedProfile, String, bool),
+    TrustAndEnable(SavedProfile, String, String),
     Session(SavedProfile, String, String, bool),
     ClearPreferences,
 }
@@ -69,6 +70,9 @@ impl Change {
             Self::Remove(expected) => HostProfiles::remove(path, &expected),
             Self::Enabled(expected, key, enabled) => {
                 HostProfiles::set_enabled(path, &expected, &key, enabled)
+            }
+            Self::TrustAndEnable(expected, pin, credential) => {
+                HostProfiles::trust_and_enable(path, &expected, &pin, &credential)
             }
             Self::Session(expected, key, session, enabled) => {
                 HostProfiles::set_session(path, &expected, &key, &session, enabled)
@@ -86,7 +90,11 @@ impl Change {
 
     fn receipt(&self) -> Option<&'static str> {
         match self {
-            Self::Load | Self::Enabled(..) | Self::Session(..) | Self::ClearPreferences => None,
+            Self::Load
+            | Self::Enabled(..)
+            | Self::TrustAndEnable(..)
+            | Self::Session(..)
+            | Self::ClearPreferences => None,
             Self::Add(_) | Self::Edit(_, _) => Some("Remote saved. Connect when ready."),
             Self::Remove(_) => Some("Remote deleted. Your device key is unchanged."),
         }
@@ -322,7 +330,7 @@ impl SavedHost {
                     .is_some_and(|current| current.same_enrollment(&selected)),
                 AuthorityChanged("Saved remote changed; review its settings before connecting")
             );
-            Ok(selected.endpoint())
+            selected.endpoint()
         }
     }
 
@@ -338,6 +346,19 @@ impl SavedHost {
     ) -> Result<()> {
         self.enqueue(
             Change::Enabled(shown(view, id)?, credential.into(), enabled),
+            Pending::Preference(Box::new(on_done)),
+        )
+    }
+
+    pub(super) fn trust_and_enable(
+        &self,
+        expected: SavedProfile,
+        pin: String,
+        credential: String,
+        on_done: impl FnOnce(Result<()>) + 'static,
+    ) -> Result<()> {
+        self.enqueue(
+            Change::TrustAndEnable(expected, pin, credential),
             Pending::Preference(Box::new(on_done)),
         )
     }
