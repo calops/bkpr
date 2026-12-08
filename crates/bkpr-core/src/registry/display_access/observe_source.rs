@@ -24,7 +24,7 @@ pub(super) fn allowed_encoding(code: i32) -> bool {
 
 pub(super) struct Greeting {
     header: [u8; 24],
-    name: usize,
+    name: Box<[u8]>,
 }
 
 impl Greeting {
@@ -47,7 +47,14 @@ impl Greeting {
         if name > MAX_NAME {
             return Err(invalid("RFB desktop name exceeds display policy"));
         }
+        let mut name = vec![0; name].into_boxed_slice();
+        source.read_exact(&mut name).await?;
         Ok(Self { header, name })
+    }
+
+    pub(super) async fn write(&self, viewer: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        viewer.write_all(&self.header).await?;
+        viewer.write_all(&self.name).await
     }
 }
 
@@ -59,12 +66,9 @@ pub(super) enum Update {
 pub(super) async fn serve(
     mut source: impl AsyncRead + Unpin,
     mut viewer: impl AsyncWrite + Unpin,
-    greeting: Greeting,
     mut update: impl FnMut(Update) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut buffer = [0; 16 * 1024];
-    viewer.write_all(&greeting.header).await?;
-    copy(&mut source, &mut viewer, &mut buffer, greeting.name).await?;
     let mut tag = [0];
     while source.read(&mut tag).await? != 0 {
         match tag[0] {

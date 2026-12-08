@@ -41,15 +41,47 @@ pub(in crate::registry) struct Access {
 struct State {
     control: Control,
     input: Input,
+    geometry_revision: u64,
 }
 
 enum Input {
     Unopened,
-    Live {
-        write: OwnedWriteHalf,
-        geometry: DisplayGeometry,
-    },
-    Failed,
+    Live(Connection),
+    Closed,
+    Uncertain,
+}
+
+struct Connection {
+    write: OwnedWriteHalf,
+    generation: u64,
+    geometry: DisplayGeometry,
+    possible_input: bool,
+}
+
+impl Connection {
+    fn send(&mut self, event: DisplayInput) -> io::Result<()> {
+        let result = send_event(&self.write, event);
+        self.possible_input |= match &result {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::WriteZero,
+        };
+        result
+    }
+}
+
+impl State {
+    fn retire_input(&mut self, generation: u64) {
+        if let Input::Live(connection) = &self.input
+            && connection.generation == generation
+        {
+            self.input = if connection.possible_input {
+                Input::Uncertain
+            } else {
+                Input::Closed
+            };
+            self.control.retire_input();
+        }
+    }
 }
 
 pub(crate) struct Resolved {
@@ -146,36 +178,55 @@ impl Resolved {
                 control: access.state.lock().unwrap().control.snapshot(),
             });
         }
-        if inspect
-            || matches!(
-                self.action,
-                DisplayAction::Grant { .. } | DisplayAction::Takeover { .. }
-            )
-        {
-            access.ensure_input(&self.source).await?;
+        let activate = match &self.action {
+            DisplayAction::Grant {
+                expected_revision, ..
+            }
+            | DisplayAction::Takeover { expected_revision } => Some(*expected_revision),
+            _ => None,
+        };
+        if inspect || activate.is_some() {
+            access
+                .ensure_input(activate, self.source.connect_display())
+                .await?;
         }
         let mut state = access.state.lock().unwrap();
         ensure!(!access.stopped.is_cancelled(), "display source retired");
         let principal = self.caller.principal()?;
-        let State { control, input } = &mut *state;
-        let Input::Live { write, geometry } = input else {
-            bail!("managed display input path is not available");
+        let State { control, input, .. } = &mut *state;
+        let connection = match input {
+            Input::Live(connection) => connection,
+            Input::Closed if inspect => {
+                return Ok(DisplayResponse::Control {
+                    control: control.snapshot(),
+                });
+            }
+            Input::Uncertain => return Err(uncertain_previous_input()),
+            _ => bail!("managed display input path is not available; take control to reconnect"),
         };
+        let geometry = connection.geometry;
+        let generation = connection.generation;
         let mut send_failed = false;
         let mut send = |event| {
-            send_event(write, event)
-                .inspect_err(|_| send_failed = true)
-                .map_err(Into::into)
+            connection.send(event).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    anyhow::Error::new(error)
+                        .context("display input busy; the blocked event was not sent")
+                } else {
+                    send_failed = true;
+                    error.into()
+                }
+            })
         };
         let result = (|| {
-            control.revoke_retired(*geometry, &mut send)?;
+            control.revoke_retired(geometry, &mut send)?;
             let mut snapshot = match self.action {
                 DisplayAction::Inspect {} => control.snapshot(),
                 DisplayAction::Grant {
                     expected_revision, ..
-                } => control.replace(expected_revision, self.recipient, *geometry, &mut send)?,
+                } => control.replace(expected_revision, self.recipient, geometry, &mut send)?,
                 DisplayAction::Revoke { expected_revision } => {
-                    control.replace(expected_revision, None, *geometry, &mut send)?
+                    control.replace(expected_revision, None, geometry, &mut send)?
                 }
                 DisplayAction::Takeover { expected_revision } => {
                     let Caller::Attachment(client) = &self.caller else {
@@ -184,7 +235,7 @@ impl Resolved {
                     control.replace(
                         expected_revision,
                         Some(Holder::Attachment(client.clone())),
-                        *geometry,
+                        geometry,
                         &mut send,
                     )?
                 }
@@ -197,23 +248,23 @@ impl Resolved {
                         principal,
                         control_revision,
                         observed,
-                        *geometry,
+                        geometry,
                         input,
                         &mut send,
                     )?;
                     return Ok(DisplayResponse::Applied {});
                 }
                 DisplayAction::Release { control_revision } => {
-                    control.release(principal, control_revision, *geometry, &mut send)?;
+                    control.release(principal, control_revision, geometry, &mut send)?;
                     return Ok(DisplayResponse::Applied {});
                 }
                 DisplayAction::Open {} => bail!("observation requires a stream"),
             };
-            snapshot.geometry = Some(*geometry);
+            snapshot.geometry = Some(geometry);
             Ok(DisplayResponse::Control { control: snapshot })
         })();
         if send_failed {
-            *input = Input::Failed;
+            state.retire_input(generation);
         }
         result
     }
@@ -235,7 +286,7 @@ impl Viewer {
             biased;
             _ = self.source.access.stopped.cancelled() => Ok(()),
             _ = live => Ok(()),
-            result = self.observation.serve(client) => result,
+            result = self.observation.serve(client, ADMISSION) => result,
         }
     }
 }
@@ -248,27 +299,36 @@ impl Access {
             state: Mutex::new(State {
                 control: Control::new(creator),
                 input: Input::Unopened,
+                geometry_revision: 0,
             }),
         }
     }
 
     pub(in crate::registry) fn stop(&self) {
         self.stopped.cancel();
-        self.state.lock().unwrap().input = Input::Failed;
+        self.state.lock().unwrap().input = Input::Closed;
     }
 
-    async fn ensure_input(self: &Arc<Self>, source: &GraphicalSource) -> Result<()> {
-        let _starting = self.starting.lock().await;
-        match self.state.lock().unwrap().input {
-            Input::Live { .. } => return Ok(()),
-            Input::Failed => bail!("managed display input connection was lost"),
-            Input::Unopened => {}
+    async fn ensure_input(
+        self: &Arc<Self>,
+        activation: Option<u64>,
+        connect: impl Future<Output = Result<UnixStream>>,
+    ) -> Result<()> {
+        if !self.needs_input(activation)? {
+            return Ok(());
+        }
+        let _starting = self
+            .starting
+            .try_lock()
+            .context("display input is starting")?;
+        if !self.needs_input(activation)? {
+            return Ok(());
         }
         let (socket, greeting) = tokio::select! {
             biased;
             _ = self.stopped.cancelled() => bail!("display source retired"),
             result = timeout(ADMISSION, async {
-                let mut socket = source.connect_display().await?;
+                let mut socket = connect.await?;
                 socket.write_all(&[1]).await?;
                 let greeting = Greeting::read(&mut socket).await?;
                 socket.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
@@ -281,18 +341,26 @@ impl Access {
         };
         let (width, height) = greeting.dimensions();
         let (read, write) = socket.into_split();
-        {
+        let generation = {
             let mut state = self.state.lock().unwrap();
             ensure!(!self.stopped.is_cancelled(), "display source retired");
-            state.input = Input::Live {
+            let revision = state
+                .geometry_revision
+                .checked_add(1)
+                .context("display geometry revision exhausted")?;
+            state.geometry_revision = revision;
+            state.input = Input::Live(Connection {
                 write,
+                generation: revision,
                 geometry: DisplayGeometry {
-                    revision: 1,
+                    revision,
                     width,
                     height,
                 },
-            };
-        }
+                possible_input: false,
+            });
+            revision
+        };
         let access = self.clone();
         tokio::spawn(async move {
             let mut ticker = interval(LIVENESS);
@@ -300,7 +368,11 @@ impl Access {
             let watch = async {
                 loop {
                     ticker.tick().await;
-                    if access.revoke_retired().is_err() {
+                    if let Err(error) = access.revoke_retired(generation)
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_none_or(|error| error.kind() != io::ErrorKind::WouldBlock)
+                    {
                         break;
                     }
                 }
@@ -308,32 +380,62 @@ impl Access {
             tokio::select! {
                 _ = access.stopped.cancelled() => {},
                 _ = watch => {},
-                _ = observe_source::serve(read, sink(), greeting, |event| access.update(event)) => {},
+                _ = observe_source::serve(read, sink(), |event| access.update(generation, event)) => {},
             }
-            access.state.lock().unwrap().input = Input::Failed;
+            access.state.lock().unwrap().retire_input(generation);
         });
         Ok(())
     }
 
-    fn revoke_retired(&self) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let State { control, input } = &mut *state;
-        let Input::Live { write, geometry } = input else {
-            bail!("display input ended")
-        };
-        control.revoke_retired(*geometry, |event| Ok(send_event(write, event)?))
+    fn needs_input(&self, activation: Option<u64>) -> Result<bool> {
+        ensure!(!self.stopped.is_cancelled(), "display source retired");
+        let state = self.state.lock().unwrap();
+        match state.input {
+            Input::Live(_) => Ok(false),
+            Input::Unopened => Ok(true),
+            Input::Uncertain => Err(uncertain_previous_input()),
+            Input::Closed => {
+                let Some(expected) = activation else {
+                    return Ok(false);
+                };
+                ensure!(
+                    expected == state.control.snapshot().revision,
+                    "stale display control revision"
+                );
+                Ok(true)
+            }
+        }
     }
 
-    fn update(&self, event: Update) -> io::Result<()> {
+    fn revoke_retired(&self, generation: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let State { control, input } = &mut *state;
-        let Input::Live { write, geometry } = input else {
+        let State { control, input, .. } = &mut *state;
+        let Input::Live(connection) = input else {
+            bail!("display input ended");
+        };
+        ensure!(
+            connection.generation == generation,
+            "display input was replaced"
+        );
+        control.revoke_retired(connection.geometry, |event| Ok(connection.send(event)?))
+    }
+
+    fn update(&self, generation: u64, event: Update) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            control,
+            input,
+            geometry_revision,
+        } = &mut *state;
+        let Input::Live(connection) = input else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
+        if connection.generation != generation {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         match event {
             Update::Resize(width, height) => {
-                let revision = geometry
-                    .revision
+                let revision = geometry_revision
                     .checked_add(1)
                     .ok_or_else(|| observe_source_error("display geometry revision exhausted"))?;
                 let next = DisplayGeometry {
@@ -343,14 +445,21 @@ impl Access {
                 };
                 next.validate().map_err(io::Error::other)?;
                 control
-                    .resize(next, |event| Ok(send_event(write, event)?))
+                    .resize(next, |event| Ok(connection.send(event)?))
                     .map_err(io::Error::other)?;
-                *geometry = next;
+                *geometry_revision = revision;
+                connection.geometry = next;
                 Ok(())
             }
-            Update::Complete => write_packet(write, &PIXEL),
+            Update::Complete => write_packet(&connection.write, &PIXEL),
         }
     }
+}
+
+fn uncertain_previous_input() -> anyhow::Error {
+    anyhow::anyhow!(
+        "previous display input is uncertain; recreate the managed display to regain control"
+    )
 }
 
 fn send_event(write: &OwnedWriteHalf, event: DisplayInput) -> io::Result<()> {
@@ -383,3 +492,6 @@ fn write_packet(write: &OwnedWriteHalf, packet: &[u8]) -> io::Result<()> {
 fn observe_source_error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+#[cfg(test)]
+mod tests;

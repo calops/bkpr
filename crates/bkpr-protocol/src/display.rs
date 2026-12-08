@@ -105,7 +105,9 @@ pub struct DisplayRequest {
 pub enum DisplayAction {
     /// Opens a shared read-only RFB stream on this native connection. Close it to detach.
     Open {},
-    /// Reads the current control fence without opening an RFB connection.
+    /// Reads the current control fence without opening an observation stream.
+    /// A managed source may initialize its separate input connection; inspection
+    /// can fail if that connection cannot be established or prior input is uncertain.
     Inspect {},
     /// Grants an authenticated user-selected agent the only controller lease.
     Grant {

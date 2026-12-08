@@ -120,6 +120,12 @@ impl Control {
         }
     }
 
+    fn retire_input(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.holder = None;
+        self.gesture = Gesture::default();
+    }
+
     pub(super) fn replace(
         &mut self,
         expected: u64,
@@ -138,12 +144,13 @@ impl Control {
         } {
             return Ok(self.snapshot());
         }
-        self.revision = self
+        let revision = self
             .revision
             .checked_add(1)
             .context("display control revision exhausted")?;
-        self.holder = None;
         self.gesture.release(geometry, send)?;
+        self.revision = revision;
+        self.holder = None;
         if let Some(holder) = &holder {
             holder.principal().ensure_live()?;
         }

@@ -3,8 +3,8 @@ use bkpr_protocol::display::{DisplayGeometry, DisplayInput};
 
 const MAX_PRESSED_KEYS: usize = 64;
 
-// Only the source's serialized input path owns this state. On an uncertain
-// write, keep all possibly pressed controls until release or source disconnect.
+// Only the source's serialized input path owns this state. Commit a change
+// after its complete write; an ambiguous write retires the whole connection.
 pub(super) struct Gesture {
     keys: [u32; MAX_PRESSED_KEYS],
     held: usize,
@@ -35,22 +35,23 @@ impl Gesture {
                 match (down, held) {
                     (true, None) => {
                         ensure!(self.held < MAX_PRESSED_KEYS, "too many held display keys");
+                        send(event)?;
                         self.keys[self.held] = keysym;
                         self.held += 1;
                     }
                     (false, None) => return Ok(()),
-                    _ => {}
-                }
-                send(event)?;
-                if let (false, Some(index)) = (down, held) {
-                    self.keys.copy_within(index + 1..self.held, index);
-                    self.held -= 1;
+                    (_, held) => {
+                        send(event)?;
+                        if let (false, Some(index)) = (down, held) {
+                            self.keys.copy_within(index + 1..self.held, index);
+                            self.held -= 1;
+                        }
+                    }
                 }
             }
             DisplayInput::Pointer { x, y, buttons } => {
-                self.pointer = (x, y, self.pointer.2 | buttons);
                 send(event)?;
-                self.pointer.2 = buttons;
+                self.pointer = (x, y, buttons);
             }
         }
         Ok(())

@@ -1,6 +1,7 @@
 use super::observe_source;
-use std::io;
+use std::{io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
 
 const VERSION: &[u8; 12] = b"RFB 003.008\n";
 const MAX_ENCODINGS: usize = 64;
@@ -24,21 +25,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Observation<S> {
     pub(super) async fn serve(
         self,
         mut observer: impl AsyncRead + AsyncWrite + Unpin,
+        handshake_timeout: Duration,
     ) -> io::Result<()> {
-        observer.write_all(VERSION).await?;
-        let mut version = [0; VERSION.len()];
-        observer.read_exact(&mut version).await?;
-        if version != *VERSION {
-            return Err(invalid("display observers require RFB 3.8"));
-        }
-        observer.write_all(&[1, 1]).await?;
-        if observer.read_u8().await? != 1 {
-            return Err(invalid("unsupported observation security selection"));
-        }
-        observer.write_all(&[0; 4]).await?;
-        if observer.read_u8().await? != 1 {
-            return Err(invalid("graphical observation must be shared"));
-        }
+        timeout(handshake_timeout, async {
+            handshake(&mut observer).await?;
+            self.greeting.write(&mut observer).await
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "display viewer handshake timed out",
+            )
+        })??;
 
         let (mut viewer_read, mut viewer_write) = tokio::io::split(observer);
         let (mut source_read, mut source_write) = tokio::io::split(self.source);
@@ -56,9 +55,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Observation<S> {
         };
         tokio::select! {
             result = requests => result,
-            result = observe_source::serve(&mut source_read, &mut viewer_write, self.greeting, |_| Ok(())) => result,
+            result = observe_source::serve(&mut source_read, &mut viewer_write, |_| Ok(())) => result,
         }
     }
+}
+
+async fn handshake(observer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
+    observer.write_all(VERSION).await?;
+    let mut version = [0; VERSION.len()];
+    observer.read_exact(&mut version).await?;
+    if version != *VERSION {
+        return Err(invalid("display observers require RFB 3.8"));
+    }
+    observer.write_all(&[1, 1]).await?;
+    if observer.read_u8().await? != 1 {
+        return Err(invalid("unsupported observation security selection"));
+    }
+    observer.write_all(&[0; 4]).await?;
+    if observer.read_u8().await? != 1 {
+        return Err(invalid("graphical observation must be shared"));
+    }
+    Ok(())
 }
 
 pub(super) fn invalid(reason: &'static str) -> io::Error {
@@ -128,7 +145,10 @@ mod tests {
     ];
 
     async fn relay(peer: UnixStream, source: UnixStream) -> io::Result<()> {
-        Observation::admit(source).await?.serve(peer).await
+        Observation::admit(source)
+            .await?
+            .serve(peer, Duration::from_secs(3))
+            .await
     }
 
     async fn accept_shared(server: &mut UnixStream) {
@@ -204,6 +224,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_handshake_expires_but_an_idle_initialized_view_stays_open() {
+        let deadline = Duration::from_millis(150);
+        timeout(Duration::from_secs(3), async {
+            let (mut viewer, relay) = UnixStream::pair().unwrap();
+            let (mut server, upstream) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(async move {
+                Observation::admit(upstream)
+                    .await?
+                    .serve(relay, deadline)
+                    .await
+            });
+            accept_shared(&mut server).await;
+            let mut version = [0; 12];
+            viewer.read_exact(&mut version).await.unwrap();
+            assert_eq!(
+                task.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert_eq!(server.read(&mut version).await.unwrap(), 0);
+
+            let (mut viewer, relay) = UnixStream::pair().unwrap();
+            let (mut server, upstream) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(async move {
+                Observation::admit(upstream)
+                    .await?
+                    .serve(relay, deadline)
+                    .await
+            });
+            accept_shared(&mut server).await;
+            handshake(&mut viewer, 1).await;
+            let mut greeting = [0; 24];
+            viewer.read_exact(&mut greeting).await.unwrap();
+            tokio::time::sleep(deadline).await;
+            server.write_u8(2).await.unwrap();
+            assert_eq!(viewer.read_u8().await.unwrap(), 2);
+            drop(viewer);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn refused_shared_connection_never_leaves_admission() {
         timeout(Duration::from_secs(3), async {
             let (mut server, upstream) = UnixStream::pair().unwrap();
@@ -229,7 +292,9 @@ async fn server_clipboard_is_suppressed_without_dropping_following_pixels() {
         let relay = tokio::spawn(async move {
             let mut upstream = upstream;
             let greeting = observe_source::Greeting::read(&mut upstream).await?;
-            observe_source::serve(upstream, relay, greeting, |_| Ok(())).await
+            let mut relay = relay;
+            greeting.write(&mut relay).await?;
+            observe_source::serve(upstream, relay, |_| Ok(())).await
         });
         let mut init = [0; 24];
         init[1] = 2;
