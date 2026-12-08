@@ -297,7 +297,7 @@ impl View {
                 palette: &[],
                 preserve_ansi: 0,
             }),
-            content: SurfaceContent::All,
+            content: SurfaceContent::LivePixels,
             selection: &[],
             search: &[],
             focused: false,

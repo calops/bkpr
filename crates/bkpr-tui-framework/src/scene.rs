@@ -129,6 +129,8 @@ fn intersects(a: Rect, b: Rect) -> bool {
 
 #[path = "popup_perimeter.rs"]
 mod popup_perimeter;
+#[path = "live_pixel_admission.rs"]
+mod live_pixel_admission;
 
 /// Cell opacity and image participation for a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -136,6 +138,10 @@ pub enum SurfaceContent {
     /// Opaque cells and image placements from the frame.
     #[default]
     All,
+    /// Opaque live pixels from [`crate::pixel_view::View`]. The renderer admits
+    /// the complete visible surface after ordinary graphics, or shows a limit
+    /// notice that cannot target the pixel view.
+    LivePixels,
     /// Opaque popup with a rounded outline. Omit the outline when the composed
     /// backgrounds around its exposed edges distinguish its fill.
     AdaptivePopup {
@@ -250,7 +256,7 @@ impl<'a> Surface<'a> {
     fn cell_rect(&self) -> Option<Rect> {
         match self.content {
             SurfaceContent::Graphics => None,
-            SurfaceContent::All | SurfaceContent::AdaptivePopup { .. } | SurfaceContent::Cells => Some(self.rect),
+            SurfaceContent::All | SurfaceContent::LivePixels | SurfaceContent::AdaptivePopup { .. } | SurfaceContent::Cells => Some(self.rect),
             SurfaceContent::CellsClipped(clip)
             | SurfaceContent::CellsWithUnderlay(clip)
             | SurfaceContent::Annotation(clip) => {
@@ -331,19 +337,27 @@ impl Scene<'_> {
             .iter()
             .rev()
             .find(|s| s.interaction_rect().is_some_and(|rect| rect.contains(x, y)))
+            .filter(|s| s.content != SurfaceContent::LivePixels)
             .map(|s| s.id)
     }
-    /// Capture owned hit geometry that remains valid after the borrowed scene is dropped.
+    /// Capture cell geometry without submitting it. Live pixels are blocked
+    /// until [`Renderer::hit_map`] confirms their admission.
     pub fn hit_map(&self) -> HitMap {
+        self.capture_hits(|_| false)
+    }
+
+    fn capture_hits(&self, pixel_presented: impl Fn(usize) -> bool) -> HitMap {
         HitMap {
             regions: self
                 .surfaces
                 .iter()
-                .filter_map(|s| {
+                .enumerate()
+                .filter_map(|(index, s)| {
                     s.cell_rect().map(|rect| HitRegion {
                         id: s.id.to_owned(),
                         rect,
                         interactive: s.interactive(),
+                        blocked: s.content == SurfaceContent::LivePixels && !pixel_presented(index),
                     })
                 })
                 .collect(),
@@ -358,6 +372,7 @@ struct HitRegion {
     id: String,
     rect: Rect,
     interactive: bool,
+    blocked: bool,
 }
 impl HitMap {
     /// Return the topmost captured interactive cell surface at the point.
@@ -365,7 +380,8 @@ impl HitMap {
         self.regions
             .iter()
             .rev()
-            .find(|region| region.interactive && region.rect.contains(x, y))
+            .find(|region| (region.interactive || region.blocked) && region.rect.contains(x, y))
+            .filter(|region| !region.blocked)
             .map(|region| region.id.as_str())
     }
 
@@ -376,6 +392,7 @@ impl HitMap {
             .iter()
             .rev()
             .find(|region| region.rect.contains(x, y))
+            .filter(|region| !region.blocked)
             .map(|region| (region.id.as_str(), region.rect))
     }
 }
@@ -612,104 +629,101 @@ fn clip_projections(
     size: Size,
     underlay: bool,
 ) -> Result<()> {
-    let cover = geometry::Rect {
-        x: u32::from(cover.x) * size.cell_width,
-        y: u32::from(cover.y) * size.cell_height,
-        width: u32::from(cover.width) * size.cell_width,
-        height: u32::from(cover.height) * size.cell_height,
-    };
+    let cover = pixel_bounds(cover, size);
     let mut output = Vec::with_capacity(placements.len());
     for p in placements.drain(..) {
-        if underlay && p.z < 0 {
-            output.push(p);
-            continue;
-        }
-        let geometry::Rect { x, y, width, height } = p.pixel_bounds(size);
-        let left = x.max(cover.x);
-        let top = y.max(cover.y);
-        let right = (x + width).min(cover.x + cover.width);
-        let bottom = (y + height).min(cover.y + cover.height);
-        if right <= left || bottom <= top {
-            output.push(p);
-            continue;
-        }
-        if underlay && left == x && top == y && right == x + width && bottom == y + height {
-            output.push(geometry::Projection {
-                z: p.z + i32::MIN / 2,
-                ..p
-            });
-            continue;
-        }
-        let fragments = [
-            (x, y, width, top - y),
-            (x, bottom, width, y + height - bottom),
-            (x, top, left - x, bottom - top),
-            (right, top, x + width - right, bottom - top),
-            (
-                left,
-                top,
-                if underlay { right - left } else { 0 },
-                bottom - top,
-            ),
-        ];
-        for (part, (fx, fy, fw, fh)) in fragments.into_iter().enumerate() {
-            if fw == 0 || fh == 0 {
-                continue;
-            }
-            let mut fragment = p;
-            if part == 4 {
-                fragment.z += i32::MIN / 2;
-            }
-            fragment.col = fx / size.cell_width;
-            fragment.row = fy / size.cell_height;
-            fragment.offset_x = fx % size.cell_width;
-            fragment.offset_y = fy % size.cell_height;
-            fragment.cells = None;
-            if p.derived.is_none() && p.cells.is_none() {
-                fragment.source = geometry::Rect {
-                    x: p.source.x + fx - x,
-                    y: p.source.y + fy - y,
-                    width: fw,
-                    height: fh,
-                };
-            } else {
-                let base = p.derived.unwrap_or(geometry::DerivedKey {
-                    image: p.image,
-                    source: p.source,
-                    width,
-                    height,
-                    visible: geometry::Rect {
-                        x: 0,
-                        y: 0,
-                        width,
-                        height,
-                    },
-                });
-                fragment.derived = Some(geometry::DerivedKey {
-                    visible: geometry::Rect {
-                        x: base.visible.x + fx - x,
-                        y: base.visible.y + fy - y,
-                        width: fw,
-                        height: fh,
-                    },
-                    ..base
-                });
-                fragment.source = geometry::Rect {
-                    x: 0,
-                    y: 0,
-                    width: fw,
-                    height: fh,
-                };
-            }
-            geometry::reuse_constant_axes(&mut fragment, size);
-            output.push(fragment);
-            if output.len() > geometry::MAX_PLACEMENTS {
-                bail!("composed projection limit");
-            }
+        clip_projection(p, cover, size, underlay, |fragment| output.push(fragment));
+        if output.len() > geometry::MAX_PLACEMENTS {
+            bail!("composed projection limit");
         }
     }
     *placements = output;
     Ok(())
+}
+
+fn pixel_bounds(rect: Rect, size: Size) -> geometry::Rect {
+    geometry::Rect {
+        x: u32::from(rect.x) * size.cell_width,
+        y: u32::from(rect.y) * size.cell_height,
+        width: u32::from(rect.width) * size.cell_width,
+        height: u32::from(rect.height) * size.cell_height,
+    }
+}
+
+fn clip_projection(
+    p: geometry::Projection,
+    cover: geometry::Rect,
+    size: Size,
+    underlay: bool,
+    mut emit: impl FnMut(geometry::Projection),
+) {
+    if underlay && p.z < 0 {
+        emit(p);
+        return;
+    }
+    let geometry::Rect { x, y, width, height } = p.pixel_bounds(size);
+    let left = x.max(cover.x);
+    let top = y.max(cover.y);
+    let right = (x + width).min(cover.x + cover.width);
+    let bottom = (y + height).min(cover.y + cover.height);
+    if right <= left || bottom <= top {
+        emit(p);
+        return;
+    }
+    if underlay && left == x && top == y && right == x + width && bottom == y + height {
+        emit(geometry::Projection { z: p.z + i32::MIN / 2, ..p });
+        return;
+    }
+    let fragments = [
+        (x, y, width, top - y),
+        (x, bottom, width, y + height - bottom),
+        (x, top, left - x, bottom - top),
+        (right, top, x + width - right, bottom - top),
+        (left, top, if underlay { right - left } else { 0 }, bottom - top),
+    ];
+    for (part, (fx, fy, fw, fh)) in fragments.into_iter().enumerate() {
+        if fw == 0 || fh == 0 {
+            continue;
+        }
+        let mut fragment = p;
+        if part == 4 {
+            fragment.z += i32::MIN / 2;
+        }
+        fragment.col = fx / size.cell_width;
+        fragment.row = fy / size.cell_height;
+        fragment.offset_x = fx % size.cell_width;
+        fragment.offset_y = fy % size.cell_height;
+        fragment.cells = None;
+        if p.derived.is_none() && p.cells.is_none() {
+            fragment.source = geometry::Rect {
+                x: p.source.x + fx - x,
+                y: p.source.y + fy - y,
+                width: fw,
+                height: fh,
+            };
+        } else {
+            let base = p.derived.unwrap_or(geometry::DerivedKey {
+                image: p.image,
+                source: p.source,
+                width,
+                height,
+                visible: geometry::Rect { x: 0, y: 0, width, height },
+            });
+            let key = geometry::DerivedKey {
+                visible: geometry::Rect {
+                    x: base.visible.x + fx - x,
+                    y: base.visible.y + fy - y,
+                    width: fw,
+                    height: fh,
+                },
+                ..base
+            };
+            fragment.derived = Some(key);
+            fragment.source = geometry::Rect { x: 0, y: 0, width: fw, height: fh };
+        }
+        geometry::reuse_constant_axes(&mut fragment, size);
+        emit(fragment);
+    }
 }
 
 fn subtract(rect: Rect, cover: Rect) -> Vec<Rect> {
@@ -1155,8 +1169,50 @@ fn resource_alias(
     })
 }
 
+fn position_projection(
+    mut p: geometry::Projection,
+    rect: Rect,
+    depth: i32,
+) -> Result<geometry::Projection> {
+    let band = if p.z < i32::MIN / 2 {
+        i32::MIN
+    } else if p.z < 0 {
+        i32::MIN / 2
+    } else {
+        0
+    };
+    p.z = band.checked_add(depth).context("scene image depth capacity exhausted")?;
+    p.col += u32::from(rect.x);
+    p.row += u32::from(rect.y);
+    Ok(p)
+}
+
+fn append_layer<'a>(
+    composed: &mut geometry::Prepared<'a>,
+    layer: geometry::Prepared<'a>,
+    mut position: impl FnMut(geometry::Projection) -> Result<geometry::Projection>,
+    mut alias: impl FnMut(ImageKey) -> Result<ImageKey>,
+) -> Result<()> {
+    let mut keys = HashMap::with_capacity(layer.images.len());
+    for (key, image) in layer.images {
+        let alias = alias(key)?;
+        keys.insert(key, alias);
+        composed.images.insert(alias, image);
+    }
+    for p in layer.placements {
+        let mut p = position(p)?;
+        p.image = keys[&p.image];
+        if let Some(key) = &mut p.derived {
+            key.image = keys[&key.image];
+        }
+        composed.placements.push(p);
+    }
+    Ok(())
+}
+
 fn compose_cell_artwork<'a>(
     prepared: &mut geometry::Prepared<'a>,
+    mut image_count: usize,
     artwork: &'a CellArtwork,
     visible: &[Rect],
     depth: i32,
@@ -1193,9 +1249,10 @@ fn compose_cell_artwork<'a>(
                     && !group[..index].iter().any(|other| other.image == p.image)
             })
             .count();
-        if prepared.images.len() + additional_images > geometry::MAX_IMAGES {
+        if image_count + additional_images > geometry::MAX_IMAGES {
             continue;
         }
+        image_count += additional_images;
         for mut p in group.iter().copied() {
             let key = p.image;
             p.image = match mapped.entry(key) {
@@ -1417,6 +1474,7 @@ pub struct Renderer {
     canvas: Option<Frame>,
     layout: Vec<(String, Rect, SurfaceContent, Option<Rect>)>,
     visible: Vec<Vec<Rect>>,
+    presented_pixels: Vec<usize>,
     scaled: Vec<ScaledGlyph>,
 }
 impl Renderer {
@@ -1433,6 +1491,18 @@ impl Renderer {
         self.scoped_surfaces.clear();
         self.scoped_surfaces
             .extend(surfaces.into_iter().map(str::to_owned));
+    }
+
+    /// Capture the last successfully rendered scene's hits, excluding live
+    /// views that were not admitted. Pass the same scene that was rendered.
+    pub fn hit_map(&self, scene: &Scene<'_>) -> HitMap {
+        scene.capture_hits(|index| self.pixel_view_presented(index))
+    }
+
+    /// Whether this layer index had visible live pixels in the last successful
+    /// render. A limit notice never admits input to that view.
+    pub fn pixel_view_presented(&self, index: usize) -> bool {
+        self.presented_pixels.binary_search(&index).is_ok()
     }
 
     /// Compose layers and emit text damage, image changes and cursor state through `out`.
@@ -1467,6 +1537,8 @@ impl Renderer {
         artwork: Option<&CellArtwork>,
         scaled: Option<(&str, &[ScaledGlyph])>,
     ) -> Result<()> {
+        let mut presented_pixels = std::mem::take(&mut self.presented_pixels);
+        presented_pixels.clear();
         let artwork = artwork.filter(|art| {
             !art.groups.is_empty() && art.frame.size == scene.size && host.graphics.supported()
         });
@@ -1548,6 +1620,17 @@ impl Renderer {
             placements: Vec::new(),
         };
         let mut retained = HashSet::new();
+        let mut alias = |id: &str, key| {
+            let namespace = if self.scoped_surfaces.contains(id) {
+                self.resource_namespace
+            } else {
+                (0, 0)
+            };
+            let scoped = (namespace, id.to_owned(), key);
+            retained.insert(scoped.clone());
+            resource_alias(&mut self.aliases, &mut self.next_alias, scoped)
+        };
+        let mut live_pixels = Vec::new();
         // Native image depth is pane-local. Preserve each Kitty text/background
         // band, but rank images by scene layer before their local depth so a
         // pane cannot paint over a later transparent effect with an extreme z.
@@ -1617,53 +1700,53 @@ impl Renderer {
             ) {
                 continue;
             }
+            if surface.content == SurfaceContent::LivePixels {
+                live_pixels.push((index, depth));
+                depth = depth
+                    .checked_add(i32::try_from(surface.frame.placements.len())?)
+                    .context("scene image depth capacity exhausted")?;
+                continue;
+            }
             let mut local = geometry::prepare(surface.frame, r.size(scene.size))?;
             if !local.placements.is_sorted_by_key(|p| p.z) {
                 local.placements.sort_by_key(|p| p.z);
             }
-            let mut mapping = HashMap::new();
-            for (key, image) in local.images {
-                let namespace = if self.scoped_surfaces.contains(surface.id) {
-                    self.resource_namespace
-                } else {
-                    (0, 0)
-                };
-                let scoped = (namespace, surface.id.to_owned(), key);
-                retained.insert(scoped.clone());
-                let alias = resource_alias(&mut self.aliases, &mut self.next_alias, scoped)?;
-                mapping.insert(key, alias);
-                prepared.images.insert(alias, image);
+            append_layer(
+                &mut prepared,
+                local,
+                |p| {
+                    depth = depth.checked_add(1).context("scene image depth capacity exhausted")?;
+                    position_projection(p, r, depth)
+                },
+                |key| alias(surface.id, key),
+            )?;
+        }
+        let has_live_pixels = !live_pixels.is_empty();
+        let mut images_used = if has_live_pixels {
+            prepared.placements.iter().map(|p| p.image).collect::<HashSet<_>>().len()
+        } else {
+            prepared.images.len()
+        };
+        for (index, depth) in live_pixels {
+            let available_images = geometry::MAX_IMAGES.saturating_sub(images_used);
+            let available_placements = geometry::MAX_PLACEMENTS.saturating_sub(prepared.placements.len());
+            let Some((view, images)) = live_pixel_admission::project(
+                scene, index, depth, available_images, available_placements,
+            )? else {
+                live_pixel_admission::show_limit(canvas, scene, index, &self.visible[index]);
+                continue;
+            };
+            let id = scene.surfaces[index].id;
+            if !view.placements.is_empty() {
+                presented_pixels.push(index);
             }
-            for mut p in local.placements {
-                let band = if p.z < i32::MIN / 2 {
-                    0
-                } else if p.z < 0 {
-                    1
-                } else {
-                    2
-                };
-                depth = depth
-                    .checked_add(1)
-                    .context("scene image depth capacity exhausted")?;
-                p.z = [i32::MIN, i32::MIN / 2, 0][band]
-                    .checked_add(depth)
-                    .context("scene image depth capacity exhausted")?;
-                p.image = mapping[&p.image];
-                if let Some(key) = p.derived {
-                    p.derived = Some(geometry::DerivedKey {
-                        image: mapping[&key.image],
-                        ..key
-                    });
-                }
-                p.col += u32::from(r.x);
-                p.row += u32::from(r.y);
-                p.placement_id = prepared.placements.len() + 1;
-                prepared.placements.push(p);
-            }
+            images_used += images;
+            append_layer(&mut prepared, view, Ok, |key| alias(id, key))?;
         }
         if let (Some(art), Some(index), Some(depth)) = (artwork, artwork_cells, artwork_depth) {
             compose_cell_artwork(
                 &mut prepared,
+                images_used,
                 art,
                 &self.visible[index],
                 depth,
@@ -1678,7 +1761,13 @@ impl Renderer {
         for (index, surface) in scene.surfaces.iter().enumerate() {
             popup_perimeter::adapt(canvas, surface, &self.visible[index], &prepared.placements, host);
         }
-        self.aliases.retain(|key, _| retained.contains(key));
+        if has_live_pixels && prepared.images.len() > geometry::MAX_IMAGES {
+            // Keep occluded resources warm while they fit, but never let
+            // inactive textures displace visible content.
+            let active: HashSet<_> = prepared.placements.iter().map(|p| p.image).collect();
+            prepared.images.retain(|key, _| active.contains(key));
+        }
+        self.aliases.retain(|key, alias| retained.contains(key) && prepared.images.contains_key(alias));
         // Rebuild visible resource requirements after layer clipping. The renderer
         // may retain bounded inactive projections only while their source survives.
         prepared.original.clear();
@@ -1714,13 +1803,110 @@ impl Renderer {
                 scaled: &self.scaled,
             },
             prepared,
-        )
+        )?;
+        self.presented_pixels = presented_pixels;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod scene_tests {
     use super::*;
+
+    #[test]
+    fn live_pixels_are_admitted_whole_after_terminal_graphics_and_recover() {
+        let size = Size { cols: 62, rows: 2, cell_width: 8, cell_height: 16 };
+        let rect = |x, width| Rect { x, y: 0, width, height: 2 };
+        let ordinary = rect(0, 5);
+        let left = rect(5, 16);
+        let right = rect(21, 32);
+        let right_small = rect(21, 16);
+        let fit_view = |bounds: Rect| {
+            let source = (u32::from(bounds.width) * size.cell_width, 32);
+            let fit = crate::pixel_view::Fit::new(source, bounds.size(size)).unwrap();
+            let mut view = crate::pixel_view::View::new(fit);
+            let tiles = crate::pixel_view::TileDamage::new(fit)
+                .rasterize(&vec![255; (source.0 * source.1 * 4) as usize], PixelFormat::Rgba, 1)
+                .unwrap();
+            view.apply(tiles, &mut Vec::new());
+            view
+        };
+        let a = fit_view(left);
+        let b = fit_view(right);
+        let small = fit_view(right_small);
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let id = std::str::from_utf8(&query).unwrap().split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+
+        for (images, placements) in [(geometry::MAX_IMAGES - 2, geometry::MAX_IMAGES - 2), (1, geometry::MAX_PLACEMENTS - 2)] {
+            let mut pane = blank(ordinary.size(size));
+            text(&mut pane, 2, 0, "OK", false);
+            pane.images.extend((1..=images as u32).map(|id| Arc::new(Image {
+                id, generation: 1, width: 1, height: 1,
+                format: PixelFormat::Rgba, pixels: vec![8, 24, 48, 255], source: None,
+            })));
+            pane.placements.extend((0..placements).map(|i| Placement {
+                image_id: (i % images + 1) as u32, generation: 1, placement_id: i as u32 + 1,
+                col: i32::from(i + 1 == placements), row: 0, offset_x: 0, offset_y: 0,
+                width: 1, height: 1, source_x: 0, source_y: 0, source_width: 1, source_height: 1,
+                layer: ImageLayer::BelowText, z: -1,
+            }));
+            let empty = graphics_frame(size);
+            let surface = |id, frame, bounds, content| Surface {
+                id, frame, rect: bounds, content, palette: None, selection: &[], search: &[],
+                focused: false, faint: false,
+            };
+            let mut scene = Scene {
+                size,
+                surfaces: vec![
+                    surface("terminal", &pane, ordinary, SurfaceContent::All),
+                    a.surface("left", left, size, &host).unwrap(),
+                    b.surface("right", right, size, &host).unwrap(),
+                ],
+            };
+            let mut renderer = Renderer::default();
+            let mut terminal = terminal();
+            let draw = |renderer: &mut Renderer, terminal: &mut TerminalGuard, scene: &Scene<'_>| {
+                let mut out = Vec::new();
+                renderer.render(&mut out, scene, &host, terminal).unwrap();
+                out
+            };
+
+            let out = draw(&mut renderer, &mut terminal, &scene);
+            assert!(String::from_utf8_lossy(&out).contains("Graphics limit reached"));
+            assert_eq!(terminal.graphics.image_ids.len(), images + 1);
+            let hits = renderer.hit_map(&scene);
+            assert_eq!(hits.hit_test(2, 0), Some("terminal"));
+            assert!(a.source_at("left", &hits, left.x, 0).is_some());
+            assert!(b.source_at("right", &hits, right.x, 0).is_none());
+            assert_eq!(hits.hit_test(right.x, 0), None);
+
+            // Only the terminal's final image is hidden. Admit the entire
+            // second view without throwing away the other terminal images.
+            scene.surfaces.push(surface("popup", &empty, rect(1, 1), SurfaceContent::Cells));
+            draw(&mut renderer, &mut terminal, &scene);
+            let hits = renderer.hit_map(&scene);
+            assert!(b.source_at("right", &hits, right.x, 0).is_some());
+            assert!(b.source_at("right", &hits, right.x + 31, 0).is_some());
+            assert_eq!(hits.hit_test(1, 0), Some("popup"));
+
+            scene.surfaces.pop();
+            scene.surfaces[2] = small.surface("right", right_small, size, &host).unwrap();
+            draw(&mut renderer, &mut terminal, &scene);
+            assert!(renderer.pixel_view_presented(2));
+            if placements > images {
+                // A popup splits one live tile into two actual placements.
+                scene.surfaces.push(surface("divider", &empty, rect(right.x + 4, 1), SurfaceContent::Cells));
+                draw(&mut renderer, &mut terminal, &scene);
+                assert_eq!(renderer.hit_map(&scene).hit_test(right.x, 0), None);
+                scene.surfaces.pop();
+                draw(&mut renderer, &mut terminal, &scene);
+                assert!(small.source_at("right", &renderer.hit_map(&scene), right.x, 0).is_some());
+            }
+        }
+    }
+
     fn canonical_style(style: &Style, frame: &Frame) -> Style {
         effective_style(
             style,

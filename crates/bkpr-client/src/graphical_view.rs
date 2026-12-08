@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bkpr_protocol::{PixelFormat, Size, display::DisplayTarget};
-use bkpr_rfb::{Client, Frame, Size as SourceSize};
+use bkpr_rfb::{Client, CursorMode, Frame, Size as SourceSize};
 use bkpr_tui_framework::{
     PreparedTransport,
     pixel_view::{self, ChangedTile, Fit, TileDamage},
@@ -41,7 +41,9 @@ impl View {
                         biased;
                         _ = publisher.cancellation.cancelled() => return Ok(()),
                         _ = endpoint.wait_revoked() => return Ok(()),
-                        client = Client::connect(stream, None) => client.context("negotiating display observation")?,
+                        client = Client::connect_with_cursor(stream, None, CursorMode::ServerPainted) => {
+                            client.context("negotiating display observation")?
+                        },
                     };
                     present(&endpoint, &publisher, client, sizes).await
                 }

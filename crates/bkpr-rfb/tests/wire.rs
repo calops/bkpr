@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use bkpr_rfb::{Client, Error, Input, Rect, Size};
+use bkpr_rfb::{Client, CursorMode, Error, Input, Rect, Size};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream};
 use tokio::time::timeout;
 
@@ -39,21 +39,37 @@ async fn request(peer: &mut DuplexStream, incremental: bool, size: Size) {
 }
 
 async fn start() -> (Client, DuplexStream) {
+    start_observation(None).await
+}
+
+async fn start_observation(cursor: Option<CursorMode>) -> (Client, DuplexStream) {
     let (stream, mut peer) = tokio::io::duplex(128);
     let (client, ()) = timeout(LIMIT, async {
-        tokio::join!(Client::connect(BufStream::new(stream), None), async {
-            peer_init(&mut peer, SIZE).await;
-            let mut configure = [0; 20];
-            peer.read_exact(&mut configure).await.unwrap();
-            assert_eq!(configure[..4], [0; 4]);
-            assert_eq!(configure[4..], RGBA);
-            assert_eq!(peer.read_u16().await.unwrap(), 0x0200);
-            let count = peer.read_u16().await.unwrap();
-            for _ in 0..count {
-                peer.read_i32().await.unwrap();
+        tokio::join!(
+            async {
+                match cursor {
+                    Some(mode) => {
+                        Client::connect_with_cursor(BufStream::new(stream), None, mode).await
+                    }
+                    None => Client::connect(BufStream::new(stream), None).await,
+                }
+            },
+            async {
+                peer_init(&mut peer, SIZE).await;
+                let mut configure = [0; 20];
+                peer.read_exact(&mut configure).await.unwrap();
+                assert_eq!(configure[..4], [0; 4]);
+                assert_eq!(configure[4..], RGBA);
+                assert_eq!(peer.read_u16().await.unwrap(), 0x0200);
+                let count = peer.read_u16().await.unwrap();
+                let mut cursor_shape = false;
+                for _ in 0..count {
+                    cursor_shape |= peer.read_i32().await.unwrap() == -239;
+                }
+                assert_eq!(cursor_shape, cursor != Some(CursorMode::ServerPainted));
+                request(&mut peer, false, SIZE).await;
             }
-            request(&mut peer, false, SIZE).await;
-        })
+        )
     })
     .await
     .unwrap();
@@ -202,6 +218,11 @@ async fn ordered_updates_survive_canceled_wait_and_overlapping_copy() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn pixel_only_view_does_not_negotiate_local_cursor_drawing() {
+    let (_client, _peer) = start_observation(Some(CursorMode::ServerPainted)).await;
 }
 
 #[tokio::test]

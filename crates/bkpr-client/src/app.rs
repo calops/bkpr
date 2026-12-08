@@ -8289,7 +8289,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
                 if hits.is_none() {
-                    hits = Some(scene.hit_map());
+                    hits = Some(renderer.hit_map(&scene));
                     if chat_rect.is_some() {
                         app.chat.attend(
                             chat_focused

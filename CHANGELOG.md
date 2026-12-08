@@ -22,6 +22,7 @@
 * **tui:** return to the last displayed remote window after reconnecting ([#191](https://github.com/calops/bkpr/issues/191)).
 * **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.
 * **graphical:** bound display handshake waits and isolate slow input startup to its own source. A busy managed input connection no longer discards control; loss after possible input requires recreating the display.
+* **tui:** render remote cursors in graphical panes and show a pane-local notice instead of exiting when live views exhaust the scene's graphics budget.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 

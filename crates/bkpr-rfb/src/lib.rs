@@ -112,6 +112,15 @@ pub struct Update<'a> {
     pub regions: &'a [Rect],
 }
 
+/// Who paints the remote pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorMode {
+    /// Ask the server for cursor shapes. The viewer must draw them itself.
+    Shape,
+    /// Leave the cursor in server-rendered framebuffer updates.
+    ServerPainted,
+}
+
 /// Owns one RFB connection. Dropping it stops its workers and releases the stream.
 pub struct Client {
     connection: Option<VncClient>,
@@ -138,6 +147,21 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
+        Self::connect_with_cursor(stream, password, CursorMode::Shape).await
+    }
+
+    /// Connect as a shared viewer with explicit pointer presentation.
+    ///
+    /// Negotiation requires VNC authentication when a password is supplied and
+    /// None otherwise. Connection, protocol and I/O errors are returned.
+    pub async fn connect_with_cursor<S>(
+        stream: S,
+        password: Option<String>,
+        cursor: CursorMode,
+    ) -> Result<Self, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
         let connection = connector(stream, password)
             .allow_shared(true)
             .set_pixel_format(PixelFormat::rgba())
@@ -145,10 +169,14 @@ impl Client {
             .add_encoding(VncEncoding::CopyRect)
             .add_encoding(VncEncoding::Raw)
             .add_encoding(VncEncoding::DesktopSizePseudo)
-            .add_encoding(VncEncoding::CursorPseudo)
-            .add_encoding(VncEncoding::LastRectPseudo)
-            .start_required()
-            .await?;
+            .add_encoding(VncEncoding::LastRectPseudo);
+        let connection = if cursor == CursorMode::Shape {
+            connection.add_encoding(VncEncoding::CursorPseudo)
+        } else {
+            connection
+        }
+        .start_required()
+        .await?;
         let VncEvent::SetResolution(initial) = connection.recv_event().await? else {
             return Err(Error::Protocol("initial desktop size missing".into()));
         };
