@@ -314,7 +314,7 @@ def open_settings(lab):
     foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
 
 
-def connect_host(lab, host, receipt, *, enable_session=False):
+def connect_host(lab, host, receipt, *, enable_session=False, password=None):
     def tap(label, **options):
         tap_foreground(lab, label, **options)
 
@@ -324,7 +324,7 @@ def connect_host(lab, host, receipt, *, enable_session=False):
     require(lab.device_key() is None, "Fresh Bkpr unexpectedly had a device key")
     tap("Create device key")
     public = wait_for(lab.device_key, "Public device key export")
-    config, _ = host.prepare_ssh(public)
+    config, _ = host.prepare_ssh(public, password=password)
     ssh_bridge = f"tcp:{SSH_PORT}"
     lab.command("open owned SSH transport", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
     lab.edit_host({"address": f"localhost:{SSH_PORT}", "username": config["username"]}, None,
@@ -352,6 +352,8 @@ def connect_host(lab, host, receipt, *, enable_session=False):
     foreground_control(lab, "Manage sessions", edge="top", text_only=True)
     tap("Off")
     tap("Trust and connect", save="bkpr-trust-and-connect", form=True)
+    if password is not None:
+        verify_password_choices(lab, host, ssh_log, public, password, receipt)
     foreground_control(lab, SESSION, save="bkpr-verified-sessions")
     require("Accepted publickey" in ssh_log.read_text(), "Trusted host did not authenticate the device key")
     receipt["ssh_onboarding"] = {"address": f"localhost:{SSH_PORT}", "preauth": True,
@@ -360,6 +362,59 @@ def connect_host(lab, host, receipt, *, enable_session=False):
         tap(SESSION)
     lab.key("BACK")
     return sshd, ssh_bridge
+
+
+def verify_password_choices(lab, host, ssh_log, public, password, receipt):
+    askpass = host.root / "fixture-askpass"
+    askpass.write_text(f"#!{native('sh')}\nprintf '%s\\n' {shlex.quote(password)}\n")
+    askpass.chmod(0o500)
+    known_hosts = host.root / "known_hosts"
+    known_hosts.write_text(f"[127.0.0.1]:{SSH_PORT} " + (host.root / "host.pub").read_text())
+    host.owned.command([native("env"), f"SSH_ASKPASS={askpass}", "SSH_ASKPASS_REQUIRE=force",
+                        native("ssh"), "-F", "/dev/null", "-p", SSH_PORT,
+                        "-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=1",
+                        "-o", f"UserKnownHostsFile={known_hosts}", "-o", "StrictHostKeyChecking=yes",
+                        "bkpr-push-fixture@127.0.0.1", "exec 'bkpr' list"], timeout=12)
+    askpass.unlink()
+    initial_log = ssh_log.read_text()
+
+    def submit(*, install):
+        title = foreground_control(lab, "SSH password", save="bkpr-password-prompt")
+        if install:
+            tap_foreground(lab, "public key for future", form=True)
+        _, screen, _ = lab.screenshot()
+        words = lab.words(screen.crop((0, title["tap"][1] + 1, screen.width, screen.height)), form=True)
+        labels = label_matches(words, "Password")
+        require(labels, "Password label was not visible")
+        label = labels[-1][0]
+        y = title["tap"][1] + 1 + int(label["top"]) + round(28 * lab.display_scale())
+        lab.tap({"label": "Password entry", "tap": (screen.width // 2, y)})
+        lab.shell("type the disposable fixture password", "input", "text", password)
+        lab.save("bkpr-password-masked", lab.screenshot()[0])
+        lab.key("ENTER")
+        lab.key("ENTER")
+        foreground_control(lab, SESSION, save="bkpr-password-connected")
+
+    keys = Path(host.owned.env["HOME"]) / ".ssh/authorized_keys"
+    submit(install=False)
+    require(not keys.exists(), "Unchecked key installation wrote to authorized_keys")
+    require("Accepted password" in ssh_log.read_text()[len(initial_log):]
+            and "Accepted publickey" not in ssh_log.read_text()[len(initial_log):],
+            "Password-only visit did not sign in with only the password")
+    lab.restart()
+    tap_foreground(lab, "Manage sessions", edge="bottom")
+    submit(install=True)
+    require(keys.read_bytes().strip() == b" ".join(public.split()[:2]),
+            "Enrollment did not install exactly the device public key")
+    baseline = ssh_log.read_text()
+    lab.restart()
+    tap_foreground(lab, "Manage sessions", edge="bottom")
+    foreground_control(lab, SESSION, save="bkpr-key-only-after-restart")
+    require("Accepted publickey" in ssh_log.read_text()[len(baseline):]
+            and "Accepted password" not in ssh_log.read_text()[len(baseline):],
+            "Restart did not use only the enrolled key")
+    receipt["password_choices"] = {"unchecked_left_keys_untouched": True,
+                                   "checked_verified_key_after_restart": True}
 
 
 def enroll(lab, host, receipt, *, enable_session=False):
@@ -558,7 +613,7 @@ def main():
         if args.ssh_only:
             install(lab, args.apk, PACKAGE)
             host = Host(args.pair, owned, root, ca, receipt)
-            connect_host(lab, host, receipt)
+            connect_host(lab, host, receipt, password="DisposableFixturePassword28")
             host.stop()
             return
         start_distributor_settings(lab, owned, ca, args.distributor)

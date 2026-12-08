@@ -74,8 +74,8 @@ def mount_host_root(root):
     return jail
 
 
-def fixture_passwd(jail, user, home, shell):
-    (jail / "etc/passwd").write_text(f"{user}:fixture:{os.getuid()}:{os.getgid()}:Fixture:{home}:{shell}\n")
+def fixture_passwd(jail, user, home, shell, password_hash="fixture"):
+    (jail / "etc/passwd").write_text(f"{user}:{password_hash}:{os.getuid()}:{os.getgid()}:Fixture:{home}:{shell}\n")
 
 
 def start_jailed_daemon(owned, prefix, bkpr, bkprd, root):
@@ -182,15 +182,43 @@ class Host:
         wait_for(lambda: self.pane_state().get("title") == f"processed-{state}",
                  "Backend did not process actual PTY status")
 
-    def prepare_ssh(self, device_key):
+    def prepare_ssh(self, device_key, *, password=None):
         require(not any(Path(path).exists() for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc")),
                 "Refusing system-wide SSH startup scripts")
         root, owned, bkpr = self.root, self.owned, self.bkpr
         user = "bkpr-push-fixture"
         host_key = root / "host"
         owned.command([native("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", host_key])
-        keys = root / "authorized_keys"
-        keys.write_bytes(b"restrict " + device_key + b"\n")
+        password_hash = "fixture"
+        if password is None:
+            keys = root / "authorized_keys"
+            keys.write_bytes(b"restrict " + device_key + b"\n")
+        else:
+            keys = Path(owned.env["HOME"]) / ".ssh/authorized_keys"
+            password_hash = owned.command(
+                [native("openssl"), "passwd", "-6", "-stdin"],
+                input=(password + "\n").encode(),
+            ).stdout.decode().strip()
+            shadow = self.jail / "etc/shadow"
+            shadow.write_text(f"{user}:{password_hash}:20000:0:99999:7:::\n")
+            shadow.chmod(0o600)
+            ldd = Path(shutil.which("ldd") or "").resolve(strict=True)
+            require(ldd.is_relative_to("/nix/store") and ldd.is_file(), "Expected the devshell’s glibc ldd")
+            deps = owned.command([ldd, native("sshd")]).stdout.decode()
+            pam = next(Path(line.split()[2]).parent / "security/pam_unix.so"
+                       for line in deps.splitlines() if line.strip().startswith("libpam.so."))
+            require(pam.is_file(), "The fixture OpenSSH needs the pinned PAM Unix module")
+            pam_config = self.jail / "etc/pam.d"
+            pam_config.mkdir()
+            permit = pam.with_name("pam_permit.so")
+            (pam_config / "sshd").write_text(
+                f"auth required {pam}\naccount required {pam}\nsession required {permit}\n"
+            )
+        bash = native("bash")
+        installer_header = "sh -c '# bkpr-device-key-enrollment-v1\n" if password else None
+        installer_env = {**owned.env, "PATH": os.pathsep.join(map(str, (
+            native("mkdir").parent, native("awk").parent, native("sh").parent,
+        )))}
         login = root / "ssh-login"
         routes = (("list",), ("__remote-helper", "--stdio"), ("__remote-notifications", "--stdio"))
         accepted = {f"exec '{bkpr}' {' '.join(argv)}": argv for argv in routes}
@@ -202,14 +230,19 @@ import os
 import sys
 if sys.argv[1:] != ["-c", "bkpr-fixture-helper"]:
     raise SystemExit("fixture does not provide a shell")
-args = {accepted!r}.get(os.environ.get("SSH_ORIGINAL_COMMAND"))
+command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+installer_header = {installer_header!r}
+if installer_header and command.startswith(installer_header):
+    os.chdir({owned.env["HOME"]!r})
+    os.execve({str(bash)!r}, ("bash", "--noprofile", "--norc", "-c", command), {installer_env!r})
+args = {accepted!r}.get(command)
 if args is None:
     raise SystemExit("unrecognized fixture Bkpr command")
 os.chdir({owned.env["HOME"]!r})
 os.execve({str(bkpr)!r}, ({str(bkpr)!r}, *args), {owned.env!r})
 """)
         login.chmod(0o500)
-        fixture_passwd(self.jail, user, owned.env["HOME"], login)
+        fixture_passwd(self.jail, user, owned.env["HOME"], login, password_hash=password_hash)
         config = root / "sshd.conf"
         config.write_text(f"""ListenAddress 127.0.0.1
 Port {SSH_PORT}
@@ -218,9 +251,9 @@ HostKeyAlgorithms ssh-ed25519
 PidFile {root / 'sshd.pid'}
 AuthorizedKeysFile {keys}
 StrictModes no
-UsePAM no
-AuthenticationMethods publickey
-PasswordAuthentication no
+UsePAM {"yes" if password is not None else "no"}
+AuthenticationMethods {"any" if password is not None else "publickey"}
+PasswordAuthentication {"yes" if password is not None else "no"}
 KbdInteractiveAuthentication no
 PermitRootLogin no
 AllowUsers {user}
