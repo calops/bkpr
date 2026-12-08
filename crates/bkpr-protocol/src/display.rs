@@ -134,6 +134,16 @@ pub enum DisplayAction {
         /// First event of the new gesture, applied under the acquired lease.
         input: Option<DisplayInput>,
     },
+    /// Acquires attachment control and writes a modifier prefix plus the first
+    /// real gesture under the same controller and geometry fence.
+    ModifiedFocus {
+        /// Exact geometry of the submitted image used for this gesture.
+        geometry: DisplayGeometry,
+        /// Nonempty native left/right modifier mask.
+        modifiers: DisplayModifiers,
+        /// Initial key press or one new pointer button press.
+        input: DisplayInput,
+    },
     /// Writes one event on the controller's ordered input path.
     Input {
         /// Exact controller revision currently held by the caller.
@@ -165,6 +175,26 @@ impl DisplayRequest {
                         .validate(geometry.context("focusing input requires display geometry")?)?;
                 }
                 return Ok(());
+            }
+            DisplayAction::ModifiedFocus {
+                geometry,
+                modifiers,
+                input,
+            } => {
+                ensure!(modifiers.bits() != 0, "modified focus requires modifiers");
+                ensure!(
+                    match *input {
+                        DisplayInput::Key { keysym, down: true } => {
+                            !DisplayModifiers::KEYSYMS.contains(&keysym)
+                        }
+                        DisplayInput::Pointer { buttons, .. } => {
+                            buttons.count_ones() == 1 && buttons & 0x80 == 0
+                        }
+                        _ => false,
+                    },
+                    "modified focus requires a first press"
+                );
+                return input.validate(*geometry);
             }
             DisplayAction::Grant {
                 expected_revision,
@@ -233,6 +263,38 @@ impl DisplayGeometry {
             "empty display geometry"
         );
         Ok(())
+    }
+}
+
+/// Native modifier prefix. Bits 0–7 are left/right Shift, Control, Alt and
+/// Super, in that order. No other key or release can appear in the prefix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DisplayModifiers(u8);
+
+impl DisplayModifiers {
+    /// X11 keysyms in wire-bit order.
+    pub const KEYSYMS: [u32; 8] = [
+        0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xffea, 0xffeb, 0xffec,
+    ];
+
+    /// Create a prefix from the exact left/right modifier bits.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Return the compact wire representation.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Iterate the requested key presses in wire-bit order.
+    pub fn presses(self) -> impl Iterator<Item = DisplayInput> {
+        Self::KEYSYMS
+            .into_iter()
+            .enumerate()
+            .filter(move |(bit, _)| self.0 & (1 << bit) != 0)
+            .map(|(_, keysym)| DisplayInput::Key { keysym, down: true })
     }
 }
 

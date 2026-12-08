@@ -55,6 +55,7 @@ enum Input {
 #[derive(Clone, Copy)]
 enum Admission {
     Passive,
+    Observation,
     Focus,
     AtRevision(u64),
 }
@@ -80,7 +81,11 @@ struct HeldRelease {
 
 impl Connection {
     fn send(&mut self, event: DisplayInput) -> io::Result<()> {
-        let result = send_event(&self.io.write, event);
+        self.send_group(&[event])
+    }
+
+    fn send_group(&mut self, events: &[DisplayInput]) -> io::Result<()> {
+        let result = send_events(&self.io.write, events);
         self.possible_input |= match &result {
             Ok(()) => true,
             Err(error) => error.kind() == io::ErrorKind::WriteZero,
@@ -259,7 +264,7 @@ impl Resolved {
             // Observation needs a geometry fence before its baseline, not a lease.
             // A broken managed input channel must not prevent read-only viewing.
             let _ = access
-                .ensure_input(Admission::Passive, self.source.connect_display())
+                .ensure_input(Admission::Observation, self.source.connect_display())
                 .await;
         }
         // Take this fence before connecting the observer. Sampling it after
@@ -324,7 +329,9 @@ impl Resolved {
             | DisplayAction::Takeover { expected_revision } => {
                 Some(Admission::AtRevision(*expected_revision))
             }
-            DisplayAction::Focus { .. } if matches!(&self.caller, Caller::Attachment(_)) => {
+            DisplayAction::Focus { .. } | DisplayAction::ModifiedFocus { .. }
+                if matches!(&self.caller, Caller::Attachment(_)) =>
+            {
                 Some(Admission::Focus)
             }
             _ => None,
@@ -368,8 +375,8 @@ impl Resolved {
         let geometry = connection.geometry;
         let generation = connection.generation;
         let mut send_failed = false;
-        let mut send = |event| {
-            connection.send(event).map_err(|error| {
+        let mut send = |events: &[DisplayInput]| {
+            connection.send_group(events).map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     anyhow::Error::new(error)
                         .context("display input busy; the blocked event was not sent")
@@ -380,14 +387,16 @@ impl Resolved {
             })
         };
         let result = (|| {
-            control.revoke_retired(geometry, &mut send)?;
+            control.revoke_retired(geometry, |event| send(&[event]))?;
             let mut snapshot = match self.action {
                 DisplayAction::Inspect {} => control.snapshot(),
                 DisplayAction::Grant {
                     expected_revision, ..
-                } => control.replace(expected_revision, self.recipient, geometry, &mut send)?,
+                } => control.replace(expected_revision, self.recipient, geometry, |event| {
+                    send(&[event])
+                })?,
                 DisplayAction::Revoke { expected_revision } => {
-                    control.replace(expected_revision, None, geometry, &mut send)?
+                    control.replace(expected_revision, None, geometry, |event| send(&[event]))?
                 }
                 DisplayAction::Takeover { expected_revision } => {
                     let Caller::Attachment(client) = &self.caller else {
@@ -397,17 +406,25 @@ impl Resolved {
                         expected_revision,
                         Some(Holder::Attachment(client.clone())),
                         geometry,
-                        &mut send,
+                        |event| send(&[event]),
                     )?
                 }
-                DisplayAction::Focus {
-                    geometry: observed,
-                    input,
-                } => {
+                focus @ (DisplayAction::Focus { .. } | DisplayAction::ModifiedFocus { .. }) => {
                     let Caller::Attachment(client) = &self.caller else {
                         bail!("display focus requires a user attachment")
                     };
-                    control.focus(client, observed, geometry, input, &mut send)?
+                    let (observed, first) = match focus {
+                        DisplayAction::Focus { geometry, input } => {
+                            (geometry, input.map(|event| (Default::default(), event)))
+                        }
+                        DisplayAction::ModifiedFocus {
+                            geometry,
+                            modifiers,
+                            input,
+                        } => (Some(geometry), Some((modifiers, input))),
+                        _ => unreachable!("focus action matched above"),
+                    };
+                    control.focus(client, observed, geometry, first, &mut send)?
                 }
                 DisplayAction::Input {
                     control_revision,
@@ -420,7 +437,7 @@ impl Resolved {
                         observed,
                         geometry,
                         input,
-                        &mut send,
+                        |event| send(&[event]),
                     )?;
                     return Ok(DisplayResponse::Applied {});
                 }
@@ -488,10 +505,18 @@ impl Access {
         if !self.needs_input(activation)? {
             return Ok(());
         }
-        let _starting = self
-            .starting
-            .try_lock()
-            .context("display input is starting")?;
+        let _starting = match self.starting.try_lock() {
+            Ok(starting) => starting,
+            Err(_) if matches!(activation, Admission::Observation) => {
+                // Join only the already admitted startup. A failed
+                // initializer doesn't authorize a passive repair.
+                let _finished = timeout(ADMISSION, self.starting.lock())
+                    .await
+                    .context("display input startup did not settle")?;
+                return Ok(());
+            }
+            Err(error) => return Err(error).context("display input is starting"),
+        };
         if !self.needs_input(activation)? {
             return Ok(());
         }
@@ -569,7 +594,7 @@ impl Access {
             Input::Unopened => Ok(true),
             Input::Uncertain => Err(uncertain_previous_input()),
             Input::Closed => match activation {
-                Admission::Passive => Ok(false),
+                Admission::Passive | Admission::Observation => Ok(false),
                 Admission::Focus => Ok(true),
                 Admission::AtRevision(expected) => {
                     ensure!(
@@ -677,25 +702,35 @@ fn uncertain_previous_input() -> anyhow::Error {
     )
 }
 
-fn send_event(write: &OwnedWriteHalf, event: DisplayInput) -> io::Result<()> {
-    match event {
-        DisplayInput::Key { keysym, down } => {
-            let mut bytes = [4, u8::from(down), 0, 0, 0, 0, 0, 0];
-            bytes[4..].copy_from_slice(&keysym.to_be_bytes());
-            write_packet(write, &bytes)
-        }
-        DisplayInput::Pointer { x, y, buttons } => {
-            let [x1, x2] = x.to_be_bytes();
-            let [y1, y2] = y.to_be_bytes();
-            write_packet(write, &[5, buttons, x1, x2, y1, y2])
+fn send_events(write: &OwnedWriteHalf, events: &[DisplayInput]) -> io::Result<()> {
+    let mut packet = [0; super::FOCUS_EVENTS * 8];
+    let mut len = 0;
+    for &event in events {
+        match event {
+            DisplayInput::Key { keysym, down } => {
+                packet[len..len + 4].copy_from_slice(&[4, u8::from(down), 0, 0]);
+                packet[len + 4..len + 8].copy_from_slice(&keysym.to_be_bytes());
+                len += 8;
+            }
+            DisplayInput::Pointer { x, y, buttons } => {
+                let [x1, x2] = x.to_be_bytes();
+                let [y1, y2] = y.to_be_bytes();
+                packet[len..len + 6].copy_from_slice(&[5, buttons, x1, x2, y1, y2]);
+                len += 6;
+            }
         }
     }
+    write_packet(write, &packet[..len])
 }
 
 fn write_packet(write: &OwnedWriteHalf, packet: &[u8]) -> io::Result<()> {
     // Never queue or retry a partial input write. Dropping this connection retires
     // its source-side input state; the broker rejects further input for this source.
-    if write.try_write(packet)? != packet.len() {
+    let written = write.try_write(packet)?;
+    if written == 0 {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    if written != packet.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
             "partial display write; outcome unknown",

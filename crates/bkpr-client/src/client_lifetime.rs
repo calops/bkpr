@@ -483,8 +483,17 @@ impl Endpoint {
 
     /// Dispatch without converting binary pane scenes into diagnostic JSON.
     pub fn checked_payload(&self, operation: Operation) -> Result<Payload> {
+        self.checked_payload_if(operation, || true)?
+            .context("unconditional native request was not dispatched")
+    }
+
+    pub(crate) fn checked_payload_if(
+        &self,
+        operation: Operation,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Option<Payload>> {
         let is_observation = observational(&operation);
-        let result = (|| -> Result<Payload> {
+        let result = (|| -> Result<Option<Payload>> {
             ensure!(
                 !matches!(
                     &operation,
@@ -515,11 +524,12 @@ impl Endpoint {
             let _inflight = self.track_request(&stream, is_observation)?;
             let response = match &self.lease.authority {
                 Some(authority) => {
-                    request_client_stream(&mut stream, authority, &operation, self.codec())?
+                    request_client_stream(&mut stream, authority, &operation, self.codec(), admit)?
                 }
-                None => request_stream(&mut stream, &Request::new(operation))?,
+                None if admit() => Some(request_stream(&mut stream, &Request::new(operation))?),
+                None => None,
             };
-            checked_payload_response(response)
+            response.map(checked_payload_response).transpose()
         })();
         if is_observation {
             result.map_err(super::observation_error)

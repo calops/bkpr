@@ -1995,13 +1995,17 @@ A writable client that deliberately focuses or interacts with a managed
 graphical pane takes exclusive control without a prompt. An idle viewer
 doesn't take control. `Ctrl-b C` takes control explicitly; `Ctrl-b A` grants
 it to a selected live agent binding. The next deliberate user focus can
-take it back and releases any controls held by the previous controller.
-Read-only clients and external sources can only observe. Input requires a
+take it back and releases any controls held by the previous controller. Holding
+a modifier alone does not take control; a modified key or click includes its
+modifiers in the first input. Read-only clients and external sources can only
+observe and aren't offered take-control or grant actions. Input requires a
 submitted Kitty image with current geometry; pointer events use the painted
 cell centers, not the letterbox or overlying controls.
 When that presentation changes, Bkpr stops forwarding input until the new
 image is submitted and releases any held keys or buttons. If a release can't
 be confirmed, the TUI reports it.
+A successful focus change does not make old pixels valid for input; if needed,
+the client obtains a fresh view before forwarding the next gesture.
 
 ### Launch a managed X11 app
 

@@ -66,7 +66,9 @@ Termwiz supplies maintained input parsing; Unicode crates, Nucleo and Textwrap s
 
 `graphical_ui` owns graphical forms, exact control receipts and submitted geometry; `graphical_input` owns the bounded ordered input and cleanup lane. An observation can carry only the broker geometry sampled before its RFB connection opened. A DesktopSize rectangle retires that stamp even when dimensions match. Do not refresh it by inspecting an existing view. `xkeysym` 0.2.1 (MIT/Apache-2.0/Zlib; no default features or transitive dependencies) supplies the Unicode-to-X11 keysym table; the physical key vocabulary stays with the framework.
 
-Deliberate focus and a fresh gesture may claim the managed display; observation, repaint and gesture tails cannot. The first event uses the submitted fit's source fence and the broker applies it in the same operation as acquisition. The input lane serializes later events under the receipt, retires queued work on focus or fit changes, and never retries a lost reply.
+Deliberate focus and a fresh gesture may claim a managed display; observation, repaint and gesture tails cannot. The first event uses the submitted fit's source fence and the broker applies it with any initiating modifiers in the same operation as acquisition. Physical modifiers move with the terminal across attachments. One hardware key-up can release both its original PTY and a graphical gesture; mouse-only modifier classes are synthetic and end with the button gesture or wheel pulse.
+
+The input lane serializes later events under the receipt, retires undispatched work on focus or fit changes, drains dispatched receipts, and never retries a lost reply. A successful deliberate focus may require one fresh baseline; never stamp already observed pixels with the newer revision.
 
 `channel_files` is a blocking worker API, never an input/render callback. A registered endpoint pins its upload/download streams to the same session and SSH lease. Use `SourceStamp` when selection and Send are separate. The private content cache is not a download destination or authority. `mime_guess` (MIT, without reverse lookup) supplies advisory filename hints only.
 

@@ -572,6 +572,10 @@ pub struct GraphicalPaneInfo {
     pub title: String,
     /// Exact live registration, scoped to this pane and runtime.
     pub source: GraphicalSourceIdentity,
+    /// The owner host manages this source, rather than observing an external server.
+    /// This fact does not grant input control or sizing permission.
+    #[serde(default)]
+    pub managed: bool,
 }
 /// Direction in which a split arranges its two children.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]

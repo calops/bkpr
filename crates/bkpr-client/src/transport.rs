@@ -214,9 +214,14 @@ fn request_client_stream(
     authority: &ClientAuthority,
     operation: &Operation,
     mut codec: Codec,
-) -> Result<Response> {
+    admit: impl FnOnce() -> bool,
+) -> Result<Option<Response>> {
     let payload = codec.encode_client_request(authority, operation)?;
-    request_encoded_stream(stream, payload)
+    if admit() {
+        request_encoded_stream(stream, payload).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 const FILE_RECEIPT_LIMIT: usize = 16 * 1024;
@@ -443,6 +448,7 @@ mod tests {
                 },
             },
             Codec::new(),
+            || true,
         )
         .unwrap_err();
         assert!(!outcome_unknown(&error));

@@ -135,6 +135,21 @@ impl View {
         self.scene.as_ref()
     }
 
+    /// Once the current baseline has settled, indicate whether the confirmed
+    /// controller geometry requires a new observation, never a new stamp on old pixels.
+    pub(crate) fn focus_rebaseline(&self, confirmed: DisplayGeometry) -> Option<bool> {
+        if self.worker.is_none() {
+            return Some(true);
+        }
+        if self.too_large {
+            return Some(false);
+        }
+        self.scene.as_ref().map(|_| {
+            self.geometry
+                .is_none_or(|current| current.revision < confirmed.revision)
+        })
+    }
+
     pub(crate) fn geometry(&self) -> Option<DisplayGeometry> {
         self.scene.as_ref().and(self.geometry)
     }

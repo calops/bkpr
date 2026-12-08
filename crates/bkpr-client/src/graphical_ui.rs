@@ -2,6 +2,7 @@ use super::{App, Background, FormKind, graphical_input};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{KeyEvent, MouseAction, MouseButton, PaneStatus, display::*};
 use bkpr_tui_framework::HitMap;
+use termwiz::input::Modifiers;
 
 pub(super) enum Stage {
     Inspect,
@@ -23,13 +24,24 @@ impl App {
             .registry
             .graphical_panes
             .iter()
-            .find(|display| display.id == pane)?;
+            .find(|display| display.id == pane && display.managed)?;
         Some(DisplayTarget {
             session_instance_id: self.display_runtime.clone()?,
             pane_id: display.id.clone(),
             source_id: display.source.id.clone(),
             source_generation: display.source.generation,
         })
+    }
+
+    fn is_focused_display_target(&self, target: &DisplayTarget) -> bool {
+        self.state.focused.as_ref() == Some(&target.pane_id)
+            && self.display_runtime.as_ref() == Some(&target.session_instance_id)
+            && self.registry.graphical_panes.iter().any(|pane| {
+                pane.managed
+                    && pane.id == target.pane_id
+                    && pane.source.id == target.source_id
+                    && pane.source.generation == target.source_generation
+            })
     }
 
     pub(super) fn inspect_display_grant(&mut self) -> Result<()> {
@@ -201,9 +213,7 @@ impl App {
         &self,
     ) -> Option<(bkpr_tui_framework::pixel_view::Fit, DisplayGeometry)> {
         let input = self.display_input.as_ref()?;
-        if self.state.focused.as_ref() != Some(&input.target.pane_id)
-            || self.display_runtime.as_ref() != Some(&input.target.session_instance_id)
-        {
+        if !self.is_focused_display_target(&input.target) {
             return None;
         }
         let graphical = self.graphical_views.get(&input.target.pane_id)?;
@@ -228,7 +238,9 @@ impl App {
                 self.socket.clone(),
                 target,
                 move |error| {
-                    *release_error.lock().unwrap() = Some(error);
+                    if let Some(error) = error {
+                        *release_error.lock().unwrap() = Some(error);
+                    }
                     wake();
                 },
             )?);
@@ -268,18 +280,63 @@ impl App {
         if let Some(error) = release_error {
             self.report_failure("Graphical release wasn't confirmed.", &error);
         }
-        let stamp = self
-            .graphical_input_eligible()
-            .then(|| self.ready_display_target())
+        let current = self.graphical_input_eligible()
+            && self
+                .display_input
+                .as_ref()
+                .is_some_and(|input| self.is_focused_display_target(&input.target));
+        let stamp = (current && self.admitted_display.is_some())
+            .then(|| {
+                self.state
+                    .focused
+                    .as_deref()
+                    .and_then(|pane| self.display_stamp(pane))
+            })
             .flatten();
+        let mut reopen = None;
         if let Some(input) = self.display_input.as_mut() {
-            if self.admitted_display.is_some() && self.admitted_display != stamp {
+            if (input.has_bare_focus() && !current)
+                || (self.admitted_display.is_some() && self.admitted_display != stamp)
+            {
                 self.admitted_display = None;
                 input.release();
+            }
+            if current
+                && let Some(confirmed) = input.focus_geometry()
+                && let Some(graphical) = self.graphical_views.get(&input.target.pane_id)
+                && graphical.source.id == input.target.source_id
+                && graphical.source.generation == input.target.source_generation
+                && let Some(needs_baseline) = graphical
+                    .view
+                    .as_ref()
+                    .map_or(Some(true), |view| view.focus_rebaseline(confirmed))
+            {
+                input.settle_focus_geometry();
+                if needs_baseline {
+                    reopen = Some(input.target.pane_id.clone());
+                }
             }
             if let Some(error) = input.take_error() {
                 self.report_failure("Graphical input wasn't confirmed.", &error);
             }
+        }
+        if let Some(pane) = reopen {
+            self.view_failures.remove(&pane);
+            self.graphical_views.remove(&pane);
+            (self.jobs.progress_wake())();
+        }
+    }
+
+    pub(super) fn observe_display_modifier(&mut self, event: &KeyEvent, index: usize) {
+        self.key_events_report_releases = true;
+        let bit = 1 << index;
+        match event.action {
+            bkpr_protocol::KeyAction::Press => self.physical_display_modifiers |= bit,
+            bkpr_protocol::KeyAction::Release => {
+                self.physical_display_modifiers &= !bit;
+                self.display_key(event);
+            }
+            bkpr_protocol::KeyAction::Repeat => {}
         }
     }
 
@@ -296,6 +353,7 @@ impl App {
             return;
         };
         let reports_releases = self.key_events_report_releases;
+        let modifiers = self.physical_display_modifiers;
         let input = if event.action == bkpr_protocol::KeyAction::Press {
             self.input_for_focused_display()
         } else {
@@ -304,7 +362,7 @@ impl App {
             }
             Ok(self.display_input.as_mut().unwrap())
         };
-        match input.and_then(|input| input.key(stamp.1, event, reports_releases)) {
+        match input.and_then(|input| input.key(stamp.1, event, reports_releases, modifiers)) {
             Ok(()) => self.admitted_display = Some(stamp),
             Err(error) => {
                 if let Some(input) = &mut self.display_input {
@@ -322,6 +380,7 @@ impl App {
         position: (u16, u16),
         button: MouseButton,
         action: MouseAction,
+        modifiers: Modifiers,
     ) {
         if !self.graphical_input_eligible() || self.state.focused.as_deref() != Some(pane) {
             return;
@@ -332,6 +391,14 @@ impl App {
         let point = self
             .graphical_scene(pane)
             .and_then(|view| view.source_at(pane, hits, position.0, position.1));
+        let modifiers = if action == MouseAction::Press {
+            graphical_input::PointerModifiers::from_report(
+                self.physical_display_modifiers,
+                super::selection::mouse_modifiers(modifiers),
+            )
+        } else {
+            graphical_input::PointerModifiers::default()
+        };
         let input = if action == MouseAction::Press && point.is_some() {
             self.input_for_focused_display()
         } else {
@@ -340,7 +407,7 @@ impl App {
             }
             Ok(self.display_input.as_mut().unwrap())
         };
-        match input.and_then(|input| input.pointer(stamp.1, point, button, action)) {
+        match input.and_then(|input| input.pointer(stamp.1, point, button, action, modifiers)) {
             Ok(()) => self.admitted_display = Some(stamp),
             Err(error) => {
                 if let Some(input) = &mut self.display_input {

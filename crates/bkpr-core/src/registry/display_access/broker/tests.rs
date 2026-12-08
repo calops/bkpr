@@ -64,6 +64,44 @@ async fn duplicate_cold_requests_finish_without_waiting_for_the_source() {
 }
 
 #[tokio::test]
+async fn managed_observation_joins_the_cold_start_without_holding_control_admission() {
+    let access = Arc::new(Access::new(None));
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let startup = tokio::spawn({
+        let access = access.clone();
+        async move {
+            access
+                .ensure_input(Admission::Observation, ready(Ok(client)))
+                .await
+        }
+    });
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
+        let mut joined = std::pin::pin!(access.ensure_input(Admission::Observation, async {
+            panic!("joined view opened a second input connection")
+        }));
+        let poll =
+            std::future::poll_fn(|ctx| std::task::Poll::Ready(joined.as_mut().poll(ctx))).await;
+        assert!(poll.is_pending());
+        assert!(
+            access
+                .ensure_input(Admission::Focus, pending())
+                .await
+                .is_err()
+        );
+        peer.write_all(&GREETING).await.unwrap();
+        joined.await.unwrap();
+        let state = access.state.lock().unwrap();
+        assert!(matches!(&state.input, Input::Live(connection)
+            if connection.geometry.width == 64 && connection.geometry.height == 64));
+        assert!(state.control.snapshot().holder.is_none());
+    })
+    .await
+    .unwrap();
+    startup.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn lost_geometry_only_connection_requires_fresh_activation_and_fences_old_events() {
     timeout(Duration::from_secs(2), async {
         let access = Arc::new(Access::new(None));

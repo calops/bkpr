@@ -578,6 +578,7 @@ struct App {
     display_runtime: Option<String>,
     graphical_views: HashMap<String, GraphicalView>,
     display_input: Option<graphical_input::Input>,
+    physical_display_modifiers: u8,
     display_release_error: Arc<Mutex<Option<anyhow::Error>>>,
     admitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
     retiring: Vec<RetiringView>,
@@ -1043,11 +1044,17 @@ impl App {
         };
         let mut actions = Vec::new();
         let native = matches!(target.node, TreeNode::Native(_));
-        let graphical = matches!(&target.node, TreeNode::Native(SidebarTarget::Pane { pane, .. })
-            if session.registry.graphical_panes.iter().any(|entry| &entry.id == pane));
+        let display = match &target.node {
+            TreeNode::Native(SidebarTarget::Pane { pane, .. }) => session
+                .registry
+                .graphical_panes
+                .iter()
+                .find(|entry| &entry.id == pane),
+            _ => None,
+        };
         if native {
             actions.push(item("󰏌", "Open", Action::ActivateSelected));
-            if !self.options.read_only && !graphical {
+            if !self.options.read_only && display.is_none() {
                 actions.push(item("󰏫", "Rename", Action::RenameSelected));
             }
         }
@@ -1091,7 +1098,7 @@ impl App {
                 actions.push(item("󰍹", "Attach display", Action::AttachDisplay));
                 actions.push(item("󰐕", "Launch graphical app", Action::LaunchDisplay));
             }
-            if graphical {
+            if display.is_some_and(|entry| entry.managed) {
                 actions.push(item(
                     "󰍹",
                     "Take display control",
@@ -2650,6 +2657,7 @@ impl App {
         }
     }
     fn cancel_held_keys(&mut self) -> Result<()> {
+        self.physical_display_modifiers = 0;
         for held in self.held.values_mut() {
             held.pending = true;
         }
@@ -4810,7 +4818,11 @@ impl App {
             _ => {}
         }
         if event.action == KeyAction::Release {
-            self.display_key(&event);
+            if !self.key_events_report_releases
+                || graphical_input::modifier_index(&event.key).is_none()
+            {
+                self.display_key(&event);
+            }
             self.search_release(&event.key);
             if let Some(held) = self.held.get_mut(&event.key) {
                 held.release = event;
@@ -5438,7 +5450,7 @@ impl App {
                 .is_some_and(|input| input.pointer_held())
                 && let Some(pane) = self.state.focused.clone()
             {
-                self.display_pointer(hits, &pane, point, event_button, action);
+                self.display_pointer(hits, &pane, point, event_button, action, mouse.modifiers);
             }
             if action == MouseAction::Release
                 && self
@@ -6170,7 +6182,7 @@ impl App {
                 self.leave_sidebar();
                 self.focus(pane.clone());
             }
-            self.display_pointer(hits, pane, point, event_button, action);
+            self.display_pointer(hits, pane, point, event_button, action, mouse.modifiers);
             if self
                 .display_input
                 .as_ref()
@@ -6535,6 +6547,7 @@ impl App {
             display_runtime: None,
             graphical_views: HashMap::new(),
             display_input: None,
+            physical_display_modifiers: 0,
             display_release_error: Default::default(),
             admitted_display: None,
             pane_feedback: HashMap::new(),
@@ -9536,6 +9549,7 @@ pub(super) mod tests {
                 display_runtime: None,
                 graphical_views: HashMap::new(),
                 display_input: None,
+                physical_display_modifiers: 0,
                 display_release_error: Default::default(),
                 admitted_display: None,
                 pane_feedback: HashMap::new(),

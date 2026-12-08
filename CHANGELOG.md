@@ -28,6 +28,7 @@
 * **graphical:** bound display handshake waits and isolate slow input startup to its own source. A busy managed input connection no longer discards control; loss after possible input requires recreating the display.
 * **tui:** render remote cursors in graphical panes and show a pane-local notice instead of exiting when live views exhaust the scene's graphics budget.
 * **graphical:** warn before opening an external viewer, allow attach and close without shell defaults, and release held input when the submitted view becomes invalid.
+* **tui:** preserve held modifiers on the first input to a managed graphical pane, release displaced gestures, and discard pending focus requests that are no longer eligible.
 * **agents:** keep graphical screenshots read-only when managed input is unavailable, preserve server-painted pointers, and discard late images when a harness conversation changes.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)

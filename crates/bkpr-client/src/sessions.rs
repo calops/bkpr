@@ -2359,6 +2359,7 @@ impl Coordinator {
                     }
                 }
             }
+            self.offline.physical_display_modifiers = 0;
         }
         if self.pointer_tombstone {
             match event {
@@ -2414,6 +2415,11 @@ impl Coordinator {
             self.channel_activation = None;
         }
         if let Some(key) = key {
+            if matches!(event, ClientEvent::Reply(_))
+                && let Some(index) = super::graphical_input::modifier_index(&key.key)
+            {
+                self.app_mut().observe_display_modifier(&key, index);
+            }
             match key.action {
                 KeyAction::Press => {
                     if let Some((index, generation)) = self.release_owners.get(&key.key).copied() {
@@ -2670,6 +2676,7 @@ fn transfer_terminal(from: &mut App, to: &mut App) {
     to.theme = from.theme;
     to.chrome_graphics_enabled = from.chrome_graphics_enabled;
     to.host_focused = from.host_focused;
+    to.physical_display_modifiers = std::mem::take(&mut from.physical_display_modifiers);
     to.last_button = from.last_button;
     to.retired_overlay_button = from.retired_overlay_button.take();
     std::mem::swap(&mut from.state.suppressed, &mut to.state.suppressed);

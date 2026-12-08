@@ -4324,6 +4324,7 @@ mod tests {
                     id: "external".into(),
                     generation: 1,
                 },
+                managed: false,
             });
         state.reconcile(&registry);
         state.cycle_pane(&registry);
