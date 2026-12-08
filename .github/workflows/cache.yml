@@ -98,6 +98,15 @@ jobs:
           path: ${{ runner.temp }}/bkpr-macos-arm64-unsigned.pkg
           if-no-files-found: error
           overwrite: true
+  android-phone-test:
+    if: needs.prepare.outputs.release == 'true'
+    needs: prepare
+    uses: ./.github/workflows/mobile-preview.yml
+    with:
+      phone-test: true
+    secrets:
+      ANDROID_TEST_KEYSTORE: ${{ secrets.ANDROID_TEST_KEYSTORE }}
+      ANDROID_TEST_STORE_PASSWORD: ${{ secrets.ANDROID_TEST_STORE_PASSWORD }}
   verify-macos-installer:
     if: needs.prepare.outputs.release == 'true' || inputs.macos_installer_smoke
     needs: [prepare, build]

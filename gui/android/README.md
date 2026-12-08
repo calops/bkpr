@@ -26,7 +26,9 @@ Both flavors launch `dev.bkpr.android.BkprActivity`, a small `NativeActivity` su
 
 The **Android preview** GitHub Actions workflow builds the offline and foreground ARM64 debug APKs, verifies the NativeActivity entrypoint, signatures and permissions, and retains both APKs for three days. It does not run an emulator or upload to Play.
 
-The workflow runs on PRs and pushes to `main`, `unstable` or a `v0.*` release tag. New runs cancel older runs of this workflow for the same ref. **Android preview** also supports manual dispatch.
+The workflow runs on PRs and pushes to `main`, and supports manual dispatch. For a release tag, **Build, cache and publish** calls the same workflow and retains `bkpr-mobile-phone-test-arm64-v8a` for 30 days. Sideload that artifact for phone testing. Tagged phone-test builds share a private signing key, so subsequent tagged APKs can update the app without deleting its SSH key or pairing. An older APK installed from a PR or local build has a different signer and must be removed before the first tagged install. The phone-test APK is still debuggable, not a Play build.
+
+The tagged job needs the repository Actions secrets `ANDROID_TEST_KEYSTORE` (base64 of a PKCS#12 keystore with alias `bkpr-phone-test`) and `ANDROID_TEST_STORE_PASSWORD`. Keep a private backup and don't rotate this test key between builds; PR and branch builds don't use it.
 
 ## Try the apps in a local Linux emulator
 

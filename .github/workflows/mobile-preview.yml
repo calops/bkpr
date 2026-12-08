@@ -1,13 +1,20 @@
 name: Android preview
 
 on:
+  workflow_call:
+    inputs:
+      phone-test:
+        type: boolean
+        required: true
+    secrets:
+      ANDROID_TEST_KEYSTORE:
+        required: true
+      ANDROID_TEST_STORE_PASSWORD:
+        required: true
   workflow_dispatch:
   pull_request:
   push:
     branches: [main]
-    tags:
-      - unstable
-      - 'v0.*'
 
 permissions:
   contents: read
@@ -25,6 +32,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ github.token }}
@@ -56,6 +65,34 @@ jobs:
             fi
             diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/requested"
           done
+      - name: Sign the tagged foreground APK for phone testing
+        if: inputs.phone-test
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_TEST_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_STORE_PASSWORD }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          : "${KEYSTORE_B64:?Missing Android phone-test keystore}"
+          : "${KEYSTORE_PASSWORD:?Missing Android phone-test keystore password}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/android-test.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk="target/gui-android/bkpr-mobile-foreground-$ABI-debug.apk"
+          phone="target/gui-android/bkpr-mobile-phone-test-$ABI.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-key-alias bkpr-phone-test --ks-pass env:KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$phone" "$apk"
+          "$tools/apksigner" verify --print-certs "$phone"
+          "$tools/zipalign" -c -P 16 4 "$phone"
+      - uses: actions/upload-artifact@v4
+        if: inputs.phone-test
+        with:
+          name: bkpr-mobile-phone-test-${{ env.ABI }}
+          path: target/gui-android/bkpr-mobile-phone-test-${{ env.ABI }}.apk
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: offline-preview-${{ env.ABI }}-debug
@@ -63,6 +100,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.phone-test }}
         with:
           name: foreground-lab-${{ env.ABI }}-debug
           path: target/gui-android/bkpr-mobile-foreground-${{ env.ABI }}-debug.apk
