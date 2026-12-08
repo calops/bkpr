@@ -10,8 +10,6 @@ mod control;
 mod directories;
 pub(crate) mod files;
 mod graphical;
-#[cfg(target_os = "linux")]
-pub use graphical::{GraphicalCreator, ManagedGraphicalEndpoint};
 mod legacy_channels;
 pub(crate) mod notification_capture;
 mod project;

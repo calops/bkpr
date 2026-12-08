@@ -14,6 +14,7 @@ pub(super) struct GraphicalSource {
 #[cfg(target_os = "linux")]
 struct OwnedDisplay {
     display: Arc<crate::managed_x11::ManagedX11>,
+    #[expect(dead_code, reason = "used by the display broker")]
     creator: Option<GraphicalCreator>,
 }
 
@@ -21,23 +22,10 @@ struct OwnedDisplay {
 ///
 /// Attribution is not authority: consumers must still check this binding is live.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphicalCreator {
-    /// Opaque launch identity verified by native control admission.
-    pub launch_id: String,
-    /// Exact conversation binding revision admitted at launch.
-    pub binding_revision: u64,
-}
-
-/// Private connection material for a managed display, for authorized backend use only.
-#[cfg(target_os = "linux")]
-pub struct ManagedGraphicalEndpoint {
-    /// Owner-host private Unix listener, not a viewer grant.
-    pub socket: Arc<Path>,
-    /// Volatile VncAuth secret. Never send it to a viewer or persist it.
-    pub password: Arc<str>,
-    /// Verified agent origin, absent for user launches.
-    pub creator: Option<GraphicalCreator>,
+#[expect(dead_code, reason = "verified by the display broker")]
+struct GraphicalCreator {
+    launch_id: String,
+    binding_revision: u64,
 }
 
 impl GraphicalSource {
@@ -392,29 +380,10 @@ impl Registry {
         Ok(())
     }
 
-    /// Resolve credentials and attribution for an exact managed source on the backend.
-    ///
-    /// Does not authorize a viewer or controller. The broker must enforce access at
-    /// admission and must not forward the credential or a writable observer stream.
-    #[cfg(target_os = "linux")]
-    pub fn managed_graphical_endpoint(
-        &self,
-        session_instance_id: &str,
-        pane_id: &str,
-        identity: &GraphicalSourceIdentity,
-    ) -> Result<ManagedGraphicalEndpoint> {
-        let source = self.resolve_graphical_source(session_instance_id, pane_id, identity)?;
-        let owned = source
-            .managed
-            .as_ref()
-            .context("graphical source is not managed")?;
-        Ok(ManagedGraphicalEndpoint {
-            socket: source.locator.path.clone(),
-            password: owned.display.endpoint().1.clone(),
-            creator: owned.creator.clone(),
-        })
-    }
-
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the graphical broker resolves retained sources")
+    )]
     fn resolve_graphical_source(
         &self,
         session_instance_id: &str,

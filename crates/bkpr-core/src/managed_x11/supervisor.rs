@@ -21,6 +21,7 @@ use super::{START_TIMEOUT, Startup};
 const CONTROL_FD: RawFd = libc::STDIN_FILENO;
 const TOOL: &str = "bkpr-xvnc-host";
 const TERM_GRACE: Duration = Duration::from_secs(1);
+const KILL_RESCAN: Duration = Duration::from_millis(50);
 
 pub(super) fn run(cwd: std::path::PathBuf, geometry: String, argv: Vec<String>) -> Result<()> {
     let mut reply = Some(io::stdout().lock());
@@ -290,7 +291,7 @@ impl Event {
 impl Processes {
     fn new() -> Result<Self> {
         // Exclusive, single-thread wait ownership includes descendants that call setsid or double fork.
-        children()?;
+        File::open("/proc/thread-self/children").context("opening the supervisor's child list")?;
         if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
             return Err(io::Error::last_os_error()).context("owning X11 subprocesses");
         }
@@ -353,7 +354,7 @@ impl Processes {
 
     fn wait(&self, watched: &[u32], output: Option<RawFd>, end: Option<Instant>) -> Result<Event> {
         loop {
-            while let Wait::Exited(pid, status) = reap(libc::WNOHANG)? {
+            while let Wait::Exited(pid, status) = reap()? {
                 if watched.contains(&pid) {
                     return Ok(Event::Exited(pid, status));
                 }
@@ -406,7 +407,7 @@ impl Processes {
         let end = Instant::now() + TERM_GRACE;
         signal_children(libc::SIGTERM)?;
         loop {
-            match reap(libc::WNOHANG)? {
+            match reap()? {
                 Wait::None => return Ok(()),
                 Wait::Exited(..) => continue,
                 Wait::Pending => {}
@@ -416,38 +417,51 @@ impl Processes {
             }
             self.stop_signal()?;
         }
-        // When each parent dies its remaining descendants become our direct children.
+        self.kill_remaining(|| signal_children(libc::SIGKILL))
+    }
+
+    fn kill_remaining(&self, mut signal: impl FnMut() -> Result<()>) -> Result<()> {
         loop {
-            signal_children(libc::SIGKILL)?;
+            signal()?;
+            let mut reaped = false;
             loop {
-                match reap(libc::WNOHANG)? {
+                match reap()? {
                     Wait::None => return Ok(()),
-                    Wait::Exited(..) => continue,
+                    Wait::Exited(..) => reaped = true,
                     Wait::Pending => break,
                 }
             }
-            if matches!(reap(0)?, Wait::None) {
-                return Ok(());
+            // Reaping can expose newly adopted children. Even without an exit to
+            // wake us, retry: procfs may have omitted a live child during the scan.
+            if !reaped
+                && poll(
+                    &mut [pollfd(self.0.as_raw_fd())],
+                    Some(Instant::now() + KILL_RESCAN),
+                )?
+            {
+                self.stop_signal()?;
             }
         }
     }
 }
 
-fn children() -> Result<Vec<u32>> {
-    fs::read_to_string("/proc/thread-self/children")
-        .context("reading the supervisor's owned children")?
-        .split_whitespace()
-        .map(|pid| Ok(pid.parse()?))
-        .collect()
-}
-
 fn signal_children(signal: libc::c_int) -> Result<()> {
-    for pid in children()? {
-        // This subprocess is the sole reaper; a listed child retains its PID until waitpid.
-        if unsafe { libc::kill(pid as libc::pid_t, signal) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error.into());
+    // waitpid can reap children of any supervisor thread; adoption can move
+    // a child to the thread-group leader.
+    for task in fs::read_dir("/proc/self/task").context("listing supervisor threads")? {
+        let listing = match fs::read_to_string(task?.path().join("children")) {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("reading the supervisor's owned children"),
+        };
+        for pid in listing.split_whitespace() {
+            let pid: libc::pid_t = pid.parse()?;
+            // The sole reaper has not yet freed any listed PID for reuse.
+            if unsafe { libc::kill(pid, signal) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
+                }
             }
         }
     }
@@ -460,10 +474,10 @@ enum Wait {
     Exited(u32, ExitStatus),
 }
 
-fn reap(options: libc::c_int) -> Result<Wait> {
+fn reap() -> Result<Wait> {
     loop {
         let mut raw = 0;
-        match unsafe { libc::waitpid(-1, &mut raw, options) } {
+        match unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) } {
             0 => return Ok(Wait::Pending),
             pid if pid > 0 => return Ok(Wait::Exited(pid as u32, ExitStatus::from_raw(raw))),
             _ => match io::Error::last_os_error() {
@@ -500,3 +514,6 @@ fn poll(fds: &mut [libc::pollfd], end: Option<Instant>) -> Result<bool> {
         }
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;
