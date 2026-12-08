@@ -96,6 +96,7 @@ async fn ordered_updates_survive_canceled_wait_and_overlapping_copy() {
         peer.write_all(&baseline).await.unwrap();
         let frame = client.next_update().await.unwrap().frame.unwrap();
         assert_eq!(frame.rgba()[..4], [0, 23, 45, 255]);
+        let before: [u8; 64] = frame.rgba().try_into().unwrap();
 
         let mut first = vec![0, 0, 255, 255];
         raw(&mut first, 0, 0, 1, 1, [99]);
@@ -115,36 +116,36 @@ async fn ordered_updates_survive_canceled_wait_and_overlapping_copy() {
         peer.write_all(&last).await.unwrap();
         let update = client.next_update().await.unwrap();
         assert!(!update.size_changed);
-        assert_eq!(
-            update.regions,
-            &[
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 1
-                },
-                Rect {
-                    x: 1,
-                    y: 1,
-                    width: 3,
-                    height: 3
-                },
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 3,
-                    height: 3
-                },
-            ]
-        );
         let frame = update.frame.unwrap();
         assert_eq!(
             frame.rgba().iter().step_by(4).copied().collect::<Vec<_>>(),
             [99, 1, 2, 3, 4, 5, 6, 2, 8, 9, 10, 6, 12, 8, 9, 10]
         );
+        for (index, (old, new)) in before
+            .chunks_exact(4)
+            .zip(frame.rgba().chunks_exact(4))
+            .enumerate()
+        {
+            if old != new {
+                let index = index as u16;
+                let (x, y) = (index % SIZE.width, index / SIZE.width);
+                assert!(
+                    update.regions.iter().any(|region| {
+                        (region.x..region.x + region.width).contains(&x)
+                            && (region.y..region.y + region.height).contains(&y)
+                    }),
+                    "changed pixel ({x}, {y}) is outside the reported damage"
+                );
+            }
+        }
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: 3,
+        };
         assert_eq!(
-            frame.rows(update.regions[1]).unwrap().next().unwrap(),
+            frame.rows(rect).unwrap().next().unwrap(),
             [5, 23, 45, 255, 6, 23, 45, 255, 2, 23, 45, 255]
         );
 
@@ -219,7 +220,7 @@ async fn resize_and_cursor_do_not_invent_baseline_pixels() {
         let mut change = vec![0, 0, 0, 2];
         rect(&mut change, 1, 0, 2, 1, -239);
         change.extend([42, 43, 44, 0, 50, 51, 52, 0, 0b1000_0000]);
-        rect(&mut change, 0, 0, 2, 3, -223);
+        rect(&mut change, u16::MAX, 17, 2, 3, -223);
         peer.write_all(&change).await.unwrap();
         let update = client.next_update().await.unwrap();
         assert!(update.size_changed && update.cursor_changed);

@@ -18,6 +18,7 @@
 * **mobile:** keep the current view when switching apps. Chat resyncs in place; terminal input stays paused until explicitly resumed.
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).
 * **tui:** return to the last displayed remote window after reconnecting ([#191](https://github.com/calops/bkpr/issues/191)).
+* **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 

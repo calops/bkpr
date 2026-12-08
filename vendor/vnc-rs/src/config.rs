@@ -92,6 +92,16 @@ impl VncVersion {
     {
         let mut buffer = [0_u8; 12];
         reader.read_exact(&mut buffer).await?;
+        if !buffer.starts_with(b"RFB 003.")
+            || !buffer[8..11].iter().all(u8::is_ascii_digit)
+            || buffer[11] != b'\n'
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected an RFB 3.x protocol version",
+            )
+            .into());
+        }
         Ok((VncVersion::from(buffer), buffer))
     }
 

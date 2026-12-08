@@ -47,7 +47,6 @@ impl Decoder {
         input.read_exact(&mut pixels).await?;
         let mut mask = initialized_vec(mask_length);
         input.read_exact(&mut mask).await?;
-        let mut image = initialized_vec(pixels_length);
         let mut pix_idx = 0;
 
         let pixel_mask = ((format.red_max as u32) << format.red_shift)
@@ -72,18 +71,12 @@ impl Decoder {
                 } else {
                     0
                 };
-                image[pix_idx] = pixels[pix_idx];
-                image[pix_idx + 1] = pixels[pix_idx + 1];
-                image[pix_idx + 2] = pixels[pix_idx + 2];
-                image[pix_idx + 3] = pixels[pix_idx + 3];
-
-                // use alpha from the bitmask to cover it.
-                image[pix_idx + alpha_idx] = alpha;
+                pixels[pix_idx + alpha_idx] = alpha;
                 pix_idx += 4;
             }
         }
 
-        output_func(VncEvent::SetCursor(*rect, image)).await?;
+        output_func(VncEvent::SetCursor(*rect, pixels)).await?;
 
         Ok(())
     }

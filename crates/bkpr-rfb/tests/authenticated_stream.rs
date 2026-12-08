@@ -17,6 +17,45 @@ async fn offer(server: &mut DuplexStream, types: &[u8]) {
 }
 
 #[tokio::test]
+async fn unrecognized_rfb_3_version_negotiates_3_3() {
+    let (client, mut server) = tokio::io::duplex(128);
+    timeout(LIMIT, async {
+        let (result, ()) = tokio::join!(authenticate_stream(client, None), async {
+            server.write_all(b"RFB 003.006\n").await.unwrap();
+            let mut version = [0; 12];
+            server.read_exact(&mut version).await.unwrap();
+            assert_eq!(&version, b"RFB 003.003\n");
+            server.write_u32(1).await.unwrap();
+        });
+        assert!(result.is_ok());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_rfb_versions_are_rejected_before_negotiation() {
+    timeout(LIMIT, async {
+        for version in [
+            b"RFB 004.008\n",
+            b"RFB 003.0a8\n",
+            b"RFB 003.008\r",
+            b"HTTP 1.0 OK\n",
+        ] {
+            let (client, mut server) = tokio::io::duplex(128);
+            let (result, ()) = tokio::join!(authenticate_stream(client, None), async {
+                server.write_all(version).await.unwrap();
+                server.shutdown().await.unwrap();
+                assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            });
+            assert!(result.is_err());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn handoff_keeps_prefetched_bytes_and_leaves_client_init_to_caller() {
     let (client, mut server) = tokio::io::duplex(128);
     timeout(LIMIT, async {

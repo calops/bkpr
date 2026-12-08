@@ -593,9 +593,6 @@ where
                         }
                         VncEncoding::DesktopSizePseudo => {
                             crate::limits::dimensions(rect.rect.width, rect.rect.height)?;
-                            if rect.rect.x != 0 || rect.rect.y != 0 {
-                                return Err(VncError::InvalidImageData);
-                            }
                             screen = (rect.rect.width, rect.rect.height);
                             shared_screen.store(pack_screen(screen), Ordering::Release);
                             desktop.legacy_resize();
