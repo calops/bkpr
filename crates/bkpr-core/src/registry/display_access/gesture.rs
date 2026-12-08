@@ -53,16 +53,10 @@ impl Gesture {
                 send(event)?;
                 self.pointer = (x, y, buttons);
             }
-            DisplayInput::Wheel {
-                x,
-                y,
-                direction,
-                buttons,
-            } => {
+            DisplayInput::Wheel { x, y, buttons, .. } => {
                 ensure!(buttons == self.pointer.2, "stale held display buttons");
-                self.pointer = (x, y, buttons | direction.button_mask());
                 send(event)?;
-                self.pointer.2 = buttons;
+                self.pointer = (x, y, buttons);
             }
         }
         Ok(())
@@ -125,6 +119,14 @@ mod tests {
             buttons,
         };
         assert!(gesture.write(geometry, notch(0), &mut send).is_err());
+        assert!(
+            gesture
+                .write(geometry, notch(1), |_| Err(std::io::Error::from(
+                    std::io::ErrorKind::WouldBlock
+                )
+                .into()))
+                .is_err()
+        );
         gesture.write(geometry, notch(1), &mut send).unwrap();
         gesture.release(geometry, &mut send).unwrap();
         assert_eq!(
