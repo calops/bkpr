@@ -251,13 +251,14 @@ def configure_ntfy(lab):
     return lab.save("private-ntfy-server", lab.screenshot()[0])
 
 
-def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=None, beside=None, text_only=False):
+def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=None, beside=None,
+                   text_only=False, form=False):
     def control():
         if activity is None or lab.focused_activity() == activity:
             png, screen, _ = lab.screenshot()
             top = screen.height * 3 // 4 if edge == "bottom" else 0
             bottom = screen.height // 4 if edge == "top" else screen.height
-            words = lab.words(screen.crop((0, top, screen.width, bottom)))
+            words = lab.words(screen.crop((0, top, screen.width, bottom)), form=form)
             if edge == "top":
                 words = min(label_matches(words, label), key=lambda match: int(match[0]["top"]), default=[])
             if text_only and label_matches(words, label):
@@ -350,7 +351,7 @@ def enroll(lab, host, receipt, *, enable_session=False):
     lab.key("BACK")
     foreground_control(lab, "Manage sessions", edge="top", text_only=True)
     tap("Off")
-    tap("Trust and connect", save="bkpr-trust-and-connect")
+    tap("Trust and connect", save="bkpr-trust-and-connect", form=True)
     foreground_control(lab, SESSION, save="bkpr-verified-sessions")
     require("Accepted publickey" in ssh_log.read_text(), "Trusted host did not authenticate the device key")
     receipt["ssh_onboarding"] = {"address": f"localhost:{SSH_PORT}", "preauth": True,
