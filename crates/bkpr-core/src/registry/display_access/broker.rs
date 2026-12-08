@@ -646,7 +646,7 @@ impl Access {
                 _ = access.stopped.cancelled() => {},
                 _ = watch => {},
                 _ = access.release_when_writable(generation, &io) => {},
-                _ = observe_source::serve(read, sink(), true, |event| access.update(generation, event)) => {},
+                _ = observe_source::serve(read, sink(), (width, height), true, || false, |event| access.update(generation, event)) => {},
             }
             access.state.lock().unwrap().retire_input(generation);
             access.geometry_changed.notify_waiters();

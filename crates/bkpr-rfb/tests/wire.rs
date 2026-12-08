@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bkpr_rfb::{Client, CursorMode, Error, Input, Rect, Size};
+use flate2::{Compress, Compression, FlushCompress};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream};
 use tokio::time::timeout;
 
@@ -330,4 +331,206 @@ async fn rejects_oversized_zrle_before_payload_and_closes() {
     })
     .await
     .unwrap();
+}
+
+fn sync_block(stream: &mut Compress, pixels: &[u8]) -> Vec<u8> {
+    let before = stream.total_in();
+    let mut block = Vec::with_capacity(127);
+    stream
+        .compress_vec(pixels, &mut block, FlushCompress::Sync)
+        .unwrap();
+    assert_eq!(stream.total_in() - before, pixels.len() as u64);
+    block
+}
+
+fn tight_block(update: &mut Vec<u8>, control: u8, filter: Option<u8>, block: &[u8]) {
+    update.push(control);
+    update.extend(filter);
+    let size = u8::try_from(block.len()).unwrap();
+    assert!(size < 128);
+    update.push(size);
+    update.extend(block);
+}
+
+#[tokio::test]
+async fn tight_palette_fill_and_legacy_fallback_preserve_exact_pixels() {
+    let (mut client, mut peer) = start().await;
+    timeout(LIMIT, async {
+        let mut baseline = vec![0, 0, 0, 4];
+        rect(&mut baseline, 0, 0, 4, 1, 7);
+        baseline.extend([0x80, 14, 81, 92]);
+        rect(&mut baseline, 0, 1, 4, 1, 7);
+        baseline.extend([0x40, 1, 1, 1, 2, 3, 5, 6, 7, 0b1010_0000]);
+        rect(&mut baseline, 0, 2, 4, 1, 7);
+        baseline.extend([0x40, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16, 2, 1, 0, 2]);
+        raw(&mut baseline, 0, 3, 4, 1, [9, 10, 11, 12]);
+        peer.write_all(&baseline).await.unwrap();
+        let pixels = client.next_update().await.unwrap().frame.unwrap().rgba();
+        let expected = [
+            [14, 81, 92, 255],
+            [14, 81, 92, 255],
+            [14, 81, 92, 255],
+            [14, 81, 92, 255],
+            [5, 6, 7, 255],
+            [1, 2, 3, 255],
+            [5, 6, 7, 255],
+            [1, 2, 3, 255],
+            [14, 15, 16, 255],
+            [11, 12, 13, 255],
+            [8, 9, 10, 255],
+            [14, 15, 16, 255],
+            [9, 23, 45, 255],
+            [10, 23, 45, 255],
+            [11, 23, 45, 255],
+            [12, 23, 45, 255],
+        ];
+        assert_eq!(pixels, expected.as_flattened());
+
+        let (update, ()) = tokio::join!(client.next_update(), async {
+            request(&mut peer, true, SIZE).await;
+            let mut update = vec![0, 0, 0, 1];
+            rect(&mut update, 0, 2, 4, 1, 16);
+            let block = sync_block(
+                &mut Compress::new(Compression::fast(), true),
+                &[1, 130, 44, 55],
+            );
+            update.extend((block.len() as u32).to_be_bytes());
+            update.extend(block);
+            peer.write_all(&update).await.unwrap();
+        });
+        let mut expected = expected;
+        expected[8..12].fill([130, 44, 55, 255]);
+        assert_eq!(
+            update.unwrap().frame.unwrap().rgba(),
+            expected.as_flattened()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tight_streams_survive_interleave_and_explicit_reset() {
+    let (mut client, mut peer) = start().await;
+    timeout(LIMIT, async {
+        let mut copy = Compress::new(Compression::fast(), true);
+        let mut gradient = Compress::new(Compression::fast(), true);
+        let mut baseline = vec![0, 0, 0, 2];
+        rect(&mut baseline, 0, 0, 4, 2, 7);
+        tight_block(
+            &mut baseline,
+            0,
+            None,
+            &sync_block(&mut copy, &[4, 2, 9].repeat(8)),
+        );
+        rect(&mut baseline, 0, 2, 4, 2, 7);
+        tight_block(
+            &mut baseline,
+            0x50,
+            Some(2),
+            &sync_block(&mut gradient, &[1, 2, 3].repeat(8)),
+        );
+        peer.write_all(&baseline).await.unwrap();
+        let pixels = client.next_update().await.unwrap().frame.unwrap().rgba();
+        assert_eq!(&pixels[..32], &[4, 2, 9, 255].repeat(8));
+        assert_eq!(
+            &pixels[32..],
+            [
+                [1, 2, 3, 255],
+                [2, 4, 6, 255],
+                [3, 6, 9, 255],
+                [4, 8, 12, 255],
+                [2, 4, 6, 255],
+                [4, 8, 12, 255],
+                [6, 12, 18, 255],
+                [8, 16, 24, 255],
+            ]
+            .as_flattened()
+        );
+
+        let (update, ()) = tokio::join!(client.next_update(), async {
+            request(&mut peer, true, SIZE).await;
+            let mut update = vec![0, 0, 0, 2];
+            rect(&mut update, 0, 0, 4, 2, 7);
+            tight_block(
+                &mut update,
+                0,
+                None,
+                &sync_block(&mut copy, &[4, 2, 9].repeat(8)),
+            );
+            gradient = Compress::new(Compression::fast(), true);
+            rect(&mut update, 0, 2, 4, 2, 7);
+            tight_block(
+                &mut update,
+                0x12,
+                None,
+                &sync_block(&mut gradient, &[20, 8, 7].repeat(8)),
+            );
+            peer.write_all(&update).await.unwrap();
+        });
+        let pixels = update.unwrap().frame.unwrap().rgba();
+        assert_eq!(&pixels[..32], &[4, 2, 9, 255].repeat(8));
+        assert_eq!(&pixels[32..], &[20, 8, 7, 255].repeat(8));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_tight_rectangles_do_not_publish_a_frame() {
+    let excess = sync_block(&mut Compress::new(Compression::fast(), true), &[9; 13]);
+    let mut inflated = vec![0, excess.len() as u8];
+    inflated.extend(excess);
+    for (width, payload) in [
+        (4, vec![0x90]),       // JPEG must fail without reading its payload.
+        (4, vec![0xa0]),       // TightPNG wasn't negotiated.
+        (4, vec![0x40, 3]),    // Unknown filter.
+        (4, vec![0x40, 1, 0]), // Too few palette colors.
+        (4, vec![0, 0]),       // Empty compressed payload.
+        (4, inflated),         // More output than the rectangle can hold.
+        (5, vec![]),           // Out of screen before reading any prefix.
+    ] {
+        let (mut client, mut peer) = start().await;
+        timeout(LIMIT, async {
+            let mut update = vec![0, 0, 0, 1];
+            rect(&mut update, 0, 0, width, 1, 7);
+            update.extend(payload);
+            peer.write_all(&update).await.unwrap();
+            assert!(matches!(
+                client.next_update().await,
+                Err(Error::Protocol(_))
+            ));
+            assert!(client.frame().is_none());
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tight_prefix_bounds_compact_lengths_without_consuming_payload() {
+    let mut prefix = bkpr_rfb::TightPrefix::default();
+    for (wire, expected) in [
+        (&[0, 0x7f, 42][..], 127),
+        (&[0, 0x80, 0x01, 42][..], 128),
+        (&[0, 0xff, 0xff, 0xff, 42][..], 4_194_303),
+    ] {
+        let mut input = wire;
+        prefix
+            .read_lossless(&mut input, (0, 0), (4, 1), (4, 1))
+            .await
+            .unwrap();
+        assert_eq!(prefix.payload_len(), expected);
+        assert_eq!(prefix.wire(), &wire[..wire.len() - 1]);
+        assert_eq!(input, [42]);
+    }
+
+    let mut truncated = &[0, 0x80, 0x80][..];
+    assert!(
+        prefix
+            .read_lossless(&mut truncated, (0, 0), (4, 1), (4, 1))
+            .await
+            .is_err()
+    );
 }

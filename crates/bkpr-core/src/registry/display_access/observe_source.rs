@@ -1,4 +1,5 @@
 use super::observe::invalid;
+use bkpr_rfb::TightPrefix;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -6,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 // to suppress side messages; the viewer owns pixel decoding and all deltas.
 pub(super) const RAW: i32 = 0;
 pub(super) const COPY_RECT: i32 = 1;
+pub(super) const TIGHT: i32 = 7;
 pub(super) const ZRLE: i32 = 16;
 pub(super) const DESKTOP_SIZE: i32 = -223;
 pub(super) const LAST_RECT: i32 = -224;
@@ -104,10 +106,13 @@ pub(super) enum Update<'a> {
 pub(super) async fn serve(
     mut source: impl AsyncRead + Unpin,
     mut viewer: impl AsyncWrite + Unpin,
+    mut screen: (u16, u16),
     input_fences: bool,
+    tight: impl Fn() -> bool,
     mut update: impl FnMut(Update<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut buffer = [0; 16 * 1024];
+    let mut prefix = TightPrefix::default();
     let mut tag = [0];
     while source.read(&mut tag).await? != 0 {
         match tag[0] {
@@ -119,19 +124,36 @@ pub(super) async fn serve(
                 for _ in 0..rectangles {
                     let mut rectangle = [0; 12];
                     source.read_exact(&mut rectangle).await?;
-                    let width = usize::from(u16::from_be_bytes([rectangle[4], rectangle[5]]));
-                    let height = usize::from(u16::from_be_bytes([rectangle[6], rectangle[7]]));
+                    let width = u16::from_be_bytes([rectangle[4], rectangle[5]]);
+                    let height = u16::from_be_bytes([rectangle[6], rectangle[7]]);
                     let code =
                         i32::from_be_bytes(rectangle[8..].try_into().expect("encoding field"));
                     let mut compressed = [0; 4];
                     let pixels = match code {
-                        RAW => width.saturating_mul(height).saturating_mul(PIXEL_BYTES),
+                        RAW => usize::from(width)
+                            .saturating_mul(usize::from(height))
+                            .saturating_mul(PIXEL_BYTES),
                         COPY_RECT => 4,
                         ZRLE => {
                             source.read_exact(&mut compressed).await?;
                             length(&compressed)
                         }
-                        CURSOR => (width * PIXEL_BYTES + width.div_ceil(8)).saturating_mul(height),
+                        TIGHT if tight() => {
+                            let x = u16::from_be_bytes([rectangle[0], rectangle[1]]);
+                            let y = u16::from_be_bytes([rectangle[2], rectangle[3]]);
+                            prefix
+                                .read_lossless(&mut source, (x, y), (width, height), screen)
+                                .await
+                                .map_err(|error| {
+                                    io::Error::new(io::ErrorKind::InvalidData, error)
+                                })?;
+                            prefix.payload_len()
+                        }
+                        CURSOR => {
+                            let width = usize::from(width);
+                            (width * PIXEL_BYTES + width.div_ceil(8))
+                                .saturating_mul(usize::from(height))
+                        }
                         DESKTOP_SIZE | LAST_RECT => 0,
                         _ => return Err(invalid("unexpected display source encoding")),
                     };
@@ -139,11 +161,14 @@ pub(super) async fn serve(
                         return Err(invalid("RFB rectangle exceeds display policy"));
                     }
                     if code == DESKTOP_SIZE {
-                        update(Update::Resize(width as u16, height as u16))?;
+                        screen = (width, height);
+                        update(Update::Resize(width, height))?;
                     }
                     viewer.write_all(&rectangle).await?;
                     if code == ZRLE {
                         viewer.write_all(&compressed).await?;
+                    } else if code == TIGHT {
+                        viewer.write_all(prefix.wire()).await?;
                     }
                     copy(&mut source, &mut viewer, &mut buffer, pixels).await?;
                     if code == LAST_RECT {

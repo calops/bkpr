@@ -217,6 +217,7 @@ pub use desktop::*;
 
 pub use client::VncClient;
 pub use client::VncConnector;
+pub use codec::tight_prefix::TightPrefix;
 pub use config::*;
 pub use error::*;
 pub use event::*;

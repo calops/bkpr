@@ -1,11 +1,24 @@
 use super::observe_source;
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 const VERSION: &[u8; 12] = b"RFB 003.008\n";
 const MAX_ENCODINGS: usize = 64;
 const MAX_REQUEST: usize = 4 + 4 * MAX_ENCODINGS;
+const TIGHT_RGBA: [u8; 13] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 0, 8, 16];
+
+#[derive(Default)]
+struct ViewerRequest {
+    format_selected: bool,
+    rgba: bool,
+    requested: bool,
+    tight: bool,
+}
 
 pub(super) struct Observation<S> {
     source: S,
@@ -44,21 +57,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Observation<S> {
 
         let (mut viewer_read, mut viewer_write) = tokio::io::split(observer);
         let (mut source_read, mut source_write) = tokio::io::split(self.source);
+        let tight = AtomicBool::new(false);
         let requests = async {
             let mut message = [0; MAX_REQUEST];
-            let mut format_selected = false;
+            let mut state = ViewerRequest::default();
             loop {
-                let length =
-                    read_request(&mut viewer_read, &mut message, &mut format_selected).await?;
+                let length = read_request(&mut viewer_read, &mut message, &mut state).await?;
                 if length == 0 {
                     return Ok(());
                 }
                 source_write.write_all(&message[..length]).await?;
+                if message[0] == 2 && state.tight {
+                    tight.store(true, Ordering::Relaxed);
+                }
             }
         };
         tokio::select! {
             result = requests => result,
-            result = observe_source::serve(&mut source_read, &mut viewer_write, false, |_| Ok(())) => result,
+            result = observe_source::serve(
+                &mut source_read, &mut viewer_write, self.greeting.dimensions(), false,
+                || tight.load(Ordering::Relaxed), |_| Ok(()),
+            ) => result,
         }
     }
 }
@@ -88,7 +107,7 @@ pub(super) fn invalid(reason: &'static str) -> io::Error {
 async fn read_request(
     read: &mut (impl AsyncRead + Unpin),
     message: &mut [u8; MAX_REQUEST],
-    format_selected: &mut bool,
+    state: &mut ViewerRequest,
 ) -> io::Result<usize> {
     if read.read(&mut message[..1]).await? == 0 {
         return Ok(0);
@@ -102,16 +121,22 @@ async fn read_request(
                     "display observation requires 32-bit true-color pixels",
                 ));
             }
-            *format_selected = true;
+            let rgba = message[4..17] == TIGHT_RGBA;
+            if state.tight && !rgba {
+                return Err(invalid("Tight observation requires stable RGBA8888"));
+            }
+            state.rgba = rgba;
+            state.format_selected = true;
             Ok(20)
         }
         3 => {
             read.read_exact(&mut message[1..10]).await?;
-            if !*format_selected {
+            if !state.format_selected {
                 return Err(invalid(
                     "select a display pixel format before requesting updates",
                 ));
             }
+            state.requested = true;
             Ok(10)
         }
         2 => {
@@ -122,12 +147,24 @@ async fn read_request(
             }
             let end = 4 + count * 4;
             read.read_exact(&mut message[4..end]).await?;
+            let mut tight = false;
             for encoding in message[4..end].chunks_exact(4) {
                 let code = i32::from_be_bytes(encoding.try_into().expect("four-byte encoding"));
-                if !observe_source::allowed_encoding(code) {
+                if code == observe_source::TIGHT {
+                    tight = true;
+                } else if !observe_source::allowed_encoding(code) {
                     return Err(invalid("unsupported display observation encoding"));
                 }
             }
+            // Tight's short-payload length depends on the selected pixel format.
+            // Pin it before there can be outstanding rectangles in another format.
+            if tight && (!state.rgba || (state.requested && !state.tight)) || !tight && state.tight
+            {
+                return Err(invalid(
+                    "Tight mode must stay fixed from the first update request",
+                ));
+            }
+            state.tight = tight;
             Ok(end)
         }
         _ => Err(io::Error::new(
@@ -299,6 +336,110 @@ mod tests {
         .await
         .unwrap();
     }
+
+    async fn observed() -> (
+        UnixStream,
+        UnixStream,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let (mut viewer, peer) = UnixStream::pair().unwrap();
+        let (mut source, upstream) = UnixStream::pair().unwrap();
+        let relay = tokio::spawn(relay(peer, upstream));
+        accept_shared(&mut source).await;
+        handshake(&mut viewer, 1).await;
+        let mut greeting = [0; 24];
+        viewer.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, GREETING);
+        (viewer, source, relay)
+    }
+
+    async fn forward(viewer: &mut UnixStream, source: &mut UnixStream, data: &[u8]) {
+        viewer.write_all(data).await.unwrap();
+        let mut actual = vec![0; data.len()];
+        source.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual, data);
+    }
+
+    async fn configure(viewer: &mut UnixStream, source: &mut UnixStream, encoding: u8) {
+        let mut config = [0; 28];
+        config[4..17].copy_from_slice(&TIGHT_RGBA);
+        config[20..].copy_from_slice(&[2, 0, 0, 1, 0, 0, 0, encoding]);
+        forward(viewer, source, &config).await;
+    }
+
+    #[tokio::test]
+    async fn tight_observation_preserves_resize_and_raw_fallback_but_not_input() {
+        timeout(Duration::from_secs(3), async {
+            let (mut viewer, mut source, relay) = observed().await;
+            configure(&mut viewer, &mut source, 7).await;
+            forward(&mut viewer, &mut source, &[3, 0, 0, 0, 0, 0, 0, 64, 0, 64]).await;
+            let resize = [0, 0, 0, 1, 0, 0, 0, 0, 0, 65, 0, 65, 255, 255, 255, 33];
+            source.write_all(&resize).await.unwrap();
+            let mut received = [0; 16];
+            viewer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, resize);
+
+            forward(&mut viewer, &mut source, &[3, 0, 0, 0, 0, 0, 0, 65, 0, 65]).await;
+            let update = [
+                0, 0, 0, 2, // Tight fill newly in bounds, then mandatory Raw fallback.
+                0, 64, 0, 64, 0, 1, 0, 1, 0, 0, 0, 7, 0x8f, 4, 5, 6, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+                0, 0, 12, 34, 56, 0,
+            ];
+            let mut received = [0; 36];
+            source.write_all(&update).await.unwrap();
+            viewer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, update);
+            viewer.write_all(&[5, 1, 0, 1, 0, 1]).await.unwrap();
+            assert_eq!(
+                relay.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(source.read(&mut received).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tight_observation_rejects_unnegotiated_or_lossy_rectangles() {
+        timeout(Duration::from_secs(3), async {
+            for (negotiated, control) in [(16, 0x80), (7, 0x90), (7, 0xa0)] {
+                let (mut viewer, mut source, relay) = observed().await;
+                configure(&mut viewer, &mut source, negotiated).await;
+                forward(&mut viewer, &mut source, &[3, 0, 0, 0, 0, 0, 0, 64, 0, 64]).await;
+                let update = [0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 7, control];
+                source.write_all(&update).await.unwrap();
+                let mut received = Vec::new();
+                viewer.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, &update[..4]);
+                assert_eq!(
+                    relay.await.unwrap().unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tight_observation_cannot_change_short_pixel_framing_after_admission() {
+        timeout(Duration::from_secs(3), async {
+            let (mut viewer, mut source, relay) = observed().await;
+            configure(&mut viewer, &mut source, 7).await;
+            let mut format = [0; 20];
+            format[4..17].copy_from_slice(&TIGHT_RGBA);
+            format[5] = 32; // Tight compact RGB lengths no longer apply.
+            viewer.write_all(&format).await.unwrap();
+            assert_eq!(
+                relay.await.unwrap().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(source.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -315,7 +456,15 @@ async fn server_clipboard_is_suppressed_without_dropping_following_pixels() {
             let greeting = observe_source::Greeting::read(&mut upstream).await?;
             let mut relay = relay;
             greeting.write(&mut relay).await?;
-            observe_source::serve(upstream, relay, false, |_| Ok(())).await
+            observe_source::serve(
+                upstream,
+                relay,
+                greeting.dimensions(),
+                false,
+                || false,
+                |_| Ok(()),
+            )
+            .await
         });
         let mut init = [0; 24];
         init[1] = 2;

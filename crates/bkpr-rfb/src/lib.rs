@@ -3,6 +3,7 @@
 mod frame;
 
 pub use frame::{Frame, Rect, Size};
+pub use vnc::TightPrefix;
 
 use frame::{Damage, Framebuffer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -168,6 +169,7 @@ impl Client {
         let connection = connector(stream, password)
             .allow_shared(true)
             .set_pixel_format(PixelFormat::rgba())
+            .add_encoding(VncEncoding::Tight)
             .add_encoding(VncEncoding::Zrle)
             .add_encoding(VncEncoding::CopyRect)
             .add_encoding(VncEncoding::Raw)
