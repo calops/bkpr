@@ -210,7 +210,7 @@ async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
             },
             lease.clone(),
         ))));
-        let mut peer = start(&access, None).await;
+        let mut peer = start(&access, Admission::Passive).await;
         {
             let mut state = access.state.lock().unwrap();
             let State { control, input, .. } = &mut *state;
@@ -269,7 +269,7 @@ async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
         };
 
         let neighbor = Arc::new(Access::new(None));
-        let _neighbor_peer = start(&neighbor, None).await;
+        let _neighbor_peer = start(&neighbor, Admission::Passive).await;
         neighbor.stop();
 
         let mut filled = vec![1; queued];
