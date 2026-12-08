@@ -185,6 +185,10 @@ impl Control {
             observed.is_none_or(|stamp| stamp == current),
             "stale display geometry"
         );
+        ensure!(
+            !matches!(first, Some(DisplayInput::Wheel { buttons, .. }) if buttons != 0),
+            "display focus releases held buttons before the wheel notch"
+        );
         ensure!(activity > self.focus_activity, "stale display activation");
         Principal::Attachment(client).ensure_live()?;
         let revision = self
@@ -404,10 +408,11 @@ mod tests {
             y: 60,
             buttons: 1,
         };
-        let new_press = DisplayInput::Pointer {
+        let notch = DisplayInput::Wheel {
             x: 30,
             y: 40,
-            buttons: 1,
+            direction: bkpr_protocol::display::DisplayWheelDirection::Up,
+            buttons: 0,
         };
         let mut writes = Vec::new();
         let first_activity = crate::authority::next_activity();
@@ -431,7 +436,7 @@ mod tests {
                     crate::authority::next_activity(),
                     Some(stale),
                     geometry,
-                    Some((DisplayModifiers::default(), new_press)),
+                    Some((DisplayModifiers::default(), notch)),
                     |_| { panic!("stale focus sent input or released the controller") }
                 )
                 .is_err()
@@ -458,14 +463,14 @@ mod tests {
                     crate::authority::next_activity(),
                     Some(geometry),
                     geometry,
-                    Some((modifiers, new_press)),
+                    Some((modifiers, notch)),
                     |events| {
                         match events {
                             [event] if *event == old_release => {
                                 writes.push(*event);
                                 Ok(())
                             }
-                            [a, b, c] if [*a, *b, *c] == [shift, control_right, new_press] => {
+                            [a, b, c] if [*a, *b, *c] == [shift, control_right, notch] => {
                                 Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
                             }
                             _ => panic!("sent part of the unconfirmed gesture"),
@@ -481,9 +486,9 @@ mod tests {
                 crate::authority::next_activity(),
                 Some(geometry),
                 geometry,
-                Some((modifiers, new_press)),
+                Some((modifiers, notch)),
                 |events| {
-                    assert_eq!(events, [shift, control_right, new_press]);
+                    assert_eq!(events, [shift, control_right, notch]);
                     writes.extend_from_slice(events);
                     Ok(())
                 },
@@ -504,7 +509,7 @@ mod tests {
         assert_eq!(control.snapshot(), newer);
         assert_eq!(
             writes,
-            [old_press, old_release, shift, control_right, new_press]
+            [old_press, old_release, shift, control_right, notch]
         );
         assert_eq!(newer.revision, initial.revision + 1);
         assert!(

@@ -619,7 +619,14 @@ table DisplayAgent {
 table DisplayGeometry { revision:ulong; width:ushort; height:ushort; }
 table DisplayKey { keysym:uint; down:bool; }
 table DisplayPointer { x:ushort; y:ushort; buttons:ubyte; }
-union DisplayInput { DisplayKey, DisplayPointer }
+enum DisplayWheelDirection : ubyte { Unspecified, Up, Down, Left, Right }
+table DisplayWheel {
+  x:ushort;
+  y:ushort;
+  direction:DisplayWheelDirection;
+  buttons:ubyte;
+}
+union DisplayInput { DisplayKey, DisplayPointer, DisplayWheel }
 table DisplayOpen {}
 table DisplayInspect {}
 table DisplayGrant { expected_revision:ulong; agent:DisplayAgent (required); }
@@ -1220,7 +1227,7 @@ table RolePayload { response:RoleResponse (required); }
 table DisplayAttachment { client_id:string (required); }
 union DisplayController { DisplayAttachment, DisplayAgent }
 table DisplayControl { revision:ulong; holder:DisplayController; geometry:DisplayGeometry; }
-table DisplayOpened { geometry:DisplayGeometry; }
+table DisplayOpened { geometry:DisplayGeometry; supports_wheel_notch:bool; }
 table DisplayApplied {}
 table DisplayViewportOpened {}
 union DisplayResponse { DisplayOpened, DisplayControl, DisplayApplied, DisplayViewportOpened }

@@ -53,6 +53,17 @@ impl Gesture {
                 send(event)?;
                 self.pointer = (x, y, buttons);
             }
+            DisplayInput::Wheel {
+                x,
+                y,
+                direction,
+                buttons,
+            } => {
+                ensure!(buttons == self.pointer.2, "stale held display buttons");
+                self.pointer = (x, y, buttons | direction.button_mask());
+                send(event)?;
+                self.pointer.2 = buttons;
+            }
         }
         Ok(())
     }
@@ -87,6 +98,48 @@ impl Gesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_at_new_pointer_position_preserves_held_button_until_release() {
+        let mut gesture = Gesture::default();
+        let geometry = DisplayGeometry {
+            revision: 1,
+            width: 100,
+            height: 100,
+        };
+        let press = DisplayInput::Pointer {
+            x: 1,
+            y: 2,
+            buttons: 1,
+        };
+        let mut writes = Vec::new();
+        let mut send = |input| {
+            writes.push(input);
+            Ok(())
+        };
+        gesture.write(geometry, press, &mut send).unwrap();
+        let notch = |buttons| DisplayInput::Wheel {
+            x: 30,
+            y: 40,
+            direction: bkpr_protocol::display::DisplayWheelDirection::Down,
+            buttons,
+        };
+        assert!(gesture.write(geometry, notch(0), &mut send).is_err());
+        gesture.write(geometry, notch(1), &mut send).unwrap();
+        gesture.release(geometry, &mut send).unwrap();
+        assert_eq!(
+            writes,
+            [
+                press,
+                notch(1),
+                DisplayInput::Pointer {
+                    x: 30,
+                    y: 40,
+                    buttons: 0
+                },
+            ]
+        );
+    }
 
     #[test]
     fn interrupted_drag_releases_buttons_and_chord_in_source_order() {

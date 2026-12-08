@@ -97,6 +97,13 @@ and covered cells. It does not grant input authority or provide the broker's
 geometry revision. Interactive actions and input routing are a separate
 slice of [#151](https://github.com/calops/bkpr/issues/151).
 
+A graphical wheel notch keeps the same ordered focus/input lane and submitted
+source geometry as other pointer events. A compatible owner writes both edges
+before replying, under the same controller and preserving other held buttons.
+The receipt confirms source socket acceptance, not scroll or paint. Clients
+use the previous two-request path only when the owner didn't advertise wheel
+notches; an uncertain receipt never triggers fallback or replay.
+
 
 ## Reuse and design decisions
 

@@ -105,7 +105,7 @@ impl Batch {
         }
     }
 
-    fn focusing(self, geometry: DisplayGeometry) -> (DisplayAction, usize) {
+    fn focusing(&self, geometry: DisplayGeometry) -> (DisplayAction, usize) {
         let first = self.prefix.bits().count_ones() as usize;
         let input = self.events[first];
         let action = if first == 0 {
@@ -121,6 +121,31 @@ impl Batch {
             }
         };
         (action, first + 1)
+    }
+
+    fn prepare(&mut self, wheel_notch: bool) {
+        if wheel_notch {
+            return;
+        }
+        for i in 0..self.len {
+            if let DisplayInput::Wheel {
+                x,
+                y,
+                direction,
+                buttons,
+            } = self.events[i]
+            {
+                self.events.copy_within(i + 1..self.len, i + 2);
+                self.events[i] = DisplayInput::Pointer {
+                    x,
+                    y,
+                    buttons: buttons | direction.button_mask(),
+                };
+                self.events[i + 1] = DisplayInput::Pointer { x, y, buttons };
+                self.len += 1;
+                break;
+            }
+        }
     }
 }
 
@@ -148,6 +173,7 @@ struct Lane {
 impl Lane {
     fn run(
         &self,
+        wheel_notch: impl Fn() -> bool,
         request: impl Fn(
             &DisplayTarget,
             DisplayAction,
@@ -199,12 +225,15 @@ impl Lane {
                 Ok::<_, anyhow::Error>(())
             };
             let result = match command {
-                Some(Command::Focus(target, events)) => (|| {
+                Some(Command::Focus(target, mut events)) => (|| {
                     if active.as_ref().is_some_and(|(old, _)| old != &target) {
                         let (old, fence) = active.take().unwrap();
                         release(&old, fence);
                     }
-                    let (action, first_tail) = events.map_or(
+                    if let Some((_, batch)) = &mut events {
+                        batch.prepare(wheel_notch());
+                    }
+                    let (action, first_tail) = events.as_ref().map_or(
                         (
                             DisplayAction::Focus {
                                 geometry: None,
@@ -212,7 +241,7 @@ impl Lane {
                             },
                             0,
                         ),
-                        |(geometry, events)| events.focusing(geometry),
+                        |(geometry, events)| events.focusing(*geometry),
                     );
                     if !current() {
                         return Ok(());
@@ -241,7 +270,8 @@ impl Lane {
                     }
                     Ok(())
                 })(),
-                Some(Command::Input(geometry, batch)) => {
+                Some(Command::Input(geometry, mut batch)) => {
+                    batch.prepare(wheel_notch());
                     active.as_ref().map_or(Ok(()), |(target, fence)| {
                         send(target, *fence, geometry, &batch.events[..batch.len])
                     })
@@ -298,6 +328,7 @@ impl Input {
             .name("graphical-input".into())
             .spawn(move || {
                 worker.run(
+                    || endpoint.supports_wheel_notch(),
                     |target, action, admit| {
                         endpoint.display_request_if(
                             DisplayRequest {
@@ -496,23 +527,21 @@ impl Input {
         modifiers: PointerModifiers,
     ) -> Result<()> {
         let (bit, wheel) = match button {
-            MouseButton::Left => (1, false),
-            MouseButton::Middle => (2, false),
-            MouseButton::Right => (4, false),
-            MouseButton::WheelUp => (8, true),
-            MouseButton::WheelDown => (16, true),
-            MouseButton::WheelLeft => (32, true),
-            MouseButton::WheelRight => (64, true),
-            _ => (0, false),
+            MouseButton::Left => (1, None),
+            MouseButton::Middle => (2, None),
+            MouseButton::Right => (4, None),
+            MouseButton::WheelUp => (0, Some(DisplayWheelDirection::Up)),
+            MouseButton::WheelDown => (0, Some(DisplayWheelDirection::Down)),
+            MouseButton::WheelLeft => (0, Some(DisplayWheelDirection::Left)),
+            MouseButton::WheelRight => (0, Some(DisplayWheelDirection::Right)),
+            _ => (0, None),
         };
-        if action == MouseAction::Press && bit == 0 {
+        if action == MouseAction::Press && bit == 0 && wheel.is_none() {
             return Ok(());
         }
         let (x, y) = match point {
             Some((x, y)) => (u16::try_from(x)?, u16::try_from(y)?),
-            None if action == MouseAction::Release && !wheel && self.buttons & bit != 0 => {
-                self.point
-            }
+            None if action == MouseAction::Release && self.buttons & bit != 0 => self.point,
             None => return Ok(()),
         };
         let pointer = |buttons| DisplayInput::Pointer { x, y, buttons };
@@ -526,18 +555,25 @@ impl Input {
         } else {
             (0, 0)
         };
-        let buttons = match action {
-            MouseAction::Press if wheel => {
-                batch.push(pointer(self.buttons | bit));
-                self.buttons
-            }
-            MouseAction::Press => self.buttons | bit,
-            MouseAction::Release if self.buttons & bit != 0 => self.buttons & !bit,
-            MouseAction::Release => return Ok(()),
-            _ => self.buttons,
+        let buttons = if let (MouseAction::Press, Some(direction)) = (action, wheel) {
+            batch.push(DisplayInput::Wheel {
+                x,
+                y,
+                direction,
+                buttons: self.buttons,
+            });
+            self.buttons
+        } else {
+            let buttons = match action {
+                MouseAction::Press => self.buttons | bit,
+                MouseAction::Release if self.buttons & bit != 0 => self.buttons & !bit,
+                MouseAction::Release => return Ok(()),
+                _ => self.buttons,
+            };
+            batch.push(pointer(buttons));
+            buttons
         };
-        batch.push(pointer(buttons));
-        let released = if wheel {
+        let released = if wheel.is_some() {
             synthetic
         } else if buttons == 0 {
             self.pointer_modifiers

@@ -148,6 +148,10 @@ impl Endpoint {
         .await
     }
 
+    pub(crate) fn supports_wheel_notch(&self) -> bool {
+        self.lease.supports_wheel_notch.load(Ordering::Relaxed)
+    }
+
     async fn open_display_stream(
         &self,
         target: DisplayTarget,
@@ -181,7 +185,20 @@ impl Endpoint {
             dispatched.store(true, Ordering::Relaxed);
             let response = request_frame_async(&mut stream, frame, DISPLAY_RECEIPT_LIMIT).await?;
             let geometry = match (sizing, checked_payload_response(response)?) {
-                (false, Payload::Display(DisplayResponse::Opened { geometry })) => geometry,
+                (
+                    false,
+                    Payload::Display(DisplayResponse::Opened {
+                        geometry,
+                        supports_wheel_notch,
+                    }),
+                ) => {
+                    if supports_wheel_notch {
+                        self.lease
+                            .supports_wheel_notch
+                            .store(true, Ordering::Relaxed);
+                    }
+                    geometry
+                }
                 (true, Payload::Display(DisplayResponse::ViewportOpened {})) => None,
                 _ => {
                     return Err(mark_outcome_unknown(anyhow::anyhow!(

@@ -3,6 +3,7 @@ use super::*;
 use crate::control_lease::ControlLease;
 #[cfg(target_os = "linux")]
 use bkpr_protocol::display::DisplayAgent;
+use bkpr_protocol::display::DisplayWheelDirection;
 use std::future::{pending, ready};
 use tokio::io::AsyncReadExt;
 
@@ -334,4 +335,35 @@ async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn wheel_requires_both_edges_accepted_in_source_order() {
+    for (direction, bit) in [
+        (DisplayWheelDirection::Up, 8),
+        (DisplayWheelDirection::Down, 16),
+        (DisplayWheelDirection::Left, 32),
+        (DisplayWheelDirection::Right, 64),
+    ] {
+        let event = DisplayInput::Wheel {
+            x: 0x123,
+            y: 0x234,
+            direction,
+            buttons: 5,
+        };
+        for accepted in [6, 11, 12] {
+            let result = send_inputs(&[event], |packet| {
+                assert_eq!(
+                    packet,
+                    [5, 5 | bit, 1, 0x23, 2, 0x34, 5, 5, 1, 0x23, 2, 0x34]
+                );
+                Ok(accepted)
+            });
+            if accepted == 12 {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+            }
+        }
+    }
 }

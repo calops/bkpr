@@ -21,7 +21,7 @@ use std::{
     },
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -108,6 +108,7 @@ struct Lease {
     authority: Option<ClientAuthority>,
     session_id: Option<String>,
     cancellation: tokio_util::sync::CancellationToken,
+    supports_wheel_notch: AtomicBool,
     state: Mutex<LeaseState>,
 }
 
@@ -236,6 +237,7 @@ impl Endpoint {
                 authority,
                 session_id,
                 cancellation: tokio_util::sync::CancellationToken::new(),
+                supports_wheel_notch: AtomicBool::new(false),
                 state: Mutex::new(LeaseState {
                     revoked: false,
                     session_ended: false,
@@ -1985,8 +1987,10 @@ mod tests {
             assert!(matches!(*request, Operation::Display {
                 request: DisplayRequest { target, action: DisplayAction::Open {} }
             } if target == expected));
-            let mut bytes =
-                payload_response(Payload::Display(DisplayResponse::Opened { geometry: None }));
+            let mut bytes = payload_response(Payload::Display(DisplayResponse::Opened {
+                geometry: None,
+                supports_wheel_notch: false,
+            }));
             bytes.extend_from_slice(b"RFB 003.008\n");
             viewer.write_all(&bytes).unwrap();
             assert_eq!(viewer.read(&mut [0]).unwrap(), 0);

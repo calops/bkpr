@@ -57,6 +57,7 @@ fn superseded_focus_does_not_dispatch_after_delayed_release_or_connect() {
         thread::scope(|scope| {
             scope.spawn(move || {
                 lane.run(
+                    || true,
                     |_, action, admit| {
                         if delay_release == matches!(action, DisplayAction::Release { .. }) {
                             started.send(()).unwrap();
@@ -120,6 +121,7 @@ fn failed_same_target_focus_releases_previous_receipt_and_drops_dependent_tails(
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     match action {
@@ -208,6 +210,7 @@ fn modified_first_key_and_subsequent_chord_keep_one_native_modifier_hold() {
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     let reply = if matches!(action, DisplayAction::ModifiedFocus { .. }) {
@@ -279,6 +282,7 @@ fn aggregate_only_pointer_modifier_is_balanced_without_a_physical_keyup() {
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     let reply = match action {
