@@ -333,15 +333,19 @@ impl PaneBrowser {
                 let endpoint = endpoint.clone();
                 move |result| {
                     if let Some(owner) = weak.upgrade() {
-                        let outcome =
-                            result.unwrap_or_else(|error| PostOutcome::Unknown(format!("{error:#}")));
+                        let outcome = result
+                            .unwrap_or_else(|error| PostOutcome::Unknown(format!("{error:#}")));
                         owner.complete_post(&host, &endpoint, outcome);
                     }
                 }
             },
         );
         if let Err(error) = started {
-            self.complete_post(&host, &endpoint, PostOutcome::Rejected(format!("{error:#}")));
+            self.complete_post(
+                &host,
+                &endpoint,
+                PostOutcome::Rejected(format!("{error:#}")),
+            );
         }
     }
 
@@ -414,7 +418,12 @@ impl PaneBrowser {
         };
         let mut selected = false;
         for (index, chat) in std::iter::once(&mut catalog.chat)
-            .chain(catalog.retained_chat.iter_mut().map(|retained| &mut retained.chat))
+            .chain(
+                catalog
+                    .retained_chat
+                    .iter_mut()
+                    .map(|retained| &mut retained.chat),
+            )
             .enumerate()
         {
             if chat.selected.as_mut().is_some_and(mark_read_only) && index == 0 {

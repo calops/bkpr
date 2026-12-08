@@ -960,19 +960,16 @@ mod tests {
     #[tokio::test]
     async fn cancelling_post_cleanup_keeps_the_verified_receipt() {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
-        let outcome = settle_post(
-            async { cancelled.await.unwrap() },
-            async |progress| {
-                *progress = PostProgress::Resolved(PostOutcome::Accepted(MessageEntry {
-                    author: "Author".into(),
-                    text: "exact text".into(),
-                    sequence: 4,
-                    attachments: Vec::new(),
-                }));
-                stop.send(()).unwrap();
-                std::future::pending().await
-            },
-        )
+        let outcome = settle_post(async { cancelled.await.unwrap() }, async |progress| {
+            *progress = PostProgress::Resolved(PostOutcome::Accepted(MessageEntry {
+                author: "Author".into(),
+                text: "exact text".into(),
+                sequence: 4,
+                attachments: Vec::new(),
+            }));
+            stop.send(()).unwrap();
+            std::future::pending().await
+        })
         .await;
         assert!(matches!(outcome, PostOutcome::Accepted(message) if message.sequence == 4));
     }
@@ -980,7 +977,8 @@ mod tests {
     #[test]
     fn plain_post_receipt_allows_only_the_exact_implicit_coordinator_mention() {
         let desk = ChannelId("desk".into());
-        let ChannelResponse::History { mut messages, .. } = history(desk.as_ref(), &[7], None, None)
+        let ChannelResponse::History { mut messages, .. } =
+            history(desk.as_ref(), &[7], None, None)
         else {
             unreachable!();
         };
@@ -1011,11 +1009,15 @@ mod tests {
         message.mentions.push(coordinator.id.clone());
         assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
         message.coordinator_addressee = Some(coordinator.clone());
-        assert!(matches!(outcome(message.clone()), PostOutcome::Accepted(post)
-            if post.text == "plain body" && post.sequence == 7));
+        assert!(
+            matches!(outcome(message.clone()), PostOutcome::Accepted(post)
+            if post.text == "plain body" && post.sequence == 7)
+        );
         message.mentions.clear();
         assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
-        message.mentions.push(ParticipantId("unrelated-agent".into()));
+        message
+            .mentions
+            .push(ParticipantId("unrelated-agent".into()));
         assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
         message.mentions.push(coordinator.id.clone());
         assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));

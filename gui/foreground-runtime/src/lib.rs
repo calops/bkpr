@@ -443,7 +443,10 @@ impl WriteWork {
             });
         }
         let work = slot.as_mut().expect("finite foreground write worker");
-        anyhow::ensure!(!work.running.get(), "previous write is still being resolved");
+        anyhow::ensure!(
+            !work.running.get(),
+            "previous write is still being resolved"
+        );
         let running = work.running.clone();
         work.task = Some(work.worker.finite(operation, move |result| {
             running.set(false);

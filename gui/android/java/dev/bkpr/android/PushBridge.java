@@ -4,9 +4,14 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteException;
+import android.database.sqlite.SQLiteOpenHelper;
 import android.net.Uri;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -19,7 +24,11 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -30,6 +39,10 @@ final class PushBridge {
     private static final String PROOF = "proof:";
     private static final String ALERT = "alert:";
     private static final String TAP = "tap";
+    private static final String LEGACY_STORE = "unifiedpush";
+    private static Store database;
+    private static final Set<String> invalidEndpoints = new HashSet<>();
+    private static boolean endpointStateUnavailable;
     private static final int MAX_REGISTRATIONS = 32;
     private static final int MAX_PROOFS = 4;
     private static final int MAX_ALERTS = 64;
@@ -103,26 +116,28 @@ final class PushBridge {
         if (distributor.equals(context.getPackageName()) || !UnifiedPush.getDistributors(context).contains(distributor)) {
             return "Selected UnifiedPush distributor is not available";
         }
-        SharedPreferences store = store(context);
+        Store store = store(context);
         int count = 0;
         String key = REGISTRATION + instance;
-        for (Map.Entry<String, ?> entry : store.getAll().entrySet()) {
-            if (!entry.getKey().startsWith(REGISTRATION) || entry.getKey().equals(key)) continue;
+        for (Map.Entry<String, JSONObject> entry : store.records(REGISTRATION).entrySet()) {
+            if (entry.getKey().equals(key)) continue;
             count++;
-            JSONObject row = object(entry.getValue());
-            if (row != null && !"removed".equals(row.optString("status"))
+            JSONObject row = entry.getValue();
+            if (!"removed".equals(row.optString("status"))
                     && !distributor.equals(row.optString("distributor"))) {
                 return "Unregister other remotes before switching the UnifiedPush distributor";
             }
         }
         if (count >= MAX_REGISTRATIONS) return "Android push registration limit reached";
+        JSONObject previous = store.get(key);
+        if (previous != null && previous.has("revoke")) return "View paired devices before registering again";
         String failure = unregister(context, instance);
         if (failure != null) return failure;
         // A fresh connector instance fences late callbacks and rotates its Web Push keys.
         String connector = UUID.randomUUID().toString();
         JSONObject row = object("instance", instance, "connector", connector, "distributor", distributor,
                 "status", "registering");
-        if (!store.edit().putString(key, row.toString()).commit()) return "Could not save push registration";
+        store.put(key, row);
         try {
             UnifiedPush.saveDistributor(context, distributor);
             UnifiedPush.register(context, connector, "Bkpr notifications", vapid);
@@ -135,85 +150,141 @@ final class PushBridge {
     }
 
     static synchronized String unregister(Context context, String instance) {
-        SharedPreferences store = store(context);
+        Store store = store(context);
         String key = REGISTRATION + instance;
-        JSONObject row = object(store.getString(key, null));
+        JSONObject row = store.get(key);
         if (row == null) return null;
         String connector = row.optString("connector");
-        SharedPreferences.Editor edit = store.edit().remove(key);
-        clearRecords(context, store, edit, connector);
-        if (!edit.commit()) return "Could not clear local push registration";
+        if (!"unregistering".equals(row.optString("status"))) {
+            Map<String, JSONObject> edit = new HashMap<>();
+            clearRecords(store, edit, connector);
+            row.remove("confirmed");
+            put(row, "status", "unregistering");
+            edit.put(key, row);
+            store.apply(edit);
+            cancelRemoved(context, edit);
+        }
         changed();
         try {
             UnifiedPush.unregister(context, connector);
         } catch (RuntimeException error) {
             return "Could not notify the distributor; local push is disabled";
         }
+        store.put(key, null);
+        invalidEndpoints.remove(connector);
+        return null;
+    }
+
+    static synchronized String pendingRevoke(Context context, String instance) {
+        JSONObject row = store(context).get(REGISTRATION + instance);
+        JSONObject pending = row == null ? null : row.optJSONObject("revoke");
+        return pending == null ? null : pending.toString();
+    }
+
+    static synchronized String prepareRevoke(Context context, String instance, String destination, long generation) {
+        Store store = store(context);
+        String key = REGISTRATION + instance;
+        JSONObject row = store.get(key);
+        if (row == null) return null;
+        if (row.has("revoke") || "unregistering".equals(row.optString("status"))) {
+            return "View paired devices before revoking again";
+        }
+        // The journal belongs to this connector UUID, not just to this saved profile slot.
+        put(row, "revoke", object("destination_id", destination, "generation", generation));
+        store.put(key, row);
+        return null;
+    }
+
+    static synchronized String finishRevoke(Context context, String instance, String destination, long generation) {
+        JSONObject row = store(context).get(REGISTRATION + instance);
+        if (!hasRevision(row, "revoke", destination, generation)) return "Local revoke intent changed";
+        return unregister(context, instance);
+    }
+
+    static synchronized String cancelRevoke(Context context, String instance, String destination, long generation) {
+        Store store = store(context);
+        String key = REGISTRATION + instance;
+        JSONObject row = store.get(key);
+        if (!hasRevision(row, "revoke", destination, generation)
+                || "unregistering".equals(row.optString("status"))) return "Local revoke intent changed";
+        row.remove("revoke");
+        store.put(key, row);
         return null;
     }
 
     static synchronized String registrationStatus(Context context, String instance) {
-        JSONObject row = object(store(context).getString(REGISTRATION + instance, null));
+        JSONObject row = store(context).get(REGISTRATION + instance);
         return row == null ? null : availableStatus(context, row);
     }
 
     static synchronized String endpoint(Context context, String instance) {
-        JSONObject row = object(store(context).getString(REGISTRATION + instance, null));
+        JSONObject row = store(context).get(REGISTRATION + instance);
         JSONObject endpoint = row != null && "ready".equals(availableStatus(context, row))
                 ? row.optJSONObject("endpoint") : null;
         return endpoint == null ? null : endpoint.toString();
     }
 
     static synchronized String challenge(Context context, String instance, String destination, long generation) {
-        SharedPreferences store = store(context);
-        JSONObject row = object(store.getString(REGISTRATION + instance, null));
+        Store store = store(context);
+        JSONObject row = store.get(REGISTRATION + instance);
         if (row == null || !"ready".equals(availableStatus(context, row))) return null;
         String key = proofPrefix(row.optString("connector")) + destination + ":" + generation;
-        JSONObject proof = object(store.getString(key, null));
+        JSONObject proof = store.get(key);
         if (proof == null) return null;
         if (proof.optLong("valid_until") <= System.currentTimeMillis()) {
-            store.edit().remove(key).commit();
+            store.put(key, null);
             return null;
         }
         return object("nonce", proof.optString("nonce"), "expires_at_ms", proof.optLong("expires_at_ms")).toString();
     }
 
     static synchronized String confirmedDestination(Context context, String instance) {
-        JSONObject row = object(store(context).getString(REGISTRATION + instance, null));
-        JSONObject revision = row == null ? null : row.optJSONObject("confirmed");
+        JSONObject row = store(context).get(REGISTRATION + instance);
+        JSONObject revision = row != null && "ready".equals(availableStatus(context, row))
+                ? row.optJSONObject("confirmed") : null;
         return revision == null ? null : revision.toString();
     }
 
-    static synchronized String markConfirmed(Context context, String instance, String destination, long generation) {
-        SharedPreferences store = store(context);
+    static synchronized String markConfirmed(Context context, String instance, String destination,
+            String nonce, long generation) {
+        Store store = store(context);
         String key = REGISTRATION + instance;
-        JSONObject row = object(store.getString(key, null));
-        if (row == null || !"ready".equals(availableStatus(context, row))) return "Push subscription changed";
-        JSONObject revision = row.optJSONObject("confirmed");
-        if (revision != null && destination.equals(revision.optString("destination_id"))
-                && generation == revision.optLong("generation")) return null;
+        JSONObject row = store.get(key);
+        if (row == null || row.has("revoke") || !"ready".equals(availableStatus(context, row))) {
+            return "Push subscription changed";
+        }
+        if (hasRevision(row, "confirmed", destination, generation)) return null;
         String proofKey = proofPrefix(row.optString("connector")) + destination + ":" + generation;
-        JSONObject proof = object(store.getString(proofKey, null));
-        if (proof == null || proof.optLong("valid_until") <= System.currentTimeMillis()) {
+        JSONObject proof = store.get(proofKey);
+        if (proof == null || !nonce.equals(proof.optString("nonce"))
+                || proof.optLong("valid_until") <= System.currentTimeMillis()) {
             return "Push challenge no longer available for this subscription";
         }
+        put(row, "confirmed", object("destination_id", destination, "generation", generation));
+        Map<String, JSONObject> edit = new HashMap<>();
+        edit.put(key, row);
+        edit.put(proofKey, null);
+        // The marker and challenge consumption become visible only at the durable SQLite commit.
         try {
-            row.put("confirmed", object("destination_id", destination, "generation", generation));
-        } catch (JSONException impossible) {
-            throw new IllegalStateException("Invalid confirmed push revision");
-        }
-        if (!store.edit().putString(key, row.toString()).remove(proofKey).commit()) {
+            store.apply(edit);
+        } catch (SQLiteException failure) {
             return "Could not save confirmed push subscription";
         }
         changed();
         return null;
     }
 
+    private static boolean hasRevision(JSONObject row, String field, String destination, long generation) {
+        JSONObject revision = row == null ? null : row.optJSONObject(field);
+        return revision != null && destination.equals(revision.optString("destination_id"))
+                && generation == revision.optLong("generation");
+    }
+
     static synchronized String takeTap(Context context) {
-        SharedPreferences store = store(context);
-        JSONObject tap = object(store.getString(TAP, null));
+        Store store = store(context);
+        JSONObject tap = store.get(TAP);
         if (tap == null) return null;
-        if (!store.edit().remove(TAP).commit()) throw new IllegalStateException("Could not consume push tap");
+        store.put(TAP, null);
         if (tap.optLong("valid_until") <= System.currentTimeMillis()) return null;
         return object("instance", tap.optString("instance"), "store_id", tap.optString("store_id"),
                 "session_id", tap.optString("session_id"),
@@ -221,53 +292,89 @@ final class PushBridge {
     }
 
     static synchronized void newEndpoint(Context context, String connector, PushEndpoint endpoint) {
+        try {
+            verifyEndpoint(context, connector, endpoint);
+        } catch (SQLiteException failure) {
+            rejectEndpointAfterStorageFailure(connector);
+        }
+    }
+
+    private static void verifyEndpoint(Context context, String connector, PushEndpoint endpoint) {
         // The connector supports automatic fallback. Only the distributor the user
         // selected may replace our enrollment capability.
         JSONObject row = registration(store(context), connector);
         if (row == null) return;
         if (endpoint.getTemporary() || !row.optString("distributor").equals(UnifiedPush.getAckDistributor(context))) {
-            updateState(context, connector, "unavailable", null);
+            writeEndpoint(context, connector, "unavailable", null);
             return;
         }
         PublicKeySet keys = endpoint.getPubKeySet();
         if (keys == null || !validEndpoint(endpoint.getUrl()) || !PUBLIC_KEY.matcher(keys.getPubKey()).matches()
                 || !AUTH.matcher(keys.getAuth()).matches()) {
-            updateState(context, connector, "failed", null);
+            writeEndpoint(context, connector, "failed", null);
             return;
         }
-        updateState(context, connector, "ready", object("endpoint", endpoint.getUrl(),
+        writeEndpoint(context, connector, "ready", object("endpoint", endpoint.getUrl(),
                 "p256dh", keys.getPubKey(), "auth", keys.getAuth()));
     }
 
     static synchronized void updateState(Context context, String connector, String status, JSONObject endpoint) {
-        SharedPreferences store = store(context);
+        try {
+            writeEndpoint(context, connector, status, endpoint);
+        } catch (SQLiteException failure) {
+            rejectEndpointAfterStorageFailure(connector);
+        }
+    }
+
+    private static void writeEndpoint(Context context, String connector, String status, JSONObject endpoint) {
+        Store store = store(context);
         JSONObject row = registration(store, connector);
-        if (row == null || "removed".equals(row.optString("status"))) return;
+        if (row == null || row.optBoolean("re_pair") || "unregistering".equals(row.optString("status"))) return;
         String key = REGISTRATION + row.optString("instance");
         JSONObject previous = row.optJSONObject("endpoint");
-        SharedPreferences.Editor edit = store.edit();
+        Map<String, JSONObject> edit = new HashMap<>();
         if ("unavailable".equals(status)) endpoint = previous;
-        boolean rotated = previous != null && !previous.toString().equals(String.valueOf(endpoint));
-        if (rotated) clearRecords(context, store, edit, connector);
+        boolean rotated = invalidEndpoints.contains(connector)
+                || previous != null && !previous.toString().equals(String.valueOf(endpoint));
+        if (rotated) {
+            clearRecords(store, edit, connector);
+            // A distributor can reuse Web Push keys across URLs. Only a fresh connector
+            // can distinguish its challenge from delayed messages for the old subscription.
+            if ("ready".equals(status)) status = "unavailable";
+            endpoint = null;
+        }
         JSONObject replacement = object("instance", row.optString("instance"), "connector", connector,
                 "distributor", row.optString("distributor"), "status", status, "endpoint", endpoint,
-                "confirmed", rotated ? null : row.optJSONObject("confirmed"));
-        if (!row.toString().equals(replacement.toString())
-                && edit.putString(key, replacement.toString()).commit()) changed();
+                "confirmed", rotated ? null : row.optJSONObject("confirmed"), "revoke", row.optJSONObject("revoke"),
+                "re_pair", rotated ? Boolean.TRUE : null);
+        if (rotated || !row.toString().equals(replacement.toString())) {
+            edit.put(key, replacement);
+            store.apply(edit);
+            invalidEndpoints.remove(connector);
+            cancelRemoved(context, edit);
+            changed();
+        }
+    }
+
+    private static void rejectEndpointAfterStorageFailure(String connector) {
+        // A failed endpoint change must not leave the previous durable proof usable in this process.
+        if (invalidEndpoints.size() < MAX_REGISTRATIONS) invalidEndpoints.add(connector);
+        else if (!invalidEndpoints.contains(connector)) endpointStateUnavailable = true;
+        changed();
     }
 
     static synchronized void receive(Context context, String connector, PushMessage message) {
         // The official library intentionally falls back to plaintext on decrypt failure. Bkpr never does.
         if (!message.getDecrypted()) return;
-        SharedPreferences store = store(context);
-        JSONObject row = registration(store, connector);
-        if (row == null || !"ready".equals(availableStatus(context, row))) return;
-        long now = System.currentTimeMillis();
         try {
+            Store store = store(context);
+            JSONObject row = registration(store, connector);
+            if (row == null || !"ready".equals(availableStatus(context, row))) return;
+            long now = System.currentTimeMillis();
             JSONObject payload = PushPayload.decode(message.getContent());
             switch (PushPayload.text(payload, "type")) {
                 case "enrollment_challenge":
-                    if (payload.length() == 5) saveChallenge(store, connector, payload, now);
+                    if (payload.length() == 5) saveChallenge(store, row, payload, now);
                     break;
                 case "notification":
                     if (payload.length() == 7 && row.has("confirmed")) {
@@ -279,28 +386,32 @@ final class PushBridge {
                     break;
                 default: break;
             }
-        } catch (JSONException | CharacterCodingException ignored) {
+        } catch (JSONException | CharacterCodingException | SQLiteException ignored) {
             // No payload, nonce, subscription or provider exception enters logs or UI.
         }
     }
 
-    private static void saveChallenge(SharedPreferences store, String connector, JSONObject payload, long now)
+    private static void saveChallenge(Store store, JSONObject row, JSONObject payload, long now)
             throws JSONException {
-        String prefix = proofPrefix(connector);
-        String key = prefix + PushPayload.identity(payload, "destination_id") + ":"
-                + PushPayload.positiveInteger(payload, "generation");
+        String prefix = proofPrefix(row.optString("connector"));
+        String destination = PushPayload.identity(payload, "destination_id");
+        long generation = PushPayload.positiveInteger(payload, "generation");
+        if (hasRevision(row, "confirmed", destination, generation)) return;
+        String key = prefix + destination + ":" + generation;
         long expires = PushPayload.positiveInteger(payload, "expires_at_ms");
         if (expires <= now) return;
         JSONObject proof = object("nonce", PushPayload.nonce(payload), "expires_at_ms", expires,
                 "valid_until", Math.min(expires, now + PROOF_LIFETIME));
-        if (store.contains(key)) return;
-        SharedPreferences.Editor edit = store.edit();
-        String evicted = trim(store, edit, prefix, now, MAX_PROOFS);
-        if (evicted != null) edit.remove(evicted);
-        if (edit.putString(key, proof.toString()).commit()) changed();
+        if (store.get(key) != null) return;
+        Map<String, JSONObject> edit = new HashMap<>();
+        String evicted = trim(store.records(prefix), edit, now, MAX_PROOFS);
+        if (evicted != null) edit.put(evicted, null);
+        edit.put(key, proof);
+        store.apply(edit);
+        changed();
     }
 
-    private static void showNotification(Context context, SharedPreferences store, JSONObject row,
+    private static void showNotification(Context context, Store store, JSONObject row,
             JSONObject payload, long now) throws JSONException {
         JSONObject alert = object("connector", row.optString("connector"), "instance", row.optString("instance"),
                 "store_id", PushPayload.identity(payload, "store_id"),
@@ -309,20 +420,19 @@ final class PushBridge {
         show(context, store, alert, PushPayload.sessionTitle(payload), PushPayload.status(payload), now);
     }
 
-    private static void showTest(Context context, SharedPreferences store, JSONObject row, JSONObject payload,
+    private static void showTest(Context context, Store store, JSONObject row, JSONObject payload,
             long now) throws JSONException {
         JSONObject alert = object("connector", row.optString("connector"), "request_id",
                 PushPayload.identity(payload, "request_id"), "valid_until", now + ALERT_LIFETIME);
         show(context, store, alert, "Bkpr notifications", "Test notification", now);
     }
 
-    private static void show(Context context, SharedPreferences store, JSONObject alert, String title,
+    private static void show(Context context, Store store, JSONObject alert, String title,
             String status, long now) {
         if (!notificationsAllowed(context)) return;
-        for (Map.Entry<String, ?> entry : store.getAll().entrySet()) {
-            if (!entry.getKey().startsWith(ALERT)) continue;
-            JSONObject old = object(entry.getValue());
-            if (old != null && old.optLong("valid_until") > now
+        Map<String, JSONObject> alerts = store.records(ALERT);
+        for (JSONObject old : alerts.values()) {
+            if (old.optLong("valid_until") > now
                     && old.optString("connector").equals(alert.optString("connector"))
                     && old.optString("store_id").equals(alert.optString("store_id"))
                     && old.optString("notification_id").equals(alert.optString("notification_id"))
@@ -330,11 +440,12 @@ final class PushBridge {
         }
         String token = UUID.randomUUID().toString();
         String key = ALERT + token;
-        SharedPreferences.Editor edit = store.edit();
-        String evicted = trim(store, edit, ALERT, now, MAX_ALERTS);
-        if (evicted != null) edit.remove(evicted);
-        if (!edit.putString(key, alert.toString()).commit()) return;
-        if (evicted != null) cancel(context, evicted);
+        Map<String, JSONObject> edit = new HashMap<>();
+        String evicted = trim(alerts, edit, now, MAX_ALERTS);
+        if (evicted != null) edit.put(evicted, null);
+        edit.put(key, alert);
+        store.apply(edit);
+        cancelRemoved(context, edit);
 
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Bkpr notifications",
@@ -360,70 +471,74 @@ final class PushBridge {
         if (data == null || !"bkpr-notification".equals(data.getScheme())) return false;
         String token = data.getSchemeSpecificPart();
         if (token == null || token.length() != 36) return false;
-        SharedPreferences store = store(context);
-        JSONObject alert = object(store.getString(ALERT + token, null));
+        Store store = store(context);
+        JSONObject alert = store.get(ALERT + token);
         if (alert == null || alert.optLong("valid_until") <= System.currentTimeMillis()) return false;
         JSONObject row = registration(store, alert.optString("connector"));
-        if (row == null || !row.has("confirmed")) return false;
-        if (!store.edit().putString(TAP, alert.toString()).commit()) return false;
+        if (row == null || !row.has("confirmed") || !"ready".equals(availableStatus(context, row))) return false;
+        store.put(TAP, alert);
         changed();
         return true;
     }
 
-    private static void clearRecords(Context context, SharedPreferences store, SharedPreferences.Editor edit,
-            String connector) {
-        String proofs = proofPrefix(connector);
-        for (Map.Entry<String, ?> entry : store.getAll().entrySet()) {
-            String name = entry.getKey();
-            if (name.startsWith(proofs)) {
-                edit.remove(name);
-            } else if (name.equals(TAP) || name.startsWith(ALERT)) {
-                JSONObject record = object(entry.getValue());
-                if (record != null && connector.equals(record.optString("connector"))) {
-                    edit.remove(name);
-                    if (name.startsWith(ALERT)) cancel(context, name);
-                }
-            }
+    private static void clearRecords(Store store, Map<String, JSONObject> edit, String connector) {
+        for (String name : store.records(proofPrefix(connector)).keySet()) edit.put(name, null);
+        for (Map.Entry<String, JSONObject> entry : store.records(ALERT).entrySet()) {
+            if (connector.equals(entry.getValue().optString("connector"))) edit.put(entry.getKey(), null);
         }
+        JSONObject tap = store.get(TAP);
+        if (tap != null && connector.equals(tap.optString("connector"))) edit.put(TAP, null);
     }
 
-    private static SharedPreferences store(Context context) {
-        return context.getSharedPreferences("unifiedpush", Context.MODE_PRIVATE);
+    private static Store store(Context context) {
+        if (database == null) {
+            Context app = context.getApplicationContext();
+            Store opened = new Store(app);
+            opened.getWritableDatabase();
+            // Only retire the legacy file and alerts after the migration transaction committed.
+            SharedPreferences legacy = app.getSharedPreferences(LEGACY_STORE, Context.MODE_PRIVATE);
+            NotificationManager manager = app.getSystemService(NotificationManager.class);
+            for (String name : legacy.getAll().keySet()) {
+                if (name.startsWith(ALERT)) manager.cancel(name, 0);
+            }
+            app.deleteSharedPreferences(LEGACY_STORE);
+            database = opened;
+        }
+        return database;
     }
 
-    private static JSONObject registration(SharedPreferences store, String connector) {
-        for (Map.Entry<String, ?> entry : store.getAll().entrySet()) {
-            if (!entry.getKey().startsWith(REGISTRATION)) continue;
-            JSONObject row = object(entry.getValue());
-            if (row != null && connector.equals(row.optString("connector"))) return row;
+    private static JSONObject registration(Store store, String connector) {
+        for (JSONObject row : store.records(REGISTRATION).values()) {
+            if (connector.equals(row.optString("connector"))) return row;
         }
         return null;
     }
 
     private static String availableStatus(Context context, JSONObject row) {
+        if (endpointStateUnavailable || invalidEndpoints.contains(row.optString("connector"))) return "unavailable";
         return UnifiedPush.getDistributors(context).contains(row.optString("distributor"))
                 ? row.optString("status") : "removed";
     }
 
     private static String proofPrefix(String connector) { return PROOF + connector + ":"; }
 
-    private static void cancel(Context context, String key) {
-        context.getSystemService(NotificationManager.class).cancel(key, 0);
+    private static void cancelRemoved(Context context, Map<String, JSONObject> edit) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        for (Map.Entry<String, JSONObject> entry : edit.entrySet()) {
+            if (entry.getValue() == null && entry.getKey().startsWith(ALERT)) manager.cancel(entry.getKey(), 0);
+        }
     }
 
     /** Prune expired records and find one live record to evict for a new admission. */
-    private static String trim(SharedPreferences store, SharedPreferences.Editor edit, String prefix,
-            long now, int limit) {
+    private static String trim(Map<String, JSONObject> records, Map<String, JSONObject> edit, long now, int limit) {
         int live = 0;
         String oldest = null;
         long deadline = Long.MAX_VALUE;
-        for (Map.Entry<String, ?> entry : store.getAll().entrySet()) {
+        for (Map.Entry<String, JSONObject> entry : records.entrySet()) {
             String key = entry.getKey();
-            if (!key.startsWith(prefix)) continue;
-            JSONObject row = object(entry.getValue());
-            long expires = row == null ? 0 : row.optLong("valid_until");
+            long expires = entry.getValue().optLong("valid_until");
             if (expires <= now) {
-                edit.remove(key);
+                edit.put(key, null);
             } else {
                 live++;
                 if (expires < deadline) {
@@ -459,6 +574,101 @@ final class PushBridge {
             return result;
         } catch (JSONException impossible) {
             throw new IllegalStateException("Invalid internal push record");
+        }
+    }
+
+    private static void put(JSONObject record, String field, Object value) {
+        try {
+            record.put(field, value);
+        } catch (JSONException impossible) {
+            throw new IllegalStateException("Invalid internal push record");
+        }
+    }
+
+    private static final class Store extends SQLiteOpenHelper {
+        Store(Context context) {
+            // Corruption must fail closed instead of rebuilding from obsolete legacy state.
+            super(context, "push-state.db", null, 1, db -> {});
+            this.context = context;
+        }
+
+        private final Context context;
+
+        @Override public void onConfigure(SQLiteDatabase db) {
+            db.execSQL("PRAGMA synchronous=EXTRA");
+        }
+
+        @Override public void onCreate(SQLiteDatabase db) {
+            db.execSQL("CREATE TABLE records (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)");
+            // Keep the distributor UUIDs so old registrations can be unregistered or re-paired.
+            // Never promote a SharedPreferences confirmation (or challenge, alert or tap) to proof.
+            SharedPreferences legacy = context.getSharedPreferences(LEGACY_STORE, Context.MODE_PRIVATE);
+            int migrated = 0;
+            for (Map.Entry<String, ?> entry : legacy.getAll().entrySet()) {
+                String name = entry.getKey();
+                if (!name.startsWith(REGISTRATION) || migrated == MAX_REGISTRATIONS) continue;
+                JSONObject row = object(entry.getValue());
+                if (row == null || !(REGISTRATION + row.optString("instance")).equals(name)) continue;
+                row.remove("confirmed");
+                write(db, name, row);
+                migrated++;
+            }
+        }
+
+        @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            throw new SQLiteException("Unsupported push state version");
+        }
+
+        JSONObject get(String name) {
+            try (Cursor cursor = getReadableDatabase().rawQuery(
+                    "SELECT value FROM records WHERE name = ?", new String[] { name })) {
+                return cursor.moveToFirst() ? decodeRecord(cursor.getString(0)) : null;
+            }
+        }
+
+        Map<String, JSONObject> records(String prefix) {
+            Map<String, JSONObject> result = new HashMap<>();
+            try (Cursor cursor = getReadableDatabase().rawQuery(
+                    "SELECT name, value FROM records WHERE name GLOB ?", new String[] { prefix + "*" })) {
+                while (cursor.moveToNext()) {
+                    result.put(cursor.getString(0), decodeRecord(cursor.getString(1)));
+                }
+            }
+            return result;
+        }
+
+        private static JSONObject decodeRecord(String value) {
+            JSONObject row = object(value);
+            if (row == null) throw new SQLiteException("Invalid push state record");
+            return row;
+        }
+
+        void put(String name, JSONObject row) {
+            apply(Collections.singletonMap(name, row));
+        }
+
+        void apply(Map<String, JSONObject> edit) {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (Map.Entry<String, JSONObject> entry : edit.entrySet()) write(db, entry.getKey(), entry.getValue());
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
+
+        private static void write(SQLiteDatabase db, String name, JSONObject row) {
+            if (row == null) {
+                db.delete("records", "name = ?", new String[] { name });
+            } else {
+                ContentValues values = new ContentValues(2);
+                values.put("name", name);
+                values.put("value", row.toString());
+                if (db.insertWithOnConflict("records", null, values, SQLiteDatabase.CONFLICT_REPLACE) == -1) {
+                    throw new SQLiteException("Could not save push state");
+                }
+            }
         }
     }
 

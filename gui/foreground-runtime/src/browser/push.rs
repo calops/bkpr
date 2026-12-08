@@ -18,6 +18,7 @@ use std::{
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
 const PAIR_WAITING: &str = "Waiting for encrypted confirmation…";
 const CHANGE_UNKNOWN: &str = "Host change unconfirmed. View paired devices before trying again.";
+const REVOKED: &str = "Destination revoked. Already dispatched notifications cannot be recalled.";
 
 /// One installed UnifiedPush distributor offered in the device's settings.
 pub struct PushDistributor {
@@ -61,6 +62,17 @@ pub trait PushPlatform: Send + Sync {
     fn register(&self, instance: &str, distributor: &str, vapid: &str) -> Result<()>;
     /// Stop local presentation and unregister this exact instance.
     fn unregister(&self, instance: &str) -> Result<()>;
+    /// Return the exact host revision awaiting explicit verification before local cleanup.
+    fn pending_revoke(&self, instance: &str) -> Result<Option<PushRevision>>;
+    /// Journal the requested revision against the current connector before attempting host revoke.
+    fn prepare_revoke(&self, instance: &str, revision: &PushRevision) -> Result<()>;
+    /// Resolve only a matching journal entry after a fresh host list; optionally unregister its connector.
+    fn resolve_revoke(
+        &self,
+        instance: &str,
+        revision: &PushRevision,
+        unregister: bool,
+    ) -> Result<()>;
     /// Return the current app-local registration status, independent of host proof.
     fn registration_status(&self, instance: &str) -> Result<Option<String>>;
     /// Read the private subscription after the distributor reports it ready.
@@ -74,8 +86,8 @@ pub trait PushPlatform: Send + Sync {
     ) -> Result<Option<PushChallenge>>;
     /// Return proof committed for the exact current connector subscription.
     fn confirmed_destination(&self, instance: &str) -> Result<Option<PushRevision>>;
-    /// Persist the exact proof after a verified receipt and remove its challenge material.
-    fn mark_confirmed(&self, instance: &str, destination: &str, generation: u64) -> Result<()>;
+    /// Persist the exact proof after host verification; nonce must still match this connector's challenge.
+    fn mark_confirmed(&self, instance: &str, proof: &PushRevision, nonce: &str) -> Result<()>;
     /// Take one pending explicit tap, not a notification arrival.
     fn take_tap(&self) -> Result<Option<PushTap>>;
 }
@@ -139,7 +151,7 @@ struct HostState {
     intent: Option<Intent>,
     note: &'static str,
     needs_refresh: bool,
-    reconcile_proof: bool,
+    revoke_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -195,6 +207,7 @@ struct LocalRegistration {
     host: String,
     status: Option<String>,
     confirmed: Option<PushRevision>,
+    revoke_pending: bool,
 }
 
 enum LocalAction {
@@ -211,6 +224,18 @@ fn revision(row: &PushDestinationInfo) -> PushRevision {
         destination_id: row.destination_id.clone(),
         generation: row.generation,
     }
+}
+
+fn subscription_revision(row: &PushDestinationInfo) -> PushRevision {
+    PushRevision {
+        destination_id: row.destination_id.clone(),
+        generation: row.subscription_generation.unwrap_or(row.generation),
+    }
+}
+
+fn same_subscription(row: &PushDestinationInfo, proof: &PushRevision) -> bool {
+    row.destination_id == proof.destination_id
+        && row.subscription_generation.unwrap_or(row.generation) == proof.generation
 }
 
 fn own_rows<'a>(
@@ -248,6 +273,124 @@ fn pending(rows: &[PushDestinationInfo], label: &str) -> Option<PushDestinationI
     let row = pending.next()?;
     pending.next().is_none().then(|| row.clone())
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevokeProof {
+    Unconfirmed,
+    StillRevocable,
+    RevokedShared,
+    RevokedExclusive,
+}
+
+fn revoke_proof(rows: &[PushDestinationInfo], label: &str, selected: &PushRevision) -> RevokeProof {
+    let Some(row) = own_rows(rows, label).find(|row| same_revision(row, selected)) else {
+        // The list retains only a bounded set of retired rows. Omission is not proof.
+        return RevokeProof::Unconfirmed;
+    };
+    if row.state != "revoked" {
+        return RevokeProof::StillRevocable;
+    }
+    if own_rows(rows, label).any(revocable) {
+        return RevokeProof::RevokedShared;
+    }
+    RevokeProof::RevokedExclusive
+}
+
+#[derive(Default)]
+struct RevokeCleanup {
+    pending: bool,
+    note: &'static str,
+}
+
+fn reconcile_revoke(
+    platform: &dyn PushPlatform,
+    target: &Target,
+    rows: &[PushDestinationInfo],
+) -> RevokeCleanup {
+    const FAILED: RevokeCleanup = RevokeCleanup {
+        pending: true,
+        note: "Local distributor cleanup was not confirmed. View paired devices again.",
+    };
+    let revision = match platform.pending_revoke(&target.instance) {
+        Ok(Some(revision)) => revision,
+        Ok(None) => return RevokeCleanup::default(),
+        Err(_) => return FAILED,
+    };
+    let (unregister, note) = match revoke_proof(rows, &target.device_label(), &revision) {
+        RevokeProof::Unconfirmed => {
+            return RevokeCleanup {
+                pending: true,
+                note: "The host list did not verify this revocation. Local registration was kept.",
+            };
+        }
+        RevokeProof::StillRevocable => (
+            false,
+            "Destination is not revoked. Local registration was kept.",
+        ),
+        RevokeProof::RevokedShared => (
+            false,
+            "Destination revoked. Another destination for this device remains.",
+        ),
+        RevokeProof::RevokedExclusive => (true, REVOKED),
+    };
+    if platform
+        .resolve_revoke(&target.instance, &revision, unregister)
+        .is_err()
+    {
+        return FAILED;
+    }
+    RevokeCleanup {
+        pending: false,
+        note,
+    }
+}
+
+fn matching_challenge(
+    platform: &dyn PushPlatform,
+    instance: &str,
+    proof: &PushRevision,
+    expires_at_ms: u64,
+) -> Result<Option<PushChallenge>> {
+    if expires_at_ms <= now_ms() {
+        return Ok(None);
+    }
+    Ok(platform
+        .challenge(instance, &proof.destination_id, proof.generation)?
+        .filter(|challenge| challenge.expires_at_ms == expires_at_ms))
+}
+
+fn recover_confirmed(
+    platform: &dyn PushPlatform,
+    target: &Target,
+    rows: &[PushDestinationInfo],
+    expected_subscription: Option<&PushSubscription>,
+) -> Result<()> {
+    let label = target.device_label();
+    let mut own =
+        own_rows(rows, &label).filter(|row| matches!(row.state.as_str(), "active" | "pending"));
+    let Some(row) = own
+        .next()
+        .filter(|row| row.state == "active" && own.next().is_none())
+    else {
+        return Ok(());
+    };
+    let proof = subscription_revision(row);
+    if platform.confirmed_destination(&target.instance)?.as_ref() != Some(&proof)
+        && let Some(challenge) = matching_challenge(
+            platform,
+            &target.instance,
+            &proof,
+            row.challenge_expires_at_ms,
+        )?
+        && (expected_subscription.is_none()
+            || platform.endpoint(&target.instance)?.as_ref() == expected_subscription)
+    {
+        // This read already proved host activation; there is no host mutation to replay.
+        platform.mark_confirmed(&target.instance, &proof, &challenge.nonce)?;
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -273,23 +416,26 @@ fn local_snapshot(
     for host in hosts {
         let status = platform.registration_status(&host.instance)?;
         let confirmed = platform.confirmed_destination(&host.instance)?;
-        if action.is_none() && status.as_deref() == Some("ready") {
+        let revoke_pending = platform.pending_revoke(&host.instance)?.is_some();
+        if action.is_none() && !revoke_pending && status.as_deref() == Some("ready") {
             if let Some(row) = host.pending.filter(|row| {
                 confirmed
                     .as_ref()
                     .is_none_or(|confirmed| !same_revision(row, confirmed))
             }) {
-                if let Some(challenge) =
-                    platform.challenge(&host.instance, &row.destination_id, row.generation)?
-                    && challenge.expires_at_ms == row.challenge_expires_at_ms
-                    && challenge.expires_at_ms > now_ms()
-                    && (host.expected_subscription.is_none()
-                        || platform.endpoint(&host.instance)?.as_ref()
-                            == host.expected_subscription.as_deref())
+                let revision = revision(&row);
+                if let Some(challenge) = matching_challenge(
+                    platform,
+                    &host.instance,
+                    &revision,
+                    row.challenge_expires_at_ms,
+                )? && (host.expected_subscription.is_none()
+                    || platform.endpoint(&host.instance)?.as_ref()
+                        == host.expected_subscription.as_deref())
                 {
                     action = Some(LocalAction::Confirm(
                         host.id.clone(),
-                        revision(&row),
+                        revision,
                         challenge.nonce,
                     ));
                 }
@@ -303,6 +449,7 @@ fn local_snapshot(
             host: host.id,
             status,
             confirmed,
+            revoke_pending,
         });
     }
     // Do not dequeue an activation while an enrollment continuation owns the worker.
@@ -453,19 +600,10 @@ impl PaneBrowser {
                 local.push(LocalHost {
                     id: target.id().into(),
                     instance: target.instance.clone(),
-                    endpoint: state.is_some_and(|s| s.intent.is_some()),
-                    pending: state.filter(|s| !s.needs_refresh).and_then(|s| {
-                        let label = target.device_label();
-                        pending(&s.destinations, &label).or_else(|| {
-                            if !s.reconcile_proof {
-                                return None;
-                            }
-                            let mut active = own_rows(&s.destinations, &label)
-                                .filter(|row| row.state == "active");
-                            let row = active.next()?;
-                            active.next().is_none().then(|| row.clone())
-                        })
-                    }),
+                    endpoint: state.is_some_and(|s| !s.needs_refresh && s.intent.is_some()),
+                    pending: state
+                        .filter(|s| !s.needs_refresh)
+                        .and_then(|s| pending(&s.destinations, &target.device_label())),
                     expected_subscription: state.and_then(|s| s.expected_subscription.clone()),
                 });
             }
@@ -492,6 +630,7 @@ impl PaneBrowser {
                 let state = push.hosts.entry(entry.host).or_default();
                 let status = entry.status;
                 state.confirmed = entry.confirmed;
+                state.revoke_pending = entry.revoke_pending;
                 if state.intent.is_some()
                     && matches!(
                         status.as_deref(),
@@ -543,21 +682,47 @@ impl PaneBrowser {
         let Some(target) = self.push_target(id) else {
             return;
         };
+        let (platform, expected_subscription) = {
+            let push = self.push.borrow();
+            let Some(platform) = push.platform.clone() else {
+                return;
+            };
+            let expected_subscription = push
+                .hosts
+                .get(id)
+                .and_then(|state| state.expected_subscription.clone());
+            (platform, expected_subscription)
+        };
         let host = id.to_owned();
         self.start_push(
             Activity::Read,
             Some(host.clone()),
-            move || async move { host_push(target.endpoint().await?.as_ref()).list().await },
+            move || async move {
+                let destinations = host_push(target.endpoint().await?.as_ref()).list().await?;
+                let mut cleanup = reconcile_revoke(platform.as_ref(), &target, &destinations);
+                if cleanup.note.is_empty()
+                    && recover_confirmed(
+                        platform.as_ref(),
+                        &target,
+                        &destinations,
+                        expected_subscription.as_deref(),
+                    )
+                    .is_err()
+                {
+                    cleanup.note = "Host proof accepted; device confirmation was not saved. View paired devices.";
+                }
+                Ok((destinations, cleanup))
+            },
             move |owner, result| {
                 let mut push = owner.push.borrow_mut();
                 let state = push.hosts.entry(host).or_default();
                 match result {
-                    Ok(destinations) => {
+                    Ok((destinations, cleanup)) => {
                         state.destinations = destinations;
                         state.listed = true;
                         state.needs_refresh = false;
-                        state.reconcile_proof = true;
-                        state.note = "";
+                        state.revoke_pending = cleanup.pending;
+                        state.note = cleanup.note;
                         push.dirty = true;
                     }
                     Err(error) => state.note = error_note(&error),
@@ -577,7 +742,10 @@ impl PaneBrowser {
             let push = self.push.borrow();
             if !push.allowed
                 || !push.distributors.iter().any(|d| d.id == distributor)
-                || push.hosts.get(id).is_some_and(|state| state.needs_refresh)
+                || push
+                    .hosts
+                    .get(id)
+                    .is_some_and(|state| state.needs_refresh || state.revoke_pending)
             {
                 return;
             }
@@ -598,6 +766,7 @@ impl PaneBrowser {
         };
         let host = id.to_owned();
         self.start_push(Activity::Register, Some(host.clone()), move || async move {
+            ensure!(platform.pending_revoke(&target.instance)?.is_none(), "local revoke awaits a fresh list");
             let endpoint = target.endpoint().await?;
             let connection = host_push(&endpoint);
             let destinations = connection.list().await?;
@@ -672,6 +841,7 @@ impl PaneBrowser {
                             PushDestinationInfo {
                                 destination_id: receipt.destination_id,
                                 generation: receipt.generation,
+                                subscription_generation: None,
                                 state: receipt.state,
                                 challenge_expires_at_ms: receipt.challenge_expires_at_ms,
                                 dropped_jobs: 0,
@@ -698,16 +868,19 @@ impl PaneBrowser {
             return;
         };
         let host = id.to_owned();
-        self.push
-            .borrow_mut()
+        if self
+            .push
+            .borrow()
             .hosts
-            .entry(host.clone())
-            .or_default()
-            .reconcile_proof = false;
+            .get(id)
+            .is_some_and(|state| state.revoke_pending)
+        {
+            return;
+        }
         let receipt_revision = target_revision.clone();
         self.start_push(Activity::Confirm, Some(host.clone()), move || async move {
-            host_push(target.endpoint().await?.as_ref()).confirm(target_revision.clone(), nonce).await?;
-            Ok(platform.mark_confirmed(&target.instance, &target_revision.destination_id, target_revision.generation).is_ok())
+            host_push(target.endpoint().await?.as_ref()).confirm(target_revision.clone(), nonce.clone()).await?;
+            Ok(platform.mark_confirmed(&target.instance, &target_revision, &nonce).is_ok())
         }, move |owner, result| {
             let mut push = owner.push.borrow_mut();
             let state = push.hosts.entry(host).or_default();
@@ -735,7 +908,10 @@ impl PaneBrowser {
     }
 
     fn revoke_push(self: &Rc<Self>, id: &str, selected: PushRevision) {
-        if self.page.get() != Page::Settings {
+        if self.page.get() != Page::Settings
+            || !self.push_available()
+            || self.push.borrow().active.is_some()
+        {
             return;
         }
         let Some(target) = self.push_target(id) else {
@@ -743,7 +919,11 @@ impl PaneBrowser {
         };
         let (platform, unregister) = {
             let push = self.push.borrow();
-            let Some(state) = push.hosts.get(id).filter(|state| !state.needs_refresh) else {
+            let Some(state) = push
+                .hosts
+                .get(id)
+                .filter(|state| !state.needs_refresh && !state.revoke_pending)
+            else {
                 return;
             };
             let Some(row) = state
@@ -760,46 +940,43 @@ impl PaneBrowser {
             };
             (platform, unregister)
         };
+        if unregister && let Some(state) = self.push.borrow_mut().hosts.get_mut(id) {
+            state.intent = None;
+        }
         let host = id.to_owned();
         let receipt_revision = selected.clone();
         self.start_push(Activity::Revoke, Some(host.clone()), move || async move {
             let endpoint = target.endpoint().await?;
             let connection = host_push(&endpoint);
-            connection.revoke(selected).await?;
-            let fresh = connection.list().await.ok();
-            let local = if unregister {
-                fresh.as_ref().map(|fresh| {
-                    if own_rows(fresh, &target.device_label()).any(|row| matches!(row.state.as_str(), "active" | "pending")) {
-                        true
-                    } else {
-                        platform.unregister(&target.instance).is_ok()
-                    }
-                })
+            if unregister {
+                platform.prepare_revoke(&target.instance, &selected)?;
             } else {
-                Some(true)
-            };
-            Ok((fresh, local))
+                ensure!(platform.pending_revoke(&target.instance)?.is_none(), "local revoke awaits a fresh list");
+            }
+            connection.revoke(selected).await?;
+            Ok(connection.list().await.ok().map(|fresh| {
+                let cleanup = reconcile_revoke(platform.as_ref(), &target, &fresh);
+                (fresh, cleanup)
+            }))
         }, move |owner, result| {
             let mut push = owner.push.borrow_mut();
             let state = push.hosts.entry(host).or_default();
             match result {
-                Ok((fresh, local)) => {
-                    if let Some(fresh) = fresh {
-                        state.destinations = fresh;
-                    } else {
-                        if let Some(row) = state.destinations.iter_mut().find(|row| same_revision(row, &receipt_revision)) {
-                            row.state = "revoked".into();
-                        }
-                        state.needs_refresh = true;
+                Ok(Some((fresh, cleanup))) => {
+                    state.destinations = fresh;
+                    state.revoke_pending = cleanup.pending;
+                    state.note = if cleanup.note.is_empty() { REVOKED } else { cleanup.note };
+                }
+                Ok(None) => {
+                    if let Some(row) = state.destinations.iter_mut().find(|row| same_revision(row, &receipt_revision)) {
+                        row.state = "revoked".into();
                     }
-                    state.note = match local {
-                        Some(true) => "Destination revoked. Already dispatched notifications cannot be recalled.",
-                        _ => "Host destination revoked; local distributor unregister was not confirmed. View paired devices.",
-                    };
-                    push.dirty = true;
+                    state.needs_refresh = true;
+                    state.note = "Host destination revoked. View paired devices to verify local cleanup.";
                 }
                 Err(error) => mark_change_failure(state, &error),
             }
+            push.dirty = true;
         });
     }
 
@@ -849,7 +1026,7 @@ impl PaneBrowser {
             let has_active = state.is_some_and(|state| own_rows(&state.destinations, &label).any(|row| row.state == "active"));
             let confirmed = state.is_some_and(|s| {
                 s.registration.as_deref() == Some("ready") && s.confirmed.as_ref().is_some_and(|rev| {
-                    own_rows(&s.destinations, &label).any(|row| row.state == "active" && same_revision(row, rev))
+                    own_rows(&s.destinations, &label).any(|row| row.state == "active" && same_subscription(row, rev))
                 })
             });
             let has_pending = state.is_some_and(|state| own_rows(&state.destinations, &label).any(|row| row.state == "pending"));
@@ -864,6 +1041,7 @@ impl PaneBrowser {
             };
             let status = match state {
                 Some(state) if !state.note.is_empty() => state.note,
+                Some(state) if state.revoke_pending => "View paired devices to verify the interrupted revocation.",
                 Some(state) if matches!(state.registration.as_deref(), Some("removed" | "failed" | "unavailable")) => "Distributor unavailable. Re-pair after restoring the distributor.",
                 _ if has_pending => PAIR_WAITING,
                 _ if confirmed => "Notifications paired.",
@@ -882,7 +1060,7 @@ impl PaneBrowser {
                     "Retry pairing"
                 } else if has_active { "Re-pair notifications" } else { "Pair notifications" }.into(),
                 can_pair: push.allowed && !push.distributors.is_empty() && !has_pending
-                    && !state.is_some_and(|s| s.needs_refresh),
+                    && !state.is_some_and(|s| s.needs_refresh || s.revoke_pending),
                 destinations: rows(state.into_iter().flat_map(|state| state.destinations.iter().map(|row| {
                     let device = if row.device_label.as_deref() == Some(label.as_str()) {
                         "This Android device"
@@ -892,7 +1070,7 @@ impl PaneBrowser {
                         generation: row.generation.to_string().into(),
                         label: device.into(),
                         state: if row.enabled == Some(false) && row.state == "active" { "active (muted)" } else { row.state.as_str() }.into(),
-                        revocable: !state.needs_refresh && revocable(row),
+                        revocable: !state.needs_refresh && !state.revoke_pending && revocable(row),
                     }
                 }))),
             }
@@ -1199,6 +1377,7 @@ mod tests {
         PushDestinationInfo {
             destination_id: id.into(),
             generation,
+            subscription_generation: None,
             state: state.into(),
             challenge_expires_at_ms: 10,
             dropped_jobs: 0,
@@ -1222,6 +1401,49 @@ mod tests {
         assert!(pending(&rows, "device").is_none());
         rows.push(destination("also-ours", 1, "active", "device"));
         assert!(current(&rows, "device").is_err());
+    }
+
+    #[test]
+    fn interrupted_revoke_requires_exact_retained_proof_and_no_competing_device_enrollment() {
+        use RevokeProof::*;
+        let selected = revision(&destination("ours", 2, "active", "device"));
+        let mut rows = vec![
+            destination("ours", 1, "revoked", "device"),
+            destination("ours", 2, "revoked", "different-label"),
+            destination("foreign", 1, "active", "other"),
+        ];
+        assert_eq!(revoke_proof(&rows, "device", &selected), Unconfirmed);
+        rows[1] = destination("ours", 2, "expired", "device");
+        assert_eq!(revoke_proof(&rows, "device", &selected), StillRevocable);
+        rows[1].state = "revoked".into();
+        assert_eq!(revoke_proof(&rows, "device", &selected), RevokedExclusive);
+        for state in ["active", "pending", "expired"] {
+            rows.push(destination("also-ours", 3, state, "device"));
+            assert_eq!(revoke_proof(&rows, "device", &selected), RevokedShared);
+            rows.pop();
+        }
+    }
+
+    #[test]
+    fn filter_edits_keep_connector_proof_but_require_exact_administrative_revoke() {
+        let original = destination("ours", 1, "revoked", "device");
+        let mut current = destination("ours", 2, "active", "device");
+        current.subscription_generation = Some(1);
+        let proof = subscription_revision(&original);
+        assert!(same_subscription(&current, &proof));
+        assert!(!same_revision(&current, &proof));
+        let admin = revision(&current);
+        let mut rows = [original, current];
+        assert_eq!(
+            revoke_proof(&rows, "device", &proof),
+            RevokeProof::RevokedShared
+        );
+        assert_eq!(
+            revoke_proof(&rows, "device", &admin),
+            RevokeProof::StillRevocable
+        );
+        rows[1].subscription_generation = None;
+        assert!(!same_subscription(&rows[1], &proof));
     }
 
     #[test]

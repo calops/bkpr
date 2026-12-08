@@ -148,12 +148,9 @@ pub(in crate::browser) fn workspace_visit(
     let (endpoint, sessions) = connected(&profile, vec![session]).unwrap();
     {
         let mut remotes = owner.remotes.borrow_mut();
-        remotes.connected.push(Catalog::new(
-            host.clone(),
-            endpoint.clone(),
-            sessions,
-            &[],
-        ));
+        remotes
+            .connected
+            .push(Catalog::new(host.clone(), endpoint.clone(), sessions, &[]));
         remotes.selected = Some(host.clone());
     }
     owner.view.set_can_connect(true);

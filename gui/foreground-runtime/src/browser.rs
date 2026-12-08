@@ -10,8 +10,9 @@ use super::{
 use anyhow::Result;
 use bkpr_foreground_transport::{CreationOutcome, SessionInfo, Size, create_shell};
 use bkpr_mobile_preview::{
-    CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, OutgoingPage,
-    Harness, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost, SessionFixture, WorkspaceFixture,
+    CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, Harness,
+    OutgoingPage, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost,
+    SessionFixture, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
 use reconnect::Connections;
@@ -1014,7 +1015,8 @@ impl PaneBrowser {
             return;
         }
         if self.creation_unconfirmed() {
-            self.view.set_workspace_creation_error(CREATION_UNKNOWN.into());
+            self.view
+                .set_workspace_creation_error(CREATION_UNKNOWN.into());
             self.view.set_catalog_status(CREATION_UNKNOWN.into());
             return;
         }
@@ -1124,9 +1126,9 @@ impl PaneBrowser {
                         .is_some_and(|panes| panes.session == original.session)
                 {
                     self.view.set_creating_workspace_content(false);
-                    self.view.set_workspace_creation_error(
-                        slint::format!("{CREATION_UNKNOWN}\n{error}"),
-                    );
+                    self.view.set_workspace_creation_error(slint::format!(
+                        "{CREATION_UNKNOWN}\n{error}"
+                    ));
                     self.view.set_catalog_status(CREATION_UNKNOWN.into());
                 }
             }
@@ -1136,7 +1138,8 @@ impl PaneBrowser {
 
     fn creation_rejected(&self, message: String) {
         self.view.set_creating_workspace_content(false);
-        self.view.set_workspace_creation_error(message.as_str().into());
+        self.view
+            .set_workspace_creation_error(message.as_str().into());
         self.view.set_catalog_status(message.into());
     }
 

@@ -55,6 +55,23 @@ impl RuntimePush for PushPlatform {
         PushPlatform::unregister(self, instance)
     }
 
+    fn pending_revoke(&self, instance: &str) -> Result<Option<PushRevision>> {
+        PushPlatform::pending_revoke(self, instance)
+    }
+
+    fn prepare_revoke(&self, instance: &str, revision: &PushRevision) -> Result<()> {
+        PushPlatform::prepare_revoke(self, instance, revision)
+    }
+
+    fn resolve_revoke(
+        &self,
+        instance: &str,
+        revision: &PushRevision,
+        unregister: bool,
+    ) -> Result<()> {
+        PushPlatform::resolve_revoke(self, instance, revision, unregister)
+    }
+
     fn registration_status(&self, instance: &str) -> Result<Option<String>> {
         PushPlatform::registration_status(self, instance)
     }
@@ -83,8 +100,8 @@ impl RuntimePush for PushPlatform {
         PushPlatform::confirmed_destination(self, instance)
     }
 
-    fn mark_confirmed(&self, instance: &str, destination: &str, generation: u64) -> Result<()> {
-        PushPlatform::mark_confirmed(self, instance, destination, generation)
+    fn mark_confirmed(&self, instance: &str, proof: &PushRevision, nonce: &str) -> Result<()> {
+        PushPlatform::mark_confirmed(self, instance, proof, nonce)
     }
 
     fn take_tap(&self) -> Result<Option<PushTap>> {

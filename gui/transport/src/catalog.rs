@@ -1,6 +1,7 @@
 use super::{
-    Config, ExecCommand, HostPin, MAX_METADATA, SessionFence, SshExec, UserIdentity, control_payload,
-    disconnect_ssh, exchange, native_payload, open_exec, prepare, prepare_exec, validate_identity,
+    Config, ExecCommand, HostPin, MAX_METADATA, SessionFence, SshExec, UserIdentity,
+    control_payload, disconnect_ssh, exchange, native_payload, open_exec, prepare, prepare_exec,
+    validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
@@ -232,8 +233,11 @@ pub async fn create_shell(
         timeout(
             deadline,
             exchange(config, identity, prepared, None, async |client, _| {
-                let mut info =
-                    control_payload(client.request(&Operation::SessionInfo, MAX_METADATA).await?)?;
+                let mut info = control_payload(
+                    client
+                        .request(&Operation::SessionInfo, MAX_METADATA)
+                        .await?,
+                )?;
                 let defaults: SpawnDefaults = serde_json::from_value(
                     info.as_object_mut()
                         .and_then(|object| object.remove("spawn_defaults"))

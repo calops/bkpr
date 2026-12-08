@@ -291,15 +291,8 @@ pub async fn notification_catalog(
     validate_identity(notification_id, "notification ID")?;
     timeout(DEADLINE, async {
         let destinations = host.list().await?;
-        let mut active = destinations.iter().filter(|row| {
-            row.device_label.as_deref() == Some(device_label) && row.state == "active"
-        });
         ensure!(
-            active
-                .next()
-                .is_some_and(|row| row.destination_id == confirmed.destination_id
-                    && row.generation == confirmed.generation)
-                && active.next().is_none(),
+            matches_confirmed_destination(&destinations, device_label, confirmed),
             "notification pairing is not uniquely active"
         );
         let page: NotificationPage = host
@@ -351,6 +344,21 @@ pub async fn notification_catalog(
         ))
     })
     .await?
+}
+
+fn matches_confirmed_destination(
+    destinations: &[PushDestinationInfo],
+    device_label: &str,
+    confirmed: &PushRevision,
+) -> bool {
+    let mut active = destinations
+        .iter()
+        .filter(|row| row.device_label.as_deref() == Some(device_label) && row.state == "active");
+    active.next().is_some_and(|row| {
+        row.destination_id == confirmed.destination_id
+            && row.subscription_generation.unwrap_or(row.generation) == confirmed.generation
+            && confirmed.generation <= row.generation
+    }) && active.next().is_none()
 }
 
 fn tap_record<'a>(
@@ -406,6 +414,37 @@ mod tests {
         assert!(!format!("{mutation:#}").contains("private endpoint"));
         let read = decode_reply::<PushDestinationPage>(&response, false).unwrap_err();
         assert!(matches!(read.downcast_ref(), Some(PushHostError::Rejected)));
+    }
+
+    #[test]
+    fn tap_accepts_filter_revisions_but_not_rotated_subscriptions() {
+        let confirmed = PushRevision {
+            destination_id: "phone".into(),
+            generation: 1,
+        };
+        let mut active = PushDestinationInfo {
+            destination_id: confirmed.destination_id.clone(),
+            generation: 3,
+            subscription_generation: Some(1),
+            state: "active".into(),
+            challenge_expires_at_ms: 0,
+            dropped_jobs: 0,
+            device_label: Some("this handset".into()),
+            scope: None,
+            kinds: None,
+            enabled: None,
+        };
+        let matches = |rows: &[PushDestinationInfo]| {
+            matches_confirmed_destination(rows, "this handset", &confirmed)
+        };
+        assert!(matches(std::slice::from_ref(&active)));
+        assert!(!matches(&[active.clone(), active.clone()]));
+        active.subscription_generation = None;
+        assert!(!matches(std::slice::from_ref(&active)));
+        active.generation = confirmed.generation;
+        assert!(matches(std::slice::from_ref(&active)));
+        active.state = "revoked".into();
+        assert!(!matches(std::slice::from_ref(&active)));
     }
 
     #[test]

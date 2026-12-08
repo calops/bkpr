@@ -182,6 +182,43 @@ impl PushPlatform {
         )?)
     }
 
+    pub(super) fn pending_revoke(&self, instance: &str) -> Result<Option<PushRevision>> {
+        decode(self.text(
+            jni_str!("pendingRevoke"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"),
+            [instance],
+            None,
+        )?)
+    }
+
+    pub(super) fn prepare_revoke(&self, instance: &str, revision: &PushRevision) -> Result<()> {
+        command(self.text(
+            jni_str!("prepareRevoke"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;"),
+            [instance, &revision.destination_id],
+            Some(revision.generation.try_into().context("Invalid revoke generation")?),
+        )?)
+    }
+
+    pub(super) fn resolve_revoke(
+        &self,
+        instance: &str,
+        revision: &PushRevision,
+        unregister: bool,
+    ) -> Result<()> {
+        let method = if unregister {
+            jni_str!("finishRevoke")
+        } else {
+            jni_str!("cancelRevoke")
+        };
+        command(self.text(
+            method,
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;"),
+            [instance, &revision.destination_id],
+            Some(revision.generation.try_into().context("Invalid revoke generation")?),
+        )?)
+    }
+
     pub(super) fn registration_status(&self, instance: &str) -> Result<Option<String>> {
         self.text(
             jni_str!("registrationStatus"),
@@ -226,14 +263,14 @@ impl PushPlatform {
     pub(super) fn mark_confirmed(
         &self,
         instance: &str,
-        destination_id: &str,
-        generation: u64,
+        proof: &PushRevision,
+        nonce: &str,
     ) -> Result<()> {
         command(self.text(
             jni_str!("markConfirmed"),
-            jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;"),
-            [instance, destination_id],
-            Some(generation.try_into().context("Invalid challenge generation")?),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;"),
+            [instance, &proof.destination_id, nonce],
+            Some(proof.generation.try_into().context("Invalid challenge generation")?),
         )?)
     }
 
@@ -290,7 +327,7 @@ impl PushPlatform {
             for (slot, text) in java_strings.iter_mut().zip(strings) {
                 *slot = env.new_string(text)?;
             }
-            let mut args = [JValue::Void; 4];
+            let mut args = [JValue::Void; 5];
             args[0] = JValue::Object(self.0.context.as_ref());
             for (index, string) in java_strings.iter().enumerate() {
                 args[index + 1] = JValue::Object(string);

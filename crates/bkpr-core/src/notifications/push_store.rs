@@ -34,6 +34,8 @@ struct Destination {
     replaces: Option<PushRevision>,
     #[serde(default)]
     device_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subscription_generation: Option<u64>,
 }
 /// One durably claimed network operation; never formatted with secrets.
 pub(super) struct Job {
@@ -312,13 +314,21 @@ impl Store {
                     } else {
                         Some(serde_json::from_str(&descriptor)?)
                     };
-                    let (device_label, scope, kinds) = descriptor.map_or((None, None, None), |d| {
-                        (d.device_label, Some(d.scope), Some(d.kinds))
-                    });
+                    let (device_label, scope, kinds, subscription_generation) =
+                        descriptor.map_or((None, None, None, None), |d| {
+                            (
+                                d.device_label,
+                                Some(d.scope),
+                                Some(d.kinds),
+                                d.subscription_generation
+                                    .filter(|&value| value != generation),
+                            )
+                        });
                     let enabled = kinds.as_ref().map(|kinds| !kinds.is_empty());
                     destinations.push(PushDestinationInfo {
                         destination_id: id,
                         generation,
+                        subscription_generation,
                         state,
                         challenge_expires_at_ms: expires,
                         dropped_jobs: lost,
@@ -350,12 +360,16 @@ impl Store {
                     *generation,
                     Some("active"),
                 )?;
-                let (descriptor, nonce): (String, String) = self.connection.query_row(
-                    "SELECT descriptor,nonce FROM push_destinations WHERE id=?1 AND generation=?2",
+                let (descriptor, nonce, expires): (String, String, u64) = self.connection.query_row(
+                    "SELECT descriptor,nonce,expires FROM push_destinations WHERE id=?1 AND generation=?2",
                     params![destination_id, generation],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let mut descriptor: Destination = serde_json::from_str(&descriptor)?;
+                // This policy revision keeps the encrypted subscription proven by the original challenge.
+                descriptor
+                    .subscription_generation
+                    .get_or_insert(*generation);
                 descriptor.scope = scope.clone();
                 descriptor.kinds = kinds.clone();
                 descriptor.replaces = None;
@@ -377,10 +391,11 @@ impl Store {
                 tx.execute("UPDATE push_destinations SET state='revoked',nonce=NULL,descriptor=json_remove(descriptor,'$.subscription') WHERE id=?1", [destination_id])?;
                 tx.execute("UPDATE push_jobs SET state='revoked',result='destination_filters_updated',payload=x'' WHERE destination=?1 AND state='queued'",[destination_id])?;
                 tx.execute(
-                    "INSERT INTO push_destinations VALUES(?1,?2,'active',0,?3,?4,0)",
+                    "INSERT INTO push_destinations VALUES(?1,?2,'active',?3,?4,?5,0)",
                     params![
                         destination_id,
                         next,
+                        expires,
                         nonce,
                         serde_json::to_string(&descriptor)?
                     ],
@@ -509,6 +524,7 @@ impl Store {
                     kinds: kinds.clone(),
                     replaces: replaces.clone(),
                     device_label,
+                    subscription_generation: None,
                 };
                 let tx = self.connection.transaction()?;
                 tx.execute("INSERT INTO push_identities VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET generation=excluded.generation",params![id,generation])?;
