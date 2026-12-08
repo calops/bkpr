@@ -40,37 +40,46 @@ async fn request(peer: &mut DuplexStream, incremental: bool, size: Size) {
 }
 
 async fn start() -> (Client, DuplexStream) {
-    start_observation(None).await
+    start_at(SIZE, false).await
 }
 
-async fn start_observation(cursor: Option<CursorMode>) -> (Client, DuplexStream) {
+async fn start_at(size: Size, overlap: bool) -> (Client, DuplexStream) {
+    start_observation(size, overlap, None).await
+}
+
+async fn start_observation(
+    size: Size,
+    overlap: bool,
+    cursor: Option<CursorMode>,
+) -> (Client, DuplexStream) {
     let (stream, mut peer) = tokio::io::duplex(128);
     let (client, ()) = timeout(LIMIT, async {
-        tokio::join!(
-            async {
-                match cursor {
-                    Some(mode) => {
-                        Client::connect_with_cursor(BufStream::new(stream), None, mode).await
-                    }
-                    None => Client::connect(BufStream::new(stream), None).await,
+        let client = async {
+            let stream = BufStream::new(stream);
+            match (overlap, cursor) {
+                (true, mode) => {
+                    Client::connect_with_overlap(stream, None, mode.unwrap_or(CursorMode::Shape))
+                        .await
                 }
-            },
-            async {
-                peer_init(&mut peer, SIZE).await;
-                let mut configure = [0; 20];
-                peer.read_exact(&mut configure).await.unwrap();
-                assert_eq!(configure[..4], [0; 4]);
-                assert_eq!(configure[4..], RGBA);
-                assert_eq!(peer.read_u16().await.unwrap(), 0x0200);
-                let count = peer.read_u16().await.unwrap();
-                let mut cursor_shape = false;
-                for _ in 0..count {
-                    cursor_shape |= peer.read_i32().await.unwrap() == -239;
-                }
-                assert_eq!(cursor_shape, cursor != Some(CursorMode::ServerPainted));
-                request(&mut peer, false, SIZE).await;
+                (false, Some(mode)) => Client::connect_with_cursor(stream, None, mode).await,
+                (false, None) => Client::connect(stream, None).await,
             }
-        )
+        };
+        tokio::join!(client, async {
+            peer_init(&mut peer, size).await;
+            let mut configure = [0; 20];
+            peer.read_exact(&mut configure).await.unwrap();
+            assert_eq!(configure[..4], [0; 4]);
+            assert_eq!(configure[4..], RGBA);
+            assert_eq!(peer.read_u16().await.unwrap(), 0x0200);
+            let count = peer.read_u16().await.unwrap();
+            let mut cursor_shape = false;
+            for _ in 0..count {
+                cursor_shape |= peer.read_i32().await.unwrap() == -239;
+            }
+            assert_eq!(cursor_shape, cursor != Some(CursorMode::ServerPainted));
+            request(&mut peer, false, size).await;
+        })
     })
     .await
     .unwrap();
@@ -102,6 +111,240 @@ fn copy(bytes: &mut Vec<u8>, x: u16, y: u16, width: u16, height: u16, src_x: u16
     rect(bytes, x, y, width, height, 1);
     bytes.extend(src_x.to_be_bytes());
     bytes.extend(src_y.to_be_bytes());
+}
+
+#[tokio::test]
+async fn ordinary_source_can_coalesce_pending_requests_without_stalling() {
+    let (mut client, mut peer) = start().await;
+    timeout(LIMIT, async {
+        let mut baseline = vec![0, 0, 0, 1];
+        raw(&mut baseline, 0, 0, 4, 4, 0..16);
+        peer.write_all(&baseline).await.unwrap();
+        assert!(client.next_update().await.unwrap().frame.is_some());
+
+        let server = tokio::spawn(async move {
+            request(&mut peer, true, SIZE).await;
+            let mut first = vec![0, 0, 0, 2];
+            raw(&mut first, 0, 0, 1, 1, [99]);
+            peer.write_all(&first).await.unwrap();
+            loop {
+                match peer.read_u8().await.unwrap() {
+                    3 => {
+                        // This source satisfies all demand received before
+                        // finishing this response with that one response.
+                        peer.read_exact(&mut [0; 9]).await.unwrap();
+                    }
+                    4 => {
+                        peer.read_exact(&mut [0; 7]).await.unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected client message {other}"),
+                }
+            }
+            let mut remainder = Vec::new();
+            copy(&mut remainder, 3, 3, 1, 1, 0, 0);
+            peer.write_all(&remainder).await.unwrap();
+            request(&mut peer, true, SIZE).await;
+            let mut last = vec![0, 0, 0, 1];
+            raw(&mut last, 3, 3, 1, 1, [101]);
+            peer.write_all(&last).await.unwrap();
+        });
+        while client.frame().is_some() {
+            tokio::select! {
+                biased;
+                _ = client.next_update() => panic!("partial image was published"),
+                () = tokio::task::yield_now() => {},
+            }
+        }
+        // A benign input to this owned direct test stream is an ordering
+        // marker behind any queued RFB demand. It is not a broker capability.
+        client
+            .send_input(Input::Key {
+                keysym: 0xffe1,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        let update = client.next_update().await.unwrap();
+        assert_eq!(update.frame.unwrap().rgba()[60], 99);
+        let update = client.next_update().await.unwrap();
+        assert_eq!(update.frame.unwrap().rgba()[60], 101);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_ahead_preserves_ordered_delta_and_survives_canceled_wait() {
+    let (mut client, mut peer) = start_at(SIZE, true).await;
+    timeout(LIMIT, async {
+        let mut baseline = vec![0, 0, 0, 1];
+        raw(&mut baseline, 0, 0, 4, 4, 0..16);
+        peer.write_all(&baseline).await.unwrap();
+        assert_eq!(
+            client.next_update().await.unwrap().frame.unwrap().rgba()[..4],
+            [0, 23, 45, 255]
+        );
+
+        let (credited, credit_seen) = tokio::sync::oneshot::channel();
+        let (finish, wait_to_finish) = tokio::sync::oneshot::channel();
+        let (idle_requested, idle_seen) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            request(&mut peer, true, SIZE).await;
+            let mut first = vec![0, 0, 0, 2];
+            rect(&mut first, 0, 0, 1, 1, 7);
+            first.extend([0x80, 99, 23, 45]);
+            peer.write_all(&first).await.unwrap();
+            request(&mut peer, true, SIZE).await;
+            credited.send(()).unwrap();
+            wait_to_finish.await.unwrap();
+            let mut remainder = Vec::new();
+            copy(&mut remainder, 3, 3, 1, 1, 0, 0);
+            peer.write_all(&remainder).await.unwrap();
+            // This response consumed the preissued request but supplies no
+            // pixels that could start another overlap.
+            peer.write_all(&[0, 0, 0, 0]).await.unwrap();
+            request(&mut peer, true, SIZE).await;
+            let mut last = vec![0, 0, 0, 1];
+            raw(&mut last, 2, 1, 1, 1, [101]);
+            peer.write_all(&last).await.unwrap();
+            request(&mut peer, true, SIZE).await;
+            idle_requested.send(()).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).await.unwrap(),
+                0,
+                "no more than one idle demand"
+            );
+        });
+        tokio::select! {
+            biased;
+            result = credit_seen => result.unwrap(),
+            _ = client.next_update() => panic!("a partial rectangle became a complete update"),
+        }
+        assert!(client.frame().is_none());
+        finish.send(()).unwrap();
+        let first = client.next_update().await.unwrap();
+        assert_eq!(
+            first.regions,
+            &[
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1
+                },
+                Rect {
+                    x: 3,
+                    y: 3,
+                    width: 1,
+                    height: 1
+                },
+            ]
+        );
+        assert_eq!(
+            first
+                .frame
+                .unwrap()
+                .rgba()
+                .iter()
+                .step_by(4)
+                .copied()
+                .collect::<Vec<_>>(),
+            [99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 99]
+        );
+        let empty = client.next_update().await.unwrap();
+        assert!(empty.regions.is_empty());
+        assert_eq!(empty.frame.unwrap().rgba()[60], 99);
+        let last = client.next_update().await.unwrap();
+        assert_eq!(
+            last.regions,
+            &[Rect {
+                x: 2,
+                y: 1,
+                width: 1,
+                height: 1
+            }]
+        );
+        idle_seen.await.unwrap();
+        assert_eq!(last.frame.unwrap().rgba()[24], 101);
+        drop(client);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn desktop_size_retires_ahead_credit_and_reopen_starts_full() {
+    for next in [
+        SIZE,
+        Size {
+            width: 2,
+            height: 3,
+        },
+    ] {
+        timeout(LIMIT, async {
+            let (mut client, mut peer) = start_at(SIZE, true).await;
+            let mut baseline = vec![0, 0, 0, 1];
+            raw(&mut baseline, 0, 0, 4, 4, 0..16);
+            peer.write_all(&baseline).await.unwrap();
+            assert!(client.next_update().await.unwrap().frame.is_some());
+
+            let (update, ()) = tokio::join!(client.next_update(), async {
+                request(&mut peer, true, SIZE).await;
+                let mut partial = vec![0, 0, 0, 3];
+                raw(&mut partial, 1, 0, 1, 1, [76]);
+                peer.write_all(&partial).await.unwrap();
+                request(&mut peer, true, SIZE).await;
+                let mut resize = Vec::new();
+                rect(&mut resize, 0, 0, next.width, next.height, -223);
+                peer.write_all(&resize).await.unwrap();
+                // Do not finish the old response; this epoch must close now.
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            });
+            assert!(matches!(update, Err(Error::RebaselineRequired)));
+            assert!(client.frame().is_none());
+            assert!(matches!(
+                client.next_update().await,
+                Err(Error::Disconnected)
+            ));
+
+            let (mut client, mut peer) = start_at(next, true).await;
+            let mut partial_baseline = vec![0, 0, 0, 1];
+            raw(
+                &mut partial_baseline,
+                0,
+                0,
+                next.width,
+                1,
+                0..next.width as u8,
+            );
+            peer.write_all(&partial_baseline).await.unwrap();
+            assert!(client.next_update().await.unwrap().frame.is_none());
+            let (complete, ()) = tokio::join!(client.next_update(), async {
+                request(&mut peer, false, next).await;
+                let mut rest = vec![0, 0, 0, 1];
+                raw(
+                    &mut rest,
+                    0,
+                    1,
+                    next.width,
+                    next.height - 1,
+                    (0..next.width * (next.height - 1)).map(|_| 42),
+                );
+                peer.write_all(&rest).await.unwrap();
+            });
+            let frame = complete.unwrap().frame.unwrap();
+            assert_eq!(frame.size(), next);
+            assert_eq!(
+                &frame.rgba()[usize::from(next.width) * 4..][..4],
+                &[42, 23, 45, 255]
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -223,7 +466,10 @@ async fn ordered_updates_survive_canceled_wait_and_overlapping_copy() {
 
 #[tokio::test]
 async fn pixel_only_view_does_not_negotiate_local_cursor_drawing() {
-    let (_client, _peer) = start_observation(Some(CursorMode::ServerPainted)).await;
+    for overlap in [false, true] {
+        let (_client, _peer) =
+            start_observation(SIZE, overlap, Some(CursorMode::ServerPainted)).await;
+    }
 }
 
 #[tokio::test]

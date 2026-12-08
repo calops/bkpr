@@ -81,6 +81,17 @@ as a unit after ordinary scene graphics. When the remaining budget cannot hold
 the view, its cells show a limit notice instead of partial pixels or a pointer
 target. A later scene can admit it again when fit or occlusion frees capacity.
 
+Managed TigerVNC observations can keep one incremental demand ahead of a
+response once its first pixel delta is applied. The receiver still applies all
+deltas in order to one framebuffer. A resize retires only that observation
+and requires a fresh full baseline. External sources and captures keep
+completion pacing. [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143#section-7.5.3)
+allows servers to satisfy several requests with one update; TigerVNC unions
+pending regions, so deeper queues cannot guarantee additional updates.
+ContinuousUpdates (as used by DeskTUI) is a separate negotiated mode, not a
+larger request queue. It needs positive support, bounded read-only Fence
+handling, and an epoch-safe enable/disable path through the observer broker.
+
 The submitted scene supplies cell-center mapping, excluding letterboxing
 and covered cells. It does not grant input authority or provide the broker's
 geometry revision. Interactive actions and input routing are a separate

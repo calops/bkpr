@@ -21,6 +21,9 @@ pub enum Error {
     /// Pointer coordinates were outside the last committed source size.
     #[error("pointer is outside the desktop")]
     PointerOutsideDesktop,
+    /// An overlapping observation encountered DesktopSize. Open a new stream for a full baseline.
+    #[error("RFB desktop changed; a new observation is required")]
+    RebaselineRequired,
 }
 
 impl From<vnc::VncError> for Error {
@@ -124,6 +127,14 @@ pub enum CursorMode {
     ServerPainted,
 }
 
+enum Demand {
+    Needed,
+    Waiting,
+    AheadPending,
+    AheadQueued,
+    Preissued,
+}
+
 /// Owns one RFB connection. Dropping it stops its workers and releases the stream.
 pub struct Client {
     connection: Option<VncClient>,
@@ -131,7 +142,8 @@ pub struct Client {
     size: Size,
     cursor: Option<(Rect, Vec<u8>)>,
     damage: Damage,
-    requested: bool,
+    demand: Demand,
+    overlap: bool,
     applying: bool,
     size_changed: bool,
     resized: bool,
@@ -166,6 +178,35 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
+        Self::connect_inner(stream, password, cursor, false).await
+    }
+
+    /// Open a streaming observation that can stage one incremental request ahead.
+    ///
+    /// Only use for sources known to keep requests received after an update has
+    /// started for a later response. Authentication and the initial full request
+    /// are the same as in [`Self::connect`]. On DesktopSize the connection
+    /// closes with [`Error::RebaselineRequired`]; open a fresh observation.
+    pub async fn connect_with_overlap<S>(
+        stream: S,
+        password: Option<String>,
+        cursor: CursorMode,
+    ) -> Result<Self, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        Self::connect_inner(stream, password, cursor, true).await
+    }
+
+    async fn connect_inner<S>(
+        stream: S,
+        password: Option<String>,
+        cursor: CursorMode,
+        overlap: bool,
+    ) -> Result<Self, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
         let connection = connector(stream, password)
             .allow_shared(true)
             .set_pixel_format(PixelFormat::rgba())
@@ -195,7 +236,8 @@ impl Client {
             size,
             cursor: None,
             damage: Damage::default(),
-            requested: true,
+            demand: Demand::Waiting,
+            overlap,
             applying: false,
             size_changed: true,
             resized: false,
@@ -221,7 +263,7 @@ impl Client {
 
     /// Wait for one complete update, requesting it if none is outstanding. Dropping the
     /// wait future preserves the request and unapplied remainder for the next call.
-    /// Returns an error and closes the stream on disconnect or decode failure.
+    /// Closes on disconnect, decode failure, or required rebaseline in overlapping mode.
     pub async fn next_update(&mut self) -> Result<Update<'_>, Error> {
         if let Err(error) = self.advance().await {
             self.connection.take();
@@ -274,25 +316,35 @@ impl Client {
 
     async fn advance(&mut self) -> Result<(), Error> {
         let connection = self.connection.as_ref().ok_or(Error::Disconnected)?;
-        if !self.requested {
-            self.damage.clear();
-            let request = if self.baseline {
-                X11Event::Refresh
-            } else {
-                X11Event::FullRefresh
-            };
-            connection.input(request).await?;
-            self.requested = true;
+        match self.demand {
+            Demand::Needed => {
+                self.damage.clear();
+                let request = if self.baseline {
+                    X11Event::Refresh
+                } else {
+                    X11Event::FullRefresh
+                };
+                connection.input(request).await?;
+                self.demand = Demand::Waiting;
+            }
+            Demand::Preissued => {
+                self.damage.clear();
+                self.demand = Demand::Waiting;
+            }
+            _ => {}
         }
         loop {
-            match connection.recv_event().await? {
+            if matches!(self.demand, Demand::AheadPending) {
+                // Queue acceptance and the state change must survive a canceled wait.
+                connection.input(X11Event::Refresh).await?;
+                self.demand = Demand::AheadQueued;
+            }
+            let damage = match connection.recv_event().await? {
                 VncEvent::RawImage(rect, pixels) => {
                     self.applying = true;
                     let rect = rect.into();
                     self.framebuffer.draw(rect, &pixels);
-                    if self.baseline {
-                        self.damage.add(rect, self.framebuffer.size);
-                    }
+                    Some(rect)
                 }
                 VncEvent::Fill(rect, pixel) => {
                     self.applying = true;
@@ -310,11 +362,12 @@ impl Client {
                             "CopyRect references unwritten pixels".into(),
                         ));
                     }
-                    if self.baseline {
-                        self.damage.add(dst, self.framebuffer.size);
-                    }
+                    Some(dst)
                 }
                 VncEvent::SetResolution(screen) => {
+                    if self.overlap {
+                        return Err(Error::RebaselineRequired);
+                    }
                     self.resized = true;
                     let size = Size {
                         width: screen.width,
@@ -326,10 +379,12 @@ impl Client {
                         self.baseline = false;
                         self.framebuffer.reset(size);
                     }
+                    None
                 }
                 VncEvent::SetCursor(rect, pixels) => {
                     self.cursor = (!pixels.is_empty()).then_some((rect.into(), pixels));
                     self.cursor_changed = true;
+                    None
                 }
                 VncEvent::FramebufferUpdateComplete => {
                     self.size = self.framebuffer.size;
@@ -338,12 +393,21 @@ impl Client {
                         self.damage.full(self.size);
                     }
                     self.applying = false;
-                    self.requested = false;
+                    self.demand = match self.demand {
+                        Demand::AheadQueued => Demand::Preissued,
+                        _ => Demand::Needed,
+                    };
                     return Ok(());
                 }
-                VncEvent::Bell | VncEvent::Text(_) => {}
+                VncEvent::Bell | VncEvent::Text(_) => None,
                 VncEvent::Error(message) => return Err(Error::Protocol(message)),
                 _ => return Err(Error::Protocol("unexpected decoder event".into())),
+            };
+            if let Some(rect) = damage.filter(|_| self.baseline) {
+                self.damage.add(rect, self.framebuffer.size);
+                if self.overlap && matches!(self.demand, Demand::Waiting) {
+                    self.demand = Demand::AheadPending;
+                }
             }
         }
     }

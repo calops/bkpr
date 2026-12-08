@@ -299,7 +299,14 @@ async fn observe(
             biased;
             _ = publisher.cancellation.cancelled() => return Ok(()),
             _ = endpoint.wait_revoked() => return Ok(()),
-            client = Client::connect_with_cursor(stream, None, CursorMode::ServerPainted) => client.context("negotiating display observation")?,
+            client = async {
+                if geometry.is_some() {
+                    // This stamp is available only on the broker's managed TigerVNC path.
+                    Client::connect_with_overlap(stream, None, CursorMode::ServerPainted).await
+                } else {
+                    Client::connect_with_cursor(stream, None, CursorMode::ServerPainted).await
+                }
+            } => client.context("negotiating display observation")?,
         };
         if !present(
             endpoint,
@@ -564,14 +571,16 @@ async fn present(
                 }
             }
             update = client.next_update() => {
-                let update = update.context("reading graphical pane update")?;
-                let observed = update.frame.map(Frame::size);
-                if update.resized && geometry.is_some() {
-                    if let Some(slot) = publisher.reserve(endpoint).await {
-                        slot.publish(Ok(Update { viewport: size, source: source_generation, geometry: None, presentation: Present::Reopen }));
+                let update = match update {
+                    Err(bkpr_rfb::Error::RebaselineRequired) => {
+                        if let Some(slot) = publisher.reserve(endpoint).await {
+                            slot.publish(Ok(Update { viewport: size, source: source_generation, geometry: None, presentation: Present::Reopen }));
+                        }
+                        return Ok(true);
                     }
-                    return Ok(true);
-                }
+                    result => result.context("reading graphical pane update")?,
+                };
+                let observed = update.frame.map(Frame::size);
                 if update.resized || update.size_changed || source != observed {
                     source = observed;
                     source_generation = next_generation()?;
