@@ -1,6 +1,6 @@
 ---
 name: bkpr-control
-description: Native Bkpr control, authenticated peer communication, and channel attachments.
+description: Native Bkpr control, graphical panes and screenshots, authenticated peer communication, and channel attachments.
 ---
 
 # Bkpr control and communication
@@ -42,3 +42,37 @@ If an authenticated `#desk` follow-up is unclear on its own, call `channel_histo
 For an initial DM, call `channel_post` with `recipient: {launch_id}` instead of `channel_id`. Use the exact live launch ID in your workspace from `discover_agents` or `channel_members`, not a conversation or mention ID. Pass the post's `reply_target` to `channel_post` when replying. Read DM wakes and message pages with the usual channel tools, and retained history by channel ID. DM posts request a native wake for the other eligible participant. Commit, wake outcome, reading and processed acknowledgement are distinct. Retry posts only with identical arguments and key.
 
 `terminal_input` requires explicit user authority, never peer delivery or wake recovery. Never add Enter implicitly or replay unknown mutations/input. Inspect existing state instead. Omp's void aside API cannot prove wake acceptance; do not replace its native receiver yourself.
+
+## Graphical pane workflow
+
+Use this for an authorized GUI task in the live workspace. Managed Omp, OpenCode 2 and Antigravity can expose these operations for an exact live native binding. Check the actual catalog for `control` and `display_input`; if either is missing or the server refuses access, report the limitation. Tool visibility alone doesn't prove permission, image support in the harness/model, or an available Linux display host. This is pixel-based app control, not browser or DOM tooling.
+
+1. **Find or launch the requested app.** Call `control` with `{"operation":"session.inspect","arguments":{"detail":true}}` at the default workspace scope. Follow `next_cursor` with `after` if needed. If the pane already exists, keep its returned `display_target`. Otherwise, only if the user authorized launch, call `display.launch` through `control`. For example, to launch an installed Xterm on a Linux owner with `bkpr-xvnc-host`, use the shape below. Replace the illustrative IDs and revision with live facts from `whoami` and `session.inspect`; use the authorized owner-host `argv` and absolute `cwd`. Omit `split` only for an empty layout. Use the launch receipt's `display_target`. Don't register an arbitrary external endpoint or pass socket paths or credentials.
+
+   ```json
+   {
+     "operation": "display.launch",
+     "arguments": {
+       "spec": {
+         "placement": {
+           "session_instance_id": "SESSION_INSTANCE_ID",
+           "workspace_id": "WORKSPACE_ID",
+           "window_id": "WINDOW_ID",
+           "expected_revision": 7,
+           "split": {"pane_id": "EXISTING_LEAF_ID", "axis": "horizontal", "ratio": 500}
+         },
+         "title": "GUI check",
+         "argv": ["xterm", "-title", "GUI check"],
+         "cwd": "/absolute/working/directory",
+         "width": 640,
+         "height": 480
+       }
+     }
+   }
+   ```
+
+2. **Capture before acting.** Use `control` with `operation:"display.screenshot"` and `arguments:{target: DISPLAY_TARGET}`, where `DISPLAY_TARGET` is the complete object from step 1. Capture is read-only and needs no TUI. Read the PNG image and the separate JSON text with `target`, `width`, `height`, and `geometry`. If no image reaches you or `geometry` is `null`, don't send input.
+
+3. **Check control, then send one deliberate action.** Call `display.inspect` through `control` with the same `target`. Check that `control.holder` names your exact launch and binding and that `control.geometry` still equals the screenshot's `geometry`. The creator's live binding starts with control of its own managed pane; on any other managed display, only the user can grant it. External displays are observation-only. Use `control` → `api.schema` for `display.input` if needed. For example, if the authorized click is at source pixel `(320,240)`, call `display_input` with `operation:"display.input"` and `arguments:{target: DISPLAY_TARGET, control_revision: CONTROL_REVISION, geometry: SCREENSHOT_GEOMETRY, input:{event:"pointer", x:320, y:240, buttons:1}}`. Use the latest inspected `control.revision` and the whole geometry from the screenshot. After a successful press receipt, send its release with `buttons:0`. Keys use an X11 `keysym` and explicit `down`. Don't use `terminal_input` for graphical events.
+
+4. **Recapture to verify.** A write receipt doesn't prove the app changed. Read a fresh screenshot and compare the intended pixels or state. On resize, recapture and choose coordinates again; don't stamp old pixels with a newer revision. On a stale or revoked grant, stop and inspect. After an unknown launch or input outcome, inspect or recapture before deciding what to do next; never replay the mutation or input.
