@@ -1,12 +1,18 @@
-//! Aspect-fit geometry and worker-side tiles for live pixel surfaces.
+//! Aspect-fit geometry and lossless worker uploads for live pixel surfaces.
 
 use crate::{
     ColorProbe, HitMap, PaletteOverride, PreparedTransport, Rect, Surface, SurfaceContent,
     graphics_frame,
 };
 use anyhow::{Result, ensure};
-use bkpr_protocol::{Frame, Image, ImageLayer, PixelFormat, Placement, Size};
+use bkpr_protocol::{Frame, Image, ImageKey, ImageLayer, PixelFormat, Placement, Size};
 use std::{ops::Range, sync::Arc};
+
+mod bands;
+#[cfg(test)]
+mod tests;
+
+use bands::{Bands, Relayout, Upload};
 
 const TILE: u32 = 128;
 const MAX_RGBA_BYTES: u64 = 64 * 1024 * 1024;
@@ -84,6 +90,28 @@ impl Fit {
     fn tile_grid(self) -> (u32, u32) {
         (self.extent.0.div_ceil(TILE), self.extent.1.div_ceil(TILE))
     }
+
+    fn place(self, image: ImageKey, id: u32, patch: Patch, origin: (u32, u32)) -> Placement {
+        let (cw, ch) = (self.viewport.cell_width, self.viewport.cell_height);
+        let (left, top) = (self.origin.0 + patch.x, self.origin.1 + patch.y);
+        Placement {
+            image_id: image.id,
+            generation: image.generation,
+            placement_id: id,
+            col: (left / cw) as i32,
+            row: (top / ch) as i32,
+            offset_x: left % cw,
+            offset_y: top % ch,
+            width: patch.width,
+            height: patch.height,
+            source_x: patch.x - origin.0,
+            source_y: patch.y - origin.1,
+            source_width: patch.width,
+            source_height: patch.height,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        }
+    }
 }
 
 // Nearest-neighbor sampling at destination pixel centers. Use one integer map
@@ -109,12 +137,14 @@ fn affected_axis(source_range: Range<u32>, source: u32, extent: u32) -> Range<u3
     lower_bound(source_range.start)..lower_bound(source_range.end)
 }
 
-/// Worker-owned invalidation for one pixel fit. Tracks at most one flag per tile,
-/// regardless of how many source updates arrive before the next presentation.
+/// Worker-owned invalidation and immutable upload planning for one fitted view.
+/// Pending source changes are coalesced without retaining additional frames.
 pub struct TileDamage {
     fit: Fit,
     columns: u32,
     dirty: Vec<bool>,
+    bands: Option<Bands>,
+    format: Option<PixelFormat>,
 }
 
 impl TileDamage {
@@ -124,6 +154,8 @@ impl TileDamage {
         Self {
             fit,
             columns,
+            bands: Bands::new(fit),
+            format: None,
             dirty: vec![true; (columns * rows) as usize],
         }
     }
@@ -141,19 +173,23 @@ impl TileDamage {
             self.dirty
                 [(offset + x.start / TILE) as usize..(offset + x.end.div_ceil(TILE)) as usize]
                 .fill(true);
+            if let Some(bands) = &mut self.bands {
+                bands.slab(row as usize).damage(&y);
+            }
         }
     }
 
-    /// Consume pending damage using the latest complete packed RGB or RGBA
-    /// framebuffer. Run on a worker: this allocates and compresses changed tiles.
-    /// The caller must supply a new generation for every published batch within
-    /// the surface's resource scope. Invalid pixel layouts leave damage pending.
+    /// Prepare one ordered update from the latest complete packed RGB or RGBA image.
+    /// Run on the worker; it rasterizes and losslessly compresses immutable pixels.
+    ///
+    /// Supply a unique generation per publication. A format change rebuilds the frame.
+    /// No sampled damage returns `None`; invalid pixels leave damage pending.
     pub fn rasterize(
         &mut self,
         pixels: &[u8],
         format: PixelFormat,
         generation: u64,
-    ) -> Result<Vec<ChangedTile>> {
+    ) -> Result<Option<PixelUpdate>> {
         let channels = format.bytes_per_pixel();
         let (sw, sh) = self.fit.source;
         let stride = (sw as usize).checked_mul(channels);
@@ -162,84 +198,193 @@ impl TileDamage {
                 && stride.and_then(|stride| stride.checked_mul(sh as usize)) == Some(pixels.len()),
             "invalid packed RGB(A) framebuffer"
         );
-        let stride = stride.expect("validated stride");
-        let fit = self.fit;
-        let (cw, ch) = (fit.viewport.cell_width, fit.viewport.cell_height);
+        let raster = Raster {
+            fit: self.fit,
+            pixels,
+            stride: stride.expect("validated stride"),
+            format,
+            generation,
+        };
+        let format_changed = self.format.replace(format).is_some_and(|old| old != format);
+        if format_changed {
+            self.dirty.fill(true);
+        }
         let mut tiles = Vec::new();
-        for (index, dirty) in self.dirty.iter_mut().enumerate() {
-            if !std::mem::take(dirty) {
+        if !self.rasterize_dirty(&raster, format_changed, &mut tiles) {
+            // The exact slab still doesn't fit. Discard only unpublished work.
+            tiles.clear();
+            self.dirty.fill(true);
+            ensure!(
+                self.rasterize_dirty(&raster, true, &mut tiles),
+                "tiled framebuffer exceeded its reservation"
+            );
+        }
+        let layout = self
+            .bands
+            .as_mut()
+            .and_then(|bands| bands.layout(self.fit, !tiles.is_empty()));
+        Ok((!tiles.is_empty()).then_some(PixelUpdate { tiles, layout }))
+    }
+
+    fn rasterize_dirty(
+        &mut self,
+        raster: &Raster<'_>,
+        force_tiles: bool,
+        tiles: &mut Vec<ChangedTile>,
+    ) -> bool {
+        let channels = raster.format.bytes_per_pixel();
+        let ceiling = 2 * self.fit.extent.0 as usize * self.fit.extent.1 as usize * channels;
+        let mut live = self.bands.as_ref().map_or(0, Bands::live_bytes);
+        let first_band = self.dirty.len();
+        for (row, dirty) in self.dirty.chunks_mut(self.columns as usize).enumerate() {
+            if !dirty.contains(&true) {
                 continue;
             }
-            let x = index as u32 % self.columns * TILE;
-            let y = index as u32 / self.columns * TILE;
-            let width = TILE.min(fit.extent.0 - x);
-            let height = TILE.min(fit.extent.1 - y);
-            let mut tile = Vec::with_capacity(width as usize * height as usize * channels);
-            if fit.extent.0 == sw {
-                let columns = x as usize * channels..(x + width) as usize * channels;
-                for dy in y..y + height {
-                    let row = sample(dy, sh, fit.extent.1) as usize * stride;
-                    tile.extend_from_slice(&pixels[row + columns.start..row + columns.end]);
-                }
+            let top = row as u32 * TILE;
+            let height = TILE.min(self.fit.extent.1 - top);
+            let mut slab = self.bands.as_mut().map(|bands| bands.slab(row));
+            let other = live - slab.as_ref().map_or(0, |slab| slab.live_bytes());
+            let available = ceiling.saturating_sub(other);
+            let plan = slab.as_mut().map_or(Upload::Tiles, |slab| {
+                slab.plan(dirty, channels, available, force_tiles)
+            });
+            if let Upload::Band(y) = plan {
+                let patch = Patch {
+                    x: 0,
+                    y: y.start,
+                    width: self.fit.extent.0,
+                    height: y.end - y.start,
+                };
+                let tile = raster.patch(first_band + row, patch);
+                slab.as_mut().expect("a band has a slab").record(&tile);
+                tiles.push(tile);
+                dirty.fill(false);
             } else {
-                let mut offsets = [0; TILE as usize];
-                let offsets = &mut offsets[..width as usize];
-                for (dx, offset) in offsets.iter_mut().enumerate() {
-                    *offset = sample(x + dx as u32, sw, fit.extent.0) as usize * channels;
-                }
-                for dy in y..y + height {
-                    let row = sample(dy, sh, fit.extent.1) as usize * stride;
-                    let pixels = &pixels[row..row + stride];
-                    for &offset in offsets.iter() {
-                        tile.extend_from_slice(&pixels[offset..offset + channels]);
+                let rebuild = plan == Upload::Rebuild;
+                for (column, changed) in dirty.iter_mut().enumerate() {
+                    if !std::mem::take(changed) && !rebuild {
+                        continue;
                     }
+                    let x = column as u32 * TILE;
+                    let patch = Patch {
+                        x,
+                        y: top,
+                        width: TILE.min(self.fit.extent.0 - x),
+                        height,
+                    };
+                    let tile = raster.patch(row * self.columns as usize + column, patch);
+                    if let Some(slab) = &mut slab {
+                        slab.record(&tile);
+                    }
+                    tiles.push(tile);
                 }
             }
-            let (left, top) = (fit.origin.0 + x, fit.origin.1 + y);
-            let id = index as u32 + 1;
-            let image = Arc::new(Image {
-                id,
-                generation,
-                width,
-                height,
-                format,
-                pixels: tile,
-                source: None,
-            });
-            tiles.push(ChangedTile {
-                index,
-                transport: PreparedTransport::compress(&image),
-                image,
-                placement: Placement {
-                    image_id: id,
-                    generation,
-                    placement_id: id,
-                    col: (left / cw) as i32,
-                    row: (top / ch) as i32,
-                    offset_x: left % cw,
-                    offset_y: top % ch,
-                    width,
-                    height,
-                    source_x: 0,
-                    source_y: 0,
-                    source_width: width,
-                    source_height: height,
-                    layer: ImageLayer::BelowText,
-                    z: -1,
-                },
-            });
+            if let Some(slab) = slab {
+                live = other + slab.live_bytes();
+                if !force_tiles && live > ceiling {
+                    return false;
+                }
+            }
         }
-        Ok(tiles)
+        live <= ceiling
     }
 }
 
-/// Replacement for one tile in a fitted view. Transfers the new immutable
-/// image and its optional precompressed terminal payload to the compositor.
-pub struct ChangedTile {
+/// Immutable image changes for one fitted view at one completed source generation.
+pub struct PixelUpdate {
+    tiles: Vec<ChangedTile>,
+    layout: Option<Relayout>,
+}
+
+#[derive(Clone, Copy)]
+struct Patch {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+struct ChangedTile {
     index: usize,
+    patch: Patch,
     image: Arc<Image>,
-    placement: Placement,
     transport: Option<PreparedTransport>,
+}
+
+struct Raster<'a> {
+    fit: Fit,
+    pixels: &'a [u8],
+    stride: usize,
+    format: PixelFormat,
+    generation: u64,
+}
+
+impl Raster<'_> {
+    fn patch(&self, index: usize, patch: Patch) -> ChangedTile {
+        let Patch {
+            x,
+            y,
+            width,
+            height,
+        } = patch;
+        let Self {
+            fit,
+            pixels,
+            stride,
+            format,
+            generation,
+        } = *self;
+        let channels = format.bytes_per_pixel();
+        let (sw, sh) = fit.source;
+        let mut tile = Vec::with_capacity(width as usize * height as usize * channels);
+        if width == sw && fit.extent == fit.source {
+            tile.extend_from_slice(&pixels[y as usize * stride..(y + height) as usize * stride]);
+        } else if fit.extent.0 == sw {
+            let columns = x as usize * channels..(x + width) as usize * channels;
+            for dy in y..y + height {
+                let row = sample(dy, sh, fit.extent.1) as usize * stride;
+                tile.extend_from_slice(&pixels[row + columns.start..row + columns.end]);
+            }
+        } else {
+            let mut offsets = [0; TILE as usize];
+            let offsets = &mut offsets[..width as usize];
+            for (dx, offset) in offsets.iter_mut().enumerate() {
+                *offset = sample(x + dx as u32, sw, fit.extent.0) as usize * channels;
+            }
+            for dy in y..y + height {
+                let row = sample(dy, sh, fit.extent.1) as usize * stride;
+                let pixels = &pixels[row..row + stride];
+                for &offset in offsets.iter() {
+                    tile.extend_from_slice(&pixels[offset..offset + channels]);
+                }
+            }
+        }
+        let image = Arc::new(Image {
+            id: index as u32 + 1,
+            generation,
+            width,
+            height,
+            format,
+            pixels: tile,
+            source: None,
+        });
+        ChangedTile {
+            index,
+            patch,
+            transport: PreparedTransport::compress(&image),
+            image,
+        }
+    }
+}
+
+impl ChangedTile {
+    fn cost(&self) -> usize {
+        self.image.pixels.len()
+            + self
+                .transport
+                .as_ref()
+                .map_or(0, PreparedTransport::byte_len)
+    }
 }
 
 /// Retained scene for a fitted live pixel surface. Mount as an ordinary
@@ -248,6 +393,7 @@ pub struct View {
     fit: Fit,
     tile_count: usize,
     frame: Frame,
+    ready: bool,
 }
 
 impl View {
@@ -262,6 +408,7 @@ impl View {
             fit,
             tile_count,
             frame,
+            ready: false,
         }
     }
 
@@ -279,7 +426,7 @@ impl View {
         screen: Size,
         host: &ColorProbe,
     ) -> Option<Surface<'a>> {
-        if self.frame.images.len() != self.tile_count
+        if !self.ready
             || body.width == 0
             || body.height == 0
             || body.size(screen) != self.fit.viewport
@@ -310,7 +457,7 @@ impl View {
     pub fn source_at(&self, id: &str, hits: &HitMap, col: u16, row: u16) -> Option<(u32, u32)> {
         let (cover, rect) = hits.cell_cover(col, row)?;
         if cover != id
-            || self.frame.images.len() != self.tile_count
+            || !self.ready
             || (rect.width, rect.height) != (self.fit.viewport.cols, self.fit.viewport.rows)
         {
             return None;
@@ -318,20 +465,44 @@ impl View {
         self.fit.source_cell(col - rect.x, row - rect.y)
     }
 
-    /// Apply tiles in slot order. After the baseline, later batches may replace
-    /// individual slots. Returns newly registered transports in `transports`.
+    /// Apply a worker update to its matching fit, in publication order after the baseline.
+    /// Append the newly registered transports to `transports`.
     ///
-    /// Panics if a tile skips an uninitialized slot.
-    pub fn apply(&mut self, tiles: Vec<ChangedTile>, transports: &mut Vec<PreparedTransport>) {
+    /// Panics if a tiled update skips an uninitialized slot.
+    pub fn apply(&mut self, update: PixelUpdate, transports: &mut Vec<PreparedTransport>) {
+        let PixelUpdate { tiles, layout } = update;
+        if let Some(layout) = layout {
+            self.frame.images.retain(|image| {
+                layout
+                    .images
+                    .binary_search(&(image.id, image.generation))
+                    .is_ok()
+            });
+            for tile in tiles {
+                self.frame.images.push(tile.image);
+                transports.extend(tile.transport);
+            }
+            if layout.tiled {
+                self.frame.images.sort_unstable_by_key(|image| image.id);
+            }
+            self.frame.placements = layout.placements;
+            self.ready = true;
+            return;
+        }
         for tile in tiles {
+            let patch = tile.patch;
+            let placement =
+                self.fit
+                    .place(tile.image.key(), tile.image.id, patch, (patch.x, patch.y));
             if tile.index == self.frame.images.len() {
                 self.frame.images.push(tile.image);
-                self.frame.placements.push(tile.placement);
+                self.frame.placements.push(placement);
             } else {
                 self.frame.images[tile.index] = tile.image;
-                self.frame.placements[tile.index] = tile.placement;
+                self.frame.placements[tile.index] = placement;
             }
             transports.extend(tile.transport);
         }
+        self.ready = self.frame.images.len() == self.tile_count;
     }
 }

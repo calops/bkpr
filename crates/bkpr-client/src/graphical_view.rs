@@ -10,7 +10,7 @@ use bkpr_protocol::{
 use bkpr_rfb::{Client, CursorMode, Frame, Size as SourceSize};
 use bkpr_tui_framework::{
     PreparedTransport,
-    pixel_view::{self, ChangedTile, Fit, TileDamage},
+    pixel_view::{self, Fit, TileDamage},
 };
 use std::{
     os::fd::{AsRawFd, RawFd},
@@ -177,16 +177,16 @@ impl View {
                 unreachable!("status handled before viewport checks")
             }
             Present::WaitingForBaseline | Present::TooLarge => self.scene = None,
-            Present::Tiles {
+            Present::Pixels {
                 fit,
                 baseline,
-                tiles,
+                pixels,
             } => {
                 if baseline {
                     self.scene = Some(pixel_view::View::new(fit));
                 }
                 if let Some(scene) = self.scene.as_mut() {
-                    scene.apply(tiles, transports);
+                    scene.apply(pixels, transports);
                 }
             }
         }
@@ -344,10 +344,10 @@ enum Present {
     Reopen,
     SizingFailed(anyhow::Error),
     TooLarge,
-    Tiles {
+    Pixels {
         fit: Fit,
         baseline: bool,
-        tiles: Vec<ChangedTile>,
+        pixels: pixel_view::PixelUpdate,
     },
 }
 
@@ -407,18 +407,18 @@ impl Plan {
             })
             .ok()
             .context("graphical image generation exhausted")?;
-        let tiles = damage.rasterize(frame.rgba(), PixelFormat::Rgba, generation)?;
+        let pixels = damage.rasterize(frame.rgba(), PixelFormat::Rgba, generation)?;
         *pending = false;
-        Ok((!tiles.is_empty()).then(|| Present::Tiles {
+        Ok(pixels.map(|pixels| Present::Pixels {
             fit: *fit,
             baseline: std::mem::take(baseline),
-            tiles,
+            pixels,
         }))
     }
 }
 
-/// Consume completed RFB messages even when the presentation slot is full. Only
-/// occupied tile coordinates accumulate; never queue snapshots or drop an RFB delta.
+/// Consume completed RFB messages even when the presentation slot is full.
+/// Coalesce damage against the latest complete pixels without dropping any RFB delta.
 async fn present(
     endpoint: &Endpoint,
     publisher: &Publisher<Update>,

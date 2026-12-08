@@ -1825,10 +1825,10 @@ mod scene_tests {
             let source = (u32::from(bounds.width) * size.cell_width, 32);
             let fit = crate::pixel_view::Fit::new(source, bounds.size(size)).unwrap();
             let mut view = crate::pixel_view::View::new(fit);
-            let tiles = crate::pixel_view::TileDamage::new(fit)
+            let baseline = crate::pixel_view::TileDamage::new(fit)
                 .rasterize(&vec![255; (source.0 * source.1 * 4) as usize], PixelFormat::Rgba, 1)
-                .unwrap();
-            view.apply(tiles, &mut Vec::new());
+                .unwrap().expect("baseline pixels");
+            view.apply(baseline, &mut Vec::new());
             view
         };
         let a = fit_view(left);

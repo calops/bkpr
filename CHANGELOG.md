@@ -21,6 +21,7 @@
 * **tui:** size managed graphical panes to the foreground Kitty view's content pixels locally and over SSH. Other views fit locally, and detached displays keep the last size ([#170](https://github.com/calops/bkpr/issues/170)).
 * **tui:** claim PTY and managed graphical pane sizing on deliberate attach, show or interaction. Already-focused Kitty windows no longer need to lose and regain focus before sizing. Passive viewers and repaint don't claim ownership ([#172](https://github.com/calops/bkpr/issues/172)).
 * **rfb:** prefer lossless Tight for graphical panes and screenshots. Sources that don't support it can still use ZRLE or Raw.
+* **tui:** use smaller lossless uploads for wide, shallow damage in eligible native-size graphical panes. Other updates still use tiles.
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
