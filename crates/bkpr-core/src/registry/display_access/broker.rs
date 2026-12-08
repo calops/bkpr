@@ -341,6 +341,7 @@ impl Resolved {
             }
             if let Input::Live(connection) = &state.input
                 && connection.release_pending.is_none()
+                && !state.resizing
             {
                 control.geometry = Some(connection.geometry);
             }
@@ -398,7 +399,7 @@ impl Resolved {
         };
         if inspect && connection.release_pending.is_some() {
             let mut control = control.snapshot();
-            control.geometry = Some(connection.geometry);
+            control.geometry = (!*resizing).then_some(connection.geometry);
             return Ok(DisplayResponse::Control { control });
         }
         connection.require_released()?;
