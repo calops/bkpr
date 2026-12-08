@@ -1,13 +1,16 @@
 import { ActionSurface, BackButton, Caps, CardReveal, GlassIconButton, GlassSurface, PillButton } from "controls.slint";
 import { Composer } from "composer.slint";
 import { SamplePost } from "workspaces.slint";
+import { MarkdownTable, ChatTableRow } from "markdown-table.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
 
 export struct ChannelChoice { id: string, label: string }
-export enum ChatBlockKind { prose, heading, code, quote, rule }
+export enum ChatBlockKind { prose, heading, code, quote, rule, table }
 export enum ChatIntent { note, report, question }
-export struct ChatBlock { text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int }
+export struct ChatBlock {
+    text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
+}
 export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool }
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
@@ -20,6 +23,7 @@ export struct ChatPreview {
 
 export global ChatFormatting {
     pure callback markdown(string) -> [ChatBlock];
+    out property <length> gutter: 18px;
 }
 
 component MessageTag inherits Rectangle {
@@ -43,7 +47,10 @@ component MarkdownBlock inherits VerticalLayout {
     if root.block.kind == ChatBlockKind.rule: Rectangle {
         height: 1px; background: Theme.rule;
     }
-    if root.block.kind != ChatBlockKind.rule: Rectangle {
+    if root.block.kind == ChatBlockKind.table: MarkdownTable {
+        rows: root.block.table-rows; gutter: ChatFormatting.gutter;
+    }
+    if root.block.kind != ChatBlockKind.rule && root.block.kind != ChatBlockKind.table: Rectangle {
         min-height: block-content.preferred-height;
         border-radius: root.code ? Theme.tile-radius : 0px;
         background: root.code ? Theme.inset : transparent;
@@ -499,8 +506,8 @@ export component WorkspaceChat inherits Rectangle {
                 y: root.connected ? status.y + status.height : rail.y + rail.height;
                 width: thread.width; height: rows.y + rows.height;
                 prefix := HistoryPosts {
-                    x: 18px; y: 18px;
-                    width: max(0px, parent.width - 36px); height: self.preferred-height;
+                    x: ChatFormatting.gutter; y: ChatFormatting.gutter;
+                    width: max(0px, parent.width - 2 * ChatFormatting.gutter); height: self.preferred-height;
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
                     preview: root.preview; attachments-available: root.active && root.live;
@@ -510,7 +517,7 @@ export component WorkspaceChat inherits Rectangle {
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
-                    padding: 18px; padding-bottom: root.height - root.footer-top + 16px;
+                    padding: ChatFormatting.gutter; padding-bottom: root.height - root.footer-top + 16px;
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
                         rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;

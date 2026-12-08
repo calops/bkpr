@@ -8,6 +8,8 @@ The connected and offline labs use one full-height `WorkspaceChat` timeline. Mes
 
 Chat bodies use Slint `StyledText` for inline CommonMark and lists. Its parser does not expose headings, quotes, rules or fenced code as renderable blocks. Reuse the already-locked MIT `pulldown-cmark` parser (also used by Slint and the TUI) for block ranges and blank-line spacing. Preview and live posts use the same projection. Markdown cannot fetch images or launch URLs.
 
+GFM tables retain inline styles and column alignment. Measure columns from their widest cell and leave them at natural width; only the table's full-bleed viewport scrolls horizontally. The left chat inset sets the initial table position, not the clip. Keep the parent transcript vertical and use Slint's nested flick gesture handling.
+
 [`ai-ui-markdown-slint` 0.1.0](https://docs.rs/crate/ai-ui-markdown-slint/0.1.0) is MIT and targets chat but pins Slint 1.18.1 and still requires host-generated components. [Slint #12675](https://github.com/slint-ui/slint/issues/12675) tracks full Markdown support. Keep the adapter small and prefer removing it as the built-in renderer fills the gaps. A full desktop editor or HTML rasterizer is not a suitable dependency for the mobile timeline.
 
 Use the root `.#mobile` dev shell and the Trunk command in the root README. Keep the Rust `wasm-bindgen` version matched to the shell's CLI. Verify changes in the rendered browser at a narrow viewport and exercise navigation, not just compilation.

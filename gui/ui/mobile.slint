@@ -7,6 +7,7 @@ import { Composer } from "components/composer.slint";
 import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
 export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview }
     from "components/workspace-chat.slint";
+export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/markdown-table.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
@@ -381,7 +382,7 @@ export component AppWindow inherits PhoneWindow {
             projects: [root.mux-project, root.browser-project],
             desk: [
                 { author: "You", own: true, body: "What did the project scan find?" },
-                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser." },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |" },
             ],
             team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
             panes: [
