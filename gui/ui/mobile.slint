@@ -1,0 +1,1227 @@
+import { Theme } from "components/theme.slint";
+import { PageHeader, ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
+import { RouteCard } from "components/route-card.slint";
+import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
+import { AgentPicker } from "components/agent-picker.slint";
+import { Composer } from "components/composer.slint";
+import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
+export { ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
+import { Recording, TerminalScene } from "components/terminal-scene.slint";
+import { TerminalKeys } from "components/terminal-keys.slint";
+export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
+import { SessionCard, SessionFixture } from "components/session-card.slint";
+import { PreviewRemote, PreviewRemotePage } from "components/host-config.slint";
+export { PreviewRemote } from "components/host-config.slint";
+import { HostCard, RemoteConnectionStatus } from "components/host-card.slint";
+export { RemoteConnectionStatus } from "components/host-card.slint";
+import { NewWorkspacePage } from "components/new-workspace.slint";
+
+import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
+export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
+import { HostProfilePage, HostDraft } from "components/host-profile.slint";
+export { HostDraft } from "components/host-profile.slint";
+import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
+export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
+
+component TerminalWell inherits Rectangle {
+    background: Theme.backdrop;
+    Rectangle {
+        x: 6px; y: 3px; width: max(0px, parent.width - 12px); height: max(0px, parent.height - 10px);
+        border-radius: Theme.card-radius;
+        background: Theme.ink.with-alpha(Theme.dark ? 0.13 : 0.3);
+        Rectangle {
+            y: 0px; width: parent.width; height: max(0px, parent.height - 1px);
+            border-radius: Theme.card-radius; clip: true;
+            background: Theme.inset;
+            Rectangle {
+                x: 5px; y: 5px; width: max(0px, parent.width - 10px); height: max(0px, parent.height - 10px);
+                clip: true;
+                @children
+            }
+            Rectangle {
+                y: -7px; height: 7px; width: parent.width; background: Theme.backdrop;
+                drop-shadow-offset-y: 1px; drop-shadow-blur: 5px; drop-shadow-color: black.with-alpha(0.65);
+            }
+        }
+    }
+}
+
+component TerminalHeader inherits Rectangle {
+    in property <string> session-name;
+    in property <string> workspace-name;
+    in property <string> pane-name;
+    in property <bool> can-go-back: true;
+    callback back();
+    public function focus-back() { back-button.focus-action(); }
+    background: Theme.backdrop;
+    clip: true;
+    back-button := BackButton {
+        x: 14px; y: 8px;
+        enabled: root.can-go-back;
+        label: "Back to workspaces";
+        activated => { root.back(); }
+    }
+    WorkspaceBreadcrumb {
+        x: back-button.x + back-button.width + 8px;
+        y: back-button.y;
+        width: max(0px, root.width - self.x - 14px); height: back-button.height;
+        session-name: root.session-name; workspace-name: root.workspace-name; pane-name: root.pane-name;
+    }
+    @children
+}
+
+enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, new-workspace, picker, pane, chat, channels }
+enum BackMotion { idle, held, cancelling, committing }
+export enum OutgoingPage { workspaces, pane, chat }
+
+component PhoneWindow inherits Window {
+    background: root.back-page == BackPage.chat || root.back-page == BackPage.channels ? Theme.card-face
+        : Theme.backdrop;
+    animate background { duration: Theme.navigation; easing: Theme.curve; }
+    in property <bool> native-back-enabled;
+    in property <BackPage> back-page;
+    in property <BackPage> back-parent;
+    in property <bool> back-allowed: true;
+    in property <float> page-openness: 1;
+    out property <BackPage> motion-page: root.back-motion == BackMotion.idle ? root.back-page : root.back-origin;
+    out property <bool> can-handle-back: root.back-page != BackPage.none;
+    private property <bool> back-started-with-keyboard;
+    out property <bool> navigation-ready: root.back-motion != BackMotion.committing;
+    // Keep platform ownership separate from the painted transition. If an
+    // async route change drops the preview, its late invoke must not pop a new page.
+    private property <bool> gesture-pending;
+    private property <BackMotion> back-motion;
+    private property <BackPage> back-origin;
+    private property <BackPage> back-destination;
+    private property <float> back-start;
+    private property <float> back-target;
+    private property <float> back-drive: root.back-target;
+    private property <float> settle-from: -1;
+    private property <float> back-travel: root.settle-from < 0
+        ? root.back-drive : max(root.settle-from, Theme.navigation-travel(root.back-drive));
+    private property <duration> settle-duration;
+    animate back-drive {
+        duration: root.settle-duration;
+        easing: root.settle-from < 0 ? Theme.curve : linear;
+    }
+    changed can-handle-back => {
+        // Android detaches this route's registration and fences its queued callbacks.
+        if (root.native-back-enabled && !root.can-handle-back) { root.gesture-pending = false; }
+    }
+    private property <bool> back-finished: (root.back-motion == BackMotion.cancelling
+        && root.back-travel <= 0 && root.page-openness >= 1)
+        || (root.back-motion == BackMotion.committing && root.back-travel >= 1 && root.page-openness <= 0);
+    changed back-finished => { if (root.back-finished) { root.abort-back(); } }
+    changed back-page => {
+        if (root.back-motion != BackMotion.idle && root.back-page !=
+            (root.back-motion == BackMotion.committing ? root.back-destination : root.back-origin)) {
+            root.abort-back();
+        }
+    }
+    changed back-allowed => {
+        if (!root.back-allowed) { root.abort-back(); }
+    }
+
+    protected function abort-back() {
+        let finished = root.back-origin;
+        let committed = root.back-motion == BackMotion.committing;
+        root.back-motion = BackMotion.idle;
+        root.settle-duration = 0ms;
+        root.settle-from = -1;
+        root.back-target = 0;
+        if (committed) { root.back-settled(finished); }
+    }
+
+    protected function interrupt-back() {
+        root.gesture-pending = false;
+        root.abort-back();
+    }
+
+    protected function invalidate-back-preview() {
+        if (root.back-motion != BackMotion.committing) { root.abort-back(); }
+    }
+
+    function prepare-back() {
+        root.back-origin = root.back-page;
+        root.back-destination = root.back-parent;
+        root.back-start = 1 - root.page-openness;
+        root.settle-duration = 0ms;
+        root.back-target = root.back-start;
+        root.back-motion = BackMotion.held;
+    }
+
+    protected function start-back-gesture() {
+        if (root.gesture-pending) { return; }
+        root.gesture-pending = true;
+        if (root.back-motion == BackMotion.idle && root.can-handle-back && root.back-allowed
+            && root.virtual-keyboard-size.height == 0px) {
+            root.prepare-back();
+        }
+    }
+
+    protected function update-back-gesture(progress: float) {
+        if (root.back-motion == BackMotion.held && root.back-origin == root.back-page) {
+            root.back-target = root.back-start + (1 - root.back-start) * clamp(progress, 0, 1);
+        }
+    }
+
+    function settle-back(commit: bool) {
+        let travel = root.back-travel;
+        if (commit && travel > 0) {
+            // The held pose is already part-way through ordinary Back. Advance
+            // along the same curve's tail instead of restarting its fast lead.
+            root.settle-duration = 0ms;
+            root.back-target = Theme.navigation-phase(travel);
+            let phase = root.back-drive;
+            root.settle-from = travel;
+            root.settle-duration = Theme.navigation * (1 - phase);
+        } else {
+            root.settle-duration = commit ? Theme.navigation : travel == 0 ? 0ms : max(80ms, Theme.navigation * travel);
+        }
+        root.back-motion = commit ? BackMotion.committing : BackMotion.cancelling;
+        root.back-target = commit ? 1 : 0;
+        if (commit) {
+            // Logical navigation and input revocation occur now, not on the
+            // last animation tick. Only the outgoing paint survives.
+            root.commit-back();
+            if (root.back-page != root.back-destination) { root.abort-back(); }
+        }
+    }
+
+    protected function cancel-back-gesture() {
+        root.gesture-pending = false;
+        if (root.back-motion == BackMotion.held) { root.settle-back(false); }
+    }
+
+    protected function deliver-back() {
+        let gesture = root.gesture-pending;
+        root.gesture-pending = false;
+        if (root.virtual-keyboard-size.height > 0px) {
+            if (root.back-motion == BackMotion.held) { root.settle-back(false); }
+        } else if (gesture) {
+            if (root.back-motion == BackMotion.held && root.back-allowed && root.back-page == root.back-origin) {
+                root.settle-back(true);
+            }
+        } else {
+            root.request-back();
+        }
+    }
+
+    protected function request-back() {
+        if (!root.gesture-pending && root.back-motion == BackMotion.idle
+            && root.can-handle-back && root.back-allowed) {
+            root.prepare-back();
+            root.settle-back(true);
+        }
+    }
+
+    protected pure function back-openness(page: BackPage) -> float {
+        return root.back-motion != BackMotion.idle && root.back-origin == page ? 1 - root.back-travel : -1;
+    }
+
+    protected pure function back-duration(page: BackPage) -> duration {
+        return root.back-motion == BackMotion.committing && root.back-origin == page ? 0ms : Theme.navigation;
+    }
+
+    protected pure function leaving(page: BackPage) -> bool {
+        return root.back-motion == BackMotion.committing && root.back-origin == page;
+    }
+
+    callback commit-back();
+    callback back-settled(BackPage);
+    public function focus-navigation() { route-keys.focus(); }
+    out property <length> usable-width: max(0px, self.width - self.safe-area-insets.left - self.safe-area-insets.right);
+    out property <length> usable-height: max(0px, min(self.height - self.safe-area-insets.bottom,
+        self.virtual-keyboard-size.height > 0px
+            && self.virtual-keyboard-position.y + self.virtual-keyboard-size.height >= self.height - self.safe-area-insets.bottom
+            ? self.virtual-keyboard-position.y : self.height) - self.safe-area-insets.top);
+    Rectangle {
+        x: root.safe-area-insets.left; y: root.safe-area-insets.top;
+        width: root.usable-width; height: root.usable-height;
+        clip: true;
+        route-keys := FocusScope {
+            focus-on-tab-navigation: false;
+            capture-key-pressed(event) => {
+                if (event.text != Key.Back || root.native-back-enabled || !root.can-handle-back) { return reject; }
+                if (!event.repeat) { root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px; }
+                return accept;
+            }
+            capture-key-released(event) => {
+                if (event.text == Key.Back && !root.native-back-enabled && root.can-handle-back) {
+                    if (root.back-started-with-keyboard || root.virtual-keyboard-size.height > 0px) { root.focus-navigation(); }
+                    else { root.request-back(); }
+                    root.back-started-with-keyboard = false;
+                    return accept;
+                }
+                return reject;
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape && root.can-handle-back) {
+                    if (!event.repeat) { root.request-back(); }
+                    return accept;
+                }
+                return reject;
+            }
+            @children
+        }
+    }
+    forward-focus: route-keys;
+}
+
+export component AppWindow inherits PhoneWindow {
+    in property <bool> platform-back;
+    native-back-enabled: root.platform-back;
+    out property <bool> handle-back: root.can-handle-back;
+    callback back-availability-changed(bool);
+    changed handle-back => { root.back-availability-changed(root.handle-back); }
+    public function back-started(edge: int) { root.start-back-gesture(); }
+    public function back-progressed(progress: float) { root.update-back-gesture(progress); }
+    public function back-cancelled() { root.cancel-back-gesture(); }
+    public function back-interrupted() { root.interrupt-back(); }
+    public function back-invoked() { root.deliver-back(); }
+
+    back-page: root.listing ? BackPage.none
+        : root.configuring ? BackPage.profile : root.attaching ? BackPage.manage
+        : root.showing-settings ? BackPage.settings
+        : root.naming-workspace ? BackPage.new-workspace : root.picking-agent ? BackPage.picker
+        : root.showing-pane ? BackPage.pane
+        : root.chatting ? (chat.channels-open ? BackPage.channels : BackPage.chat)
+        : BackPage.workspaces;
+    back-parent: root.configuring ? BackPage.manage
+        : root.attaching || root.showing-settings || root.view == -1 ? BackPage.none
+        : root.chatting && chat.channels-open ? BackPage.chat : BackPage.workspaces;
+    page-openness: root.motion-page == BackPage.channels ? chat.normal-menu-openness
+        : root.motion-page == BackPage.picker ? picker.normal-openness
+        : root.motion-page == BackPage.profile ? fixture-profile.normal-openness
+        : root.motion-page == BackPage.manage ? fixture-manage.normal-openness
+        : root.motion-page == BackPage.settings ? fixture-settings.normal-openness
+        : root.motion-page == BackPage.new-workspace ? fixture-new-workspace.normal-openness
+        : root.motion-page == BackPage.pane ? fixture-pane.normal-openness
+        : root.motion-page == BackPage.chat ? fixture-chat.normal-openness : fixture-workspaces.normal-openness;
+    changed view => { root.invalidate-back-preview(); }
+    changed selected-workspace => { root.invalidate-back-preview(); }
+    commit-back => { root.go-back(); }
+    callback show-recording(int);
+    callback replay-selected(int);
+    in property <int> replay-last;
+    in property <int> replay-index;
+    out property <length> grid-inset: root.safe-area-insets.top + replay-header.height;
+    function select-frame(index: int) {
+        root.show-recording(index);
+        root.replay-selected(index);
+    }
+    title: "Bkpr · Mobile Design Preview";
+    preferred-width: 430px;
+    preferred-height: 840px;
+    min-width: 260px;
+    min-height: 200px;
+    default-font-size: 14px;
+    forward-focus: navigation-keys;
+
+    private property <bool> compact: root.usable-height < 630px;
+    private property <length> gutter: root.usable-width < 345px ? 13px : root.usable-width < 500px ? 18px : 24px;
+    // Chat routes occupy one slot per channel directly below desk-route.
+    private property <int> sessions-route: root.desk-route - root.channels.length;
+    private property <int> workspace-entry: root.sessions-route - 1;
+    private property <int> attach-route: root.sessions-route - 2;
+    private property <int> host-route: root.sessions-route - 3;
+    private property <int> new-workspace-route: root.sessions-route - 4;
+    private property <int> settings-route: root.sessions-route - 5;
+    private property <bool> showing-settings: root.view == root.settings-route;
+    private property <bool> naming-workspace: root.view == root.new-workspace-route;
+    private property <bool> configuring: root.view == root.host-route;
+    private property <bool> attaching: root.view == root.attach-route;
+    private property <int> view: root.sessions-route;
+    private property <bool> listing: root.view == root.sessions-route;
+    private property <int> entry-workspace: -1;
+    private property <int> session-index: root.workspaces[root.selected-workspace].session;
+    private property <SessionFixture> session: root.sessions[root.session-index];
+    in-out property <[SessionFixture]> sessions: [
+        { name: "Workbench", host: "devbox", initially-attached: true },
+        { name: "Build lab", host: "buildbox", initially-attached: true },
+        { name: "Review", host: "devbox", initially-attached: false },
+        { name: "Lab tools", host: "lab.example.test", initially-attached: false },
+    ];
+    in property <[[int]]> members;
+    in property <[int]> attached;
+    in property <[PreviewRemote]> hosts;
+    in-out property <PreviewRemote> editing-remote;
+    private property <PreviewRemote> blank-remote;
+    callback save-remote(string, string, string, string) -> string;
+    callback set-remote-connection(string, bool);
+    callback remove-remote(string) -> bool;
+    in property <[bool]> attachment-flags;
+    callback set-attachment(int, bool) -> bool;
+    in property <[PaneState]> states;
+    in property <[int]> waiting;
+    in property <[int]> unread;
+    // Nonnegative routes select a pane; the host mirrors workspace-relative routes.
+    private property <int> desk-route: -3;
+    in property <[ChannelChoice]> channels;
+    private property <bool> chatting: root.view <= root.desk-route && root.view > root.sessions-route;
+    private property <int> channel: clamp(root.desk-route - root.selected-pane, 0, max(0, root.channels.length - 1));
+    private property <int> thread-index: root.channels.length * root.selected-workspace + root.channel;
+    private property <bool> showing-pane: root.view >= 0;
+    public function restore-pane-focus() {
+        if (root.showing-pane) { root.focus-navigation(); }
+    }
+    private property <bool> picking-agent: root.view == -2;
+    private property <int> selected-workspace: 0;
+    private property <int> selected-pane: -1;
+
+    private property <ProjectFixture> mux-project: { name: "bkpr", accent: ProjectAccent.blue };
+    private property <ProjectFixture> browser-project: { name: "kittybrowser", accent: ProjectAccent.violet };
+    private property <ProjectFixture> notes-project: { name: "lab-notes", accent: ProjectAccent.green };
+
+    in-out property <[WorkspaceFixture]> workspaces: [
+        {
+            name: "bkpr",
+            session: 0, unread: 2, notification: "Mobile design needs your review.",
+            projects: [root.mux-project, root.browser-project],
+            desk: [
+                { author: "You", own: true, body: "What did the project scan find?" },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser." },
+            ],
+            team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
+            panes: [
+                { title: "Mobile design", project: root.mux-project, harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
+                { title: "Native review", project: root.mux-project, harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
+                { title: "Project shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/projects/bkpr" },
+                { title: "Browser preview", project: root.browser-project, harness: Harness.codex, status: PaneState.idle, branch: "main", directory: "~/projects/kittybrowser" },
+            ],
+        },
+        {
+            name: "lab-notes",
+            session: 0, unread: 0,
+            projects: [root.notes-project],
+            desk: [
+                { author: "You", own: true, body: "What’s still open for the release?" },
+                { author: "Release checklist", body: "The notes are ready. I’m checking the install instructions against the tag." },
+            ],
+            team: [{ author: "Release checklist", body: "I’ll keep the smoke results together in the release notes." }],
+            panes: [
+                { title: "Release checklist", project: root.notes-project, harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
+                { title: "Notes shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
+            ],
+        },
+        {
+            name: "packaging", session: 1, unread: 1, notification: "Linux build finished.",
+            projects: [root.mux-project],
+            desk: [{ author: "Build shell", body: "The package is ready to check." }],
+            team: [{ author: "You", own: true, body: "Keep release checks here." }],
+            panes: [{ title: "Build shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/build/bkpr" }],
+        },
+        {
+            name: "code-review", session: 2, projects: [root.mux-project],
+            desk: [{ author: "You", own: true, body: "Which patch is ready to review?" }],
+            team: [{ author: "You", own: true, body: "Leave review notes here." }],
+            panes: [{ title: "Review shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/review/bkpr" }],
+        },
+        {
+            name: "diagnostics", session: 3, projects: [root.notes-project],
+            desk: [{ author: "You", own: true, body: "Keep the lab checks here." }],
+            team: [{ author: "You", own: true, body: "The test host is ready." }],
+            panes: [{ title: "Lab shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/lab" }],
+        },
+    ];
+
+    in property <[[PaneFixture]]> added-panes;
+    in property <[Harness]> available-agents: [Harness.codex, Harness.claude];
+    in property <[[string]]> posted-messages;
+    in property <[string]> drafts;
+    callback post-sample(int, int, string) -> bool;
+    callback edit-draft(int, int, string);
+    callback create-sample(int, Harness) -> int;
+    callback create-workspace(int, string) -> string;
+    callback navigated(int, int, string);
+
+    public function show-view(workspace: int, pane: int) {
+        if (workspace < 0 || workspace >= root.workspaces.length) { return; }
+        if (pane < root.settings-route || pane >= root.workspaces[workspace].panes.length + root.added-panes[workspace].length) { return; }
+        if (root.listing || pane == root.sessions-route || pane == root.workspace-entry) {
+            root.entry-workspace = pane == root.workspace-entry ? workspace : -1;
+            root.selected-pane = -1;
+        }
+        root.selected-workspace = workspace;
+        if (pane != -1 && pane > root.sessions-route) { root.selected-pane = pane; }
+        root.view = pane == root.workspace-entry ? -1 : pane;
+    }
+
+    function navigate(workspace: int, pane: int) {
+        let entering-chat = !root.chatting && pane <= root.desk-route && pane > root.sessions-route;
+        let cancelling-attach = root.attaching && pane == root.sessions-route;
+        let returning-from-host = root.configuring && pane == root.attach-route;
+        root.show-view(workspace, pane);
+        if (root.view == -1) { navigation-keys.focus(); }
+        if (root.showing-pane) { replay-header.focus-back(); }
+        if (root.picking-agent) { picker.focus-first(); }
+        if (entering-chat) { chat.focus-back(); }
+        if (root.configuring) { host-form.focus-first(); }
+        if (root.naming-workspace) { workspace-form.focus-name(); }
+        if (returning-from-host) { add-remote-button.focus-action(); }
+        else if (root.attaching) { attach-back.focus-action(); }
+        if (cancelling-attach) { attach-button.focus-action(); }
+        root.navigated(workspace, pane, root.editing-remote.id);
+    }
+
+    function go-back() -> bool {
+        if (root.listing) { return false; }
+        if (root.chatting && chat.channels-open) {
+            chat.channels-open = false;
+            chat.focus-back();
+        } else {
+            let parent-route = root.configuring ? root.attach-route
+                : root.view == -1 || root.attaching || root.showing-settings ? root.sessions-route : -1;
+            root.navigate(root.selected-workspace, parent-route);
+        }
+        return true;
+    }
+
+    function launch(workspace: int, harness: Harness) {
+        let pane = root.create-sample(workspace, harness);
+        if (pane >= 0) { root.navigate(workspace, pane); }
+    }
+
+    navigation-keys := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.view == -1 && (event.text == Key.PageDown || event.text == Key.PageUp)) {
+                let direction = event.text == Key.PageDown ? 1 : -1;
+                overview.scroll-by(direction * overview.height * 0.85);
+                return accept;
+            }
+            return reject;
+        }
+
+        session-list := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            width: min(parent.width, 574px); height: parent.height;
+            enabled: root.listing; clip: true; background: Theme.backdrop;
+            body-height: directory.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
+            directory := VerticalLayout {
+                y: 0px; width: session-list.width; height: self.preferred-height;
+                padding-left: root.gutter; padding-right: root.gutter;
+                padding-top: root.compact ? 11px : 19px; padding-bottom: attach-button.height + 30px; spacing: 13px;
+                HorizontalLayout {
+                    height: root.compact ? 43px : 53px;
+                    Text { text: "Sessions"; color: Theme.ink; font-size: root.compact ? 27px : 32px; font-weight: 650; letter-spacing: -1px; vertical-alignment: center; horizontal-stretch: 1; }
+                    GlassIconButton {
+                        label: "Settings"; icon: @image-url("icons/settings.svg"); icon-only: true;
+                        enabled: root.listing;
+                        activated => { root.navigate(root.selected-workspace, root.settings-route); }
+                    }
+                }
+                if root.attached.length == 0: Text {
+                    text: "No attached sessions. Open Manage sessions to choose one.";
+                    color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                }
+                for index in root.attached: SessionCard {
+                    session: root.sessions[index]; members: root.members[index]; workspaces: root.workspaces;
+                    states: root.states; waiting: root.waiting[index]; unread: root.unread[index]; enabled: root.listing;
+                    open-session => { root.navigate(root.members[index][0], -1); }
+                    open-workspace(workspace) => { root.navigate(workspace, root.workspace-entry); }
+                    reveal(y, h) => { session-list.reveal(y, h); }
+                }
+                Text { text: "Sample data · No daemon connected"; color: Theme.muted; font-family: Theme.mono; font-size: 11px; }
+            }
+        }
+
+        attach-button := GlassIconButton {
+            label: "Manage sessions"; icon: @image-url("icons/server.svg");
+            x: session-list.x + session-list.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
+            visible: session-list.visible; enabled: root.listing;
+            activated => { root.navigate(root.selected-workspace, root.attach-route); }
+        }
+
+        fixture-settings := SettingsCard {
+            width: parent.width; height: parent.height;
+            open: root.showing-settings; enabled: root.navigation-ready;
+            back-openness: root.back-openness(BackPage.settings);
+            back => { root.request-back(); }
+        }
+
+        fixture-workspaces := RouteCard {
+            width: parent.width; height: parent.height;
+            open: !root.listing && !root.attaching && !root.configuring && !root.showing-settings;
+            back-openness: root.back-openness(BackPage.workspaces);
+            overview := SceneScroll {
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width, 574px); height: parent.height;
+                background: Theme.backdrop;
+                clip: true;
+
+                enabled: root.view == -1;
+                body-height: overview-content.preferred-height;
+
+                overview-content := VerticalLayout {
+                    y: 0px;
+                    width: overview.width;
+                    height: self.preferred-height;
+                    padding-left: root.gutter;
+                    padding-right: root.gutter;
+                    padding-top: Theme.back-inset;
+                    padding-bottom: new-workspace-button.height + 30px;
+                    spacing: root.compact ? 9px : 13px;
+
+                    PageHeader { title: root.session.name; host: root.session.host; back: true; }
+
+                    for index in (fixture-workspaces.visible ? root.members[root.session-index] : []): WorkspaceCard {
+                        workspace: root.workspaces[index];
+                        init => {
+                            self.expanded = root.entry-workspace == index;
+                            if (self.expanded) { overview.reveal(self.absolute-position.y, overview.height - session-back.height); }
+                        }
+                        compact: root.compact;
+                        added-panes: root.added-panes[index];
+                        private property <[string]> local-desk: root.posted-messages[index * 2];
+                        desk-preview: self.local-desk.length > 0 ? self.local-desk[self.local-desk.length - 1]
+                            : self.workspace.desk[self.workspace.desk.length - 1].body;
+                        enabled: root.view == -1;
+                        restore-pane: root.view == -1 && root.selected-workspace == index ? max(root.desk-route, root.selected-pane) : -1;
+                        open-chat => { root.navigate(index, root.desk-route); }
+                        new-shell => { root.launch(index, Harness.shell); }
+                        new-agent => { root.navigate(index, -2); }
+                        open-pane(pane) => { root.navigate(index, pane); }
+                        reveal(window-y, height) => { overview.reveal(window-y, height); }
+                    }
+
+                    Text {
+                        height: 21px;
+                        text: "Sample data · No daemon connected";
+                        font-size: 11px;
+                        color: Theme.muted;
+                        font-family: Theme.mono;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            session-back := BackButton {
+                page-offset: overview.x;
+                enabled: root.view == -1; label: "Back to sessions";
+                activated => { root.request-back(); }
+            }
+            new-workspace-button := GlassIconButton {
+                x: overview.x + overview.width - self.width - root.gutter;
+                y: parent.height - self.height - 16px;
+                enabled: root.view == -1 && root.navigation-ready;
+                label: "New workspace"; icon: @image-url("icons/add.svg");
+                activated => { root.navigate(root.selected-workspace, root.new-workspace-route); }
+            }
+        }
+
+        fixture-pane := RouteCard {
+            width: parent.width; height: parent.height;
+            open: root.showing-pane;
+            back-openness: root.back-openness(BackPage.pane);
+            changed open => { if (self.open) { root.show-recording(root.replay-index); } }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
+                property <PaneFixture> pane: root.selected-pane < self.workspace.panes.length
+                    ? self.workspace.panes[root.selected-pane]
+                    : root.added-panes[root.selected-workspace][root.selected-pane - self.workspace.panes.length];
+                TerminalWell {
+                    y: replay-header.height;
+                    width: parent.width; height: max(0px, parent.height - self.y);
+                    TerminalScene {}
+                }
+                replay-header := TerminalHeader {
+                    x: 0px; y: 0px; width: parent.width; height: 108px;
+                    session-name: root.session.name; workspace-name: parent.workspace.name;
+                    pane-name: parent.pane.title;
+                    can-go-back: root.showing-pane;
+                    back => { root.request-back(); }
+                    Text {
+                        x: 14px; y: 60px; height: 44px;
+                        width: max(0px, bar.x - self.x - 8px);
+                        text: "Recorded pane · offline"; color: Theme.muted;
+                        font-size: 13px; vertical-alignment: center; overflow: elide;
+                    }
+                    bar := GlassSurface {
+                        x: parent.width - self.width - 14px; y: 60px;
+                        height: 44px; width: min(226px, parent.width * 0.53);
+                        HorizontalLayout {
+                            for direction in [-1, 0, 1]: ActionSurface {
+                                label: direction < 0 ? "Previous frame" : direction > 0 ? "Next frame" : "Restart recording";
+                                border-radius: self.height / 2;
+                                enabled: root.showing-pane && (direction > 0 ? root.replay-index < root.replay-last : root.replay-index > 0);
+                                activated => { root.select-frame(direction == 0 ? 0 : root.replay-index + direction); }
+                                Text {
+                                    text: direction < 0 ? "‹" : direction > 0 ? "›" : (root.replay-index + 1) + " / " + (root.replay-last + 1);
+                                    color: parent.enabled ? Theme.ink : Theme.muted;
+                                    font-size: direction == 0 ? 13px : 24px;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fixture-chat := RouteCard {
+            width: parent.width; height: parent.height;
+            open: root.chatting;
+            back-openness: root.back-openness(BackPage.chat);
+            chat := WorkspaceChat {
+                x: 0px;
+                width: parent.width; height: parent.height;
+                active: root.chatting;
+                back-openness: root.back-openness(BackPage.channels);
+                navigation-duration: root.back-duration(BackPage.channels);
+                property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
+                workspace-name: self.workspace.name;
+                samples: root.channel == 0 ? self.workspace.desk : root.channel == 1 ? self.workspace.team : [];
+                session-name: root.session.name;
+                channel: root.channel;
+                channels: root.channels;
+                draft: root.drafts[root.thread-index];
+                posted: root.posted-messages[root.thread-index];
+                back => { root.request-back(); }
+                select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
+                edit-draft(text) => {
+                    root.edit-draft(root.selected-workspace, root.channel, text);
+                    return text;
+                }
+                post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+            }
+        }
+
+        fixture-manage := RouteCard {
+            width: parent.width; height: parent.height;
+            open: root.attaching || root.configuring;
+            back-openness: root.back-openness(BackPage.manage);
+            attach-page := SceneScroll {
+                x: (parent.width - self.width) / 2;
+                width: min(parent.width, 574px); height: parent.height;
+                enabled: root.attaching; background: Theme.backdrop; clip: true;
+                body-height: attach-content.preferred-height;
+                changed body-height => { self.scroll-by(0px); }
+                attach-content := VerticalLayout {
+                    y: 0px; width: attach-page.width; height: self.preferred-height;
+                    padding: root.gutter; padding-top: Theme.back-inset; padding-bottom: add-remote-button.height + 30px; spacing: 14px;
+                    PageHeader { title: "Manage sessions"; back: true; }
+                    Text { text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running."; color: Theme.secondary; font-size: 14px; wrap: word-wrap; }
+                    if root.hosts.length == 0: Text {
+                        text: "No saved remotes. Add a remote to get started.";
+                        color: Theme.muted; font-size: 14px; wrap: word-wrap;
+                    }
+                    for remote in root.hosts: HostCard {
+                        host-id: remote.id;
+                        address: remote.host.address + ":" + remote.host.port; user: remote.host.user;
+                        identity: remote.id;
+                        available: remote.sessions; sessions: root.sessions;
+                        enabled: root.attaching; attachment-flags: root.attachment-flags;
+                        editable: true; desired-enabled: remote.connected; connectable: true;
+                        connection-status: remote.connected ? RemoteConnectionStatus.connected : RemoteConnectionStatus.off;
+                        empty-text: "No sample sessions on this remote.";
+                        toggle-connection(desired) => { root.set-remote-connection(remote.id, desired); }
+                        edit => {
+                            root.editing-remote = remote;
+                            root.navigate(root.selected-workspace, root.host-route);
+                        }
+                        remove => {
+                            if (root.remove-remote(remote.id)) { root.focus-navigation(); }
+                        }
+                        toggle(session, attached) => { root.set-attachment(session, attached); }
+                        reveal(y, h) => { attach-page.reveal(y, h); }
+                    }
+                    Text { text: "Sample hosts · No SSH connection is opened"; color: Theme.muted; font-size: 12px; }
+                }
+            }
+            attach-back := BackButton {
+                page-offset: attach-page.x;
+                visible: attach-page.visible; enabled: root.attaching; label: "Back to sessions";
+                activated => { root.request-back(); }
+            }
+
+            add-remote-button := GlassIconButton {
+                label: "Add remote"; icon: @image-url("icons/add.svg");
+                x: attach-page.x + attach-page.width - self.width - root.gutter;
+                y: parent.height - self.height - 16px;
+                enabled: root.attaching;
+                activated => {
+                    root.editing-remote = root.blank-remote;
+                    root.navigate(root.selected-workspace, root.host-route);
+                }
+            }
+        }
+
+        fixture-profile := RouteCard {
+            width: parent.width; height: parent.height;
+            open: root.configuring;
+            back-openness: root.back-openness(BackPage.profile);
+            host-form := PreviewRemotePage {
+                width: min(parent.width, 574px); height: parent.height;
+                x: (parent.width - self.width) / 2;
+                active: root.configuring;
+                initial: root.editing-remote;
+                cancel => { root.request-back(); }
+                save(address, user, port) => { return root.save-remote(root.editing-remote.id, address, user, port); }
+                saved => { root.navigate(root.selected-workspace, root.attach-route); }
+            }
+        }
+
+        fixture-new-workspace := RouteCard {
+            width: parent.width; height: parent.height;
+            open: root.naming-workspace;
+            back-openness: root.back-openness(BackPage.new-workspace);
+            workspace-form := NewWorkspacePage {
+                width: min(parent.width, 574px); height: parent.height;
+                x: (parent.width - self.width) / 2;
+                active: root.naming-workspace;
+                session-name: root.session.name;
+                cancel => { root.request-back(); }
+                create(name) => {
+                    let error = root.create-workspace(root.session-index, name);
+                    if (error == "") {
+                        let members = root.members[root.session-index];
+                        root.navigate(members[members.length - 1], root.workspace-entry);
+                    }
+                    return error;
+                }
+            }
+        }
+
+        picker := AgentPicker {
+            open: root.picking-agent;
+            back-openness: root.back-openness(BackPage.picker);
+            navigation-duration: root.back-duration(BackPage.picker);
+            workspace-name: root.workspaces[root.selected-workspace].name;
+            agents: root.available-agents;
+            chosen(harness) => { root.launch(root.selected-workspace, harness); }
+            dismissed => { root.request-back(); }
+        }
+    }
+}
+
+export component ForegroundPane inherits PhoneWindow {
+    in property <bool> platform-back;
+    native-back-enabled: root.platform-back;
+    out property <bool> handle-back: root.can-handle-back;
+    callback back-availability-changed(bool);
+    changed handle-back => { root.back-availability-changed(root.handle-back); }
+    public function back-started(edge: int) { root.start-back-gesture(); }
+    public function back-progressed(progress: float) { root.update-back-gesture(progress); }
+    public function back-cancelled() { root.cancel-back-gesture(); }
+    public function back-interrupted() { root.interrupt-back(); }
+    public function back-invoked() { root.deliver-back(); }
+
+    in property <bool> manual-connection;
+    in property <bool> device-key-controls;
+    in property <bool> active;
+    in property <bool> can-connect: true;
+    in property <string> message: "Connecting to pane…";
+    in property <string> key-fingerprint;
+    callback identity-changed(string);
+    changed key-fingerprint => { root.identity-changed(root.key-fingerprint); }
+    in property <string> device-public-key;
+    in property <bool> profile-busy;
+    in-out property <bool> profile-open;
+    in property <HostDraft> profile-initial;
+    in property <string> profile-error;
+    callback edit-remote(string);
+    callback remove-remote(string);
+    callback save-profile(HostDraft);
+    callback cancel-profile();
+    in property <CatalogRoute> route;
+    in property <CatalogSessions> catalog-sessions;
+    in property <CatalogOverview> catalog-overview;
+    in property <[SavedRemote]> saved-hosts;
+    in property <[ConnectedRemote]> connected-hosts;
+    in property <[RemoteConnection]> host-connections;
+    in property <string> host-verification-id;
+    in property <string> host-verification-fingerprint;
+    in property <string> host-verification-endpoint;
+    callback resolve-host-verification(string, bool);
+    in property <string> password-enrollment-id;
+    in property <string> password-enrollment-endpoint;
+    callback submit-password-enrollment(string, string, bool);
+    callback cancel-password-enrollment(string);
+    in property <string> catalog-status;
+    in property <string> notification-notice;
+    in property <bool> push-supported;
+    in property <bool> push-busy;
+    in property <bool> push-hosts-ready;
+    in property <bool> push-permission-needed;
+    in property <string> push-status;
+    in property <[PushDistributor]> push-distributors;
+    in property <[PushHost]> push-hosts;
+    callback open-settings();
+    callback push-platform-changed();
+    callback push-permission();
+    callback open-distributor-listing();
+    callback push-pair(string, string, string);
+    callback push-list(string);
+    callback push-revoke(string, string, string);
+    in property <[bool]> expanded-workspaces;
+    in-out property <string> locate-workspace;
+    in-out property <length> workspace-scroll;
+    callback manage-sessions();
+    callback toggle-session(string, string, bool);
+    callback open-session(string, string, string);
+    callback open-pane(string, string);
+    callback toggle-workspace(string, bool);
+    callback open-workspace-chat(string);
+    in property <bool> creating-workspace-content;
+    in property <string> workspace-creation-error;
+    in-out property <bool> workspace-form-open;
+    callback create-shell(string);
+    callback create-workspace(string) -> string;
+    in property <bool> reading-chat;
+    in property <string> chat-session;
+    in property <string> chat-workspace;
+    in property <string> chat-channel-id;
+    in property <int> chat-channel: -1;
+    in property <[ChannelChoice]> chat-channels;
+    in property <string> chat-channels-action-label;
+    in property <[ChatPage]> chat-history;
+    in property <[ChatRow]> chat-inserted;
+    in property <int> chat-history-revision;
+    in property <bool> chat-older;
+    in property <bool> chat-newer;
+    in property <bool> chat-busy;
+    in property <bool> chat-live;
+    in property <bool> chat-cached;
+    in property <bool> chat-can-retry;
+    in property <bool> chat-writable;
+    in property <bool> chat-draft-editable;
+    in property <bool> chat-can-send;
+    in property <bool> native-focus-commits-preedit;
+    in property <bool> chat-can-discard;
+    in property <string> chat-post-status;
+    out property <bool> chat-following-latest: connected-chat.follow-latest;
+    out property <length> chat-anchor: connected-chat.anchor;
+    in property <string> chat-error;
+    callback read-page(int);
+    callback retry-chat();
+    callback edit-chat-draft(string, string) -> string;
+    callback restore-chat-draft(string);
+    restore-chat-draft(text) => { connected-chat.replace-draft(text); }
+    callback submit-chat-post(string);
+    callback discard-chat-draft(string);
+    callback restore-chat-anchor(length, bool);
+    restore-chat-anchor(offset, following) => { connected-chat.restore-anchor(offset, following); }
+    callback choose-chat-channel(string);
+    callback page-chat-channels();
+    callback navigate-back();
+    callback outgoing-finished(OutgoingPage);
+    in property <bool> pane-paused;
+    callback resume-pane();
+    in property <string> pane-session;
+    in property <string> pane-workspace;
+    in property <string> pane-name;
+    in property <bool> hardware-keyboard: true;
+    in property <bool> terminal-input-enabled;
+    in property <string> terminal-input-status;
+    callback terminal-text(string);
+    callback terminal-submit(string) -> bool;
+    callback terminal-key(string, int, bool);
+    private property <bool> pane-active: root.manual-connection && root.watching && root.can-connect
+        && !root.reading-chat && !root.profile-open;
+    private property <bool> hardware-input: root.pane-active && root.hardware-keyboard
+        && !root.pane-paused && Recording.columns > 0;
+    private property <bool> software-composer: root.pane-active && !root.hardware-keyboard && !root.pane-paused;
+    private property <bool> terminal-keyboard-visible: root.software-composer && root.virtual-keyboard-size.height > 0px;
+    changed terminal-keyboard-visible => {
+        // Android can dismiss the IME without passing Back to Slint.
+        if (!root.terminal-keyboard-visible && root.pane-active) { root.focus-pane-or-navigation(); }
+    }
+    changed hardware-input => {
+        if (root.hardware-input || pane-keys.has-focus) { root.focus-pane-or-navigation(); }
+    }
+    function focus-pane-or-navigation() {
+        if (root.hardware-input) { pane-keys.focus(); }
+        else { root.focus-navigation(); }
+    }
+    in property <bool> key-busy;
+    in property <bool> key-error;
+    private property <bool> watching: root.route == CatalogRoute.pane;
+    private property <bool> outgoing-opening;
+    private property <bool> outgoing-paused;
+    private property <string> outgoing-message;
+    private property <string> outgoing-status;
+    private property <string> outgoing-pane-session;
+    private property <string> outgoing-pane-workspace;
+    private property <string> outgoing-pane-name;
+    callback manage-key(bool);
+    callback toggle-connection(string, bool);
+    callback retry-connection(string);
+    pure callback remote-connection([RemoteConnection], string) -> RemoteConnection;
+    pure callback remote-notice([RemoteConnection]) -> string;
+    pure callback connected-index([ConnectedRemote], string) -> int;
+    pure callback has-shown-sessions([ConnectedRemote]) -> bool;
+    title: "Bkpr · Foreground pane";
+    preferred-width: 430px;
+    preferred-height: 840px;
+    back-page: !root.manual-connection ? BackPage.none
+        : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
+        : root.host-verification-id != "" || root.password-enrollment-id != "" ? BackPage.remote-modal
+        : root.workspace-form-open ? BackPage.new-workspace
+        : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
+        : root.watching ? BackPage.pane
+        : root.route == CatalogRoute.manage ? BackPage.manage
+        : root.route == CatalogRoute.settings ? BackPage.settings
+        : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
+    back-parent: root.back-page == BackPage.profile-confirmation ? BackPage.profile
+        : root.back-page == BackPage.profile ? BackPage.manage
+        : root.back-page == BackPage.remote-modal ? BackPage.manage
+        : root.back-page == BackPage.new-workspace ? BackPage.workspaces
+        : root.back-page == BackPage.channels ? BackPage.chat
+        : root.back-page == BackPage.pane || root.back-page == BackPage.chat ? BackPage.workspaces : BackPage.none;
+    page-openness: root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
+        : root.motion-page == BackPage.remote-modal ? catalog.remote-modal-openness
+        : root.motion-page == BackPage.profile ? live-profile.normal-openness
+        : root.motion-page == BackPage.new-workspace ? live-workspace-form.normal-openness
+        : root.motion-page == BackPage.channels ? connected-chat.normal-menu-openness
+        : root.motion-page == BackPage.chat ? live-chat.normal-openness
+        : root.motion-page == BackPage.pane ? live-pane.normal-openness
+        : root.motion-page == BackPage.manage ? catalog.manage-openness
+        : root.motion-page == BackPage.settings ? live-settings.normal-openness : catalog.workspace-openness;
+    back-allowed: root.can-connect && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy);
+    commit-back => {
+        if (root.host-verification-id != "") {
+            root.resolve-host-verification(root.host-verification-id, false);
+        } else if (root.password-enrollment-id != "") {
+            root.cancel-password-enrollment(root.password-enrollment-id);
+        } else if (root.workspace-form-open) {
+            root.workspace-form-open = false;
+        } else if (root.profile-open) {
+            profile.go-back();
+        } else if (root.reading-chat && connected-chat.channels-open) {
+            connected-chat.channels-open = false;
+        } else {
+            if (root.reading-chat) { connected-chat.prepare-to-leave(); }
+            root.outgoing-message = root.message;
+            root.outgoing-opening = root.route == CatalogRoute.opening-session;
+            if (root.watching) {
+                root.outgoing-paused = root.pane-paused;
+                root.outgoing-status = root.terminal-input-status;
+                root.outgoing-pane-session = root.pane-session;
+                root.outgoing-pane-workspace = root.pane-workspace;
+                root.outgoing-pane-name = root.pane-name;
+            }
+            root.navigate-back();
+        }
+    }
+    back-settled(page) => {
+        root.outgoing-message = "";
+        root.outgoing-status = "";
+        root.outgoing-pane-session = "";
+        root.outgoing-pane-workspace = "";
+        root.outgoing-pane-name = "";
+        if (page == BackPage.pane) { root.outgoing-finished(OutgoingPage.pane); }
+        else if (page == BackPage.chat) { root.outgoing-finished(OutgoingPage.chat); }
+        else if (page == BackPage.workspaces) { root.outgoing-finished(OutgoingPage.workspaces); }
+    }
+    changed route => {
+        root.invalidate-back-preview();
+        if (!root.profile-open) { root.focus-pane-or-navigation(); }
+    }
+    changed profile-open => { if (!root.profile-open) { root.focus-pane-or-navigation(); } }
+    changed pane-paused => { root.invalidate-back-preview(); }
+    changed chat-channel-id => { root.invalidate-back-preview(); }
+    changed profile-initial => { root.invalidate-back-preview(); }
+    public function restore-navigation-focus() { root.focus-navigation(); }
+    catalog := ForegroundCatalog {
+        width: root.usable-width; height: root.usable-height;
+        visible: root.manual-connection;
+        enabled: root.can-connect && root.navigation-ready && !root.profile-open && !root.reading-chat && !root.watching;
+        route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
+        manage-back-openness: root.back-openness(BackPage.manage);
+        workspace-back-openness: root.back-openness(BackPage.workspaces);
+        closing-opening-session: root.leaving(BackPage.workspaces) && root.outgoing-opening;
+        saved-hosts: root.saved-hosts; connected-hosts: root.connected-hosts;
+        host-connections: root.host-connections; catalog-status: root.catalog-status;
+        host-verification-id: root.host-verification-id;
+        host-verification-fingerprint: root.host-verification-fingerprint;
+        host-verification-endpoint: root.host-verification-endpoint;
+        password-enrollment-id: root.password-enrollment-id;
+        password-enrollment-endpoint: root.password-enrollment-endpoint;
+        remote-modal-back-openness: root.back-openness(BackPage.remote-modal);
+        remote-modal-duration: root.back-duration(BackPage.remote-modal);
+        resolve-host-verification(id, trust) => { root.resolve-host-verification(id, trust); }
+        submit-password-enrollment(id, password, install-key) => { root.submit-password-enrollment(id, password, install-key); }
+        cancel-password-enrollment(id) => { root.cancel-password-enrollment(id); }
+        notification-notice: root.notification-notice;
+        expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
+        workspace-scroll <=> root.workspace-scroll;
+        active: root.active;
+        message: root.leaving(BackPage.workspaces) || root.leaving(BackPage.manage) ? root.outgoing-message : root.message;
+        profile-busy: root.profile-busy; profile-error: root.profile-error;
+        device-key-controls: root.device-key-controls;
+        key-busy: root.key-busy; key-error: root.key-error;
+        key-fingerprint: root.key-fingerprint; device-public-key: root.device-public-key;
+        manage-sessions => { root.manage-sessions(); }
+        open-settings => { root.open-settings(); }
+        toggle-session(host, id, attached) => { root.toggle-session(host, id, attached); }
+        open-session(host, id, workspace) => { root.open-session(host, id, workspace); }
+        open-pane(workspace, pane) => { root.open-pane(workspace, pane); }
+        toggle-workspace(id, expanded) => { root.toggle-workspace(id, expanded); }
+        open-workspace-chat(id) => { root.open-workspace-chat(id); }
+        creating: root.creating-workspace-content;
+        workspace-form-open <=> root.workspace-form-open;
+        create-shell(id) => { root.create-shell(id); }
+        toggle-connection(id, desired) => { root.toggle-connection(id, desired); }
+        retry-connection(id) => { root.retry-connection(id); }
+        edit-remote(id) => { root.edit-remote(id); }
+        remove-remote(id) => { root.remove-remote(id); }
+        connected-index(hosts, id) => { return root.connected-index(hosts, id); }
+        remote-connection(hosts, id) => { return root.remote-connection(hosts, id); }
+        remote-notice(hosts) => { return root.remote-notice(hosts); }
+        has-shown-sessions(hosts) => { return root.has-shown-sessions(hosts); }
+        manage-key(forget) => { root.manage-key(forget); }
+        back => { root.request-back(); }
+    }
+    live-workspace-form := RouteCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.workspace-form-open;
+        back-openness: root.back-openness(BackPage.new-workspace);
+        NewWorkspacePage {
+            width: parent.width; height: parent.height;
+            session-name: root.catalog-overview.session-name;
+            active: root.workspace-form-open && root.can-connect;
+            busy: root.creating-workspace-content;
+            live: true; server-error: root.workspace-creation-error;
+            create(name) => { return root.create-workspace(name); }
+            cancel => { root.request-back(); }
+        }
+    }
+    live-settings := SettingsCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.manual-connection && root.route == CatalogRoute.settings;
+        enabled: root.can-connect && root.navigation-ready;
+        back-openness: root.back-openness(BackPage.settings);
+        push-supported: root.push-supported; push-busy: root.push-busy;
+        hosts-ready: root.push-hosts-ready; permission-needed: root.push-permission-needed;
+        push-status: root.push-status; distributors: root.push-distributors; hosts: root.push-hosts;
+        push-permission => { root.push-permission(); }
+        open-distributor-listing => { root.open-distributor-listing(); }
+        push-pair(host, distributor, cidrs) => { root.push-pair(host, distributor, cidrs); }
+        push-list(host) => { root.push-list(host); }
+        push-revoke(host, destination, generation) => { root.push-revoke(host, destination, generation); }
+        back => { root.request-back(); }
+    }
+    live-pane := RouteCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.watching || !root.manual-connection;
+        back-openness: root.back-openness(BackPage.pane);
+        property <bool> retiring: root.leaving(BackPage.pane);
+        property <bool> paused: self.retiring ? root.outgoing-paused : root.pane-paused;
+        property <string> input-status: self.retiring ? root.outgoing-status : root.terminal-input-status;
+        VerticalLayout {
+            width: parent.width; height: parent.height;
+            TerminalHeader {
+                visible: root.manual-connection;
+                height: self.visible ? 60px : 0px;
+                session-name: live-pane.retiring ? root.outgoing-pane-session : root.pane-session;
+                workspace-name: live-pane.retiring ? root.outgoing-pane-workspace : root.pane-workspace;
+                pane-name: live-pane.retiring ? root.outgoing-pane-name : root.pane-name;
+                can-go-back: root.can-connect && root.watching;
+                back => { root.request-back(); }
+            }
+            pane-keys := TerminalKeys {
+                vertical-stretch: 1;
+                enabled: root.hardware-input;
+                text-input(text) => { root.terminal-text(text); }
+                named-key(name, modifiers, repeat) => { root.terminal-key(name, modifiers, repeat); }
+                TerminalWell {
+                    if Recording.columns > 0: TerminalScene {}
+                    if Recording.columns == 0: VerticalLayout {
+                        x: 16px; width: max(0px, parent.width - 32px);
+                        y: max(0px, (parent.height - self.height) / 2);
+                        height: self.preferred-height;
+                        spacing: 12px;
+                        Text {
+                            text: live-pane.retiring ? root.outgoing-message : root.message;
+                            color: Theme.ink; wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        if live-pane.paused: HorizontalLayout {
+                            alignment: center;
+                            PillButton {
+                                caption: "Resume watching"; label: self.caption;
+                                enabled: root.pane-active;
+                                activated => { root.resume-pane(); }
+                            }
+                        }
+                    }
+                }
+            }
+            if (root.pane-active || live-pane.retiring) && live-pane.input-status != "": HorizontalLayout {
+                height: 40px;
+                padding-left: 12px; padding-right: 12px;
+                Text {
+                    text: live-pane.input-status;
+                    color: Theme.secondary; font-size: 13px;
+                    min-width: 0px; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                    accessible-live-region: polite;
+                }
+            }
+            if (root.pane-active || live-pane.retiring) && !root.hardware-keyboard && !live-pane.paused: VerticalLayout {
+                height: self.preferred-height;
+                padding: 12px;
+                Composer {
+                    placeholder: "Type into pane";
+                    action-label: "Enter";
+                    literal-input: true;
+                    commit-by-blurring: root.native-focus-commits-preedit;
+                    editor-enabled: root.software-composer && root.terminal-input-enabled;
+                    can-submit: self.editor-enabled && (!self.composing || root.native-focus-commits-preedit);
+                    relinquish-focus => { root.focus-navigation(); }
+                    submit => {
+                        if (root.software-composer && root.terminal-submit(self.text)) { self.text = ""; }
+                    }
+                }
+            }
+        }
+    }
+    live-chat := RouteCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.reading-chat;
+        back-openness: root.back-openness(BackPage.chat);
+        connected-chat := WorkspaceChat {
+            width: parent.width; height: parent.height;
+            active: root.reading-chat && root.can-connect;
+            back-openness: root.back-openness(BackPage.channels);
+            navigation-duration: root.back-duration(BackPage.channels);
+            connected: true; writable: root.chat-writable;
+            draft-editable: root.chat-draft-editable;
+            native-focus-commits-preedit: root.native-focus-commits-preedit;
+            can-send: root.chat-can-send; can-discard: root.chat-can-discard; post-status: root.chat-post-status;
+            session-name: root.chat-session; workspace-name: root.chat-workspace;
+            channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
+            channels-action-label: root.chat-channels-action-label;
+            history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
+            has-older: root.chat-older; has-newer: root.chat-newer;
+            busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
+            cached: root.chat-cached; can-retry: root.chat-can-retry;
+            back => { root.request-back(); }
+            select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
+            edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }
+            post(text) => { root.submit-chat-post(root.chat-channel-id); }
+            discard-draft => { root.discard-chat-draft(root.chat-channel-id); }
+            channels-action => { root.page-chat-channels(); }
+            older => { root.read-page(-1); }
+            newer => { root.read-page(1); }
+            retry => { root.retry-chat(); }
+        }
+    }
+    live-profile := RouteCard {
+        width: root.usable-width; height: root.usable-height;
+        open: root.profile-open;
+        back-openness: root.back-openness(BackPage.profile);
+        profile := HostProfilePage {
+            width: parent.width; height: parent.height;
+            active: root.profile-open; initial: root.profile-initial; busy: root.profile-busy || !root.can-connect;
+            confirmation-back-openness: root.back-openness(BackPage.profile-confirmation);
+            confirmation-duration: root.back-duration(BackPage.profile-confirmation);
+            back => { root.request-back(); }
+            error-message: root.profile-error;
+            save(value) => { root.save-profile(value); }
+            cancel => { root.cancel-profile(); }
+        }
+    }
+}

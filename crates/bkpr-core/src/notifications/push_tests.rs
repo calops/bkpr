@@ -471,6 +471,19 @@ fn filter_update_is_idempotent_and_never_replays_history() {
     assert_eq!(updated["destination_id"], old.destination_id);
     assert!(updated["generation"].as_u64().unwrap() > old.generation);
     assert_eq!(updated, store.push_request(request, 6).unwrap());
+    let listing = store.push_request(PushRequest::List {}, 6).unwrap();
+    let active = listing["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["state"] == "active")
+        .unwrap();
+    assert_eq!(active["generation"], updated["generation"]);
+    assert_eq!(active["subscription_generation"], old.generation);
+    assert_eq!(
+        active["challenge_expires_at_ms"],
+        receipt["challenge_expires_at_ms"]
+    );
     assert_eq!(
         store
             .connection

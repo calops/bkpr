@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bkpr mobile design preview</title>
+  <meta name="color-scheme" content="light dark">
+  <link data-trunk rel="copy-file" href="../../assets/logo/bkpr-favicon-light.svg">
+  <link data-trunk rel="copy-file" href="../../assets/logo/bkpr-favicon-dark.svg">
+  <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/NOTICE">
+  <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/MaterialDesign-LICENSE">
+  <link data-trunk rel="copy-file" href="../../crates/bkpr-client/assets/Apache-2.0.txt">
+  <link data-trunk rel="copy-file" href="JetBrainsMono-NerdFont-OFL.txt">
+  <link data-trunk rel="copy-file" href="JetBrainsMono-NerdFont-NOTICE">
+  <link data-trunk rel="copy-file" href="compare.html">
+  <link rel="icon" type="image/svg+xml" href="bkpr-favicon-light.svg">
+  <link rel="icon" type="image/svg+xml" href="bkpr-favicon-dark.svg" media="(prefers-color-scheme: dark)">
+  <script>
+    (() => {
+      const frame = window.frameElement;
+      const comparison = frame && window.parent.bkprPreviewComparison;
+      const options = new URLSearchParams(location.search);
+      const bridge = {
+        isComparison: () => Boolean(comparison),
+        replayReference: () => options.get("reference") === "1",
+        replaySelected: index => comparison?.replaySelected(frame, index),
+        replayReady(show, last, stats, open) {
+          window.bkprReplay = { show, lastIndex: () => last, stats: () => JSON.parse(stats()) };
+          if (options.get("replay") === "1") queueMicrotask(open);
+        },
+        navigated: (...args) => comparison.navigated(frame, ...args),
+        created: (...args) => comparison.changed(frame, "addSample", args),
+        workspace_created: (...args) => comparison.changed(frame, "addWorkspace", args),
+        posted: (...args) => comparison.changed(frame, "addMessage", args),
+        attachment_changed: (...args) => comparison.changed(frame, "setAttachment", args),
+        configured: (...args) => comparison.changed(frame, "saveRemote", args),
+        connection_changed: (...args) => comparison.changed(frame, "setRemoteConnection", args),
+        remote_removed: (...args) => comparison.changed(frame, "removeRemote", args),
+        ready(showView, addSample, addMessage, setAttachment, saveRemote, setRemoteConnection, removeRemote, addWorkspace) {
+          queueMicrotask(() => {
+            bridge.showView = showView;
+            bridge.addSample = addSample;
+            bridge.addMessage = addMessage;
+            bridge.setAttachment = setAttachment;
+            bridge.saveRemote = saveRemote;
+            bridge.setRemoteConnection = setRemoteConnection;
+            bridge.removeRemote = removeRemote;
+            bridge.addWorkspace = addWorkspace;
+            comparison.ready(frame, bridge);
+          });
+        },
+      };
+      window.bkprPreviewBridge = bridge;
+    })();
+  </script>
+  <link data-trunk rel="rust" href="Cargo.toml">
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: light-dark(#fafafa, #131313);
+    }
+
+    canvas {
+      display: block;
+      /* Keep the browser viewport in charge of sizing over Winit's inline requests. */
+      width: 100% !important;
+      height: 100% !important;
+    }
+  </style>
+</head>
+<body>
+  <noscript>Enable JavaScript to run the Bkpr mobile design preview.</noscript>
+  <canvas id="canvas" aria-label="Bkpr mobile design preview"></canvas>
+</body>
+</html>

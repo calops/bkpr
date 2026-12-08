@@ -2317,6 +2317,7 @@ Every platform build must succeed before publishing a tagged release or
 advancing `unstable`; release tags also require the macOS installer checks.
 Branch dispatch runs the package builds and loader checks without publishing
 or advancing `unstable`.
+Every PR and push to `main` runs the three native package builds and loader checks with read-only Cachix access. New commits cancel superseded builds for the same PR or branch, not builds for other PRs or release tags.
 Historical versions remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Workspace channel API

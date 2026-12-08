@@ -127,6 +127,9 @@ for (const [name, t] of Object.entries(THEMES)) {
   for (const [file, svg] of Object.entries(files)) writeFileSync(join(outDir, file), svg);
 }
 
+const notification = doc(beeView, 512, 512, bee({ ink: "#20242C", fill: "#F1ECE0" }, "#F2A516"));
+writeFileSync(join(outDir, "bkpr-notification.svg"), notification);
+
 if (clientAssets) {
   // Sidebar project colors tint alpha only; black details in the mask become cutouts.
   const mask = `<mask id="bee" maskUnits="userSpaceOnUse" x="-9" y="-11" width="18" height="18">
@@ -135,9 +138,8 @@ if (clientAssets) {
   <rect x="-9" y="-11" width="18" height="18" mask="url(#bee)"/>`;
   writeFileSync(join(clientAssets, "bee.svg"), doc("-7.3 -9.2 15.5 15.5", 18, 18, mask));
 
-  const color = bee({ ink: "#20242C", fill: "#F1ECE0" }, "#F2A516");
   execFileSync("magick", [
     "-background", "none", "svg:-", "-resize", "256x256", "-strip",
     `PNG32:${join(clientAssets, "bkpr-notification.png")}`,
-  ], { input: doc(beeView, 512, 512, color) });
+  ], { input: notification });
 }

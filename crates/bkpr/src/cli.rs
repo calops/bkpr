@@ -275,6 +275,11 @@ pub fn command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("__remote-notifications")
+                .hide(true)
+                .arg(Arg::new("stdio").long("stdio").required(true).action(ArgAction::SetTrue)),
+        )
+        .subcommand(
             Command::new("keyboard")
                 .about("Send an explicit physical keyboard probe")
                 .arg(Arg::new("payload").required(true)),
@@ -453,7 +458,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
             bail!("frontend options are only valid for a TUI attachment");
         }
     }
-    if has_remote || matches!(name, "remote" | "__remote-helper") {
+    if has_remote
+        || matches!(
+            name,
+            "remote" | "__remote-helper" | "__remote-notifications"
+        )
+    {
         for option in [
             "socket",
             "state-root",
@@ -501,6 +511,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
             }
         } else if name == "__remote-helper" && matches.contains_id("session") {
             bail!("the remote helper's target is carried by its handshake");
+        } else if name == "__remote-notifications" && matches.contains_id("session") {
+            bail!("notification management uses only the canonical host endpoint");
         }
     }
     if name == "resume"

@@ -1,0 +1,180 @@
+import { CardDivider, HostLabel, Panel, PillButton, SwitchControl } from "controls.slint";
+import { SessionFixture } from "session-card.slint";
+import { Theme } from "theme.slint";
+import { Spinner } from "std-widgets.slint";
+
+export enum RemoteConnectionStatus { off, connecting, retrying, connected, error }
+
+export component HostCard inherits Panel {
+    in property <string> host-id;
+    in property <string> address;
+    in property <string> user;
+    in property <string> identity;
+    in property <[int]> available;
+    in property <[SessionFixture]> sessions;
+    in property <[bool]> attachment-flags;
+    in property <bool> enabled;
+    in property <bool> connectable;
+    in property <bool> editable;
+    in property <bool> desired-enabled;
+    in property <RemoteConnectionStatus> connection-status;
+    in property <bool> connection-busy;
+    in property <string> connection-message;
+    in property <[bool]> running;
+    in property <bool> live;
+    in property <string> empty-text;
+    callback toggle-connection(bool);
+    callback retry-connection();
+    callback edit();
+    callback remove();
+    callback toggle(int, bool);
+    callback reveal(length, length);
+    preferred-height: contents.preferred-height;
+    private property <string> confirming-id;
+    private property <bool> confirming: root.confirming-id != "" && root.confirming-id == root.host-id;
+    private property <bool> connected: root.connection-status == RemoteConnectionStatus.connected;
+    private property <bool> failed: root.connection-status == RemoteConnectionStatus.error;
+    private property <string> status-text: root.connected ? "Connected"
+        : root.failed ? "Connection failed"
+        : root.connection-status == RemoteConnectionStatus.retrying ? "Retrying…"
+        : root.connection-status == RemoteConnectionStatus.connecting ? "Connecting…"
+        : root.desired-enabled ? "Waiting to connect" : "";
+    changed enabled => { if (!root.enabled) { root.confirming-id = ""; } }
+    changed host-id => { root.confirming-id = ""; }
+
+    contents := VerticalLayout {
+        padding: 4px;
+        HorizontalLayout {
+            height: root.status-text == "" ? 46px : 63px;
+            spacing: 4px; padding-left: 10px;
+            VerticalLayout {
+                alignment: center; horizontal-stretch: 1;
+                HostLabel { host: root.address; min-width: 0px; }
+                Text {
+                    text: root.user; font-family: Theme.mono; font-size: 12px;
+                    color: Theme.muted; overflow: elide; min-width: 0px;
+                }
+                Text {
+                    text: root.status-text;
+                    visible: self.text != "";
+                    color: root.connected ? Theme.green : root.failed ? Theme.error : Theme.secondary;
+                    font-size: 13px; overflow: elide; min-width: 0px;
+                    accessible-label: root.identity + ": " + self.text;
+                    accessible-live-region: polite;
+                }
+            }
+            connection-switch := SwitchControl {
+                width: self.track-space + 38px;
+                enabled: root.enabled && root.connectable;
+                checked: root.desired-enabled;
+                label: "Connect to " + root.identity;
+                toggled(desired) => { root.toggle-connection(desired); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+                Text {
+                    x: 8px; width: parent.width - parent.track-space - self.x;
+                    text: root.desired-enabled ? "On" : "Off";
+                    color: parent.enabled ? Theme.ink : Theme.muted;
+                    horizontal-alignment: right; vertical-alignment: center; font-size: 13px;
+                    accessible-role: none;
+                }
+            }
+        }
+        if root.connection-busy || root.connection-message != "": HorizontalLayout {
+            padding-left: 10px; padding-right: 10px;
+            spacing: 7px;
+            if root.connection-busy && root.enabled: Spinner {
+                width: 18px; height: 18px; indeterminate: true; accessible-role: none;
+            }
+            Text {
+                text: root.connection-message;
+                color: root.failed ? Theme.error : Theme.secondary; font-size: 13px; wrap: char-wrap;
+                min-width: 0px;
+                accessible-live-region: polite;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 6px;
+            alignment: center;
+            if root.failed: PillButton {
+                caption: "Retry"; label: "Retry " + root.identity;
+                icon: @image-url("../icons/retry.svg");
+                primary: true;
+                enabled: root.enabled && root.editable;
+                activated => {
+                    if (self.action-has-focus) { connection-switch.focus-action(); }
+                    root.retry-connection();
+                }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+            PillButton {
+                caption: "Edit"; label: "Edit remote " + root.identity;
+                icon: @image-url("../icons/edit.svg");
+                enabled: root.enabled && root.editable;
+                activated => { root.edit(); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+            delete-button := PillButton {
+                caption: "Delete"; label: "Delete remote " + root.identity;
+                icon: @image-url("../icons/trash.svg");
+                enabled: root.enabled && root.editable && !root.confirming;
+                activated => { root.confirming-id = root.host-id; }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+        }
+        if root.confirming: VerticalLayout {
+            padding-left: 10px; padding-right: 10px; padding-bottom: 5px;
+            spacing: 4px;
+            Text {
+                text: "Delete remote? This disconnects it and removes its saved profile. Your device key and remote sessions are unchanged.";
+                color: Theme.ink; font-size: 13px; wrap: word-wrap;
+                accessible-live-region: polite;
+            }
+            HorizontalLayout {
+                alignment: center; spacing: 6px;
+                PillButton {
+                    caption: "Cancel"; label: "Cancel deleting remote " + root.identity;
+                    icon: @image-url("../icons/cancel.svg");
+                    enabled: root.enabled && root.editable;
+                    init => { self.focus-action(); }
+                    activated => {
+                        root.confirming-id = "";
+                        delete-button.focus-action();
+                    }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
+                PillButton {
+                    caption: "Delete remote"; label: "Confirm deleting remote " + root.identity;
+                    icon: @image-url("../icons/trash.svg");
+                    enabled: root.enabled && root.editable;
+                    activated => {
+                        root.confirming-id = "";
+                        root.remove();
+                    }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
+            }
+        }
+        if root.connected: CardDivider {}
+        for index in (root.connected ? root.available : []): SwitchControl {
+            enabled: root.enabled && (!root.live || root.running[index]);
+            height: 48px;
+            checked: root.attachment-flags[index];
+            label: root.sessions[index].name + " on " + root.identity
+                + (root.live ? (root.running[index] ? ", running" : ", stopped") : "");
+            toggled(attached) => { root.toggle(index, attached); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: parent.track-space; spacing: 8px;
+                Text { text: root.sessions[index].name; color: root.live && !root.running[index] ? Theme.muted : Theme.ink; font-size: 16px; font-weight: 650; vertical-alignment: center; min-width: 0px; horizontal-stretch: 1; overflow: elide; }
+                if root.live: Text {
+                    text: root.running[index] ? "Running" : "Stopped";
+                    color: Theme.muted; font-size: 12px; vertical-alignment: center; accessible-role: none;
+                }
+            }
+        }
+        if root.connected && root.available.length == 0 && root.empty-text != "": HorizontalLayout {
+            padding-left: 12px; padding-right: 12px; padding-top: 10px; padding-bottom: 10px;
+            Text { text: root.empty-text; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+        }
+    }
+}

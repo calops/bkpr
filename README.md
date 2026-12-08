@@ -281,6 +281,47 @@ cache; Bkpr rebuilds it as needed.
 - Bkpr doesn't migrate old Zellij sessions. Release notes through 0.4.2 cover
   the Zellij version.
 
+## Mobile UI design preview
+
+The preview opens on **Sessions**. Mobile sessions belong to remote hosts.
+**Manage sessions** lists configured SSH hosts. Toggle a session to attach or
+detach without stopping it. **Connect to new host** takes a hostname, SSH user
+and port. Try `demo@lab.example.test` on port `22` for another fixture; other
+profiles are saved in preview memory but not queried. Each attached session lists
+its host, waiting workspaces and unread notifications. Tap its name for its workspace
+list, or tap a workspace summary to open that list with its panes expanded.
+**New workspace** adds a named workspace with a sample shell to the current session.
+Back stays fixed while its view scrolls. Every pane opens the same **recorded**
+36×12 terminal sequence, not a live PTY. The terminal reserves a header for Back
+and its session, workspace and pane names. Use the replay controls to step through
+an edit, scroll, redraw, and Kitty image move, replacement and removal. Tap the
+frame counter to restart. Slint paints the engine's cell spans, styles, cursor
+and cropped image placements using bundled JetBrainsMono Nerd Font Mono.
+Resizing the preview scales that recorded grid; it does not reflow it or resize a remote pane.
+To regenerate the recording with the pinned native engine prepared, run
+`nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
+the checked-in scene and don't need Ghostty.
+Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
+**Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
+the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.
+**…** lists all channels; each keeps its own draft and posts.
+The composer stays visible while you scroll. Tapping a pane opens its terminal instead. **New shell** and
+**New agent** add sample panes to the selected workspace. All of this runs
+locally: no message delivery, process launches, agent discovery or Android SDK.
+
+Run `nix develop .#mobile -c mobile-preview`. The [single view](http://127.0.0.1:8417/)
+follows the system color scheme. The [comparison view](http://127.0.0.1:8417/compare.html)
+fits two complete 9:20 phone views inside the browser, showing the same selection
+in PaperColor Light and Dark. Both reload when you edit the Slint components in `gui/ui`.
+The [motion check](gui/preview/verify/replay.mjs) compares the rendered grid at
+three widths against independently captured full frames. The [Android host](gui/android/)
+packages this same offline UI. The separate [foreground lab](gui/android/README.md#foreground-ssh-lab)
+uses pinned SSH. Open a workspace chat to follow its live history or send a text post to a writable channel. Scroll up to read older posts without losing your place, or tap the down arrow above the composer to follow the tail again. Direct agent threads are read-only. Opening a chat does not mark messages read; watching a terminal does not send input or change its size.
+In **Manage sessions**, verify each remote's server key and turn on the remotes you want to use. The foreground app restores enabled remotes after restart and shows your selected sessions once it verifies them. Turning a remote off hides its sessions without forgetting their switches. Disconnecting or deleting a remote doesn't stop server-side sessions or affect other remotes.
+Open a live pane and type directly with a physical keyboard. Without one, edit a line in the composer below the grid, then send it with Enter or the arrow. Back returns to the workspace without disconnecting the host or clearing selected sessions. The app neither takes the size lease nor retries keys after an interrupted connection.
+The [Linux host](gui/foreground/) exercises that same chooser and renderer on a workstation.
+See the [delivery plan](gui/implementation-plan.md) for Android lifecycle, chat and notification acceptance.
+
 ## More
 
 - [Full reference](docs/reference.md): CLI, remote access, harnesses, controls,

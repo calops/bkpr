@@ -1,0 +1,396 @@
+import { Theme } from "theme.slint";
+import { ActionSurface, Caps, CardDivider, CardReveal, Panel, PillButton } from "controls.slint";
+
+export enum Harness { codex, claude, shell, unknown, omp, agy, opencode, cursor, copilot, aider, cline, goose, pi }
+export enum PaneState { waiting, running, idle, unknown, done, failed }
+export enum ProjectAccent { blue, violet, green }
+
+export struct ProjectFixture {
+    name: string,
+    accent: ProjectAccent,
+}
+
+export struct PaneFixture {
+    title: string,
+    harness: Harness,
+    status: PaneState,
+    branch: string,
+    project: ProjectFixture,
+    directory: string,
+}
+
+export struct SamplePost { author: string, body: string, own: bool }
+
+export struct WorkspaceFixture {
+    name: string,
+    session: int,
+    unread: int,
+    notification: string,
+    projects: [ProjectFixture],
+    panes: [PaneFixture],
+    desk: [SamplePost],
+    team: [SamplePost],
+}
+
+export global PaneStyle {
+    pure public function project-tint(project: ProjectFixture) -> color {
+        return project.accent == ProjectAccent.blue ? (Theme.dark ? Theme.accent : #005f87)
+            : project.accent == ProjectAccent.violet ? (Theme.dark ? Theme.info : #8700af)
+            : (Theme.dark ? Theme.green : #005faf);
+    }
+
+    pure public function harness-name(harness: Harness) -> string {
+        return harness == Harness.codex ? "Codex" : harness == Harness.claude ? "Claude"
+            : harness == Harness.shell ? "Shell" : harness == Harness.omp ? "Omp"
+            : harness == Harness.agy ? "Antigravity" : harness == Harness.opencode ? "OpenCode"
+            : harness == Harness.cursor ? "Cursor" : harness == Harness.copilot ? "Copilot"
+            : harness == Harness.aider ? "Aider" : harness == Harness.cline ? "Cline"
+            : harness == Harness.goose ? "Goose" : harness == Harness.pi ? "Pi" : "";
+    }
+
+    pure public function status-name(status: PaneState) -> string {
+        return status == PaneState.waiting ? "Waiting" : status == PaneState.running ? "Running"
+            : status == PaneState.done ? "Done" : status == PaneState.failed ? "Error"
+            : status == PaneState.idle ? "Idle" : "";
+    }
+
+    pure public function status-tint(status: PaneState) -> color {
+        return status == PaneState.waiting ? Theme.amber
+            : status == PaneState.running || status == PaneState.done ? Theme.green
+            : status == PaneState.failed ? Theme.error : Theme.muted;
+    }
+}
+
+export component HarnessMark inherits Image {
+    in property <Harness> harness;
+    source: root.harness == Harness.shell ? @image-url("../icons/terminal.svg")
+        : root.harness == Harness.claude ? @image-url("../icons/claude.svg")
+        : root.harness == Harness.codex ? @image-url("../icons/openai.svg")
+        : @image-url("../../../crates/bkpr-client/assets/bee.svg");
+    colorize: Theme.secondary;
+    accessible-role: none;
+}
+
+component PaneMark inherits Rectangle {
+    in property <bool> shell;
+    in property <color> tint;
+    in property <length> size: 15px;
+    width: root.size;
+    min-height: root.size;
+    if root.shell: HarnessMark { harness: Harness.shell; width: root.size; height: root.size; colorize: root.tint; }
+    if !root.shell: Image {
+        y: (parent.height - self.height) / 2;
+        width: root.size; height: root.size;
+        source: @image-url("../../../crates/bkpr-client/assets/bee.svg");
+        colorize: root.tint;
+    }
+}
+
+component StatusBadge inherits Rectangle {
+    in property <PaneState> status;
+    private property <color> tint: PaneStyle.status-tint(root.status);
+
+    width: contents.preferred-width;
+    height: 18px;
+
+    contents := HorizontalLayout {
+        spacing: 5px;
+
+        Rectangle {
+            width: 5px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 5px;
+                border-radius: 1px;
+                background: root.tint;
+            }
+        }
+        Text {
+            text: PaneStyle.status-name(root.status);
+            color: root.status == PaneState.idle ? Theme.muted : Theme.ink;
+            font-family: Theme.mono;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component PaneRow inherits ActionSurface {
+    in property <PaneFixture> pane;
+    in property <bool> compact;
+    in property <bool> restore-focus;
+    in property <bool> read-only;
+    in property <string> window-name;
+
+    private property <bool> has-branch: root.pane.branch != "";
+    private property <length> title-line-height: 22px;
+    private property <length> metadata-line-height: 16px;
+    private property <length> content-height: root.title-line-height + root.metadata-line-height + 1px;
+    private property <length> content-y: (root.height - root.content-height) / 2;
+    private property <length> state-width: 65px;
+
+    label: root.pane.title
+        + (root.window-name == "" ? "" : ", window " + root.window-name)
+        + (root.pane.harness == Harness.unknown ? "" : ", " + PaneStyle.harness-name(root.pane.harness))
+        + (root.pane.status == PaneState.unknown ? "" : ", " + PaneStyle.status-name(root.pane.status))
+        + (root.pane.project.name == "" ? "" : ", " + root.pane.project.name)
+        + (root.has-branch ? ", branch " + root.pane.branch : "");
+    height: root.compact ? 49px : 53px;
+    border-radius: Theme.card-radius;
+
+    changed restore-focus => {
+        if (root.restore-focus) { root.focus-action(); }
+    }
+
+    Rectangle {
+        x: 9px; width: 30px; height: 30px; border-radius: 10px;
+        background: (root.pane.project.name == "" ? Theme.secondary : PaneStyle.project-tint(root.pane.project)).with-alpha(Theme.dark ? 0.13 : 0.07);
+        PaneMark {
+            height: self.size;
+            shell: root.pane.harness == Harness.unknown || root.pane.harness == Harness.shell;
+            tint: root.pane.project.name == "" ? Theme.secondary : PaneStyle.project-tint(root.pane.project);
+        }
+    }
+
+    VerticalLayout {
+        x: 48px;
+        y: root.content-y;
+        width: parent.width - self.x - 11px;
+        height: root.content-height;
+        spacing: 1px;
+
+        HorizontalLayout {
+            height: root.title-line-height;
+            spacing: 6px;
+
+            Text {
+                text: root.pane.title;
+                color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 15px;
+                font-weight: 650;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            if root.pane.status != PaneState.unknown: StatusBadge {
+                status: root.pane.status;
+                width: root.state-width;
+                height: root.title-line-height;
+            }
+        }
+
+        HorizontalLayout {
+            height: root.metadata-line-height;
+            spacing: 6px;
+
+            Text {
+                text: root.has-branch ? root.pane.branch : root.window-name;
+                color: Theme.muted;
+                font-family: Theme.mono;
+                font-size: 12px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            if root.pane.harness != Harness.unknown: HorizontalLayout {
+                width: max(root.state-width, self.preferred-width); spacing: 4px; alignment: start;
+                HarnessMark { harness: root.pane.harness; width: 14px; height: root.metadata-line-height; }
+                Text {
+                    text: PaneStyle.harness-name(root.pane.harness);
+                    color: Theme.secondary;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+
+}
+
+
+export component WorkspaceCard inherits Panel {
+    in property <WorkspaceFixture> workspace;
+    in property <[PaneFixture]> added-panes;
+    in property <string> desk-preview;
+    in property <bool> compact;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <bool> can-create-shell: !root.read-only;
+    in property <bool> can-create-agent: !root.read-only;
+    in property <bool> creating;
+    in property <[string]> pane-windows;
+    in property <int> restore-pane: -1;
+    in-out property <bool> expanded;
+    callback toggle-expanded();
+    toggle-expanded => { root.expanded = !root.expanded; }
+    callback open-pane(int);
+    callback open-chat();
+    callback new-shell();
+    callback new-agent();
+    callback reveal(length, length);
+    public function focus-heading() { workspace-action.focus-action(); }
+
+    private property <int> pane-count: root.workspace.panes.length + root.added-panes.length;
+    private property <bool> narrow: root.width < 260px;
+    private property <color> chat-accent: Theme.dark ? Theme.accent : Theme.info;
+
+    changed restore-pane => {
+        if (root.enabled && root.restore-pane == -3) { chat-action.focus-action(); }
+    }
+
+    preferred-height: group.preferred-height;
+
+    group := VerticalLayout {
+        padding: 3px;
+        Rectangle {
+            height: workspace-heading.preferred-height;
+            workspace-action := ActionSurface {
+                border-radius: Theme.card-radius - 3px;
+                enabled: root.enabled;
+                label: (root.expanded ? "Collapse " : "Expand ") + root.workspace.name;
+                activated => { root.toggle-expanded(); }
+                focused => { root.reveal(self.absolute-position.y, self.height); }
+            }
+
+            Image {
+                x: 9px;
+                y: (root.compact ? 4px : 6px) + (heading-row.height - self.height) / 2;
+                source: @image-url("../../../crates/bkpr-client/assets/hive.svg");
+                colorize: Theme.secondary;
+                width: 17px;
+                height: 17px;
+                accessible-role: none;
+            }
+
+            workspace-heading := VerticalLayout {
+                padding-left: root.narrow ? 30px : 34px;
+                padding-right: root.narrow ? 8px : 11px;
+                padding-top: root.compact ? 4px : 6px;
+                padding-bottom: 8px;
+                spacing: 4px;
+
+                heading-row := HorizontalLayout {
+                    height: 44px;
+                    spacing: root.narrow ? 5px : 9px;
+
+                    Text {
+                        text: root.workspace.name;
+                        color: Theme.ink;
+                        font-family: Theme.mono;
+                        font-size: root.narrow ? 16px : 18px;
+                        font-weight: 750;
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+
+                    chat-action := PillButton {
+                        label: "Open chat for " + root.workspace.name;
+                        enabled: root.enabled;
+                        activated => { root.open-chat(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
+                        caption: "Open chat";
+                        icon: @image-url("../icons/comment.svg");
+                        primary: true;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: root.narrow ? 5px : 9px;
+                    for project in root.workspace.projects: Text {
+                        text: project.name;
+                        color: PaneStyle.project-tint(project);
+                        font-family: Theme.mono;
+                        font-size: root.narrow ? 12px : 13px;
+                        font-weight: 650;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Caps {
+                        text: root.pane-count + (root.read-only ? " running" : "")
+                            + (root.pane-count == 1 ? " pane" : " panes") + (root.expanded ? " ▾" : " ▸");
+                        font-size: 12px;
+                        letter-spacing: 0px;
+                        font-weight: 500;
+                    }
+                }
+                if !root.read-only: HorizontalLayout {
+                    height: 27px;
+                    spacing: 8px;
+                    Text {
+                        text: "#desk"; color: root.chat-accent;
+                        font-family: Theme.mono; font-weight: 650; font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: root.desk-preview; color: Theme.secondary;
+                        horizontal-stretch: 1; min-width: 0px; font-size: 13px;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                }
+            }
+        }
+
+        reveal := CardReveal {
+            expanded: root.expanded;
+            content-height: details.preferred-height;
+            details := VerticalLayout {
+                y: 0px;
+                height: self.preferred-height;
+                CardDivider {}
+                for index in (reveal.presenting ? root.pane-count : 0): PaneRow {
+                    pane: index < root.workspace.panes.length ? root.workspace.panes[index]
+                        : root.added-panes[index - root.workspace.panes.length];
+                    read-only: root.read-only;
+                    window-name: root.read-only ? root.pane-windows[index] : "";
+                    compact: root.compact;
+                    enabled: root.enabled && root.expanded;
+                    restore-focus: root.restore-pane == index;
+                    activated => { root.open-pane(index); }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                }
+                if root.read-only && root.pane-count == 0: Text {
+                    height: 45px; text: "No running panes in this workspace.";
+                    color: Theme.muted; font-size: 13px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+
+                if root.can-create-shell || root.can-create-agent: HorizontalLayout {
+                    height: 53px; alignment: center;
+                    padding-top: 4px; padding-bottom: 5px;
+                    spacing: 8px;
+                    if root.can-create-shell: PillButton {
+                        icon: @image-url("../icons/terminal.svg");
+                        caption: "New shell";
+                        label: self.caption + " in " + root.workspace.name;
+                        enabled: root.enabled && root.expanded && !root.creating;
+                        activated => { root.new-shell(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                    if root.can-create-agent: PillButton {
+                        private property <bool> restore-focus: root.enabled && root.restore-pane == -2;
+                        changed restore-focus => { if (self.restore-focus) { self.focus-action(); } }
+                        icon: @image-url("../../../crates/bkpr-client/assets/bee.svg");
+                        caption: "New agent";
+                        label: self.caption + " in " + root.workspace.name;
+                        enabled: root.enabled && root.expanded;
+                        activated => { root.new-agent(); }
+                        focused => { root.reveal(self.absolute-position.y, self.height); }
+                    }
+                }
+            }
+        }
+    }
+}

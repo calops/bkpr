@@ -1,0 +1,291 @@
+import { AdvancedOptions, BackButton, FormField, Panel, PillButton, SceneScroll } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct HostDraft {
+    address: string,
+    user: string,
+    binary: string,
+    pin: string,
+}
+
+export component HostProfilePage inherits Rectangle {
+    in property <HostDraft> initial;
+    in property <bool> active;
+    in property <bool> busy;
+    in property <string> error-message;
+    in property <float> confirmation-back-openness: -1;
+    in property <duration> confirmation-duration: Theme.navigation;
+    out property <float> normal-confirmation-openness: root.confirming-replacement ? 1 : 0;
+    private property <float> confirmation-openness: root.confirmation-back-openness >= 0
+        ? root.confirmation-back-openness : root.normal-confirmation-openness;
+    animate normal-confirmation-openness { duration: root.confirmation-duration; easing: Theme.curve; }
+    callback back();
+    callback save(HostDraft);
+    callback cancel();
+
+    private property <bool> has-profile: root.initial.address != "";
+    private property <bool> available: root.active && !root.busy;
+    out property <bool> confirming-replacement;
+    private property <bool> editing: !root.confirming-replacement;
+    private property <bool> focus-on-open;
+
+    public function focus-first() {
+        if (root.focus-on-open && root.available && root.editing) {
+            root.focus-on-open = false;
+            address.focus-entry();
+        }
+    }
+
+    function load-draft() {
+        root.confirming-replacement = false;
+        advanced.expanded = false;
+        address.text = root.initial.address;
+        user.text = root.initial.user;
+        binary.text = root.initial.binary;
+        pin.text = root.initial.pin;
+        scroll.scroll-by(scroll.body-height);
+    }
+
+    function submit() {
+        root.save({ address: address.text, user: user.text, binary: binary.text, pin: pin.text });
+    }
+
+    function confirm-replacement() {
+        root.confirming-replacement = true;
+        keep-editing.focus-action();
+    }
+
+    public function go-back() {
+        if (root.available) {
+            if (root.editing) { root.cancel(); }
+            else {
+                root.confirming-replacement = false;
+                right-action.focus-action();
+            }
+        }
+    }
+
+    init => { root.load-draft(); }
+    changed active => {
+        root.focus-on-open = root.active;
+        if (root.active) { root.load-draft(); root.focus-first(); }
+        else { root.confirming-replacement = false; }
+    }
+    changed initial => { if (root.active) { root.load-draft(); } }
+    changed busy => {
+        if (root.busy) { root.confirming-replacement = false; }
+        else { root.focus-first(); }
+    }
+    changed error-message => {
+        if (root.active && root.error-message != "") { scroll.scroll-by(-scroll.body-height); }
+    }
+
+    background: Theme.backdrop;
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.active && event.text == Key.Escape) {
+                if (!event.repeat) { root.back(); }
+                return accept;
+            }
+            return reject;
+        }
+
+        Text {
+            x: pinned-back.x + pinned-back.width + 8px;
+            width: max(0px, scroll.x + scroll.width - self.x - 14px);
+            y: pinned-back.y;
+            height: pinned-back.height;
+            text: "SSH host profile";
+            color: Theme.ink;
+            font-size: 26px;
+            font-weight: 650;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        scroll := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            y: pinned-back.y + pinned-back.height;
+            width: min(parent.width, 574px);
+            height: max(0px, parent.height - self.y);
+            enabled: root.available && root.editing;
+            clip: true;
+            body-height: content.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
+
+            content := VerticalLayout {
+                y: 0px;
+                width: scroll.width;
+                height: self.preferred-height;
+                padding: 14px;
+
+                Panel {
+                    preferred-height: form.preferred-height;
+                    form := VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Save this SSH endpoint on this device. Saving does not open a connection.";
+                            min-width: 0px;
+                            color: Theme.secondary;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            height: 18px;
+                            text: root.busy ? "Checking saved profile…" : "";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            accessible-live-region: polite;
+                        }
+
+                        address := FormField {
+                            label: "Address";
+                            enabled: root.available && root.editing;
+                            accepted => { user.focus-entry(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        Text {
+                            text: "Use a hostname or IP. SSH defaults to port 22; to specify a port, use host:port or [IPv6]:port.";
+                            min-width: 0px;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        user := FormField {
+                            label: "SSH username";
+                            enabled: root.available && root.editing;
+                            accepted => {
+                                if (advanced.expanded) { binary.focus-entry(); }
+                                else { advanced.focus-disclosure(); }
+                            }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        advanced := AdvancedOptions {
+                            enabled: root.available && root.editing;
+                            focused(y, height) => { scroll.reveal(y, height); }
+                            binary := FormField {
+                                label: "Remote Bkpr binary path";
+                                enabled: advanced.enabled && advanced.expanded;
+                                accepted => { pin.focus-entry(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            Text {
+                                text: "Leave blank to run bkpr from the remote PATH, or enter an absolute path on the server.";
+                                min-width: 0px;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                            pin := FormField {
+                                label: "Ed25519 public host key (optional)";
+                                enabled: advanced.enabled && advanced.expanded;
+                                accepted => { right-action.focus-action(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            Text {
+                                text: "If you already have the server’s trusted OpenSSH public host key, paste the full ssh-ed25519 line. This is not your device’s SSH key.";
+                                min-width: 0px;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                        Text {
+                            text: "Without a saved host key, the first connection asks you to compare the server’s fingerprint through a trusted channel.";
+                            min-width: 0px;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.error-message != "": Text {
+                            text: root.error-message;
+                            min-width: 0px;
+                            color: Theme.error;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PillButton {
+                                caption: "Cancel";
+                                label: "Cancel editing";
+                                enabled: root.available && root.editing;
+                                activated => { root.back(); }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            right-action := PillButton {
+                                caption: root.has-profile ? "Replace profile…" : "Save profile";
+                                label: self.caption;
+                                primary: true;
+                                enabled: root.available && root.editing;
+                                activated => {
+                                    if (root.has-profile) { root.confirm-replacement(); }
+                                    else { root.submit(); }
+                                }
+                                focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pinned-back := BackButton {
+            page-offset: scroll.x;
+            label: root.editing ? "Back to manage sessions" : "Keep editing SSH profile";
+            enabled: root.available;
+            activated => { root.back(); }
+        }
+    }
+
+    Rectangle {
+        visible: root.confirming-replacement || root.confirmation-openness > 0;
+        background: black.with-alpha(root.confirmation-openness * (Theme.dark ? 0.62 : 0.36));
+        TouchArea {
+            enabled: root.available && root.confirming-replacement;
+            clicked => { root.back(); }
+        }
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 14px + (1 - root.confirmation-openness) * 24px;
+            width: max(0px, min(420px, parent.width - 28px));
+            height: confirmation.preferred-height;
+            opacity: root.confirmation-openness;
+            TouchArea { enabled: root.available && root.confirming-replacement; }
+            confirmation := VerticalLayout {
+                padding: 14px; spacing: 10px;
+                Text {
+                    text: "Replace this saved SSH profile? This updates its endpoint and trusted public key on this device.";
+                    min-width: 0px; color: Theme.ink; font-size: 14px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    keep-editing := PillButton {
+                        caption: "Keep editing"; label: self.caption;
+                        enabled: root.available && root.confirming-replacement;
+                        activated => { root.back(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    PillButton {
+                        caption: "Replace"; label: "Confirm replacement of the saved SSH profile";
+                        primary: true;
+                        enabled: root.available && root.confirming-replacement;
+                        activated => {
+                            root.confirming-replacement = false;
+                            root.submit();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

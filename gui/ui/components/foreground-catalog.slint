@@ -1,0 +1,570 @@
+import { ActionSurface, PageHeader, BackButton, CardReveal, FormField, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { HostCard, RemoteConnectionStatus } from "host-card.slint";
+import { RemoteHost } from "host-config.slint";
+import { HostDraft } from "host-profile.slint";
+import { SessionCard, SessionFixture } from "session-card.slint";
+import { Theme } from "theme.slint";
+import { RouteCard } from "route-card.slint";
+import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
+
+export enum CatalogRoute { sessions, manage, settings, opening-session, workspaces, pane }
+
+export struct CatalogSessions {
+    host: RemoteHost,
+    ids: [string],
+    sessions: [SessionFixture],
+    rows: [int],
+    running: [bool],
+}
+
+export struct CatalogOverview {
+    session-name: string,
+    workspace-ids: [string],
+    workspaces: [WorkspaceFixture],
+    rows: [int],
+    pane-ids: [[string]],
+    pane-windows: [[string]],
+}
+
+export struct SavedRemote {
+    id: string,
+    profile: HostDraft,
+}
+
+export struct ConnectedRemote {
+    id: string,
+    sessions: CatalogSessions,
+    attachment-flags: [bool],
+    shown: [int],
+    summaries: [CatalogOverview],
+}
+
+export struct RemoteConnection {
+    id: string,
+    enabled: bool,
+    status: RemoteConnectionStatus,
+    busy: bool,
+    message: string,
+}
+
+component CatalogStatus inherits GlassSurface {
+    in property <string> message;
+    visible: root.message != "";
+    height: status.preferred-height + 16px;
+    status := Text {
+        x: 12px; width: max(0px, parent.width - 24px); height: parent.height;
+        text: root.message; color: Theme.ink; font-size: 13px;
+        wrap: word-wrap; vertical-alignment: center;
+        accessible-live-region: polite;
+    }
+}
+
+export component ForegroundCatalog inherits Rectangle {
+    in property <CatalogRoute> route;
+    in property <CatalogSessions> sessions;
+    in property <CatalogOverview> overview;
+    in property <[SavedRemote]> saved-hosts;
+    in property <[ConnectedRemote]> connected-hosts;
+    in property <[RemoteConnection]> host-connections;
+    in property <string> host-verification-id;
+    in property <string> host-verification-fingerprint;
+    in property <string> host-verification-endpoint;
+    in property <string> password-enrollment-id;
+    in property <string> password-enrollment-endpoint;
+    in property <float> remote-modal-back-openness: -1;
+    in property <duration> remote-modal-duration: Theme.navigation;
+    out property <float> remote-modal-openness: root.verifying || root.enrolling ? 1 : 0;
+    animate remote-modal-openness { duration: root.remote-modal-duration; easing: Theme.curve; }
+    callback resolve-host-verification(string, bool);
+    callback submit-password-enrollment(string, string, bool);
+    callback cancel-password-enrollment(string);
+    in property <[bool]> expanded-workspaces;
+    in-out property <string> locate-workspace;
+    in-out property <length> workspace-scroll;
+    in property <string> catalog-status;
+    in property <string> notification-notice;
+    in property <bool> enabled;
+    in property <float> manage-back-openness: -1;
+    in property <float> workspace-back-openness: -1;
+    in property <bool> closing-opening-session;
+    out property <float> manage-openness: manage-layer.normal-openness;
+    out property <float> workspace-openness: workspace-layer.normal-openness;
+    in property <bool> active;
+    in property <string> message;
+    in property <bool> profile-busy;
+    in property <string> profile-error;
+    in property <bool> device-key-controls;
+    in property <bool> key-busy;
+    in property <bool> key-error;
+    in property <string> key-fingerprint;
+    in property <string> device-public-key;
+    callback manage-sessions();
+    callback open-settings();
+    callback toggle-session(string, string, bool);
+    callback open-session(string, string, string);
+    callback open-pane(string, string);
+    callback toggle-workspace(string, bool);
+    callback open-workspace-chat(string);
+    in property <bool> creating;
+    in-out property <bool> workspace-form-open;
+    callback create-shell(string);
+    callback toggle-connection(string, bool);
+    callback retry-connection(string);
+    callback edit-remote(string);
+    callback remove-remote(string);
+    callback manage-key(bool);
+    callback back();
+    pure callback connected-index([ConnectedRemote], string) -> int;
+    pure callback remote-connection([RemoteConnection], string) -> RemoteConnection;
+    pure callback remote-notice([RemoteConnection]) -> string;
+    pure callback has-shown-sessions([ConnectedRemote]) -> bool;
+
+    private property <length> gutter: root.width < 345px ? 14px : 18px;
+    private property <bool> listing: root.route == CatalogRoute.sessions;
+    private property <bool> managing: root.route == CatalogRoute.manage;
+    private property <bool> browsing: root.route == CatalogRoute.workspaces;
+    private property <bool> opening: root.route == CatalogRoute.opening-session;
+    private property <bool> verifying: root.managing && root.enabled && root.host-verification-id != ""
+        && root.host-verification-fingerprint != "";
+    private property <bool> enrolling: root.managing && root.enabled && !root.verifying
+        && root.password-enrollment-id != "" && root.password-enrollment-endpoint != "";
+    private property <bool> paint-password;
+    changed verifying => { if (root.verifying) { root.paint-password = false; } }
+    changed enrolling => { if (root.enrolling) { root.paint-password = true; } }
+    private property <bool> key-ready: !root.device-key-controls
+        || (!root.key-busy && !root.key-error && root.key-fingerprint != "");
+    private property <bool> showing-opening: root.opening || root.closing-opening-session;
+    private property <ConnectedRemote> no-visit;
+    private property <bool> confirm-forget;
+    private property <string> connection-notice: root.remote-notice(root.host-connections);
+    changed enabled => { if (!root.enabled) { root.confirm-forget = false; } }
+    changed active => { root.confirm-forget = false; }
+    changed managing => { root.confirm-forget = false; }
+
+    session-list := SceneScroll {
+        x: (parent.width - self.width) / 2;
+        width: min(parent.width, 574px); height: parent.height;
+        enabled: root.listing && root.enabled;
+        background: Theme.backdrop; clip: true;
+        body-height: directory.preferred-height;
+        changed body-height => { self.scroll-by(0px); }
+        directory := VerticalLayout {
+            y: 0px; width: session-list.width; height: self.preferred-height;
+            padding: root.gutter; padding-bottom: manage-button.height + 30px; spacing: 13px;
+            PageHeader {
+                title: "Sessions"; home: true;
+                GlassIconButton {
+                    label: "Settings"; icon: @image-url("../icons/settings.svg"); icon-only: true;
+                    enabled: session-list.enabled;
+                    activated => { root.open-settings(); }
+                }
+            }
+            if root.notification-notice != "": CatalogStatus { message: root.notification-notice; }
+            if root.connection-notice != "": CatalogStatus { message: root.connection-notice; }
+            if root.connection-notice == "" && !root.has-shown-sessions(root.connected-hosts): Text {
+                text: "No attached sessions. Open Manage sessions to choose one.";
+                color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+            }
+            for remote in root.connected-hosts: VerticalLayout {
+                spacing: 13px;
+                visible: remote.shown.length > 0;
+                for index in remote.shown: SessionCard {
+                    private property <CatalogOverview> summary: remote.summaries[index];
+                    private property <SessionFixture> entry: remote.sessions.sessions[index];
+                    session: {
+                        name: self.entry.name,
+                        host: remote.sessions.host.user + "@" + self.entry.host,
+                        initially-attached: self.entry.initially-attached,
+                    };
+                    workspaces: self.summary.workspaces; members: self.summary.rows;
+                    show-attention: false; status: "Running";
+                    enabled: session-list.enabled;
+                    open-session => { root.open-session(remote.id, remote.sessions.ids[index], ""); }
+                    open-workspace(workspace) => { root.open-session(remote.id, remote.sessions.ids[index], self.summary.workspace-ids[workspace]); }
+                    reveal(y, height) => { session-list.reveal(y, height); }
+                }
+            }
+        }
+    }
+    manage-button := GlassIconButton {
+        label: "Manage sessions"; icon: @image-url("../icons/server.svg");
+        x: session-list.x + session-list.width - self.width - root.gutter;
+        y: parent.height - self.height - 16px;
+        visible: session-list.visible; enabled: session-list.enabled;
+        activated => { root.manage-sessions(); }
+    }
+
+    manage-layer := RouteCard {
+        width: parent.width; height: parent.height;
+        open: root.managing;
+        back-openness: root.manage-back-openness;
+        manage := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            width: min(parent.width, 574px); height: parent.height;
+            enabled: root.managing && root.enabled && !remote-modal.visible;
+            background: Theme.backdrop; clip: true;
+            body-height: managed.preferred-height;
+            changed body-height => { self.scroll-by(0px); }
+            managed := VerticalLayout {
+                y: 0px; width: manage.width; height: self.preferred-height;
+                padding: root.gutter; padding-top: Theme.back-inset; padding-bottom: primary.height + 30px; spacing: 13px;
+                PageHeader { title: "Manage sessions"; back: true; }
+                Text {
+                    text: "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.";
+                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+                }
+                if root.saved-hosts.length == 0: Text {
+                    text: "No saved remotes. Add a remote to get started.";
+                    color: Theme.muted; font-size: 14px; wrap: word-wrap;
+                }
+                for saved in root.saved-hosts: VerticalLayout {
+                    spacing: 6px;
+                    HostCard {
+                        private property <int> connected-index: root.connected-hosts.length == 0
+                            ? -1 : root.connected-index(root.connected-hosts, saved.id);
+                        private property <ConnectedRemote> visit: self.connected-index >= 0
+                            ? root.connected-hosts[self.connected-index] : root.no-visit;
+                        private property <RemoteConnection> connection: root.remote-connection(root.host-connections, saved.id);
+                        host-id: saved.id;
+                        address: saved.profile.address; user: saved.profile.user;
+                        identity: saved.profile.user + "@" + saved.profile.address;
+                        sessions: self.visit.sessions.sessions; available: self.visit.sessions.rows;
+                        running: self.visit.sessions.running; attachment-flags: self.visit.attachment-flags;
+                        live: true; enabled: manage.enabled;
+                        desired-enabled: self.connection.enabled;
+                        connection-status: self.connection.status;
+                        connection-busy: self.connection.busy;
+                        connection-message: self.connection.message;
+                        editable: !root.profile-busy;
+                        connectable: self.connection.enabled || (!root.profile-busy && root.key-ready);
+                        empty-text: "No sessions on this host.";
+                        toggle-connection(desired) => { root.toggle-connection(saved.id, desired); }
+                        retry-connection => { root.retry-connection(saved.id); }
+                        edit => { root.edit-remote(saved.id); }
+                        remove => { root.remove-remote(saved.id); }
+                        toggle(index, attached) => { root.toggle-session(saved.id, self.visit.sessions.ids[index], attached); }
+                        reveal(y, height) => { manage.reveal(y, height); }
+                    }
+                }
+                if root.profile-error != "" || root.message != "": Text {
+                    text: root.profile-error != "" ? root.profile-error : root.message;
+                    color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+                }
+                if root.device-key-controls || root.device-public-key != "": Panel {
+                    preferred-height: key-settings.preferred-height;
+                    key-settings := VerticalLayout {
+                        padding: 10px; spacing: 4px;
+                        SectionTitle { text: "Device SSH key"; }
+                        key-line := TextInput {
+                            visible: root.device-public-key != "";
+                            min-width: 0px; read-only: true; wrap: char-wrap;
+                            enabled: manage.enabled;
+                            text: root.device-public-key;
+                            accessible-label: "Device SSH public key";
+                            color: Theme.secondary; font-family: Theme.mono;
+                        }
+                        if root.key-fingerprint != "": SectionTitle { text: "Fingerprint"; }
+                        if root.key-fingerprint != "": Text {
+                            text: root.key-fingerprint; color: Theme.secondary; font-family: Theme.mono;
+                            font-size: 13px; wrap: char-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: center; spacing: 6px;
+                            if root.device-public-key != "": PillButton {
+                                label: self.caption; caption: "Copy public key";
+                                icon: @image-url("../icons/copy.svg");
+                                enabled: manage.enabled && !root.key-busy;
+                                activated => { key-line.select-all(); key-line.copy(); }
+                                focused => { manage.reveal(self.absolute-position.y, self.height); }
+                            }
+                            if root.device-key-controls && !root.key-ready: PillButton {
+                                caption: root.key-busy ? "Opening key…" : root.key-error ? "Reload key" : "Create device key";
+                                icon: root.key-error ? @image-url("../icons/retry.svg") : @image-url("../icons/key.svg");
+                                label: self.caption;
+                                enabled: manage.enabled && !root.key-busy && !root.active;
+                                activated => { root.manage-key(false); }
+                                focused => { manage.reveal(self.absolute-position.y, self.height); }
+                            }
+                            if root.device-key-controls && root.key-ready: PillButton {
+                                caption: "Delete key"; label: "Delete device SSH key";
+                                icon: @image-url("../icons/trash.svg");
+                                enabled: manage.enabled && !root.key-busy;
+                                activated => { root.confirm-forget = true; }
+                                focused => { manage.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                        CardReveal {
+                            expanded: root.confirm-forget && root.key-ready;
+                            content-height: warning.preferred-height;
+                            warning := VerticalLayout {
+                                y: 0px; height: self.preferred-height; spacing: 5px;
+                                Text {
+                                    text: root.active ? "Disconnect your remotes before deleting this device’s SSH key." : "Permanently delete this device’s SSH key and clear its remote and session switches? Saved hosts stay. You’ll need to authorize a new key to reconnect.";
+                                    color: Theme.ink; font-size: 13px; wrap: word-wrap; accessible-live-region: polite;
+                                }
+                                HorizontalLayout {
+                                    alignment: center; spacing: 6px;
+                                    PillButton {
+                                        caption: "Cancel"; label: self.caption; icon: @image-url("../icons/cancel.svg");
+                                        enabled: manage.enabled && root.confirm-forget;
+                                        activated => { root.confirm-forget = false; }
+                                    }
+                                    if !root.active: PillButton {
+                                        caption: "Confirm deletion"; label: self.caption; icon: @image-url("../icons/trash.svg");
+                                        enabled: manage.enabled && root.confirm-forget && !root.key-busy;
+                                        activated => { root.confirm-forget = false; root.manage-key(true); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        BackButton {
+            page-offset: manage.x;
+            visible: manage.visible; enabled: manage.enabled; label: "Back to sessions";
+            activated => { root.back(); }
+        }
+        primary := GlassIconButton {
+            x: manage.x + manage.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
+            visible: manage.visible; enabled: manage.enabled && !root.profile-busy;
+            label: "Add remote";
+            icon: @image-url("../icons/add.svg");
+            activated => { root.edit-remote(""); }
+        }
+        CatalogStatus {
+            x: manage.x + root.gutter;
+            y: parent.height - self.height - 16px;
+            width: min(390px, max(0px, primary.x - self.x - 12px));
+            message: root.catalog-status;
+        }
+    }
+
+    remote-modal := Rectangle {
+        width: parent.width; height: parent.height;
+        private property <float> openness: root.remote-modal-back-openness >= 0
+            ? root.remote-modal-back-openness : root.remote-modal-openness;
+        visible: root.verifying || root.enrolling || self.openness > 0;
+        opacity: self.openness;
+        background: black.with-alpha(Theme.dark ? 0.62 : 0.36);
+        TouchArea {}
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 + (1 - parent.openness) * 24px;
+            width: max(0px, min(420px, parent.width - 28px));
+            height: min(modal-body.preferred-height, max(0px, parent.height - 16px));
+            modal-scroll := SceneScroll {
+                width: parent.width; height: parent.height;
+                body-height: modal-body.preferred-height;
+                enabled: root.verifying || root.enrolling;
+                changed height => { self.scroll-by(0px); }
+                changed body-height => { self.scroll-by(0px); }
+                modal-body := VerticalLayout {
+                    y: 0px; width: modal-scroll.width; height: self.preferred-height;
+                    if !root.paint-password: VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        SectionTitle { text: "Verify SSH host"; }
+                        Text {
+                            text: root.host-verification-endpoint;
+                            color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                        }
+                        Text { text: "Ed25519 host fingerprint"; color: Theme.secondary; font-size: 13px; }
+                        Text {
+                            text: root.host-verification-fingerprint;
+                            color: Theme.ink; font-family: Theme.mono; font-size: 13px;
+                            wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
+                        }
+                        Text {
+                            text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                        }
+                        HorizontalLayout {
+                            alignment: end; spacing: 8px;
+                            PillButton {
+                                caption: "Cancel"; label: "Cancel host verification";
+                                enabled: root.verifying;
+                                init => { if (self.enabled) { self.focus-action(); } }
+                                changed enabled => { if (self.enabled) { self.focus-action(); } }
+                                activated => { root.resolve-host-verification(root.host-verification-id, false); }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            PillButton {
+                                caption: "Trust and connect"; label: self.caption;
+                                enabled: root.verifying && root.key-ready && !root.profile-busy;
+                                primary: true;
+                                activated => { root.resolve-host-verification(root.host-verification-id, true); }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
+                    }
+                    if root.paint-password && remote-modal.visible: VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        SectionTitle { text: "SSH password"; }
+                        Text {
+                            text: root.password-enrollment-endpoint;
+                            color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: "The password is never saved. If you don’t install the public key, you’ll need to enter your password again on your next visit.";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                        }
+                        password-field := FormField {
+                            private property <string> enrollment-id: root.password-enrollment-id;
+                            private property <length> available-height: modal-scroll.height;
+                            label: "Password"; enabled: root.enrolling; password: true;
+                            changed enrollment-id => { self.text = ""; }
+                            changed enabled => { if (!self.enabled) { self.text = ""; } }
+                            changed available-height => {
+                                if (self.editing) { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            accepted => { if (self.text != "") { connect.focus-action(); } }
+                        }
+                        install := ActionSurface {
+                            in-out property <bool> checked;
+                            private property <string> enrollment-id: root.password-enrollment-id;
+                            changed enrollment-id => { self.checked = false; }
+                            changed enabled => { if (!self.enabled) { self.checked = false; } }
+                            label: "Install this device’s public key for future connections";
+                            enabled: root.enrolling;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: self.checked;
+                            preferred-height: max(44px, choice.preferred-height);
+                            activated => { self.checked = !self.checked; }
+                            focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            choice := HorizontalLayout {
+                                padding: 4px; spacing: 8px;
+                                Rectangle {
+                                    width: 18px; height: 18px;
+                                    cross-axis-self-alignment: center;
+                                    border-width: 1px; border-radius: 3px; border-color: Theme.accent;
+                                    background: install.checked ? Theme.accent.with-alpha(0.18) : transparent;
+                                    Text {
+                                        visible: install.checked; text: "✓"; color: Theme.ink;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                        accessible-role: none;
+                                    }
+                                }
+                                Text {
+                                    text: install.label; color: Theme.ink; font-size: 13px;
+                                    wrap: word-wrap; min-width: 0px; vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end; spacing: 8px;
+                            PillButton {
+                                caption: "Cancel"; label: "Cancel SSH password setup";
+                                enabled: root.enrolling;
+                                init => {
+                                    if (self.enabled) {
+                                        self.focus-action();
+                                        modal-scroll.scroll-to-edge(false);
+                                    }
+                                }
+                                activated => {
+                                    self.focus-action();
+                                    password-field.text = "";
+                                    install.checked = false;
+                                    root.cancel-password-enrollment(root.password-enrollment-id);
+                                }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            connect := PillButton {
+                                caption: "Connect"; label: self.caption; primary: true;
+                                enabled: root.enrolling && (password-field.text != "" || password-field.editing);
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                                activated => {
+                                    if (!root.enrolling) { return; }
+                                    self.focus-action();
+                                    if (password-field.text != "") {
+                                        let secret = password-field.text;
+                                        let install-key = install.checked;
+                                        password-field.text = "";
+                                        install.checked = false;
+                                        root.submit-password-enrollment(root.password-enrollment-id, secret, install-key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    workspace-layer := RouteCard {
+        width: parent.width; height: parent.height;
+        open: root.browsing || root.opening || root.route == CatalogRoute.pane;
+        back-openness: root.workspace-back-openness;
+        workspace-list := SceneScroll {
+            x: (parent.width - self.width) / 2;
+            width: min(parent.width, 574px); height: parent.height;
+            enabled: root.browsing && root.enabled && !root.workspace-form-open && !root.creating;
+            background: Theme.backdrop; clip: true;
+            body-height: workspaces.preferred-height;
+            scroll-y <=> root.workspace-scroll;
+            changed body-height => { self.scroll-by(0px); }
+            workspaces := VerticalLayout {
+                y: 0px; width: workspace-list.width; height: self.preferred-height;
+                padding: root.gutter; padding-top: Theme.back-inset; spacing: 13px;
+                padding-bottom: new-workspace.height + 30px;
+                PageHeader {
+                    title: root.showing-opening ? "Workspaces" : root.overview.session-name;
+                    host: root.showing-opening ? "" : root.sessions.host.address; back: true;
+                }
+                if root.showing-opening || ((root.workspace-back-openness >= 0 || root.browsing) && root.message != ""): Text {
+                    text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                }
+                if !root.showing-opening && root.overview.workspaces.length == 0: Text {
+                    text: "No workspaces in this session."; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                }
+                for entry[index] in root.overview.workspaces: WorkspaceCard {
+                    private property <string> workspace-id: root.overview.workspace-ids[index];
+                    private property <bool> locating: workspace-list.enabled && root.locate-workspace == self.workspace-id;
+                    function locate-on-entry() {
+                        if (self.locating) {
+                            self.focus-heading();
+                            root.locate-workspace = "";
+                        }
+                    }
+                    init => { self.locate-on-entry(); }
+                    changed locating => { self.locate-on-entry(); }
+                    visible: !root.showing-opening;
+                    workspace: entry; pane-windows: root.overview.pane-windows[index];
+                    enabled: workspace-list.enabled;
+                    read-only: true; compact: root.height < 630px;
+                    can-create-shell: true; creating: root.creating;
+                    new-shell => { root.create-shell(self.workspace-id); }
+                    expanded: root.expanded-workspaces[index];
+                    toggle-expanded => { root.toggle-workspace(self.workspace-id, !self.expanded); }
+                    open-chat => { root.open-workspace-chat(self.workspace-id); }
+                    open-pane(pane) => { root.open-pane(self.workspace-id, root.overview.pane-ids[index][pane]); }
+                    reveal(y, height) => { workspace-list.reveal(y, height); }
+                }
+            }
+        }
+        BackButton {
+            page-offset: workspace-list.x;
+            visible: workspace-list.visible; enabled: (root.browsing || root.opening) && root.enabled;
+            label: "Back to sessions"; activated => { root.back(); }
+        }
+        new-workspace := GlassIconButton {
+            x: workspace-list.x + workspace-list.width - self.width - root.gutter;
+            y: parent.height - self.height - 16px;
+            visible: root.browsing; enabled: workspace-list.enabled;
+            icon: @image-url("../icons/add.svg"); label: "New workspace";
+            activated => { root.workspace-form-open = true; }
+        }
+        CatalogStatus {
+            x: workspace-list.x + root.gutter;
+            y: new-workspace.y - self.height - 8px;
+            width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));
+            message: root.catalog-status;
+        }
+    }
+}

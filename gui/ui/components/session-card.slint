@@ -1,0 +1,176 @@
+import { Theme } from "theme.slint";
+import { ActionSurface, Caps, CardDivider, HostLabel, Panel } from "controls.slint";
+import { PaneState, PaneStyle, WorkspaceFixture } from "workspaces.slint";
+
+export struct SessionFixture { name: string, host: string, initially-attached: bool }
+
+component SessionWorkspaceRow inherits ActionSurface {
+    in property <WorkspaceFixture> workspace;
+    in property <PaneState> state;
+    in property <bool> show-attention;
+    in property <string> context;
+
+    private property <string> status: PaneStyle.status-name(root.state);
+    private property <string> unread-label: root.workspace.unread + " unread";
+    private property <color> status-ink: PaneStyle.status-tint(root.state);
+
+    height: 49px;
+    label: "Open workspace " + root.workspace.name + " in " + root.context + (root.show-attention
+        ? ", " + root.status + ", " + root.unread-label
+            + (root.workspace.notification == "" ? "" : ", " + root.workspace.notification)
+        : ", " + root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes"));
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 2px;
+        alignment: center;
+
+        HorizontalLayout {
+            height: 19px;
+            spacing: 6px;
+
+            Text {
+                text: root.workspace.name;
+                color: Theme.ink;
+                font-family: Theme.mono;
+                font-size: 13px;
+                font-weight: 700;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.show-attention: Rectangle {
+                width: 5px;
+                Rectangle {
+                    height: 5px;
+                    border-radius: 2px;
+                    background: root.status-ink;
+                }
+            }
+            if root.show-attention: Caps {
+                text: root.status;
+                letter-spacing: 0px;
+                accessible-role: none;
+            }
+        }
+
+        HorizontalLayout {
+            height: 17px;
+            spacing: 6px;
+
+            Text {
+                text: root.show-attention
+                    ? (root.workspace.notification == "" ? "No new notifications" : root.workspace.notification)
+                    : root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes");
+                color: Theme.muted;
+                font-size: 12px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            if root.show-attention && root.workspace.unread > 0: Caps {
+                text: root.unread-label;
+                letter-spacing: 0px;
+                color: root.workspace.unread > 0 ? (Theme.dark ? Theme.accent : Theme.info) : Theme.muted;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+export component SessionCard inherits Panel {
+    in property <SessionFixture> session;
+    in property <[int]> members;
+    in property <[WorkspaceFixture]> workspaces;
+    in property <[PaneState]> states;
+    in property <bool> enabled: true;
+    in property <int> waiting;
+    in property <int> unread;
+    in property <bool> show-attention: true;
+    in property <string> status;
+
+    callback open-session();
+    callback open-workspace(int);
+    callback reveal(length, length);
+
+    private property <bool> has-attention: root.waiting > 0 || root.unread > 0;
+    private property <string> attention: !root.show-attention ? root.status : !root.has-attention ? "All quiet"
+        : (root.waiting > 0 ? root.waiting + " waiting" : "")
+        + (root.waiting > 0 && root.unread > 0 ? " · " : "")
+        + (root.unread > 0 ? root.unread + " unread" : "");
+    private property <color> attention-ink: root.waiting > 0 ? Theme.amber
+        : root.unread > 0 ? (Theme.dark ? Theme.accent : Theme.info) : Theme.muted;
+
+    preferred-height: group.preferred-height;
+
+    group := VerticalLayout {
+        padding: 3px;
+        spacing: 2px;
+
+        ActionSurface {
+            height: 78px;
+            border-radius: Theme.card-radius - 3px;
+            enabled: root.enabled;
+            label: "Open session " + root.session.name + ", " + root.session.host
+                + (root.attention == "" ? "" : ", " + root.attention);
+            activated => { root.open-session(); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+
+                    HostLabel { host: root.session.host; }
+                    Text {
+                        text: root.session.name;
+                        color: Theme.ink;
+                        font-family: Theme.mono;
+                        font-size: 20px;
+                        font-weight: 750;
+                        overflow: elide;
+                        min-width: 0px;
+                        accessible-role: none;
+                    }
+                    Caps {
+                        text: root.attention;
+                        color: root.attention-ink;
+                        letter-spacing: 0px;
+                        min-width: 0px;
+                        accessible-role: none;
+                    }
+                }
+                Text {
+                    text: "›";
+                    color: Theme.muted;
+                    font-size: 24px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        if root.members.length > 0: CardDivider {}
+
+        for global-index in root.members: SessionWorkspaceRow {
+            workspace: root.workspaces[global-index];
+            context: root.session.name + " on " + root.session.host;
+            show-attention: root.show-attention;
+            state: root.show-attention ? root.states[global-index] : PaneState.idle;
+            enabled: root.enabled;
+            activated => { root.open-workspace(global-index); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+        }
+    }
+}

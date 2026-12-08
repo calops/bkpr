@@ -1,0 +1,12 @@
+[package]
+name = "bkpr-foreground-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bkpr-foreground-transport = { path = "../transport" }
+bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
+tokio = { version = "1", features = ["rt", "sync"] }

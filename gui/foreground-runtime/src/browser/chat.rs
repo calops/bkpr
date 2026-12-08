@@ -1,0 +1,1211 @@
+mod composer;
+
+use super::{Catalog, Page, PaneBrowser};
+use bkpr_foreground_transport::{
+    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, MessageEntry, list_workspace_channels,
+    read_channel_history, watch_channel,
+};
+use bkpr_mobile_preview::{ChannelChoice, ChatPage, ChatRow};
+pub(super) use composer::Composer;
+use slint::{Model, ModelRc, VecModel};
+use std::{collections::VecDeque, rc::Rc, time::Duration};
+
+const HISTORY_PAGES: usize = 8;
+const RETAINED_HISTORIES: usize = 3;
+const LIVE_PAGE_ROWS: usize = 64;
+const LIVE_PAGE_BYTES: usize = 256 * 1024;
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub(super) struct Chat {
+    channels: Option<Channels>,
+    selected: Option<ChannelEntry>,
+    history: History,
+    inactive: VecDeque<ChannelHistory>,
+    watching: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    y: f32,
+    follows: bool,
+}
+
+pub(super) struct RetainedChat {
+    workspace: String,
+    chat: Chat,
+    anchor: Anchor,
+}
+
+struct Channels {
+    first: ChannelPage,
+    page: Option<ChannelPage>,
+}
+
+struct ChannelHistory {
+    channel: ChannelEntry,
+    history: History,
+    anchor: Anchor,
+}
+
+impl Catalog {
+    fn retain_chat(&mut self, anchor: Anchor) {
+        let Some(workspace) = self
+            .panes
+            .as_ref()
+            .and_then(|panes| panes.workspaces.get(self.workspace?))
+        else {
+            return;
+        };
+        if self.chat.channels.is_none() {
+            return;
+        }
+        let mut chat = std::mem::take(&mut self.chat);
+        chat.watching = false;
+        self.retained_chat = Some(RetainedChat {
+            workspace: workspace.workspace_id.clone(),
+            chat,
+            anchor,
+        });
+    }
+
+    fn take_retained_chat(&mut self, workspace: &str) -> Option<RetainedChat> {
+        if self
+            .retained_chat
+            .as_ref()
+            .is_some_and(|c| c.workspace == workspace)
+        {
+            self.retained_chat.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl RetainedChat {
+    pub(super) fn workspace(&self) -> &str {
+        &self.workspace
+    }
+}
+
+impl Channels {
+    fn current(&self) -> &ChannelPage {
+        self.page.as_ref().unwrap_or(&self.first)
+    }
+
+    fn choices(&self) -> (&[ChannelEntry], &[ChannelEntry]) {
+        let first = &self.first.channels;
+        if let Some(page) = &self.page {
+            // Pagination does not replace the first page's quick tabs.
+            (&first[..first.len().min(3)], &page.channels)
+        } else {
+            (first, &[])
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<&ChannelEntry> {
+        let (first, page) = self.choices();
+        first
+            .iter()
+            .chain(page)
+            .find(|channel| channel.id.as_ref() == id)
+    }
+}
+
+impl Chat {
+    fn switch_to(&mut self, selected: ChannelEntry, anchor: Anchor) -> Option<Anchor> {
+        let retained = self
+            .inactive
+            .iter()
+            .position(|saved| {
+                saved.channel.id == selected.id
+                    && saved.channel.workspace_id == selected.workspace_id
+            })
+            .and_then(|index| self.inactive.remove(index));
+        if let Some(channel) = self.selected.replace(selected)
+            && self.history.loaded
+        {
+            if self.inactive.len() == RETAINED_HISTORIES {
+                self.inactive.pop_front();
+            }
+            self.inactive.push_back(ChannelHistory {
+                channel,
+                history: std::mem::take(&mut self.history),
+                anchor,
+            });
+        }
+        let (history, restored) = retained
+            .map(|saved| (saved.history, Some(saved.anchor)))
+            .unwrap_or_default();
+        self.history = history;
+        restored
+    }
+}
+
+#[derive(Default)]
+struct History {
+    pages: VecDeque<Rows>,
+    older: Option<u64>,
+    newer: bool,
+    live_tail: u64,
+    loaded: bool,
+}
+
+struct Rows {
+    first: u64,
+    last: u64,
+    text_bytes: usize,
+    model: Rc<VecModel<ChatRow>>,
+}
+
+impl Rows {
+    fn new(messages: impl IntoIterator<Item = MessageEntry>) -> Option<Self> {
+        let mut messages = messages.into_iter();
+        let first = messages.next()?;
+        let sequence = first.sequence;
+        let (remaining, _) = messages.size_hint();
+        let mut rows = Self {
+            first: sequence,
+            last: sequence,
+            text_bytes: 0,
+            model: Rc::new(VecModel::from(Vec::with_capacity(remaining + 1))),
+        };
+        rows.extend(std::iter::once(first).chain(messages));
+        Some(rows)
+    }
+
+    fn extend(&mut self, messages: impl IntoIterator<Item = MessageEntry>) {
+        self.model.extend(messages.into_iter().map(|message| {
+            self.last = message.sequence;
+            self.text_bytes += message_bytes(&message);
+            ChatRow {
+                author: message.author.into(),
+                body: message.text.into(),
+                attachments: message.attachments.join(", ").into(),
+            }
+        }));
+    }
+
+    fn page(&self) -> ChatPage {
+        ChatPage {
+            rows: self.model.clone().into(),
+        }
+    }
+}
+
+fn message_bytes(message: &MessageEntry) -> usize {
+    message.author.len()
+        + message.text.len()
+        + message
+            .attachments
+            .iter()
+            .map(|label| label.len() + 2)
+            .sum::<usize>()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LiveChange {
+    None,
+    Page,
+    Replace,
+}
+
+enum LiveBatch {
+    Delta { more: bool },
+    Snapshot { older: Option<u64> },
+}
+
+impl History {
+    fn last(&self) -> u64 {
+        self.pages.back().map_or(0, |rows| rows.last)
+    }
+
+    fn observe_live(&mut self, messages: &[MessageEntry]) {
+        if let Some(message) = messages.last() {
+            self.live_tail = self.live_tail.max(message.sequence);
+        }
+    }
+
+    fn apply_live(
+        &mut self,
+        messages: Vec<MessageEntry>,
+        batch: LiveBatch,
+        follows: bool,
+    ) -> LiveChange {
+        self.observe_live(&messages);
+        let last = self.last();
+        let start = messages.partition_point(|message| message.sequence <= last);
+        let newer = &messages[start..];
+        let Some(first) = newer.first() else {
+            return LiveChange::None;
+        };
+        if first.sequence != last.saturating_add(1) {
+            if (follows || self.pages.is_empty())
+                && let LiveBatch::Snapshot { older } = batch
+            {
+                self.latest(messages, older);
+                return LiveChange::Replace;
+            }
+            self.newer = true;
+            return LiveChange::None;
+        }
+        let change = if let Some(tail) = self.pages.back_mut()
+            && tail.model.row_count() + newer.len() <= LIVE_PAGE_ROWS
+            && tail.text_bytes + newer.iter().map(message_bytes).sum::<usize>() <= LIVE_PAGE_BYTES
+        {
+            tail.extend(messages.into_iter().skip(start));
+            LiveChange::None
+        } else if self.pages.len() == HISTORY_PAGES && !follows {
+            // Keep the whole reading window intact; Newer can cross the gap explicitly.
+            self.newer = true;
+            return LiveChange::None;
+        } else {
+            let replace = self.pages.len() == HISTORY_PAGES;
+            self.append(Rows::new(messages.into_iter().skip(start)));
+            if replace {
+                LiveChange::Replace
+            } else {
+                LiveChange::Page
+            }
+        };
+        self.newer =
+            matches!(batch, LiveBatch::Delta { more: true }) || self.last() < self.live_tail;
+        change
+    }
+
+    fn bound(&self, direction: i32) -> Option<HistoryBound> {
+        match direction {
+            -1 => self.older.map(HistoryBound::Before),
+            1 if self.newer => Some(HistoryBound::Latest),
+            _ => None,
+        }
+    }
+
+    // Returns whether the viewport needs to compensate for a new leading page.
+    fn prepend(&mut self, messages: Vec<MessageEntry>, older: Option<u64>) -> bool {
+        self.older = older;
+        let Some(rows) = Rows::new(messages) else {
+            return false;
+        };
+        if self.pages.len() == HISTORY_PAGES {
+            self.pages.pop_back();
+            self.newer = true;
+        }
+        self.pages.push_front(rows);
+        true
+    }
+
+    fn latest(&mut self, messages: Vec<MessageEntry>, older: Option<u64>) {
+        self.loaded = true;
+        if messages.is_empty() {
+            self.live_tail = 0;
+        } else {
+            self.observe_live(&messages);
+        }
+        let last = self.last();
+        if messages
+            .first()
+            .is_some_and(|first| first.sequence <= last.saturating_add(1))
+            && messages.last().is_some_and(|end| end.sequence >= last)
+            && !self.pages.is_empty()
+        {
+            self.append(Rows::new(
+                messages
+                    .into_iter()
+                    .skip_while(|message| message.sequence <= last),
+            ));
+        } else {
+            self.pages.clear();
+            self.older = older;
+            self.pages.extend(Rows::new(messages));
+        }
+        self.newer = self.last() < self.live_tail;
+    }
+
+    fn complete_latest(
+        &mut self,
+        messages: Vec<MessageEntry>,
+        older: Option<u64>,
+        requested_tail: u64,
+    ) {
+        let last = self.last();
+        // The watch can append after the lookup sampled its latest page.
+        if (last > requested_tail && messages.last().is_none_or(|post| post.sequence < last))
+            || (messages.is_empty() && self.live_tail > requested_tail)
+        {
+            return;
+        }
+        self.latest(messages, older);
+    }
+
+    fn append(&mut self, rows: Option<Rows>) {
+        if let Some(rows) = rows {
+            if self.pages.len() == HISTORY_PAGES {
+                self.pages.pop_front();
+                self.older = self.pages.front().map(|rows| rows.first).filter(|n| *n > 1);
+            }
+            self.pages.push_back(rows);
+        }
+    }
+}
+
+impl PaneBrowser {
+    pub(super) fn bind_chat(owner: &Rc<Self>) {
+        let weak = Rc::downgrade(owner);
+        owner.view.on_open_workspace_chat(move |id| {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && owner.page.get() == Page::Workspaces
+                && owner.select_workspace(&id)
+            {
+                owner.open_workspace_chat();
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_choose_chat_channel(move |id| {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && owner.page.get() == Page::History
+            {
+                owner.open_channel(&id);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_page_chat_channels(move || {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && !owner.view.get_chat_busy()
+                && owner.page.get() == Page::History
+            {
+                owner.load_channels(false);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_read_page(move |direction| {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && !owner.view.get_chat_busy()
+                && owner.page.get() == Page::History
+            {
+                owner.load_history(direction);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_retry_chat(move || {
+            if let Some(owner) = weak.upgrade()
+                && owner.view.get_can_connect()
+                && !owner.view.get_chat_busy()
+                && owner.page.get() == Page::History
+                && owner.view.get_chat_can_retry()
+            {
+                owner.load_channels(true);
+            }
+        });
+        Self::bind_composer(owner);
+    }
+
+    fn reader_anchor(&self) -> Anchor {
+        Anchor {
+            y: self.view.get_chat_anchor(),
+            follows: self.view.get_chat_following_latest(),
+        }
+    }
+
+    pub(super) fn retain_reader(&self) {
+        let anchor = self.reader_anchor();
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.retain_chat(anchor);
+        }
+    }
+
+    pub(super) fn pause_reader_watch(&self) -> bool {
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.selected_mut() else {
+            return false;
+        };
+        self.view.set_chat_busy(false);
+        self.view.set_chat_live(false);
+        self.view.set_chat_cached(catalog.chat.history.loaded);
+        self.publish_composer(catalog);
+        std::mem::take(&mut catalog.chat.watching)
+    }
+
+    pub(super) fn pause_channel_catalog(&self) {
+        self.page.set(Page::History);
+        self.view.set_chat_busy(false);
+        self.set_chat_error("Channel lookup paused.".into(), true);
+    }
+
+    fn set_chat_error(&self, message: slint::SharedString, can_retry: bool) {
+        self.view.set_chat_error(message);
+        self.view.set_chat_can_retry(can_retry);
+    }
+
+    pub(super) fn clear_reader(&self) {
+        self.leave_reader();
+        self.clear_reader_projection();
+    }
+
+    pub(super) fn leave_reader(&self) {
+        self.cancel_post();
+        self.resume_chat.set(false);
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat = Chat::default();
+        }
+        self.view.set_reading_chat(false);
+    }
+
+    pub(super) fn clear_reader_projection(&self) {
+        self.view.set_chat_channels(Default::default());
+        self.view.set_chat_channels_action_label("".into());
+        self.view.set_chat_history(Default::default());
+        self.view.set_chat_inserted(Default::default());
+        self.view.set_chat_busy(false);
+        self.view.set_chat_live(false);
+        self.view.set_chat_writable(false);
+        self.view.invoke_restore_chat_draft(Default::default());
+        self.view.set_chat_post_status(Default::default());
+        self.view.set_chat_can_send(false);
+        self.view.set_chat_can_discard(false);
+        self.view.set_chat_cached(false);
+        self.set_chat_error("".into(), false);
+        self.view.set_chat_channel_id("".into());
+        self.view.set_chat_channel(-1);
+        self.view.set_chat_session("".into());
+        self.view.set_chat_workspace("".into());
+        self.view.set_chat_older(false);
+        self.view.set_chat_newer(false);
+    }
+
+    fn open_workspace_chat(self: &Rc<Self>) {
+        let names = self.remotes.borrow().selected().and_then(|c| {
+            let panes = c.panes.as_ref()?;
+            let workspace = panes.workspaces.get(c.workspace?)?;
+            Some((
+                panes.session.name.as_str().into(),
+                workspace.workspace_name.as_str().into(),
+                workspace.workspace_id.clone(),
+            ))
+        });
+        let Some((session, workspace, workspace_id)) = names else {
+            return;
+        };
+        self.clear_reader();
+        self.view.set_chat_session(session);
+        self.view.set_chat_workspace(workspace);
+        let restored = self.remotes.borrow_mut().selected_mut().and_then(|c| {
+            let retained = c.take_retained_chat(&workspace_id)?;
+            let selected = retained.chat.selected.is_some();
+            c.chat = retained.chat;
+            Some((retained.anchor, selected))
+        });
+        if let Some((anchor, selected)) = restored {
+            self.page.set(Page::History);
+            self.view.set_reading_chat(true);
+            if selected {
+                self.show_channel(Some(anchor));
+            } else {
+                self.publish_channels();
+                self.view.set_chat_cached(true);
+                self.page.set(Page::LoadingChannels);
+                self.load_channels(true);
+            }
+            return;
+        }
+        self.set_loading(Page::LoadingChannels, "Reading workspace channels…");
+        self.view.set_reading_chat(true);
+        self.load_channels(true);
+    }
+
+    fn load_channels(self: &Rc<Self>, initial: bool) {
+        let selected = self.remotes.borrow().selected().and_then(|c| {
+            let after = if initial {
+                None
+            } else {
+                c.chat.channels.as_ref()?.current().next_after.clone()
+            };
+            Some((
+                c.row.id.clone(),
+                c.endpoint.clone(),
+                c.panes.clone()?,
+                c.workspace?,
+                after,
+            ))
+        });
+        let Some((host, endpoint, panes, workspace, after)) = selected else {
+            return;
+        };
+        let first = after.is_none();
+        self.view.set_chat_busy(true);
+        self.set_chat_error("".into(), false);
+        let weak = Rc::downgrade(self);
+        let operation = move || async move {
+            list_workspace_channels(
+                &endpoint.config,
+                &endpoint.pin,
+                &endpoint.identity,
+                &panes.session,
+                &panes.workspaces[workspace].workspace_id,
+                after,
+                LOOKUP_DEADLINE,
+            )
+            .await
+        };
+        let completed = move |result| {
+            if let Some(owner) = weak.upgrade()
+                && owner.is_selected_remote(&host)
+            {
+                owner.complete_channels(result, first, initial);
+            }
+        };
+        let result = if initial {
+            self.runtime.borrow_mut().lookup(operation, completed)
+        } else {
+            self.runtime.borrow_mut().lookup_chat(operation, completed)
+        };
+        if let Err(error) = result {
+            self.complete_channels(Err(error), first, initial);
+        }
+    }
+
+    fn complete_channels(
+        self: &Rc<Self>,
+        result: anyhow::Result<ChannelPage>,
+        first: bool,
+        initial: bool,
+    ) {
+        if !matches!(self.page.get(), Page::LoadingChannels | Page::History) {
+            return;
+        }
+        self.page.set(Page::History);
+        match result {
+            Ok(mut page) => {
+                page.channels
+                    .sort_unstable_by(|a, b| channel_order(a).cmp(&channel_order(b)));
+                let preferred = {
+                    let mut borrowed = self.remotes.borrow_mut();
+                    let Some(c) = borrowed.selected_mut() else {
+                        return;
+                    };
+                    let preferred = if initial {
+                        page.channels.first().map(|channel| channel.id.clone())
+                    } else {
+                        None
+                    };
+                    if first {
+                        c.chat.channels = Some(Channels {
+                            first: page,
+                            page: None,
+                        });
+                    } else if let Some(channels) = &mut c.chat.channels {
+                        channels.page = Some(page);
+                    }
+                    preferred
+                };
+                if initial {
+                    self.view.set_chat_cached(false);
+                }
+                self.publish_channels();
+                self.view.set_chat_busy(false);
+                if let Some(id) = preferred {
+                    self.open_channel(id.as_ref());
+                }
+            }
+            Err(error) => {
+                self.view.set_chat_busy(false);
+                self.chat_failed(error, "Channels unavailable");
+            }
+        }
+    }
+
+    fn publish_channels(&self) {
+        let borrowed = self.remotes.borrow();
+        let Some(chat) = borrowed.selected().map(|c| &c.chat) else {
+            return;
+        };
+        let Some(channels) = chat.channels.as_ref() else {
+            return;
+        };
+        let (first, page) = channels.choices();
+        let len = first.len() + page.len();
+        let selected = chat.selected.as_ref().and_then(|selected| {
+            first
+                .iter()
+                .chain(page)
+                .position(|channel| channel.id == selected.id)
+        });
+        let outside_page = chat.selected.as_ref().filter(|_| selected.is_none());
+        let choices = || first.iter().chain(page).chain(outside_page);
+        let model = self.view.get_chat_channels();
+        if model.row_count() != len + usize::from(outside_page.is_some())
+            || model.iter().zip(choices()).any(|(row, channel)| {
+                row.id.as_str() != channel.id.as_ref()
+                    || row.label.as_str() != channel.name.as_str()
+            })
+        {
+            self.view.set_chat_channels(ModelRc::new(VecModel::from(
+                choices()
+                    .map(|channel| ChannelChoice {
+                        id: channel.id.as_ref().into(),
+                        label: channel.name.as_str().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        self.view.set_chat_channel(match (selected, outside_page) {
+            (Some(index), _) => index as i32,
+            (None, Some(_)) => len as i32,
+            (None, None) => -1,
+        });
+        self.view.set_chat_channels_action_label(
+            if channels.current().next_after.is_some() {
+                "More channels"
+            } else if channels.page.is_some() {
+                "First channels"
+            } else {
+                ""
+            }
+            .into(),
+        );
+    }
+
+    fn open_channel(self: &Rc<Self>, id: &str) {
+        let anchor = self.reader_anchor();
+        let restored_anchor = {
+            let mut borrowed = self.remotes.borrow_mut();
+            let Some(catalog) = borrowed.selected_mut() else {
+                return;
+            };
+            let chat = &mut catalog.chat;
+            if chat
+                .selected
+                .as_ref()
+                .is_some_and(|channel| channel.id.as_ref() == id)
+            {
+                return;
+            }
+            let Some(selected) = chat
+                .channels
+                .as_ref()
+                .and_then(|pages| pages.find(id))
+                .cloned()
+            else {
+                return;
+            };
+            chat.switch_to(selected, anchor)
+        };
+        self.show_channel(restored_anchor);
+    }
+
+    fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
+        {
+            let borrowed = self.remotes.borrow();
+            let Some(catalog) = borrowed.selected() else {
+                return;
+            };
+            let chat = &catalog.chat;
+            let Some(channel) = &chat.selected else {
+                return;
+            };
+            self.view.set_chat_channel_id(channel.id.as_ref().into());
+            self.publish_history(&chat.history, false);
+            self.publish_history_controls(&chat.history);
+            self.restore_composer_text(catalog);
+        }
+        if let Some(anchor) = anchor {
+            self.view
+                .invoke_restore_chat_anchor(anchor.y, anchor.follows);
+        }
+        self.publish_channels();
+        self.watch_history();
+    }
+
+    pub(super) fn watch_history(self: &Rc<Self>) {
+        let selected = self.remotes.borrow().selected().and_then(|c| {
+            Some((
+                c.row.id.clone(),
+                c.endpoint.clone(),
+                c.panes.clone()?,
+                c.chat.selected.clone()?,
+            ))
+        });
+        let Some((host, endpoint, panes, channel)) = selected else {
+            return;
+        };
+        let expected = channel.id.clone();
+        let finished = expected.clone();
+        let completion_host = host.clone();
+        self.view.set_chat_live(false);
+        self.set_chat_error("".into(), false);
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat.watching = true;
+            self.view.set_chat_cached(catalog.chat.history.loaded);
+            self.publish_composer(catalog);
+        }
+        self.view.set_chat_busy(true);
+        let weak = Rc::downgrade(self);
+        let completion_owner = weak.clone();
+        let started = self.runtime.borrow_mut().watch_chat(
+            move |stop, updates| async move {
+                watch_channel(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    stop,
+                    updates,
+                )
+                .await
+            },
+            move |update| {
+                if let Some(owner) = weak.upgrade()
+                    && owner.is_selected_remote(&host)
+                    && owner.is_channel(expected.as_ref())
+                {
+                    owner.apply_channel_update(update);
+                }
+            },
+            move |result| {
+                if let Some(owner) = completion_owner.upgrade()
+                    && owner.is_selected_remote(&completion_host)
+                    && owner.is_channel(finished.as_ref())
+                    && let Err(error) = result
+                {
+                    owner.watch_failed(error);
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.watch_failed(error);
+        }
+    }
+
+    fn is_channel(&self, id: &str) -> bool {
+        self.page.get() == Page::History
+            && self.view.get_can_connect()
+            && self.view.get_chat_channel_id().as_str() == id
+    }
+
+    fn watch_failed(self: &Rc<Self>, error: anyhow::Error) {
+        if self
+            .remotes
+            .borrow()
+            .selected()
+            .is_some_and(|c| c.chat.watching)
+        {
+            self.chat_failed(error, "Live updates stopped");
+        }
+    }
+
+    fn chat_failed(self: &Rc<Self>, error: anyhow::Error, context: &str) {
+        if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
+            self.selected_authority_failed(
+                slint::format!("Connection authority changed: {error:#}"),
+                "",
+            );
+        } else {
+            self.selected_host_failed(slint::format!("{context}: {error:#}"), "", false);
+        }
+    }
+
+    fn apply_channel_update(&self, update: ChannelUpdate) {
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(catalog) = borrowed.selected_mut() else {
+            return;
+        };
+        let chat = &mut catalog.chat;
+        let history = &mut chat.history;
+        let (page, snapshot) = match update {
+            ChannelUpdate::Snapshot(page) => (page, true),
+            ChannelUpdate::Appended(page) => (page, false),
+            ChannelUpdate::Closed => {
+                chat.watching = false;
+                if let Some(closed) = chat.selected.take() {
+                    if let Some(panes) = catalog.panes.as_deref()
+                        && catalog.composer.close(panes, &closed)
+                    {
+                        self.runtime.borrow_mut().cancel_chat_post();
+                    }
+                    if let Some(channels) = chat.channels.as_mut() {
+                        channels
+                            .first
+                            .channels
+                            .retain(|channel| channel.id != closed.id);
+                        if let Some(page) = channels.page.as_mut() {
+                            page.channels.retain(|channel| channel.id != closed.id);
+                        }
+                    }
+                }
+                self.runtime.borrow_mut().cancel_chat_lookup();
+                *history = History::default();
+                self.publish_history(history, false);
+                self.publish_history_controls(history);
+                self.restore_composer_text(catalog);
+                self.publish_composer(catalog);
+                drop(borrowed);
+                self.view.set_chat_channel_id("".into());
+                self.publish_channels();
+                self.view.set_chat_live(false);
+                self.view.set_chat_cached(false);
+                self.view.set_chat_can_retry(false);
+                self.view.set_chat_busy(false);
+                self.view
+                    .set_chat_error("Channel is no longer available.".into());
+                return;
+            }
+        };
+        let opening = snapshot && !self.view.get_chat_live();
+        if snapshot && (history.pages.is_empty() || page.messages.is_empty()) {
+            let changed = !history.loaded || !history.pages.is_empty() || !page.messages.is_empty();
+            history.latest(page.messages, page.next_before);
+            if changed {
+                self.publish_history(history, false);
+            }
+        } else {
+            let follows =
+                (opening || !self.view.get_chat_busy()) && self.view.get_chat_following_latest();
+            let batch = if snapshot {
+                LiveBatch::Snapshot {
+                    older: page.next_before,
+                }
+            } else {
+                LiveBatch::Delta {
+                    more: page.next_after.is_some(),
+                }
+            };
+            match history.apply_live(page.messages, batch, follows) {
+                LiveChange::None => (),
+                LiveChange::Page => {
+                    let model = self.view.get_chat_history();
+                    model
+                        .insert_row(model.row_count(), history.pages.back().unwrap().page())
+                        .expect("chat history model supports appending");
+                }
+                LiveChange::Replace => self.publish_history(history, false),
+            }
+        }
+        self.publish_history_controls(history);
+        if opening {
+            self.view.set_chat_cached(false);
+            self.view.set_chat_live(true);
+            self.view.set_chat_busy(false);
+            self.publish_composer(catalog);
+        }
+    }
+
+    fn publish_history_controls(&self, history: &History) {
+        self.view.set_chat_older(history.older.is_some());
+        self.view.set_chat_newer(history.newer);
+    }
+
+    fn load_history(self: &Rc<Self>, direction: i32) {
+        if !self.view.get_chat_live() {
+            return;
+        }
+        let selected = self.remotes.borrow().selected().and_then(|c| {
+            Some((
+                c.row.id.clone(),
+                c.endpoint.clone(),
+                c.panes.clone()?,
+                c.chat.selected.clone()?,
+                c.chat.history.bound(direction)?,
+                c.chat.history.last(),
+            ))
+        });
+        let Some((host, endpoint, panes, channel, bound, requested_tail)) = selected else {
+            return;
+        };
+        let expected = channel.id.clone();
+        self.view.set_chat_busy(true);
+        self.set_chat_error("".into(), false);
+        let weak = Rc::downgrade(self);
+        let result = self.runtime.borrow_mut().lookup_chat(
+            move || async move {
+                read_channel_history(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    bound,
+                    LOOKUP_DEADLINE,
+                )
+                .await
+            },
+            move |result| {
+                let Some(owner) = weak.upgrade() else { return };
+                if !owner.is_selected_remote(&host) || !owner.is_channel(expected.as_ref()) {
+                    return;
+                }
+                owner.view.set_chat_busy(false);
+                match result {
+                    Ok(page) => {
+                        let mut borrowed = owner.remotes.borrow_mut();
+                        let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
+                            return;
+                        };
+                        let (publish, inserted) = match bound {
+                            HistoryBound::Before(_) => {
+                                let inserted =
+                                    chat.history.prepend(page.messages, page.next_before);
+                                (inserted, inserted)
+                            }
+                            HistoryBound::Latest => {
+                                chat.history.complete_latest(
+                                    page.messages,
+                                    page.next_before,
+                                    requested_tail,
+                                );
+                                (true, false)
+                            }
+                            HistoryBound::After(_) => {
+                                unreachable!("mobile paging jumps straight to latest")
+                            }
+                        };
+                        owner.publish_history_controls(&chat.history);
+                        if publish {
+                            owner.publish_history(&chat.history, inserted);
+                        }
+                    }
+                    Err(error) => {
+                        owner.chat_failed(error, "History unavailable");
+                    }
+                }
+            },
+        );
+        if let Err(error) = result {
+            self.view.set_chat_busy(false);
+            self.chat_failed(error, "History unavailable");
+        }
+    }
+
+    fn publish_history(&self, history: &History, inserted: bool) {
+        self.view.set_chat_inserted(if inserted {
+            history.pages[0].model.clone().into()
+        } else {
+            Default::default()
+        });
+        self.view.set_chat_history(ModelRc::new(VecModel::from(
+            history
+                .pages
+                .iter()
+                .skip(usize::from(inserted))
+                .map(Rows::page)
+                .collect::<Vec<_>>(),
+        )));
+        self.view
+            .set_chat_history_revision(self.view.get_chat_history_revision().wrapping_add(1));
+    }
+}
+
+fn channel_order(channel: &ChannelEntry) -> (u8, &str) {
+    let order = match (channel.direct, channel.name.as_str()) {
+        (false, "#desk") => 0,
+        (false, "#team") => 1,
+        _ => 2,
+    };
+    (order, channel.id.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(sequences: std::ops::RangeInclusive<u64>) -> Vec<MessageEntry> {
+        sequences
+            .map(|sequence| MessageEntry {
+                author: "Agent".into(),
+                text: sequence.to_string(),
+                sequence,
+                attachments: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn bodies(history: &History) -> Vec<String> {
+        history
+            .pages
+            .iter()
+            .flat_map(|page| page.model.iter().map(|row| row.body.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn older_prepend_preserves_recent_posts_and_refresh_deduplicates() {
+        let mut history = History::default();
+        history.latest(messages(5..=7), Some(5));
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(5)));
+        assert!(history.prepend(messages(2..=4), Some(2)));
+        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7"]);
+        assert_eq!(history.bound(1), None);
+
+        history.latest(messages(6..=8), Some(6));
+        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
+
+        assert!(!history.prepend(Vec::new(), None));
+        assert_eq!(history.bound(-1), None);
+        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8"]);
+
+        history.latest(messages(16..=17), Some(16));
+        assert_eq!(bodies(&history), ["16", "17"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(16)));
+    }
+
+    #[test]
+    fn bounded_history_can_move_in_both_directions() {
+        let mut history = History::default();
+        history.latest(messages(20..=20), Some(20));
+        for sequence in (10..20).rev() {
+            history.prepend(messages(sequence..=sequence), Some(sequence));
+        }
+        assert_eq!(history.pages.len(), HISTORY_PAGES);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(10)));
+        assert_eq!(history.bound(1), Some(HistoryBound::Latest));
+
+        history.complete_latest(messages(18..=20), Some(18), 17);
+        assert_eq!(history.pages.len(), HISTORY_PAGES);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(11)));
+        assert_eq!(history.bound(1), None);
+        assert_eq!(
+            bodies(&history),
+            ["11", "12", "13", "14", "15", "16", "17", "18", "19", "20"],
+        );
+    }
+
+    #[test]
+    fn live_posts_extend_published_rows_without_replacing_the_history_window() {
+        let mut history = History::default();
+        history.latest(messages(5..=7), Some(5));
+        history.prepend(messages(2..=4), Some(2));
+        let latest = history.pages.back().unwrap().page().rows;
+        assert_eq!(
+            history.apply_live(messages(7..=8), LiveBatch::Delta { more: true }, false),
+            LiveChange::None,
+        );
+        assert_eq!(history.bound(1), Some(HistoryBound::Latest));
+        assert_eq!(
+            history.apply_live(messages(9..=9), LiveBatch::Delta { more: false }, false),
+            LiveChange::None,
+        );
+        assert_eq!(
+            latest
+                .iter()
+                .map(|row| row.body.to_string())
+                .collect::<Vec<_>>(),
+            ["5", "6", "7", "8", "9"],
+        );
+        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn overflow_preserves_the_reading_window_until_newer_is_requested() {
+        let mut history = History::default();
+        let tail = LIVE_PAGE_ROWS as u64 + HISTORY_PAGES as u64;
+        let latest_first = HISTORY_PAGES as u64 + 1;
+        history.latest(messages(latest_first..=tail), Some(latest_first));
+        for sequence in (2..latest_first).rev() {
+            history.prepend(messages(sequence..=sequence), Some(sequence));
+        }
+        let before = bodies(&history);
+        assert_eq!(
+            history.apply_live(
+                messages(tail + 1..=tail + 1),
+                LiveBatch::Delta { more: false },
+                false
+            ),
+            LiveChange::None,
+        );
+        assert_eq!(bodies(&history), before);
+        assert_eq!(history.bound(1), Some(HistoryBound::Latest));
+
+        assert_eq!(
+            history.apply_live(
+                messages(tail + 2..=tail + 2),
+                LiveBatch::Delta { more: false },
+                false
+            ),
+            LiveChange::None,
+        );
+        assert_eq!(bodies(&history), before);
+        history.complete_latest(messages(tail + 1..=tail + 2), Some(tail + 1), tail);
+        assert_eq!(history.last(), tail + 2);
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn disjoint_live_snapshot_only_replaces_the_window_when_following() {
+        let mut history = History::default();
+        history.latest(messages(1..=3), None);
+        assert_eq!(
+            history.apply_live(
+                messages(8..=9),
+                LiveBatch::Snapshot { older: Some(8) },
+                false
+            ),
+            LiveChange::None,
+        );
+        assert_eq!(bodies(&history), ["1", "2", "3"]);
+        assert_eq!(history.bound(1), Some(HistoryBound::Latest));
+        assert_eq!(
+            history.apply_live(
+                messages(8..=10),
+                LiveBatch::Snapshot { older: Some(8) },
+                true
+            ),
+            LiveChange::Replace,
+        );
+        assert_eq!(bodies(&history), ["8", "9", "10"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(8)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn reconnect_merges_an_overlapping_snapshot_without_replacing_cached_rows() {
+        let mut history = History::default();
+        history.latest(messages(6..=8), Some(6));
+        history.prepend(messages(3..=5), Some(3));
+        let cached_head = history.pages.front().unwrap().model.clone();
+        assert_eq!(
+            history.apply_live(
+                messages(7..=10),
+                LiveBatch::Snapshot { older: Some(7) },
+                false,
+            ),
+            LiveChange::None,
+        );
+        assert!(Rc::ptr_eq(
+            &cached_head,
+            &history.pages.front().unwrap().model
+        ));
+        assert_eq!(bodies(&history), ["3", "4", "5", "6", "7", "8", "9", "10"]);
+        assert_eq!(history.bound(-1), Some(HistoryBound::Before(3)));
+        assert_eq!(history.bound(1), None);
+    }
+
+    #[test]
+    fn a_page_requested_before_live_delivery_does_not_duplicate_rows() {
+        let mut history = History::default();
+        history.latest(messages(1..=3), None);
+        history.apply_live(messages(4..=5), LiveBatch::Delta { more: false }, true);
+        history.complete_latest(messages(4..=6), Some(4), 3);
+        assert_eq!(bodies(&history), ["1", "2", "3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn a_latest_receipt_cannot_replace_a_newer_live_suffix() {
+        let mut history = History::default();
+        history.latest(messages(1..=3), None);
+        history.apply_live(messages(4..=6), LiveBatch::Delta { more: false }, true);
+        let cached = history.pages.front().unwrap().model.clone();
+
+        history.complete_latest(messages(2..=5), Some(2), 3);
+
+        assert!(Rc::ptr_eq(&cached, &history.pages.front().unwrap().model));
+        assert_eq!(bodies(&history), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(history.bound(1), None);
+    }
+}

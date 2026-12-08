@@ -1,0 +1,12 @@
+# SHA-256 and Maven Central path. UnifiedPush connector 3.3.6, Apache-2.0.
+# Published runtime closure: Kotlin stdlib and Tink with all non-optional dependencies.
+# SDK build-tools 35's D8 predates Kotlin 2.2 metadata; this is Google's compatible D8.
+bbdf3f6431af895d72a5f4bed6fbdde2b43241ec98b36992c554ce4a6dd7892b https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.10.21/r8-8.10.21.jar
+37bbdeb4516714b88d6109856dc9a17c70968457d861e8d28573addd25ab29ee org/unifiedpush/android/connector/3.3.6/connector-3.3.6.aar
+9c67cc79efd6b9215b49d2a4308f5f3433537376c7c88e89bdd6729bd096e61a org/jetbrains/kotlin/kotlin-stdlib/2.2.10/kotlin-stdlib-2.2.10.jar
+ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478 org/jetbrains/annotations/13.0/annotations-13.0.jar
+463bb0cddc8131379c4f87d8185a0314f651286c28e52a8dea5df206d8a3e175 com/google/crypto/tink/tink/1.24.0/tink-1.24.0.jar
+766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7 com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar
+dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0 com/google/code/gson/gson/2.13.2/gson-2.13.2.jar
+a56e782b5b50811ac204073a355a21d915a2107fce13ec711331ad036f660fcc com/google/errorprone/error_prone_annotations/2.41.0/error_prone_annotations-2.41.0.jar
+c24b2464ecfe9ac1d44e3a8fe281fca09e6ad2ca73dbd689dd7d6d719df987b5 com/google/protobuf/protobuf-java/4.33.6/protobuf-java-4.33.6.jar

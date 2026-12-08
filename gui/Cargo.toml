@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["preview", "android", "transport", "foreground", "foreground-runtime"]
+default-members = ["preview"]
+
+[profile.dev]
+debug = 0

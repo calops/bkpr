@@ -1,0 +1,31 @@
+[package]
+name = "bkpr-mobile-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+foreground = []
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+web-time = "1"
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-winit", "renderer-femtovg"] }
+# Keep the wasm-bindgen schema in sync with the CLI in the mobile dev shell.
+wasm-bindgen = "=0.2.127"
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["backend-winit-x11", "renderer-software"] }
+
+[build-dependencies]
+slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
+

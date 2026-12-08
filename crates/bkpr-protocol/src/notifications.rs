@@ -492,8 +492,11 @@ pub struct PushPublicKey {
 pub struct PushDestinationInfo {
     /// Stable logical destination identity.
     pub destination_id: String,
-    /// Monotonic subscription/filter generation.
+    /// Monotonic administrative generation for mutation fencing.
     pub generation: u64,
+    /// Generation of the subscription's encrypted challenge, omitted when equal to `generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_generation: Option<u64>,
     /// Pending, active, revoked or expired; never a device delivery status.
     pub state: String,
     /// Pending proof expiry, or the original deadline for a confirmed generation.

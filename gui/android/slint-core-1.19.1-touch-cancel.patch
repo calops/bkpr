@@ -1,0 +1,41 @@
+Slint 1.19.1 (5d235f5fbf237c74d18c1c6af4dd1821fe46acd0), internal/core.
+The source retains its upstream SPDX GPL-3.0-only OR
+LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0.
+
+A cancelled single-touch stream must emit pointer Exit, which clears the grab.
+A synthetic release first can activate a TouchArea on Android Back or IME cancel.
+
+--- a/input.rs
++++ b/input.rs
+@@ -2638,13 +2638,15 @@
+             GestureRecognitionState::Idle => {
+                 if self.primary_touch_id == Some(id) {
+                     self.primary_touch_id = None;
+-                    events.push(MouseEvent::Released {
+-                        position,
+-                        button: PointerEventButton::Left,
+-                        click_count: 0,
+-                        touch_finger_id: id + 1,
+-                        event_time: None,
+-                    });
++                    if !is_cancelled {
++                        events.push(MouseEvent::Released {
++                            position,
++                            button: PointerEventButton::Left,
++                            click_count: 0,
++                            touch_finger_id: id + 1,
++                            event_time: None,
++                        });
++                    }
+                     events.push(MouseEvent::Exit);
+                 }
+             }
+@@ -2921,7 +2923,7 @@
+ 
+         let evs =
+             state.process(1, pt(100.0, 200.0), TouchPhase::Cancelled, None, Default::default());
+-        assert_eq!(classify(&evs), vec![Ev::Released(100.0, 200.0), Ev::Exit]);
++        assert_eq!(classify(&evs), vec![Ev::Exit]);
+     }
+ 
+     #[test]
