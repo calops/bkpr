@@ -294,6 +294,12 @@ export async function registerBkprTools(
           const reply = await mcp.request('tools/call', {
             name: tool.name, arguments: args, _meta: { 'bkpr/ompConversation': selection.binding },
           }, signal);
+          if (Array.isArray(reply.content) && reply.content.some(block => block?.type === 'image')) {
+            signal.throwIfAborted();
+            if (ctx.agent.kind !== 'main' || root(ctx.sessionManager.getSessionId()) !== selection || !mounted(tool.publicName)) {
+              throw new Error('Bkpr screenshot no longer belongs to this live root conversation');
+            }
+          }
           return toolResult(tool.name, reply);
         },
       });

@@ -907,14 +907,32 @@ impl ToolOutput {
     }
 }
 
+pub(super) struct ToolResult {
+    body: Value,
+    _capture: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+impl From<Value> for ToolResult {
+    fn from(body: Value) -> Self {
+        Self {
+            body,
+            _capture: None,
+        }
+    }
+}
+
 pub(super) fn present_tool(
     pages: &output::Pages,
     result: Result<ToolOutput>,
     origin: Option<&output::Owner>,
     authenticate: impl FnOnce() -> Result<output::Owner>,
-) -> Value {
+) -> ToolResult {
     match result {
-        Ok(ToolOutput::Screenshot(display::Screenshot { metadata, png })) => {
+        Ok(ToolOutput::Screenshot(display::Screenshot {
+            metadata,
+            png,
+            permit,
+        })) => {
             let text = serde_json::to_string(&metadata).expect("serializable screenshot metadata");
             let mut image = json!({"type":"image","mimeType":"image/png"});
             image["data"] = Value::String(STANDARD.encode(png));
@@ -924,20 +942,28 @@ pub(super) fn present_tool(
                 .as_array_mut()
                 .expect("MCP content array")
                 .push(image);
-            envelope
+            ToolResult {
+                body: envelope,
+                _capture: Some(permit),
+            }
         }
         result => tool_result(
             pages,
             result.and_then(ToolOutput::into_json),
             origin,
             authenticate,
-        ),
+        )
+        .into(),
     }
 }
 
-pub(super) fn write_tool_result(output: &mut impl Write, id: Value, result: Value) -> Result<()> {
+pub(super) fn write_tool_result(
+    output: &mut impl Write,
+    id: Value,
+    result: ToolResult,
+) -> Result<()> {
     let mut response = json!({"jsonrpc":"2.0","id":id});
-    response["result"] = result;
+    response["result"] = result.body;
     write_frame(output, &response)
 }
 
@@ -1248,6 +1274,58 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
 mod tests {
     use super::*;
     use bkpr_protocol::channels::PostIntent;
+
+    #[test]
+    fn pending_screenshots_hold_their_slots_until_the_mcp_frame_flushes() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        struct Pipe(Vec<u8>);
+        impl Write for Pipe {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.write(data)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                assert!(SLOTS.try_acquire().is_err());
+                Ok(())
+            }
+        }
+
+        let target = DisplayTarget {
+            session_instance_id: "runtime".into(),
+            pane_id: "pane".into(),
+            source_id: "source".into(),
+            source_generation: 1,
+        };
+        let pages = output::Pages::default();
+        let make_result = || {
+            present_tool(
+                &pages,
+                Ok(ToolOutput::Screenshot(display::Screenshot {
+                    metadata: bkpr_protocol::control::DisplayScreenshot {
+                        target: target.clone(),
+                        width: 1,
+                        height: 1,
+                        geometry: None,
+                    },
+                    png: vec![137, 80, 78, 71],
+                    permit: SLOTS.try_acquire().unwrap(),
+                })),
+                None,
+                || unreachable!("capture was already authorized"),
+            )
+        };
+        let (first, second) = (make_result(), make_result());
+        assert!(SLOTS.try_acquire().is_err());
+        let mut pipe = Pipe(Vec::new());
+        write_tool_result(&mut pipe, json!(1), first).unwrap();
+        assert_eq!(SLOTS.available_permits(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pipe.0).unwrap()["result"]["content"][1]["type"],
+            "image"
+        );
+        drop(second);
+        assert_eq!(SLOTS.available_permits(), 2);
+    }
 
     #[test]
     fn advertised_window_create_decodes_and_requires_all_geometry() {

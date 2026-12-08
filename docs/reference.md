@@ -2056,8 +2056,9 @@ available through the terminal input tool or standalone `bkpr api call`.
 3. Use `control` with `display.screenshot` and that identity as `target`.
    It opens a fresh read-only observation and returns a complete source PNG in
    an MCP image block, with a separate metadata block. No TUI is needed.
-   The PNG is lossless, unscaled and limited to 8 MiB. On timeout or overflow
-   the operation fails rather than returning a partial image or lowering quality.
+   The PNG is lossless, unscaled and limited to 8 MiB. It includes a pointer
+   if the server paints one into the framebuffer. On timeout or overflow the
+   operation fails rather than returning a partial image or lowering quality.
 4. Read `control.revision` from `display.inspect`. Send `display.input` through
    `display_input` with the exact `target`, `control_revision`, and `geometry`
    returned by the screenshot. Pointer coordinates are zero-based source
@@ -2066,7 +2067,8 @@ available through the terminal input tool or standalone `bkpr api call`.
    schema with `control` and `api.schema`.
 
 `geometry: null` means the image cannot be used for input. This includes
-external observation-only sources and a capture that overlapped a resize.
+external observation-only sources, unavailable managed input, and a capture
+that overlapped a resize. Inspection doesn't reestablish managed input for an agent.
 Capture again for a new geometry fence; never stamp an old screenshot with a
 new `display.inspect` revision. Acceptance is not proof of changed pixels:
 capture again to observe the result. Do not replay ambiguous input.

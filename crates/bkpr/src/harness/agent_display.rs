@@ -10,7 +10,10 @@ use std::{
     io::Write,
     time::{Duration, Instant},
 };
-use tokio::{net::UnixStream, sync::Semaphore};
+use tokio::{
+    net::UnixStream,
+    sync::{Semaphore, SemaphorePermit},
+};
 use tokio_util::sync::CancellationToken;
 
 const SCREENSHOT_DEADLINE: Duration = Duration::from_secs(8);
@@ -21,6 +24,7 @@ static CAPTURES: Semaphore = Semaphore::const_new(2);
 pub(in crate::harness) struct Screenshot {
     pub metadata: DisplayScreenshot,
     pub png: Vec<u8>,
+    pub permit: SemaphorePermit<'static>,
 }
 
 pub(super) fn screenshot(
@@ -29,7 +33,7 @@ pub(super) fn screenshot(
     target: DisplayTarget,
     cancel: &CancellationToken,
 ) -> Result<Screenshot> {
-    let _slot = CAPTURES
+    let permit = CAPTURES
         .try_acquire()
         .context("screenshot capacity reached")?;
     let deadline = Instant::now() + SCREENSHOT_DEADLINE;
@@ -40,7 +44,7 @@ pub(super) fn screenshot(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("display screenshot cancelled"),
-                result = tokio::time::timeout_at(deadline.into(), capture_png(capture, guard, target, deadline, cancel)) => {
+                result = tokio::time::timeout_at(deadline.into(), capture_png(capture, guard, target, deadline, cancel, permit)) => {
                     result.context("display screenshot timed out")?
                 }
             }
@@ -100,9 +104,8 @@ async fn capture_png(
     target: DisplayTarget,
     deadline: Instant,
     cancel: &CancellationToken,
+    permit: SemaphorePermit<'static>,
 ) -> Result<Screenshot> {
-    // Inspect initializes the managed input/geometry path before opening the observer.
-    let before = inspect(capture, guard, &target).await?;
     let mut stream = UnixStream::connect(&capture.socket)
         .await
         .context("connect display daemon")?;
@@ -111,11 +114,12 @@ async fn capture_png(
     else {
         bail!("display observation omitted its admission receipt");
     };
-    let mut reader = bkpr_rfb::Client::connect(stream, None).await?;
+    let mut reader =
+        bkpr_rfb::Client::connect_with_cursor(stream, None, bkpr_rfb::CursorMode::ServerPainted)
+            .await?;
     let handshake = reader.size();
-    let mut geometry = geometry
-        .or(before.geometry)
-        .filter(|g| g.width == handshake.width && g.height == handshake.height);
+    let mut geometry =
+        geometry.filter(|g| g.width == handshake.width && g.height == handshake.height);
     let frame = loop {
         let update = reader.next_update().await?;
         if update.resized {
@@ -133,6 +137,7 @@ async fn capture_png(
 
     // Reauthorize publication; a later inspection may invalidate the fence, never restamp pixels.
     let current = inspect(capture, guard, &target).await?;
+    output_active(deadline, cancel)?;
     let geometry = geometry.filter(|g| Some(*g) == current.geometry);
     Ok(Screenshot {
         metadata: DisplayScreenshot {
@@ -142,6 +147,7 @@ async fn capture_png(
             geometry,
         },
         png,
+        permit,
     })
 }
 
