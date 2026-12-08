@@ -344,7 +344,11 @@ def enroll(lab, host, receipt, *, enable_session=False):
     pre_auth = wait_for(lambda: text if "preauth" in (text := ssh_log.read_text()) else None,
                         "OpenSSH did not log the closed pre-authentication probe")
     require("Accepted" not in pre_auth, "The host-key probe attempted authentication")
-    tap("Cancel", beside="Trust and connect")
+    _, screen, _ = lab.screenshot()
+    lab.tap({"label": "Outside the trust dialog", "tap": (screen.width // 2, screen.height // 5)})
+    foreground_control(lab, "Verify SSH host", text_only=True)
+    lab.key("BACK")
+    foreground_control(lab, "Manage sessions", edge="top", text_only=True)
     tap("Off")
     tap("Trust and connect", save="bkpr-trust-and-connect")
     foreground_control(lab, SESSION, save="bkpr-verified-sessions")
