@@ -578,6 +578,7 @@ struct App {
     display_runtime: Option<String>,
     graphical_views: HashMap<String, GraphicalView>,
     display_input: Option<graphical_input::Input>,
+    display_release_error: Arc<Mutex<Option<anyhow::Error>>>,
     submitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
@@ -587,6 +588,8 @@ struct App {
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
     selection_epoch: u64,
+    modal_epoch: u64,
+    external_warning_presented: bool,
     responses: Vec<DeviceResponse>,
     held: HashMap<String, HeldKey>,
     role_keys: std::collections::HashSet<String>,
@@ -770,6 +773,7 @@ impl App {
     }
 
     fn open_diagnostic(&mut self, id: diagnostics::DiagnosticId) -> Result<()> {
+        self.retire_display_inspection();
         self.cancel_button_presses();
         self.state.prefix = false;
         self.diagnostic_view = Some(diagnostics::Viewer::new(id));
@@ -858,6 +862,8 @@ impl App {
     }
 
     fn begin_modal(&mut self) {
+        self.retire_display_inspection();
+        self.external_warning_presented = false;
         self.cancel_recovery();
         if let Some(input) = self.display_input.as_mut() {
             input.release();
@@ -1107,6 +1113,7 @@ impl App {
         let Some(placement) = widget.placement(size) else {
             return;
         };
+        self.retire_display_inspection();
         self.overlays.remove(crate::popover::SURFACE_ID);
         self.overlays
             .present(SIDEBAR_MENU, placement, OverlayPolicy::MODAL, None);
@@ -1230,6 +1237,18 @@ impl App {
         }
         if self.image_viewer.is_some() {
             return action == Action::Cancel;
+        }
+        if !self.clipboard_prompt_open()
+            && self.role_prompt().is_some()
+            && matches!(
+                action,
+                Action::CycleChoice
+                    | Action::ActivateChoice
+                    | Action::ApproveRole
+                    | Action::DenyRole
+            )
+        {
+            return self.roles.choices_actionable();
         }
         if matches!(action, Action::CycleChoice | Action::ActivateChoice) {
             return self.consent_prompt_open()
@@ -1710,6 +1729,21 @@ impl App {
         if !matches!(kind, FormKind::StopSession(_)) {
             self.socket.ensure_live()?;
         }
+        let directory = if kind.has_directory() {
+            let defaults = self.defaults()?;
+            Some(if matches!(kind, FormKind::CreateWindow) {
+                self.state
+                    .focused
+                    .as_ref()
+                    .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
+                    .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
+                    .unwrap_or_else(|| defaults.cwd.clone())
+            } else {
+                defaults.cwd.clone()
+            })
+        } else {
+            None
+        };
         self.begin_modal();
         self.finder = None;
         self.popover.hide();
@@ -1756,20 +1790,11 @@ impl App {
                 }
                 _ => None,
             });
-        let defaults = self.defaults()?;
-        let directory = if matches!(kind, FormKind::CreateWindow) {
-            self.state
-                .focused
-                .as_ref()
-                .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
-                .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
-                .unwrap_or_else(|| defaults.cwd.clone())
-        } else {
-            defaults.cwd.clone()
-        };
         self.state.open(kind, value);
         let form = self.state.form.as_mut().unwrap();
-        form.fields.inherit_directory(directory);
+        if let Some(directory) = directory {
+            form.fields.inherit_directory(directory);
+        }
         form.target = target;
         Ok(())
     }
@@ -1811,9 +1836,16 @@ impl App {
             FormKind::CreateDisplay { placement, managed },
             String::new(),
         )?;
-        self.state.form.as_mut().unwrap().fields.primary_label = Some(if managed {
+        let fields = &mut self.state.form.as_mut().unwrap().fields;
+        fields.primary_label = Some(if managed {
             "Shell command (on owning host)"
         } else {
+            fields.warning = Some(&[
+                "Observation only.",
+                "Enable shared viewing on the RFB server.",
+                "If it ignores Bkpr's shared-view request,",
+                "attaching may disconnect existing viewers.",
+            ]);
             "Absolute RFB Unix socket on owning host"
         });
         Ok(())
@@ -3845,6 +3877,9 @@ impl App {
             }
             let allowed = self.options.clipboard_policy == "allow"
                 || matches!(pending.request.operation, ClipboardOperation::Write { .. });
+            if !allowed {
+                self.retire_display_inspection();
+            }
             self.consent = Some(DeviceConsent {
                 choices: ChoiceRow::default(),
                 pane,
@@ -4192,6 +4227,10 @@ impl App {
                         },
                     }
                 } else {
+                    anyhow::ensure!(
+                        self.external_warning_presented,
+                        "show the external display warning before attaching"
+                    );
                     Operation::GraphicalAttach {
                         spec: GraphicalAttachSpec {
                             placement,
@@ -4932,7 +4971,15 @@ impl App {
             }
             use crate::keyguide::{HistoryAction, Navigation};
             if event.action == KeyAction::Press {
-                match keyguide::lookup(Context::RoleConsent, &event) {
+                match keyguide::lookup_with(Context::RoleConsent, &event, |action| {
+                    !matches!(
+                        action,
+                        Action::CycleChoice
+                            | Action::ActivateChoice
+                            | Action::ApproveRole
+                            | Action::DenyRole
+                    ) || self.roles.choices_actionable()
+                }) {
                     Some(Action::Cancel) => self.roles.dismiss(),
                     Some(Action::Navigate(Navigation::Previous)) => self.roles.scroll(-1, false),
                     Some(Action::Navigate(Navigation::Next)) => self.roles.scroll(1, false),
@@ -5037,7 +5084,7 @@ impl App {
                 };
             } else if matches!(context, Context::Create | Context::Edit) {
                 form.error = None;
-                form.fields.edit(&event, context == Context::Create);
+                form.fields.edit(&event, form.kind.has_directory());
             }
             return Ok(false);
         }
@@ -5299,6 +5346,7 @@ impl App {
             self.notify("Image viewing requires Kitty graphics support".into());
             return Ok(());
         }
+        self.retire_display_inspection();
         self.image_viewer = Some(image_viewer::ImageViewer::new(image));
         self.state.prefix = false;
         self.clear_tree_pointer();
@@ -6471,6 +6519,7 @@ impl App {
             display_runtime: None,
             graphical_views: HashMap::new(),
             display_input: None,
+            display_release_error: Default::default(),
             submitted_display: None,
             pane_feedback: HashMap::new(),
             retiring: Vec::new(),
@@ -6478,6 +6527,8 @@ impl App {
             jobs,
             management: HashMap::new(),
             selection_epoch: 0,
+            modal_epoch: 0,
+            external_warning_presented: false,
             responses: Vec::new(),
             held: HashMap::new(),
             role_keys: Default::default(),
@@ -7111,6 +7162,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let mut modal_graphical = false;
             let mut channel_choice_rect = None;
             let mut role_presented = None;
+            let mut external_warning_visible = false;
             if let Some((outer, _)) = placement
                 && let Some(layout) = &picker_cards
             {
@@ -7370,6 +7422,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 } else if let Some(form) = &mut app.state.form {
                     modal(&mut popup_surface, local, form, &app.registry);
                     theme_modal(&mut popup_surface, form_palette, form);
+                    external_warning_visible = form.fields.warning_fits(local);
                     if let Some(labels) = form.kind.choices() {
                         let enabled = App::form_choice_enabled(form, local, app.options.read_only);
                         form.choices.paint(
@@ -8711,6 +8764,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     Some((view.scene()?.fit(), view.geometry()?))
                 });
                 let ready_hits = hits.is_none().then(|| renderer.hit_map(&scene));
+                app.external_warning_presented = external_warning_visible
+                    && app.image_viewer.is_none()
+                    && !app.diagnostic_active();
                 if ready_hits.is_some() {
                     if submitted_display != app.submitted_display
                         && let Some(input) = app.display_input.as_mut()
@@ -8787,6 +8843,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 size
             };
             if geometry_changed {
+                if size != input_size {
+                    app.external_warning_presented = false;
+                    app.invalidate_display_submission();
+                }
                 composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
                 app.composer_paths_presented(false);
@@ -9466,6 +9526,7 @@ pub(super) mod tests {
                 display_runtime: None,
                 graphical_views: HashMap::new(),
                 display_input: None,
+                display_release_error: Default::default(),
                 submitted_display: None,
                 pane_feedback: HashMap::new(),
                 retiring: Vec::new(),
@@ -9473,6 +9534,8 @@ pub(super) mod tests {
                 jobs: jobs::Scope::new(8).unwrap(),
                 management: HashMap::new(),
                 selection_epoch: 0,
+                modal_epoch: 0,
+                external_warning_presented: false,
                 responses: Vec::new(),
                 held: HashMap::new(),
                 role_keys: Default::default(),

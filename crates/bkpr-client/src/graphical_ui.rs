@@ -11,6 +11,7 @@ pub(super) enum Stage {
 pub(super) struct Completion {
     target: DisplayTarget,
     epoch: u64,
+    modal_epoch: u64,
     stage: Stage,
     control: DisplayControl,
 }
@@ -49,6 +50,7 @@ impl App {
             "read-only client cannot change display control"
         );
         let epoch = self.selection_epoch;
+        let modal_epoch = self.modal_epoch;
         let socket = self.socket.clone();
         let key = format!("display-control:{}", target.pane_id);
         let updating = matches!(stage, Stage::Changed { .. });
@@ -63,6 +65,7 @@ impl App {
             Ok(Background::DisplayControl(Box::new(Completion {
                 target,
                 epoch,
+                modal_epoch,
                 stage,
                 control,
             })))
@@ -82,6 +85,7 @@ impl App {
         let Completion {
             target,
             epoch,
+            modal_epoch,
             stage,
             control,
         } = completion;
@@ -96,6 +100,19 @@ impl App {
         }
         match stage {
             Stage::Inspect { grant } => {
+                if self.modal_epoch != modal_epoch
+                    || !self.host_focused
+                    || self.state.prefix
+                    || self.state.form.is_some()
+                    || self.picker_open()
+                    || self.clipboard_prompt_open()
+                    || self.role_prompt().is_some()
+                    || self.sidebar_menu.is_some()
+                    || self.diagnostic_active()
+                    || self.image_viewer.is_some()
+                {
+                    return Ok(());
+                }
                 if control.geometry.is_none() {
                     self.notify("This display supports observation only".into());
                     return Ok(());
@@ -162,10 +179,16 @@ impl App {
                     {
                         self.graphical_views.remove(&pane);
                     }
+                    let release_error = self.display_release_error.clone();
+                    let wake = self.jobs.progress_wake();
                     self.display_input = Some(graphical_input::Input::start(
                         self.socket.clone(),
                         target,
                         control.revision,
+                        move |error| {
+                            *release_error.lock().unwrap() = Some(error);
+                            wake();
+                        },
                     )?);
                     self.leave_sidebar();
                     self.notify("You control this graphical display".into());
@@ -214,7 +237,22 @@ impl App {
         (view.geometry() == Some(geometry) && view.scene()?.fit() == fit).then_some(geometry)
     }
 
+    pub(super) fn retire_display_inspection(&mut self) {
+        self.modal_epoch = self.modal_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn invalidate_display_submission(&mut self) {
+        self.submitted_display = None;
+        if let Some(input) = self.display_input.as_mut() {
+            input.release();
+        }
+    }
+
     pub(super) fn settle_display_focus(&mut self) {
+        let release_error = self.display_release_error.lock().unwrap().take();
+        if let Some(error) = release_error {
+            self.report_failure("Graphical release wasn't confirmed.", &error);
+        }
         if self
             .display_input
             .as_ref()

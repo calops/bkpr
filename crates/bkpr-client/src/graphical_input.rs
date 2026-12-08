@@ -69,7 +69,12 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn start(endpoint: Endpoint, target: DisplayTarget, revision: u64) -> Result<Self> {
+    pub(super) fn start(
+        endpoint: Endpoint,
+        target: DisplayTarget,
+        revision: u64,
+        report_release: impl Fn(anyhow::Error) + Send + 'static,
+    ) -> Result<Self> {
         let lane = Arc::new(Lane::default());
         let worker = lane.clone();
         let origin = target.clone();
@@ -82,10 +87,18 @@ impl Input {
                         action,
                     })
                 };
-                let release = || {
-                    request(DisplayAction::Release {
-                        control_revision: revision,
-                    })
+                let release = || match request(DisplayAction::Release {
+                    control_revision: revision,
+                }) {
+                    Ok(DisplayResponse::Applied {}) => true,
+                    Ok(_) => {
+                        report_release(anyhow::anyhow!("missing graphical release receipt"));
+                        false
+                    }
+                    Err(error) => {
+                        report_release(error);
+                        false
+                    }
                 };
                 let mut dirty = false;
                 loop {
@@ -114,7 +127,7 @@ impl Input {
                             }
                         }
                         Some(Command::Release) => {
-                            if dirty && release().is_err() {
+                            if dirty && !release() {
                                 let mut queue = worker.queue.lock().unwrap();
                                 queue.closed = true;
                                 queue.commands.clear();
@@ -153,7 +166,8 @@ impl Input {
 
     pub(super) fn release(&mut self) {
         let mut queue = self.lane.queue.lock().unwrap();
-        if !queue.closed && !matches!(queue.commands.back(), Some(Command::Release)) {
+        if !queue.closed {
+            queue.commands.clear();
             queue.commands.push_back(Command::Release);
             self.lane.ready.notify_one();
         }
@@ -262,7 +276,9 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.lane.queue.lock().unwrap().closed = true;
+        let mut queue = self.lane.queue.lock().unwrap();
+        queue.closed = true;
+        queue.commands.clear();
         self.lane.ready.notify_one();
     }
 }

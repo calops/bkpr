@@ -69,6 +69,13 @@ pub enum FormKind {
 }
 
 impl FormKind {
+    pub(crate) fn has_directory(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateWorkspace | Self::CreateWindow | Self::CreateDisplay { managed: true, .. }
+        )
+    }
+
     pub(crate) fn choices(&self) -> Option<ChoiceLabels> {
         let affirm = match self {
             Self::TerminatePane
@@ -2183,12 +2190,7 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             surface,
             size,
             title,
-            matches!(
-                form.kind,
-                FormKind::CreateWorkspace
-                    | FormKind::CreateWindow
-                    | FormKind::CreateDisplay { managed: true, .. }
-            ),
+            form.kind.has_directory(),
             form.error.as_deref(),
             form.pending.is_some() || form.ambiguous,
         );
@@ -2380,12 +2382,7 @@ pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
         form.fields.apply_theme(
             surface,
             theme,
-            matches!(
-                form.kind,
-                FormKind::CreateWorkspace
-                    | FormKind::CreateWindow
-                    | FormKind::CreateDisplay { managed: true, .. }
-            ),
+            form.kind.has_directory(),
             form.error.as_deref(),
             form.pending.is_some() || form.ambiguous,
         );

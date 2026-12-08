@@ -345,14 +345,19 @@ impl State {
             self.reset_view();
         }
     }
+    pub(super) fn choices_actionable(&self) -> bool {
+        self.presented && self.prompt().is_some()
+    }
+
     pub(super) fn pointer(
         &mut self,
         point: Option<(u16, u16)>,
         button: MouseButton,
         action: MouseAction,
     ) -> Option<bool> {
+        let enabled = self.choices_actionable();
         self.choices
-            .pointer(point, button, action, [self.presented; 2])
+            .pointer(point, button, action, [enabled; 2])
             .map(|choice| choice == Choice::Affirm)
     }
 
@@ -429,6 +434,7 @@ impl App {
             self.retired_overlay_button = Some(button);
         }
         if open {
+            self.retire_display_inspection();
             self.retire_resize();
             self.selection_focus_lost();
             self.chat.cancel_editor_press();
