@@ -3,6 +3,10 @@ use std::os::unix::{fs::FileTypeExt, net::SocketAddr};
 
 const MAX_GRAPHICAL_PANES: usize = 128;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the viewer broker consumes the retained locator")
+)]
 pub(super) struct ExternalSource {
     path: Arc<Path>,
     stamp: SocketStamp,
@@ -181,18 +185,13 @@ impl Registry {
         )
     }
 
-    /// Resolve a live external registration on this trusted backend.
-    ///
-    /// Checks the exact session runtime, pane, source and generation, and rejects
-    /// removed or replaced sockets. The returned host-local locator is not a
-    /// viewer grant or an open connection. A transport must separately authorize
-    /// access and verify the source at connection admission.
-    pub fn external_graphical_socket(
+    #[cfg(test)]
+    pub(in crate::registry) fn check_external_graphical_source(
         &self,
         session_instance_id: &str,
         pane_id: &str,
         identity: &GraphicalSourceIdentity,
-    ) -> Result<Arc<Path>> {
+    ) -> Result<()> {
         ensure!(
             session_instance_id == self.inner.session.session_instance_id,
             "graphical source belongs to another session runtime"
@@ -227,7 +226,7 @@ impl Registry {
             Arc::ptr_eq(&source, &lookup(&self.inner.state.lock().unwrap())?),
             "graphical source registration changed"
         );
-        Ok(source.path.clone())
+        Ok(())
     }
 
     pub(super) fn close_graphical(
@@ -258,6 +257,26 @@ impl Registry {
             (state.record.clone(), info.clone())
         };
         let retired_workspace = close_membership(&mut next.registry, id)?;
+        {
+            let state = self.inner.state.lock().unwrap();
+            if workspace_creation_pending(&state) {
+                let available_window_remains = next
+                    .registry
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == info.workspace_id)
+                    .is_some_and(|workspace| {
+                        workspace
+                            .windows
+                            .iter()
+                            .any(|window| !state.closing_windows.contains(&window.id))
+                    });
+                ensure!(
+                    available_window_remains,
+                    "session busy: workspace creation in progress"
+                );
+            }
+        }
         next.registry.revision = next_revision(next.registry.revision)?;
         validate_record(&next)?;
         let receipt = commit_projected(
@@ -316,51 +335,149 @@ pub(super) fn guard_graphical_window(
     Ok(())
 }
 
-pub(super) fn terminal_layout(node: LayoutNode) -> Option<LayoutNode> {
+pub(super) struct DurableWorkspaces<'a>(pub(super) &'a RegistrySnapshot);
+
+impl Serialize for DurableWorkspaces<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let registry = self.0;
+        if registry.graphical_panes.is_empty() {
+            return registry.workspaces.serialize(serializer);
+        }
+        let mut sequence = serializer.serialize_seq(None)?;
+        for workspace in &registry.workspaces {
+            if !registry
+                .graphical_panes
+                .iter()
+                .any(|pane| pane.workspace_id == workspace.id)
+            {
+                sequence.serialize_element(workspace)?;
+                continue;
+            }
+            let windows = DurableWindows {
+                workspace_id: &workspace.id,
+                windows: &workspace.windows,
+                registry,
+            };
+            if windows.retained().next().is_some() {
+                sequence.serialize_element(&DurableWorkspace {
+                    id: &workspace.id,
+                    name: &workspace.name,
+                    revision: workspace.revision,
+                    windows,
+                })?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct DurableWorkspace<'a> {
+    id: &'a str,
+    name: &'a str,
+    revision: u64,
+    windows: DurableWindows<'a>,
+}
+
+struct DurableWindows<'a> {
+    workspace_id: &'a str,
+    windows: &'a [Window],
+    registry: &'a RegistrySnapshot,
+}
+
+impl<'a> DurableWindows<'a> {
+    fn retained(&self) -> impl Iterator<Item = (&'a Window, bool)> + '_ {
+        self.windows.iter().filter_map(|window| {
+            let graphical =
+                self.registry.graphical_panes.iter().any(|pane| {
+                    pane.workspace_id == self.workspace_id && pane.window_id == window.id
+                });
+            (!graphical
+                || self.registry.panes.iter().any(|pane| {
+                    pane.workspace_id.as_deref() == Some(self.workspace_id)
+                        && pane.window_id.as_deref() == Some(&window.id)
+                }))
+            .then_some((window, graphical))
+        })
+    }
+}
+
+impl Serialize for DurableWindows<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(None)?;
+        for (window, graphical) in self.retained() {
+            if graphical {
+                sequence.serialize_element(&DurableWindow {
+                    id: &window.id,
+                    name: &window.name,
+                    revision: window.revision,
+                    layout: window.layout.as_ref().and_then(terminal_layout),
+                })?;
+            } else {
+                sequence.serialize_element(window)?;
+            }
+        }
+        sequence.end()
+    }
+}
+
+#[derive(Serialize)]
+struct DurableWindow<'a> {
+    id: &'a str,
+    name: &'a str,
+    revision: u64,
+    layout: Option<DurableLayout<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DurableLayout<'a> {
+    Borrowed(&'a LayoutNode),
+    Split(Box<DurableSplit<'a>>),
+}
+
+#[derive(Serialize)]
+struct DurableSplit<'a> {
+    kind: &'static str,
+    axis: Axis,
+    ratio: u16,
+    first: DurableLayout<'a>,
+    second: DurableLayout<'a>,
+}
+
+fn terminal_layout(node: &LayoutNode) -> Option<DurableLayout<'_>> {
     match node {
         LayoutNode::Graphical { .. } => None,
-        LayoutNode::Leaf { .. } => Some(node),
+        LayoutNode::Leaf { .. } => Some(DurableLayout::Borrowed(node)),
         LayoutNode::Split {
             axis,
             ratio,
             first,
             second,
-        } => match (terminal_layout(*first), terminal_layout(*second)) {
-            (Some(first), Some(second)) => Some(LayoutNode::Split {
-                axis,
-                ratio,
-                first: Box::new(first),
-                second: Box::new(second),
-            }),
+        } => match (terminal_layout(first), terminal_layout(second)) {
+            (Some(DurableLayout::Borrowed(left)), Some(DurableLayout::Borrowed(right)))
+                if std::ptr::eq(left, first.as_ref()) && std::ptr::eq(right, second.as_ref()) =>
+            {
+                Some(DurableLayout::Borrowed(node))
+            }
+            (Some(first), Some(second)) => Some(DurableLayout::Split(Box::new(DurableSplit {
+                kind: "split",
+                axis: *axis,
+                ratio: *ratio,
+                first,
+                second,
+            }))),
             (first, second) => first.or(second),
         },
     }
-}
-
-pub(super) fn durable_workspaces(registry: &RegistrySnapshot) -> std::borrow::Cow<'_, [Workspace]> {
-    if registry.graphical_panes.is_empty() {
-        return std::borrow::Cow::Borrowed(&registry.workspaces);
-    }
-    let mut workspaces = registry.workspaces.clone();
-    workspaces.retain_mut(|workspace| {
-        let had_windows = !workspace.windows.is_empty();
-        workspace.windows.retain_mut(|window| {
-            if !registry
-                .graphical_panes
-                .iter()
-                .any(|pane| pane.workspace_id == workspace.id && pane.window_id == window.id)
-            {
-                return true;
-            }
-            window.layout = window.layout.take().and_then(terminal_layout);
-            registry.panes.iter().any(|pane| {
-                pane.workspace_id.as_deref() == Some(&workspace.id)
-                    && pane.window_id.as_deref() == Some(&window.id)
-            })
-        });
-        !had_windows || !workspace.windows.is_empty()
-    });
-    std::borrow::Cow::Owned(workspaces)
 }
 
 pub(super) fn project_legacy_result(result: &mut Value) {

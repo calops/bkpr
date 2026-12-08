@@ -256,11 +256,11 @@ fn graphical_source_resolution_rejects_replaced_socket_and_retired_registration(
     send(registry, attach);
     let snapshot = registry.snapshot().unwrap();
     let pane = &snapshot.graphical_panes[0];
-    let lookup = || registry.external_graphical_socket(runtime, &pane.id, &pane.source);
-    assert_eq!(lookup().unwrap().as_ref(), fs::canonicalize(&path).unwrap());
+    let lookup = || registry.check_external_graphical_source(runtime, &pane.id, &pane.source);
+    lookup().unwrap();
     assert!(
         registry
-            .external_graphical_socket(
+            .check_external_graphical_source(
                 runtime,
                 &pane.id,
                 &GraphicalSourceIdentity {

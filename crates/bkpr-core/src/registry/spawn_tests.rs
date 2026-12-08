@@ -583,6 +583,94 @@ fn last_execution_completion_during_admitted_spawn_converges_after_reservation_r
     }
 }
 
+#[test]
+fn graphical_retirement_does_not_cancel_admitted_workspace_creation() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let workspace_id = create(registry, "External");
+    let shell = spawn(
+        registry,
+        &fixture.home("shell"),
+        Some(workspace_id.clone()),
+        Some(1),
+    );
+    let snapshot = registry.snapshot().unwrap();
+    let window = &snapshot.workspaces[0].windows[0];
+    let socket = fixture.home("display.sock");
+    let _source = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    // Two registrations let us exercise a non-retiring close under the same reservation.
+    let attach = |revision, target| {
+        send(
+            registry,
+            Operation::GraphicalAttach {
+                spec: GraphicalAttachSpec {
+                    placement: GraphicalPlacement {
+                        session_instance_id: registry.inner.session.session_instance_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        window_id: window.id.clone(),
+                        expected_revision: revision,
+                        split: Some(GraphicalSplit {
+                            pane_id: target,
+                            axis: Axis::Horizontal,
+                            ratio: 500,
+                        }),
+                    },
+                    title: "Display".into(),
+                    socket: socket.clone(),
+                },
+            },
+        )["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = attach(window.revision, shell.clone());
+    let last = attach(window.revision + 1, first.clone());
+    let terminate = |pane_id| Operation::PaneTerminate { pane_id };
+    send(registry, terminate(shell));
+
+    let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume, resume_rx) = std::sync::mpsc::sync_channel(1);
+    *registry.inner.spawn_barrier.lock().unwrap() = Some(Arc::new(SpawnBarrier {
+        entered,
+        resume: Mutex::new(resume_rx),
+    }));
+    let release = ResumeSpawn(Some(resume));
+    let worker_registry = registry.clone();
+    let launch = spec(&fixture.home("new"));
+    let worker = std::thread::spawn(move || {
+        send(
+            &worker_registry,
+            Operation::WorkspaceCreate {
+                name: Some("New".into()),
+                initial: Some(launch),
+            },
+        )
+    });
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    send(registry, terminate(first));
+    let busy = registry
+        .request(Request::new(terminate(last.clone())))
+        .unwrap_err();
+    assert!(busy.to_string().contains("workspace creation in progress"));
+    let snapshot = registry.snapshot().unwrap();
+    assert!(!registry.session_end_requested());
+    assert_eq!(snapshot.graphical_panes[0].id, last);
+    assert_eq!(snapshot.workspaces[0].id, workspace_id);
+
+    drop(release);
+    let created = worker.join().unwrap();
+    send(registry, terminate(last));
+    let snapshot = registry.snapshot().unwrap();
+    assert_eq!(
+        Some(snapshot.workspaces[0].id.as_str()),
+        created["workspace_id"].as_str()
+    );
+    assert!(snapshot.graphical_panes.is_empty());
+    assert!(!registry.session_end_requested());
+}
+
 fn new_leaf(reference: &str) -> SpawnLayoutNode {
     SpawnLayoutNode::New {
         reference: reference.into(),

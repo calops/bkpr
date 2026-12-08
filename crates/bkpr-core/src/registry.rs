@@ -101,7 +101,7 @@ struct DurableRecord<'a> {
 #[derive(Serialize)]
 struct DurableRegistry<'a> {
     revision: u64,
-    workspaces: std::borrow::Cow<'a, [Workspace]>,
+    workspaces: graphical::DurableWorkspaces<'a>,
     panes: DurablePanes<'a>,
 }
 struct DurablePanes<'a>(&'a [PaneInfo]);
@@ -2164,10 +2164,7 @@ impl Registry {
                         state.closing_workspaces.contains(id) || state.spawn_workspaces.contains(id)
                     })
                 || state.closing_document_panes.contains(id)
-                || state
-                    .spawn_workspaces
-                    .iter()
-                    .any(|id| !state.record.registry.workspaces.iter().any(|w| &w.id == id));
+                || workspace_creation_pending(&state);
             let mut next = state.record.clone();
             recovery::save_title(&state, &mut next, id);
             (next, state.closing, reserved)
@@ -2270,12 +2267,7 @@ impl Registry {
                     <= 1;
             if reserves_workspace {
                 ensure!(
-                    !state.spawn_workspaces.iter().any(|id| !state
-                        .record
-                        .registry
-                        .workspaces
-                        .iter()
-                        .any(|w| &w.id == id)),
+                    !workspace_creation_pending(&state),
                     "session busy: workspace creation in progress"
                 );
             }
@@ -2592,6 +2584,12 @@ fn window_available(state: &State, window_id: &str) -> Result<()> {
         }
     );
     Ok(())
+}
+fn workspace_creation_pending(state: &State) -> bool {
+    state
+        .spawn_workspaces
+        .iter()
+        .any(|id| !state.record.registry.workspaces.iter().any(|w| &w.id == id))
 }
 fn workspace_creation_available(state: &State) -> Result<()> {
     if !state.record.registry.workspaces.is_empty()
@@ -3463,7 +3461,7 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
         channel_participants: &record.channel_participants,
         registry: DurableRegistry {
             revision: record.registry.revision,
-            workspaces: graphical::durable_workspaces(&record.registry),
+            workspaces: graphical::DurableWorkspaces(&record.registry),
             panes: DurablePanes(&record.registry.panes),
         },
     }

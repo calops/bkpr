@@ -44,6 +44,12 @@ fn attach_spec(
     socket: &Path,
 ) -> GraphicalAttachSpec {
     let workspace = &state.workspaces[0];
+    let first_leaf = |mut node: &LayoutNode| {
+        while let LayoutNode::Split { first, .. } = node {
+            node = first;
+        }
+        node.pane_id().unwrap().to_owned()
+    };
     let window = &workspace.windows[0];
     GraphicalAttachSpec {
         placement: GraphicalPlacement {
@@ -51,8 +57,8 @@ fn attach_spec(
             workspace_id: workspace.id.clone(),
             window_id: window.id.clone(),
             expected_revision: window.revision,
-            split: window.layout.as_ref().map(|leaf| GraphicalSplit {
-                pane_id: leaf.pane_id().unwrap().into(),
+            split: window.layout.as_ref().map(|layout| GraphicalSplit {
+                pane_id: first_leaf(layout),
                 axis: Axis::Horizontal,
                 ratio: 375,
             }),
@@ -333,6 +339,24 @@ fn graphical_registration_and_layout_are_not_restored_or_adopted() {
     let mut daemon = fixture.start_host();
     let endpoint = daemon.open("restart-graphical", Some(sleeping_spec(&fixture)));
     let initial = registry(control(&endpoint.socket, Operation::Inspect));
+    let workspace = &initial.workspaces[0];
+    control(
+        &endpoint.socket,
+        Operation::WindowCreate {
+            workspace_id: workspace.id.clone(),
+            expected_revision: workspace.revision,
+            name: Some("Other window".into()),
+            spec: sleeping_spec(&fixture),
+        },
+    );
+    control(
+        &endpoint.socket,
+        Operation::WorkspaceCreate {
+            name: Some("Other workspace".into()),
+            initial: Some(sleeping_spec(&fixture)),
+        },
+    );
+    let initial = registry(control(&endpoint.socket, Operation::Inspect));
     let (source_path, source) = private_source(&fixture);
     let spec = attach_spec(&endpoint, &initial, &source_path);
     let attached = registry(graphical_send(
@@ -340,16 +364,39 @@ fn graphical_registration_and_layout_are_not_restored_or_adopted() {
         Operation::GraphicalAttach { spec: spec.clone() },
     ));
     let old = &attached.graphical_panes[0];
+    let workspace = &attached.workspaces[0];
+    let window = &workspace.windows[0];
+    let spawned = graphical_send(
+        &endpoint.socket,
+        Operation::PaneSpawn {
+            workspace_id: Some(workspace.id.clone()),
+            window_id: Some(window.id.clone()),
+            expected_revision: Some(window.revision),
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: sleeping_spec(&fixture),
+            }],
+            layout: Some(append_spawn_layout(window.layout.as_ref())),
+        },
+    );
+    let terminal_layout = Some(LayoutNode::Split {
+        axis: Axis::Horizontal,
+        ratio: 500,
+        first: Box::new(initial.workspaces[0].windows[0].layout.clone().unwrap()),
+        second: Box::new(LayoutNode::Leaf {
+            pane_id: spawned["pane_id"].as_str().unwrap().into(),
+        }),
+    });
+    let mut expected = registry(spawned).workspaces;
+    expected[0].windows[0].layout = terminal_layout;
     let saved = durable_registry(&fixture, &endpoint);
     assert!(saved.get("graphical_panes").is_none());
     let bytes = saved.to_string();
     for private in [source_path.to_str().unwrap(), &old.id, &old.source.id] {
         assert!(!bytes.contains(private));
     }
-    assert_eq!(
-        saved["workspaces"][0]["windows"][0]["layout"],
-        serde_json::to_value(&initial.workspaces[0].windows[0].layout).unwrap()
-    );
+    let expected_workspaces = serde_json::to_value(expected).unwrap();
+    assert_eq!(saved["workspaces"], expected_workspaces);
 
     control(&endpoint.socket, Operation::Shutdown);
     wait_for_retired_session(&mut daemon, &endpoint.socket);
@@ -361,8 +408,8 @@ fn graphical_registration_and_layout_are_not_restored_or_adopted() {
     let restored = registry(graphical_send(&recovered.socket, Operation::Inspect));
     assert!(restored.graphical_panes.is_empty());
     assert_eq!(
-        restored.workspaces[0].windows[0].layout,
-        initial.workspaces[0].windows[0].layout
+        serde_json::to_value(&restored.workspaces).unwrap(),
+        expected_workspaces
     );
     assert!(!graphical_request(&recovered.socket, Operation::GraphicalAttach { spec }).ok);
     check_source(&source_path, &source);
