@@ -314,7 +314,7 @@ def open_settings(lab):
     foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
 
 
-def enroll(lab, host, receipt, *, enable_session=False):
+def connect_host(lab, host, receipt, *, enable_session=False):
     def tap(label, **options):
         tap_foreground(lab, label, **options)
 
@@ -359,6 +359,15 @@ def enroll(lab, host, receipt, *, enable_session=False):
     if enable_session:
         tap(SESSION)
     lab.key("BACK")
+    return sshd, ssh_bridge
+
+
+def enroll(lab, host, receipt, *, enable_session=False):
+    sshd, ssh_bridge = connect_host(lab, host, receipt, enable_session=enable_session)
+
+    def tap(label, **options):
+        tap_foreground(lab, label, **options)
+
     require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
     require(not active_alerts(lab), "Bkpr posted before explicit pairing")
     open_settings(lab)
@@ -504,16 +513,23 @@ def accept(args, lab, owned, root, ca, receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("sdk", "pair", "apk", "distributor", "server", "out"):
+    for arg in ("sdk", "pair", "apk", "out"):
         parser.add_argument(f"--{arg}", type=lambda path: Path(path).absolute(), required=True)
+    for arg in ("distributor", "server"):
+        parser.add_argument(f"--{arg}", type=lambda path: Path(path).absolute())
     parser.add_argument("--ocr", default="tesseract")
-    parser.add_argument("--preflight", action="store_true", help="Boot the owned emulator and configure the real private distributor only")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preflight", action="store_true", help="Configure the real private distributor only")
+    modes.add_argument("--ssh-only", action="store_true", help="Verify SSH onboarding without starting ntfy")
     parser.add_argument("--fixture-root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not args.ssh_only and (args.distributor is None or args.server is None):
+        parser.error("--distributor and --server are required unless --ssh-only is set")
     os.umask(0o077)
     if args.fixture_root is None:
-        require(digest(args.distributor) == DISTRO_APK_SHA256 and digest(args.server) == SERVER_SHA256,
-                "Expected exact upstream ntfy Android v1.25.2 and ntfy server v2.38.3 releases")
+        if not args.ssh_only:
+            require(digest(args.distributor) == DISTRO_APK_SHA256 and digest(args.server) == SERVER_SHA256,
+                    "Expected exact upstream ntfy Android v1.25.2 and ntfy server v2.38.3 releases")
         require(os.access("/dev/kvm", os.R_OK | os.W_OK), "Owned emulator requires KVM access")
         args.out.mkdir(mode=0o700, parents=True)
         with tempfile.TemporaryDirectory(prefix="bp-", dir="/tmp") as root:
@@ -526,8 +542,7 @@ def main():
         receipt.update(passed=not args.preflight, private_root_removed=not Path(root).exists())
         write_json(path, receipt)
         return
-    receipt = {"passed": False, "preflight": args.preflight, "network": private_network(),
-               "upstream_distributor_sha256": digest(args.distributor)}
+    receipt = {"passed": False, "preflight": args.preflight, "network": private_network()}
     root = args.fixture_root
     require(root.is_dir() and not any(root.iterdir()), "Expected empty owned fixture root")
     owned = OwnedProcesses(private_env(root / "e"), args.out)
@@ -535,10 +550,18 @@ def main():
     lab = None
     try:
         ca, cert, key = certificate(root, owned)
-        receipt["provider"] = run_server(args, root, owned, ca, cert, key)
+        if not args.ssh_only:
+            receipt["upstream_distributor_sha256"] = digest(args.distributor)
+            receipt["provider"] = run_server(args, root, owned, ca, cert, key)
         lab = boot_device(args, root, owned, args.out)
-        start_distributor_settings(lab, owned, ca, args.distributor)
         receipt["emulator"] = lab.receipt
+        if args.ssh_only:
+            install(lab, args.apk, PACKAGE)
+            host = Host(args.pair, owned, root, ca, receipt)
+            connect_host(lab, host, receipt)
+            host.stop()
+            return
+        start_distributor_settings(lab, owned, ca, args.distributor)
         receipt["private_configuration"] = configure_ntfy(lab)
         if not args.preflight:
             accept(args, lab, owned, root, ca, receipt)
