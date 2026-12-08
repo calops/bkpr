@@ -7,8 +7,10 @@ use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo,
     channels::{
-        ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest, ChannelResponse,
-        ChannelSubscriptionStatus, ChannelSummary, MAX_PAGE_LIMIT, MAX_WAIT_MS, ParticipantKind,
+        AttachmentId, ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest,
+        ChannelResponse, ChannelSubscriptionStatus, ChannelSummary, MAX_PAGE_LIMIT,
+        MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId, ParticipantKind,
+        PostIntent,
     },
 };
 use std::{future::Future, time::Duration};
@@ -66,8 +68,40 @@ pub struct MessageEntry {
     pub text: String,
     /// Monotonic post sequence within the channel.
     pub sequence: u64,
-    /// One display label for each attachment; no attachment is opened.
-    pub attachments: Vec<String>,
+    /// Presentation metadata recorded with the post.
+    pub presentation: MessagePresentation,
+    /// Attachment metadata safe to display, with no host-local paths.
+    pub attachments: Vec<MessageAttachment>,
+}
+
+/// Independent message attributes: a report or question may also be a reply.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MessagePresentation {
+    /// Immutable identity of a retained post.
+    pub id: Option<MessageId>,
+    /// Author-selected attention intent.
+    pub intent: PostIntent,
+    /// Same-channel target, independent of whether it is still retained.
+    pub reply_to: Option<MessageId>,
+    /// Whether the author provided a context link.
+    pub has_source: bool,
+    /// Whether the daemon attributed the post to a Coordinator tenure.
+    pub coordinator: bool,
+}
+
+/// An immutable attachment in the displayed post's channel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MessageAttachment {
+    /// Channel-scoped ID, not a local file path.
+    pub id: AttachmentId,
+    /// Original UTF-8 display name, or a label for a legacy image.
+    pub name: String,
+    /// Optional description from the sender.
+    pub description: Option<String>,
+    /// Exact stored byte count.
+    pub byte_len: u32,
+    /// Whether Bkpr supports a bounded thumbnail for this attachment.
+    pub previewable: bool,
 }
 
 /// One bounded history snapshot; obtaining it does not mark the channel read.
@@ -301,6 +335,10 @@ fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> Pos
             author: message.author.display_name,
             text,
             sequence: message.sequence,
+            presentation: MessagePresentation {
+                id: Some(message.id),
+                ..MessagePresentation::default()
+            },
             attachments: Vec::new(),
         });
     }
@@ -436,6 +474,180 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
             supports_file_attachments: true,
         },
     }
+}
+
+/// One backend-generated image preview, decoded and bounded before UI projection.
+pub struct AttachmentPreview {
+    /// Width in pixels, from 1 to 160.
+    pub width: u32,
+    /// Height in pixels, from 1 to 160.
+    pub height: u32,
+    /// Tightly packed, unpremultiplied RGBA pixels.
+    pub rgba: Vec<u8>,
+}
+
+/// Fetch an attachment thumbnail under the selected channel's current read authority.
+/// Never fetches the original or interprets a host path. `None` means no preview exists.
+pub async fn read_attachment_preview(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    channel: &ChannelEntry,
+    attachment_id: AttachmentId,
+    deadline: Duration,
+) -> Result<Option<AttachmentPreview>> {
+    let response = read_channels(
+        config,
+        pin,
+        identity,
+        session,
+        &Operation::Channels {
+            request: ChannelRequest::GetAttachmentThumbnail {
+                channel_id: channel.id.clone(),
+                attachment_id: attachment_id.clone(),
+            },
+        },
+        deadline,
+    )
+    .await?;
+    let ChannelResponse::AttachmentThumbnail {
+        attachment_id: returned,
+        bytes,
+    } = response
+    else {
+        bail!("unexpected channel attachment preview response");
+    };
+    ensure!(
+        returned == attachment_id,
+        "unexpected attachment preview identity"
+    );
+    bytes
+        .map(|bytes| decode_attachment_preview(&bytes))
+        .transpose()
+}
+
+fn decode_attachment_preview(png: &[u8]) -> Result<AttachmentPreview> {
+    ensure!(
+        (1..=MAX_THUMBNAIL_BYTES).contains(&png.len()),
+        "attachment preview byte limit"
+    );
+    let header = png
+        .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+        .and_then(|header| header.first_chunk::<8>())
+        .context("missing attachment preview dimensions")?;
+    let width = u32::from_be_bytes(header[..4].try_into()?);
+    let height = u32::from_be_bytes(header[4..].try_into()?);
+    let max = MAX_THUMBNAIL_DIMENSION;
+    ensure!(
+        (1..=max).contains(&width) && (1..=max).contains(&height),
+        "attachment preview dimensions exceed limits"
+    );
+    let rgba = bkpr_protocol::image_source::decode_png_rgba(
+        png,
+        width,
+        height,
+        bkpr_protocol::PixelFormat::Rgba,
+        (width * height * 4) as usize,
+    )?;
+    Ok(AttachmentPreview {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// A verified local copy of one channel attachment, positioned at byte zero.
+pub struct DownloadedAttachment {
+    /// App-private copy. The caller owns its lifetime and export policy.
+    pub file: std::fs::File,
+    /// Sender's display basename, never a path.
+    pub name: String,
+    /// Declared media type, not a safety guarantee.
+    pub mime_type: String,
+}
+
+/// Stream an attachment into a fresh private, disposable file. Verify the
+/// exact session, attachment, length, ordered FIN, and SHA-256 before returning it.
+/// The caller must not publish the file independently on error or cancellation.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_attachment(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    channel: &ChannelEntry,
+    attachment_id: AttachmentId,
+    destination: std::fs::File,
+    deadline: Duration,
+) -> Result<DownloadedAttachment> {
+    use std::io::{Read, Seek};
+    use tokio_util::{compat::FuturesAsyncReadCompatExt as _, io::SyncIoBridge};
+
+    let request = ChannelRequest::ReadFile {
+        channel_id: channel.id.clone(),
+        attachment_id: attachment_id.clone(),
+    };
+    request.validate()?;
+    let prepared = prepare_channel_session(config, pin, session)?;
+    let (_, download) = timeout(
+        deadline,
+        exchange(config, identity, prepared, None, async |client, _| {
+            let mut stream = super::open_stream(client.opens).await?.compat();
+            let response = client
+                .request_on(
+                    &mut stream,
+                    &Operation::Channels { request },
+                    MAX_ACK,
+                    || Ok(()),
+                )
+                .await?;
+            let ChannelResponse::AttachmentResolved { attachment } =
+                channel_payload(native_payload(response)?)?
+            else {
+                bail!("unexpected attachment download response");
+            };
+            ensure!(
+                attachment.id == attachment_id,
+                "unexpected download identity"
+            );
+            let file = attachment.file.context("download omitted file metadata")?;
+            ensure!(
+                file.session_id == session.session_id,
+                "attachment belongs to a different session"
+            );
+            let mut bridge = SyncIoBridge::new(stream);
+            tokio::task::spawn_blocking(move || {
+                let mut destination = destination;
+                let digest = bkpr_protocol::bulk::receive(
+                    &mut bridge,
+                    &mut destination,
+                    u64::from(attachment.byte_len),
+                )?;
+                ensure!(bridge.read(&mut [0])? == 0, "bytes after attachment FIN");
+                let expected = file.sha256.as_bytes();
+                ensure!(
+                    expected.len() == 64
+                        && digest.iter().enumerate().all(|(index, &byte)| {
+                            let hex = b"0123456789abcdef";
+                            expected[2 * index] == hex[usize::from(byte >> 4)]
+                                && expected[2 * index + 1] == hex[usize::from(byte & 15)]
+                        }),
+                    "attachment digest differs from its descriptor"
+                );
+                destination.rewind()?;
+                Ok(DownloadedAttachment {
+                    file: destination,
+                    name: file.display_name,
+                    mime_type: file.mime_type,
+                })
+            })
+            .await?
+        }),
+    )
+    .await
+    .context("attachment download deadline expired")??;
+    Ok(download)
 }
 
 async fn read_channels(
@@ -787,15 +999,27 @@ fn project_history(
                 author: entry.message.author.display_name,
                 text: entry.text,
                 sequence: entry.message.sequence,
+                presentation: MessagePresentation {
+                    id: Some(entry.message.id),
+                    intent: entry.message.intent,
+                    reply_to: entry.message.reply_to,
+                    has_source: entry.message.source.is_some(),
+                    coordinator: entry.message.role.is_some(),
+                },
                 attachments: entry
                     .attachments
                     .into_iter()
                     .map(|attachment| {
-                        attachment
-                            .file
-                            .map(|file| file.display_name)
-                            .or(attachment.alt_text)
-                            .unwrap_or_else(|| "PNG attachment".to_owned())
+                        let previewable = attachment.may_have_thumbnail();
+                        MessageAttachment {
+                            id: attachment.id,
+                            byte_len: attachment.byte_len,
+                            description: attachment.alt_text,
+                            previewable,
+                            name: attachment
+                                .file
+                                .map_or_else(|| "PNG image".to_owned(), |file| file.display_name),
+                        }
                     })
                     .collect(),
             })
@@ -948,6 +1172,7 @@ mod tests {
             author: "Author".into(),
             text: "exact text".into(),
             sequence: 4,
+            presentation: MessagePresentation::default(),
             attachments: Vec::new(),
         };
         assert!(matches!(
@@ -965,6 +1190,7 @@ mod tests {
                 author: "Author".into(),
                 text: "exact text".into(),
                 sequence: 4,
+                presentation: MessagePresentation::default(),
                 attachments: Vec::new(),
             }));
             stop.send(()).unwrap();

@@ -163,7 +163,7 @@ fn update_route(update: impl FnOnce(&mut Route)) {
     });
 }
 
-fn with_activity<T>(
+pub(super) fn with_activity<T>(
     app: &AndroidApp,
     call: impl for<'local, 'object> FnOnce(
         &mut Env<'local>,

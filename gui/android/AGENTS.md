@@ -14,6 +14,8 @@ Verify held Back on the live Workspaces screen through the emulator window, not 
 
 Device identity is shared across saved remotes; server pins and foreground visits are not. Disconnecting or deleting one remote must not revoke the device key, affect another remote's selected sessions, or close any server-side session. Actual activity backgrounding revokes all visits.
 
+Channel **Save file** hands Android a duplicate descriptor for one verified private download. `ACTION_CREATE_DOCUMENT` lets the user choose a fresh destination without a storage permission. Copy on a worker and close the descriptor on picker cancellation or activity destruction. The picker may pause the activity; that does not keep SSH alive. No attachment is automatically opened.
+
 The official, hash-pinned UnifiedPush connector alone handles Android distribution and Web Push decryption. Keep its cold-process receiver separate from NativeActivity/SSH. Drop plaintext fallbacks and never expose provider capability URLs, authentication keys or nonces in UI, intents or logs. Persist only bounded, app-private proof and tap data. An exact encrypted challenge and foreground host confirmation are required before presenting; a changed subscription invalidates local proof and presentation state. A tap carries only an opaque one-shot reference to a private Android activity, not a command, transport endpoint or terminal identity grant.
 
 Use the SDK prerequisites and install procedure in [README.md](README.md). Keep generated artifacts and debug signing keys in `target/gui-android`, separate from browser and native Cargo output. Verify the launched APK and touch navigation on an owned device; package inspection does not prove that the UI ran.

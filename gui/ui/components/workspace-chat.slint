@@ -1,37 +1,185 @@
-import { ActionSurface, BackButton, Caps, GlassIconButton, GlassSurface } from "controls.slint";
+import { ActionSurface, BackButton, Caps, CardReveal, GlassIconButton, GlassSurface, PillButton } from "controls.slint";
 import { Composer } from "composer.slint";
 import { SamplePost } from "workspaces.slint";
 import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
 
 export struct ChannelChoice { id: string, label: string }
-export struct ChatRow { author: string, body: string, attachments: string }
+export enum ChatBlockKind { prose, heading, code, quote, rule }
+export enum ChatIntent { note, report, question }
+export struct ChatBlock { text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int }
+export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool }
+export struct ChatRow {
+    id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
+    attachments: [ChatAttachment],
+}
 export struct ChatPage { rows: [ChatRow] }
+export struct ChatPreview {
+    post: string, attachment: string, busy: bool, saving: bool, status: string, raster: image,
+}
 
-export component Post inherits VerticalLayout {
+export global ChatFormatting {
+    pure callback markdown(string) -> [ChatBlock];
+}
+
+component MessageTag inherits Rectangle {
+    in property <string> label;
+    in property <color> tint: Theme.secondary;
+    min-width: caption.preferred-width + 12px;
+    height: 19px;
+    border-radius: self.height / 2;
+    background: root.tint.with-alpha(Theme.dark ? 0.13 : 0.09);
+    caption := Text {
+        text: root.label; color: root.tint; font-size: 11px; font-weight: 700;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+component MarkdownBlock inherits VerticalLayout {
+    in property <ChatBlock> block;
+    padding-top: root.block.blank-lines * 9px;
+    property <bool> code: root.block.kind == ChatBlockKind.code;
+    property <bool> quote: root.block.kind == ChatBlockKind.quote;
+    if root.block.kind == ChatBlockKind.rule: Rectangle {
+        height: 1px; background: Theme.rule;
+    }
+    if root.block.kind != ChatBlockKind.rule: Rectangle {
+        min-height: block-content.preferred-height;
+        border-radius: root.code ? Theme.tile-radius : 0px;
+        background: root.code ? Theme.inset : transparent;
+        if root.quote: Rectangle { x: 0px; width: 2px; height: parent.height; background: Theme.rule; }
+        block-content := VerticalLayout {
+            padding-left: root.code || root.quote ? 9px : 0px;
+            padding-right: root.code ? 9px : 0px;
+            padding-top: root.code ? 8px : 0px;
+            padding-bottom: self.padding-top;
+            StyledText {
+                text: root.block.text;
+                default-font-family: root.code ? Theme.mono : "";
+                default-font-size: root.block.kind == ChatBlockKind.heading
+                    ? max(16px, 23px - root.block.level * 2px) : root.code ? 13px : 15px;
+                default-color: root.quote ? Theme.secondary : Theme.ink;
+                link-color: Theme.accent;
+            }
+        }
+    }
+}
+
+component AttachmentCard inherits Rectangle {
+    in property <ChatAttachment> attachment;
+    in property <ChatPreview> preview;
+    in property <bool> available;
+    in property <bool> export-supported;
+    in property <bool> transfer-active;
+    callback save();
+    callback toggle();
+    border-width: 1px; border-color: Theme.rule; border-radius: Theme.tile-radius;
+    background: Theme.pill-tint;
+    min-height: details.preferred-height;
+    details := VerticalLayout {
+        padding: 8px; spacing: 3px;
+        Text { text: attachment.name; color: Theme.ink; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+        Text { text: attachment.size; color: Theme.secondary; font-size: 12px; }
+        if attachment.description != "": Text {
+            text: attachment.description; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+        }
+        if attachment.previewable || root.export-supported: HorizontalLayout {
+            alignment: start;
+            spacing: 5px;
+            if attachment.previewable: PillButton {
+                caption: root.preview.attachment != "" && !root.preview.saving ? "Hide preview" : "Show preview";
+                label: self.caption; enabled: root.available && !root.transfer-active;
+                activated => { root.toggle(); }
+            }
+            if root.export-supported: PillButton {
+                caption: "Save file"; label: self.caption;
+                enabled: root.available && !root.transfer-active;
+                activated => { root.save(); }
+            }
+        }
+        CardReveal {
+            expanded: root.preview.attachment != "";
+            content-height: preview-content.preferred-height;
+            preview-content := VerticalLayout {
+                if root.preview.busy: HorizontalLayout {
+                    alignment: start; spacing: 8px; height: 24px;
+                    Spinner { width: 18px; height: 18px; indeterminate: true; }
+                    Text {
+                        text: root.preview.saving ? "Downloading…" : "Loading preview…";
+                        color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                    }
+                }
+                if root.preview.raster.width > 0: Image {
+                    source: root.preview.raster;
+                    height: min(220px, self.width * self.source.height / max(1, self.source.width));
+                    image-fit: contain;
+                    accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                }
+                if root.preview.status != "": Text {
+                    text: root.preview.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+component Post inherits VerticalLayout {
     in property <string> author;
-    in property <string> body;
+    in property <[ChatBlock]> body;
     in property <bool> own;
-    in property <string> attachments;
-    spacing: 4px;
+    in property <ChatIntent> intent;
+    in property <bool> reply;
+    in property <bool> source;
+    in property <bool> coordinator;
+    in property <[ChatAttachment]> attachments;
+    in property <ChatPreview> preview;
+    in property <bool> attachments-available;
+    in property <bool> export-supported;
+    in property <bool> transfer-active;
+    callback save-attachment(string);
+    callback preview-attachment(string);
+    spacing: 5px;
     Text {
         text: root.author; color: root.own ? Theme.secondary : Theme.ink;
         font-family: Theme.mono; font-weight: 700; font-size: 13px;
         min-width: 0px; overflow: elide;
     }
-    if root.body != "" || root.attachments == "": Text {
-        text: root.body; color: Theme.ink; font-size: 15px; wrap: word-wrap;
+    if root.intent != ChatIntent.note || root.reply || root.source || root.coordinator: HorizontalLayout {
+        alignment: start; spacing: 5px;
+        if root.intent == ChatIntent.report: MessageTag { label: "Report"; tint: Theme.green; }
+        if root.intent == ChatIntent.question: MessageTag { label: "Question"; tint: Theme.amber; }
+        if root.reply: MessageTag { label: "Reply"; }
+        if root.source: MessageTag { label: "Linked context"; tint: Theme.accent; }
+        if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
     }
-    if root.attachments != "": Text {
-        text: root.attachments; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+    if root.body.length > 0: VerticalLayout {
+        for block in root.body: MarkdownBlock { block: block; }
+    }
+    for attachment in root.attachments: AttachmentCard {
+        attachment: attachment; available: root.attachments-available;
+        export-supported: root.export-supported; transfer-active: root.transfer-active;
+        save => { root.save-attachment(attachment.id); }
+        preview: root.preview.attachment == attachment.id ? root.preview : {};
+        toggle => { root.preview-attachment(attachment.id); }
     }
 }
 
 component HistoryPosts inherits VerticalLayout {
     in property <[ChatRow]> rows;
+    in property <ChatPreview> preview;
+    in property <bool> attachments-available;
+    in property <bool> export-supported;
+    callback save-attachment(string, string);
+    callback preview-attachment(string, string);
     spacing: 19px;
     for row in root.rows: Post {
-        author: row.author; body: row.body; attachments: row.attachments;
+        author: row.author; body: row.body; attachments: row.attachments; intent: row.intent;
+        reply: row.reply; source: row.source; coordinator: row.coordinator;
+        preview: root.preview.post == row.id ? root.preview : {};
+        attachments-available: root.attachments-available;
+        export-supported: root.export-supported; transfer-active: root.preview.saving && root.preview.busy;
+        save-attachment(id) => { root.save-attachment(row.id, id); }
+        preview-attachment(id) => { root.preview-attachment(row.id, id); }
     }
 }
 
@@ -113,6 +261,8 @@ export component WorkspaceChat inherits Rectangle {
     in property <string> channel-id;
     in property <[ChatPage]> history;
     in property <[ChatRow]> inserted;
+    in property <ChatPreview> preview;
+    in property <bool> export-supported;
     in property <int> history-revision;
     in property <bool> has-older;
     in property <bool> has-newer;
@@ -133,6 +283,8 @@ export component WorkspaceChat inherits Rectangle {
     callback newer();
     callback retry();
     callback channels-action();
+    callback preview-attachment(string, string);
+    callback save-attachment(string, string);
     public function focus-back() { back-button.focus-action(); }
     public function prepare-to-leave() {
         if (root.connected && composer.editor-has-focus) { scroll-keys.focus(); }
@@ -351,14 +503,25 @@ export component WorkspaceChat inherits Rectangle {
                     width: max(0px, parent.width - 36px); height: self.preferred-height;
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
+                    preview: root.preview; attachments-available: root.active && root.live;
+                    export-supported: root.export-supported;
+                    save-attachment(post, id) => { root.save-attachment(post, id); }
+                    preview-attachment(post, id) => { root.preview-attachment(post, id); }
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
                     padding: 18px; padding-bottom: root.height - root.footer-top + 16px;
                     spacing: 19px;
-                    for page in root.history: HistoryPosts { rows: page.rows; }
-                    for item in root.samples: Post { author: item.author; body: item.body; own: item.own; }
-                    for text in root.posted: Post { author: "You"; body: text; own: true; }
+                    for page in root.history: HistoryPosts {
+                        rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;
+                        export-supported: root.export-supported;
+                        save-attachment(post, id) => { root.save-attachment(post, id); }
+                        preview-attachment(post, id) => { root.preview-attachment(post, id); }
+                    }
+                    for item in root.samples: Post {
+                        author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;
+                    }
+                    for text in root.posted: Post { author: "You"; body: ChatFormatting.markdown(text); own: true; }
                     if root.history.length == 0 && root.inserted.length == 0 && root.samples.length == 0
                         && root.posted.length == 0 && (!root.busy || root.cached || root.live) && root.error-message == "": Text {
                         text: root.channel-name == "" ? "No accessible channels in this workspace."

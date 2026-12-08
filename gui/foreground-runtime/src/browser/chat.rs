@@ -2,19 +2,29 @@ mod composer;
 
 use super::{Catalog, Page, PaneBrowser};
 use bkpr_foreground_transport::{
-    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, MessageEntry, list_workspace_channels,
-    read_channel_history, watch_channel,
+    AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate,
+    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, download_attachment,
+    list_workspace_channels, read_attachment_preview, read_channel_history, watch_channel,
 };
-use bkpr_mobile_preview::{ChannelChoice, ChatPage, ChatRow};
+use bkpr_mobile_preview::{
+    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
+};
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
-use std::{collections::VecDeque, rc::Rc, time::Duration};
+use std::{collections::VecDeque, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 const HISTORY_PAGES: usize = 8;
 const RETAINED_HISTORIES: usize = 3;
 const LIVE_PAGE_ROWS: usize = 64;
 const LIVE_PAGE_BYTES: usize = 256 * 1024;
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+
+type Export = dyn Fn(&DownloadedAttachment) -> anyhow::Result<()>;
+
+pub(super) struct AttachmentExport {
+    directory: PathBuf,
+    publish: Box<Export>,
+}
 
 #[derive(Default)]
 pub(super) struct Chat {
@@ -179,9 +189,36 @@ impl Rows {
             self.last = message.sequence;
             self.text_bytes += message_bytes(&message);
             ChatRow {
+                id: message
+                    .presentation
+                    .id
+                    .as_ref()
+                    .map(|id| id.as_ref())
+                    .unwrap_or_default()
+                    .into(),
                 author: message.author.into(),
-                body: message.text.into(),
-                attachments: message.attachments.join(", ").into(),
+                body: chat_markdown(&message.text),
+                intent: match message.presentation.intent {
+                    PostIntent::Note => ChatIntent::Note,
+                    PostIntent::Report => ChatIntent::Report,
+                    PostIntent::Question => ChatIntent::Question,
+                },
+                reply: message.presentation.reply_to.is_some(),
+                source: message.presentation.has_source,
+                coordinator: message.presentation.coordinator,
+                attachments: ModelRc::new(VecModel::from(
+                    message
+                        .attachments
+                        .into_iter()
+                        .map(|attachment| ChatAttachment {
+                            id: attachment.id.as_ref().into(),
+                            name: attachment.name.into(),
+                            description: attachment.description.unwrap_or_default().into(),
+                            size: attachment_size(attachment.byte_len).into(),
+                            previewable: attachment.previewable,
+                        })
+                        .collect::<Vec<_>>(),
+                )),
             }
         }));
     }
@@ -199,8 +236,26 @@ fn message_bytes(message: &MessageEntry) -> usize {
         + message
             .attachments
             .iter()
-            .map(|label| label.len() + 2)
+            .map(|attachment| {
+                attachment.id.as_ref().len()
+                    + attachment.name.len()
+                    + attachment.description.as_ref().map_or(0, String::len)
+            })
             .sum::<usize>()
+}
+
+fn attachment_size(bytes: u32) -> String {
+    let bytes = f64::from(bytes);
+    for (unit, divisor) in [
+        ("GiB", 1_073_741_824.0),
+        ("MiB", 1_048_576.0),
+        ("KiB", 1024.0),
+    ] {
+        if bytes >= divisor {
+            return format!("{:.1} {unit}", bytes / divisor);
+        }
+    }
+    format!("{bytes} B")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -401,7 +456,237 @@ impl PaneBrowser {
                 owner.load_channels(true);
             }
         });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_preview_attachment(move |channel, post, id| {
+            if let Some(owner) = weak.upgrade()
+                && owner.is_channel(&channel)
+                && owner.view.get_chat_live()
+            {
+                owner.preview_attachment(&post, &id);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_save_attachment(move |channel, post, id| {
+            if let Some(owner) = weak.upgrade()
+                && owner.is_channel(&channel)
+                && owner.view.get_chat_live()
+            {
+                owner.save_attachment(&post, &id);
+            }
+        });
         Self::bind_composer(owner);
+    }
+
+    /// Configure an explicit user-facing file export. The directory must be
+    /// app-private. `publish` may duplicate the verified file handle to present
+    /// a platform picker but must return without copying file contents.
+    pub fn configure_attachment_export(
+        &self,
+        directory: PathBuf,
+        publish: impl Fn(&DownloadedAttachment) -> anyhow::Result<()> + 'static,
+    ) {
+        self.attachment_export.replace(Some(AttachmentExport {
+            directory,
+            publish: Box::new(publish),
+        }));
+        self.view.set_attachment_export_supported(true);
+    }
+
+    fn attachment_target(
+        &self,
+        post: &str,
+        id: &str,
+        preview: bool,
+    ) -> Option<(
+        Arc<crate::EndpointRequest>,
+        Arc<bkpr_foreground_transport::PaneCatalog>,
+        ChannelEntry,
+    )> {
+        let remotes = self.remotes.borrow();
+        let catalog = remotes.selected()?;
+        let row = catalog
+            .chat
+            .history
+            .pages
+            .iter()
+            .flat_map(|page| page.model.iter())
+            .find(|row| row.id == post)?;
+        row.attachments
+            .iter()
+            .any(|attachment| attachment.id == id && (!preview || attachment.previewable))
+            .then_some(())?;
+        Some((
+            catalog.endpoint.clone(),
+            catalog.panes.clone()?,
+            catalog.chat.selected.clone()?,
+        ))
+    }
+
+    fn save_attachment(self: &Rc<Self>, post: &str, id: &str) {
+        let current = self.view.get_chat_preview();
+        if current.saving && current.busy {
+            return;
+        }
+        let Some(directory) = self
+            .attachment_export
+            .borrow()
+            .as_ref()
+            .map(|export| export.directory.clone())
+        else {
+            return;
+        };
+        let Some((endpoint, panes, channel)) = self.attachment_target(post, id, false) else {
+            return;
+        };
+        let pending = ChatPreview {
+            post: post.into(),
+            attachment: id.into(),
+            busy: true,
+            saving: true,
+            ..Default::default()
+        };
+        self.view.set_chat_preview(pending.clone());
+        let attachment = AttachmentId(id.to_owned());
+        let weak = Rc::downgrade(self);
+        let started = self.runtime.borrow_mut().lookup_chat_attachment(
+            move || async move {
+                let file = tempfile::tempfile_in(directory)?;
+                download_attachment(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    attachment,
+                    file,
+                    Duration::from_secs(600),
+                )
+                .await
+            },
+            {
+                let pending = pending.clone();
+                move |result| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.complete_attachment_export(pending, result);
+                    }
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.complete_attachment_export(pending, Err(error));
+        }
+    }
+
+    fn complete_attachment_export(
+        &self,
+        mut pending: ChatPreview,
+        result: anyhow::Result<DownloadedAttachment>,
+    ) {
+        if !self.attachment_is_current(&pending) {
+            return;
+        }
+        let exported = result.and_then(|download| {
+            let handler = self.attachment_export.borrow();
+            let export = handler
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("File export unavailable"))?;
+            (export.publish)(&download)
+        });
+        match exported {
+            Ok(()) => self.view.set_chat_preview(ChatPreview::default()),
+            Err(error) => {
+                pending.busy = false;
+                pending.status = slint::format!("Could not save file: {error:#}");
+                self.view.set_chat_preview(pending);
+            }
+        }
+    }
+
+    fn attachment_is_current(&self, pending: &ChatPreview) -> bool {
+        let current = self.view.get_chat_preview();
+        self.view.get_can_connect()
+            && self.view.get_chat_live()
+            && self.page.get() == Page::History
+            && current.post == pending.post
+            && current.attachment == pending.attachment
+            && current.saving == pending.saving
+    }
+
+    fn preview_attachment(self: &Rc<Self>, post: &str, id: &str) {
+        let current = self.view.get_chat_preview();
+        if current.saving && current.busy {
+            return;
+        }
+        if !current.saving && current.post == post && current.attachment == id {
+            self.clear_attachment_preview();
+            return;
+        }
+        let Some((endpoint, panes, channel)) = self.attachment_target(post, id, true) else {
+            return;
+        };
+        let pending = ChatPreview {
+            post: post.into(),
+            attachment: id.into(),
+            busy: true,
+            ..Default::default()
+        };
+        self.view.set_chat_preview(pending.clone());
+        let attachment = AttachmentId(id.to_owned());
+        let weak = Rc::downgrade(self);
+        let started = self.runtime.borrow_mut().lookup_chat_attachment(
+            move || async move {
+                read_attachment_preview(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    attachment,
+                    LOOKUP_DEADLINE,
+                )
+                .await
+            },
+            {
+                let pending = pending.clone();
+                move |result| {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.complete_attachment_preview(pending, result);
+                    }
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.complete_attachment_preview(pending, Err(error));
+        }
+    }
+
+    fn complete_attachment_preview(
+        &self,
+        mut pending: ChatPreview,
+        result: anyhow::Result<Option<AttachmentPreview>>,
+    ) {
+        if !self.attachment_is_current(&pending) {
+            return;
+        }
+        pending.busy = false;
+        match result {
+            Ok(Some(image)) => {
+                pending.raster =
+                    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+                        &image.rgba,
+                        image.width,
+                        image.height,
+                    ));
+            }
+            Ok(None) => pending.status = "No image preview is available.".into(),
+            Err(error) => pending.status = slint::format!("Could not load preview: {error:#}"),
+        }
+        self.view.set_chat_preview(pending);
+    }
+
+    fn clear_attachment_preview(&self) {
+        self.view.set_chat_preview(ChatPreview::default());
+        self.runtime.borrow_mut().cancel_chat_attachment();
     }
 
     fn reader_anchor(&self) -> Anchor {
@@ -419,6 +704,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn pause_reader_watch(&self) -> bool {
+        self.clear_attachment_preview();
         let mut borrowed = self.remotes.borrow_mut();
         let Some(catalog) = borrowed.selected_mut() else {
             return false;
@@ -447,6 +733,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn leave_reader(&self) {
+        self.clear_attachment_preview();
         self.cancel_post();
         self.resume_chat.set(false);
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
@@ -694,6 +981,7 @@ impl PaneBrowser {
             };
             chat.switch_to(selected, anchor)
         };
+        self.clear_attachment_preview();
         self.show_channel(restored_anchor);
     }
 
@@ -820,6 +1108,7 @@ impl PaneBrowser {
             ChannelUpdate::Snapshot(page) => (page, true),
             ChannelUpdate::Appended(page) => (page, false),
             ChannelUpdate::Closed => {
+                self.clear_attachment_preview();
                 chat.watching = false;
                 if let Some(closed) = chat.selected.take() {
                     if let Some(panes) = catalog.panes.as_deref()
@@ -1018,16 +1307,27 @@ mod tests {
                 author: "Agent".into(),
                 text: sequence.to_string(),
                 sequence,
+                presentation: Default::default(),
                 attachments: Vec::new(),
             })
             .collect()
     }
 
-    fn bodies(history: &History) -> Vec<String> {
+    fn body(row: ChatRow) -> slint::StyledText {
+        row.body.row_data(0).expect("one fixture paragraph").text
+    }
+
+    fn expected(text: impl IntoIterator<Item = &'static str>) -> Vec<slint::StyledText> {
+        text.into_iter()
+            .map(|line| slint::StyledText::from_markdown(line).unwrap())
+            .collect()
+    }
+
+    fn bodies(history: &History) -> Vec<slint::StyledText> {
         history
             .pages
             .iter()
-            .flat_map(|page| page.model.iter().map(|row| row.body.to_string()))
+            .flat_map(|page| page.model.iter().map(body))
             .collect()
     }
 
@@ -1037,19 +1337,25 @@ mod tests {
         history.latest(messages(5..=7), Some(5));
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(5)));
         assert!(history.prepend(messages(2..=4), Some(2)));
-        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7"]);
+        assert_eq!(bodies(&history), expected(["2", "3", "4", "5", "6", "7"]));
         assert_eq!(history.bound(1), None);
 
         history.latest(messages(6..=8), Some(6));
-        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(
+            bodies(&history),
+            expected(["2", "3", "4", "5", "6", "7", "8"])
+        );
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
 
         assert!(!history.prepend(Vec::new(), None));
         assert_eq!(history.bound(-1), None);
-        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8"]);
+        assert_eq!(
+            bodies(&history),
+            expected(["2", "3", "4", "5", "6", "7", "8"])
+        );
 
         history.latest(messages(16..=17), Some(16));
-        assert_eq!(bodies(&history), ["16", "17"]);
+        assert_eq!(bodies(&history), expected(["16", "17"]));
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(16)));
     }
 
@@ -1070,7 +1376,7 @@ mod tests {
         assert_eq!(history.bound(1), None);
         assert_eq!(
             bodies(&history),
-            ["11", "12", "13", "14", "15", "16", "17", "18", "19", "20"],
+            expected(["11", "12", "13", "14", "15", "16", "17", "18", "19", "20"]),
         );
     }
 
@@ -1090,13 +1396,13 @@ mod tests {
             LiveChange::None,
         );
         assert_eq!(
-            latest
-                .iter()
-                .map(|row| row.body.to_string())
-                .collect::<Vec<_>>(),
-            ["5", "6", "7", "8", "9"],
+            latest.iter().map(body).collect::<Vec<_>>(),
+            expected(["5", "6", "7", "8", "9"]),
         );
-        assert_eq!(bodies(&history), ["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(
+            bodies(&history),
+            expected(["2", "3", "4", "5", "6", "7", "8", "9"])
+        );
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(2)));
         assert_eq!(history.bound(1), None);
     }
@@ -1148,7 +1454,7 @@ mod tests {
             ),
             LiveChange::None,
         );
-        assert_eq!(bodies(&history), ["1", "2", "3"]);
+        assert_eq!(bodies(&history), expected(["1", "2", "3"]));
         assert_eq!(history.bound(1), Some(HistoryBound::Latest));
         assert_eq!(
             history.apply_live(
@@ -1158,7 +1464,7 @@ mod tests {
             ),
             LiveChange::Replace,
         );
-        assert_eq!(bodies(&history), ["8", "9", "10"]);
+        assert_eq!(bodies(&history), expected(["8", "9", "10"]));
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(8)));
         assert_eq!(history.bound(1), None);
     }
@@ -1181,7 +1487,10 @@ mod tests {
             &cached_head,
             &history.pages.front().unwrap().model
         ));
-        assert_eq!(bodies(&history), ["3", "4", "5", "6", "7", "8", "9", "10"]);
+        assert_eq!(
+            bodies(&history),
+            expected(["3", "4", "5", "6", "7", "8", "9", "10"])
+        );
         assert_eq!(history.bound(-1), Some(HistoryBound::Before(3)));
         assert_eq!(history.bound(1), None);
     }
@@ -1192,7 +1501,7 @@ mod tests {
         history.latest(messages(1..=3), None);
         history.apply_live(messages(4..=5), LiveBatch::Delta { more: false }, true);
         history.complete_latest(messages(4..=6), Some(4), 3);
-        assert_eq!(bodies(&history), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(bodies(&history), expected(["1", "2", "3", "4", "5", "6"]));
     }
 
     #[test]
@@ -1205,7 +1514,7 @@ mod tests {
         history.complete_latest(messages(2..=5), Some(2), 3);
 
         assert!(Rc::ptr_eq(&cached, &history.pages.front().unwrap().model));
-        assert_eq!(bodies(&history), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(bodies(&history), expected(["1", "2", "3", "4", "5", "6"]));
         assert_eq!(history.bound(1), None);
     }
 }

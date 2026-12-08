@@ -4,8 +4,9 @@ import { RouteCard } from "components/route-card.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { Composer } from "components/composer.slint";
-import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
-export { ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
+import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
+export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview }
+    from "components/workspace-chat.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
@@ -895,6 +896,10 @@ export component ForegroundPane inherits PhoneWindow {
     out property <bool> chat-following-latest: connected-chat.follow-latest;
     out property <length> chat-anchor: connected-chat.anchor;
     in property <string> chat-error;
+    in property <ChatPreview> chat-preview;
+    callback preview-attachment(string, string, string);
+    in property <bool> attachment-export-supported;
+    callback save-attachment(string, string, string);
     callback read-page(int);
     callback retry-chat();
     callback edit-chat-draft(string, string) -> string;
@@ -1198,6 +1203,10 @@ export component ForegroundPane inherits PhoneWindow {
             has-older: root.chat-older; has-newer: root.chat-newer;
             busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
             cached: root.chat-cached; can-retry: root.chat-can-retry;
+            preview: root.chat-preview;
+            export-supported: root.attachment-export-supported;
+            save-attachment(post, id) => { root.save-attachment(root.chat-channel-id, post, id); }
+            preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
             back => { root.request-back(); }
             select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
             edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }

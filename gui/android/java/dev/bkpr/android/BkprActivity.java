@@ -1,8 +1,12 @@
 package dev.bkpr.android;
 
 import android.app.NativeActivity;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -10,6 +14,11 @@ import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import android.widget.Toast;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 /** Android owns gesture recognition, IME Back and Back at the root. */
 public final class BkprActivity extends NativeActivity {
@@ -18,10 +27,13 @@ public final class BkprActivity extends NativeActivity {
     private static final int CANCELLED = 2;
     private static final int INVOKED = 3;
     private static final int NOTIFICATION_PERMISSION = 31;
+    private static final int EXPORT_ATTACHMENT = 32;
 
     private BackRegistration back;
     private boolean resumed;
     private Runnable notificationPermissionChanged;
+    private ParcelFileDescriptor pendingExport;
+    private boolean writingExport;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -103,6 +115,103 @@ public final class BkprActivity extends NativeActivity {
             notificationPermissionChanged = null;
             changed.run();
         }
+    }
+
+    private boolean exportAttachment(int fd, String name, String mime) {
+        final ParcelFileDescriptor source;
+        try {
+            source = ParcelFileDescriptor.fromFd(fd);
+        } catch (IOException e) {
+            return false;
+        }
+        runOnUiThread(() -> {
+            if (!resumed || !hasWindowFocus() || isDestroyed() || pendingExport != null || writingExport) {
+                closeExport(source);
+                notice("The attachment could not be saved.");
+                return;
+            }
+            Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(mime)
+                    .putExtra(Intent.EXTRA_TITLE, name);
+            pendingExport = source;
+            try {
+                startActivityForResult(picker, EXPORT_ATTACHMENT);
+            } catch (RuntimeException e) {
+                pendingExport = null;
+                closeExport(source);
+                notice("No file picker is available.");
+            }
+        });
+        return true;
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EXPORT_ATTACHMENT || pendingExport == null) {
+            return;
+        }
+        ParcelFileDescriptor source = pendingExport;
+        pendingExport = null;
+        Uri destination = result == RESULT_OK && data != null ? data.getData() : null;
+        if (destination == null) {
+            closeExport(source);
+            return;
+        }
+        if (!"content".equals(destination.getScheme())) {
+            closeExport(source);
+            notice("The file picker returned an unsupported location.");
+            return;
+        }
+        writingExport = true;
+        new Thread(() -> writeExport(source, destination), "bkpr-attachment-export").start();
+    }
+
+    private void writeExport(ParcelFileDescriptor source, Uri destination) {
+        boolean saved = true;
+        try (InputStream input = new ParcelFileDescriptor.AutoCloseInputStream(source);
+                OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
+            if (output == null) {
+                throw new IOException("No document stream");
+            }
+            byte[] slab = new byte[65536];
+            int count;
+            while ((count = input.read(slab)) != -1) {
+                output.write(slab, 0, count);
+            }
+        } catch (IOException | RuntimeException e) {
+            saved = false;
+            // ACTION_CREATE_DOCUMENT creates a new entry rather than replacing an old one.
+            try {
+                DocumentsContract.deleteDocument(getContentResolver(), destination);
+            } catch (IOException | RuntimeException ignored) {
+            }
+        } finally {
+            String result = saved ? "Attachment saved." : "Could not save the attachment.";
+            runOnUiThread(() -> {
+                writingExport = false;
+                notice(result);
+            });
+        }
+    }
+
+    private static void closeExport(ParcelFileDescriptor source) {
+        try {
+            source.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void notice(String text) {
+        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show());
+    }
+
+    @Override protected void onDestroy() {
+        if (pendingExport != null) {
+            closeExport(pendingExport);
+            pendingExport = null;
+        }
+        super.onDestroy();
     }
 
     private static native void dispatchBack(long owner, int phase, int edge, float progress,
