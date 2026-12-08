@@ -10,10 +10,11 @@ use bkpr_protocol::{
 use futures::future::poll_fn;
 use p256::{
     ecdsa::{Signature, VerifyingKey, signature::Verifier as _},
+    elliptic_curve::zeroize::Zeroizing,
     pkcs8::DecodePublicKey as _,
 };
 use russh::{
-    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, Sig, client, keys,
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, Sig, client, keys,
     keys::ssh_encoding::Encode as _,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,7 +25,7 @@ use std::{
     net::{IpAddr, Shutdown, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     task::Poll,
     time::Duration,
 };
@@ -39,6 +40,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 mod catalog;
 mod chat;
+mod enrollment;
 mod observer;
 mod pane_input;
 mod profile;
@@ -58,6 +60,7 @@ pub use chat::{
     MessageEntry, PostOutcome, list_workspace_channels, new_post_key, post_channel,
     read_channel_history, watch_channel,
 };
+pub use enrollment::enroll_ssh_key;
 pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
 pub use pane_input::{
     PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
@@ -230,7 +233,7 @@ impl SshAddress {
 pub struct Config {
     /// DNS name or numeric IP, with port 22 as the default.
     pub address: SshAddress,
-    /// SSH account used for explicit public-key authentication.
+    /// SSH account used for explicit authentication.
     pub username: String,
     /// `bkpr` in the remote shell's PATH, or an absolute UTF-8 executable path.
     #[serde(default = "default_remote_bkpr_bin")]
@@ -304,6 +307,56 @@ enum UserKey {
     Ed25519File(PathBuf),
     PinnedFile(PathBuf, String),
     SecureSigner(Arc<dyn SecureSigner>),
+    VisitPassword(VisitPassword),
+}
+
+struct VisitPassword {
+    credential: Mutex<Option<Zeroizing<String>>>,
+    attempt: tokio::sync::Mutex<()>,
+}
+
+impl VisitPassword {
+    fn retire(&self) {
+        drop(
+            self.credential
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+    }
+
+    async fn authenticate(
+        &self,
+        ssh: &mut client::Handle<PinnedHost>,
+        username: &str,
+    ) -> Result<()> {
+        // Jobs own separate pinned sockets. Serialize their authentication so
+        // refusal or an ambiguous password exchange retires the visit secret
+        // before any other job can reuse it.
+        let _attempt = self.attempt.lock().await;
+        let password = self
+            .credential
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|secret| Zeroizing::new((**secret).clone()))
+            .context(AuthorityChanged("SSH password visit has ended"))?;
+        // Dropping an in-flight password request is ambiguous too.
+        let mut retire = RetirePasswordOnFailure(Some(self));
+        authenticate_password(ssh, username, password).await?;
+        retire.0 = None;
+        Ok(())
+    }
+}
+
+struct RetirePasswordOnFailure<'a>(Option<&'a VisitPassword>);
+
+impl Drop for RetirePasswordOnFailure<'_> {
+    fn drop(&mut self) {
+        if let Some(visit) = self.0 {
+            visit.retire();
+        }
+    }
 }
 
 impl UserIdentity {
@@ -344,6 +397,28 @@ impl UserIdentity {
         }
     }
 
+    /// Retain an SSH password in memory only for the current foreground visit.
+    /// This identity cannot install a key or scope saved preferences.
+    pub fn password_for_visit(password: String) -> Result<Self> {
+        let password = Zeroizing::new(password);
+        ensure!(!password.is_empty(), "SSH password is empty");
+        Ok(Self {
+            key: UserKey::VisitPassword(VisitPassword {
+                credential: Mutex::new(Some(password)),
+                attempt: tokio::sync::Mutex::new(()),
+            }),
+            expected: OnceLock::new(),
+        })
+    }
+
+    /// Zeroize the visit password and prevent further SSH password requests.
+    /// The caller also cancels any in-flight jobs on visit retirement.
+    pub fn retire_password_visit(&self) {
+        if let UserKey::VisitPassword(visit) = &self.key {
+            visit.retire();
+        }
+    }
+
     fn check(&self, key: &keys::PublicKey) -> Result<()> {
         if self.expected.get().is_none()
             && let UserKey::PinnedFile(_, fingerprint) = &self.key
@@ -376,6 +451,18 @@ impl std::fmt::Display for AuthorityChanged {
 }
 
 impl std::error::Error for AuthorityChanged {}
+
+/// An SSH authentication refusal explicitly advertised SSH password auth.
+#[derive(Debug)]
+pub struct SshPasswordAvailable;
+
+impl fmt::Display for SshPasswordAvailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The SSH server offers password authentication")
+    }
+}
+
+impl std::error::Error for SshPasswordAvailable {}
 
 /// Synchronous access to one non-exportable P-256 identity.
 ///
@@ -623,14 +710,13 @@ async fn connect_ssh<H: client::Handler<Error = anyhow::Error> + Send + 'static>
     Ok((ssh, owned))
 }
 
-async fn open_exec(
-    config: &Config,
-    identity: &UserIdentity,
-    PreparedExec { command, pin, kind }: PreparedExec,
+async fn connect_pinned(
+    address: &SshAddress,
+    pin: HostPin,
     exit: Option<oneshot::Sender<Result<()>>>,
-) -> Result<SshExec> {
-    let bounded_channel = matches!(kind, ExecCommand::List | ExecCommand::Notifications);
-    let (mut ssh, owned) = connect_ssh(&config.address, PinnedHost { pin, exit }, bounded_channel)
+    bounded_channel: bool,
+) -> Result<(client::Handle<PinnedHost>, AbortSocket)> {
+    connect_ssh(address, PinnedHost { pin, exit }, bounded_channel)
         .await
         .map_err(|error| {
             if matches!(
@@ -646,7 +732,17 @@ async fn open_exec(
                 error
             }
         })
-        .context("negotiating pinned SSH connection")?;
+        .context("negotiating pinned SSH connection")
+}
+
+async fn open_exec(
+    config: &Config,
+    identity: &UserIdentity,
+    PreparedExec { command, pin, kind }: PreparedExec,
+    exit: Option<oneshot::Sender<Result<()>>>,
+) -> Result<SshExec> {
+    let bounded_channel = matches!(kind, ExecCommand::List | ExecCommand::Notifications);
+    let (mut ssh, owned) = connect_pinned(&config.address, pin, exit, bounded_channel).await?;
     authenticate(&mut ssh, &config.username, identity)
         .await
         .map_err(|error| {
@@ -664,6 +760,19 @@ async fn open_exec(
                 error
             }
         })?;
+    let channel = open_exec_channel(&ssh, command, kind.label()).await?;
+    Ok(SshExec {
+        ssh,
+        channel,
+        owned,
+    })
+}
+
+async fn open_exec_channel(
+    ssh: &client::Handle<PinnedHost>,
+    command: impl Into<Vec<u8>>,
+    label: &str,
+) -> Result<Channel<client::Msg>> {
     let mut channel = ssh
         .channel_open_session()
         .await
@@ -681,7 +790,7 @@ async fn open_exec(
     channel
         .exec(true, command)
         .await
-        .with_context(|| format!("requesting {}", kind.label()))?;
+        .with_context(|| format!("requesting {label}"))?;
     loop {
         match channel.wait().await {
             Some(ChannelMsg::Success) => break,
@@ -692,20 +801,15 @@ async fn open_exec(
                 return Err(AuthorityChanged("SSH exec request rejected").into());
             }
             None | Some(ChannelMsg::Close | ChannelMsg::Eof) => {
-                bail!("SSH channel closed before {} exec reply", kind.label())
+                bail!("SSH channel closed before {label} exec reply")
             }
             Some(message) => bail!(
-                "unexpected SSH channel message before {} exec reply: {:?}",
-                kind.label(),
+                "unexpected SSH channel message before {label} exec reply: {:?}",
                 std::mem::discriminant(&message)
             ),
         }
     }
-    Ok(SshExec {
-        ssh,
-        channel,
-        owned,
-    })
+    Ok(channel)
 }
 
 async fn disconnect_ssh(ssh: client::Handle<PinnedHost>) -> Result<()> {
@@ -785,45 +889,96 @@ async fn authenticate(
     username: &str,
     identity: &UserIdentity,
 ) -> Result<()> {
-    let authenticated = match &identity.key {
+    if let UserKey::VisitPassword(password) = &identity.key {
+        return password.authenticate(ssh, username).await;
+    }
+    check_auth(
+        authenticate_publickey(ssh, username, identity).await?,
+        "SSH public-key authentication rejected",
+    )
+}
+
+fn check_auth(authenticated: client::AuthResult, refusal: &'static str) -> Result<()> {
+    let client::AuthResult::Failure {
+        remaining_methods,
+        partial_success,
+    } = authenticated
+    else {
+        return Ok(());
+    };
+    let refused = AuthorityChanged(refusal);
+    if !partial_success && remaining_methods.contains(&MethodKind::Password) {
+        return Err(anyhow::Error::new(SshPasswordAvailable).context(refused));
+    }
+    Err(refused.into())
+}
+
+async fn authenticate_password(
+    ssh: &mut client::Handle<PinnedHost>,
+    username: &str,
+    mut password: Zeroizing<String>,
+) -> Result<()> {
+    // Russh moves the String into its password auth method, whose Drop
+    // implementation zeroizes it. No shell, diagnostics or persistence.
+    let authenticated = ssh
+        .authenticate_password(username, std::mem::take(&mut *password))
+        .await
+        .context("SSH password authentication did not complete")?;
+    check_auth(authenticated, "SSH password authentication rejected")
+}
+
+fn load_file_key(identity: &UserIdentity, path: &Path) -> Result<keys::PrivateKey> {
+    let key = keys::load_secret_key(path, None)
+        .context(AuthorityChanged("reading explicit SSH private key"))?;
+    ensure!(
+        key.algorithm() == keys::Algorithm::Ed25519,
+        AuthorityChanged("SSH private key must be Ed25519")
+    );
+    identity.check(key.public_key())?;
+    Ok(key)
+}
+
+async fn load_p256_signer<'a>(
+    identity: &UserIdentity,
+    secure: &'a Arc<dyn SecureSigner>,
+) -> Result<(keys::PublicKey, P256SshSigner<'a>)> {
+    let provider = Arc::clone(secure);
+    let key = run_secure_job(move || {
+        let spki = provider
+            .public_key_spki_der()
+            .context(AuthorityChanged("loading secure SSH identity"))?;
+        p256_verifying_key(&spki).context(AuthorityChanged("invalid secure SSH identity"))
+    })
+    .await?;
+    let public_key = p256_ssh_key(&key);
+    identity.check(&public_key)?;
+    Ok((public_key, P256SshSigner { secure, key }))
+}
+
+async fn authenticate_publickey(
+    ssh: &mut client::Handle<PinnedHost>,
+    username: &str,
+    identity: &UserIdentity,
+) -> Result<client::AuthResult> {
+    match &identity.key {
         UserKey::Ed25519File(path) | UserKey::PinnedFile(path, _) => {
-            let private_key = keys::load_secret_key(path, None)
-                .context(AuthorityChanged("reading explicit SSH private key"))?;
-            ensure!(
-                private_key.algorithm() == keys::Algorithm::Ed25519,
-                AuthorityChanged("SSH private key must be Ed25519")
-            );
-            identity.check(private_key.public_key())?;
+            let private_key = load_file_key(identity, path)?;
             ssh.authenticate_publickey(
                 username,
                 keys::PrivateKeyWithHashAlg::new(Arc::new(private_key), None),
             )
             .await
-            .context("authenticating with the explicit SSH private key")?
+            .context("authenticating with the explicit SSH private key")
         }
         UserKey::SecureSigner(secure) => {
-            let provider = Arc::clone(secure);
-            let key = run_secure_job(move || {
-                let spki = provider
-                    .public_key_spki_der()
-                    .context(AuthorityChanged("loading secure SSH identity"))?;
-                p256_verifying_key(&spki).context(AuthorityChanged("invalid secure SSH identity"))
-            })
-            .await?;
-            let public_key = p256_ssh_key(&key);
-            identity.check(&public_key)?;
-            let mut signer = P256SshSigner { secure, key };
+            let (public_key, mut signer) = load_p256_signer(identity, secure).await?;
             // Russh's hash argument selects RSA variants; nistp256 fixes SHA-256.
             ssh.authenticate_publickey_with(username, public_key, None, &mut signer)
                 .await
-                .context("authenticating with the secure SSH signer")?
+                .context("authenticating with the secure SSH signer")
         }
-    };
-    ensure!(
-        authenticated.success(),
-        AuthorityChanged("SSH public-key authentication rejected")
-    );
-    Ok(())
+        UserKey::VisitPassword(_) => bail!("A password visit has no SSH device key"),
+    }
 }
 
 type SecureJob = Box<dyn FnOnce() + Send>;
@@ -877,8 +1032,17 @@ impl russh::Signer for P256SshSigner<'_> {
         _: Option<keys::HashAlg>,
         message: Vec<u8>,
     ) -> Result<Vec<u8>> {
+        let (mut message, signature) = self.sign_verified(message).await?;
+        // Russh expects the original transcript with one SSH string appended.
+        keys::ssh_key::Signature::try_from(signature)?.encode_prefixed(&mut message)?;
+        Ok(message)
+    }
+}
+
+impl P256SshSigner<'_> {
+    async fn sign_verified(&self, message: Vec<u8>) -> Result<(Vec<u8>, Signature)> {
         let secure = Arc::clone(self.secure);
-        let (mut message, der) = run_secure_job(move || {
+        let (message, der) = run_secure_job(move || {
             let der = secure
                 .sign_p256_der(&message)
                 .context(AuthorityChanged("signing SSH user authentication"))?;
@@ -892,9 +1056,7 @@ impl russh::Signer for P256SshSigner<'_> {
             .context(AuthorityChanged(
                 "SSH signature does not match the advertised P-256 identity",
             ))?;
-        // Russh expects the original transcript with one SSH string appended.
-        keys::ssh_key::Signature::try_from(signature)?.encode_prefixed(&mut message)?;
-        Ok(message)
+        Ok((message, signature))
     }
 }
 
@@ -1434,6 +1596,42 @@ mod tests {
         thread::{self, ThreadId},
     };
     use tokio::{net::TcpListener, task::JoinHandle};
+
+    #[test]
+    fn password_option_requires_explicit_non_partial_password_advertisement() {
+        for (methods, partial_success, available) in [
+            (
+                &[MethodKind::PublicKey, MethodKind::Password][..],
+                false,
+                true,
+            ),
+            (&[MethodKind::Password][..], true, false),
+            (&[MethodKind::KeyboardInteractive][..], false, false),
+            (&[][..], false, false),
+        ] {
+            let error = check_auth(
+                client::AuthResult::Failure {
+                    remaining_methods: methods.into(),
+                    partial_success,
+                },
+                "SSH public-key authentication rejected",
+            )
+            .unwrap_err();
+            assert!(error.is::<AuthorityChanged>());
+            assert_eq!(error.is::<SshPasswordAvailable>(), available);
+        }
+    }
+
+    #[test]
+    fn retiring_a_password_visit_clears_its_only_retained_credential() {
+        let identity = UserIdentity::password_for_visit("fixture".into()).unwrap();
+        let UserKey::VisitPassword(visit) = &identity.key else {
+            panic!("expected visit password identity");
+        };
+        assert!(visit.credential.lock().unwrap().is_some());
+        identity.retire_password_visit();
+        assert!(visit.credential.lock().unwrap().is_none());
+    }
 
     #[test]
     fn helper_uses_existing_session_mode_and_quotes_only_the_path() {

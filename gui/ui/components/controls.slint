@@ -21,10 +21,11 @@ export component Caps inherits Text {
 export component FormField inherits VerticalLayout {
     in property <string> label;
     in property <bool> enabled;
+    in property <bool> password;
     in-out property <string> text <=> entry.text;
     callback accepted();
     callback focused();
-    private property <bool> editing: entry.has-focus;
+    out property <bool> editing: entry.has-focus;
 
     public function focus-entry() { entry.focus(); }
     changed editing => { if (root.editing) { root.focused(); } }
@@ -49,6 +50,7 @@ export component FormField inherits VerticalLayout {
                 height: parent.height;
                 enabled: root.enabled;
                 single-line: true;
+                input-type: root.password ? InputType.password : InputType.text;
                 input-method-hints: { capitalization: none, auto-correct: false, auto-complete: false };
                 color: Theme.ink;
                 font-family: Theme.mono;

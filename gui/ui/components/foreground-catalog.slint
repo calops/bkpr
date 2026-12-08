@@ -1,4 +1,4 @@
-import { PageHeader, BackButton, CardReveal, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { ActionSurface, PageHeader, BackButton, CardReveal, FormField, GlassIconButton, GlassSurface, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
 import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
@@ -69,11 +69,15 @@ export component ForegroundCatalog inherits Rectangle {
     in property <string> host-verification-id;
     in property <string> host-verification-fingerprint;
     in property <string> host-verification-endpoint;
-    in property <float> verification-back-openness: -1;
-    in property <duration> verification-duration: Theme.navigation;
-    out property <float> verification-openness: root.verifying ? 1 : 0;
-    animate verification-openness { duration: root.verification-duration; easing: Theme.curve; }
+    in property <string> password-enrollment-id;
+    in property <string> password-enrollment-endpoint;
+    in property <float> remote-modal-back-openness: -1;
+    in property <duration> remote-modal-duration: Theme.navigation;
+    out property <float> remote-modal-openness: root.verifying || root.enrolling ? 1 : 0;
+    animate remote-modal-openness { duration: root.remote-modal-duration; easing: Theme.curve; }
     callback resolve-host-verification(string, bool);
+    callback submit-password-enrollment(string, string, bool);
+    callback cancel-password-enrollment(string);
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
@@ -122,7 +126,11 @@ export component ForegroundCatalog inherits Rectangle {
     private property <bool> opening: root.route == CatalogRoute.opening-session;
     private property <bool> verifying: root.managing && root.enabled && root.host-verification-id != ""
         && root.host-verification-fingerprint != "";
-    changed verifying => { if (root.verifying) { cancel-verification.focus-action(); } }
+    private property <bool> enrolling: root.managing && root.enabled && !root.verifying
+        && root.password-enrollment-id != "" && root.password-enrollment-endpoint != "";
+    private property <bool> paint-password;
+    changed verifying => { if (root.verifying) { root.paint-password = false; } }
+    changed enrolling => { if (root.enrolling) { root.paint-password = true; } }
     private property <bool> key-ready: !root.device-key-controls
         || (!root.key-busy && !root.key-error && root.key-fingerprint != "");
     private property <bool> showing-opening: root.opening || root.closing-opening-session;
@@ -193,7 +201,7 @@ export component ForegroundCatalog inherits Rectangle {
         manage := SceneScroll {
             x: (parent.width - self.width) / 2;
             width: min(parent.width, 574px); height: parent.height;
-            enabled: root.managing && root.enabled && !root.verifying;
+            enabled: root.managing && root.enabled && !remote-modal.visible;
             background: Theme.backdrop; clip: true;
             body-height: managed.preferred-height;
             changed body-height => { self.scroll-by(0px); }
@@ -334,48 +342,155 @@ export component ForegroundCatalog inherits Rectangle {
         }
     }
 
-    Rectangle {
+    remote-modal := Rectangle {
         width: parent.width; height: parent.height;
-        private property <float> openness: root.verification-back-openness >= 0
-            ? root.verification-back-openness : root.verification-openness;
-        visible: root.verifying || self.openness > 0;
+        private property <float> openness: root.remote-modal-back-openness >= 0
+            ? root.remote-modal-back-openness : root.remote-modal-openness;
+        visible: root.verifying || root.enrolling || self.openness > 0;
         opacity: self.openness;
         background: black.with-alpha(Theme.dark ? 0.62 : 0.36);
-        TouchArea { enabled: root.verifying; }
+        TouchArea {}
         Panel {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2 + (1 - parent.openness) * 24px;
             width: max(0px, min(420px, parent.width - 28px));
-            height: verification.preferred-height;
-            verification := VerticalLayout {
-                padding: 14px; spacing: 10px;
-                SectionTitle { text: "Verify SSH host"; }
-                Text {
-                    text: root.host-verification-endpoint;
-                    color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
-                }
-                Text { text: "Ed25519 host fingerprint"; color: Theme.secondary; font-size: 13px; }
-                Text {
-                    text: root.host-verification-fingerprint;
-                    color: Theme.ink; font-family: Theme.mono; font-size: 13px;
-                    wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
-                }
-                Text {
-                    text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
-                    color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
-                }
-                HorizontalLayout {
-                    alignment: end; spacing: 8px;
-                    cancel-verification := PillButton {
-                        caption: "Cancel"; label: "Cancel host verification";
-                        enabled: root.verifying;
-                        activated => { root.resolve-host-verification(root.host-verification-id, false); }
+            height: min(modal-body.preferred-height, max(0px, parent.height - 16px));
+            modal-scroll := SceneScroll {
+                width: parent.width; height: parent.height;
+                body-height: modal-body.preferred-height;
+                enabled: root.verifying || root.enrolling;
+                changed height => { self.scroll-by(0px); }
+                changed body-height => { self.scroll-by(0px); }
+                modal-body := VerticalLayout {
+                    y: 0px; width: modal-scroll.width; height: self.preferred-height;
+                    if !root.paint-password: VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        SectionTitle { text: "Verify SSH host"; }
+                        Text {
+                            text: root.host-verification-endpoint;
+                            color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                        }
+                        Text { text: "Ed25519 host fingerprint"; color: Theme.secondary; font-size: 13px; }
+                        Text {
+                            text: root.host-verification-fingerprint;
+                            color: Theme.ink; font-family: Theme.mono; font-size: 13px;
+                            wrap: char-wrap; min-width: 0px; accessible-live-region: polite;
+                        }
+                        Text {
+                            text: "Compare this fingerprint with the one from your server administrator or server console. Trust it only if they match.";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                        }
+                        HorizontalLayout {
+                            alignment: end; spacing: 8px;
+                            PillButton {
+                                caption: "Cancel"; label: "Cancel host verification";
+                                enabled: root.verifying;
+                                init => { if (self.enabled) { self.focus-action(); } }
+                                changed enabled => { if (self.enabled) { self.focus-action(); } }
+                                activated => { root.resolve-host-verification(root.host-verification-id, false); }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            PillButton {
+                                caption: "Trust and connect"; label: self.caption;
+                                enabled: root.verifying && root.key-ready && !root.profile-busy;
+                                primary: true;
+                                activated => { root.resolve-host-verification(root.host-verification-id, true); }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                        }
                     }
-                    PillButton {
-                        caption: "Trust and connect"; label: self.caption;
-                        enabled: root.verifying && root.key-ready && !root.profile-busy;
-                        primary: true;
-                        activated => { root.resolve-host-verification(root.host-verification-id, true); }
+                    if root.paint-password && remote-modal.visible: VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        SectionTitle { text: "SSH password"; }
+                        Text {
+                            text: root.password-enrollment-endpoint;
+                            color: Theme.secondary; font-size: 13px; wrap: char-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: "The password is never saved. If you don’t install the public key, you’ll need to enter your password again on your next visit.";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap; min-width: 0px;
+                        }
+                        password-field := FormField {
+                            private property <string> enrollment-id: root.password-enrollment-id;
+                            private property <length> available-height: modal-scroll.height;
+                            label: "Password"; enabled: root.enrolling; password: true;
+                            changed enrollment-id => { self.text = ""; }
+                            changed enabled => { if (!self.enabled) { self.text = ""; } }
+                            changed available-height => {
+                                if (self.editing) { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            accepted => { if (self.text != "") { connect.focus-action(); } }
+                        }
+                        install := ActionSurface {
+                            in-out property <bool> checked;
+                            private property <string> enrollment-id: root.password-enrollment-id;
+                            changed enrollment-id => { self.checked = false; }
+                            changed enabled => { if (!self.enabled) { self.checked = false; } }
+                            label: "Install this device’s public key for future connections";
+                            enabled: root.enrolling;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: self.checked;
+                            preferred-height: max(44px, choice.preferred-height);
+                            activated => { self.checked = !self.checked; }
+                            focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            choice := HorizontalLayout {
+                                padding: 4px; spacing: 8px;
+                                Rectangle {
+                                    width: 18px; height: 18px;
+                                    cross-axis-self-alignment: center;
+                                    border-width: 1px; border-radius: 3px; border-color: Theme.accent;
+                                    background: install.checked ? Theme.accent.with-alpha(0.18) : transparent;
+                                    Text {
+                                        visible: install.checked; text: "✓"; color: Theme.ink;
+                                        horizontal-alignment: center; vertical-alignment: center;
+                                        accessible-role: none;
+                                    }
+                                }
+                                Text {
+                                    text: install.label; color: Theme.ink; font-size: 13px;
+                                    wrap: word-wrap; min-width: 0px; vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: end; spacing: 8px;
+                            PillButton {
+                                caption: "Cancel"; label: "Cancel SSH password setup";
+                                enabled: root.enrolling;
+                                init => {
+                                    if (self.enabled) {
+                                        self.focus-action();
+                                        modal-scroll.scroll-to-edge(false);
+                                    }
+                                }
+                                activated => {
+                                    self.focus-action();
+                                    password-field.text = "";
+                                    install.checked = false;
+                                    root.cancel-password-enrollment(root.password-enrollment-id);
+                                }
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                            }
+                            connect := PillButton {
+                                caption: "Connect"; label: self.caption; primary: true;
+                                enabled: root.enrolling && (password-field.text != "" || password-field.editing);
+                                focused => { modal-scroll.reveal(self.absolute-position.y, self.height); }
+                                activated => {
+                                    if (!root.enrolling) { return; }
+                                    self.focus-action();
+                                    if (password-field.text != "") {
+                                        let secret = password-field.text;
+                                        let install-key = install.checked;
+                                        password-field.text = "";
+                                        install.checked = false;
+                                        root.submit-password-enrollment(root.password-enrollment-id, secret, install-key);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

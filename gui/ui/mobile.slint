@@ -70,7 +70,7 @@ component TerminalHeader inherits Rectangle {
     @children
 }
 
-enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, host-verification, new-workspace, picker, pane, chat, channels }
+enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, new-workspace, picker, pane, chat, channels }
 enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
@@ -836,6 +836,10 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> host-verification-fingerprint;
     in property <string> host-verification-endpoint;
     callback resolve-host-verification(string, bool);
+    in property <string> password-enrollment-id;
+    in property <string> password-enrollment-endpoint;
+    callback submit-password-enrollment(string, string, bool);
+    callback cancel-password-enrollment(string);
     in property <string> catalog-status;
     in property <string> notification-notice;
     in property <bool> push-supported;
@@ -954,7 +958,7 @@ export component ForegroundPane inherits PhoneWindow {
     preferred-height: 840px;
     back-page: !root.manual-connection ? BackPage.none
         : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
-        : root.host-verification-id != "" ? BackPage.host-verification
+        : root.host-verification-id != "" || root.password-enrollment-id != "" ? BackPage.remote-modal
         : root.workspace-form-open ? BackPage.new-workspace
         : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
         : root.watching ? BackPage.pane
@@ -963,12 +967,12 @@ export component ForegroundPane inherits PhoneWindow {
         : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
     back-parent: root.back-page == BackPage.profile-confirmation ? BackPage.profile
         : root.back-page == BackPage.profile ? BackPage.manage
-        : root.back-page == BackPage.host-verification ? BackPage.manage
+        : root.back-page == BackPage.remote-modal ? BackPage.manage
         : root.back-page == BackPage.new-workspace ? BackPage.workspaces
         : root.back-page == BackPage.channels ? BackPage.chat
         : root.back-page == BackPage.pane || root.back-page == BackPage.chat ? BackPage.workspaces : BackPage.none;
     page-openness: root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
-        : root.motion-page == BackPage.host-verification ? catalog.verification-openness
+        : root.motion-page == BackPage.remote-modal ? catalog.remote-modal-openness
         : root.motion-page == BackPage.profile ? live-profile.normal-openness
         : root.motion-page == BackPage.new-workspace ? live-workspace-form.normal-openness
         : root.motion-page == BackPage.channels ? connected-chat.normal-menu-openness
@@ -980,6 +984,8 @@ export component ForegroundPane inherits PhoneWindow {
     commit-back => {
         if (root.host-verification-id != "") {
             root.resolve-host-verification(root.host-verification-id, false);
+        } else if (root.password-enrollment-id != "") {
+            root.cancel-password-enrollment(root.password-enrollment-id);
         } else if (root.workspace-form-open) {
             root.workspace-form-open = false;
         } else if (root.profile-open) {
@@ -1032,9 +1038,13 @@ export component ForegroundPane inherits PhoneWindow {
         host-verification-id: root.host-verification-id;
         host-verification-fingerprint: root.host-verification-fingerprint;
         host-verification-endpoint: root.host-verification-endpoint;
-        verification-back-openness: root.back-openness(BackPage.host-verification);
-        verification-duration: root.back-duration(BackPage.host-verification);
+        password-enrollment-id: root.password-enrollment-id;
+        password-enrollment-endpoint: root.password-enrollment-endpoint;
+        remote-modal-back-openness: root.back-openness(BackPage.remote-modal);
+        remote-modal-duration: root.back-duration(BackPage.remote-modal);
         resolve-host-verification(id, trust) => { root.resolve-host-verification(id, trust); }
+        submit-password-enrollment(id, password, install-key) => { root.submit-password-enrollment(id, password, install-key); }
+        cancel-password-enrollment(id) => { root.cancel-password-enrollment(id); }
         notification-notice: root.notification-notice;
         expanded-workspaces: root.expanded-workspaces; locate-workspace <=> root.locate-workspace;
         workspace-scroll <=> root.workspace-scroll;

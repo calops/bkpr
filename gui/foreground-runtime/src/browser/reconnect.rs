@@ -4,7 +4,9 @@ use crate::{
     read_sessions,
 };
 use anyhow::{Context, Result};
-use bkpr_foreground_transport::{ObservedHostKey, discover_host_key};
+use bkpr_foreground_transport::{
+    ObservedHostKey, SshPasswordAvailable, UserIdentity, discover_host_key, enroll_ssh_key,
+};
 use bkpr_mobile_preview::{RemoteConnection, RemoteConnectionStatus};
 use slint::{SharedString, Timer, TimerMode};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
@@ -35,11 +37,17 @@ enum VerificationStage {
     Awaiting(ObservedHostKey),
 }
 
+struct PasswordAttempt {
+    password: String,
+    install_key: bool,
+}
+
 // Attempt zero is immediate. Later attempts use the numbered backoff slots.
 #[derive(Clone, Copy)]
 struct Attempt {
     retry: usize,
     generation: u64,
+    password: bool,
 }
 
 enum Phase {
@@ -53,6 +61,7 @@ enum Phase {
 struct Connection {
     phase: Phase,
     message: SharedString,
+    password_available: bool,
 }
 
 impl Connection {
@@ -60,6 +69,7 @@ impl Connection {
         Self {
             phase: Phase::Pending(0),
             message: "".into(),
+            password_available: false,
         }
     }
 
@@ -69,7 +79,11 @@ impl Connection {
         } else {
             Phase::Pending(retry + 1)
         };
-        Self { phase, message }
+        Self {
+            phase,
+            message,
+            password_available: false,
+        }
     }
 
     fn pause(&mut self) {
@@ -79,7 +93,7 @@ impl Connection {
                 *self = Self::failure(
                     attempt.retry,
                     "Connection attempt interrupted".into(),
-                    false,
+                    attempt.password,
                 );
             }
             _ => (),
@@ -90,6 +104,9 @@ impl Connection {
         use RemoteConnectionStatus::{Connected, Connecting, Error, Retrying};
         let (status, message) = match &self.phase {
             Phase::Pending(_) if !foreground => (Connecting, "Waiting for foreground".into()),
+            Phase::Discovering(Attempt { password: true, .. }, _) => {
+                (Connecting, "Signing in to SSH…".into())
+            }
             Phase::Pending(0) | Phase::Discovering(Attempt { retry: 0, .. }, _) => {
                 (Connecting, "Reading sessions…".into())
             }
@@ -134,6 +151,7 @@ pub(super) struct Connections {
     generation: u64,
     verification: Option<Verification>,
     verification_errors: HashMap<SharedString, SharedString>,
+    password_prompt: Option<SavedProfile>,
 }
 
 impl Connections {
@@ -190,6 +208,20 @@ impl PaneBrowser {
         owner.view.on_resolve_host_verification(move |id, trust| {
             if let Some(owner) = weak.upgrade() {
                 owner.resolve_host_verification(&id, trust);
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner
+            .view
+            .on_submit_password_enrollment(move |id, password, install_key| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.submit_password(&id, password.as_str(), install_key);
+                }
+            });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_cancel_password_enrollment(move |id| {
+            if let Some(owner) = weak.upgrade() {
+                owner.dismiss_password_prompt(&id);
             }
         });
         let weak = Rc::downgrade(owner);
@@ -258,6 +290,13 @@ impl PaneBrowser {
             connections.enabled.remove(host);
             connections.disabling.remove(host);
             connections.verification_errors.remove(host);
+            if connections
+                .password_prompt
+                .as_ref()
+                .is_some_and(|profile| profile.id() == host)
+            {
+                connections.password_prompt = None;
+            }
         }
         if !self.retire_remote(host) {
             self.publish_connections();
@@ -276,6 +315,7 @@ impl PaneBrowser {
             connections.credential = credential;
             connections.enabled.clear();
             connections.disabling.clear();
+            connections.password_prompt = None;
             retired
         };
         self.cancel_host_verification();
@@ -617,8 +657,125 @@ impl PaneBrowser {
         self.start_pending();
     }
 
+    pub(super) fn prompt_for_pending_password(&self) {
+        let host = {
+            let connections = self.connections.borrow();
+            let mut candidates = connections.saved.iter().filter(|saved| {
+                connections
+                    .enabled
+                    .get(saved.id())
+                    .is_some_and(|connection| {
+                        matches!(connection.phase, Phase::Failed) && connection.password_available
+                    })
+            });
+            let first = candidates.next();
+            first
+                .filter(|_| candidates.next().is_none())
+                .map(|saved| saved.id().to_owned())
+        };
+        if let Some(host) = host {
+            self.open_password_prompt(&host);
+        }
+    }
+
+    fn open_password_prompt(&self, host: &str) {
+        if self.page.get() != Page::Manage
+            || !self.discovery_available()
+            || self.view.get_profile_open()
+            || self.view.get_profile_busy()
+        {
+            return;
+        }
+        let mut connections = self.connections.borrow_mut();
+        if connections.password_prompt.is_some()
+            || connections.verification.is_some()
+            || !connections.enabled.get(host).is_some_and(|connection| {
+                matches!(connection.phase, Phase::Failed) && connection.password_available
+            })
+        {
+            return;
+        }
+        connections.password_prompt = connections.saved(host).cloned();
+        drop(connections);
+        self.publish_connections();
+    }
+
+    fn dismiss_password_prompt(&self, host: &str) {
+        let mut connections = self.connections.borrow_mut();
+        if connections
+            .password_prompt
+            .as_ref()
+            .is_none_or(|profile| profile.id() != host)
+        {
+            return;
+        }
+        connections.password_prompt = None;
+        drop(connections);
+        self.publish_connections();
+    }
+
+    pub(super) fn cancel_password_prompt(&self) {
+        let prompt = self.connections.borrow_mut().password_prompt.take();
+        if prompt.is_some() {
+            self.publish_connections();
+        }
+    }
+
+    fn submit_password(self: &Rc<Self>, host: &str, password: &str, install_key: bool) {
+        if self.page.get() != Page::Manage
+            || !self.discovery_available()
+            || password.is_empty()
+            || self.view.get_profile_open()
+            || self.view.get_profile_busy()
+        {
+            return;
+        }
+        let attempt = {
+            let mut connections = self.connections.borrow_mut();
+            if !connections
+                .password_prompt
+                .as_ref()
+                .is_some_and(|expected| {
+                    expected.id() == host
+                        && connections
+                            .saved(host)
+                            .is_some_and(|current| expected.same_enrollment(current))
+                })
+                || !connections.enabled.get(host).is_some_and(|connection| {
+                    matches!(connection.phase, Phase::Failed) && connection.password_available
+                })
+            {
+                return;
+            }
+            connections.password_prompt = None;
+            connections.generation += 1;
+            Attempt {
+                retry: 0,
+                generation: connections.generation,
+                password: true,
+            }
+        };
+        self.start_discovery(
+            host.into(),
+            attempt,
+            Some(PasswordAttempt {
+                password: password.to_owned(),
+                install_key,
+            }),
+        );
+        self.publish_connections();
+    }
+
     pub(super) fn publish_connections(&self) {
         let c = self.connections.borrow();
+        let prompt = c.password_prompt.as_ref();
+        self.view
+            .set_password_enrollment_endpoint(prompt.map_or_else(SharedString::default, |saved| {
+                let profile = saved.profile();
+                slint::format!("{}@{}", profile.username(), profile.address())
+            }));
+        self.view
+            .set_password_enrollment_id(prompt.map_or("", SavedProfile::id).into());
         let candidate = c.verification.as_ref().and_then(|v| match &v.stage {
             VerificationStage::Awaiting(key) => Some((v.profile.profile(), v.profile.id(), key)),
             VerificationStage::Probing(..) => None,
@@ -677,6 +834,7 @@ impl PaneBrowser {
         let mut connections = self.connections.borrow_mut();
         connections.foreground = false;
         connections.verification = None;
+        connections.password_prompt = None;
         for connection in connections.enabled.values_mut() {
             connection.pause();
         }
@@ -744,10 +902,11 @@ impl PaneBrowser {
             Attempt {
                 retry,
                 generation: c.generation,
+                password: false,
             }
         };
         if retry == 0 {
-            self.start_discovery(host, attempt);
+            self.start_discovery(host, attempt, None);
         } else {
             let timer = Timer::default();
             let weak = Rc::downgrade(self);
@@ -782,12 +941,17 @@ impl PaneBrowser {
                     if current.generation == attempt.generation)
                 })
         {
-            self.start_discovery(host, attempt);
+            self.start_discovery(host, attempt, None);
             self.publish_connections();
         }
     }
 
-    fn start_discovery(self: &Rc<Self>, host: SharedString, attempt: Attempt) {
+    fn start_discovery(
+        self: &Rc<Self>,
+        host: SharedString,
+        attempt: Attempt,
+        password: Option<PasswordAttempt>,
+    ) {
         let (load, saved, credential) = {
             let mut c = self.connections.borrow_mut();
             let Some((binding, saved)) = c.binding.as_ref().zip(c.saved(&host)) else {
@@ -810,12 +974,30 @@ impl PaneBrowser {
             // selected pane/chat. Neither may replace the other's pending job.
             let task = worker.lookup(
                 move || async move {
-                    let endpoint = tokio::task::spawn_blocking(move || load(saved, &credential))
-                        .await
-                        .context(AuthorityChanged("Loading the saved SSH endpoint failed"))?
-                        .context(AuthorityChanged(
-                            "Saved SSH endpoint or credential unavailable",
-                        ))?;
+                    let mut endpoint =
+                        tokio::task::spawn_blocking(move || load(saved, &credential))
+                            .await
+                            .context(AuthorityChanged("Loading the saved SSH endpoint failed"))?
+                            .context(AuthorityChanged(
+                                "Saved SSH endpoint or credential unavailable",
+                            ))?;
+                    if let Some(PasswordAttempt {
+                        password,
+                        install_key,
+                    }) = password
+                    {
+                        if install_key {
+                            enroll_ssh_key(
+                                &endpoint.config,
+                                &endpoint.pin,
+                                &endpoint.identity,
+                                password,
+                            )
+                            .await?;
+                        } else {
+                            endpoint.identity = UserIdentity::password_for_visit(password)?;
+                        }
+                    }
                     let endpoint = Arc::new(endpoint);
                     let sessions = read_sessions(&endpoint).await?;
                     Ok((endpoint, sessions))
@@ -863,6 +1045,7 @@ impl PaneBrowser {
                 Ok((endpoint, sessions)) => {
                     connection.phase = Phase::Connected;
                     connection.message = "".into();
+                    connection.password_available = false;
                     self.remotes.borrow_mut().connected.push(Catalog::new(
                         host.into(),
                         endpoint,
@@ -872,9 +1055,16 @@ impl PaneBrowser {
                     true
                 }
                 Err(error) => {
-                    let terminal = error.is::<AuthorityChanged>();
-                    *connection =
-                        Connection::failure(attempt.retry, slint::format!("{error:#}"), terminal);
+                    let password_available = error.is::<SshPasswordAvailable>();
+                    let terminal =
+                        attempt.password || password_available || error.is::<AuthorityChanged>();
+                    let message = if password_available {
+                        error.to_string().into()
+                    } else {
+                        slint::format!("{error:#}")
+                    };
+                    *connection = Connection::failure(attempt.retry, message, terminal);
+                    connection.password_available = password_available;
                     false
                 }
             }
@@ -882,6 +1072,9 @@ impl PaneBrowser {
         if connected {
             self.publish_remotes();
         } else {
+            if !attempt.password {
+                self.open_password_prompt(host);
+            }
             self.start_pending();
         }
     }

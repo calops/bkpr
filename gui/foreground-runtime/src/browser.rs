@@ -127,6 +127,12 @@ struct Catalog {
     unconfirmed_creations: Vec<SessionInfo>,
 }
 
+impl Drop for Catalog {
+    fn drop(&mut self) {
+        self.endpoint.identity.retire_password_visit();
+    }
+}
+
 impl Catalog {
     fn new(
         id: SharedString,
@@ -720,6 +726,7 @@ impl PaneBrowser {
     pub fn shutdown(self) -> Result<()> {
         self.pause_discovery();
         self.pause_push();
+        self.remotes.take();
         self.runtime.into_inner().shutdown()
     }
 
@@ -793,6 +800,7 @@ impl PaneBrowser {
     fn show(&self, page: Page) {
         if self.page.replace(page) == Page::Manage && page != Page::Manage {
             self.cancel_host_verification();
+            self.cancel_password_prompt();
         }
         if page != Page::Workspaces {
             self.view.set_workspace_form_open(false);
@@ -827,6 +835,7 @@ impl PaneBrowser {
         }
         self.cancel_pending_tap();
         self.show(Page::Manage);
+        self.prompt_for_pending_password();
         let hosts: VecDeque<_> = self
             .remotes
             .borrow()

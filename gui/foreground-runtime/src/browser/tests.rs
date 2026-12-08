@@ -101,6 +101,7 @@ fn begin(owner: &PaneBrowser, host: &str, retry: usize) -> Attempt {
             Attempt {
                 retry,
                 generation: connections.generation,
+                password: false,
             }
         }
         Phase::Waiting { attempt, .. } => {
