@@ -1,3 +1,73 @@
+## [0.13.0](https://github.com/calops/bkpr/compare/v0.12.0...v0.13.0) (2026-12-09)
+
+### ⚠ BREAKING CHANGES
+
+* **tui:** the native wire family is now 12. Upgrade bkpr and bkprd together on local and SSH hosts. Explicitly stop a running incompatible daemon before replacing the pair. BKPA administration and SSH envelope versions are unchanged.
+
+* fix(graphics): confirm resize support before opening observers
+
+TigerVNC closes a new observer if RandR runs before it has processed `DesktopSize`. Confirm support with a private RFB fence before releasing the pane-local resize guard. The remote viewer never gets the fence or holds up RandR.
+Verified in Kitty over OpenSSH with 28 ms one-way delay: divider growth and reversal, terminal resize bursts, full frames, and exactly one click after each settled geometry.
+
+* feat(graphics): launch apps from the terminal pane
+
+`bkpr launch` runs literal argv on the owning host from a verified foreground job. The default temporarily replaces the shell only when its writable view has confirmed Kitty support. Split and window launches keep the shell visible.
+Restore the same terminal in the graphical leaf’s current slot on close. Removing the leaf or showing the shell separately cancels restoration. Only the initiating attachment gets a selection hint.
+Verified all placements locally and over OpenSSH in private Kitty terminals, including shell exit, window teardown, and a second observer. A private xterm refuses replacement without launching or editing the layout.
+
+* test(graphics): migrate viewport regressions to gated observation
+
+* fix(tui): preserve pane activation order across admissions
+
+Late terminal and graphical baselines no longer displace a newer client. A PTY press claims focus before the application sees it.
+
+Revoke launch focus when view policy changes, and keep late graphical selection hints out of keyboard-owned surfaces.
+
+* fix(mobile): keep passive views outside Kitty focus admission
+
+### Features
+
+* **agents:** expose managed display capture and input ([#167](https://github.com/calops/bkpr/issues/167)) ([3bf3354](https://github.com/calops/bkpr/commit/3bf33547983893e92efa0dff29a08e1fdf6c1145))
+* **channels:** address unmentioned posts to the coordinator ([196235a](https://github.com/calops/bkpr/commit/196235a715e64bb70235371d270a5b8116b5f09d)), closes [#desk](https://github.com/calops/bkpr/issues/desk)
+* **channels:** route desk posts to the coordinator by default ([#146](https://github.com/calops/bkpr/issues/146)) ([0e344f1](https://github.com/calops/bkpr/commit/0e344f17a8b37ce120ef5fb1a44420505c634796)), closes [#desk](https://github.com/calops/bkpr/issues/desk)
+* **core:** own external graphical panes ([#162](https://github.com/calops/bkpr/issues/162)) ([7464d7a](https://github.com/calops/bkpr/commit/7464d7a8ec0cbab48ea980202e9c889baafdceec)), closes [#153](https://github.com/calops/bkpr/issues/153)
+* **graphical:** authorize local and SSH display access ([#164](https://github.com/calops/bkpr/issues/164)) ([67f8bb1](https://github.com/calops/bkpr/commit/67f8bb114d71236efa017179c209e45e946bcf8b)), closes [#155](https://github.com/calops/bkpr/issues/155)
+* **graphical:** launch managed Xvnc application panes ([#163](https://github.com/calops/bkpr/issues/163)) ([3ffc68d](https://github.com/calops/bkpr/commit/3ffc68d66c5a02d0dac6a7cb03acaa3b385c518f)), closes [#154](https://github.com/calops/bkpr/issues/154)
+* **graphical:** size managed panes to native content pixels ([#171](https://github.com/calops/bkpr/issues/171)) ([fe2fdc2](https://github.com/calops/bkpr/commit/fe2fdc2b65801a7a9ab8854130bfc53b892fffde)), closes [#170](https://github.com/calops/bkpr/issues/170)
+* **install:** update all recorded integration profiles ([#143](https://github.com/calops/bkpr/issues/143)) ([79ee9ca](https://github.com/calops/bkpr/commit/79ee9cac981c091b7a4267b08551f9a9a3657988))
+* **mobile:** add an interactive Slint design preview ([#140](https://github.com/calops/bkpr/issues/140)) ([bcb7b73](https://github.com/calops/bkpr/commit/bcb7b738312cf1e4351a4c7954fc187f28aab3a4))
+* **mobile:** render and browse workspace channels ([#190](https://github.com/calops/bkpr/issues/190)) ([cf4570f](https://github.com/calops/bkpr/commit/cf4570fb5421db4dc2811682bae70c5007b44d8a))
+* **remote:** create or recover sessions on first SSH attachment ([#137](https://github.com/calops/bkpr/issues/137)) ([0d6541d](https://github.com/calops/bkpr/commit/0d6541d6f17a06eb9a5e69597a2dd5d215b3409a))
+* **rfb:** decode bounded headless framebuffer updates ([#161](https://github.com/calops/bkpr/issues/161)) ([dc4b131](https://github.com/calops/bkpr/commit/dc4b1314bcb94c07bd8fe1b3c7757b5046ee7bdd)), closes [#152](https://github.com/calops/bkpr/issues/152) [#155](https://github.com/calops/bkpr/issues/155)
+* **rfb:** prefer lossless Tight for graphical panes ([#178](https://github.com/calops/bkpr/issues/178)) ([9c28c85](https://github.com/calops/bkpr/commit/9c28c85126c4db240dc1a21d5ebbf8631a3fee00))
+* **tui:** acquire graphical control on deliberate focus ([#169](https://github.com/calops/bkpr/issues/169)) ([d617d88](https://github.com/calops/bkpr/commit/d617d88883f15c717004b1b784e3200354baf403))
+* **tui:** make graphical panes interactive ([#166](https://github.com/calops/bkpr/issues/166)) ([4c748d0](https://github.com/calops/bkpr/commit/4c748d0ec3469f83108560422e39dcdfe8646648)), closes [#157](https://github.com/calops/bkpr/issues/157)
+* **tui:** present local and remote graphical panes ([#165](https://github.com/calops/bkpr/issues/165)) ([7bc5a28](https://github.com/calops/bkpr/commit/7bc5a28506dcd983aec365976305d4e17b044aef)), closes [#156](https://github.com/calops/bkpr/issues/156)
+* **tui:** reclaim pane focus and sizing on deliberate activation ([#173](https://github.com/calops/bkpr/issues/173)) ([4bfabe1](https://github.com/calops/bkpr/commit/4bfabe15c8c8c9c1a7af2fa619a31c2022b08092))
+* **tui:** soften plain borders and let popup fills define their edges ([e679a93](https://github.com/calops/bkpr/commit/e679a93ac0752f5aec189960d62fdadbce6ec3db))
+
+### Bug Fixes
+
+* **channels:** broadcast only when the coordinator role is vacant ([1127118](https://github.com/calops/bkpr/commit/11271180be5dae9d1a26c8f19e3dc774228b39c7))
+* **channels:** retain the coordinator name shown on addressed posts ([439c3df](https://github.com/calops/bkpr/commit/439c3df589b82ea03552cad06c718c67a9b22578))
+* **omp:** keep managed tools and wakes launch-local ([#141](https://github.com/calops/bkpr/issues/141)) ([fc41330](https://github.com/calops/bkpr/commit/fc4133046726fa616a767aa66182b6c43430d958))
+* **release:** publish from merged version pull requests ([#194](https://github.com/calops/bkpr/issues/194)) ([7238eeb](https://github.com/calops/bkpr/commit/7238eeb8a1a9377e43042b1fcb57bc6e20295f0e))
+* **showcase:** display the Codex hover card in the final frame ([3001a45](https://github.com/calops/bkpr/commit/3001a459406976d0514579d2d82e867785daff00))
+* **showcase:** restore README capture for the published release ([#150](https://github.com/calops/bkpr/issues/150)) ([542b7e2](https://github.com/calops/bkpr/commit/542b7e2f445331545ba588162fe363c6ed659053))
+* **showcase:** select visible pane titles and clear the sidebar hover ([04062df](https://github.com/calops/bkpr/commit/04062df3b6f02ab2771af173acd0c952b0194a21))
+* **showcase:** verify the release tag and hovered launch ([36077bd](https://github.com/calops/bkpr/commit/36077bdc617168702568b0c86fdda509362f8ec0))
+* **ssh:** explain native protocol mismatches ([#177](https://github.com/calops/bkpr/issues/177)) ([266d17e](https://github.com/calops/bkpr/commit/266d17eef97a739a7d149a277811b47116652670)), closes [#176](https://github.com/calops/bkpr/issues/176)
+* **tui:** darken the pane finder in both chrome modes ([e1fb8e9](https://github.com/calops/bkpr/commit/e1fb8e951a3289ffd37716e06a0e44379c006848))
+* **tui:** draw key hints beneath other overlays ([5a0b4f9](https://github.com/calops/bkpr/commit/5a0b4f9f20319c74c8e512eb015d367cdb690dde))
+* **tui:** keep plain popup edges visible against pane content ([7175008](https://github.com/calops/bkpr/commit/7175008850dd544d222a9ad4322208c5694ca13d))
+* **tui:** restore the displayed window after remote reconnect ([#192](https://github.com/calops/bkpr/issues/192)) ([f297494](https://github.com/calops/bkpr/commit/f297494e0ee22ac69c6440ede69965d0f35ea534))
+* **tui:** send graphical wheel notches in one round trip ([#183](https://github.com/calops/bkpr/issues/183)) ([dd9bd23](https://github.com/calops/bkpr/commit/dd9bd23d890b9ff7e59bc3fee9055c9a57a5ea60))
+
+### Performance Improvements
+
+* **rfb:** overlap managed framebuffer requests ([#181](https://github.com/calops/bkpr/issues/181)) ([f121ddd](https://github.com/calops/bkpr/commit/f121ddd492d67cac583503fb734107264460d615))
+* **tui:** adapt uploads to shallow graphical damage ([#179](https://github.com/calops/bkpr/issues/179)) ([108a954](https://github.com/calops/bkpr/commit/108a954361fa950e7a0ac41f972d028110a44b8b))
+
 ## Unreleased
 
 ### Breaking changes
