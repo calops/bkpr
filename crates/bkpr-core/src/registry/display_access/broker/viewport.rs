@@ -218,19 +218,35 @@ impl Sizing {
         size: (u16, u16),
     ) -> io::Result<bool> {
         loop {
-            fence.io.write.writable().await?;
-            let authority = self.authority.lock().unwrap();
-            if Self::wanted(&authority) != Some(size) {
-                return Ok(false);
-            }
-            match fence.access.with_current(fence.before, || {
-                send_fence(
-                    &fence.io.write,
-                    FENCE_REQUEST | FENCE_BEFORE,
-                    &fence.before.geometry.revision.to_be_bytes(),
-                )
-            }) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            let wanted_changed = self.changed.notified();
+            let geometry_changed = fence.access.geometry_changed.notified();
+            tokio::pin!(geometry_changed);
+            geometry_changed.as_mut().enable();
+            let write = {
+                let authority = self.authority.lock().unwrap();
+                let wanted = Self::wanted(&authority);
+                if wanted != Some(size) {
+                    if wanted.is_some() {
+                        self.changed.notify_one();
+                    }
+                    return Ok(false);
+                }
+                fence.access.with_current(fence.before, || {
+                    send_fence(
+                        &fence.io.write,
+                        FENCE_REQUEST | FENCE_BEFORE,
+                        &fence.before.geometry.revision.to_be_bytes(),
+                    )
+                })
+            };
+            match write {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::select! {
+                        result = fence.io.write.writable() => result?,
+                        _ = wanted_changed => {},
+                        _ = &mut geometry_changed => {},
+                    }
+                }
                 Ok(false) => {
                     self.changed.notify_one();
                     return Ok(false);

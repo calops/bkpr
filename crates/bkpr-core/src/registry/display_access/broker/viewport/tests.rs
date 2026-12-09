@@ -79,12 +79,21 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
             })
             .expect("private socket never reported pressure");
         assert!(accepted > 0);
-        let mut resize = Box::pin(sizing.apply(&access, &mut host, None));
+        let mut superseded = Box::pin(sizing.apply(&access, &mut host, None));
         assert!(
-            poll_fn(|cx| Poll::Ready(resize.as_mut().poll(cx)))
+            poll_fn(|cx| Poll::Ready(superseded.as_mut().poll(cx)))
                 .await
                 .is_pending()
         );
+        sizing.authority.lock().unwrap().detach(&view).unwrap();
+        let view = attach(sizing, 88, 80);
+        sizing.changed.notify_one();
+        assert!(superseded.await.unwrap().is_none());
+        assert_eq!(access.observation_geometry().await, Some(before));
+        let resize = async {
+            sizing.changed.notified().await;
+            sizing.apply(&access, &mut host, None).await
+        };
         let (result, ()) = tokio::join!(resize, async {
             let mut observed = [0; 8];
             for _ in 0..accepted {
@@ -92,17 +101,17 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
                 assert_eq!(observed, input);
             }
             acknowledge_fence(&mut rfb, before).await;
-            acknowledge_host(&mut supervisor, 80, 72).await;
-            report_size(&mut rfb, 80, 72).await;
+            acknowledge_host(&mut supervisor, 88, 80).await;
+            report_size(&mut rfb, 88, 80).await;
         });
         let applied = result.unwrap().unwrap();
         assert_eq!(access.observation_geometry().await, Some(applied.geometry));
         sizing.authority.lock().unwrap().detach(&view).unwrap();
-        attach(sizing, 88, 80);
+        attach(sizing, 96, 88);
         let (next, ()) = tokio::join!(sizing.apply(&access, &mut host, Some(applied)), async {
             acknowledge_fence(&mut rfb, applied.geometry).await;
-            acknowledge_host(&mut supervisor, 88, 80).await;
-            report_size(&mut rfb, 88, 80).await;
+            acknowledge_host(&mut supervisor, 96, 88).await;
+            report_size(&mut rfb, 96, 88).await;
         });
         assert_eq!(
             access.observation_geometry().await,

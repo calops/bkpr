@@ -152,32 +152,40 @@ impl Viewport {
                 anyhow::bail!("expected one private Xvnc output");
             };
             let (crtc, output) = (*crtc, *output);
-            let name = format!("bkpr-{width}x{height}");
-            let horizontal = width + 160;
-            let vertical = height + 24;
-            let mode = x
-                .randr_create_mode(
-                    self.root,
-                    ModeInfo {
-                        id: NONE,
-                        width,
-                        height,
-                        dot_clock: u32::from(horizontal) * u32::from(vertical) * 60,
-                        hsync_start: width + 16,
-                        hsync_end: width + 80,
-                        htotal: horizontal,
-                        hskew: 0,
-                        vsync_start: height + 1,
-                        vsync_end: height + 4,
-                        vtotal: vertical,
-                        name_len: name.len() as u16,
-                        mode_flags: 0u32.into(),
-                    },
-                    name.as_bytes(),
-                )?
-                .reply()?
-                .mode;
-            x.randr_add_output_mode(output, mode)?.check()?;
+            let owned = self.mode.and_then(|(old_output, old_mode)| {
+                resources
+                    .modes
+                    .iter()
+                    .find(|mode| mode.id == old_mode)
+                    .map(|mode| (old_output, mode))
+            });
+            let attached = if let Some((old_output, old)) = owned
+                && old_output == output
+            {
+                let info = x
+                    .randr_get_output_info(output, resources.config_timestamp)?
+                    .reply()?;
+                ensure!(
+                    info.status == SetConfig::SUCCESS,
+                    "private RandR output changed"
+                );
+                info.modes.contains(&old.id)
+            } else {
+                false
+            };
+            let reuse = owned
+                .filter(|(old_output, mode)| {
+                    *old_output == output && (mode.width, mode.height) == (width, height)
+                })
+                .map(|(_, mode)| mode.id);
+            let mode = if let Some(mode) = reuse {
+                mode
+            } else {
+                self.create_mode(width, height)?
+            };
+            if reuse.is_none() || !attached {
+                x.randr_add_output_mode(output, mode)?.check()?;
+            }
             self.set_crtc(crtc, NONE, &[])?;
             // With the CRTC disabled, change both axes in one framebuffer commit.
             x.randr_set_screen_size(
@@ -189,13 +197,47 @@ impl Viewport {
             )?
             .check()?;
             self.set_crtc(crtc, mode, &[output])?;
-            if let Some((old_output, old_mode)) = self.mode.replace((output, mode)) {
-                x.randr_delete_output_mode(old_output, old_mode)?.check()?;
-                x.randr_destroy_mode(old_mode)?.check()?;
+            self.mode = Some((output, mode));
+            if let Some((_, old)) = owned
+                && old.id != mode
+            {
+                if attached {
+                    x.randr_delete_output_mode(output, old.id)?.check()?;
+                }
+                x.randr_destroy_mode(old.id)?.check()?;
             }
         }
         self.size = Some((width, height));
         self.fit_primary()
+    }
+
+    fn create_mode(&self, width: u16, height: u16) -> Result<Mode> {
+        let name = format!("bkpr-{width}x{height}");
+        let horizontal = width + 160;
+        let vertical = height + 24;
+        Ok(self
+            .x
+            .randr_create_mode(
+                self.root,
+                ModeInfo {
+                    id: NONE,
+                    width,
+                    height,
+                    dot_clock: u32::from(horizontal) * u32::from(vertical) * 60,
+                    hsync_start: width + 16,
+                    hsync_end: width + 80,
+                    htotal: horizontal,
+                    hskew: 0,
+                    vsync_start: height + 1,
+                    vsync_end: height + 4,
+                    vtotal: vertical,
+                    name_len: name.len() as u16,
+                    mode_flags: 0u32.into(),
+                },
+                name.as_bytes(),
+            )?
+            .reply()?
+            .mode)
     }
 
     fn set_crtc(&self, crtc: u32, mode: Mode, outputs: &[Output]) -> Result<()> {
