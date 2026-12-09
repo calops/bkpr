@@ -175,7 +175,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: bash .github/scripts/tag-policy.sh promote "$TAG"
   release:
-    name: Publish release notes and installer
+    name: Publish release notes and signed build artifacts
     if: github.ref_type == 'tag' && needs.prepare.outputs.release == 'true'
     needs:
       - prepare
@@ -209,6 +209,7 @@ jobs:
             bkpr-macos-arm64-unsigned.pkg
             bkpr-mobile-phone-test-arm64-v8a.apk
           fail_on_unmatched_files: true
+          overwrite_files: false
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           tag_name: ${{ github.ref_name }}
   showcase:

@@ -27,8 +27,9 @@ export async function prepareReleasePR({ nextRelease, lastRelease }, { cwd = pro
   const ref = `refs/heads/${branch}`;
   const output = (cmd, ...args) =>
     execFileSync(cmd, args, { ...options, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
-  const prs = JSON.parse(output('gh', 'pr', 'list', '--base', 'main', '--head', branch, '--json', 'author,number,headRefOid'));
-  if (prs.length > 1 || prs.some(pr => pr.author.login !== 'app/github-actions' && pr.author.login !== 'github-actions[bot]')) {
+  const prs = JSON.parse(output('gh', 'pr', 'list', '--base', 'main', '--head', branch, '--json', 'author,number,headRefOid,isCrossRepository'));
+  if (prs.length > 1 || prs.some(pr => pr.isCrossRepository ||
+      !['app/github-actions', 'github-actions[bot]'].includes(pr.author.login))) {
     throw new Error(`Not an automation-owned release PR: ${branch}`);
   }
   const previous = output('git', 'ls-remote', 'origin', ref).split(/\s+/)[0];
