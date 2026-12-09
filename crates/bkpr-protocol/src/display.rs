@@ -137,6 +137,11 @@ pub struct DisplayControl {
     pub geometry: Option<DisplayGeometry>,
 }
 
+/// Prefix reserved for observer-capacity `RequestFailure::Busy` target IDs.
+///
+/// The suffix is the exact display source ID. This refusal precedes opening the source.
+pub const OBSERVER_RESERVATION_PREFIX: &str = "display-observer:";
+
 /// A typed request to the owning session, made by an authenticated principal.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +157,7 @@ pub struct DisplayRequest {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayAction {
     /// Opens a shared read-only RFB stream on this native connection. Close it to detach.
+    /// Full observer capacity can return a source-scoped Busy receipt before opening it.
     Open {},
     /// Reads the current control fence without opening an observation stream.
     /// An agent inspects without starting or recovering input; geometry is absent

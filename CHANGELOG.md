@@ -32,6 +32,7 @@
 
 * **mobile:** keep the current view when switching apps. Chat resyncs in place; terminal input stays paused until explicitly resumed.
 * **tui:** preserve activation order when pane views finish opening late, deliver a reclaiming terminal click after its focus report, and keep late graphical launch hints from taking over keyboard-owned surfaces.
+* **tui:** recover graphical panes after resize when the daemon is still freeing the old viewer slot.
 * **ssh:** explain native protocol mismatches before session lookup or takeover, and show how to select matching builds. A legacy SSH diagnostic never clears an unknown startup outcome ([#176](https://github.com/calops/bkpr/issues/176)).
 
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).

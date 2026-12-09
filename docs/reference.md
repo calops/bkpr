@@ -2085,6 +2085,9 @@ keeps its last size. External RFB sources are never resized.
 Bkpr applies the new size through the private X11 server and fits its primary
 window within the app's size hints. Fixed windows and dialogs stay unchanged.
 The observer can reopen while divider or terminal resizes are still arriving.
+If the daemon is still freeing a viewer slot, Bkpr briefly waits to open a
+fresh view. It only retries an explicit capacity refusal before the display
+was opened.
 Input for a previous source geometry is rejected during the resize and until
 the viewer has submitted an image with a fresh geometry fence.
 

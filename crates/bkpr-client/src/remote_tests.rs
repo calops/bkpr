@@ -64,102 +64,253 @@ fn saturated_remote_observations_queue_fairly_without_starving_control_or_lifeti
     });
 }
 
-#[test]
-fn remote_display_rebaseline_waits_for_retiring_route_while_both_viewports_stay_open() {
-    use crate::transport::test_wire::{read_request, write_response};
-    use bkpr_protocol::display::{DisplayAction, DisplayGeometry, DisplayResponse, DisplayTarget};
-    use bkpr_protocol::{Operation, Payload, Response};
+mod display_rebaseline {
+    use super::*;
+    use crate::transport::{
+        RequestBusy, outcome_unknown,
+        test_wire::{read_request, write_response},
+    };
+    use bkpr_protocol::{
+        Operation, Payload, RequestFailure, Response,
+        display::{
+            DisplayAction, DisplayGeometry, DisplayResponse, DisplayTarget,
+            OBSERVER_RESERVATION_PREFIX,
+        },
+    };
+
+    type Relay = (UnixStream, StreamPermit);
 
     async fn admit(
         admission: &mut mpsc::Receiver<OpenPair>,
-        result: Payload,
-    ) -> ((UnixStream, StreamPermit), Operation) {
+        response: Option<Response>,
+    ) -> (Relay, Operation) {
         let pair = timeout(OPEN_TIMEOUT, admission.recv())
             .await
             .unwrap()
             .unwrap();
         pair.stream.set_read_timeout(Some(OPEN_TIMEOUT)).unwrap();
-        // Keep the relay's permits after its opener has received the native reply.
         pair.reply.send(Ok(())).unwrap();
-        let (stream, permit) = (pair.stream, pair.permit);
+        let (mut stream, permit) = (pair.stream, pair.permit);
         tokio::task::spawn_blocking(move || {
-            let mut stream = stream;
             let request = read_request(&mut stream).unwrap();
-            write_response(
-                &mut stream,
-                &Response {
-                    version: PROTOCOL_VERSION,
-                    ok: true,
-                    result: Some(result),
-                    error: None,
-                    failure: None,
-                },
-            )
-            .unwrap();
+            if let Some(response) = response {
+                write_response(&mut stream, &response).unwrap();
+            }
             ((stream, permit), request.operation)
         })
         .await
         .unwrap()
     }
 
-    runtime().block_on(async {
-        let (sender, mut admission) = mpsc::channel(1);
-        let connector = Arc::new(RemoteConnector {
-            sender,
-            lifetime: Arc::new(Semaphore::new(1)),
-            control: Arc::new(Semaphore::new(1)),
-            observations: Arc::new(Semaphore::new(4)),
-            bulk: Arc::new(Semaphore::new(1)),
-            displays: Arc::new(Semaphore::new(2)),
-        });
-        let session = SessionInfo {
-            name: "remote".into(), session_id: "session".into(), daemon_id: "daemon".into(),
-            session_instance_id: "running-session".into(),
-        };
-        let register = tokio::task::spawn_blocking({
-            let connector = connector.clone();
-            let session = session.clone();
-            move || RegisteredClient::register_connector(connector, session, None).unwrap()
-        });
-        let (lifetime, _) = admit(&mut admission, serde_json::json!({
-            "session": session, "client": {"client_id": "viewer", "token": "test-token"}
-        }).into()).await;
-        let client = register.await.unwrap();
-        let endpoint = client.endpoint();
-        let cancel = CancellationToken::new();
-        let target = |pane: &str| DisplayTarget {
-            session_instance_id: session.session_instance_id.clone(), pane_id: pane.into(),
-            source_id: format!("{pane}-source"), source_generation: 1,
-        };
-        let initial = DisplayGeometry { revision: 1, width: 800, height: 600 };
-        let opened = |geometry| Payload::Display(DisplayResponse::Opened { geometry: Some(geometry) });
-        let mut active = Vec::new();
-        for pane in [target("top"), target("lower")] {
-            let (reader, (rfb_relay, _)) = tokio::join!(
-                endpoint.open_display(pane.clone(), &cancel),
-                admit(&mut admission, opened(initial)),
-            );
-            let (sizing, (viewport_relay, operation)) = tokio::join!(
-                endpoint.open_viewport(pane.clone(), &cancel),
-                admit(&mut admission, Payload::Display(DisplayResponse::ViewportOpened {})),
-            );
-            assert!(matches!(operation, Operation::Client { request, .. }
-                if matches!(request.as_ref(), Operation::Display { request }
-                    if request.target == pane && matches!(request.action, DisplayAction::Viewport {}))));
-            active.push((reader.unwrap(), rfb_relay, sizing.unwrap(), viewport_relay));
+    fn accepted(payload: Payload) -> Option<Response> {
+        Some(Response {
+            version: PROTOCOL_VERSION,
+            ok: true,
+            result: Some(payload),
+            error: None,
+            failure: None,
+        })
+    }
+
+    fn rejected(failure: Option<RequestFailure>) -> Option<Response> {
+        Some(Response {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("refused".into()),
+            failure,
+        })
+    }
+
+    fn busy(target: &DisplayTarget) -> RequestFailure {
+        RequestFailure::Busy {
+            target_id: format!("{OBSERVER_RESERVATION_PREFIX}{}", target.source_id),
         }
-        let (top_reader, top_relay, _top_sizing, _top_viewport) = active.remove(0);
-        drop(top_reader);
-        let reopen = endpoint.reopen_display(target("top"), &cancel);
-        tokio::pin!(reopen);
-        assert!(futures::poll!(reopen.as_mut()).is_pending());
-        assert!(admission.try_recv().is_err());
-        drop(top_relay);
-        let resized = DisplayGeometry { revision: 2, width: 640, height: 480 };
-        let (reopened, (_reopened_relay, _)) = tokio::join!(reopen, admit(&mut admission, opened(resized)));
-        assert_eq!(reopened.unwrap().geometry, Some(resized));
-        drop((active, lifetime));
-    });
+    }
+
+    struct Fixture {
+        client: RegisteredClient,
+        admission: mpsc::Receiver<OpenPair>,
+        session: SessionInfo,
+        _lifetime: Relay,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let (sender, mut admission) = mpsc::channel(1);
+            let connector = Arc::new(RemoteConnector {
+                sender,
+                lifetime: Arc::new(Semaphore::new(1)),
+                control: Arc::new(Semaphore::new(1)),
+                observations: Arc::new(Semaphore::new(4)),
+                bulk: Arc::new(Semaphore::new(1)),
+                displays: Arc::new(Semaphore::new(2)),
+            });
+            let session = SessionInfo {
+                name: "remote".into(),
+                session_id: "session".into(),
+                daemon_id: "daemon".into(),
+                session_instance_id: "running-session".into(),
+            };
+            let identity = session.clone();
+            let register = tokio::task::spawn_blocking(move || {
+                RegisteredClient::register_connector(connector, identity, None).unwrap()
+            });
+            let (_lifetime, _) = admit(
+                &mut admission,
+                accepted(
+                    serde_json::json!({
+                        "session": session, "client": {"client_id": "viewer", "token": "test-token"}
+                    })
+                    .into(),
+                ),
+            )
+            .await;
+            Self {
+                client: register.await.unwrap(),
+                admission,
+                session,
+                _lifetime,
+            }
+        }
+
+        fn target(&self, pane: &str) -> DisplayTarget {
+            DisplayTarget {
+                session_instance_id: self.session.session_instance_id.clone(),
+                pane_id: pane.into(),
+                source_id: format!("{pane}-source"),
+                source_generation: 1,
+            }
+        }
+    }
+
+    #[test]
+    fn retires_both_capacity_reservations_without_disrupting_the_sibling() {
+        runtime().block_on(async {
+            let mut fixture = Fixture::new().await;
+            let top = fixture.target("top");
+            let lower = fixture.target("lower");
+            let endpoint = fixture.client.endpoint();
+            let cancel = CancellationToken::new();
+            let initial = DisplayGeometry { revision: 1, width: 800, height: 600 };
+            let opened = |geometry| accepted(Payload::Display(DisplayResponse::Opened { geometry: Some(geometry) }));
+            let mut active = Vec::new();
+            for pane in [&top, &lower] {
+                let (reader, (rfb_relay, _)) = tokio::join!(
+                    endpoint.open_display(pane.clone(), &cancel),
+                    admit(&mut fixture.admission, opened(initial)),
+                );
+                let (sizing, (viewport_relay, operation)) = tokio::join!(
+                    endpoint.open_viewport(pane.clone(), &cancel),
+                    admit(&mut fixture.admission, accepted(Payload::Display(DisplayResponse::ViewportOpened {}))),
+                );
+                assert!(matches!(operation, Operation::Client { request, .. }
+                    if matches!(request.as_ref(), Operation::Display { request }
+                        if request.target == *pane && matches!(request.action, DisplayAction::Viewport {}))));
+                active.push((reader.unwrap(), rfb_relay, sizing.unwrap(), viewport_relay));
+            }
+            let (top_reader, top_relay, _top_sizing, _top_viewport) = active.remove(0);
+            drop(top_reader);
+            let reopen = endpoint.reopen_display(top.clone(), &cancel);
+            tokio::pin!(reopen);
+            assert!(futures::poll!(reopen.as_mut()).is_pending());
+            assert!(fixture.admission.try_recv().is_err());
+            drop(top_relay);
+            let server = async {
+                // The client-side relay is gone but the old daemon observer still holds its slot.
+                let (refused, operation) = admit(&mut fixture.admission, rejected(Some(busy(&top)))).await;
+                let (reader, relay, _, _) = &mut active[0];
+                std::io::Write::write_all(&mut relay.0, b"still live").unwrap();
+                let mut bytes = [0; 10];
+                reader.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"still live");
+                drop(refused);
+                let resized = DisplayGeometry { revision: 2, width: 640, height: 480 };
+                let (admitted, replacement) = admit(&mut fixture.admission, opened(resized)).await;
+                for request in [operation, replacement] {
+                    assert!(matches!(request, Operation::Client { request, .. }
+                        if matches!(request.as_ref(), Operation::Display { request }
+                            if request.target == top && matches!(request.action, DisplayAction::Open {}))));
+                }
+                (admitted, resized)
+            };
+            let (reopened, (_admitted, resized)) = tokio::join!(reopen, server);
+            assert_eq!(reopened.unwrap().geometry, Some(resized));
+        });
+    }
+
+    #[test]
+    fn retries_neither_initial_busy_nor_wrong_target_generic_or_lost_receipts() {
+        runtime().block_on(async {
+            let mut fixture = Fixture::new().await;
+            let target = fixture.target("top");
+            let endpoint = fixture.client.endpoint();
+            let cancel = CancellationToken::new();
+            let (result, (_relay, _operation)) = tokio::join!(
+                endpoint.open_display(target.clone(), &cancel),
+                admit(&mut fixture.admission, rejected(Some(busy(&target)))),
+            );
+            assert!(result.err().unwrap().is::<RequestBusy>());
+            for reply in [
+                rejected(Some(busy(&fixture.target("other")))),
+                rejected(Some(RequestFailure::Busy {
+                    target_id: target.source_id.clone(),
+                })),
+                rejected(None),
+                None,
+            ] {
+                let lost = reply.is_none();
+                let (result, ()) =
+                    tokio::join!(endpoint.reopen_display(target.clone(), &cancel), async {
+                        let _ = admit(&mut fixture.admission, reply).await;
+                    });
+                assert_eq!(outcome_unknown(&result.err().unwrap()), lost);
+                assert!(fixture.admission.try_recv().is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn cancellation_and_absolute_deadline_terminate_rebaseline() {
+        runtime().block_on(async {
+            let mut fixture = Fixture::new().await;
+            let target = fixture.target("top");
+            let endpoint = fixture.client.endpoint();
+            let cancel = CancellationToken::new();
+            let (result, ()) =
+                tokio::join!(endpoint.reopen_display(target.clone(), &cancel), async {
+                    let (relay, _) =
+                        admit(&mut fixture.admission, rejected(Some(busy(&target)))).await;
+                    let (stream, _permit) = relay;
+                    stream.set_nonblocking(true).unwrap();
+                    let mut stream = tokio::net::UnixStream::from_std(stream).unwrap();
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                    cancel.cancel();
+                });
+            assert!(!outcome_unknown(&result.err().unwrap()));
+            assert!(fixture.admission.try_recv().is_err());
+
+            let cancel = CancellationToken::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let (result, (_held, _operation)) = timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    endpoint.reopen_display_until(target.clone(), &cancel, deadline),
+                    async {
+                        let _ = admit(&mut fixture.admission, rejected(Some(busy(&target)))).await;
+                        admit(&mut fixture.admission, None).await
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            assert!(outcome_unknown(&result.err().unwrap()));
+            let expired = endpoint
+                .reopen_display_until(target, &cancel, deadline)
+                .await;
+            assert!(!outcome_unknown(&expired.err().unwrap()));
+            assert!(fixture.admission.try_recv().is_err());
+        });
+    }
 }
 
 #[test]

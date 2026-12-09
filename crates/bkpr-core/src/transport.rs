@@ -978,6 +978,10 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
                 Some(RequestFailure::Busy {
                     target_id: busy.target_id.clone(),
                 })
+            } else if let Some(busy) = error.downcast_ref::<display::ObservationBusy>() {
+                Some(RequestFailure::Busy {
+                    target_id: busy.0.clone(),
+                })
             } else {
                 error
                     .is::<SessionClosing>()
