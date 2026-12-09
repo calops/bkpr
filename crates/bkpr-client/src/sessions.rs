@@ -234,9 +234,11 @@ impl Session {
     }
 
     fn record_failure(&mut self, error: &anyhow::Error, now: Instant) -> diagnostics::Outcome {
+        use crate::remote::RemoteIncompatibleBuild;
+
         let rejected =
             error.downcast_ref::<IdentityRejection>() == Some(&IdentityRejection::Replacement);
-        let incompatible = error.downcast_ref::<crate::remote::RemoteIncompatibleBuild>();
+        let incompatible = error.downcast_ref::<RemoteIncompatibleBuild>();
         let auto_retry =
             !rejected && incompatible.is_none() && self.ever_active && self.stop == StopState::None;
         let outcome = diagnostics::Outcome::from_error(error);
@@ -260,10 +262,24 @@ impl Session {
             self.status
                 .push_str("\nThe last operation may already have happened.");
         }
-        self.status.push_str(if auto_retry {
-            "\nRetrying automatically. Press R in Sessions to retry now."
-        } else {
-            "\nPress R in Sessions to retry."
+        self.status.push_str(match incompatible {
+            Some(_) if outcome == diagnostics::Outcome::Unknown => {
+                "\nCheck whether the session was created, then press R in Sessions to reconnect."
+            }
+            Some(RemoteIncompatibleBuild::Refused { .. }) => {
+                "\nPress R in Sessions to reconnect to an existing session.\nRerun the original command to open a new session."
+            }
+            Some(RemoteIncompatibleBuild::LegacyHint { .. }) => {
+                "\nPress R in Sessions to reconnect to an existing session."
+            }
+            None if auto_retry => "\nRetrying automatically. Press R in Sessions to retry now.",
+            None if outcome == diagnostics::Outcome::Unknown
+                && !self.ever_active
+                && matches!(self.target, SessionTarget::Remote(_)) =>
+            {
+                "\nCheck the remote session, then press R in Sessions to reconnect."
+            }
+            None => "\nPress R in Sessions to retry.",
         });
         self.status.push_str("\nCtrl-b !  Details");
         self.phase = if rejected {
@@ -4022,6 +4038,46 @@ mod tests {
         );
         assert!(session.status.contains("Press R in Sessions to retry"));
         assert!(!session.status.contains("early eof"));
+    }
+
+    #[test]
+    fn ssh_family_recovery_distinguishes_refusal_from_an_uncertain_open() {
+        use crate::remote::RemoteIncompatibleBuild;
+        let now = Instant::now();
+        let mut session = pending_session(now);
+        let refused = RemoteIncompatibleBuild::Refused {
+            client_family: 11,
+            helper_family: std::num::NonZeroU32::new(12).unwrap(),
+        };
+        assert_ne!(
+            session.record_failure(&refused.into(), now),
+            diagnostics::Outcome::Unknown
+        );
+        assert!(session.status.contains("reconnect to an existing session"));
+        assert!(
+            session
+                .status
+                .contains("Rerun the original command to open a new session.")
+        );
+        let hint = RemoteIncompatibleBuild::LegacyHint { client_family: 12 };
+        let lost = crate::transport::mark_outcome_unknown(hint.into());
+        assert_eq!(
+            session.record_failure(&lost, now),
+            diagnostics::Outcome::Unknown
+        );
+        assert!(session.status.contains("helper version unknown"));
+        assert!(
+            session
+                .status
+                .contains("The last operation may already have happened.")
+        );
+        assert!(
+            session
+                .status
+                .contains("Check whether the session was created")
+        );
+        assert!(!session.status.contains("Rerun the original command"));
+        assert!(session.next_attempt.is_none());
     }
 
     #[test]
