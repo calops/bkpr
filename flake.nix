@@ -53,6 +53,7 @@
           ./LICENSE
           ./crates
           ./vendor/libghostty-rs
+          ./vendor/vnc-rs
           ./integration
         ];
       };

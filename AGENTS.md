@@ -38,7 +38,7 @@ Backend ownership is hierarchical: each workspace belongs to exactly one session
 
 One long-lived `bkprd` per host/OS user owns multiple independent sessions. Closing a session, including the last one, retires only its resources and attached clients; it never shuts down the host daemon. Zero-session daemons remain idle and accept new sessions until explicit host shutdown. Separate private fixture namespaces do not authorize one production daemon per session. Keep host incarnation, persistent session identity and session runtime instance distinct; session-scoped endpoints, takeover, input, capture and reconnect authority must not leak across local or remote attachments sharing a daemon. User-notification workers belong inside this host daemon, independently of session and frontend lifetime; their agreed plan is in `docs/notifications.md`.
 
-The workspace uses these seven packages. Keep implementation boundaries real, without empty crates, compatibility aliases or old combined prototype trees. Some responsibilities describe future domains, not features already exposed by the current executables.
+The workspace uses these packages. Keep implementation boundaries real, without empty crates, compatibility aliases or old combined prototype trees. Some responsibilities describe future domains, not features already exposed by the current executables.
 
 | Package/crate | Kind | Responsibility |
 | --- | --- | --- |
@@ -49,6 +49,7 @@ The workspace uses these seven packages. Keep implementation boundaries real, wi
 | `bkpr-core` | Library | Pane lifecycle, multiplexing, workspaces/layouts, harnesses, agent communication, Git/CI/project metadata, persistence/recovery and authority. |
 | `bkpr-protocol` | Library | Shared identities, requests/responses, events, capabilities, errors and canonical scene types. No frontend or backend implementation dependencies. |
 | `bkpr-terminal-engine` | Library | Backend terminal-emulation adapter: ingest application output, extract canonical state, encode input and expose terminal effects. Not a frontend renderer or PTY manager. |
+| `bkpr-rfb` | Library | Headless RFB viewer: decode a connected stream into a bounded framebuffer, report completed updates and send typed input. No workspace policy or rendering. |
 
 - Separate crates don't require separate processes. `bkpr` calls its client library in-process; `bkprd` runs separately. Utility commands don't initialize drawing or require a TTY. Starting the local daemon on demand doesn't make the client its lifetime owner.
 - Clients consume the protocol, not backend implementation internals. Keep workspace, harness, broker and metadata services in the backend. Focus, viewport, terminal capabilities and consent presentation are client-local concerns. Frontend annotations can't overwrite backend facts.

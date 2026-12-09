@@ -1,0 +1,23 @@
+repository = "https://github.com/HsuJv/vnc-rs"
+revision = "24aa0072d7c49b72e30acd0c9f69eee8b2f220a7"
+version = "0.6.1"
+archive = "https://static.crates.io/crates/vnc-rs/vnc-rs-0.6.1.crate"
+archive_sha256 = "0a6306bed7ebbdcc80c44c838a1c0496b589e496bb3b3750a1ed97d4eb26f4cf"
+license = "MIT OR Apache-2.0"
+license_files = ["LICENSE-MIT", "LICENSE-APACHE"]
+source_selection = ["Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src", "tests"]
+local_patch = "patches/update-boundary.patch"
+local_patch_sha256 = "c0e212663242bce62df9dd74efcdffff6705d959bf3f5aa03ca85aac2b3589a5"
+wire_patch = "patches/wire-compatibility.patch"
+wire_patch_sha256 = "625466ea103b85ab45ef956b150ae71a8682f7a2c5ec1ede4addb2b3d2800590"
+auth_patch = "patches/authenticated-stream.patch"
+auth_patch_sha256 = "a42dfc31c11366990cc32e7cf19c709a409bc9f2473ab22b1376031724fbbe79"
+reacquire = "bash scripts/prepare-vnc-rs.sh OUTPUT_DIRECTORY"
+
+[patch_scope]
+update_boundary = "Stock vnc-rs only emits per-rectangle or per-tile events. A quiet server can leave the final update unidentifiable, and one rectangle can arrive before the full message validates. Emit a marker in decoder order after the last rectangle or LastRect and any deferred desktop events."
+wire_compatibility = "Validate the RFB 3.x preamble before negotiation, ignore unused legacy DesktopSize coordinates, and write cursor alpha into the decoded pixel buffer."
+queues = "Stock bounds network buffering at 4096 reads of up to 65535 bytes (approximately 256 MiB per slow viewer). Bound read-ahead to two chunks and queued input to 32 messages. Retain the stock stop channels and ordered delivery."
+flush = "Flush each version/security/ClientInit exchange, the outbound configuration, and queued writes. A connected BufStream otherwise waits for a version reply still held in its own writer."
+inflate = "The registry manifest enables flate2's miniz_oxide default. Select the workspace's existing pure-Rust zlib-rs feature instead so both standalone RFB checks and the product use the same inflater."
+authentication = "Based on the #155 prototype. Reuse upstream security negotiation but let the caller require one method and take back the original stream before ClientInit, without discarding buffered bytes. The viewer uses the same strict path."

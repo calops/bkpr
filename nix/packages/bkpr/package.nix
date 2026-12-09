@@ -130,6 +130,20 @@ stdenvNoCC.mkDerivation (
           install -Dm444 LICENSE "$out/share/licenses/bkpr/LICENSE"
           install -Dm444 vendor/libghostty-rs/LICENSE "$out/share/licenses/libghostty-rs/LICENSE"
           cp -R ${libghostty-vt}/share/licenses/libghostty-vt "$out/share/licenses/"
+          if [ -d vendor/vnc-rs ]; then
+            notices="$out/share/licenses/vnc-rs"
+            install -Dm444 -t "$notices" vendor/vnc-rs/LICENSE-{MIT,APACHE}
+            for source in client/security/des.rs codec/zlib.rs; do
+              notice="$notices/$(basename "$source" .rs)-MIT"
+              awk '
+                NR == 1 && $0 !~ /^\/\*/ { exit 1 }
+                { print }
+                /^[[:space:]]*\*\// { complete = 1; exit }
+                END { if (!complete) exit 1 }
+              ' "vendor/vnc-rs/src/$source" > "$notice"
+              chmod 444 "$notice"
+            done
+          fi
         ''
         + lib.optionalString (stdenvNoCC.buildPlatform.canExecute stdenvNoCC.hostPlatform) ''
           "$out/bin/bkpr" completions bash > "$TMPDIR/bkpr"

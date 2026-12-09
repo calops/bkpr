@@ -6,6 +6,8 @@
 * **mobile:** show local timestamps beside channel message authors.
 * **mobile:** load workspace summaries for attached sessions in the background. Keep recently opened channels in quick access and show the chat status pill only for loading, unavailable or read-only views.
 * **mobile:** save attachments directly to Downloads or a custom folder set in Settings, without leaving the conversation.
+* **rfb:** add a headless, lossless RFB client with bounded framebuffer updates, typed input, and a stream handoff that requires the configured security type. This does not yet expose graphical panes ([#152](https://github.com/calops/bkpr/issues/152)).
+
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
@@ -16,6 +18,7 @@
 * **mobile:** keep the current view when switching apps. Chat resyncs in place; terminal input stays paused until explicitly resumed.
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).
 * **tui:** return to the last displayed remote window after reconnecting ([#191](https://github.com/calops/bkpr/issues/191)).
+* **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 

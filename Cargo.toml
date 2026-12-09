@@ -7,9 +7,10 @@ members = [
     "crates/bkpr-core",
     "crates/bkpr-protocol",
     "crates/bkpr-terminal-engine",
+    "crates/bkpr-rfb",
 ]
 default-members = ["crates/bkpr", "crates/bkpr-server"]
-exclude = ["vendor/libghostty-rs"]
+exclude = ["vendor/libghostty-rs", "vendor/vnc-rs"]
 resolver = "2"
 
 [workspace.package]
