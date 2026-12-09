@@ -8994,15 +8994,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     graphical.submitted.set(None);
                 }
                 for (index, surface) in scene.surfaces.iter().enumerate() {
-                    if renderer.pixel_view_presented(index)
+                    if let SurfaceContent::LivePixels(_) = surface.content
                         && let Some(graphical) = app.graphical_views.get(surface.id)
                         && let Some(view) = graphical.view.as_ref()
-                        && let (Some(scene), Some(geometry)) = (view.scene(), view.geometry())
                     {
-                        graphical.submitted.set(Some((scene.fit(), geometry)));
+                        view.sync_pressure();
+                        if renderer.pixel_view_presented(index)
+                            && let (Some(scene), Some(geometry)) = (view.scene(), view.geometry())
+                        {
+                            graphical.submitted.set(Some((scene.fit(), geometry)));
+                        }
                     }
                 }
-                let ready_hits = hits.is_none().then(|| renderer.hit_map(&scene));
+                let ready_hits = (hits.is_none() || renderer.pixel_view_hits_changed())
+                    .then(|| renderer.hit_map(&scene));
                 app.external_warning_presented = external_warning_visible
                     && app.image_viewer.is_none()
                     && !app.diagnostic_active();

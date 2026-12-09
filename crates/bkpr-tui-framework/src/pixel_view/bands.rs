@@ -46,12 +46,12 @@ impl Bands {
         self.slabs.iter().map(Slab::live_bytes).sum()
     }
 
-    pub(super) fn layout(&mut self, fit: Fit, changed: bool) -> Option<Relayout> {
+    pub(super) fn layout(&mut self, fit: Fit, changed: bool, force: bool) -> Option<Relayout> {
         if !changed {
             return None;
         }
         let cropped = self.slabs.iter().any(Slab::has_band);
-        if !std::mem::replace(&mut self.published_crops, cropped) && !cropped {
+        if !std::mem::replace(&mut self.published_crops, cropped) && !cropped && !force {
             return None;
         }
         let mut layout = Relayout {

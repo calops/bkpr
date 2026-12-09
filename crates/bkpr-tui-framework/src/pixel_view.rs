@@ -6,7 +6,12 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use bkpr_protocol::{Frame, Image, ImageKey, ImageLayer, PixelFormat, Placement, Size};
-use std::{ops::Range, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    sync::Arc,
+};
 
 mod bands;
 #[cfg(test)]
@@ -87,8 +92,23 @@ impl Fit {
         self.source_pixel(u32::from(col) * cw + cw / 2, u32::from(row) * ch + ch / 2)
     }
 
-    fn tile_grid(self) -> (u32, u32) {
+    pub(crate) fn tile_grid(self) -> (u32, u32) {
         (self.extent.0.div_ceil(TILE), self.extent.1.div_ceil(TILE))
+    }
+
+    pub(crate) fn stock_placements(self) -> impl Iterator<Item = Placement> {
+        let (columns, rows) = self.tile_grid();
+        (0..columns * rows).map(move |index| {
+            let (x, y) = (index % columns * TILE, index / columns * TILE);
+            let patch = Patch {
+                x,
+                y,
+                width: TILE.min(self.extent.0 - x),
+                height: TILE.min(self.extent.1 - y),
+            };
+            let id = index + 1;
+            self.place(ImageKey { id, generation: 0 }, id, patch, (x, y))
+        })
     }
 
     fn place(self, image: ImageKey, id: u32, patch: Patch, origin: (u32, u32)) -> Placement {
@@ -145,6 +165,8 @@ pub struct TileDamage {
     dirty: Vec<bool>,
     bands: Option<Bands>,
     format: Option<PixelFormat>,
+    fixed: bool,
+    compacting: bool,
 }
 
 impl TileDamage {
@@ -157,7 +179,23 @@ impl TileDamage {
             bands: Bands::new(fit),
             format: None,
             dirty: vec![true; (columns * rows) as usize],
+            fixed: false,
+            compacting: false,
         }
+    }
+
+    /// Select fixed tiles under shared presentation pressure. Entering fixed
+    /// mode schedules a complete replacement; leaving it does not damage pixels.
+    pub fn set_fixed(&mut self, fixed: bool) {
+        if !std::mem::replace(&mut self.fixed, fixed) && fixed {
+            self.compacting = true;
+            self.dirty.fill(true);
+        }
+    }
+
+    /// Invalidate the complete fit after reconstructing from an older publication.
+    pub fn invalidate(&mut self) {
+        self.dirty.fill(true);
     }
 
     /// Invalidate the tiles that sample any pixel in these half-open source ranges.
@@ -210,7 +248,7 @@ impl TileDamage {
             self.dirty.fill(true);
         }
         let mut tiles = Vec::new();
-        if !self.rasterize_dirty(&raster, format_changed, &mut tiles) {
+        if !self.rasterize_dirty(&raster, format_changed || self.fixed, &mut tiles) {
             // The exact slab still doesn't fit. Discard only unpublished work.
             tiles.clear();
             self.dirty.fill(true);
@@ -222,8 +260,13 @@ impl TileDamage {
         let layout = self
             .bands
             .as_mut()
-            .and_then(|bands| bands.layout(self.fit, !tiles.is_empty()));
-        Ok((!tiles.is_empty()).then_some(PixelUpdate { tiles, layout }))
+            .and_then(|bands| bands.layout(self.fit, !tiles.is_empty(), self.compacting));
+        self.compacting = false;
+        Ok((!tiles.is_empty()).then_some(PixelUpdate {
+            tiles,
+            layout,
+            generation,
+        }))
     }
 
     fn rasterize_dirty(
@@ -294,6 +337,56 @@ impl TileDamage {
 pub struct PixelUpdate {
     tiles: Vec<ChangedTile>,
     layout: Option<Relayout>,
+    generation: u64,
+}
+
+/// Shared immutable crops from one complete native-size pixel publication.
+pub struct Complete {
+    fit: Fit,
+    generation: u64,
+    images: Vec<Arc<Image>>,
+    placements: Vec<Placement>,
+}
+
+impl Complete {
+    /// Ordered resource generation of these exact complete pixels.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Reconstruct tightly packed source pixels. Run on the observation worker;
+    /// this reads only the captured generation, never a partial network update.
+    pub fn packed(self) -> (PixelFormat, Vec<u8>) {
+        let format = self.images[0].format;
+        let channels = format.bytes_per_pixel();
+        let stride = self.fit.extent.0 as usize * channels;
+        let mut pixels = vec![0; stride * self.fit.extent.1 as usize];
+        let images: HashMap<_, _> = self
+            .images
+            .iter()
+            .map(|image| (image.key(), image))
+            .collect();
+        let (origin_x, origin_y) = self.fit.origin;
+        for p in &self.placements {
+            let image = images[&ImageKey {
+                id: p.image_id,
+                generation: p.generation,
+            }];
+            let image_stride = image.width as usize * channels;
+            let x = p.col as u32 * self.fit.viewport.cell_width + p.offset_x - origin_x;
+            let y = p.row as u32 * self.fit.viewport.cell_height + p.offset_y - origin_y;
+            let width = p.width as usize * channels;
+            let source = p.source_y as usize * image_stride + p.source_x as usize * channels;
+            let target = y as usize * stride + x as usize * channels;
+            for row in 0..p.height as usize {
+                let source = source + row * image_stride;
+                let target = target + row * stride;
+                pixels[target..target + width]
+                    .copy_from_slice(&image.pixels[source..source + width]);
+            }
+        }
+        (format, pixels)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -387,6 +480,55 @@ impl ChangedTile {
     }
 }
 
+#[derive(Default)]
+struct SubmittedDelta {
+    generation: Option<u64>,
+    images: Vec<Arc<Image>>,
+    layout: Option<Vec<Placement>>,
+    tiles: Vec<(usize, Placement)>,
+}
+
+impl SubmittedDelta {
+    fn patch(&mut self, index: usize, placement: Placement, image: Arc<Image>) {
+        if self
+            .generation
+            .is_some_and(|generation| image.generation <= generation)
+        {
+            self.images.push(image);
+            if self.layout.is_none() {
+                self.tiles.push((index, placement));
+            }
+        }
+    }
+
+    fn replace_layout(&mut self, mut layout: Vec<Placement>) {
+        if self.layout.is_none() {
+            for (index, placement) in self.tiles.drain(..) {
+                layout[index] = placement;
+            }
+            self.layout = Some(layout);
+        }
+    }
+}
+
+/// A borrowed live pixel view mounted in a scene.
+#[derive(Clone, Copy)]
+pub struct Live<'a>(pub(crate) &'a View);
+
+impl std::fmt::Debug for Live<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fit.fmt(f)
+    }
+}
+
+impl PartialEq for Live<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Live<'_> {}
+
 /// Retained scene for a fitted live pixel surface. Mount as an ordinary
 /// [`crate::Surface`] so scene clipping and the physical writer handle overlays.
 pub struct View {
@@ -394,6 +536,10 @@ pub struct View {
     tile_count: usize,
     frame: Frame,
     ready: bool,
+    generation: u64,
+    adaptive: bool,
+    submitted: RefCell<SubmittedDelta>,
+    pressure: Cell<Option<crate::render::PixelBudget>>,
 }
 
 impl View {
@@ -409,6 +555,10 @@ impl View {
             tile_count,
             frame,
             ready: false,
+            generation: 0,
+            adaptive: false,
+            submitted: RefCell::default(),
+            pressure: Cell::new(None),
         }
     }
 
@@ -443,7 +593,7 @@ impl View {
                 palette: &[],
                 preserve_ansi: 0,
             }),
-            content: SurfaceContent::LivePixels,
+            content: SurfaceContent::LivePixels(Live(self)),
             selection: &[],
             search: &[],
             focused: false,
@@ -465,18 +615,34 @@ impl View {
         self.fit.source_cell(col - rect.x, row - rect.y)
     }
 
-    /// Apply a worker update to its matching fit, in publication order after the baseline.
+    /// Apply a worker update to its matching fit after the baseline, in strictly
+    /// increasing generation order, including replacements at the same fit.
     /// Append the newly registered transports to `transports`.
     ///
     /// Panics if a tiled update skips an uninitialized slot.
     pub fn apply(&mut self, update: PixelUpdate, transports: &mut Vec<PreparedTransport>) {
-        let PixelUpdate { tiles, layout } = update;
+        let PixelUpdate {
+            tiles,
+            layout,
+            generation,
+        } = update;
+        self.generation = generation;
+        let submitted = self.submitted.get_mut();
         if let Some(layout) = layout {
             self.frame.images.retain(|image| {
                 layout
                     .images
                     .binary_search(&(image.id, image.generation))
                     .is_ok()
+                    || {
+                        if submitted
+                            .generation
+                            .is_some_and(|generation| image.generation <= generation)
+                        {
+                            submitted.images.push(Arc::clone(image));
+                        }
+                        false
+                    }
             });
             for tile in tiles {
                 self.frame.images.push(tile.image);
@@ -485,7 +651,11 @@ impl View {
             if layout.tiled {
                 self.frame.images.sort_unstable_by_key(|image| image.id);
             }
-            self.frame.placements = layout.placements;
+            let old = std::mem::replace(&mut self.frame.placements, layout.placements);
+            if submitted.generation.is_some() {
+                submitted.replace_layout(old);
+            }
+            self.adaptive = !layout.tiled;
             self.ready = true;
             return;
         }
@@ -498,11 +668,86 @@ impl View {
                 self.frame.images.push(tile.image);
                 self.frame.placements.push(placement);
             } else {
-                self.frame.images[tile.index] = tile.image;
-                self.frame.placements[tile.index] = placement;
+                let old = std::mem::replace(&mut self.frame.images[tile.index], tile.image);
+                let previous = std::mem::replace(&mut self.frame.placements[tile.index], placement);
+                submitted.patch(tile.index, previous, old);
             }
             transports.extend(tile.transport);
         }
         self.ready = self.frame.images.len() == self.tile_count;
+    }
+
+    pub(crate) fn adaptive(&self) -> bool {
+        self.adaptive
+    }
+
+    pub(crate) fn previous(&self) -> Option<Frame> {
+        let submitted = self.submitted.borrow();
+        if submitted.generation? == self.generation {
+            return None;
+        }
+        let mut frame = graphics_frame(self.fit.viewport);
+        frame.placements = submitted.layout.clone().unwrap_or_else(|| {
+            let mut placements = self.frame.placements.clone();
+            for &(index, ref placement) in &submitted.tiles {
+                placements[index] = placement.clone();
+            }
+            placements
+        });
+        let mut images: HashMap<_, _> = self
+            .frame
+            .images
+            .iter()
+            .chain(&submitted.images)
+            .map(|image| (image.key(), image))
+            .collect();
+        frame
+            .images
+            .extend(frame.placements.iter().filter_map(|placement| {
+                images
+                    .remove(&ImageKey {
+                        id: placement.image_id,
+                        generation: placement.generation,
+                    })
+                    .map(Arc::clone)
+            }));
+        Some(frame)
+    }
+
+    pub(crate) fn submitted_current(&self) {
+        let mut submitted = self.submitted.borrow_mut();
+        submitted.generation = Some(self.generation);
+        submitted.images.clear();
+        submitted.layout = None;
+        submitted.tiles.clear();
+    }
+
+    pub(crate) fn pressure(&self) -> Option<crate::render::PixelBudget> {
+        self.pressure.get()
+    }
+
+    pub(crate) fn set_pressure(&self, pressure: Option<crate::render::PixelBudget>) {
+        self.pressure.set(pressure);
+    }
+
+    /// Whether this view needs a stock tiled replacement for its current fit.
+    pub fn needs_fixed_tiles(&self) -> bool {
+        self.pressure().is_some()
+    }
+
+    /// Ordered publication generation of the current adaptive frame, if any.
+    pub fn adaptive_generation(&self) -> Option<u64> {
+        self.adaptive.then_some(self.generation)
+    }
+
+    /// Share the latest complete adaptive publication for off-path compaction.
+    /// Fixed tiles and uninitialized views do not need a crop snapshot.
+    pub fn complete_crops(&self) -> Option<Complete> {
+        (self.ready && self.adaptive).then(|| Complete {
+            fit: self.fit,
+            generation: self.generation,
+            images: self.frame.images.clone(),
+            placements: self.frame.placements.clone(),
+        })
     }
 }
