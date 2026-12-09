@@ -3008,7 +3008,9 @@ Eq, Ord, Hash,
 pub struct Failure{
     
         /// The field `message` in the table `Failure`
-        pub message: ::planus::alloc::string::String,}
+        pub message: ::planus::alloc::string::String,
+        /// The field `incompatible_native_family` in the table `Failure`
+        pub incompatible_native_family: u32,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -3016,6 +3018,7 @@ impl ::core::default::Default for Failure {
     fn default() -> Self {
         Self {
         message: ::core::default::Default::default(),
+        incompatible_native_family: 0,
         
         }
     }
@@ -3033,14 +3036,15 @@ impl Failure {
     pub fn create(
         builder: &mut ::planus::Builder,
         field_message: impl ::planus::WriteAs<::planus::Offset<str>>,
+        field_incompatible_native_family: impl ::planus::WriteAsDefault<u32, u32>,
         
-    ) -> ::planus::Offset<Self> {let prepared_message = field_message.prepare(builder);
+    ) -> ::planus::Offset<Self> {let prepared_message = field_message.prepare(builder);let prepared_incompatible_native_family = field_incompatible_native_family.prepare(builder, &0);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<6> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<str>>(0);
+        let mut table_writer: ::planus::table_writer::TableWriter::<8> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<str>>(0);if prepared_incompatible_native_family.is_some() {table_writer.write_entry::<u32>(1);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_message);
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_message);if let ::core::option::Option::Some(prepared_incompatible_native_family) = prepared_incompatible_native_family {object_writer.write::<_, _, 4>(&prepared_incompatible_native_family);}
                 
             });
         }builder.current_offset()
@@ -3073,6 +3077,10 @@ impl ::planus::WriteAsOffset<Failure> for Failure {
         
             
             &self.message,
+            
+        
+            
+            self.incompatible_native_family,
             
         
         )
@@ -3116,15 +3124,75 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+> FailureBuilder
+<
+    (
+    
+        T0,
+    
+    )
+>
+{
+    /// Setter for the [`incompatible_native_family` field](Failure#structfield.incompatible_native_family).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn incompatible_native_family<T1>(self, value: T1) -> FailureBuilder<(
+    
+        T0,
+    
+        T1,
+    
+    )>
+    where T1: ::planus::WriteAsDefault<u32, u32>
+    {
+        
+        let (
+            
+                v0,
+            
+        ) = self.0;FailureBuilder((
+            
+                v0,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`incompatible_native_family` field](Failure#structfield.incompatible_native_family) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn incompatible_native_family_as_default(self) -> FailureBuilder<(
+        
+            T0,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.incompatible_native_family(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
     
         T0,
     
+        T1,
+    
 > FailureBuilder<(
     
         T0,
+    
+        T1,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [Failure].
@@ -3140,9 +3208,13 @@ impl<
     
         T0: ::planus::WriteAs<::planus::Offset<str>>,
     
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
 > ::planus::WriteAs<::planus::Offset<Failure>> for FailureBuilder<(
     
         T0,
+    
+        T1,
     
 )> {
     type Prepared = ::planus::Offset<Failure>;
@@ -3157,9 +3229,13 @@ impl<
     
         T0: ::planus::WriteAs<::planus::Offset<str>>,
     
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<Failure>> for FailureBuilder<(
     
         T0,
+    
+        T1,
     
 )> {
     type Prepared = ::planus::Offset<Failure>;
@@ -3174,9 +3250,13 @@ impl<
     
         T0: ::planus::WriteAs<::planus::Offset<str>>,
     
+        T1: ::planus::WriteAsDefault<u32, u32>,
+    
 > ::planus::WriteAsOffset<Failure> for FailureBuilder<(
     
         T0,
+    
+        T1,
     
 )> {
     #[inline]
@@ -3186,10 +3266,14 @@ impl<
             
                 v0,
             
+                v1,
+            
         ) = &self.0;Failure::create(
             builder,
             
                 v0,
+            
+                v1,
             
         )
     }
@@ -3217,12 +3301,25 @@ impl<'a> FailureRef<'a> {
             
         }
     
+        /// Getter for the [`incompatible_native_family` field](Failure#structfield.incompatible_native_family).
+        #[inline]
+        pub fn incompatible_native_family(&self) -> ::planus::Result<u32> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(1, "Failure", "incompatible_native_family")
+              
+            
+            ?.unwrap_or(0))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for FailureRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("FailureRef");
-        f.field("message", &self.message());
+        f.field("message", &self.message());f.field("incompatible_native_family", &self.incompatible_native_family());
         f.finish()
     }
 }
@@ -3235,7 +3332,7 @@ impl<'a> ::core::convert::TryFrom<FailureRef<'a>> for Failure {
     fn try_from(value: FailureRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            message: ::core::convert::Into::into(value.message()?),
+            message: ::core::convert::Into::into(value.message()?),incompatible_native_family: ::core::convert::TryInto::try_into(value.incompatible_native_family()?)?,
         })
     }
 }
@@ -3305,7 +3402,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for FailureRef<'a> {
 /// The table `Ping` in the namespace `remote_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Ping` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:31`
+/// * Table `Ping` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:34`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -3621,7 +3718,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PingRef<'a> {
 /// The table `Pong` in the namespace `remote_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Pong` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:32`
+/// * Table `Pong` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:35`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -3937,7 +4034,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PongRef<'a> {
 /// The table `Close` in the namespace `remote_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Close` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:33`
+/// * Table `Close` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:36`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -4163,7 +4260,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CloseRef<'a> {
 /// The union `Control` in the namespace `remote_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Control` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:34`
+/// * Union `Control` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:37`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -4520,7 +4617,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ControlRef<'a> {
 /// The table `Message` in the namespace `remote_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Message` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:35`
+/// * Table `Message` in the file `crates/bkpr-protocol/src/remote_wire/remote.fbs:38`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

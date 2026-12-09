@@ -14,6 +14,7 @@ use generated::remote_wire as g;
 use planus::{Builder, ReadAsRoot};
 use std::{
     io::{Read, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -85,11 +86,33 @@ impl std::fmt::Debug for Welcome {
             .finish()
     }
 }
+/// Hello named a native wire family different from this build's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeFamilyMismatch {
+    /// Native wire family from the rejected Hello.
+    pub client_family: u32,
+    /// Native wire family supported by this helper.
+    pub helper_family: NonZeroU32,
+}
+impl std::fmt::Display for NativeFamilyMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unsupported remote native wire family: client {}, helper {}",
+            self.client_family, self.helper_family,
+        )
+    }
+}
+
+impl std::error::Error for NativeFamilyMismatch {}
+
 /// Bounded remote attachment failure diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     /// Nonempty, control-character-free text of at most [`MAX_FAILURE`] UTF-8 bytes.
     pub message: String,
+    /// The helper's family when it refused Hello for a native family mismatch.
+    pub incompatible_native_family: Option<NonZeroU32>,
 }
 impl Failure {
     /// Replace control characters, truncate to [`MAX_FAILURE`] UTF-8 bytes and supply nonempty text.
@@ -106,7 +129,18 @@ impl Failure {
         if sanitized.is_empty() {
             sanitized.push_str("remote attachment failed");
         }
-        Self { message: sanitized }
+        Self {
+            message: sanitized,
+            incompatible_native_family: None,
+        }
+    }
+
+    /// Reply to Hello before session lookup, retaining text for older clients.
+    pub fn incompatible(error: NativeFamilyMismatch) -> Self {
+        Self {
+            message: format!("{error}. Use matching Bkpr builds locally and on the SSH host."),
+            incompatible_native_family: Some(error.helper_family),
+        }
     }
 }
 /// Remote handshake, heartbeat or attachment-close message.
@@ -145,10 +179,14 @@ impl Hello {
     /// Reject an invalid session name, unsupported native family or unknown required capability.
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.session_name)?;
-        ensure!(
-            self.native_family == PROTOCOL_VERSION,
-            "unsupported remote native wire family"
-        );
+        ensure!(self.native_family != 0, "missing remote native wire family");
+        if self.native_family != PROTOCOL_VERSION {
+            return Err(NativeFamilyMismatch {
+                client_family: self.native_family,
+                helper_family: NonZeroU32::new(PROTOCOL_VERSION).expect("native family is nonzero"),
+            }
+            .into());
+        }
         ensure!(
             self.required_capabilities & !crate::wire::SUPPORTED_CAPABILITIES == 0,
             "unsupported required remote native capabilities"
@@ -334,7 +372,10 @@ impl Codec {
             Control::Failure(failure) => {
                 validate_text(&failure.message, MAX_FAILURE, "failure diagnostic")?;
                 let message = b.create_string(&failure.message);
-                let failure = g::Failure::create(b, message);
+                let family = failure
+                    .incompatible_native_family
+                    .map_or(0, NonZeroU32::get);
+                let failure = g::Failure::create(b, message, family);
                 g::Control::create_failure(b, failure)
             }
             Control::Ping { sequence } => {
@@ -416,6 +457,7 @@ pub fn decode(payload: &[u8]) -> Result<Control> {
         }
         g::ControlRef::Failure(failure) => Control::Failure(Failure {
             message: budget.text(failure.message()?, MAX_FAILURE, "failure diagnostic")?,
+            incompatible_native_family: NonZeroU32::new(failure.incompatible_native_family()?),
         }),
         g::ControlRef::Ping(ping) => Control::Ping {
             sequence: ping.sequence()?,

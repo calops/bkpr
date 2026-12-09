@@ -354,6 +354,13 @@ remote defaults. A fresh name (including a typo) therefore creates a session.
 Reconnect, inspection and headless requests never bootstrap a session.
 Unavailable authoritative spawn defaults or incompatible endpoints fail before
 takeover; Bkpr does not install software or replace an incompatible daemon.
+If the SSH helper refuses the client's native protocol family, use a matching
+local `bkpr` and remote `bkpr`/`bkprd` pair. In Sessions, `R` reconnects to an
+existing session. After a confirmed refusal, rerun the original command if you
+meant to open a new session. Older helpers may only give a compatibility hint
+without their family number. If the startup outcome is unknown, check whether
+the session already exists before trying to start it again. Older clients may
+only show the helper's reason in Details.
 Local launch overrides (`--cwd`, `--home`, `--bkprd` and shell arguments) apply only
 to local targets and are rejected for remote-only invocation. Explicit socket and
 state-root paths cannot be combined with named `-s` targets.

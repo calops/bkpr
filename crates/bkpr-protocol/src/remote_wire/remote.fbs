@@ -27,7 +27,10 @@ table Welcome {
   heartbeat_interval_ms:uint;
   lease_timeout_ms:uint;
 }
-table Failure { message:string (required); }
+table Failure {
+  message:string (required);
+  incompatible_native_family:uint;
+}
 table Ping { sequence:ulong; }
 table Pong { sequence:ulong; }
 table Close {}

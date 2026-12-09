@@ -264,7 +264,7 @@ fn semantic_bounds_are_enforced_for_untrusted_wire_not_only_local_encoders() {
             0,
             &[0; NONCE_LEN],
         ),
-        raw_hello("name", PROTOCOL_VERSION + 1, 0, &[0; NONCE_LEN]),
+        raw_hello("name", 0, 0, &[0; NONCE_LEN]),
         raw_hello("name", PROTOCOL_VERSION, 1 << 63, &[0; NONCE_LEN]),
         raw_hello("name", PROTOCOL_VERSION, 0, &[]),
         raw_hello("name", PROTOCOL_VERSION, 0, &[0; NONCE_LEN - 1]),
@@ -272,6 +272,15 @@ fn semantic_bounds_are_enforced_for_untrusted_wire_not_only_local_encoders() {
     ] {
         assert!(decode(&bytes).is_err());
     }
+    let foreign = raw_hello("name", PROTOCOL_VERSION + 1, 0, &[0; NONCE_LEN]);
+    let error = decode(&foreign).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<NativeFamilyMismatch>(),
+        Some(&NativeFamilyMismatch {
+            client_family: PROTOCOL_VERSION + 1,
+            helper_family: NonZeroU32::new(PROTOCOL_VERSION).unwrap(),
+        })
+    );
     let valid = raw_hello(
         &"x".repeat(MAX_SESSION_NAME),
         PROTOCOL_VERSION,
@@ -377,13 +386,16 @@ fn failure_diagnostics_are_bounded_single_line_utf8() {
     for message in [String::new(), "a\nb".into(), "x".repeat(MAX_FAILURE + 1)] {
         assert!(
             Codec::new()
-                .encode(&Control::Failure(Failure { message }))
+                .encode(&Control::Failure(Failure {
+                    message,
+                    incompatible_native_family: None,
+                }))
                 .is_err()
         );
     }
     let mut builder = Builder::new();
     let message = builder.create_string("x".repeat(MAX_FAILURE + 1));
-    let failure = g::Failure::create(&mut builder, message);
+    let failure = g::Failure::create(&mut builder, message, 0);
     let value = g::Control::create_failure(&mut builder, failure);
     let root = g::Message::create(&mut builder, value);
     assert!(decode(builder.finish(root, None)).is_err());
