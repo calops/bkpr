@@ -154,7 +154,7 @@ fn push_requests_are_structural_and_reject_invalid_revisions() {
     let request = g::NotificationRequest::create_notification_request_push(&mut builder, request);
     let operation = g::OperationNotifications::create(&mut builder, request);
     let operation = g::Operation::create_operation_notifications(&mut builder, operation);
-    let request = g::Request::create(&mut builder, PROTOCOL_VERSION, operation);
+    let request = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false);
     let bytes = builder.finish(request, None).to_vec();
     assert!(decode_request(&bytes).is_err());
 }
@@ -277,7 +277,7 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
             g::NotificationRequest::create_notification_request_inspect(&mut builder, inspect);
         let notifications = g::OperationNotifications::create(&mut builder, request);
         let operation = g::Operation::create_operation_notifications(&mut builder, notifications);
-        let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false);
         builder.finish(root, None).to_vec()
     }
     let valid = unchecked_inspect(64, &[g::NotificationKind::Attention], "store", "session");
@@ -1489,7 +1489,7 @@ fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
     let request = g::ChannelRequest::create_channel_request_set_settings(&mut b, update);
     let channels = g::OperationChannels::create(&mut b, request, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
     let body = b.finish(root, None);
     let (_, operation) = root_field(body, 2);
     let (_, request) = table_field(body, indirect(body, operation), 1);
@@ -1764,7 +1764,7 @@ fn accounted_request_decode_bounds_owned_expansion_without_rejecting_small_contr
         Some(layout),
     );
     let operation = g::Operation::create_operation_pane_spawn(&mut builder, spawn);
-    let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation);
+    let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false);
     let bytes = builder.finish(root, None);
     // The aliased DAG is compact, but its independently owned leaves are not.
     assert!(bytes.len() < 4096);
@@ -1843,6 +1843,7 @@ fn mixed_spawn_layout_and_result_mapping_roundtrip() {
     });
     let result = RegistryResult {
         registry: RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 8,
             workspaces: vec![],
             panes: vec![],
@@ -2275,7 +2276,7 @@ fn native_ansi_palettes_reject_invalid_vector_lengths() {
             let pane_request = g::PaneRequest::create_pane_request_colors(&mut builder, colors);
             let pane = g::OperationPane::create(&mut builder, pane_id, pane_request);
             let operation = g::Operation::create_operation_pane(&mut builder, pane);
-            let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation);
+            let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false);
             let bytes = builder.finish(root, None);
             assert_eq!(
                 decode_request(bytes).unwrap_err().to_string(),

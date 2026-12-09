@@ -39,7 +39,7 @@ pub(super) fn serve(
             let mut reservation = resources.request_buffers.reserve(length)?;
             read_exact(socket, &mut bytes[..length], enrollment, shutdown, deadline)?;
             let decode = resources.decode_work.enter();
-            let request = reservation.decode(&bytes[..length])?;
+            let (request, _) = reservation.decode(&bytes[..length])?;
             drop(decode);
             dispatched = true;
             registry

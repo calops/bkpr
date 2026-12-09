@@ -477,6 +477,7 @@ impl Registry {
                             window_id: Some(window_id.clone()),
                             expected_revision: Some(window.revision),
                             layout: Some(layout),
+                            supports_graphical: true,
                         }
                     }
                 }

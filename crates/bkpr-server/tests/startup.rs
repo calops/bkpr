@@ -12,12 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "startup/graphical.rs"]
+mod graphical;
+
 fn append_spawn_layout(layout: Option<&LayoutNode>) -> SpawnLayoutNode {
     fn existing(layout: &LayoutNode) -> SpawnLayoutNode {
         match layout {
-            LayoutNode::Leaf { pane_id } => SpawnLayoutNode::Existing {
-                pane_id: pane_id.clone(),
-            },
+            LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
+                SpawnLayoutNode::Existing {
+                    pane_id: pane_id.clone(),
+                }
+            }
             LayoutNode::Split {
                 axis,
                 ratio,

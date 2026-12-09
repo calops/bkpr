@@ -116,7 +116,7 @@ impl Sidebar {
                     projected.clear();
                     fn leaves<'a>(node: &'a LayoutNode, result: &mut HashSet<&'a str>) {
                         match node {
-                            LayoutNode::Leaf { pane_id } => {
+                            LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
                                 result.insert(pane_id);
                             }
                             LayoutNode::Split { first, second, .. } => {
@@ -272,6 +272,7 @@ mod tests {
             }),
         };
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {

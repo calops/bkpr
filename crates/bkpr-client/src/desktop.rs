@@ -360,6 +360,7 @@ mod tests {
         let (session, source, mut pane) = fixture();
         pane.title = "π > Frontend 日本語".into();
         let mut registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 bkpr_protocol::Workspace {

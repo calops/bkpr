@@ -186,11 +186,17 @@ fn observation_error(error: anyhow::Error) -> anyhow::Error {
 
 /// Every request is sent once. A disconnected mutation is never replayed.
 pub fn request(socket: &Path, request: &Request) -> Result<Response> {
+    request_using(socket, request, Codec::new())
+}
+
+/// Send one native request using the caller's response capabilities.
+/// A lost or ambiguous response does not authorize replay.
+pub fn request_using(socket: &Path, request: &Request, mut codec: Codec) -> Result<Response> {
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("connecting to {}", socket.display()))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    request_stream(&mut stream, request)
+    request_encoded_stream(&mut stream, codec.encode_request(request)?)
 }
 
 /// A caller-owned connection allows cancellation by shutting down a cloned socket.

@@ -1942,7 +1942,7 @@ mod file_request_tests {
         let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
         let channels = g::OperationChannels::create(&mut b, request, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
-        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false);
         assert!(decode_request(b.finish(root, None)).is_err());
     }
 }

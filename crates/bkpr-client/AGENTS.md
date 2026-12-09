@@ -5,6 +5,7 @@
 ## Ownership and entry points
 
 - `lib.rs::run_sessions` enters the application. `app.rs` owns the physical terminal event loop, retained UI surfaces, composition order and input routing. `controller.rs` holds local navigation/layout projections and chrome content; `tiling.rs` is the shared geometry source for pane content, dividers and pointer coordinates.
+- Layout traversal treats graphical and terminal leaves alike; exchanging leaves must move the typed node, not just its ID. Focus remains client-local. The existing terminal TUI does not opt in to graphical registry data.
 - `sessions.rs::Coordinator` owns independent attachments, admission generations, reconnect policy and the shared sidebar tree. Switching visible sessions does not transfer backend workspace/pane ownership. A stale admission must not activate takeover or publish endpoint authority.
 - One host daemon may serve several session endpoints. Alias checks require the same session runtime, not just a shared `daemon_id`; registration and remote admission pin `(session_id, daemon_id, session_instance_id)`. Reconnect pins the logical session separately and never replays bootstrap, takeover or input. Session retirement affects only that attachment, including multiple sessions on one SSH host.
 - Remote reconnect retains only the displayed workspace, window and focused pane IDs in the session slot. Reconcile them against the fresh registry after admission; no old views or input state carry over.

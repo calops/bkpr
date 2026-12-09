@@ -755,6 +755,7 @@ mod tests {
 
     fn registry(revision: u64, ratio: u16) -> RegistrySnapshot {
         RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 100,
             workspaces: vec![
                 Workspace {
@@ -951,6 +952,7 @@ mod double_click_tests {
             }),
         };
         app.registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "workspace".into(),
