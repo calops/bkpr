@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  debug-apk:
-    name: Debug APKs (arm64-v8a)
+  apk:
+    name: ${{ inputs.phone-test && 'Release' || 'Debug' }} APKs (arm64-v8a)
     env:
       ABI: arm64-v8a
     runs-on: ubuntu-24.04
@@ -41,18 +41,37 @@ jobs:
         with:
           path: target/gui-android/unifiedpush
           key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
-      - name: Build and verify both debug packages with the runner SDK
+      - name: Build and verify Android packages with the runner SDK
+        env:
+          PHONE_TEST: ${{ inputs.phone-test }}
         run: |
-          for flavor in offline foreground; do
-            nix develop .#mobile-android -c bash gui/android/build-apk.sh "$ABI" "$flavor"
+          flavors="offline foreground"
+          profile=debug
+          suffix=debug
+          if [ "$PHONE_TEST" = true ]; then
+            flavors=foreground
+            profile=release
+            suffix=release-unsigned
+          fi
+          for flavor in $flavors; do
+            nix develop .#mobile-android -c bash gui/android/build-apk.sh "$ABI" "$flavor" "$profile"
             package=$flavor
             if [ "$flavor" = offline ]; then package=preview; fi
-            apk="target/gui-android/bkpr-mobile-$package-$ABI-debug.apk"
+            apk="target/gui-android/bkpr-mobile-$package-$ABI-$suffix.apk"
             tools="$ANDROID_HOME/build-tools/35.0.0"
             unzip -p "$apk" "lib/$ABI/libbkpr_mobile_android.so" > "$RUNNER_TEMP/preview.so"
             readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
             grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
-            "$tools/apksigner" verify --print-certs "$apk"
+            if [ "$profile" = debug ]; then "$tools/apksigner" verify --print-certs "$apk"; fi
+            "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/preview-badging"
+            if [ "$profile" = release ]; then
+              if grep -q '^application-debuggable' "$RUNNER_TEMP/preview-badging"; then
+                echo "Release APK must not be debuggable" >&2
+                exit 1
+              fi
+            else
+              grep -q '^application-debuggable' "$RUNNER_TEMP/preview-badging"
+            fi
             "$tools/aapt2" dump permissions "$apk" > "$RUNNER_TEMP/preview-permissions"
             sed -n '/^[[:space:]]*uses-permission/{s/^[[:space:]]*//;p;}' "$RUNNER_TEMP/preview-permissions" |
               LC_ALL=C sort > "$RUNNER_TEMP/requested"
@@ -76,7 +95,7 @@ jobs:
           trap 'rm -f -- "$keystore"' EXIT
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          apk="target/gui-android/bkpr-mobile-foreground-$ABI-debug.apk"
+          apk="target/gui-android/bkpr-mobile-foreground-$ABI-release-unsigned.apk"
           phone="target/gui-android/bkpr-mobile-phone-test-$ABI.apk"
           "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
             --ks-key-alias bkpr-phone-test --ks-pass env:KEYSTORE_PASSWORD \
@@ -91,6 +110,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.phone-test }}
         with:
           name: offline-preview-${{ env.ABI }}-debug
           path: target/gui-android/bkpr-mobile-preview-${{ env.ABI }}-debug.apk

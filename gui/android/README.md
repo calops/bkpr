@@ -22,11 +22,18 @@ NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 nix develop --impure
 
 Build `x86_64` instead for an existing x86-64 emulator. The APK and its private debug keystore go under `target/gui-android/`. Keep the keystore to reinstall with `adb install -r`; do not share it. The build does not install or launch the app. It can fetch developer dependencies on a cold build; the installed APK runs offline.
 
+The optional third builder argument selects `debug` (the default) or `release`.
+For example, `bash gui/android/build-apk.sh arm64-v8a foreground release`
+uses Cargo's optimized release profile, D8 release mode and a non-debuggable
+manifest. It produces `target/gui-android/bkpr-mobile-foreground-arm64-v8a-release-unsigned.apk`;
+sign that APK separately before installing. Debug builds retain the private
+local debug keystore. The foreground app's launcher name is `bkpr` in both modes.
+
 Both flavors launch `dev.bkpr.android.BkprActivity`, a small `NativeActivity` subclass, and still render with Slint. The APK builder applies the [Slint Android Back patch](slint-android-1.19.1-back.patch) and [touch cancellation fix](slint-core-1.19.1-touch-cancel.patch) to private copies of the locked Slint 1.19.1 sources. The native patch leaves Android in charge at the app root and lets touchscreen moves reach `DecorView`, where Android 15+ generates gesture progress. Once Android starts Back, Slint yields its touch stream; the core patch ensures a cancelled touch never acts like a tap, including when Android dismisses or restores the IME. Slint still handles keyboard input, IME composition and insets. Use the APK builder rather than invoking Cargo directly for Android.
 
 The **Android preview** GitHub Actions workflow builds the offline and foreground ARM64 debug APKs, verifies the NativeActivity entrypoint, signatures and permissions, and retains both APKs for three days. It does not run an emulator or upload to Play.
 
-Ordinary PRs and pushes to `main` call the Android workflow from **Build, cache and publish**. **Android preview** also supports manual dispatch. The tagged build attaches `bkpr-mobile-phone-test-arm64-v8a.apk` to the GitHub Release after the build gates pass. Sideload it for phone testing. Tagged phone-test builds share a private signing key, so subsequent tagged APKs can update the app without deleting its SSH key or pairing. An older APK installed from a PR or local build has a different signer and must be removed before the first tagged install. The phone-test APK is still debuggable, not a Play build.
+Ordinary PRs and pushes to `main` call the Android workflow from **Build, cache and publish**. **Android preview** also supports manual dispatch. The tagged build compiles only the foreground app in release mode, signs it with the existing phone-test identity and attaches `bkpr-mobile-phone-test-arm64-v8a.apk` to the GitHub Release after the build gates pass. Tagged builds are optimized and non-debuggable; PR and manual preview builds remain debug packages. Subsequent tagged APKs can update the app without deleting its SSH key or pairing. An older APK installed from a PR or local build has a different signer and must be removed before the first tagged install. The APK is for sideloading, not a Play bundle.
 
 The tagged job needs the repository Actions secrets `ANDROID_TEST_KEYSTORE` (base64 of a PKCS#12 keystore with alias `bkpr-phone-test`) and `ANDROID_TEST_STORE_PASSWORD`. Keep a private backup and don't rotate this test key between builds; PR and branch builds don't use it.
 
@@ -183,7 +190,7 @@ Android notification permission, choose **Pair notifications**, then select
 the distributor. Leave **Allowed private CIDRs** blank for public HTTPS; if you
 run a private provider, enter only the exact trusted provider networks. All
 enrolled remotes use the same explicitly selected distributor. If none is
-installed, push is unavailable. There is no polling or background SSH fallback.
+installed, push is unavailable. Notification delivery has no polling or background SSH fallback.
 
 The host must run a compatible native daemon and a Bkpr executable with the
 notification helper. Keep the app in the foreground for encrypted confirmation
@@ -194,6 +201,20 @@ Revoke before editing or deleting a saved host if the route should also be
 removed from its daemon. A pre-release build's old confirmation is not carried
 over to the durable notification store; if the phone is no longer paired,
 choose **Pair notifications** again.
+
+While pairing in foreground Settings, Bkpr checks the exact challenge's host
+delivery outcome every five seconds until confirmation or expiry. Permanent provider
+rejections (including their HTTP status), unavailable diagnostics and expiry stop
+the spinner and explain the failure. Distributor registration times out after
+thirty seconds. A failed pending device remains visible for explicit revocation;
+Bkpr never silently replays enrollment or treats provider acceptance as confirmation.
+
+ntfy may return HTTP 507 before its subscriber connection is ready, even though
+Android has already returned the new endpoint. The daemon retries this definite
+rejection through its existing bounded outbox without replaying enrollment.
+Other connection failures still require diagnostics rather than assumptions
+about the phone's network. See the upstream
+[subscriber check](https://github.com/binwiederhier/ntfy/blob/main/server/server.go).
 
 An alert displays the session name and a semantic status without opening SSH.
 Tapping it opens the workspace list for the original still-running session

@@ -2,22 +2,25 @@ use super::{Catalog, Page, PaneBrowser, reconnect::LoadEndpoint, rows};
 use crate::{EndpointRequest, FiniteWork, PaneCatalog, SavedProfile, SessionEntry};
 use anyhow::{Result, ensure};
 use bkpr_foreground_transport::{
-    HostPush, PushDestinationInfo, PushEndpointPolicy, PushHostError, PushRevision,
-    PushSubscription, new_push_request_id, notification_catalog,
+    HostPush, PushDestinationInfo, PushEndpointPolicy, PushHostError, PushJobDiagnostic,
+    PushRevision, PushSubscription, new_push_request_id, notification_catalog,
 };
 use bkpr_mobile_preview::{PushDestination, PushDistributor as DistributorRow, PushHost};
-use slint::{Model, SharedString};
+use slint::{Model, SharedString, Timer, TimerMode};
 use std::{
     collections::HashMap,
     future::Future,
     rc::Rc,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
 const PAIR_WAITING: &str = "Waiting for encrypted confirmation…";
 const CHANGE_UNKNOWN: &str = "Host change unconfirmed. View paired devices before trying again.";
+const PAIR_EXPIRED: &str = "Pairing expired without encrypted confirmation. View paired devices and revoke the pending device before retrying.";
+const REGISTRATION_EXPIRED: &str =
+    "Distributor did not provide an endpoint. Check its connection and retry pairing.";
 const REVOKED: &str = "Destination revoked. Already dispatched notifications cannot be recalled.";
 
 /// One installed UnifiedPush distributor offered in the device's settings.
@@ -139,6 +142,7 @@ fn host_push(endpoint: &EndpointRequest) -> HostPush<'_> {
 struct Intent {
     policy: PushEndpointPolicy,
     replaces: Option<PushRevision>,
+    expires_at_ms: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +156,58 @@ struct HostState {
     note: &'static str,
     needs_refresh: bool,
     revoke_pending: bool,
+    pairing_error: Option<String>,
+    checked_at_ms: u64,
+}
+
+impl HostState {
+    fn expire_registration(&mut self, now: u64) {
+        if self
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.expires_at_ms <= now)
+        {
+            self.intent = None;
+            self.pairing_error = Some(REGISTRATION_EXPIRED.into());
+        }
+    }
+
+    fn take_registration(&mut self, now: u64) -> Option<Intent> {
+        self.expire_registration(now);
+        self.intent.take()
+    }
+
+    fn apply_revoke(
+        &mut self,
+        selected: &PushRevision,
+        result: Result<Option<(Vec<PushDestinationInfo>, RevokeCleanup)>>,
+    ) {
+        self.pairing_error = None;
+        match result {
+            Ok(Some((fresh, cleanup))) => {
+                self.destinations = fresh;
+                self.revoke_pending = cleanup.pending;
+                self.note = if cleanup.note.is_empty() {
+                    REVOKED
+                } else {
+                    cleanup.note
+                };
+            }
+            Ok(None) => {
+                if let Some(row) = self
+                    .destinations
+                    .iter_mut()
+                    .find(|row| same_revision(row, selected))
+                {
+                    row.state = "revoked".into();
+                }
+                self.needs_refresh = true;
+                self.note =
+                    "Host destination revoked. View paired devices to verify local cleanup.";
+            }
+            Err(error) => mark_change_failure(self, &error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,6 +239,7 @@ pub(super) struct Notifications {
     platform_error: bool,
     dirty: bool,
     retired: Vec<String>,
+    pairing_timer: Timer,
     retire_candidates: HashMap<String, String>,
 }
 
@@ -272,6 +329,49 @@ fn pending(rows: &[PushDestinationInfo], label: &str) -> Option<PushDestinationI
     let mut pending = own_rows(rows, label).filter(|row| row.state == "pending");
     let row = pending.next()?;
     pending.next().is_none().then(|| row.clone())
+}
+
+fn pairing_error(
+    destinations: &[PushDestinationInfo],
+    label: &str,
+    jobs: &[PushJobDiagnostic],
+    now: u64,
+) -> Option<String> {
+    let rows = || own_rows(destinations, label);
+    let Some(row) = rows().find(|row| row.state == "pending") else {
+        return (rows().any(|row| row.state == "expired")
+            && !rows().any(|row| row.state == "active"))
+        .then(|| PAIR_EXPIRED.into());
+    };
+    if row.challenge_expires_at_ms <= now {
+        return Some(PAIR_EXPIRED.into());
+    }
+    let job = jobs.iter().find(|job| {
+        job.kind == "challenge"
+            && job.destination_id == row.destination_id
+            && job.generation == row.generation
+    })?;
+    let detail = match job.state.as_str() {
+        "rejected" => job
+            .result
+            .as_deref()
+            .and_then(|code| code.strip_prefix("provider_http_"))
+            .and_then(|status| status.parse::<u16>().ok())
+            .filter(|status| (400..600).contains(status))
+            .map_or_else(
+                || "Push provider rejected the encrypted confirmation.".into(),
+                |status| {
+                    format!("Push provider rejected the encrypted confirmation (HTTP {status}).")
+                },
+            ),
+        "not_sent" => "Host could not send the encrypted confirmation.".into(),
+        "unknown" => "Delivery of the encrypted confirmation is unconfirmed.".into(),
+        "expired" | "revoked" => return Some(PAIR_EXPIRED.into()),
+        _ => return None,
+    };
+    Some(format!(
+        "{detail} View paired devices and revoke the pending device before retrying."
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,6 +648,7 @@ impl PaneBrowser {
         }
         self.push.borrow_mut().dirty = true;
         self.advance_push();
+        self.schedule_pairing();
     }
 
     fn start_push<T: Send + 'static, F: Future<Output = Result<T>>>(
@@ -562,6 +663,11 @@ impl PaneBrowser {
         }
         let weak = Rc::downgrade(self);
         let mut push = self.push.borrow_mut();
+        if activity.mutation()
+            && let Some(state) = host.as_ref().and_then(|host| push.hosts.get_mut(host))
+        {
+            state.pairing_error = None;
+        }
         push.active = Some((activity, host));
         let result = FiniteWork::start(&mut push.worker, work, move |result| {
             if let Some(owner) = weak.upgrade() {
@@ -569,6 +675,7 @@ impl PaneBrowser {
                 complete(&owner, result);
                 owner.publish_push();
                 owner.advance_push();
+                owner.schedule_pairing();
             }
         });
         if result.is_err() {
@@ -577,6 +684,52 @@ impl PaneBrowser {
         }
         drop(push);
         self.publish_push();
+    }
+
+    fn schedule_pairing(self: &Rc<Self>) {
+        let push = self.push.borrow();
+        push.pairing_timer.stop();
+        if self.page.get() != Page::Settings || !self.push_available() || push.active.is_some() {
+            return;
+        }
+        let Some(target) = self
+            .targets()
+            .into_iter()
+            .flatten()
+            .filter(|target| {
+                push.hosts.get(target.id()).is_some_and(|state| {
+                    !state.needs_refresh
+                        && !state.revoke_pending
+                        && state.pairing_error.is_none()
+                        && (state.intent.is_some()
+                            || own_rows(&state.destinations, &target.device_label())
+                                .any(|row| row.state == "pending"))
+                })
+            })
+            .min_by_key(|target| push.hosts.get(target.id()).map(|state| state.checked_at_ms))
+        else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        push.pairing_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+                let Some(owner) = weak.upgrade() else { return };
+                {
+                    let mut push = owner.push.borrow_mut();
+                    let Some(state) = push.hosts.get_mut(target.id()) else {
+                        return;
+                    };
+                    state.checked_at_ms = now_ms();
+                    if state.intent.is_some() {
+                        state.expire_registration(now_ms());
+                        drop(push);
+                        owner.publish_push();
+                        owner.schedule_pairing();
+                        return;
+                    }
+                }
+                owner.list_push(target.id());
+            });
     }
 
     fn advance_push(self: &Rc<Self>) {
@@ -596,6 +749,10 @@ impl PaneBrowser {
         let mut local = Vec::new();
         if let Some(targets) = &targets {
             for target in targets {
+                let state = push.hosts.get_mut(target.id());
+                if let Some(state) = state {
+                    state.expire_registration(now_ms());
+                }
                 let state = push.hosts.get(target.id());
                 local.push(LocalHost {
                     id: target.id().into(),
@@ -698,7 +855,16 @@ impl PaneBrowser {
             Activity::Read,
             Some(host.clone()),
             move || async move {
-                let destinations = host_push(target.endpoint().await?.as_ref()).list().await?;
+                let endpoint = target.endpoint().await?;
+                let connection = host_push(&endpoint);
+                let destinations = connection.list().await?;
+                let label = target.device_label();
+                let diagnostics = if own_rows(&destinations, &label).any(|row| row.state == "pending") {
+                    connection.diagnostics().await?.jobs
+                } else {
+                    Vec::new()
+                };
+                let failure = pairing_error(&destinations, &label, &diagnostics, now_ms());
                 let mut cleanup = reconcile_revoke(platform.as_ref(), &target, &destinations);
                 if cleanup.note.is_empty()
                     && recover_confirmed(
@@ -711,13 +877,14 @@ impl PaneBrowser {
                 {
                     cleanup.note = "Host proof accepted; device confirmation was not saved. View paired devices.";
                 }
-                Ok((destinations, cleanup))
+                Ok((destinations, cleanup, failure))
             },
             move |owner, result| {
                 let mut push = owner.push.borrow_mut();
                 let state = push.hosts.entry(host).or_default();
                 match result {
-                    Ok((destinations, cleanup)) => {
+                    Ok((destinations, cleanup, failure)) => {
+                        state.pairing_error = failure;
                         state.destinations = destinations;
                         state.listed = true;
                         state.needs_refresh = false;
@@ -725,7 +892,10 @@ impl PaneBrowser {
                         state.note = cleanup.note;
                         push.dirty = true;
                     }
-                    Err(error) => state.note = error_note(&error),
+                    Err(error) => {
+                        state.note = error_note(&error);
+                        state.pairing_error = Some(error_note(&error).into());
+                    }
                 }
             },
         );
@@ -778,7 +948,7 @@ impl PaneBrowser {
                 if platform.register(&target.instance, &distributor, &vapid).is_err() {
                     (None, "Could not register this distributor. Use the same distributor for other paired hosts or revoke them before switching.")
                 } else {
-                    (Some(Intent { policy, replaces }), "Waiting for the distributor endpoint…")
+                    (Some(Intent { policy, replaces, expires_at_ms: now_ms().saturating_add(30_000) }), "Waiting for the distributor endpoint…")
                 }
             } else {
                 (None, "This device has multiple destinations. Revoke the unwanted rows before pairing.")
@@ -791,6 +961,7 @@ impl PaneBrowser {
                 Ok((destinations, intent, note)) => {
                     state.destinations = destinations;
                     state.intent = intent;
+                    state.pairing_error = None;
                     state.note = note;
                     push.dirty = true;
                 }
@@ -809,7 +980,7 @@ impl PaneBrowser {
             .borrow_mut()
             .hosts
             .get_mut(id)
-            .and_then(|state| state.intent.take())
+            .and_then(|state| state.take_registration(now_ms()))
         else {
             return;
         };
@@ -820,7 +991,11 @@ impl PaneBrowser {
             Activity::Enroll,
             Some(host.clone()),
             move || async move {
-                host_push(target.endpoint().await?.as_ref())
+                let endpoint = target.endpoint().await?;
+                if intent.expires_at_ms <= now_ms() {
+                    return Ok(None);
+                }
+                host_push(&endpoint)
                     .enroll(
                         new_push_request_id()?,
                         subscription,
@@ -829,13 +1004,15 @@ impl PaneBrowser {
                         label,
                     )
                     .await
+                    .map(Some)
             },
             move |owner, result| {
                 let mut push = owner.push.borrow_mut();
                 let state = push.hosts.entry(host).or_default();
                 match result {
-                    Ok(receipt) => {
+                    Ok(Some(receipt)) => {
                         state.expected_subscription = Some(expected_subscription);
+                        state.pairing_error = None;
                         state.destinations.insert(
                             0,
                             PushDestinationInfo {
@@ -854,6 +1031,7 @@ impl PaneBrowser {
                         state.note = PAIR_WAITING;
                         push.dirty = true;
                     }
+                    Ok(None) => state.pairing_error = Some(REGISTRATION_EXPIRED.into()),
                     Err(error) => mark_change_failure(state, &error),
                 }
             },
@@ -886,6 +1064,7 @@ impl PaneBrowser {
             let state = push.hosts.entry(host).or_default();
             match result {
                 Ok(local) => {
+                    state.pairing_error = None;
                     for row in &mut state.destinations {
                         if same_revision(row, &receipt_revision) {
                             row.state = "active".into();
@@ -945,39 +1124,35 @@ impl PaneBrowser {
         }
         let host = id.to_owned();
         let receipt_revision = selected.clone();
-        self.start_push(Activity::Revoke, Some(host.clone()), move || async move {
-            let endpoint = target.endpoint().await?;
-            let connection = host_push(&endpoint);
-            if unregister {
-                platform.prepare_revoke(&target.instance, &selected)?;
-            } else {
-                ensure!(platform.pending_revoke(&target.instance)?.is_none(), "local revoke awaits a fresh list");
-            }
-            connection.revoke(selected).await?;
-            Ok(connection.list().await.ok().map(|fresh| {
-                let cleanup = reconcile_revoke(platform.as_ref(), &target, &fresh);
-                (fresh, cleanup)
-            }))
-        }, move |owner, result| {
-            let mut push = owner.push.borrow_mut();
-            let state = push.hosts.entry(host).or_default();
-            match result {
-                Ok(Some((fresh, cleanup))) => {
-                    state.destinations = fresh;
-                    state.revoke_pending = cleanup.pending;
-                    state.note = if cleanup.note.is_empty() { REVOKED } else { cleanup.note };
+        self.start_push(
+            Activity::Revoke,
+            Some(host.clone()),
+            move || async move {
+                let endpoint = target.endpoint().await?;
+                let connection = host_push(&endpoint);
+                if unregister {
+                    platform.prepare_revoke(&target.instance, &selected)?;
+                } else {
+                    ensure!(
+                        platform.pending_revoke(&target.instance)?.is_none(),
+                        "local revoke awaits a fresh list"
+                    );
                 }
-                Ok(None) => {
-                    if let Some(row) = state.destinations.iter_mut().find(|row| same_revision(row, &receipt_revision)) {
-                        row.state = "revoked".into();
-                    }
-                    state.needs_refresh = true;
-                    state.note = "Host destination revoked. View paired devices to verify local cleanup.";
-                }
-                Err(error) => mark_change_failure(state, &error),
-            }
-            push.dirty = true;
-        });
+                connection.revoke(selected).await?;
+                Ok(connection.list().await.ok().map(|fresh| {
+                    let cleanup = reconcile_revoke(platform.as_ref(), &target, &fresh);
+                    (fresh, cleanup)
+                }))
+            },
+            move |owner, result| {
+                let mut push = owner.push.borrow_mut();
+                push.hosts
+                    .entry(host)
+                    .or_default()
+                    .apply_revoke(&receipt_revision, result);
+                push.dirty = true;
+            },
+        );
     }
 
     fn publish_push(&self) {
@@ -1040,6 +1215,7 @@ impl PaneBrowser {
                 _ => None,
             };
             let status = match state {
+                Some(state) if state.pairing_error.is_some() => state.pairing_error.as_deref().unwrap_or_default(),
                 Some(state) if !state.note.is_empty() => state.note,
                 Some(state) if state.revoke_pending => "View paired devices to verify the interrupted revocation.",
                 Some(state) if matches!(state.registration.as_deref(), Some("removed" | "failed" | "unavailable")) => "Distributor unavailable. Re-pair after restoring the distributor.",
@@ -1055,7 +1231,7 @@ impl PaneBrowser {
                 label: slint::format!("{}@{}", target.profile.profile().username(), target.profile.profile().address()),
                 status: working.unwrap_or(status).into(),
                 show_devices: state.is_some_and(|s| s.listed || !s.destinations.is_empty()),
-                pairing: working.is_some() || state.is_some_and(|s| !s.needs_refresh && (s.intent.is_some() || has_pending)),
+                pairing: working.is_some() || state.is_some_and(|s| !s.needs_refresh && s.pairing_error.is_none() && (s.intent.is_some() || has_pending)),
                 pair_label: if state.is_some_and(|s| s.intent.is_some()) {
                     "Retry pairing"
                 } else if has_active { "Re-pair notifications" } else { "Pair notifications" }.into(),
@@ -1092,6 +1268,7 @@ impl PaneBrowser {
 
     pub(super) fn pause_push(&self) {
         let mut push = self.push.borrow_mut();
+        push.pairing_timer.stop();
         FiniteWork::cancel(&mut push.worker);
         if let Some((activity, host)) = push.active.take() {
             if let Some(host) = host
@@ -1365,6 +1542,7 @@ fn error_note(error: &anyhow::Error) -> &'static str {
 }
 
 fn mark_change_failure(state: &mut HostState, error: &anyhow::Error) {
+    state.pairing_error = None;
     state.needs_refresh = true;
     state.note = error_note(error);
 }
@@ -1386,6 +1564,144 @@ mod tests {
             kinds: None,
             enabled: None,
         }
+    }
+
+    fn registering() -> HostState {
+        HostState {
+            intent: Some(Intent {
+                policy: PushEndpointPolicy {
+                    allow_private_cidrs: Vec::new(),
+                },
+                replaces: None,
+                expires_at_ms: 30_000,
+            }),
+            ..HostState::default()
+        }
+    }
+
+    #[test]
+    fn late_endpoint_cannot_consume_registration_after_a_suspended_timer() {
+        let mut state = registering();
+        assert!(state.take_registration(30_001).is_none());
+        assert!(state.intent.is_none());
+        assert_eq!(state.pairing_error.as_deref(), Some(REGISTRATION_EXPIRED));
+        assert!(state.take_registration(30_002).is_none());
+        let mut timely = registering();
+        assert!(timely.take_registration(29_999).is_some());
+        assert!(timely.take_registration(29_999).is_none());
+    }
+
+    #[test]
+    fn revoked_device_with_failed_refresh_replaces_the_old_pairing_failure() {
+        let row = destination("ours", 2, "pending", "device");
+        let selected = revision(&row);
+        let mut state = HostState {
+            destinations: vec![row],
+            pairing_error: Some("Old provider rejection".into()),
+            ..HostState::default()
+        };
+        state.apply_revoke(&selected, Ok(None));
+        assert!(state.pairing_error.is_none());
+        assert_eq!(state.destinations[0].state, "revoked");
+        assert!(state.needs_refresh);
+        assert!(state.note.contains("Host destination revoked"));
+    }
+
+    #[test]
+    fn ambiguous_revoke_replaces_old_pairing_error_without_claiming_revocation() {
+        let row = destination("ours", 2, "pending", "device");
+        let selected = revision(&row);
+        let mut state = HostState {
+            destinations: vec![row],
+            pairing_error: Some("Old provider rejection".into()),
+            ..HostState::default()
+        };
+        state.apply_revoke(&selected, Err(PushHostError::Unknown.into()));
+        assert!(state.pairing_error.is_none());
+        assert_eq!(state.destinations[0].state, "pending");
+        assert!(state.needs_refresh);
+        assert_eq!(state.note, CHANGE_UNKNOWN);
+    }
+
+    #[test]
+    fn pending_pairing_reports_only_its_exact_challenge_failure() {
+        let row = destination("ours", 2, "pending", "device");
+        let mut job = PushJobDiagnostic {
+            job_id: "job".into(),
+            destination_id: "ours".into(),
+            generation: 1,
+            kind: "challenge".into(),
+            state: "rejected".into(),
+            attempts: 1,
+            result: Some("provider_http_507".into()),
+        };
+        assert!(
+            pairing_error(
+                std::slice::from_ref(&row),
+                "device",
+                std::slice::from_ref(&job),
+                1
+            )
+            .is_none()
+        );
+        job.generation = 2;
+        job.kind = "notification".into();
+        assert!(
+            pairing_error(
+                std::slice::from_ref(&row),
+                "device",
+                std::slice::from_ref(&job),
+                1
+            )
+            .is_none()
+        );
+        job.kind = "challenge".into();
+        assert!(
+            pairing_error(
+                std::slice::from_ref(&row),
+                "other",
+                std::slice::from_ref(&job),
+                1
+            )
+            .is_none()
+        );
+        let error = pairing_error(&[row], "device", &[job], 1).unwrap();
+        assert!(error.contains("HTTP 507"));
+        assert!(error.contains("revoke"));
+    }
+
+    #[test]
+    fn accepted_challenge_waits_for_device_proof_but_never_past_expiry() {
+        let row = destination("ours", 2, "pending", "device");
+        let job = PushJobDiagnostic {
+            job_id: "job".into(),
+            destination_id: "ours".into(),
+            generation: 2,
+            kind: "challenge".into(),
+            state: "accepted".into(),
+            attempts: 1,
+            result: None,
+        };
+        assert!(
+            pairing_error(
+                std::slice::from_ref(&row),
+                "device",
+                std::slice::from_ref(&job),
+                9
+            )
+            .is_none()
+        );
+        assert_eq!(
+            pairing_error(&[row], "device", &[job], 10).as_deref(),
+            Some(PAIR_EXPIRED)
+        );
+        let expired = destination("ours", 2, "expired", "device");
+        assert_eq!(
+            pairing_error(std::slice::from_ref(&expired), "device", &[], 10).as_deref(),
+            Some(PAIR_EXPIRED)
+        );
+        let active = destination("ours", 3, "active", "device");
+        assert!(pairing_error(&[expired, active], "device", &[], 10).is_none());
     }
 
     #[test]

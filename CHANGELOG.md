@@ -1,3 +1,13 @@
+## Unreleased
+
+### Bug Fixes
+
+- Publish optimized, non-debuggable Android APKs with the existing signing identity and lowercase `bkpr` launcher label.
+- Stop notification pairing spinners on permanent provider rejection, unavailable status or expiry, retaining pending devices for explicit revocation.
+- Retry temporary HTTP 507 rejections while the UnifiedPush subscriber becomes ready.
+- Reject expired notification registration intents before enrollment, including after foreground resume.
+- Show the latest revocation outcome instead of an earlier pairing failure.
+
 ## [0.13.0](https://github.com/calops/bkpr/compare/v0.12.0...v0.13.0) (2026-12-09)
 
 ### ⚠ BREAKING CHANGES

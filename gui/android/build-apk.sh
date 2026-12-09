@@ -3,7 +3,7 @@ set -euo pipefail
 
 case "${1:-arm64-v8a}" in
     arm64-v8a|x86_64) abi=${1:-arm64-v8a} ;;
-    *) printf 'Usage: bash %s [arm64-v8a|x86_64] [offline|foreground]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: bash %s [arm64-v8a|x86_64] [offline|foreground] [debug|release]\n' "$0" >&2; exit 2 ;;
 esac
 flavor=${2:-offline}
 features=()
@@ -11,6 +11,14 @@ case "$flavor" in
     offline) name=preview ;;
     foreground) name=foreground; features=(--features foreground) ;;
     *) printf 'Unknown Android flavor: %s\n' "$flavor" >&2; exit 2 ;;
+esac
+profile=${3:-debug}
+build_flags=()
+dex_flags=()
+case "$profile" in
+    debug) ;;
+    release) build_flags=(--release); dex_flags=(--release) ;;
+    *) printf 'Unknown Android build profile: %s\n' "$profile" >&2; exit 2 ;;
 esac
 
 host_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -54,7 +62,17 @@ cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
     ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
     "$stage/assets/licenses/"
 cp -R res/. "$stage/res/"
-manifest=AndroidManifest.xml
+manifest="$stage/AndroidManifest.xml"
+python3 - "$manifest" "$profile" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+tree = ET.parse("AndroidManifest.xml")
+tree.getroot().find("application").set(f"{{{ns}}}debuggable", str(sys.argv[2] == "debug").lower())
+tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
+PY
 java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads}.java)
 java_deps=()
 extra_link=()
@@ -85,7 +103,6 @@ if [[ $flavor == foreground ]]; then
         esac
     done < unifiedpush-maven.lock
     cp unifiedpush-NOTICE.txt unifiedpush-maven.lock "$stage/assets/licenses/"
-    manifest="$stage/AndroidManifest.xml"
     python3 - "$manifest" "$stage/connector/AndroidManifest.xml" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -94,11 +111,11 @@ ns = "http://schemas.android.com/apk/res/android"
 ET.register_namespace("android", ns)
 ET.register_namespace("tools", "http://schemas.android.com/tools")
 android = "{" + ns + "}"
-tree = ET.parse("AndroidManifest.xml")
+tree = ET.parse(sys.argv[1])
 root = tree.getroot()
 root.set("package", "dev.bkpr.foreground")
 app = root.find("application")
-app.set(android + "label", "Bkpr Foreground Lab")
+app.set(android + "label", "bkpr")
 for permission in ("INTERNET", "POST_NOTIFICATIONS"):
     root.insert(1, ET.Element("uses-permission", {android + "name": "android.permission." + permission}))
 
@@ -143,7 +160,7 @@ fi
 classpath=$(IFS=:; printf '%s' "$ANDROID_JAR${java_deps[*]:+:}${java_deps[*]}")
 javac --release 8 -classpath "$classpath" -d "$stage/classes" "${java_sources[@]}"
 jar --create --file "$stage/classes.jar" -C "$stage/classes" .
-java -cp "$ANDROID_D8_JAR" com.android.tools.r8.D8 --min-api 26 --lib "$ANDROID_JAR" \
+java -cp "$ANDROID_D8_JAR" com.android.tools.r8.D8 "${dex_flags[@]}" --min-api 26 --lib "$ANDROID_JAR" \
     --output "$stage" "$stage/classes.jar" "${java_deps[@]}"
 
 # Apply the native Android Back patches to private copies of the pinned Slint crates.
@@ -186,17 +203,25 @@ done
 python3 -c 'import json, sys; print("paths=" + json.dumps(sys.argv[1:], ensure_ascii=False))' \
     "${slint_overrides[@]}" > "$stage/cargo.toml"
 cargo ndk --target "$abi" --platform 26 rustc --config "$stage/cargo.toml" --locked --lib --jobs 8 \
-    "${features[@]}" -- -C link-arg=-Wl,-z,defs
+    "${features[@]}" "${build_flags[@]}" -- -C link-arg=-Wl,-z,defs
 
 library="lib/$abi/libbkpr_mobile_android.so"
 mkdir -p "$stage/$(dirname "$library")"
-ln -s "$CARGO_TARGET_DIR/$triple/debug/libbkpr_mobile_android.so" "$stage/$library"
+ln -s "$CARGO_TARGET_DIR/$triple/$profile/libbkpr_mobile_android.so" "$stage/$library"
 (
     cd "$stage"
     zip -q unaligned.apk classes*.dex
     zip -q -0 unaligned.apk "$library"
 )
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/preview.apk"
+
+if [[ $profile == release ]]; then
+    "$build_tools/zipalign" -c -P 16 4 "$stage/preview.apk"
+    apk="$CARGO_TARGET_DIR/bkpr-mobile-$name-$abi-release-unsigned.apk"
+    mv -f -- "$stage/preview.apk" "$apk"
+    printf 'Unsigned release APK: %s\n' "$apk"
+    exit 0
+fi
 
 keystore="$CARGO_TARGET_DIR/debug.keystore"
 if [[ ! -f "$keystore" ]]; then
