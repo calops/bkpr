@@ -47,6 +47,7 @@ mod profile;
 mod push;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
+pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
 pub use bkpr_protocol::{
     HarnessKind, NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
     PushEndpointPolicy, PushRevision, PushSubscription, SessionInfo, Size,
@@ -56,9 +57,10 @@ pub use catalog::{
     create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
-    ChannelEntry, ChannelPage, ChannelUpdate, HistoryBound, HistoryPage, MAX_POST_BYTES,
-    MessageEntry, PostOutcome, list_workspace_channels, new_post_key, post_channel,
-    read_channel_history, watch_channel,
+    AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate, DownloadedAttachment,
+    HistoryBound, HistoryPage, MAX_POST_BYTES, MessageAttachment, MessageEntry,
+    MessagePresentation, PostOutcome, download_attachment, list_workspace_channels, new_post_key,
+    post_channel, read_attachment_preview, read_channel_history, watch_channel,
 };
 pub use enrollment::enroll_ssh_key;
 pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
@@ -409,6 +411,11 @@ impl UserIdentity {
             }),
             expected: OnceLock::new(),
         })
+    }
+
+    /// Whether this identity must be discarded when its foreground visit ends.
+    pub fn uses_visit_password(&self) -> bool {
+        matches!(&self.key, UserKey::VisitPassword(_))
     }
 
     /// Zeroize the visit password and prevent further SSH password requests.
@@ -1444,8 +1451,19 @@ impl<'a> NativeClient<'a> {
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<Response> {
         let mut stream = open_stream(self.opens).await?.compat();
+        self.request_on(&mut stream, operation, limit, before_write)
+            .await
+    }
+
+    async fn request_on(
+        &mut self,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        operation: &Operation,
+        limit: usize,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<Response> {
         native_response(
-            &mut stream,
+            stream,
             self.codec
                 .encode_client_request(self.authority, operation)?,
             &mut self.framed,

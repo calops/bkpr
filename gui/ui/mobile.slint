@@ -4,8 +4,10 @@ import { RouteCard } from "components/route-card.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { Composer } from "components/composer.slint";
-import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
-export { ChannelChoice, ChatPage, ChatRow } from "components/workspace-chat.slint";
+import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
+export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview }
+    from "components/workspace-chat.slint";
+export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/markdown-table.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
@@ -18,6 +20,8 @@ import { NewWorkspacePage } from "components/new-workspace.slint";
 
 import { ForegroundCatalog, CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
 export { CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, RemoteConnection, SavedRemote } from "components/foreground-catalog.slint";
+export { SessionSummary, SummaryStatus } from "components/foreground-catalog.slint";
+export { SessionWorkspace } from "components/session-card.slint";
 import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
 import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
@@ -380,7 +384,7 @@ export component AppWindow inherits PhoneWindow {
             projects: [root.mux-project, root.browser-project],
             desk: [
                 { author: "You", own: true, body: "What did the project scan find?" },
-                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser." },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |" },
             ],
             team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
             panes: [
@@ -842,6 +846,10 @@ export component ForegroundPane inherits PhoneWindow {
     callback cancel-password-enrollment(string);
     in property <string> catalog-status;
     in property <string> notification-notice;
+    in property <bool> download-settings;
+    in property <bool> system-downloads;
+    in property <string> download-folder;
+    callback configure-downloads(bool);
     in property <bool> push-supported;
     in property <bool> push-busy;
     in property <bool> push-hosts-ready;
@@ -895,6 +903,10 @@ export component ForegroundPane inherits PhoneWindow {
     out property <bool> chat-following-latest: connected-chat.follow-latest;
     out property <length> chat-anchor: connected-chat.anchor;
     in property <string> chat-error;
+    in property <ChatPreview> chat-preview;
+    callback preview-attachment(string, string, string);
+    in property <bool> attachment-export-supported;
+    callback save-attachment(string, string, string);
     callback read-page(int);
     callback retry-chat();
     callback edit-chat-draft(string, string) -> string;
@@ -1094,6 +1106,9 @@ export component ForegroundPane inherits PhoneWindow {
         open: root.manual-connection && root.route == CatalogRoute.settings;
         enabled: root.can-connect && root.navigation-ready;
         back-openness: root.back-openness(BackPage.settings);
+        download-settings: root.download-settings; system-downloads: root.system-downloads;
+        download-folder: root.download-folder;
+        configure-downloads(use-default) => { root.configure-downloads(use-default); }
         push-supported: root.push-supported; push-busy: root.push-busy;
         hosts-ready: root.push-hosts-ready; permission-needed: root.push-permission-needed;
         push-status: root.push-status; distributors: root.push-distributors; hosts: root.push-hosts;
@@ -1198,6 +1213,10 @@ export component ForegroundPane inherits PhoneWindow {
             has-older: root.chat-older; has-newer: root.chat-newer;
             busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
             cached: root.chat-cached; can-retry: root.chat-can-retry;
+            preview: root.chat-preview;
+            export-supported: root.attachment-export-supported;
+            save-attachment(post, id) => { root.save-attachment(root.chat-channel-id, post, id); }
+            preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
             back => { root.request-back(); }
             select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
             edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }

@@ -855,6 +855,14 @@ impl PaneBrowser {
         }
     }
 
+    pub(super) fn rediscover_retired_host(&self, host: &str) {
+        if let Some(connection) = self.connections.borrow_mut().enabled.get_mut(host)
+            && matches!(connection.phase, Phase::Connected)
+        {
+            *connection = Connection::ready();
+        }
+    }
+
     pub(super) fn host_failed(self: &Rc<Self>, host: &str, message: SharedString, terminal: bool) {
         {
             let mut connections = self.connections.borrow_mut();
@@ -863,6 +871,7 @@ impl PaneBrowser {
             }
         }
         self.retire_remote(host);
+        self.load_home_summaries();
         self.start_pending();
     }
 
@@ -1071,6 +1080,7 @@ impl PaneBrowser {
         };
         if connected {
             self.publish_remotes();
+            self.load_home_summaries();
         } else {
             if !attempt.password {
                 self.open_password_prompt(host);

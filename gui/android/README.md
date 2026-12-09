@@ -67,6 +67,13 @@ In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. Th
 
 The private host is ready after it seeds 65 unread demo posts in **#desk** through the released Bkpr CLI. Open **#desk** to see the latest posts, then load older history to find **Archived maple note**. To try a live update while chat is open, run the launcher’s printed `docker exec … --append 'New live demo message'` command from another terminal, with your own quoted text. It targets only that disposable container and prints the committed post ID and sequence; it does not mark anything read. If the command fails without a receipt, check the chat before sending again.
 
+Channel chat renders Markdown and shows Report, Question, Reply and other post
+metadata. **Show preview** fetches only a bounded PNG preview. **Save file**
+verifies the original over SSH and saves it without leaving chat. The default
+on Android 10 and newer is **Downloads**. Use **Settings → Download folder**
+to choose a different folder once. On Android 8–9, choose a folder before
+saving; Bkpr does not request broad storage access.
+
 ### Stream the actual emulator to a browser
 
 On x86-64 Linux with read/write access to `/dev/kvm`, the stream launcher runs the same disposable emulator on a private X display, so it doesn't need a host X11 or Xwayland session. It serves noVNC on loopback only. This is the interactive Android app, not the Slint browser preview.
@@ -163,7 +170,7 @@ Scroll toward the top of a chat to load earlier posts without losing your place.
 
 Connection cards show a spinner while SSH is working. If first-time host verification fails, the error stays on that remote’s card. Use **Retry** to check its fingerprint again without changing the saved settings.
 
-A temporary focus loss stops network activity. Leaving the app closes active watches. On return or restart, enabled remotes are rediscovered using the saved server pin and current device identity; selected sessions reappear only if that remote still reports the same session IDs. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
+Leaving the app closes active SSH work. While the app remains in memory, returning keeps the last view and resyncs cached chat or workspace data in the foreground. Terminals stay paused until **Resume watching**. Password-only visits end when the app is backgrounded; passwords are not reused. After a process restart, enabled remotes are rediscovered using the saved server pin and current device identity. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
 
 The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
 

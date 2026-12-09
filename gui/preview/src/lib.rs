@@ -6,6 +6,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
+mod chat_markdown;
+pub use chat_markdown::chat_markdown;
 mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
@@ -1070,6 +1072,8 @@ fn connect_comparison(app: &AppWindow) {
 }
 fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint::PlatformError> {
     let app = AppWindow::new()?;
+    app.global::<ChatFormatting>()
+        .on_markdown(|body| chat_markdown(&body));
     let replay = std::rc::Rc::new(std::cell::RefCell::new(recording::Replay::new()));
     let last = replay.borrow().last_index();
     app.set_replay_last(last);

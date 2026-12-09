@@ -111,6 +111,7 @@ LOADING_OLDER = "Loading older messages…"
 LOADING_CHAT = "Loading messages…"
 EMPTY_TEAM = "No messages in #team yet"
 RESYNCING_CHAT = "Resyncing cached messages…"
+QUIET_CHAT = (LIVE_STATUS, LOADING_CHAT, RESYNCING_CHAT, READ_ONLY_STATUS, "Updates paused")
 OBSOLETE_CHAT_CONTROLS = ("Older", "Refresh", "Newer messages")
 SIZE = {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}
 COMMAND_TIMEOUT = 10
@@ -943,8 +944,7 @@ def verify_loading_spinner(output, observe, loading):
 
 
 def exercise_scroll_history(listener, receipt, output, require_live, receive, observe, scroll, to_start, to_end):
-    recent = observe("recent-history", LATEST, absent=(OLDEST, *OBSOLETE_CHAT_CONTROLS), bottom=True)
-    observe("recent-live", LIVE_STATUS)
+    recent = observe("recent-history", LATEST, absent=(OLDEST, *OBSOLETE_CHAT_CONTROLS, *QUIET_CHAT), bottom=True)
     require_quiet(listener, receipt, "before scrolling for older messages")
     gestures = receipt["history_scroll_monotonic_ns"] = []
     for _ in range(16):
@@ -1014,7 +1014,7 @@ def exercise_chat_tabs(listener, receipt, anchor, switched, tap_tab, observe, su
 
     held("chat-team-cold", switched, LOADING_CHAT, absent=(*desk_only, EMPTY_TEAM))
     with subscription("chat-team-watch") as team:
-        observe("chat-team-empty", EMPTY_TEAM, absent=desk_only, present=(LIVE_STATUS,))
+        observe("chat-team-empty", EMPTY_TEAM, absent=(*desk_only, *QUIET_CHAT))
         team()
         switched = tap_tab("#desk", "chat-switch-to-desk")
 
@@ -1025,22 +1025,22 @@ def exercise_chat_tabs(listener, receipt, anchor, switched, tap_tab, observe, su
 
     desk_cached("chat-desk-tab-held", switched)
     with subscription("chat-desk-tab-watch") as desk:
-        restored = observe("chat-desk-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM,),
-                           present=(LIVE_STATUS,), text_left=anchor["text_bounds"][0])
+        restored = observe("chat-desk-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM, *QUIET_CHAT),
+                           text_left=anchor["text_bounds"][0])
         require_chat_anchor(anchor, restored, "desk tab resync")
         desk()
         switched = tap_tab("#team", "chat-switch-to-team-again")
 
     held("chat-team-tab-held", switched, EMPTY_TEAM, present=(RESYNCING_CHAT,), absent=desk_only)
     with subscription("chat-team-tab-watch") as team:
-        observe("chat-team-tab-resynced", EMPTY_TEAM, present=(LIVE_STATUS,), absent=desk_only)
+        observe("chat-team-tab-resynced", EMPTY_TEAM, absent=(*desk_only, *QUIET_CHAT))
         team()
         switched = tap_tab("#desk", "chat-switch-to-desk-again")
 
     desk_cached("chat-desk-second-tab-held", switched)
     with subscription("chat-desk-second-tab-watch") as desk:
-        restored = observe("chat-desk-second-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM,),
-                           present=(LIVE_STATUS,), text_left=anchor["text_bounds"][0])
+        restored = observe("chat-desk-second-tab-resynced", READING_ANCHOR, absent=(EMPTY_TEAM, *QUIET_CHAT),
+                           text_left=anchor["text_bounds"][0])
         require_chat_anchor(anchor, restored, "desk tab second resync")
         desk()
         yield desk
@@ -1065,8 +1065,7 @@ def exercise_chat_return(label, listener, receipt, anchor, post, text, observe, 
     }
 
     with subscription(f"{label}-watch") as live:
-        observe(f"{label}-live", LIVE_STATUS, absent=OBSOLETE_CHAT_CONTROLS)
-        held = observe(f"{label}-resynced-anchor", READING_ANCHOR, absent=(text,))
+        held = observe(f"{label}-resynced-anchor", READING_ANCHOR, absent=(text, *QUIET_CHAT))
         require_chat_anchor(anchor, held, f"{label} resync")
         to_end()
         observe(f"{label}-resynced-tail", text, bottom=True)
@@ -1130,7 +1129,10 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             wait_for(lambda: not android.keyboard_visible(), "Android keyboard dismissal")
         android.key("BACK")
         find(label + "-sessions", "Manage sessions", row=False)
+        receive(label + "-home-summary")
         if prove_cache:
+            receive(label + "-home-secondary-summary")
+
             def enter(tag, name):
                 session = find(f"{tag}-session", name, present=("Manage sessions",))
                 return android.tap(session["control"])
@@ -1171,21 +1173,19 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         def jump_to_latest(_held):
             scale = android.display_scale()
-            status = observe_message("top-bleed-before", LIVE_STATUS)
+            rail = observe_message("top-bleed-before", "#desk", absent=QUIET_CHAT)
             for _ in range(3):
                 android.key("DPAD_DOWN")
-            moved = observe_message("top-bleed-after", LIVE_STATUS)
-            require(status["text_bounds"] == moved["text_bounds"], "scroll moved the floating live indicator")
-            # The strip left of the status pill straddles the bottom of the floating channel rail.
-            status_y = status["text_bounds"][1]
-            clip = tuple(round(value) for value in (16 * scale, status_y - 36 * scale,
-                                                    88 * scale, status_y + 7 * scale))
-            with (Image.open(android.output / status["png"]) as before,
+            moved = observe_message("top-bleed-after", "#desk", absent=QUIET_CHAT)
+            require(rail["text_bounds"] == moved["text_bounds"], "scroll moved the floating channel rail")
+            _, y, _, height = rail["text_bounds"]
+            clip = tuple(round(value) for value in (16 * scale, y - 10 * scale, 88 * scale, y + height + 12 * scale))
+            with (Image.open(android.output / rail["png"]) as before,
                   Image.open(android.output / moved["png"]) as after):
                 difference = ImageChops.difference(before.crop(clip).convert("RGB"), after.crop(clip).convert("RGB"))
             require(difference.getbbox(), "message pixels did not scroll through the floating chat control band")
             report["chat_full_bleed"] = {"crop": clip, "difference_bounds": difference.getbbox(),
-                                         "before_png": status["png"], "after_png": moved["png"]}
+                                         "before_png": rail["png"], "after_png": moved["png"]}
             composer = observe_message("chat-jump-offered", composer_label, bottom=True,
                                        absent=(LIVE_SECOND, *OBSOLETE_CHAT_CONTROLS))
             report["chat_jump"] = android.tap_chat_jump(composer, scale)
@@ -1199,14 +1199,14 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         chat = find("android-open-chat", "Open chat", beside=WORKSPACE)
         request_from(chat["control"], "android-channels")
         with subscription("android-chat-live") as live:
-            observe_message("chat-cold-at-latest", LATEST, bottom=True, absent=(OLDEST, READING_ANCHOR),
-                            present=(composer_label, LIVE_STATUS))
+            observe_message("chat-cold-at-latest", LATEST, bottom=True, absent=(OLDEST, READING_ANCHOR, *QUIET_CHAT),
+                            present=(composer_label,))
             exercise_scroll_history(listener, report, android.output, live, receive_older, observe_message,
                                     scroll_older, to_start, to_end)
             exercise_live_updates(listener, report, live, post, observe_message, to_start, jump_to_latest)
             incoming = publish_chat_post(listener, report, post, LIVE_AFTER_JUMP)
             followed = observe_message("chat-follow-after-jump", LIVE_AFTER_JUMP, bottom=True,
-                                       present=(composer_label, LIVE_STATUS))
+                                       present=(composer_label,), absent=QUIET_CHAT)
             require(report["chat_jump"]["tap_monotonic_ns"] < report["android-live-after-end"]["sampled_monotonic_ns"]
                     < incoming["requested_monotonic_ns"] <= incoming["committed_monotonic_ns"]
                     < followed["sampled_monotonic_ns"], "the chat did not jump to latest and follow a new live post")
@@ -1227,13 +1227,22 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         with exercise_chat_return("chat-refocus", listener, report, shaded_anchor, post, LIVE_REFOCUS,
                                   observe_message, close_shade, subscription, to_end) as live:
+            background_anchor = hold_anchor("chat-before-app-switch", LIVE_REFOCUS)
             live()
             background("chat_home_focus")
         report["chat_background"] = android.save("android-chat-background", android.screenshot()[0])
         require_quiet(listener, report, "after chat was backgrounded")
         android.launch()
-        resumed_catalog("android-chat-resumed", absent=(SECOND_WORKSPACE, WORKSPACE_ANCHOR,
-                                                        READING_ANCHOR, LIVE_REFOCUS))
+        require_queued_ssh(listener, "chat-resume-after-app-switch")
+        cached = observe_message("chat-resume-cached", READING_ANCHOR, present=(RESYNCING_CHAT,))
+        require_chat_anchor(background_anchor, cached, "switching back to the app")
+        with subscription("chat-resume-after-app-switch") as live:
+            restored = observe_message("chat-resume-synced", READING_ANCHOR, absent=QUIET_CHAT)
+            require_chat_anchor(background_anchor, restored, "resync after switching apps")
+            to_end()
+            observe_message("chat-resume-tail", LIVE_REFOCUS, bottom=True)
+            live()
+            android.key("BACK")
         report["after_history"] = after_history = watch_state(MARKER, 0, "before")
         verify_pane_unchanged(report["before_attach"], after_history, "chat history")
         report["chat_reader"] = verify_chat()
@@ -1277,20 +1286,12 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def hide_keyboard(label, marker, tab, *, absent=()):
             android.key("BACK")
             wait_for(lambda: not android.keyboard_visible(), f"{label} Back hides the IME")
-            capture(label, marker.rpartition(" ")[0], present=(marker, tab, LIVE_STATUS),
-                    absent=absent)
+            capture(label, marker.rpartition(" ")[0], present=(marker, tab), absent=(*absent, *QUIET_CHAT))
 
         def tap_tab(tab, label):
             return android.tap(capture(label, tab)["control"])
 
-        def open_chat(label, *, discovery):
-            target = find(label, "Open chat", beside=WORKSPACE)["control"]
-            if discovery:
-                request_from(target, label + "-catalog")
-            else:
-                android.tap(target)
-
-        open_chat("android-write-chat", discovery=True)
+        android.tap(find("android-write-chat", "Open chat", beside=WORKSPACE)["control"])
         with subscription("android-post-desk-initial"):
             type_draft("desk", desk_hint, desk_draft, LIVE_REFOCUS)
             hide_keyboard("desk-first-back", desk_draft, "#desk", absent=(team_draft,))
@@ -1298,29 +1299,29 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
         find("android-post-desk-second-back", "Open chat", beside=WORKSPACE)
         require_quiet(listener, report, "after both Android Back actions")
-        open_chat("android-post-reopen", discovery=False)
+        android.tap(find("android-post-reopen", "Open chat", beside=WORKSPACE)["control"])
         with subscription("android-post-desk-reopened"):
-            capture("desk-draft-reopened", desk_draft, present=(LIVE_STATUS,), bottom=True)
+            capture("desk-draft-reopened", desk_draft, absent=QUIET_CHAT, bottom=True)
             tap_tab("#team", "choose-team")
         with subscription("android-post-team-initial"):
-            capture("team-empty", EMPTY_TEAM, absent=(desk_draft,), present=(LIVE_STATUS,))
+            capture("team-empty", EMPTY_TEAM, absent=(desk_draft, *QUIET_CHAT))
             type_draft("team", team_hint, team_draft, EMPTY_TEAM)
             hide_keyboard("team-first-back", team_draft, "#team", absent=(desk_draft,))
             tap_tab("#desk", "choose-desk")
         with subscription("android-post-desk-tab"):
-            capture("desk-draft-restored", desk_draft, absent=(team_draft,), present=(LIVE_STATUS,), bottom=True)
+            capture("desk-draft-restored", desk_draft, absent=(team_draft, *QUIET_CHAT), bottom=True)
             tap_tab("#team", "choose-team-again")
         with subscription("android-post-team-return"):
-            capture("team-draft-restored", "Unsent team", absent=(desk_draft,), present=(team_draft, LIVE_STATUS))
+            capture("team-draft-restored", "Unsent team", absent=(desk_draft, *QUIET_CHAT), present=(team_draft,))
             tap_tab("#desk", "choose-desk-again")
         with subscription("android-post-desk-send") as live:
-            idle = capture("desk-ready-to-send", desk_draft, present=(LIVE_STATUS,), bottom=True)
+            idle = capture("desk-ready-to-send", desk_draft, absent=QUIET_CHAT, bottom=True)
             draft = raised_composer("desk-send", idle, desk_draft, LIVE_REFOCUS)
             draft = compose_final_word("desk-send", draft, accepted_text, LIVE_REFOCUS)
             proof["accepted_tap_monotonic_ns"] = android.tap_composer_action(draft, scale, label="Send message")
             receive("android-submit-post")
             capture("accepted-status", "Message sent")
-            rendered = capture("accepted-timeline", accepted_text, present=(desk_hint, LIVE_STATUS))
+            rendered = capture("accepted-timeline", accepted_text, present=(desk_hint,), absent=QUIET_CHAT)
             android.require_single_line(rendered, accepted_text)
             proof["accepted"] = observe_post(accepted_text)
             require(proof["accepted"], "successful Android send did not durably commit")
@@ -1365,7 +1366,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             discard = capture("discard-unknown-draft", "Discard draft")["control"]
             android.tap(discard)
             rendered = capture("interrupted-timeline", interrupted_text,
-                               present=(desk_hint, LIVE_STATUS), absent=("Delivery unconfirmed",))
+                               present=(desk_hint,), absent=("Delivery unconfirmed", *QUIET_CHAT))
             android.require_single_line(rendered, accepted_text)
             android.require_single_line(rendered, interrupted_text)
             if android.keyboard_visible():
@@ -1374,7 +1375,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             tap_tab("DM:", "choose-direct")
 
         with subscription("android-post-direct") as live:
-            capture("direct-live", LIVE_STATUS, beside=READ_ONLY_STATUS, present=(DIRECT_TEXT,))
+            capture("direct-live", READ_ONLY_STATUS, present=(DIRECT_TEXT,), absent=(LIVE_STATUS,))
             disabled = capture("direct-disabled-composer", "Message", bottom=True,
                                present=(DIRECT_TEXT, READ_ONLY_STATUS), absent=ANDROID_POSTS)
             proof["direct"] = {**direct, "composer": disabled,
@@ -1669,6 +1670,9 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             restored = find(label + "-restored", SESSION, present=("Manage sessions",), absent=absent)
             require(queued < waiting["sampled_monotonic_ns"] < restored["sampled_monotonic_ns"],
                     f"{label} did not hide the saved session until rediscovery")
+            receive(label + "-home-summary")
+            if chat is not None:
+                receive(label + "-home-secondary-summary")
             if android.keyboard_visible():
                 android.key("BACK")
                 wait_for(lambda: not android.keyboard_visible(), "Android keyboard dismissal on resumed Home")
@@ -1719,7 +1723,6 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             discover("chat-catalog", connect_control, prove_cache=True)
             read_chat()
             verify_device_identity()
-            open_session("catalog")
         else:
             discover("catalog", connect_control)
         if chat is not None:
@@ -1750,7 +1753,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         require_quiet(listener, report, "while backgrounded")
         require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
         android.launch()
-        resumed_catalog("android-resumed")
+        find("android-resumed", "Resume watching")
+        require_quiet(listener, report, "after restoring the paused terminal route")
         verify_device_identity()
         report["after_resume"] = after_resume = detached_state()
         verify_pane_unchanged(resumed_pane["after_detach"], after_resume, "Android resume")

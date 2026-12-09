@@ -535,7 +535,9 @@ dependencies = [
  "anyhow",
  "bkpr-foreground-transport",
  "bkpr-mobile-preview",
+ "chrono",
  "slint",
+ "tempfile",
  "tokio",
 ]
 
@@ -579,6 +581,7 @@ name = "bkpr-mobile-preview"
 version = "0.1.0"
 dependencies = [
  "bkpr-protocol",
+ "pulldown-cmark",
  "slint",
  "slint-build",
  "wasm-bindgen",

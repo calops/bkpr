@@ -1,4 +1,4 @@
-use crate::{back, device_key::DeviceKeys, push::PushPlatform};
+use crate::{back, device_key::DeviceKeys, downloads, push::PushPlatform};
 use anyhow::{Context, Result, ensure};
 use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
 use bkpr_foreground_runtime::{
@@ -248,7 +248,7 @@ impl Host {
         self.browser.set_terminal_foreground(available);
         self.view.set_can_connect(available);
         if suspend {
-            self.browser.suspend();
+            self.browser.background();
         } else if was_available && !available {
             self.browser.pause_focus();
         } else if !was_available && available {
@@ -320,6 +320,8 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
+    let _downloads = downloads::Binding::new(&app, &view, &browser, files.clone())
+        .map_err(|error| error.to_string())?;
     let remote_browser = Rc::downgrade(&browser);
     let changed = Rc::downgrade(&browser);
     let profile = SavedHost::bind(

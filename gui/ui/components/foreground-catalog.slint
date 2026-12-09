@@ -2,7 +2,7 @@ import { ActionSurface, PageHeader, BackButton, CardReveal, FormField, GlassIcon
 import { HostCard, RemoteConnectionStatus } from "host-card.slint";
 import { RemoteHost } from "host-config.slint";
 import { HostDraft } from "host-profile.slint";
-import { SessionCard, SessionFixture } from "session-card.slint";
+import { SessionCard, SessionFixture, SessionWorkspace } from "session-card.slint";
 import { Theme } from "theme.slint";
 import { RouteCard } from "route-card.slint";
 import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
@@ -26,6 +26,9 @@ export struct CatalogOverview {
     pane-windows: [[string]],
 }
 
+export enum SummaryStatus { pending, ready, unavailable }
+export struct SessionSummary { workspaces: [SessionWorkspace], status: SummaryStatus }
+
 export struct SavedRemote {
     id: string,
     profile: HostDraft,
@@ -36,7 +39,7 @@ export struct ConnectedRemote {
     sessions: CatalogSessions,
     attachment-flags: [bool],
     shown: [int],
-    summaries: [CatalogOverview],
+    summaries: [SessionSummary],
 }
 
 export struct RemoteConnection {
@@ -169,18 +172,21 @@ export component ForegroundCatalog inherits Rectangle {
                 spacing: 13px;
                 visible: remote.shown.length > 0;
                 for index in remote.shown: SessionCard {
-                    private property <CatalogOverview> summary: remote.summaries[index];
+                    private property <SessionSummary> summary: remote.summaries[index];
                     private property <SessionFixture> entry: remote.sessions.sessions[index];
                     session: {
                         name: self.entry.name,
                         host: remote.sessions.host.user + "@" + self.entry.host,
                         initially-attached: self.entry.initially-attached,
                     };
-                    workspaces: self.summary.workspaces; members: self.summary.rows;
-                    show-attention: false; status: "Running";
+                    live-workspaces: self.summary.workspaces;
+                    show-attention: false;
+                    status: self.summary.status == SummaryStatus.pending ? "Loading workspaces…"
+                        : self.summary.status == SummaryStatus.unavailable ? "Workspaces unavailable"
+                        : self.summary.workspaces.length == 0 ? "No workspaces" : "Running";
                     enabled: session-list.enabled;
                     open-session => { root.open-session(remote.id, remote.sessions.ids[index], ""); }
-                    open-workspace(workspace) => { root.open-session(remote.id, remote.sessions.ids[index], self.summary.workspace-ids[workspace]); }
+                    open-workspace(workspace) => { root.open-session(remote.id, remote.sessions.ids[index], self.summary.workspaces[workspace].id); }
                     reveal(y, height) => { session-list.reveal(y, height); }
                 }
             }

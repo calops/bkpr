@@ -24,6 +24,10 @@ export struct PushHost {
 
 export component SettingsCard inherits RouteCard {
     in property <bool> enabled;
+    in property <bool> download-settings;
+    in property <bool> system-downloads;
+    in property <string> download-folder;
+    callback configure-downloads(bool);
     in property <bool> push-supported;
     in property <bool> push-busy;
     in property <bool> hosts-ready;
@@ -59,6 +63,36 @@ export component SettingsCard inherits RouteCard {
             y: 0px; width: scroll.width; height: self.preferred-height;
             padding: root.width < 345px ? 14px : 18px; padding-top: Theme.back-inset; spacing: 13px;
             PageHeader { title: "Settings"; back: true; }
+            if root.download-settings: Panel {
+                height: downloads.preferred-height;
+                downloads := VerticalLayout {
+                    padding: 10px; spacing: 8px;
+                    SectionTitle { text: "Download folder"; }
+                    Text {
+                        text: root.download-folder != "" ? root.download-folder
+                            : root.system-downloads ? "Downloads" : "Choose where to save attachments.";
+                        color: Theme.secondary; font-size: 14px; wrap: word-wrap;
+                        accessible-live-region: polite;
+                    }
+                    HorizontalLayout {
+                        alignment: center; spacing: 7px;
+                        PillButton {
+                            caption: "Choose folder"; label: self.caption;
+                            icon: @image-url("../icons/edit.svg");
+                            enabled: scroll.enabled;
+                            activated => { root.configure-downloads(false); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                        if root.system-downloads && root.download-folder != "": PillButton {
+                            caption: "Use Downloads"; label: self.caption;
+                            icon: @image-url("../icons/retry.svg");
+                            enabled: scroll.enabled;
+                            activated => { root.configure-downloads(true); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                }
+            }
             SectionTitle { text: "Notifications"; }
             Text {
                 text: !root.push-supported ? "Push notifications are available in the Android foreground app."

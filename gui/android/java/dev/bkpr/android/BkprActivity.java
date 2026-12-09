@@ -1,6 +1,8 @@
 package dev.bkpr.android;
 
 import android.app.NativeActivity;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -10,6 +12,7 @@ import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import android.widget.Toast;
 
 /** Android owns gesture recognition, IME Back and Back at the root. */
 public final class BkprActivity extends NativeActivity {
@@ -18,10 +21,12 @@ public final class BkprActivity extends NativeActivity {
     private static final int CANCELLED = 2;
     private static final int INVOKED = 3;
     private static final int NOTIFICATION_PERMISSION = 31;
+    private static final int CHOOSE_DOWNLOAD_FOLDER = 32;
 
     private BackRegistration back;
     private boolean resumed;
     private Runnable notificationPermissionChanged;
+    private final AttachmentDownloads downloads = new AttachmentDownloads(this);
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -103,6 +108,53 @@ public final class BkprActivity extends NativeActivity {
             notificationPermissionChanged = null;
             changed.run();
         }
+    }
+
+    private boolean exportAttachment(int fd, String name, String mime) {
+        return downloads.save(fd, name, mime);
+    }
+
+    private void initializeDownloads(long owner) {
+        downloads.initialize(owner);
+    }
+
+    private void configureDownloads(boolean useDefault) {
+        runOnUiThread(() -> {
+            if (!resumed || !hasWindowFocus() || isDestroyed()) {
+                return;
+            }
+            if (useDefault) {
+                downloads.reset();
+            } else {
+                try {
+                    startActivityForResult(AttachmentDownloads.folderPicker(), CHOOSE_DOWNLOAD_FOLDER);
+                } catch (RuntimeException e) {
+                    notice("No folder picker is available.");
+                }
+            }
+        });
+    }
+
+    native void downloadFolderChanged(long owner, String label);
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == CHOOSE_DOWNLOAD_FOLDER && result == RESULT_OK && data != null) {
+            downloads.choose(data);
+        }
+    }
+
+    void notice(String text) {
+        runOnUiThread(() -> {
+            if (!isDestroyed()) {
+                Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    @Override protected void onDestroy() {
+        downloads.close();
+        super.onDestroy();
     }
 
     private static native void dispatchBack(long owner, int phase, int edge, float progress,

@@ -1,0 +1,64 @@
+import { Theme } from "theme.slint";
+
+export enum ChatTableAlignment { left, center, right }
+export struct ChatTableCell { text: styled-text, alignment: ChatTableAlignment }
+export struct ChatTableRow { cells: [ChatTableCell] }
+
+component MarkdownTableCell inherits Rectangle {
+    in property <ChatTableCell> cell;
+    in property <bool> heading;
+    min-width: label.preferred-width + 20px;
+    min-height: label.preferred-height + 14px;
+    background: root.heading ? Theme.ink.mix(Theme.card-face, Theme.dark ? 0.12 : 0.06) : Theme.card-face;
+    label := StyledText {
+        x: 10px; y: 7px;
+        width: max(0px, root.width - 20px); height: max(0px, root.height - 14px);
+        default-color: Theme.ink; default-font-size: 14px;
+        link-color: Theme.accent;
+        horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
+            : root.cell.alignment == ChatTableAlignment.center ? center : left;
+        vertical-alignment: center;
+        text: root.cell.text;
+    }
+}
+
+export component MarkdownTable inherits Rectangle {
+    in property <[ChatTableRow]> rows;
+    in property <length> gutter;
+    min-width: 0px;
+    min-height: self.preferred-height;
+    preferred-height: viewport.height + (viewport.overflow > 0px ? 7px : 0px);
+    viewport := Flickable {
+        // The content starts at the prose inset; the moving clip is the screen, not that inset.
+        x: -root.gutter; y: 0px;
+        width: root.width + 2 * root.gutter;
+        height: table.height;
+        content-width: max(self.width, table.width + 2 * root.gutter);
+        content-height: self.height;
+        property <length> overflow: self.content-width - self.width;
+        interactive: self.overflow > 0px;
+        accessible-role: region;
+        accessible-label: self.overflow > 0px ? "Horizontally scrollable table" : "Table";
+        table := Rectangle {
+            x: root.gutter; y: 0px;
+            width: grid.preferred-width;
+            height: grid.preferred-height;
+            background: Theme.rule;
+            grid := GridLayout {
+                padding: 1px; spacing: 1px;
+                for row[index] in root.rows: Row {
+                    for cell in row.cells: MarkdownTableCell { cell: cell; heading: index == 0; }
+                }
+            }
+        }
+    }
+    if viewport.overflow > 0px: Rectangle {
+        x: -viewport.content-x / viewport.overflow * (root.width - self.width);
+        y: viewport.height + 4px;
+        width: min(root.width, max(20px, root.width * viewport.width / viewport.content-width));
+        height: 2px;
+        background: Theme.muted.with-alpha(0.55);
+        border-radius: 1px;
+        accessible-role: none;
+    }
+}

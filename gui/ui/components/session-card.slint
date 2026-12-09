@@ -3,22 +3,26 @@ import { ActionSurface, Caps, CardDivider, HostLabel, Panel } from "controls.sli
 import { PaneState, PaneStyle, WorkspaceFixture } from "workspaces.slint";
 
 export struct SessionFixture { name: string, host: string, initially-attached: bool }
+export struct SessionWorkspace { id: string, name: string, pane-count: int }
 
 component SessionWorkspaceRow inherits ActionSurface {
-    in property <WorkspaceFixture> workspace;
+    in property <string> workspace-name;
+    in property <int> pane-count;
+    in property <int> unread;
+    in property <string> notification;
     in property <PaneState> state;
     in property <bool> show-attention;
     in property <string> context;
 
     private property <string> status: PaneStyle.status-name(root.state);
-    private property <string> unread-label: root.workspace.unread + " unread";
+    private property <string> unread-label: root.unread + " unread";
     private property <color> status-ink: PaneStyle.status-tint(root.state);
 
     height: 49px;
-    label: "Open workspace " + root.workspace.name + " in " + root.context + (root.show-attention
+    label: "Open workspace " + root.workspace-name + " in " + root.context + (root.show-attention
         ? ", " + root.status + ", " + root.unread-label
-            + (root.workspace.notification == "" ? "" : ", " + root.workspace.notification)
-        : ", " + root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes"));
+            + (root.notification == "" ? "" : ", " + root.notification)
+        : ", " + root.pane-count + (root.pane-count == 1 ? " running pane" : " running panes"));
 
     VerticalLayout {
         padding-left: 12px;
@@ -31,7 +35,7 @@ component SessionWorkspaceRow inherits ActionSurface {
             spacing: 6px;
 
             Text {
-                text: root.workspace.name;
+                text: root.workspace-name;
                 color: Theme.ink;
                 font-family: Theme.mono;
                 font-size: 13px;
@@ -63,8 +67,8 @@ component SessionWorkspaceRow inherits ActionSurface {
 
             Text {
                 text: root.show-attention
-                    ? (root.workspace.notification == "" ? "No new notifications" : root.workspace.notification)
-                    : root.workspace.panes.length + (root.workspace.panes.length == 1 ? " running pane" : " running panes");
+                    ? (root.notification == "" ? "No new notifications" : root.notification)
+                    : root.pane-count + (root.pane-count == 1 ? " running pane" : " running panes");
                 color: Theme.muted;
                 font-size: 12px;
                 horizontal-stretch: 1;
@@ -73,10 +77,10 @@ component SessionWorkspaceRow inherits ActionSurface {
                 overflow: elide;
                 accessible-role: none;
             }
-            if root.show-attention && root.workspace.unread > 0: Caps {
+            if root.show-attention && root.unread > 0: Caps {
                 text: root.unread-label;
                 letter-spacing: 0px;
-                color: root.workspace.unread > 0 ? (Theme.dark ? Theme.accent : Theme.info) : Theme.muted;
+                color: Theme.dark ? Theme.accent : Theme.info;
                 accessible-role: none;
             }
         }
@@ -87,6 +91,7 @@ export component SessionCard inherits Panel {
     in property <SessionFixture> session;
     in property <[int]> members;
     in property <[WorkspaceFixture]> workspaces;
+    in property <[SessionWorkspace]> live-workspaces;
     in property <[PaneState]> states;
     in property <bool> enabled: true;
     in property <int> waiting;
@@ -161,15 +166,19 @@ export component SessionCard inherits Panel {
             }
         }
 
-        if root.members.length > 0: CardDivider {}
+        if (root.show-attention ? root.members.length : root.live-workspaces.length) > 0: CardDivider {}
 
-        for global-index in root.members: SessionWorkspaceRow {
-            workspace: root.workspaces[global-index];
+        for index in (root.show-attention ? root.members.length : root.live-workspaces.length): SessionWorkspaceRow {
+            private property <int> global-index: root.show-attention ? root.members[index] : index;
+            private property <WorkspaceFixture> fixture: root.show-attention ? root.workspaces[global-index] : {};
+            workspace-name: root.show-attention ? self.fixture.name : root.live-workspaces[index].name;
+            pane-count: root.show-attention ? self.fixture.panes.length : root.live-workspaces[index].pane-count;
+            notification: self.fixture.notification; unread: self.fixture.unread;
             context: root.session.name + " on " + root.session.host;
             show-attention: root.show-attention;
-            state: root.show-attention ? root.states[global-index] : PaneState.idle;
+            state: root.show-attention ? root.states[self.global-index] : PaneState.idle;
             enabled: root.enabled;
-            activated => { root.open-workspace(global-index); }
+            activated => { root.open-workspace(self.global-index); }
             focused => { root.reveal(self.absolute-position.y, self.height); }
         }
     }

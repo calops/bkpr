@@ -7,6 +7,7 @@ pub use browser::{PaneBrowser, PushChallenge, PushDistributor, PushPlatform, Pus
 pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
+pub use bkpr_foreground_transport::DownloadedAttachment;
 pub use bkpr_foreground_transport::PushSubscription;
 pub use bkpr_foreground_transport::{
     AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, RemotePreferences, SavedProfile,
@@ -65,6 +66,7 @@ pub struct ForegroundRuntime {
     worker: Worker,
     input_generation: Rc<Cell<u64>>,
     chat_lookup: Option<FiniteWork>,
+    chat_attachment: Option<FiniteWork>,
     chat_post: Option<WriteWork>,
     creation: Option<WriteWork>,
 }
@@ -85,6 +87,7 @@ impl ForegroundRuntime {
             worker: Worker::new()?,
             input_generation: Rc::new(Cell::new(0)),
             chat_lookup: None,
+            chat_attachment: None,
             chat_post: None,
             creation: None,
         })
@@ -220,19 +223,7 @@ impl ForegroundRuntime {
         completed: impl FnOnce(Result<PaneCatalog>) + 'static,
     ) -> Result<()> {
         self.lookup(
-            move || async move {
-                list_existing_panes(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &session,
-                    previous
-                        .as_ref()
-                        .map(|catalog| catalog.session.session_instance_id.as_str()),
-                    Duration::from_secs(30),
-                )
-                .await
-            },
+            move || async move { read_panes(&endpoint, &session, previous.as_deref()).await },
             completed,
         )
     }
@@ -259,6 +250,18 @@ impl ForegroundRuntime {
 
     fn cancel_chat_lookup(&mut self) {
         FiniteWork::cancel(&mut self.chat_lookup);
+    }
+
+    fn lookup_chat_attachment<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        FiniteWork::start(&mut self.chat_attachment, operation, completed)
+    }
+
+    fn cancel_chat_attachment(&mut self) {
+        FiniteWork::cancel(&mut self.chat_attachment);
     }
 
     fn start_chat_post<T: Send + 'static, F: Future<Output = Result<T>>>(
@@ -354,10 +357,12 @@ impl ForegroundRuntime {
         self.cancel_chat_post();
         self.cancel_creation();
         let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
+        let attachment = self.chat_attachment.map(|lookup| lookup.worker.join());
         let post = self.chat_post.map(|post| post.worker.join());
         let creation = self.creation.map(|creation| creation.worker.join());
         self.worker.join()?;
         chat.transpose()?;
+        attachment.transpose()?;
         post.transpose()?;
         creation.transpose()?;
         outcome
@@ -367,6 +372,7 @@ impl ForegroundRuntime {
 
     fn revoke(&mut self) -> bool {
         self.cancel_chat_lookup();
+        self.cancel_chat_attachment();
         let Some(current) = self.current.take() else {
             return false;
         };
@@ -381,6 +387,22 @@ async fn read_sessions(endpoint: &EndpointRequest) -> Result<Vec<SessionEntry>> 
         &endpoint.config,
         &endpoint.pin,
         &endpoint.identity,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn read_panes(
+    endpoint: &EndpointRequest,
+    session: &SessionEntry,
+    previous: Option<&PaneCatalog>,
+) -> Result<PaneCatalog> {
+    list_existing_panes(
+        &endpoint.config,
+        &endpoint.pin,
+        &endpoint.identity,
+        session,
+        previous.map(|catalog| catalog.session.session_instance_id.as_str()),
         Duration::from_secs(30),
     )
     .await

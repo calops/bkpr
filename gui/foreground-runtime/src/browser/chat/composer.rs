@@ -512,6 +512,7 @@ mod tests {
                     author: "User".into(),
                     text: "one post".into(),
                     sequence: 1,
+                    presentation: Default::default(),
                     attachments: Vec::new(),
                 }),
             );
