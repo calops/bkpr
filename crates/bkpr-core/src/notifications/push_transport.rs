@@ -418,7 +418,8 @@ fn classify_response(status: u16, retry_after: Option<&str>, now: SystemTime) ->
     match status {
         200..=299 => PushSendOutcome::Accepted,
         404 | 410 => PushSendOutcome::Expired,
-        429 | 500 | 502 | 503 | 504 => PushSendOutcome::Retry {
+        // ntfy can return 507 before the subscriber connects. It did not accept the push.
+        429 | 500 | 502 | 503 | 504 | 507 => PushSendOutcome::Retry {
             after: retry_after.and_then(|value| parse_retry_after(value, now)),
         },
         status => PushSendOutcome::Rejected { status },
@@ -757,7 +758,11 @@ mod tests {
                 PushSendOutcome::Expired
             ));
         }
-        for status in [429, 500, 502, 503, 504] {
+        for status in [429, 500, 502, 503, 504, 507] {
+            assert!(matches!(
+                classify_response(status, None, now),
+                PushSendOutcome::Retry { after: None }
+            ));
             assert!(
                 matches!(classify_response(status, Some("60"), now), PushSendOutcome::Retry { after: Some(delay) } if delay == Duration::from_secs(60))
             );
