@@ -421,7 +421,8 @@ struct OverlayFocus {
 }
 struct AppRuntime {
     jobs: jobs::Scope<Background>,
-    input: Option<InputPump>,
+    input: InputPump,
+    state: Controller,
     tree: Arc<Mutex<Tree>>,
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
@@ -5920,21 +5921,17 @@ impl App {
         registry: RegistrySnapshot,
         initial_size: Size,
         runtime: AppRuntime,
-    ) -> Result<Self> {
+    ) -> Self {
         let AppRuntime {
             jobs,
             input,
+            state,
             tree,
             toasts,
             diagnostics,
         } = runtime;
-        let state = Controller::new(&registry);
-        let input = match input {
-            Some(input) => input,
-            None => InputPump::new(&socket)?,
-        };
         let chat = chat::Chat::new(&socket);
-        Ok(Self {
+        Self {
             socket,
             options,
             spawn_defaults,
@@ -6005,7 +6002,7 @@ impl App {
             focus_out_pending: HashSet::new(),
             lease_pending: HashSet::new(),
             host_focused: true,
-        })
+        }
     }
 }
 
