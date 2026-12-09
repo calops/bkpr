@@ -19,6 +19,34 @@ impl Catalog {
                         name: workspace.workspace_name.as_str().into(),
                         pane_count: workspace.panes.len() as i32,
                     })),
+                    ..SessionSummary::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn refuse_session(&mut self, id: &str, diagnostic: slint::SharedString) {
+        if let Some(visit) = self.visit_index(id) {
+            self.visits.remove(visit);
+        }
+        if self
+            .panes
+            .as_ref()
+            .is_some_and(|panes| panes.session.session_id == id)
+        {
+            self.select_panes(None);
+        }
+        self.mark_summary_unavailable(id, diagnostic);
+    }
+
+    fn mark_summary_unavailable(&self, id: &str, diagnostic: slint::SharedString) {
+        if let Some(index) = self.session_index(id) {
+            self.row.summaries.set_row_data(
+                index,
+                SessionSummary {
+                    status: SummaryStatus::Unavailable,
+                    diagnostic,
+                    ..SessionSummary::default()
                 },
             );
         }
@@ -76,8 +104,8 @@ impl PaneBrowser {
         }
     }
 
-    fn complete_home_summary(
-        &self,
+    pub(super) fn complete_home_summary(
+        self: &Rc<Self>,
         host: &str,
         endpoint: &Arc<EndpointRequest>,
         session: &SessionEntry,
@@ -89,9 +117,9 @@ impl PaneBrowser {
         {
             return;
         }
-        let remotes = self.remotes.borrow();
+        let mut remotes = self.remotes.borrow_mut();
         let Some(catalog) = remotes
-            .get(host)
+            .get_mut(host)
             .filter(|catalog| Arc::ptr_eq(&catalog.endpoint, endpoint))
         else {
             return;
@@ -101,17 +129,21 @@ impl PaneBrowser {
         }
         match result {
             Ok(panes) => catalog.remember_summary(&panes),
-            Err(_) => {
-                let index = catalog
-                    .session_index(&session.session_id)
-                    .expect("attached session exists");
-                catalog.row.summaries.set_row_data(
-                    index,
-                    SessionSummary {
-                        status: SummaryStatus::Unavailable,
-                        ..SessionSummary::default()
-                    },
-                );
+            Err(error) => {
+                if let Some(refusal) = error.downcast_ref::<super::SessionRefused>() {
+                    catalog.refuse_session(&session.session_id, refusal.diagnostic.as_str().into());
+                    return;
+                }
+                if error.is::<super::AuthorityChanged>() {
+                    drop(remotes);
+                    self.host_failed(
+                        host,
+                        slint::format!("Could not read workspaces: {error:#}"),
+                        true,
+                    );
+                    return;
+                }
+                catalog.mark_summary_unavailable(&session.session_id, slint::format!("{error:#}"));
             }
         }
     }

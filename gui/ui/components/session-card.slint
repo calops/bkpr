@@ -98,6 +98,7 @@ export component SessionCard inherits Panel {
     in property <int> unread;
     in property <bool> show-attention: true;
     in property <string> status;
+    in property <string> error;
 
     callback open-session();
     callback open-workspace(int);
@@ -163,6 +164,14 @@ export component SessionCard inherits Panel {
                     vertical-alignment: center;
                     accessible-role: none;
                 }
+            }
+        }
+        if root.error != "": VerticalLayout {
+            padding-left: 12px; padding-right: 12px; padding-bottom: 8px;
+            Text {
+                text: root.error; color: Theme.error; font-size: 13px;
+                wrap: word-wrap; min-width: 0px;
+                accessible-live-region: polite;
             }
         }
 

@@ -677,7 +677,8 @@ pub fn ensure_server(
         endpoint.socket == paths.socket && endpoint.session.daemon_id == owner.daemon_id,
         "host opened a session outside the selected namespace or incarnation"
     );
-    let observed = inspect_cancellable(paths, Some(cancellation))?;
+    let observed =
+        inspect_cancellable(paths, Some(cancellation)).map_err(transport::mark_outcome_unknown)?;
     ensure!(
         observed == endpoint.session,
         "session changed during preparation"

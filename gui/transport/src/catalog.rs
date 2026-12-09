@@ -26,6 +26,29 @@ const MAX_LIST_STDOUT: usize = 1024 * 1024;
 const MAX_LIST_STDERR: usize = 64 * 1024;
 const MAX_SESSIONS: usize = 1024;
 
+/// The authenticated session-list command completed with a nonzero exit status.
+#[derive(Debug)]
+pub struct SessionListFailed {
+    exit_status: u32,
+    diagnostic: String,
+}
+
+impl fmt::Display for SessionListFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Bkpr session catalog exited with status {}",
+            self.exit_status
+        )?;
+        if !self.diagnostic.is_empty() {
+            write!(f, ":\n{}", self.diagnostic)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SessionListFailed {}
+
 /// One named remote session record, without host-local paths.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionEntry {
@@ -366,8 +389,10 @@ pub(super) async fn collect_exec_output(
     let label = kind.label();
     let mut stdout = Vec::new();
     let mut stderr_len = 0;
+    let mut list_diagnostic = Vec::new();
+    let is_list = matches!(kind, ExecCommand::List);
     let mut eof = false;
-    let mut exited = false;
+    let mut exit = None;
     loop {
         match next().await {
             Some(ChannelMsg::Data { data }) if !eof => {
@@ -385,13 +410,18 @@ pub(super) async fn collect_exec_output(
                     stderr_len <= MAX_LIST_STDERR,
                     "{label} stderr exceeds limit"
                 );
+                // Push management never exposes stderr: it can carry secrets.
+                if is_list {
+                    let remaining = remote_wire::MAX_FAILURE - list_diagnostic.len();
+                    list_diagnostic.extend_from_slice(&data[..data.len().min(remaining)]);
+                }
             }
-            Some(ChannelMsg::ExitStatus { exit_status }) if !exited => {
-                if exit_status != 0 {
+            Some(ChannelMsg::ExitStatus { exit_status }) if exit.is_none() => {
+                if exit_status != 0 && !is_list {
                     return Err(anyhow::Error::new(super::ExecExit(exit_status))
                         .context(format!("Bkpr {label} exited with status {exit_status}")));
                 }
-                exited = true;
+                exit = Some(exit_status);
             }
             Some(ChannelMsg::ExitSignal { .. }) => {
                 bail!("Bkpr {label} terminated by a signal")
@@ -401,8 +431,21 @@ pub(super) async fn collect_exec_output(
             // Exit status can precede the final data. Drain in channel order,
             // including queued stdout and stderr, before accepting any rows.
             Some(ChannelMsg::Close) => {
-                ensure!(exited, "SSH channel closed before {label} exit status");
-                return Ok(stdout);
+                let exit_status =
+                    exit.with_context(|| format!("SSH channel closed before {label} exit status"))?;
+                if exit_status == 0 {
+                    return Ok(stdout);
+                }
+                let diagnostic = String::from_utf8_lossy(&list_diagnostic)
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control() || matches!(*ch, '\n' | '\t'))
+                    .collect();
+                return Err(SessionListFailed {
+                    exit_status,
+                    diagnostic,
+                }
+                .into());
             }
             None => bail!("SSH channel lost before {label} completion"),
             Some(message) => bail!(
@@ -636,7 +679,7 @@ mod tests {
     async fn catalog_rejects_nonzero_exit_or_incomplete_channel() {
         for (ending, expected) in [
             (
-                vec![ChannelMsg::ExitStatus { exit_status: 2 }],
+                vec![ChannelMsg::ExitStatus { exit_status: 2 }, ChannelMsg::Close],
                 "Bkpr session catalog exited with status 2",
             ),
             (
@@ -658,6 +701,30 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_list_keeps_diagnostic_but_does_not_publish_catalog_rows() {
+        let diagnostic = "unsupported Bkpr wire family 11; expected 12";
+        let mut messages = [
+            data(b"[]"),
+            ChannelMsg::ExitStatus { exit_status: 1 },
+            ChannelMsg::ExtendedData {
+                ext: 1,
+                data: diagnostic.as_bytes().into(),
+            },
+            ChannelMsg::Eof,
+            ChannelMsg::Close,
+        ]
+        .into_iter();
+        let error = collect_exec_output(ExecCommand::List, async || messages.next())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SessionListFailed>().unwrap().exit_status,
+            1
+        );
+        assert!(error.to_string().ends_with(diagnostic));
     }
 
     #[tokio::test]

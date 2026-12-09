@@ -87,7 +87,7 @@ export component HostCard inherits Panel {
             }
             Text {
                 text: root.connection-message;
-                color: root.failed ? Theme.error : Theme.secondary; font-size: 13px; wrap: char-wrap;
+                color: root.failed ? Theme.error : Theme.secondary; font-size: 13px; wrap: word-wrap;
                 min-width: 0px;
                 accessible-live-region: polite;
             }

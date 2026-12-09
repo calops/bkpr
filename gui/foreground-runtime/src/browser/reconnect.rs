@@ -5,7 +5,8 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bkpr_foreground_transport::{
-    ObservedHostKey, SshPasswordAvailable, UserIdentity, discover_host_key, enroll_ssh_key,
+    ObservedHostKey, SessionListFailed, SshPasswordAvailable, UserIdentity, discover_host_key,
+    enroll_ssh_key,
 };
 use bkpr_mobile_preview::{RemoteConnection, RemoteConnectionStatus};
 use slint::{SharedString, Timer, TimerMode};
@@ -126,7 +127,7 @@ impl Connection {
                 Retrying,
                 slint::format!("Retry {retry} of {}…", RETRY_SECONDS.len()),
             ),
-            Phase::Connected => (Connected, "".into()),
+            Phase::Connected => (Connected, self.message.clone()),
             Phase::Failed => (Error, self.message.clone()),
         };
         RemoteConnection {
@@ -863,6 +864,25 @@ impl PaneBrowser {
         }
     }
 
+    pub(super) fn set_session_catalog_notice(&self, host: &str, notice: SharedString) {
+        let changed = self
+            .connections
+            .borrow_mut()
+            .enabled
+            .get_mut(host)
+            .filter(|connection| matches!(connection.phase, Phase::Connected))
+            .is_some_and(|connection| {
+                if connection.message == notice {
+                    return false;
+                }
+                connection.message = notice;
+                true
+            });
+        if changed {
+            self.publish_connections();
+        }
+    }
+
     pub(super) fn host_failed(self: &Rc<Self>, host: &str, message: SharedString, terminal: bool) {
         {
             let mut connections = self.connections.borrow_mut();
@@ -1065,8 +1085,10 @@ impl PaneBrowser {
                 }
                 Err(error) => {
                     let password_available = error.is::<SshPasswordAvailable>();
-                    let terminal =
-                        attempt.password || password_available || error.is::<AuthorityChanged>();
+                    let terminal = attempt.password
+                        || password_available
+                        || error.is::<AuthorityChanged>()
+                        || error.is::<SessionListFailed>();
                     let message = if password_available {
                         error.to_string().into()
                     } else {

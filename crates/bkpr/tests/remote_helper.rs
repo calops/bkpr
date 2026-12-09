@@ -2,13 +2,17 @@ use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
     DaemonInfo, Operation, PROTOCOL_VERSION, PaneStatus, RegistrySnapshot, SessionInfo,
     remote_wire::{self, Codec, Control, Hello},
+    wire::{self, Kind},
 };
 use std::{
     fs,
     io::{Read, Write},
     os::{
-        fd::OwnedFd,
-        unix::{fs::DirBuilderExt, net::UnixStream},
+        fd::{AsRawFd, OwnedFd},
+        unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -193,6 +197,58 @@ fn requested_forwarding_without_a_socket_does_not_bootstrap() -> Result<()> {
 #[test]
 fn existing_only_helper_does_not_open_an_absent_session() -> Result<()> {
     assert_rejected_before_bootstrap(false, false, false, "session runtime directory is absent")
+}
+
+#[test]
+fn incompatible_daemon_identity_is_a_framed_session_refusal() -> Result<()> {
+    let host = ColdHost::new()?;
+    let name = "incompatible live session";
+    let key = bkpr_protocol::session_key(name)?;
+    for path in [
+        host.root.join("state/bkpr/sessions"),
+        host.root.join("run/bkpr").join(&key),
+    ] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    let socket = host.root.join("run/bkpr").join(&key).join("s");
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let daemon_family = PROTOCOL_VERSION - 1;
+    for open_session in [false, true] {
+        let (mut helper, mut client) = spawn_helper(host.command(), open_session)?;
+        send_hello(&mut client, name, false, false)?;
+        let mut ready = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 3000) }, 1);
+        let (mut native, _) = listener.accept()?;
+        native.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let payload = wire::read_frame(&mut native, Kind::Request, wire::MAX_REQUEST)?;
+        assert!(matches!(
+            wire::decode_request(&payload)?.operation,
+            Operation::SessionInfo
+        ));
+        let mut incompatible = wire::encode_frame(Kind::Response, b"")?;
+        incompatible[4..8].copy_from_slice(&daemon_family.to_le_bytes());
+        native.write_all(&incompatible)?;
+        let Control::Failure(failure) = receive_control(&mut client)? else {
+            anyhow::bail!("expected a session refusal before Welcome");
+        };
+        assert!(failure.message.contains(&format!(
+            "unsupported Bkpr wire family {daemon_family}; expected {PROTOCOL_VERSION}"
+        )));
+        assert!(!failure.message.contains("request outcome unknown"));
+        assert!(failure.incompatible_native_family.is_none());
+        drop(client);
+        assert!(!helper.0.wait()?.success());
+        assert!(!host.socket().exists());
+    }
+    Ok(())
 }
 
 struct ColdHost {

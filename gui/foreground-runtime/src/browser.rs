@@ -9,7 +9,9 @@ use super::{
     SessionEntry,
 };
 use anyhow::Result;
-use bkpr_foreground_transport::{CreationOutcome, SessionInfo, Size, create_shell};
+use bkpr_foreground_transport::{
+    CreationOutcome, SessionInfo, SessionListFailed, SessionRefused, Size, create_shell,
+};
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, Harness,
     OutgoingPage, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost,
@@ -34,6 +36,7 @@ enum Page {
     Manage,
     Settings,
     FindingPanes,
+    UnavailableSession,
     Workspaces,
     LoadingChannels,
     History,
@@ -856,7 +859,7 @@ impl PaneBrowser {
             Page::Home => CatalogRoute::Sessions,
             Page::Manage => CatalogRoute::Manage,
             Page::Settings => CatalogRoute::Settings,
-            Page::FindingPanes => CatalogRoute::OpeningSession,
+            Page::FindingPanes | Page::UnavailableSession => CatalogRoute::OpeningSession,
             Page::Workspaces | Page::LoadingChannels | Page::History => CatalogRoute::Workspaces,
             Page::Watching | Page::PausedPane => CatalogRoute::Pane,
         });
@@ -934,6 +937,7 @@ impl PaneBrowser {
         }
         match result {
             Ok(sessions) => {
+                self.set_session_catalog_notice(host, "".into());
                 let connections = self.connections.borrow();
                 let picks = connections.picks(host);
                 let updated = {
@@ -950,12 +954,12 @@ impl PaneBrowser {
                 }
             }
             Err(error) => {
-                let terminal = error.is::<AuthorityChanged>();
-                self.host_failed(
-                    host,
-                    slint::format!("Could not refresh sessions: {error:#}"),
-                    terminal,
-                );
+                let message = slint::format!("Could not refresh sessions: {error:#}");
+                if error.is::<SessionListFailed>() {
+                    self.set_session_catalog_notice(host, message);
+                } else {
+                    self.host_failed(host, message, error.is::<AuthorityChanged>());
+                }
             }
         }
         self.refresh_next_host();
@@ -971,7 +975,24 @@ impl PaneBrowser {
         self.view.set_catalog_status(status.into());
     }
 
-    fn catalog_failed(self: &Rc<Self>, error: anyhow::Error) {
+    fn catalog_failed(self: &Rc<Self>, session_id: &str, error: anyhow::Error) {
+        if let Some(refusal) = error.downcast_ref::<SessionRefused>() {
+            if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+                catalog.refuse_session(session_id, refusal.diagnostic.as_str().into());
+            }
+            self.clear_overview();
+            self.view.set_catalog_status("".into());
+            let heading = if refusal.family_mismatch.is_some() {
+                "The app and remote helper use incompatible Bkpr builds."
+            } else {
+                "Could not open this session."
+            };
+            self.set_loading(
+                Page::UnavailableSession,
+                &format!("{heading}\n\n{refusal}\n\nReturn to Sessions to try again."),
+            );
+            return;
+        }
         let terminal = error.is::<AuthorityChanged>();
         self.selected_host_failed(
             slint::format!("Could not read workspaces: {error:#}"),
@@ -1056,6 +1077,8 @@ impl PaneBrowser {
         requested_cached: bool,
     ) {
         let weak = Rc::downgrade(self);
+        let session_id: SharedString = selected.session_id.as_str().into();
+        let requested = session_id.clone();
         let started = self
             .runtime
             .borrow_mut()
@@ -1066,13 +1089,13 @@ impl PaneBrowser {
                     owner.refreshing.take();
                     match result {
                         Ok(panes) => owner.apply_workspaces(panes, workspace, requested_cached),
-                        Err(error) => owner.catalog_failed(error),
+                        Err(error) => owner.catalog_failed(&requested, error),
                     }
                 }
             });
         if let Err(error) = started {
             self.refreshing.take();
-            self.catalog_failed(error);
+            self.catalog_failed(&session_id, error);
         }
     }
 
@@ -1498,7 +1521,7 @@ impl PaneBrowser {
                 self.view.set_message("".into());
                 self.show(Page::Home);
             }
-            Page::FindingPanes => {
+            Page::FindingPanes | Page::UnavailableSession => {
                 self.runtime.borrow_mut().pause();
                 self.back_to_home(preserve_paint);
             }
