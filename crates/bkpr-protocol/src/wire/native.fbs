@@ -625,8 +625,7 @@ table DisplaySend {
 }
 table DisplayRelease { control_revision:ulong; }
 table DisplayFocus { geometry:DisplayGeometry; input:DisplayInput; }
-// Slot 9 is reserved for DisplayViewport, already assigned in the sizing layer.
-table DisplayActionReserved9 {}
+table DisplayViewport {}
 table DisplayModifiedFocus {
   geometry:DisplayGeometry (required);
   modifiers:ubyte;
@@ -634,7 +633,7 @@ table DisplayModifiedFocus {
 }
 union DisplayAction {
   DisplayOpen, DisplayInspect, DisplayGrant, DisplayRevoke, DisplayTakeover, DisplaySend, DisplayRelease,
-  DisplayFocus, DisplayActionReserved9, DisplayModifiedFocus
+  DisplayFocus, DisplayViewport, DisplayModifiedFocus
 }
 table OperationDisplay {
   target:DisplayTarget (required);
@@ -1208,7 +1207,8 @@ union DisplayController { DisplayAttachment, DisplayAgent }
 table DisplayControl { revision:ulong; holder:DisplayController; geometry:DisplayGeometry; }
 table DisplayOpened { geometry:DisplayGeometry; }
 table DisplayApplied {}
-union DisplayResponse { DisplayOpened, DisplayControl, DisplayApplied }
+table DisplayViewportOpened {}
+union DisplayResponse { DisplayOpened, DisplayControl, DisplayApplied, DisplayViewportOpened }
 table DisplayPayload { response:DisplayResponse (required); }
 union Payload { ControlPayload, PanePayload, ImageResourcePayload, ChannelPayload, RolePayload, DisplayPayload }
 table Request {

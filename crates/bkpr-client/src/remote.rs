@@ -161,7 +161,21 @@ impl RemoteConnector {
                     _display: None,
                 });
             }
-            ConnectionPurpose::Display => {
+            ConnectionPurpose::Display { rebaseline: true } => {
+                // The old relay still owns its permits until it observes EOF.
+                // Wait for that capacity before creating a replacement stream.
+                return timeout(OPEN_TIMEOUT, async {
+                    let display = self.displays.clone().acquire_owned().await?;
+                    let capacity = self.observations.clone().acquire_owned().await?;
+                    Ok(StreamPermit {
+                        _capacity: capacity,
+                        _display: Some(display),
+                    })
+                })
+                .await
+                .context("waiting for remote display rebaseline capacity")?;
+            }
+            ConnectionPurpose::Display { rebaseline: false } => {
                 let display = self
                     .displays
                     .clone()

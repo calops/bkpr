@@ -76,6 +76,15 @@ impl GraphicalSource {
         Ok(bkpr_rfb::authenticate_stream(socket, password).await?)
     }
 
+    pub(super) fn open_viewport_host(&self) -> Result<tokio::net::UnixStream> {
+        #[cfg(target_os = "linux")]
+        if let Some(owned) = &self.managed {
+            ensure!(!owned.exited(), "private Xvnc has already exited");
+            return owned.open_viewport_host();
+        }
+        bail!("external display cannot be resized")
+    }
+
     pub(super) fn supports_control(&self) -> bool {
         self.is_managed()
     }
@@ -214,10 +223,7 @@ impl Registry {
             validate_spawn_command(&argv, &cwd)?;
             None
         };
-        ensure!(
-            (1..=4096).contains(&width) && (1..=4096).contains(&height),
-            "managed display geometry must be 1..4096 pixels per axis"
-        );
+        crate::managed_x11::validate_geometry(width, height)?;
         ensure!(
             control.is_none_or(|origin| origin.launch.binding_guard.is_some()),
             "agent graphical launch requires an exact native binding guard"

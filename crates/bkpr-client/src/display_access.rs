@@ -70,6 +70,51 @@ impl Endpoint {
         target: DisplayTarget,
         cancellation: &CancellationToken,
     ) -> Result<DisplayStream> {
+        self.open_display_stream(
+            target,
+            DisplayAction::Open {},
+            ConnectionPurpose::Display { rebaseline: false },
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn reopen_display(
+        &self,
+        target: DisplayTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<DisplayStream> {
+        self.open_display_stream(
+            target,
+            DisplayAction::Open {},
+            ConnectionPurpose::Display { rebaseline: true },
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_viewport(
+        &self,
+        target: DisplayTarget,
+        cancellation: &CancellationToken,
+    ) -> Result<DisplayStream> {
+        self.open_display_stream(
+            target,
+            DisplayAction::Viewport {},
+            ConnectionPurpose::Observation,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn open_display_stream(
+        &self,
+        target: DisplayTarget,
+        action: DisplayAction,
+        purpose: ConnectionPurpose,
+        cancellation: &CancellationToken,
+    ) -> Result<DisplayStream> {
+        let sizing = matches!(action, DisplayAction::Viewport {});
         self.ensure_live()?;
         let authority = self
             .lease
@@ -79,18 +124,12 @@ impl Endpoint {
         target.validate()?;
         let dispatched = AtomicBool::new(false);
         let open = async {
-            let stream = self
-                .connector
-                .connect_async(ConnectionPurpose::Display, cancellation)
-                .await?;
+            let stream = self.connector.connect_async(purpose, cancellation).await?;
             let inflight = Inflight::new(self.lease.clone(), &stream, true)?;
             stream.set_nonblocking(true)?;
             let mut stream = tokio::net::UnixStream::from_std(stream)?;
             let operation = Operation::Display {
-                request: DisplayRequest {
-                    target,
-                    action: DisplayAction::Open {},
-                },
+                request: DisplayRequest { target, action },
             };
             let frame = wire::encode_frame(
                 wire::Kind::Request,
@@ -99,16 +138,20 @@ impl Endpoint {
             self.ensure_live()?;
             dispatched.store(true, Ordering::Relaxed);
             let response = request_frame_async(&mut stream, frame, DISPLAY_RECEIPT_LIMIT).await?;
-            match checked_payload_response(response)? {
-                Payload::Display(DisplayResponse::Opened { geometry }) => Ok(DisplayStream {
-                    stream,
-                    geometry,
-                    _inflight: inflight,
-                }),
-                _ => Err(mark_outcome_unknown(anyhow::anyhow!(
-                    "unexpected display admission receipt"
-                ))),
-            }
+            let geometry = match (sizing, checked_payload_response(response)?) {
+                (false, Payload::Display(DisplayResponse::Opened { geometry })) => geometry,
+                (true, Payload::Display(DisplayResponse::ViewportOpened {})) => None,
+                _ => {
+                    return Err(mark_outcome_unknown(anyhow::anyhow!(
+                        "unexpected display admission receipt"
+                    )));
+                }
+            };
+            Ok(DisplayStream {
+                stream,
+                geometry,
+                _inflight: inflight,
+            })
         };
         tokio::select! {
             biased;
@@ -146,7 +189,9 @@ impl Endpoint {
             "display access requires registration"
         );
         let control = match request.action {
-            DisplayAction::Open {} => bail!("display open requires the streaming endpoint"),
+            DisplayAction::Open {} | DisplayAction::Viewport {} => {
+                bail!("display open requires the streaming endpoint")
+            }
             DisplayAction::Inspect {}
             | DisplayAction::Grant { .. }
             | DisplayAction::Revoke { .. }

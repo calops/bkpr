@@ -136,6 +136,23 @@ impl Authority {
         self.generation += 1;
         Ok(())
     }
+    pub(crate) fn resize_without_activity(&mut self, id: &str, size: Size) -> Result<()> {
+        valid_size(size)?;
+        let view = self
+            .views
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("stale view"))?;
+        if !view.live() {
+            bail!("client attachment detached");
+        }
+        if size != view.spec.size {
+            view.spec.size = size;
+            self.generation += 1;
+        }
+        view.last_seen = Instant::now();
+        Ok(())
+    }
+
     /// Remove a view and release its pin; reject unknown identities.
     pub fn detach(&mut self, id: &str) -> Result<()> {
         if self.views.remove(id).is_none() {
@@ -273,6 +290,25 @@ mod tests {
         hidden.visible = false;
         a.update(&second, hidden).unwrap();
         assert!(a.owner().is_none());
+    }
+
+    #[test]
+    fn geometry_updates_preserve_the_foreground_owner_until_it_detaches() {
+        let mut authority = Authority::default();
+        let background = authority.attach(spec(80)).unwrap();
+        let foreground = authority.attach(spec(100)).unwrap();
+        authority
+            .resize_without_activity(&background, spec(96).size)
+            .unwrap();
+        assert_eq!(
+            authority.owner(),
+            Some((foreground.as_str(), spec(100).size))
+        );
+        authority.detach(&foreground).unwrap();
+        assert_eq!(
+            authority.owner(),
+            Some((background.as_str(), spec(96).size))
+        );
     }
     #[test]
     fn size_and_input_authority_are_independent_and_stale_views_fail() {

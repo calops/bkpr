@@ -74,6 +74,10 @@ pub(super) fn write_request(
             let offset = g::DisplayRelease::create(b, *control_revision);
             g::DisplayAction::create_display_release(b, offset)
         }
+        DisplayAction::Viewport {} => {
+            let offset = g::DisplayViewport::create(b);
+            g::DisplayAction::create_display_viewport(b, offset)
+        }
     };
     Ok(g::OperationDisplay::create(b, target, action))
 }
@@ -108,7 +112,6 @@ pub(super) fn read_request(
             geometry: read_geometry(v.geometry()?)?,
             input: v.input()?.map(read_input).transpose()?,
         },
-        g::DisplayActionRef::DisplayActionReserved9(_) => anyhow::bail!("reserved display action"),
         g::DisplayActionRef::DisplayModifiedFocus(v) => DisplayAction::ModifiedFocus {
             geometry: decode_geometry(v.geometry()?)?,
             modifiers: DisplayModifiers::from_bits(v.modifiers()?),
@@ -130,6 +133,7 @@ pub(super) fn read_request(
         g::DisplayActionRef::DisplayRelease(v) => DisplayAction::Release {
             control_revision: v.control_revision()?,
         },
+        g::DisplayActionRef::DisplayViewport(_) => DisplayAction::Viewport {},
     };
     let request = DisplayRequest { target, action };
     request.validate()?;
@@ -170,6 +174,10 @@ pub(super) fn write_response(
             let offset = g::DisplayApplied::create(b);
             g::DisplayResponse::create_display_applied(b, offset)
         }
+        DisplayResponse::ViewportOpened {} => {
+            let offset = g::DisplayViewportOpened::create(b);
+            g::DisplayResponse::create_display_viewport_opened(b, offset)
+        }
     })
 }
 
@@ -205,6 +213,7 @@ pub(super) fn read_response(
             }
         }
         g::DisplayResponseRef::DisplayApplied(_) => DisplayResponse::Applied {},
+        g::DisplayResponseRef::DisplayViewportOpened(_) => DisplayResponse::ViewportOpened {},
     })
 }
 

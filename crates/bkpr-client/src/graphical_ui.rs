@@ -322,7 +322,14 @@ impl App {
         }
         if let Some(pane) = reopen {
             self.view_failures.remove(&pane);
-            self.graphical_views.remove(&pane);
+            if !self
+                .graphical_views
+                .get_mut(&pane)
+                .and_then(|graphical| graphical.view.as_mut())
+                .is_some_and(|view| view.reopen_observation())
+            {
+                self.graphical_views.remove(&pane);
+            }
             (self.jobs.progress_wake())();
         }
     }

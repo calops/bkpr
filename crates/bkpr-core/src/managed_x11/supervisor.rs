@@ -5,9 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
     },
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{START_TIMEOUT, Startup};
+use super::{START_TIMEOUT, Startup, validate_geometry};
 
 const CONTROL_FD: RawFd = libc::STDIN_FILENO;
 const TOOL: &str = "bkpr-xvnc-host";
@@ -26,6 +27,10 @@ const KILL_RESCAN: Duration = Duration::from_millis(50);
 pub(super) fn run(cwd: std::path::PathBuf, geometry: String, argv: Vec<OsString>) -> Result<()> {
     let mut reply = Some(io::stdout().lock());
     let result = (|| {
+        let (width, height) = geometry.split_once('x').context("invalid Xvnc geometry")?;
+        let (width, height) = (width.parse()?, height.parse()?);
+        validate_geometry(width, height)?;
+        let geometry = format!("{width}x{height}");
         let (program, args) = argv.split_first().context("missing application argv")?;
         let host_path = std::env::var_os("PATH").context("daemon PATH is unavailable")?;
         let host_tool = std::env::split_paths(&host_path)
@@ -78,8 +83,8 @@ fn supervise(
     let end = Instant::now() + START_TIMEOUT;
     let mut random = [0; 22];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let (cookie, secret) = random.split_at(16);
-    let cookie = cookie
+    let (cookie_bytes, secret) = random.split_at(16);
+    let cookie = cookie_bytes
         .iter()
         .fold(String::with_capacity(32), |mut encoded, byte| {
             use std::fmt::Write as _;
@@ -165,8 +170,8 @@ fn supervise(
     let mut x = processes.spawn(&mut xvnc)?;
     let mut displayfd = x.stdout.take().expect("displayfd is piped");
     let x = x.id();
-    let display = read_display(processes, x, &mut displayfd, end)?;
-    let display = format!(":{display}");
+    let display_number = read_display(processes, x, &mut displayfd, end)?;
+    let display = format!(":{display_number}");
     let metadata = fs::symlink_metadata(&socket).context("Xvnc did not create its RFB socket")?;
     ensure!(
         metadata.file_type().is_socket() && metadata.permissions().mode() & 0o777 == 0o600,
@@ -204,6 +209,16 @@ fn supervise(
         .spawn(&mut app)
         .context("starting X11 application")?
         .id();
+    let channel = unsafe { BorrowedFd::borrow_raw(CONTROL_FD) }.try_clone_to_owned()?;
+    let control = UnixStream::from(channel);
+    std::thread::Builder::new()
+        .name("bkpr-xvnc-viewport".into())
+        .spawn(move || {
+            if let Err(error) = super::viewport::serve(&control, display_number, x, &random[..16]) {
+                eprintln!("bkprd: private Xvnc viewport stopped: {error:#}");
+            }
+            let _ = control.shutdown(std::net::Shutdown::Write);
+        })?;
     send(
         reply.take().expect("one startup reply"),
         &Startup::Ready { socket, password },
@@ -364,6 +379,9 @@ impl Processes {
                 pollfd(self.0.as_raw_fd()),
                 pollfd(output.unwrap_or(-1)),
             ];
+            if end.is_none() {
+                fds[0].events = libc::POLLRDHUP;
+            }
             if !poll(&mut fds, end)? {
                 return Ok(Event::TimedOut);
             }
@@ -489,7 +507,7 @@ fn reap() -> Result<Wait> {
     }
 }
 
-fn pollfd(fd: RawFd) -> libc::pollfd {
+pub(super) fn pollfd(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -497,7 +515,7 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
     }
 }
 
-fn poll(fds: &mut [libc::pollfd], end: Option<Instant>) -> Result<bool> {
+pub(super) fn poll(fds: &mut [libc::pollfd], end: Option<Instant>) -> Result<bool> {
     loop {
         let timeout = end.map_or(-1, |end| {
             let nanos = end.saturating_duration_since(Instant::now()).as_nanos();

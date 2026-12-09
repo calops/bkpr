@@ -1327,7 +1327,7 @@ impl Coordinator {
             app.retire_resize();
             app.selection_focus_lost();
             app.close_search();
-            let retired = app.sync_views(size, &[]);
+            let retired = app.sync_views(size, &[], false);
             app.scope_input_result(retired)?;
             transfer_terminal(app, &mut self.offline);
             self.offline.host_focused = host_focused;
@@ -1582,7 +1582,7 @@ impl Coordinator {
                     if index != self.selected {
                         // Complete late attaches directly into retirement, never
                         // poll their frames or acquire hidden size/device leases.
-                        let retired = app.sync_views(size, &[]);
+                        let retired = app.sync_views(size, &[], false);
                         app.scope_input_result(retired)?;
                     }
                     Ok(())

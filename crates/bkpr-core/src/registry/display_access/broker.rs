@@ -2,8 +2,13 @@ use super::{
     Control, Holder, Principal,
     caller::Caller,
     observe::Observation,
-    observe_source::{self, Greeting, Update},
+    observe_source::{
+        self, FENCE_AFTER, FENCE_BEFORE, FENCE_BYTES, FENCE_MESSAGE, FENCE_REQUEST, Greeting,
+        Update,
+    },
 };
+
+mod viewport;
 use crate::{
     control_lease::ControlLease,
     registry::{Registry, graphical::GraphicalSource},
@@ -27,6 +32,7 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 use tokio_util::sync::CancellationToken;
+pub(crate) use viewport::Viewport;
 
 const ADMISSION: Duration = Duration::from_secs(3);
 const LIVENESS: Duration = Duration::from_millis(150);
@@ -37,12 +43,16 @@ pub(in crate::registry) struct Access {
     stopped: CancellationToken,
     starting: tokio::sync::Mutex<()>,
     state: Mutex<State>,
+    sizing: viewport::Sizing,
+    geometry_changed: tokio::sync::Notify,
 }
 
 struct State {
     control: Control,
     input: Input,
     geometry_revision: u64,
+    resizing: bool,
+    input_barrier: Option<u64>,
 }
 
 enum Input {
@@ -56,6 +66,7 @@ enum Input {
 enum Admission {
     Passive,
     Observation,
+    Viewport,
     Focus,
     AtRevision(u64),
 }
@@ -118,6 +129,7 @@ impl State {
                 Input::Closed
             };
             self.control.retire_input();
+            self.input_barrier = None;
         }
     }
 
@@ -258,6 +270,22 @@ impl Resolved {
         matches!(self.action, DisplayAction::Open {})
     }
 
+    pub(crate) fn is_viewport(&self) -> bool {
+        matches!(self.action, DisplayAction::Viewport {})
+    }
+
+    pub(crate) fn viewport(self) -> Result<Viewport> {
+        ensure!(
+            self.source.supports_control(),
+            "external display cannot be resized"
+        );
+        self.caller.principal()?;
+        let Caller::Attachment(client) = self.caller else {
+            bail!("display sizing requires a user attachment");
+        };
+        Ok(Viewport::new(self.source, client))
+    }
+
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
         if self.source.supports_control() {
@@ -270,10 +298,7 @@ impl Resolved {
         // Take this fence before connecting the observer. Sampling it after
         // the greeting could stamp an old A baseline with the revision of a
         // subsequent A–B–A resize.
-        let geometry = match &access.state.lock().unwrap().input {
-            Input::Live(connection) => Some(connection.geometry),
-            _ => None,
-        };
+        let geometry = access.observation_geometry().await;
         let observation = tokio::select! {
             biased;
             _ = access.stopped.cancelled() => bail!("display source retired"),
@@ -316,6 +341,7 @@ impl Resolved {
             }
             if let Input::Live(connection) = &state.input
                 && connection.release_pending.is_none()
+                && !state.resizing
             {
                 control.geometry = Some(connection.geometry);
             }
@@ -355,7 +381,12 @@ impl Resolved {
         let mut state = access.state.lock().unwrap();
         ensure!(!access.stopped.is_cancelled(), "display source retired");
         let principal = self.caller.principal()?;
-        let State { control, input, .. } = &mut *state;
+        let State {
+            control,
+            input,
+            resizing,
+            ..
+        } = &mut *state;
         let connection = match input {
             Input::Live(connection) => connection,
             Input::Closed if inspect => {
@@ -368,12 +399,13 @@ impl Resolved {
         };
         if inspect && connection.release_pending.is_some() {
             let mut control = control.snapshot();
-            control.geometry = Some(connection.geometry);
+            control.geometry = (!*resizing).then_some(connection.geometry);
             return Ok(DisplayResponse::Control { control });
         }
         connection.require_released()?;
         let geometry = connection.geometry;
         let generation = connection.generation;
+        let resizing = *resizing;
         let mut send_failed = false;
         let mut send = |events: &[DisplayInput]| {
             connection.send_group(events).map_err(|error| {
@@ -424,6 +456,7 @@ impl Resolved {
                         } => (Some(geometry), Some((modifiers, input))),
                         _ => unreachable!("focus action matched above"),
                     };
+                    ensure!(observed.is_none() || !resizing, "stale display geometry");
                     control.focus(client, observed, geometry, first, &mut send)?
                 }
                 DisplayAction::Input {
@@ -431,6 +464,7 @@ impl Resolved {
                     geometry: observed,
                     input,
                 } => {
+                    ensure!(!resizing, "stale display geometry");
                     control.input(
                         principal,
                         control_revision,
@@ -443,12 +477,14 @@ impl Resolved {
                 }
                 DisplayAction::Release { .. } => unreachable!("release has its own cleanup path"),
                 DisplayAction::Open {} => bail!("observation requires a stream"),
+                DisplayAction::Viewport {} => bail!("sizing requires a viewport stream"),
             };
-            snapshot.geometry = Some(geometry);
+            snapshot.geometry = (!resizing).then_some(geometry);
             Ok(DisplayResponse::Control { control: snapshot })
         })();
         if send_failed {
             state.retire_input(generation);
+            access.geometry_changed.notify_waiters();
         }
         result
     }
@@ -488,13 +524,18 @@ impl Access {
                 control: Control::new(creator),
                 input: Input::Unopened,
                 geometry_revision: 0,
+                resizing: false,
+                input_barrier: None,
             }),
+            sizing: viewport::Sizing::default(),
+            geometry_changed: tokio::sync::Notify::new(),
         }
     }
 
     pub(in crate::registry) fn stop(&self) {
         self.stopped.cancel();
         self.state.lock().unwrap().input = Input::Closed;
+        self.geometry_changed.notify_waiters();
     }
 
     async fn ensure_input(
@@ -515,6 +556,7 @@ impl Access {
                     .context("display input startup did not settle")?;
                 return Ok(());
             }
+            Err(_) if matches!(activation, Admission::Viewport) => self.starting.lock().await,
             Err(error) => return Err(error).context("display input is starting"),
         };
         if !self.needs_input(activation)? {
@@ -528,7 +570,8 @@ impl Access {
                 socket.write_all(&[1]).await?;
                 let greeting = Greeting::read(&mut socket).await?;
                 socket.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
-                socket.write_all(&[2, 0, 0, 1, 255, 255, 255, 33]).await?; // DesktopSize (-223).
+                // DesktopSize (-223) and Fence (-312) on the private input stream only.
+                socket.write_all(&[2, 0, 0, 2, 255, 255, 255, 33, 255, 255, 254, 200]).await?;
                 let mut first = PIXEL;
                 first[1] = 0;
                 socket.write_all(&first).await?;
@@ -579,9 +622,10 @@ impl Access {
                 _ = access.stopped.cancelled() => {},
                 _ = watch => {},
                 _ = access.release_when_writable(generation, &io) => {},
-                _ = observe_source::serve(read, sink(), |event| access.update(generation, event)) => {},
+                _ = observe_source::serve(read, sink(), true, |event| access.update(generation, event)) => {},
             }
             access.state.lock().unwrap().retire_input(generation);
+            access.geometry_changed.notify_waiters();
         });
         Ok(())
     }
@@ -594,7 +638,7 @@ impl Access {
             Input::Unopened => Ok(true),
             Input::Uncertain => Err(uncertain_previous_input()),
             Input::Closed => match activation {
-                Admission::Passive | Admission::Observation => Ok(false),
+                Admission::Passive | Admission::Observation | Admission::Viewport => Ok(false),
                 Admission::Focus => Ok(true),
                 Admission::AtRevision(expected) => {
                     ensure!(
@@ -615,6 +659,7 @@ impl Access {
                     io.write.writable().await?;
                     let mut state = self.state.lock().unwrap();
                     if self.stopped.is_cancelled() || state.resume_release(generation)? {
+                        self.sizing.changed.notify_one();
                         return Ok::<(), anyhow::Error>(());
                     }
                 }
@@ -645,12 +690,14 @@ impl Access {
         result
     }
 
-    fn update(&self, generation: u64, event: Update) -> io::Result<()> {
+    fn update(&self, generation: u64, event: Update<'_>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let State {
             control,
             input,
             geometry_revision,
+            input_barrier,
+            ..
         } = &mut *state;
         let Input::Live(connection) = input else {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -679,6 +726,7 @@ impl Access {
                 }
                 *geometry_revision = revision;
                 connection.geometry = next;
+                self.geometry_changed.notify_waiters();
                 Ok(())
             }
             Update::Complete if connection.release_pending.is_some() => {
@@ -686,6 +734,17 @@ impl Access {
                 Ok(())
             }
             Update::Complete => write_packet(&connection.io.write, &PIXEL),
+            Update::Fence(flags, data) if flags & FENCE_REQUEST != 0 => send_fence(
+                &connection.io.write,
+                flags & (FENCE_BEFORE | FENCE_AFTER),
+                data,
+            ),
+            Update::Fence(FENCE_BEFORE, data) if data.len() == 8 => {
+                *input_barrier = Some(u64::from_be_bytes(data.try_into().expect("resize barrier")));
+                self.geometry_changed.notify_waiters();
+                Ok(())
+            }
+            Update::Fence(_, _) => Ok(()),
         }
     }
 }
@@ -721,6 +780,15 @@ fn send_events(write: &OwnedWriteHalf, events: &[DisplayInput]) -> io::Result<()
         }
     }
     write_packet(write, &packet[..len])
+}
+
+fn send_fence(write: &OwnedWriteHalf, flags: u32, payload: &[u8]) -> io::Result<()> {
+    let mut packet = [0; 9 + FENCE_BYTES];
+    packet[0] = FENCE_MESSAGE;
+    packet[4..8].copy_from_slice(&flags.to_be_bytes());
+    packet[8] = payload.len() as u8;
+    packet[9..9 + payload.len()].copy_from_slice(payload);
+    write_packet(write, &packet[..9 + payload.len()])
 }
 
 fn write_packet(write: &OwnedWriteHalf, packet: &[u8]) -> io::Result<()> {

@@ -3,6 +3,51 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+/// Maximum framebuffer axis for a managed display, including at launch.
+pub const MANAGED_DISPLAY_MAX_AXIS: u16 = 4096;
+
+/// Encoded content-rectangle size on an admitted viewport-only stream.
+///
+/// The stream carries consecutive packets with no input or clipboard capability.
+/// Closing it withdraws the view; it does not change the last size on its own.
+pub type DisplayViewportPacket = [u8; 12];
+
+/// Encode a desired content rectangle in physical cells for the viewport stream.
+pub fn encode_viewport(size: crate::Size) -> DisplayViewportPacket {
+    let mut packet = [0; 12];
+    packet[..2].copy_from_slice(&size.cols.to_be_bytes());
+    packet[2..4].copy_from_slice(&size.rows.to_be_bytes());
+    packet[4..8].copy_from_slice(&size.cell_width.to_be_bytes());
+    packet[8..].copy_from_slice(&size.cell_height.to_be_bytes());
+    packet
+}
+
+/// Decode and validate one content rectangle and its managed pixel extent.
+pub fn decode_viewport(bytes: DisplayViewportPacket) -> Result<crate::Size> {
+    let size = crate::Size {
+        cols: u16::from_be_bytes([bytes[0], bytes[1]]),
+        rows: u16::from_be_bytes([bytes[2], bytes[3]]),
+        cell_width: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        cell_height: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+    };
+    viewport_pixels(size)?;
+    Ok(size)
+}
+
+/// Return the exact managed framebuffer extent, or reject an unsupported rectangle.
+pub fn viewport_pixels(size: crate::Size) -> Result<(u16, u16)> {
+    crate::valid_size(size)?;
+    let (width, height) = size
+        .pixel_extent()
+        .context("viewport dimensions overflow")?;
+    let limit = 32..=u32::from(MANAGED_DISPLAY_MAX_AXIS);
+    ensure!(
+        limit.contains(&width) && limit.contains(&height),
+        "managed viewport is outside framebuffer limits"
+    );
+    Ok((width as u16, height as u16))
+}
+
 /// Exact display identity in the owning session runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +203,8 @@ pub enum DisplayAction {
         /// Exact controller revision currently held by the caller.
         control_revision: u64,
     },
+    /// Opens a sizing-only stream for a visible foreground user attachment.
+    Viewport {},
 }
 
 impl DisplayRequest {
@@ -165,7 +212,9 @@ impl DisplayRequest {
     pub fn validate(&self) -> Result<()> {
         self.target.validate()?;
         let revision = match &self.action {
-            DisplayAction::Open {} | DisplayAction::Inspect {} => return Ok(()),
+            DisplayAction::Open {} | DisplayAction::Inspect {} | DisplayAction::Viewport {} => {
+                return Ok(());
+            }
             DisplayAction::Focus { geometry, input } => {
                 if let Some(geometry) = geometry {
                     geometry.validate()?;
@@ -240,6 +289,8 @@ pub enum DisplayResponse {
     /// Redundant releases may require no source write. This is not a native
     /// application or displayed-frame acknowledgement.
     Applied {},
+    /// Sizing-only stream admitted; changes are asynchronous, not presentation receipts.
+    ViewportOpened {},
 }
 
 /// The exact source geometry used to interpret input or an observed image.

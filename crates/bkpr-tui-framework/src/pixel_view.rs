@@ -39,8 +39,7 @@ impl Fit {
     /// Fit at the viewport's physical pixel metrics. Reject empty, overflowing or
     /// over-budget geometry instead of changing the source or silently reducing fidelity.
     pub fn new(source: (u32, u32), viewport: Size) -> Option<Self> {
-        let width = u32::from(viewport.cols).checked_mul(viewport.cell_width)?;
-        let height = u32::from(viewport.rows).checked_mul(viewport.cell_height)?;
+        let (width, height) = viewport.pixel_extent()?;
         let extent = aspect_fit(source, (width, height))?;
         let tile_count = u64::from(extent.0.div_ceil(TILE)) * u64::from(extent.1.div_ceil(TILE));
         if tile_count > crate::MAX_IMAGES as u64

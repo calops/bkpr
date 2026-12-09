@@ -134,7 +134,7 @@ pub(crate) enum ConnectionPurpose {
     Control,
     Observation,
     Bulk,
-    Display,
+    Display { rebaseline: bool },
 }
 
 /// Opens worker-owned streams without retaining attachment lifetime ownership.

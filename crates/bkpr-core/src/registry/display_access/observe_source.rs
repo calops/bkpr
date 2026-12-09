@@ -10,6 +10,11 @@ pub(super) const ZRLE: i32 = 16;
 pub(super) const DESKTOP_SIZE: i32 = -223;
 pub(super) const LAST_RECT: i32 = -224;
 pub(super) const CURSOR: i32 = -239;
+pub(super) const FENCE_MESSAGE: u8 = 248;
+pub(super) const FENCE_BYTES: usize = 64;
+pub(super) const FENCE_REQUEST: u32 = 1 << 31;
+pub(super) const FENCE_BEFORE: u32 = 1;
+pub(super) const FENCE_AFTER: u32 = 2;
 const MAX_NAME: usize = 4096;
 const MAX_RECTANGLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -58,15 +63,17 @@ impl Greeting {
     }
 }
 
-pub(super) enum Update {
+pub(super) enum Update<'a> {
     Resize(u16, u16),
     Complete,
+    Fence(u32, &'a [u8]),
 }
 
 pub(super) async fn serve(
     mut source: impl AsyncRead + Unpin,
     mut viewer: impl AsyncWrite + Unpin,
-    mut update: impl FnMut(Update) -> io::Result<()>,
+    input_fences: bool,
+    mut update: impl FnMut(Update<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut buffer = [0; 16 * 1024];
     let mut tag = [0];
@@ -123,6 +130,17 @@ pub(super) async fn serve(
                     return Err(invalid("RFB clipboard exceeds display policy"));
                 }
                 copy(&mut source, &mut tokio::io::sink(), &mut buffer, bytes).await?;
+            }
+            FENCE_MESSAGE if input_fences => {
+                let mut header = [0; 8];
+                source.read_exact(&mut header).await?;
+                let flags = u32::from_be_bytes(header[3..7].try_into().expect("fence flags"));
+                let count = usize::from(header[7]);
+                if count > FENCE_BYTES {
+                    return Err(invalid("RFB fence exceeds display policy"));
+                }
+                source.read_exact(&mut buffer[..count]).await?;
+                update(Update::Fence(flags, &buffer[..count]))?;
             }
             _ => return Err(invalid("unexpected display source message")),
         }
