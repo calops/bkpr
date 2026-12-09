@@ -169,6 +169,12 @@ enum Phase {
     Offline,
     Rejected,
 }
+struct DisplayedWindow {
+    workspace: String,
+    window: String,
+    focused: Option<String>,
+}
+
 struct Session {
     target: SessionTarget,
     generation: u64,
@@ -177,6 +183,7 @@ struct Session {
     identity: Option<SessionInfo>,
     owner: Option<Attachment>,
     app: Option<App>,
+    reconnect_window: Option<DisplayedWindow>,
     registry: Option<Pump<RegistrySnapshot>>,
     notifications: Option<crate::observation::Observer<bkpr_protocol::NotificationPage>>,
     catalog: Option<crate::observation::Observer<crate::catalog_updates::Update>>,
@@ -207,6 +214,7 @@ impl Session {
             identity: None,
             owner: None,
             app: None,
+            reconnect_window: None,
             registry: None,
             notifications: None,
             catalog: None,
@@ -874,6 +882,7 @@ impl Coordinator {
         let session = &mut self.sessions[index];
         session.present = false;
         session.identity = None;
+        session.reconnect_window = None;
         session.next_attempt = None;
         session.presentation = None;
         self.presentation_dirty = true;
@@ -928,6 +937,18 @@ impl Coordinator {
         session.notifications_attempted = false;
         let mut app = session.app.take();
         if let Some(app) = &mut app {
+            if matches!(session.target, SessionTarget::Remote(_)) {
+                session.reconnect_window = app
+                    .state
+                    .workspace
+                    .as_ref()
+                    .zip(app.state.window.as_ref())
+                    .map(|(workspace, window)| DisplayedWindow {
+                        workspace: workspace.clone(),
+                        window: window.clone(),
+                        focused: app.state.focused.clone(),
+                    });
+            }
             app.chat.cancel_file_action();
             app.backgrounded = true;
             app.cancel_composer_paste(None);
@@ -1471,6 +1492,12 @@ impl Coordinator {
                     app.namespace = (index as u64 + 1, completion.generation);
                     app.state.remote = self.sessions[index].target.provenance();
                     app.notification_source = Some(self.sessions[index].target.label());
+                    if let Some(window) = self.sessions[index].reconnect_window.take() {
+                        app.state.workspace = Some(window.workspace);
+                        app.state.window = Some(window.window);
+                        app.state.focused = window.focused;
+                        app.state.reconcile(&app.registry);
+                    }
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);
                     } else {

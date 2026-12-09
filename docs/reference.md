@@ -411,6 +411,7 @@ Connection errors show a short explanation in a centered popup within the sessio
 Use `Ctrl-b !` for the displayed session's diagnostic and `R` on its Sessions
 sidebar row to retry. A previously active attachment reconnects automatically
 after unintentional transport loss, with bounded backoff and fresh authority/snapshots.
+The TUI returns to the last displayed remote window if it still exists.
 The logical session remains pinned; a replacement identity is rejected and aliases
 of the same live session are deduplicated. Reconnect never repeats session bootstrap,
 takeover, input or ambiguous mutations. A lost accepted reply remains an
