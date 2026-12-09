@@ -1505,7 +1505,7 @@ impl Registry {
                         .cloned()
                         .with_context(|| terminal_unavailable(&state, &pane_id))?
                 };
-                if matches!(&request, PaneRequest::Attach { .. })
+                if matches!(&request, PaneRequest::Attach { .. } | PaneRequest::AttachDeferred { .. })
                     && pane
                         .shared
                         .finished

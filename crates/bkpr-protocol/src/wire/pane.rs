@@ -22,6 +22,11 @@ pub(super) fn write_pane_request(
             let offset = g::PaneRequestAttach::create(builder, spec);
             g::PaneRequest::create_pane_request_attach(builder, offset)
         }
+        PaneRequest::AttachDeferred { spec } => {
+            let spec = write_view_spec(builder, spec, budget, depth + 1)?;
+            let offset = g::PaneRequestAttachDeferred::create(builder, spec);
+            g::PaneRequest::create_pane_request_attach_deferred(builder, offset)
+        }
         PaneRequest::Update { view_id, spec } | PaneRequest::Activate { view_id, spec } => {
             let view_id = {
                 budget.bytes(view_id.len())?;
@@ -302,6 +307,9 @@ pub(super) fn read_pane_request(
         }
         g::PaneRequestRef::PaneRequestInspect(_value) => PaneRequest::Inspect,
         g::PaneRequestRef::PaneRequestAttach(value) => PaneRequest::Attach {
+            spec: read_view_spec(value.spec()?, budget, depth + 1)?,
+        },
+        g::PaneRequestRef::PaneRequestAttachDeferred(value) => PaneRequest::AttachDeferred {
             spec: read_view_spec(value.spec()?, budget, depth + 1)?,
         },
         g::PaneRequestRef::PaneRequestUpdate(value) => PaneRequest::Update {

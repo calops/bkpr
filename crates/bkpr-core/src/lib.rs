@@ -263,7 +263,7 @@ enum Mutation {
     Paste(String, Vec<u8>),
     PasteContents(String, Vec<ClipboardContent>, ClipboardLocation, bool),
     Key(String, KeyEvent, Option<u64>),
-    Mouse(String, MouseEvent),
+    Mouse(String, MouseEvent, Option<u64>),
     Focus(String, Option<u64>),
     Scroll {
         view_id: String,
@@ -300,7 +300,8 @@ fn release_cleanup(mutation: &Mutation) -> bool {
             MouseEvent {
                 action: bkpr_protocol::MouseAction::Release,
                 ..
-            }
+            },
+            _
         ) | Mutation::Focus(_, None)
     )
 }
@@ -346,7 +347,7 @@ fn completed_command(published: &Published, mutation: &Mutation) -> CommandResul
         "draining" | "exited" | "terminated"
     ) {
         if matches!(mutation, Mutation::Terminate | Mutation::Focus(..))
-            || matches!(mutation, Mutation::Mouse(_, event)
+            || matches!(mutation, Mutation::Mouse(_, event, _)
                 if event.action == bkpr_protocol::MouseAction::Release)
             || matches!(mutation, Mutation::Key(_, event, _)
                 if event.action == bkpr_protocol::KeyAction::Release)
@@ -734,7 +735,10 @@ impl Pane {
             client.ensure_active()?;
         }
         let view = match request {
-            Request::Inspect | Request::Attach { .. } | Request::Shutdown => None,
+            Request::Inspect
+            | Request::Attach { .. }
+            | Request::AttachDeferred { .. }
+            | Request::Shutdown => None,
             Request::Update { view_id, .. }
             | Request::Activate { view_id, .. }
             | Request::Detach { view_id }
@@ -927,11 +931,16 @@ impl Pane {
             Request::Attach { spec } if spec.visible && spec.interactive => {
                 Some(authority::next_activity())
             }
-            Request::Activate { .. } | Request::Focus { focused: true, .. } => {
-                Some(authority::next_activity())
-            }
+            Request::AttachDeferred { .. }
+            | Request::Activate { .. }
+            | Request::Focus { focused: true, .. } => Some(authority::next_activity()),
             Request::Key { event, .. }
                 if client.is_some() && event.action == bkpr_protocol::KeyAction::Press =>
+            {
+                Some(authority::next_activity())
+            }
+            Request::Mouse { event, .. }
+                if client.is_some() && event.action == bkpr_protocol::MouseAction::Press =>
             {
                 Some(authority::next_activity())
             }
@@ -940,6 +949,7 @@ impl Pane {
         let is_policy = matches!(
             &request,
             Request::Attach { .. }
+                | Request::AttachDeferred { .. }
                 | Request::Update { .. }
                 | Request::Activate { .. }
                 | Request::Pin { .. }
@@ -974,12 +984,20 @@ impl Pane {
             Request::Inspect | Request::Poll { .. } => {
                 unreachable!()
             }
-            Request::Attach { spec } => {
-                let id = self.shared.authority.lock().unwrap().attach_at(
-                    spec,
-                    client.clone(),
-                    activity.unwrap_or(0),
-                )?;
+            Request::Attach { .. } | Request::AttachDeferred { .. } => {
+                let mut authority = self.shared.authority.lock().unwrap();
+                let id = match request {
+                    Request::Attach { spec } => {
+                        authority.attach_at(spec, client, activity.unwrap_or(0))?
+                    }
+                    Request::AttachDeferred { spec } => authority.attach_deferred(
+                        spec,
+                        client.context("deferred activation requires a registered client")?,
+                        activity.expect("deferred attach activity"),
+                    )?,
+                    _ => unreachable!(),
+                };
+                drop(authority);
                 self.shared.changes.notify();
                 // This acknowledges desired policy, not an applied native resize.
                 // A completed retained scene has no receiver and remains viewable.
@@ -1095,7 +1113,7 @@ impl Pane {
             }
             Request::Mouse { view_id, event } => {
                 self.shared.authority.lock().unwrap().input(&view_id)?;
-                Ok(command(Mutation::Mouse(view_id, event))?.response())
+                Ok(command(Mutation::Mouse(view_id, event, activity))?.response())
             }
             Request::Focus { view_id, .. } => {
                 self.shared.authority.lock().unwrap().input(&view_id)?;
@@ -2115,7 +2133,7 @@ fn run_pane(
                     let mut live_input_view = None;
                     let outcome = (|| -> Result<CommandOutcome> {
                         let cleanup = release_cleanup(&command.mutation);
-                        let enqueue = |bytes, barrier, view_id: Option<&str>| {
+                        let validate_client = || {
                             if let Some(control) = &command.control {
                                 control.ensure_active()?;
                             }
@@ -2127,6 +2145,10 @@ fn run_pane(
                             {
                                 bail!("client attachment detached before input acceptance");
                             }
+                            Ok(())
+                        };
+                        let enqueue = |bytes, barrier, view_id: Option<&str>| {
+                            validate_client()?;
                             // Policy updates bypass request serialization. Recheck the
                             // exact target at the native acceptance boundary as well.
                             let authority = view_id.map(|_| shared.authority.lock().unwrap());
@@ -2135,6 +2157,47 @@ fn run_pane(
                             }
                             writer.enqueue(bytes, barrier)
                         };
+                        let mut enqueue_interactive =
+                            |terminal: &mut Terminal,
+                             view_id: &str,
+                             mut bytes: Vec<u8>,
+                             activity: Option<u64>| {
+                                validate_client()?;
+                                let mut authority = shared.authority.lock().unwrap();
+                                if !cleanup {
+                                    authority.input(view_id)?;
+                                }
+                                let fresh = activity.filter(|activity| {
+                                    *activity > focus_activity && authority.focus_eligible(view_id)
+                                });
+                                let take_focus =
+                                    fresh.is_some() && focused_view.as_deref() != Some(view_id);
+                                if take_focus {
+                                    let mut focus = terminal.encode_focus(true)?;
+                                    if !focus.is_empty() {
+                                        focus.append(&mut bytes);
+                                        bytes = focus;
+                                    }
+                                }
+                                let write = writer.enqueue(bytes, false)?;
+                                let activated = activity.is_some_and(|activity| {
+                                    authority.activate_view(view_id, activity)
+                                });
+                                if let Some(activity) = fresh {
+                                    authority.take_deferred_activation(view_id);
+                                    if take_focus {
+                                        focused_view = Some(view_id.to_owned());
+                                    }
+                                    authority.set_terminal_focus(Some(view_id), activity);
+                                    focus_activity = activity;
+                                }
+                                drop(authority);
+                                if activated {
+                                    let _ = shared.resize_wake.try_send(());
+                                    shared.changes.notify();
+                                }
+                                Ok::<_, anyhow::Error>(write)
+                            };
                         let mut write_id = None;
                         match command.mutation {
                             Mutation::Colors(update) => {
@@ -2225,79 +2288,60 @@ fn run_pane(
                                 }
                             }
                             Mutation::Key(view_id, event, activity) => {
-                                let mut bytes = terminal.encode_key(&event)?;
+                                let bytes = terminal.encode_key(&event)?;
                                 if !bytes.is_empty() {
-                                    let fresh =
-                                        activity.is_some_and(|activity| activity > focus_activity);
-                                    let take_focus = fresh
-                                        && focused_view.as_ref() != Some(&view_id)
-                                        && shared
-                                            .authority
-                                            .lock()
-                                            .unwrap()
-                                            .views
-                                            .get(&view_id)
-                                            .is_some_and(|view| {
-                                                view.spec.visible && view.spec.interactive
-                                            });
-                                    if take_focus {
-                                        let mut focus = terminal.encode_focus(true)?;
-                                        if !focus.is_empty() {
-                                            focus.append(&mut bytes);
-                                            bytes = focus;
-                                        }
-                                    }
-                                    write_id = Some(enqueue(bytes, false, Some(&view_id))?);
-                                    if let Some(activity) = activity {
-                                        let mut authority = shared.authority.lock().unwrap();
-                                        let activated = authority.activate_view(&view_id, activity);
-                                        if take_focus {
-                                            authority.set_terminal_focus(Some(&view_id), activity);
-                                            focused_view = Some(view_id.clone());
-                                        }
-                                        drop(authority);
-                                        if activated {
-                                            let _ = shared.resize_wake.try_send(());
-                                            shared.changes.notify();
-                                        }
-                                        if take_focus
-                                            || fresh && focused_view.as_ref() == Some(&view_id)
-                                        {
-                                            focus_activity = activity;
-                                        }
-                                    }
+                                    write_id = Some(enqueue_interactive(
+                                        &mut terminal,
+                                        &view_id,
+                                        bytes,
+                                        activity,
+                                    )?);
                                     if event.action != bkpr_protocol::KeyAction::Release {
                                         live_input_view = Some(view_id);
                                     }
                                 }
                             }
-                            Mutation::Mouse(view_id, event) => {
+                            Mutation::Mouse(view_id, event, activity) => {
                                 let bytes = terminal.encode_mouse(&event)?;
                                 if !bytes.is_empty() {
-                                    write_id = Some(enqueue(bytes, false, Some(&view_id))?);
+                                    write_id = Some(enqueue_interactive(
+                                        &mut terminal,
+                                        &view_id,
+                                        bytes,
+                                        activity,
+                                    )?);
                                 }
                             }
                             Mutation::Focus(view_id, activity) => {
                                 let is_current = focused_view.as_ref() == Some(&view_id);
-                                let focused = activity.is_some();
-                                if activity.is_none_or(|activity| activity > focus_activity) {
-                                    if focused {
-                                        shared.authority.lock().unwrap().input(&view_id)?;
-                                    }
-                                    if focused != is_current {
-                                        let bytes = terminal.encode_focus(focused)?;
-                                        if !bytes.is_empty() {
-                                            write_id = Some(enqueue(bytes, false, Some(&view_id))?);
+                                validate_client()?;
+                                let mut authority = shared.authority.lock().unwrap();
+                                if let Some(activity) = activity {
+                                    authority.input(&view_id)?;
+                                    if authority.focus_eligible(&view_id) {
+                                        let activity = authority
+                                            .take_deferred_activation(&view_id)
+                                            .unwrap_or(activity);
+                                        if activity <= focus_activity {
+                                            return Ok(CommandOutcome::Applied(None));
                                         }
-                                        focused_view = focused.then_some(view_id);
-                                        shared.authority.lock().unwrap().set_terminal_focus(
-                                            focused_view.as_deref(),
-                                            activity.unwrap_or_default(),
-                                        );
-                                    }
-                                    if let Some(activity) = activity {
+                                        if !is_current {
+                                            let bytes = terminal.encode_focus(true)?;
+                                            if !bytes.is_empty() {
+                                                write_id = Some(writer.enqueue(bytes, false)?);
+                                            }
+                                            focused_view = Some(view_id.clone());
+                                        }
+                                        authority.set_terminal_focus(Some(&view_id), activity);
                                         focus_activity = activity;
                                     }
+                                } else if is_current {
+                                    let bytes = terminal.encode_focus(false)?;
+                                    if !bytes.is_empty() {
+                                        write_id = Some(writer.enqueue(bytes, false)?);
+                                    }
+                                    focused_view = None;
+                                    authority.set_terminal_focus(None, 0);
                                 }
                             }
                             Mutation::Scroll { view_id, delta } => {

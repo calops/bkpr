@@ -88,7 +88,14 @@ pub enum PaneRequest {
         /// Initial view policy.
         spec: ViewSpec,
     },
-    /// Replace policy without claiming sizing activity; does not wait for native resize.
+    /// Reserve an activation at attach admission without making the view eligible.
+    /// The first eligible Update and Focus use that order; Activate takes a fresh order.
+    AttachDeferred {
+        #[serde(flatten)]
+        /// Initial hidden, non-interactive policy without clipboard access.
+        spec: ViewSpec,
+    },
+    /// Replace policy without new sizing activity; may apply a deferred attach's reservation.
     Update {
         /// Attachment whose policy is being replaced.
         view_id: String,

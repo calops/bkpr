@@ -223,8 +223,10 @@ fn graphical_replacement_confirmation_cannot_follow_a_focus_handoff() {
     authority.update(&a, spec(), None).unwrap();
     assert!(authority.terminal_focus().is_none());
     authority.update(&a, terminal, None).unwrap();
+    assert!(authority.terminal_focus().is_none());
     assert!(!authority.matches_terminal_focus(&original));
 
+    authority.set_terminal_focus(Some(&a), next_activity());
     let reconfirmed = authority.terminal_focus().unwrap();
     authority.set_terminal_focus(Some(&b), next_activity());
     assert!(!authority.matches_terminal_focus(&reconfirmed));
@@ -232,6 +234,113 @@ fn graphical_replacement_confirmation_cannot_follow_a_focus_handoff() {
         &authority.terminal_focus().unwrap().client,
         &lease(&second)
     ));
+}
+
+#[test]
+fn delayed_terminal_projection_cannot_displace_a_newer_client() {
+    let server = Server::new("deferred-terminal");
+    let a = server.register();
+    let b = server.register();
+    assert_eq!(server.activate(&a, false)["ok"], true);
+    assert_eq!(server.activate(&b, false)["ok"], true);
+    let pane_id = server.spawn();
+    let pane = server.registry.inner.state.lock().unwrap().live[&pane_id].clone();
+    let send = |client, request| {
+        let response = server.managed(
+            client,
+            Operation::Pane {
+                pane_id: pane_id.clone(),
+                request,
+            },
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        response["result"].clone()
+    };
+    let owners = || {
+        let authority = pane.shared.authority.lock().unwrap();
+        (
+            authority.owner().map(|(id, _)| id.to_owned()),
+            authority.terminal_focus().map(|focus| focus.view),
+        )
+    };
+    let mut visible = spec();
+    visible.kitty_graphics = true;
+    let mut hidden = visible.clone();
+    hidden.visible = false;
+    hidden.interactive = false;
+    hidden.clipboard = false;
+    let delayed = send(
+        &a,
+        PaneRequest::AttachDeferred {
+            spec: hidden.clone(),
+        },
+    )["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(owners(), (None, None));
+    let current = send(
+        &b,
+        PaneRequest::Attach {
+            spec: visible.clone(),
+        },
+    )["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &b,
+        PaneRequest::Focus {
+            view_id: current.clone(),
+            focused: true,
+        },
+    );
+
+    send(
+        &a,
+        PaneRequest::Update {
+            view_id: delayed.clone(),
+            spec: visible.clone(),
+        },
+    );
+    send(
+        &a,
+        PaneRequest::Focus {
+            view_id: delayed.clone(),
+            focused: true,
+        },
+    );
+    let incumbent = (Some(current.clone()), Some(current));
+    assert_eq!(owners(), incumbent);
+
+    let passive = send(&a, PaneRequest::Attach { spec: hidden })["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &a,
+        PaneRequest::Update {
+            view_id: passive,
+            spec: visible.clone(),
+        },
+    );
+    assert_eq!(owners(), incumbent);
+
+    send(
+        &a,
+        PaneRequest::Activate {
+            view_id: delayed.clone(),
+            spec: visible,
+        },
+    );
+    send(
+        &a,
+        PaneRequest::Focus {
+            view_id: delayed.clone(),
+            focused: true,
+        },
+    );
+    assert_eq!(owners(), (Some(delayed.clone()), Some(delayed)));
 }
 
 #[test]

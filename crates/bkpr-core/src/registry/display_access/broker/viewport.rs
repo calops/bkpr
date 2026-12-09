@@ -87,34 +87,49 @@ impl Viewport {
         }
     }
 
+    fn update_lease(
+        authority: &mut Authority,
+        client: &Arc<ClientLease>,
+        id: &mut Option<String>,
+        admission: u64,
+        size: Size,
+        activate: bool,
+    ) -> Result<()> {
+        if let Some(id) = id {
+            authority.resize_without_activity(id, size)?;
+            if activate {
+                authority.activate_view(id, next_activity());
+            }
+        } else {
+            *id = Some(authority.attach_at(
+                ViewSpec {
+                    size,
+                    visible: true,
+                    interactive: true,
+                    input: false,
+                    clipboard: false,
+                    kitty_graphics: false,
+                },
+                Some(client.clone()),
+                admission,
+            )?);
+        }
+        Ok(())
+    }
+
     fn update(&mut self, size: Size, activate: bool) -> Result<()> {
         ensure!(self.client.role_connected(), "display attachment ended");
         let sizing = &self.source.access.sizing;
         {
             let mut authority = sizing.authority.lock().unwrap();
-            if let Some(id) = &self.id {
-                authority.resize_without_activity(id, size)?;
-                if activate {
-                    authority.activate_view(id, next_activity());
-                }
-            } else {
-                self.id = Some(authority.attach_at(
-                    ViewSpec {
-                        size,
-                        visible: true,
-                        interactive: true,
-                        input: false,
-                        clipboard: false,
-                        kitty_graphics: false,
-                    },
-                    Some(self.client.clone()),
-                    if activate {
-                        next_activity()
-                    } else {
-                        self.activity
-                    },
-                )?);
-            }
+            Self::update_lease(
+                &mut authority,
+                &self.client,
+                &mut self.id,
+                self.activity,
+                size,
+                activate,
+            )?;
         }
         sizing.started.get_or_init(|| {
             let source = self.source.clone();

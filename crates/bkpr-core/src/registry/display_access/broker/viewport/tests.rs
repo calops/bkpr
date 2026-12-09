@@ -2,6 +2,46 @@ use super::{super::tests::start, super::write_packet, *};
 use std::{future::poll_fn, task::Poll};
 use tokio::io::AsyncWriteExt;
 
+#[test]
+fn delayed_first_viewport_packet_cannot_displace_a_newer_client() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = crate::registry::Registry::open(&root.path().join("state")).unwrap();
+    let (a, _a_socket) = registry.test_role_client();
+    let (b, _b_socket) = registry.test_role_client();
+    let mut authority = Authority::default();
+    let first = Size {
+        cols: 60,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let second = Size { cols: 90, ..first };
+    let early = next_activity();
+    let mut delayed = None;
+    let mut current = None;
+    Viewport::update_lease(
+        &mut authority,
+        &b,
+        &mut current,
+        next_activity(),
+        second,
+        false,
+    )
+    .unwrap();
+    // Both clients use the same local update pathway; pretend A's first packet carried
+    // an activation bit because it was coalesced during admission.
+    Viewport::update_lease(&mut authority, &a, &mut delayed, early, first, true).unwrap();
+    assert_eq!(
+        authority.owner(),
+        Some((current.as_deref().unwrap(), second))
+    );
+    Viewport::update_lease(&mut authority, &a, &mut delayed, early, first, true).unwrap();
+    assert_eq!(
+        authority.owner(),
+        Some((delayed.as_deref().unwrap(), first))
+    );
+}
+
 fn attach(sizing: &Sizing, width: u16, height: u16) -> String {
     sizing
         .authority

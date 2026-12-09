@@ -280,15 +280,14 @@ async fn send_sizes(
     mut desired: watch::Receiver<Option<Sizing>>,
 ) -> Result<()> {
     'activations: loop {
-        let activation = loop {
-            let request = *desired.borrow_and_update();
-            if let Some(request) = request {
-                break request.activation;
+        loop {
+            if desired.borrow_and_update().is_some() {
+                break;
             }
             if desired.changed().await.is_err() {
                 return Ok(());
             }
-        };
+        }
         let open = endpoint.open_viewport(target.clone(), &publisher.cancellation);
         tokio::pin!(open);
         let mut stream = loop {
@@ -311,12 +310,10 @@ async fn send_sizes(
                 break;
             };
             if sent != Some(request) {
-                let previous = sent.map_or(activation, |previous: Sizing| previous.activation);
+                let activate =
+                    sent.is_some_and(|previous: Sizing| request.activation != previous.activation);
                 stream
-                    .write_all(&encode_viewport(
-                        request.size,
-                        request.activation != previous,
-                    ))
+                    .write_all(&encode_viewport(request.size, activate))
                     .await?;
                 sent = Some(request);
             }

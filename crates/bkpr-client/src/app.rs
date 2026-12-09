@@ -1866,20 +1866,29 @@ impl App {
     fn apply_registry_update(&mut self, update: RegistryUpdate, selected: bool) {
         let selection = update.gui_selection.filter(|hint| {
             selected
-                && self.host_focused
                 && !self.backgrounded
                 && !self.options.read_only
                 && self.colors.graphics.supported()
-                && self.state.form.is_none()
+                && self.application_has_focus()
+                && !self.state.prefix
                 && !self.chat.visible()
-                && self.sidebar_menu.is_none()
+                && self.role_prompt().is_none()
+                && self.overlays.keyboard_owner().is_none()
                 && self.state.workspace.as_ref() == Some(&hint.workspace_id)
                 && self.state.focused.as_ref() == Some(&hint.from_pane)
-                && hint.from_view.as_ref().is_none_or(|id| {
-                    self.views
-                        .get(&hint.from_pane)
-                        .is_some_and(|view| view.view == *id && !view.retirement_requested)
-                })
+                && match &hint.from_view {
+                    Some(id) => self.views.get(&hint.from_pane).is_some_and(|view| {
+                        view.view == *id
+                            && view.spec.input
+                            && view.spec.visible
+                            && !view.retirement_requested
+                    }),
+                    None => self.registry.graphical_panes.iter().any(|pane| {
+                        pane.id == hint.from_pane
+                            && pane.managed
+                            && Some(&pane.window_id) == self.state.window.as_ref()
+                    }),
+                }
                 && update
                     .registry
                     .workspaces
@@ -3496,14 +3505,21 @@ impl App {
                 if !self.jobs.contains(&key) && !self.jobs.is_full() && !self.pane_retiring(id) {
                     let socket = self.socket.to_owned();
                     let pane = id.clone();
+                    let defer_activation =
+                        foreground && spec.interactive && self.lease_pending.contains(id);
                     if let Err(error) = self.jobs.submit(key, move || {
-                        attach(&socket, &pane, spec).map(|attached| Background::Attached {
-                            pane,
-                            attached: Box::new(attached),
+                        attach(&socket, &pane, spec, defer_activation).map(|attached| {
+                            Background::Attached {
+                                pane,
+                                attached: Box::new(attached),
+                            }
                         })
                     }) {
                         self.fail_view(id.clone(), "Couldn't start loading this pane.", &error);
                     } else {
+                        if defer_activation {
+                            self.lease_pending.remove(id);
+                        }
                         self.begin_pane_attach(id, local);
                     }
                 }
@@ -6504,6 +6520,9 @@ impl App {
             }
             return Err(error);
         }
+        if action == MouseAction::Press && frame.mouse_reporting {
+            self.lease_pending.remove(pane);
+        }
         let pointer = if deferred {
             None
         } else {
@@ -6602,13 +6621,23 @@ impl App {
 
 // Runs exclusively on the bounded background pool. Attach starts ineligible:
 // a stale or slow initial poll must never acquire hidden size/device authority.
-fn attach(socket: &Endpoint, pane: &str, mut spec: ViewSpec) -> Result<Attached> {
+fn attach(
+    socket: &Endpoint,
+    pane: &str,
+    mut spec: ViewSpec,
+    defer_activation: bool,
+) -> Result<Attached> {
     spec.visible = false;
     spec.interactive = false;
     spec.clipboard = false;
+    let request = if defer_activation {
+        PaneRequest::AttachDeferred { spec: spec.clone() }
+    } else {
+        PaneRequest::Attach { spec: spec.clone() }
+    };
     let payload = socket.checked(Operation::Pane {
         pane_id: pane.into(),
-        request: PaneRequest::Attach { spec: spec.clone() },
+        request,
     })?;
     let result: AttachResult = serde_json::from_value(payload)
         .map_err(|error| transport::mark_outcome_unknown(error.into()))?;
@@ -11191,6 +11220,68 @@ pub(super) mod tests {
             pending: false,
         });
     }
+
+    #[test]
+    fn queued_gui_hint_cannot_switch_windows_under_the_keyboard_sidebar() {
+        for sidebar_active in [false, true] {
+            let (mut app, _) = fixture();
+            unavailable_fixture(&mut app);
+            let query = String::from_utf8(app.colors.graphics.begin()).unwrap();
+            let id = query
+                .split_once("Gi=")
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap();
+            assert!(
+                app.colors
+                    .graphics
+                    .consume_tagged(format!("graphics;Gi={id};OK").as_bytes())
+            );
+            let pane = app.state.focused.clone().unwrap();
+            let workspace = app.state.workspace.clone().unwrap();
+            let original_window = app.state.window.clone().unwrap();
+            attach_named_fixture(&mut app, &pane, "origin-view");
+            app.state.sidebar.active = sidebar_active;
+            let mut registry = app.registry.clone();
+            registry.revision += 1;
+            registry.workspaces[0].windows.push(Window {
+                id: "gui-window".into(),
+                name: "Graphical app".into(),
+                revision: 1,
+                layout: Some(LayoutNode::Graphical {
+                    pane_id: "gui-pane".into(),
+                }),
+            });
+            let revision = registry.revision;
+            app.apply_registry_update(
+                RegistryUpdate {
+                    registry,
+                    gui_selection: Some(bkpr_protocol::GuiSelection {
+                        revision,
+                        workspace_id: workspace,
+                        from_pane: pane.clone(),
+                        from_view: Some("origin-view".into()),
+                        window_id: "gui-window".into(),
+                        pane_id: "gui-pane".into(),
+                    }),
+                },
+                true,
+            );
+            assert_eq!(app.registry.workspaces[0].windows.len(), 2);
+            if sidebar_active {
+                assert_eq!(app.state.window.as_deref(), Some(original_window.as_str()));
+                assert_eq!(app.state.focused.as_deref(), Some(pane.as_str()));
+                assert!(app.state.sidebar.active);
+                assert!(app.layout_activation_pending.is_none());
+            } else {
+                assert_eq!(app.state.window.as_deref(), Some("gui-window"));
+                assert_eq!(app.state.focused.as_deref(), Some("gui-pane"));
+            }
+        }
+    }
+
     #[test]
     fn rejected_scene_keeps_metadata_frame_resources_and_clipboard_unchanged() {
         for invalid_baseline in [true, false] {

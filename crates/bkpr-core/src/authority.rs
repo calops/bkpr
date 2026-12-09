@@ -26,6 +26,7 @@ pub struct ViewRecord {
     pub spec: ViewSpec,
     /// Monotonic activity order used for owner selection.
     pub activity: u64,
+    deferred_activation: Option<u64>,
     /// Inspection lifetime changes only when visibility is revoked/restored;
     /// sizing activity and independent capability updates do not retire a drag.
     pub(crate) inspection_epoch: u64,
@@ -73,7 +74,33 @@ pub struct Authority {
 }
 impl Authority {
     pub(crate) fn set_terminal_focus(&mut self, view: Option<&str>, activity: u64) {
-        self.terminal_focus = view.map(|view| (view.to_owned(), activity));
+        if self
+            .terminal_focus
+            .as_ref()
+            .is_some_and(|(current, _)| Some(current.as_str()) == view)
+        {
+            return;
+        }
+        self.terminal_focus = view
+            .filter(|id| {
+                self.views.get(*id).is_some_and(|view| {
+                    view.client.is_some()
+                        && view.spec.input
+                        && view.spec.kitty_graphics
+                        && eligible(view)
+                })
+            })
+            .map(|id| (id.to_owned(), activity));
+    }
+
+    pub(crate) fn focus_eligible(&self, id: &str) -> bool {
+        self.views
+            .get(id)
+            .is_some_and(|view| view.spec.input && eligible(view))
+    }
+
+    pub(crate) fn take_deferred_activation(&mut self, id: &str) -> Option<u64> {
+        self.views.get_mut(id)?.deferred_activation.take()
     }
 
     pub(crate) fn terminal_focus(&self) -> Option<TerminalFocus> {
@@ -139,13 +166,36 @@ impl Authority {
         client: Option<Arc<crate::registry::sessions::ClientLease>>,
         activity: u64,
     ) -> Result<String> {
+        self.attach_with_activation(spec, client, activity, false)
+    }
+
+    pub(crate) fn attach_deferred(
+        &mut self,
+        spec: ViewSpec,
+        client: Arc<crate::registry::sessions::ClientLease>,
+        activity: u64,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            !spec.visible && !spec.interactive && !spec.clipboard,
+            "deferred activation requires a hidden view without sizing or clipboard authority"
+        );
+        self.attach_with_activation(spec, Some(client), activity, true)
+    }
+
+    fn attach_with_activation(
+        &mut self,
+        spec: ViewSpec,
+        client: Option<Arc<crate::registry::sessions::ClientLease>>,
+        admission: u64,
+        deferred: bool,
+    ) -> Result<String> {
         if let Some(client) = &client {
             client.ensure_active()?;
         }
         valid_size(spec.size)?;
         let id = Uuid::new_v4().to_string();
         let activity = if spec.visible && spec.interactive {
-            activity
+            admission
         } else {
             0
         };
@@ -157,6 +207,7 @@ impl Authority {
                 client,
                 spec,
                 activity,
+                deferred_activation: deferred.then_some(admission),
                 inspection_epoch: 1,
                 scrollback_offset: 0,
                 last_seen: Instant::now(),
@@ -185,20 +236,29 @@ impl Authority {
         }
         if !spec.visible || !spec.interactive {
             view.activity = 0;
-        } else if let Some(activity) = activity
-            && activity > self.latest_activation
-        {
-            self.latest_activation = activity;
-            view.activity = activity;
+            view.deferred_activation = None;
+        } else {
+            let candidate = if activity.is_some() {
+                view.deferred_activation = None;
+                activity
+            } else if !view.spec.visible || !view.spec.interactive {
+                view.deferred_activation
+            } else {
+                None
+            };
+            if let Some(activity) = candidate.filter(|activity| *activity > self.latest_activation)
+            {
+                self.latest_activation = activity;
+                view.activity = activity;
+            }
         }
-        if let Some((focused, generation)) = &mut self.terminal_focus
-            && focused == id
-            && (view.spec.kitty_graphics != spec.kitty_graphics
-                || view.spec.input != spec.input
-                || view.spec.visible != spec.visible
-                || view.spec.interactive != spec.interactive)
+        if self
+            .terminal_focus
+            .as_ref()
+            .is_some_and(|(focused, _)| focused == id)
+            && !(spec.input && spec.kitty_graphics && spec.visible && spec.interactive)
         {
-            *generation = next_activity();
+            self.terminal_focus = None;
         }
         view.spec = spec;
         view.last_seen = Instant::now();

@@ -223,7 +223,7 @@ impl InputFailure {
         };
         let (name, view) = match request {
             PaneRequest::Inspect => ("inspect", None),
-            PaneRequest::Attach { .. } => ("attach", None),
+            PaneRequest::Attach { .. } | PaneRequest::AttachDeferred { .. } => ("attach", None),
             PaneRequest::Update { view_id, .. } => ("update", Some(view_id)),
             PaneRequest::Activate { view_id, .. } => ("activate", Some(view_id)),
             PaneRequest::Detach { view_id } => ("detach", Some(view_id)),
