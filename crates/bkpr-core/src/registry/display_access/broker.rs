@@ -207,6 +207,7 @@ impl State {
 
 pub(crate) struct Resolved {
     source: Arc<GraphicalSource>,
+    source_id: String,
     caller: Caller,
     action: DisplayAction,
     recipient: Option<Holder>,
@@ -259,6 +260,7 @@ impl Registry {
         };
         Ok(Resolved {
             source,
+            source_id: identity.id,
             caller,
             action: request.action,
             recipient,
@@ -269,6 +271,10 @@ impl Registry {
 impl Resolved {
     pub(crate) fn is_open(&self) -> bool {
         matches!(self.action, DisplayAction::Open {})
+    }
+
+    pub(crate) fn source_id(&self) -> &str {
+        &self.source_id
     }
 
     pub(crate) fn is_viewport(&self) -> bool {

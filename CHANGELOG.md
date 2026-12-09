@@ -22,6 +22,7 @@
 * **tui:** claim PTY and managed graphical pane sizing on deliberate attach, show or interaction. Already-focused Kitty windows no longer need to lose and regain focus before sizing. Passive viewers and repaint don't claim ownership ([#172](https://github.com/calops/bkpr/issues/172)).
 * **rfb:** prefer lossless Tight for graphical panes and screenshots. Sources that don't support it can still use ZRLE or Raw.
 * **tui:** use smaller lossless uploads for wide, shallow damage in eligible native-size graphical panes. Other updates still use tiles.
+* **tui:** overlap one lossless framebuffer request on managed graphical panes. Source resize opens a fresh observation without restarting the display.
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
@@ -31,6 +32,7 @@
 
 * **mobile:** keep the current view when switching apps. Chat resyncs in place; terminal input stays paused until explicitly resumed.
 * **tui:** preserve activation order when pane views finish opening late, deliver a reclaiming terminal click after its focus report, and keep late graphical launch hints from taking over keyboard-owned surfaces.
+* **tui:** recover graphical panes after resize when the daemon is still freeing the old viewer slot.
 * **ssh:** explain native protocol mismatches before session lookup or takeover, and show how to select matching builds. A legacy SSH diagnostic never clears an unknown startup outcome ([#176](https://github.com/calops/bkpr/issues/176)).
 
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).

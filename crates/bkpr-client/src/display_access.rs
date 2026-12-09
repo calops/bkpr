@@ -1,9 +1,12 @@
 use super::{ConnectionPurpose, DetachedBeforeDispatch, Endpoint, Inflight, Lease};
 use crate::transport::{
-    DISPLAY_RECEIPT_LIMIT, checked_payload_response, mark_outcome_unknown, request_frame_async,
+    DISPLAY_RECEIPT_LIMIT, RequestBusy, checked_payload_response, mark_outcome_unknown,
+    request_frame_async,
 };
 use anyhow::{Context, Result, bail, ensure};
-use bkpr_protocol::display::{DisplayAction, DisplayRequest, DisplayResponse, DisplayTarget};
+use bkpr_protocol::display::{
+    DisplayAction, DisplayRequest, DisplayResponse, DisplayTarget, OBSERVER_RESERVATION_PREFIX,
+};
 use bkpr_protocol::{Operation, Payload, wire};
 use std::{
     io,
@@ -13,9 +16,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+const REBASELINE_TIMEOUT: Duration = Duration::from_secs(10);
+const REBASELINE_BACKOFF: Duration = Duration::from_millis(25);
+const REBASELINE_BACKOFF_MAX: Duration = Duration::from_millis(200);
 
 /// Shared RFB observation through a registered Bkpr attachment.
 ///
@@ -75,6 +84,7 @@ impl Endpoint {
             DisplayAction::Open {},
             ConnectionPurpose::Display { rebaseline: false },
             cancellation,
+            None,
         )
         .await
     }
@@ -84,13 +94,43 @@ impl Endpoint {
         target: DisplayTarget,
         cancellation: &CancellationToken,
     ) -> Result<DisplayStream> {
-        self.open_display_stream(
-            target,
-            DisplayAction::Open {},
-            ConnectionPurpose::Display { rebaseline: true },
-            cancellation,
-        )
-        .await
+        self.reopen_display_until(target, cancellation, Instant::now() + REBASELINE_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn reopen_display_until(
+        &self,
+        target: DisplayTarget,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<DisplayStream> {
+        let mut backoff = REBASELINE_BACKOFF;
+        loop {
+            let result = self
+                .open_display_stream(
+                    target.clone(),
+                    DisplayAction::Open {},
+                    ConnectionPurpose::Display { rebaseline: true },
+                    cancellation,
+                    Some(deadline),
+                )
+                .await;
+            match result {
+                Err(error)
+                    if error.downcast_ref::<RequestBusy>().is_some_and(|busy| {
+                        busy.target_id.strip_prefix(OBSERVER_RESERVATION_PREFIX)
+                            == Some(target.source_id.as_str())
+                    }) => {}
+                other => return other,
+            }
+            tokio::select! {
+                biased;
+                _ = self.lease.cancellation.cancelled() => return Err(DetachedBeforeDispatch.into()),
+                _ = cancellation.cancelled() => bail!("display rebaseline cancelled"),
+                _ = sleep_until(deadline.min(Instant::now() + backoff)) => {}
+            }
+            backoff = (backoff * 2).min(REBASELINE_BACKOFF_MAX);
+        }
     }
 
     pub(crate) async fn open_viewport(
@@ -103,6 +143,7 @@ impl Endpoint {
             DisplayAction::Viewport {},
             ConnectionPurpose::Observation,
             cancellation,
+            None,
         )
         .await
     }
@@ -113,6 +154,7 @@ impl Endpoint {
         action: DisplayAction,
         purpose: ConnectionPurpose,
         cancellation: &CancellationToken,
+        deadline: Option<Instant>,
     ) -> Result<DisplayStream> {
         let sizing = matches!(action, DisplayAction::Viewport {});
         self.ensure_live()?;
@@ -164,6 +206,16 @@ impl Endpoint {
                 mark_outcome_unknown(anyhow::anyhow!("display admission cancelled"))
             } else {
                 anyhow::anyhow!("display admission cancelled before dispatch")
+            }),
+            _ = async {
+                match deadline {
+                    Some(deadline) => sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(if dispatched.load(Ordering::Relaxed) {
+                mark_outcome_unknown(anyhow::anyhow!("display rebaseline admission timed out"))
+            } else {
+                anyhow::anyhow!("display rebaseline admission timed out before dispatch")
             }),
             result = open => result,
         }

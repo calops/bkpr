@@ -4,7 +4,9 @@ Headless viewer over one already-connected Tokio byte stream. Owns RFB negotiati
 
 `authenticate_stream()` is the broker entry point. It negotiates security without sending `ClientInit` and returns the original stream, including its buffers. Both entry points require `VncAuth` with a password and `None` without one. Neither authenticates the remote endpoint or grants access to the display.
 
-`Client::next_update()` publishes at an RFB message boundary, not a decoded tile. Canceling the wait keeps its pending request and partial state; the framebuffer is unavailable until a complete update. Drop the client to stop the decoder/network tasks. `Update` borrows pixels; a consumer retaining them across updates copies only what it needs. Prefer lossless Tight, with ZRLE, Raw and CopyRect available. Never advertise JPEG quality or request more than one update at a time. The upstream cursor pseudo-encoding supplies shape and hotspot, not an absolute pointer position.
+`Client::next_update()` publishes at an RFB message boundary, not a decoded tile. Canceling the wait keeps its pending request and partial state; the framebuffer is unavailable until a complete update. Drop the client to stop the decoder/network tasks. `Update` borrows pixels; a consumer retaining them across updates copies only what it needs. Prefer lossless Tight, with ZRLE, Raw and CopyRect available. Never advertise JPEG quality. The upstream cursor pseudo-encoding supplies shape and hotspot, not an absolute pointer position.
+
+Ordinary connections issue demand at completion. `connect_with_overlap()` is for known sources that process a late incremental request only after the current response. It can queue one successor after the first pixel delta of a post-baseline response. This doesn't add a decoded-frame queue. Empty and cursor-only updates don't earn more credit. DesktopSize closes that observation immediately; only a new stream can establish the next full baseline.
 
 Use `CursorMode::ServerPainted` for consumers that only render framebuffer pixels. The shape option advertises viewer-side rendering, not coordinates, and can remove the pointer from the server framebuffer.
 

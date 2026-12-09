@@ -1,11 +1,25 @@
 use super::{PendingResponse, Registry, authenticated_peer, peer_connected, send_native};
 use anyhow::{Context, Result, bail, ensure};
-use bkpr_protocol::{AgentRequest, Operation, Payload, display::DisplayResponse};
+use bkpr_protocol::{
+    AgentRequest, Operation, Payload,
+    display::{DisplayResponse, OBSERVER_RESERVATION_PREFIX},
+};
 use std::{io, os::unix::net::UnixStream, sync::LazyLock};
 use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
+
+#[derive(Debug)]
+pub(super) struct ObservationBusy(pub(super) String);
+
+impl std::fmt::Display for ObservationBusy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("graphical display stream capacity reached")
+    }
+}
+
+impl std::error::Error for ObservationBusy {}
 
 pub(super) struct Workers {
     runtime: LazyLock<io::Result<Runtime>>,
@@ -68,16 +82,25 @@ pub(super) fn serve(
     };
     let resolved = registry.resolve_display(caller, request)?;
     let sizing = resolved.is_viewport();
+    let open = resolved.is_open();
     let slots = if sizing {
         &workers.viewports
-    } else if resolved.is_open() {
+    } else if open {
         &workers.observers
     } else {
         &workers.controls
     };
-    let _slot = slots
-        .try_acquire()
-        .context("graphical display stream capacity reached")?;
+    let _slot = match slots.try_acquire() {
+        Ok(slot) => slot,
+        Err(tokio::sync::TryAcquireError::NoPermits) if open => {
+            return Err(ObservationBusy(format!(
+                "{OBSERVER_RESERVATION_PREFIX}{}",
+                resolved.source_id()
+            ))
+            .into());
+        }
+        Err(error) => return Err(error).context("graphical display stream capacity reached"),
+    };
     ensure!(
         peer_connected(stream),
         "display connection ended before admission"
@@ -97,7 +120,7 @@ pub(super) fn serve(
             move |stream| viewport.serve(stream),
         );
     }
-    if !resolved.is_open() {
+    if !open {
         return Ok(Some(Payload::Display(
             runtime.block_on(resolved.request())?,
         )));
