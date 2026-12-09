@@ -5,8 +5,6 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.ParcelFileDescriptor;
-import android.provider.DocumentsContract;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.FrameLayout;
@@ -16,10 +14,6 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.Toast;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-
 /** Android owns gesture recognition, IME Back and Back at the root. */
 public final class BkprActivity extends NativeActivity {
     private static final int STARTED = 0;
@@ -27,13 +21,12 @@ public final class BkprActivity extends NativeActivity {
     private static final int CANCELLED = 2;
     private static final int INVOKED = 3;
     private static final int NOTIFICATION_PERMISSION = 31;
-    private static final int EXPORT_ATTACHMENT = 32;
+    private static final int CHOOSE_DOWNLOAD_FOLDER = 32;
 
     private BackRegistration back;
     private boolean resumed;
     private Runnable notificationPermissionChanged;
-    private ParcelFileDescriptor pendingExport;
-    private boolean writingExport;
+    private final AttachmentDownloads downloads = new AttachmentDownloads(this);
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -118,99 +111,49 @@ public final class BkprActivity extends NativeActivity {
     }
 
     private boolean exportAttachment(int fd, String name, String mime) {
-        final ParcelFileDescriptor source;
-        try {
-            source = ParcelFileDescriptor.fromFd(fd);
-        } catch (IOException e) {
-            return false;
-        }
+        return downloads.save(fd, name, mime);
+    }
+
+    private void initializeDownloads(long owner) {
+        downloads.initialize(owner);
+    }
+
+    private void configureDownloads(boolean useDefault) {
         runOnUiThread(() -> {
-            if (!resumed || !hasWindowFocus() || isDestroyed() || pendingExport != null || writingExport) {
-                closeExport(source);
-                notice("The attachment could not be saved.");
+            if (!resumed || !hasWindowFocus() || isDestroyed()) {
                 return;
             }
-            Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType(mime)
-                    .putExtra(Intent.EXTRA_TITLE, name);
-            pendingExport = source;
-            try {
-                startActivityForResult(picker, EXPORT_ATTACHMENT);
-            } catch (RuntimeException e) {
-                pendingExport = null;
-                closeExport(source);
-                notice("No file picker is available.");
+            if (useDefault) {
+                downloads.reset();
+            } else {
+                try {
+                    startActivityForResult(AttachmentDownloads.folderPicker(), CHOOSE_DOWNLOAD_FOLDER);
+                } catch (RuntimeException e) {
+                    notice("No folder picker is available.");
+                }
             }
         });
-        return true;
     }
+
+    native void downloadFolderChanged(long owner, String label);
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != EXPORT_ATTACHMENT || pendingExport == null) {
-            return;
-        }
-        ParcelFileDescriptor source = pendingExport;
-        pendingExport = null;
-        Uri destination = result == RESULT_OK && data != null ? data.getData() : null;
-        if (destination == null) {
-            closeExport(source);
-            return;
-        }
-        if (!"content".equals(destination.getScheme())) {
-            closeExport(source);
-            notice("The file picker returned an unsupported location.");
-            return;
-        }
-        writingExport = true;
-        new Thread(() -> writeExport(source, destination), "bkpr-attachment-export").start();
-    }
-
-    private void writeExport(ParcelFileDescriptor source, Uri destination) {
-        boolean saved = true;
-        try (InputStream input = new ParcelFileDescriptor.AutoCloseInputStream(source);
-                OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
-            if (output == null) {
-                throw new IOException("No document stream");
-            }
-            byte[] slab = new byte[65536];
-            int count;
-            while ((count = input.read(slab)) != -1) {
-                output.write(slab, 0, count);
-            }
-        } catch (IOException | RuntimeException e) {
-            saved = false;
-            // ACTION_CREATE_DOCUMENT creates a new entry rather than replacing an old one.
-            try {
-                DocumentsContract.deleteDocument(getContentResolver(), destination);
-            } catch (IOException | RuntimeException ignored) {
-            }
-        } finally {
-            String result = saved ? "Attachment saved." : "Could not save the attachment.";
-            runOnUiThread(() -> {
-                writingExport = false;
-                notice(result);
-            });
+        if (request == CHOOSE_DOWNLOAD_FOLDER && result == RESULT_OK && data != null) {
+            downloads.choose(data);
         }
     }
 
-    private static void closeExport(ParcelFileDescriptor source) {
-        try {
-            source.close();
-        } catch (IOException ignored) {
-        }
-    }
-
-    private void notice(String text) {
-        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show());
+    void notice(String text) {
+        runOnUiThread(() -> {
+            if (!isDestroyed()) {
+                Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     @Override protected void onDestroy() {
-        if (pendingExport != null) {
-            closeExport(pendingExport);
-            pendingExport = null;
-        }
+        downloads.close();
         super.onDestroy();
     }
 

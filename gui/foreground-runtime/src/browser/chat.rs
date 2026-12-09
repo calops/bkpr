@@ -504,8 +504,8 @@ impl PaneBrowser {
     }
 
     /// Configure an explicit user-facing file export. The directory must be
-    /// app-private. `publish` may duplicate the verified file handle to present
-    /// a platform picker but must return without copying file contents.
+    /// app-private. `publish` may retain a duplicate of the verified file handle
+    /// for a platform worker but must return without copying file contents.
     pub fn configure_attachment_export(
         &self,
         directory: PathBuf,
@@ -746,6 +746,14 @@ impl PaneBrowser {
         self.page.set(Page::History);
         self.view.set_chat_busy(false);
         self.set_chat_error("Channel lookup paused.".into(), true);
+    }
+
+    pub(super) fn resume_reader(self: &Rc<Self>) {
+        if self.view.get_chat_can_retry() {
+            self.load_channels(true);
+        } else {
+            self.watch_history();
+        }
     }
 
     fn set_chat_error(&self, message: slint::SharedString, can_retry: bool) {

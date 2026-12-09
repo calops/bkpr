@@ -413,6 +413,11 @@ impl UserIdentity {
         })
     }
 
+    /// Whether this identity must be discarded when its foreground visit ends.
+    pub fn uses_visit_password(&self) -> bool {
+        matches!(&self.key, UserKey::VisitPassword(_))
+    }
+
     /// Zeroize the visit password and prevent further SSH password requests.
     /// The caller also cancels any in-flight jobs on visit retirement.
     pub fn retire_password_visit(&self) {

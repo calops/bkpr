@@ -22,6 +22,8 @@ export struct ChatPreview {
     post: string, attachment: string, busy: bool, saving: bool, status: string, raster: image,
 }
 
+enum ChatStatus { normal, loading, warning, offline, read-only }
+
 export global ChatFormatting {
     pure callback markdown(string) -> [ChatBlock];
     out property <length> gutter: 18px;
@@ -553,33 +555,42 @@ export component WorkspaceChat inherits Rectangle {
     status := GlassSurface {
         x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
         width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
-        property <bool> offered: root.connected && (root.busy || root.error-message != ""
-            || (root.channel-id != "" && (!root.live || !root.writable)));
-        opacity: self.offered ? 1 : 0;
+        property <ChatStatus> phase: !root.connected ? ChatStatus.normal
+            : root.busy ? ChatStatus.loading
+            : root.error-message != "" ? ChatStatus.warning
+            : root.channel-id == "" ? ChatStatus.normal
+            : !root.live ? ChatStatus.offline
+            : !root.writable ? ChatStatus.read-only : ChatStatus.normal;
+        property <string> caption: self.phase == ChatStatus.loading
+            ? (root.loading-direction < 0 ? "Loading older messages…"
+                : root.loading-direction > 0 ? "Loading newer messages…"
+                : root.cached ? "Resyncing cached messages…" : "Loading messages…")
+            : self.phase == ChatStatus.warning ? root.error-message
+            : self.phase == ChatStatus.offline ? (root.cached ? "Cached · Updates paused" : "Updates paused")
+            : self.phase == ChatStatus.read-only ? "Read-only" : "";
+        property <ChatStatus> displayed-phase;
+        property <string> displayed-caption;
+        changed phase => { if (self.phase != ChatStatus.normal) { self.displayed-phase = self.phase; } }
+        changed caption => { if (self.caption != "") { self.displayed-caption = self.caption; } }
+        opacity: self.phase == ChatStatus.normal ? 0 : 1;
         visible: self.opacity > 0;
         animate opacity { duration: Theme.feedback; easing: Theme.curve; }
         status-items := HorizontalLayout {
             x: 10px; width: parent.width - 20px; height: parent.height;
             alignment: center; spacing: 8px;
-            if root.active && root.busy && root.connected: Spinner {
+            if root.active && status.displayed-phase == ChatStatus.loading && status.visible: Spinner {
                 width: 16px; height: 16px;
                 indeterminate: true; accessible-role: none;
             }
-            if !root.busy: Image {
+            if status.displayed-phase != ChatStatus.loading: Image {
                 width: 16px; height: 16px;
-                source: root.error-message != "" ? @image-url("../icons/warning.svg")
-                    : !root.live ? @image-url("../icons/offline.svg") : @image-url("../icons/lock.svg");
-                colorize: root.error-message != "" ? Theme.error : Theme.muted;
+                source: status.displayed-phase == ChatStatus.warning ? @image-url("../icons/warning.svg")
+                    : status.displayed-phase == ChatStatus.offline ? @image-url("../icons/offline.svg") : @image-url("../icons/lock.svg");
+                colorize: status.displayed-phase == ChatStatus.warning ? Theme.error : Theme.muted;
                 image-fit: contain; accessible-role: none;
             }
             Caps {
-                text: root.busy
-                    ? (root.loading-direction < 0 ? "Loading older messages…"
-                        : root.loading-direction > 0 ? "Loading newer messages…"
-                        : root.cached ? "Resyncing cached messages…" : "Loading messages…")
-                    : root.error-message != "" ? root.error-message
-                    : !root.live ? (root.cached ? "Cached · Updates paused" : "Updates paused")
-                    : "Read-only";
+                text: status.displayed-caption;
                 min-width: 0px; horizontal-alignment: center;
                 accessible-description: root.error-message;
                 accessible-live-region: polite;

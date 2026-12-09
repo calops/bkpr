@@ -69,8 +69,10 @@ The private host is ready after it seeds 65 unread demo posts in **#desk** throu
 
 Channel chat renders Markdown and shows Report, Question, Reply and other post
 metadata. **Show preview** fetches only a bounded PNG preview. **Save file**
-verifies the original over SSH, then opens Android's document picker. The
-picker can pause the app and its foreground SSH visit.
+verifies the original over SSH and saves it without leaving chat. The default
+on Android 10 and newer is **Downloads**. Use **Settings → Download folder**
+to choose a different folder once. On Android 8–9, choose a folder before
+saving; Bkpr does not request broad storage access.
 
 ### Stream the actual emulator to a browser
 
@@ -168,7 +170,7 @@ Scroll toward the top of a chat to load earlier posts without losing your place.
 
 Connection cards show a spinner while SSH is working. If first-time host verification fails, the error stays on that remote’s card. Use **Retry** to check its fingerprint again without changing the saved settings.
 
-A temporary focus loss stops network activity. Leaving the app closes active watches. On return or restart, enabled remotes are rediscovered using the saved server pin and current device identity; selected sessions reappear only if that remote still reports the same session IDs. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
+Leaving the app closes active SSH work. While the app remains in memory, returning keeps the last view and resyncs cached chat or workspace data in the foreground. Terminals stay paused until **Resume watching**. Password-only visits end when the app is backgrounded; passwords are not reused. After a process restart, enabled remotes are rediscovered using the saved server pin and current device identity. Turning a remote off hides its sessions but keeps their selections. A transient failure gets five foreground retries after 1, 2, 4, 8 and 16 seconds; after that, use **Retry**. A rejected host key or credential stops retries immediately.
 
 The host editor requests literal keyboard input (no automatic capitalization, correction, or completion). A malformed public key is rejected; it is never repaired or accepted as a fingerprint.
 

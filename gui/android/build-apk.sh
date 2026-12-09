@@ -55,7 +55,7 @@ cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
     "$stage/assets/licenses/"
 cp -R res/. "$stage/res/"
 manifest=AndroidManifest.xml
-java_sources=(java/dev/bkpr/android/BkprActivity.java)
+java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads}.java)
 java_deps=()
 extra_link=()
 if [[ $flavor == foreground ]]; then

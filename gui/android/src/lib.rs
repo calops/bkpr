@@ -5,6 +5,8 @@ mod back;
 #[cfg(feature = "foreground")]
 mod device_key;
 #[cfg(feature = "foreground")]
+mod downloads;
+#[cfg(feature = "foreground")]
 mod foreground;
 #[cfg(feature = "foreground")]
 mod push;

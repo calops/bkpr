@@ -482,7 +482,7 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
 
 /// Live session and pane chooser for one foreground Slint window. Selections carry
 /// opaque backend IDs; labels and row positions never identify an attachment.
-/// The host must suspend all visits on background or surface loss.
+/// The host must park network activity on background or surface loss.
 pub struct PaneBrowser {
     view: ForegroundPane,
     runtime: RefCell<ForegroundRuntime>,
@@ -495,6 +495,7 @@ pub struct PaneBrowser {
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
+    backgrounded: Cell<bool>,
     refreshing: RefCell<Option<Refresh>>,
     page: Cell<Page>,
 }
@@ -514,6 +515,7 @@ impl PaneBrowser {
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
+            backgrounded: Cell::new(false),
             refreshing: RefCell::new(None),
             page: Cell::new(Page::Home),
         });
@@ -665,29 +667,54 @@ impl PaneBrowser {
         self.cancel_refresh();
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
-            Page::LoadingChannels => self.pause_channel_catalog(),
+            Page::LoadingChannels => {
+                self.pause_channel_catalog();
+                self.resume_chat.set(true);
+            }
             Page::FindingPanes => self.back(false),
             _ => (),
         }
     }
 
-    /// Activate catalog discovery in the foreground and resync a retained
-    /// chat after transient focus loss. Never resume a pane automatically.
+    /// Activate foreground discovery and resync a retained route without
+    /// resuming a terminal watch or granting input automatically.
     pub fn resume_focus(self: &Rc<Self>) {
         self.resume_discovery();
         self.load_home_summaries();
+        if self.backgrounded.replace(false) && self.page.get() == Page::Workspaces {
+            self.refresh_visible_workspaces();
+        }
         self.push_platform_changed();
         if self.resume_chat.replace(false)
             && self.view.get_can_connect()
             && self.page.get() == Page::History
         {
-            self.watch_history();
+            self.resume_reader();
         }
     }
 
-    /// End every visit on actual background or surface loss, keeping durable
-    /// enabled intent and exact session picks for a subsequent foreground visit.
+    /// Stop foreground I/O, retaining key-authenticated UI caches in this window.
+    /// Never retain an SSH password or resume a terminal watch automatically.
+    pub fn background(&self) {
+        self.backgrounded.set(true);
+        self.pause_focus();
+        loop {
+            let host = self
+                .remotes
+                .borrow()
+                .connected
+                .iter()
+                .find(|catalog| catalog.endpoint.identity.uses_visit_password())
+                .map(|catalog| catalog.row.id.clone());
+            let Some(host) = host else { break };
+            self.rediscover_retired_host(&host);
+            self.retire_remote(&host);
+        }
+    }
+
+    /// Discard every visit, keeping durable enabled intent and exact session picks.
     pub fn suspend(&self) {
+        self.backgrounded.set(false);
         self.view.invoke_back_interrupted();
         self.pause_discovery();
         self.cancel_home_lookup();
@@ -994,6 +1021,40 @@ impl PaneBrowser {
             self.set_loading(Page::FindingPanes, "Reading workspaces…");
             false
         };
+        self.load_workspaces(host, endpoint, selected, warm, workspace, requested_cached);
+    }
+
+    fn refresh_visible_workspaces(self: &Rc<Self>) {
+        let current = self.remotes.borrow().selected().and_then(|catalog| {
+            let panes = catalog.panes.as_ref()?;
+            let session = catalog
+                .sessions
+                .iter()
+                .find(|entry| matches_session(panes, entry))?;
+            Some((
+                catalog.row.id.clone(),
+                catalog.endpoint.clone(),
+                session.clone(),
+                panes.clone(),
+            ))
+        });
+        if let Some((host, endpoint, session, panes)) = current {
+            self.refreshing.replace(Some(Refresh::Workspaces));
+            self.view
+                .set_catalog_status("Refreshing workspaces…".into());
+            self.load_workspaces(host, endpoint, session, Some(panes), "".into(), false);
+        }
+    }
+
+    fn load_workspaces(
+        self: &Rc<Self>,
+        host: SharedString,
+        endpoint: Arc<EndpointRequest>,
+        selected: SessionEntry,
+        warm: Option<Arc<PaneCatalog>>,
+        workspace: SharedString,
+        requested_cached: bool,
+    ) {
         let weak = Rc::downgrade(self);
         let started = self
             .runtime

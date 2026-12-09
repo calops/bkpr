@@ -846,6 +846,10 @@ export component ForegroundPane inherits PhoneWindow {
     callback cancel-password-enrollment(string);
     in property <string> catalog-status;
     in property <string> notification-notice;
+    in property <bool> download-settings;
+    in property <bool> system-downloads;
+    in property <string> download-folder;
+    callback configure-downloads(bool);
     in property <bool> push-supported;
     in property <bool> push-busy;
     in property <bool> push-hosts-ready;
@@ -1102,6 +1106,9 @@ export component ForegroundPane inherits PhoneWindow {
         open: root.manual-connection && root.route == CatalogRoute.settings;
         enabled: root.can-connect && root.navigation-ready;
         back-openness: root.back-openness(BackPage.settings);
+        download-settings: root.download-settings; system-downloads: root.system-downloads;
+        download-folder: root.download-folder;
+        configure-downloads(use-default) => { root.configure-downloads(use-default); }
         push-supported: root.push-supported; push-busy: root.push-busy;
         hosts-ready: root.push-hosts-ready; permission-needed: root.push-permission-needed;
         push-status: root.push-status; distributors: root.push-distributors; hosts: root.push-hosts;

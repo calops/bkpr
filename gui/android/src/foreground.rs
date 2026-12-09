@@ -1,8 +1,6 @@
-use crate::{back, device_key::DeviceKeys, push::PushPlatform};
+use crate::{back, device_key::DeviceKeys, downloads, push::PushPlatform};
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{
-    DownloadedAttachment, EndpointRequest, PaneBrowser, SavedHost, UserIdentity,
-};
+use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
 use bkpr_foreground_runtime::{
     PushChallenge, PushDistributor, PushPlatform as RuntimePush, PushSubscription, PushTap,
 };
@@ -20,7 +18,6 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     io::ErrorKind,
-    os::fd::AsRawFd as _,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -251,7 +248,7 @@ impl Host {
         self.browser.set_terminal_foreground(available);
         self.view.set_can_connect(available);
         if suspend {
-            self.browser.suspend();
+            self.browser.background();
         } else if was_available && !available {
             self.browser.pause_focus();
         } else if !was_available && available {
@@ -300,30 +297,6 @@ impl Host {
     }
 }
 
-fn export_attachment(app: &AndroidApp, attachment: &DownloadedAttachment) -> Result<()> {
-    let accepted = back::with_activity(app, |env, activity| {
-        let name = env.new_string(&attachment.name)?;
-        let mime = env.new_string(&attachment.mime_type)?;
-        env.call_method(
-            activity,
-            jni::jni_str!("exportAttachment"),
-            jni::jni_sig!("(ILjava/lang/String;Ljava/lang/String;)Z"),
-            &[
-                jni::JValue::Int(attachment.file.as_raw_fd()),
-                jni::JValue::Object(&name),
-                jni::JValue::Object(&mime),
-            ],
-        )?
-        .z()
-    })
-    .map_err(|error| anyhow::anyhow!("Could not open the Android file picker: {error}"))?;
-    ensure!(
-        accepted,
-        "Android file picker could not retain the download"
-    );
-    Ok(())
-}
-
 pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let files = app
         .internal_data_path()
@@ -347,10 +320,8 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
-    browser.configure_attachment_export(files.clone(), {
-        let app = app.clone();
-        move |attachment| export_attachment(&app, attachment)
-    });
+    let _downloads = downloads::Binding::new(&app, &view, &browser, files.clone())
+        .map_err(|error| error.to_string())?;
     let remote_browser = Rc::downgrade(&browser);
     let changed = Rc::downgrade(&browser);
     let profile = SavedHost::bind(
