@@ -66,6 +66,7 @@ export component HarnessMark inherits Image {
     source: root.harness == Harness.shell ? @image-url("../icons/terminal.svg")
         : root.harness == Harness.claude ? @image-url("../icons/claude.svg")
         : root.harness == Harness.codex ? @image-url("../icons/openai.svg")
+        : root.harness == Harness.omp || root.harness == Harness.pi ? @image-url("../icons/pi.svg")
         : @image-url("../../../crates/bkpr-client/assets/bee.svg");
     colorize: Theme.secondary;
     accessible-role: none;
