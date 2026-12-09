@@ -2106,10 +2106,11 @@ available through the terminal input tool or standalone `bkpr api call`.
 
 See the [graphical pane workflow](../integration/omp/SKILL.md#graphical-pane-workflow)
 in `bkpr-control`, also served at `bkpr://control/skill`. It covers discovery,
-authorized launch, capture, input, and recapture. Graphical entries in
-`session.inspect` include `display_target`, which identifies the owning session
-runtime, pane, source and generation. `display.launch` uses the spec in the
-managed launch above.
+authorized launch, capture, input, and release of held controls. Discovery and
+capture use `control`; sending input or releasing holds uses `display_input`.
+Graphical entries in `session.inspect` include `display_target`, which identifies
+the owning session runtime, pane, source and generation. `display.launch` uses
+the spec in the managed launch above.
 
 `display.screenshot` needs no TUI. It returns a complete lossless, unscaled PNG
 in an MCP image block and separate JSON metadata. The PNG includes the pointer
