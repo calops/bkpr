@@ -2470,7 +2470,8 @@ native clipboard patch and maintainer metadata still need upstream review.
 
 ### Standalone macOS installer
 
-Apple Silicon releases include `bkpr-macos-arm64-unsigned.pkg`. It is not
+Apple Silicon releases include `bkpr-macos-arm64-unsigned-<tag>.pkg`, with the
+release tag in the filename so downloads from different releases can coexist. It is not
 Developer ID signed or notarized. If Gatekeeper blocks it, verify the download
 source before approving it in System Settings → Privacy & Security, or use
 Nix instead. It installs both commands under `/usr/local/bin`,

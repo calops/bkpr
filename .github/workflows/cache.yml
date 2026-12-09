@@ -202,12 +202,18 @@ jobs:
         run: |
           node .github/scripts/release-notes.mjs "$TAG" > release-notes.md
           printf '\nThe macOS installer is unsigned and not notarized. Gatekeeper may require manual approval. Nix remains available.\n' >> release-notes.md
+      - name: Version release asset filenames
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mv -- bkpr-macos-arm64-unsigned.pkg "bkpr-macos-arm64-unsigned-$TAG.pkg"
+          mv -- bkpr-mobile-phone-test-arm64-v8a.apk "bkpr-mobile-phone-test-arm64-v8a-$TAG.apk"
       - uses: softprops/action-gh-release@v3
         with:
           body_path: release-notes.md
           files: |
-            bkpr-macos-arm64-unsigned.pkg
-            bkpr-mobile-phone-test-arm64-v8a.apk
+            bkpr-macos-arm64-unsigned-${{ github.ref_name }}.pkg
+            bkpr-mobile-phone-test-arm64-v8a-${{ github.ref_name }}.apk
           fail_on_unmatched_files: true
           overwrite_files: false
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
