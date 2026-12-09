@@ -2104,31 +2104,22 @@ agent's current workspace. The agent runs on the display's owning host,
 including when the user views that workspace over SSH. These operations aren't
 available through the terminal input tool or standalone `bkpr api call`.
 
-1. Use `control` with `session.inspect` in workspace scope. Graphical entries
-   include a `display_target` identifying the owning session runtime, pane,
-   source and generation. `whoami` supplies `session_instance_id` for placement.
-2. With the user's authorization, use `control` with `display.launch`. Its
-   `spec` has the same fields as the managed launch above. Use the returned
-   `display_target`; agents cannot register arbitrary external sockets.
-3. Use `control` with `display.screenshot` and that identity as `target`.
-   It opens a fresh read-only observation and returns a complete source PNG in
-   an MCP image block, with a separate metadata block. No TUI is needed.
-   The PNG is lossless, unscaled and limited to 8 MiB. It includes a pointer
-   if the server paints one into the framebuffer. On timeout or overflow the
-   operation fails rather than returning a partial image or lowering quality.
-4. Read `control.revision` from `display.inspect`. Send `display.input` through
-   `display_input` with the exact `target`, `control_revision`, and `geometry`
-   returned by the screenshot. Pointer coordinates are zero-based source
-   pixels; use a press (button mask `1` for the left button) and a release
-   (`0`) for a click. A key uses an X11 keysym and explicit `down`. Check the
-   schema with `control` and `api.schema`.
+See the [graphical pane workflow](../integration/omp/SKILL.md#graphical-pane-workflow)
+in `bkpr-control`, also served at `bkpr://control/skill`. It covers discovery,
+authorized launch, capture, input, and release of held controls. Discovery and
+capture use `control`; sending input or releasing holds uses `display_input`.
+Graphical entries in `session.inspect` include `display_target`, which identifies
+the owning session runtime, pane, source and generation. `display.launch` uses
+the spec in the managed launch above.
 
+`display.screenshot` needs no TUI. It returns a complete lossless, unscaled PNG
+in an MCP image block and separate JSON metadata. The PNG includes the pointer
+if the server paints it into the framebuffer. Capture fails on timeout or if
+the PNG exceeds 8 MiB; it never returns a partial or lower-quality image.
 `geometry: null` means the image cannot be used for input. This includes
 external observation-only sources, unavailable managed input, and a capture
 that overlapped a resize. Inspection doesn't reestablish managed input for an agent.
-Capture again for a new geometry fence; never stamp an old screenshot with a
-new `display.inspect` revision. Acceptance is not proof of changed pixels:
-capture again to observe the result. Do not replay ambiguous input.
+Pointer coordinates are zero-based source pixels.
 
 A creator starts as the sole controller of its own managed display. Another
 agent can observe but can't control it until the user grants control to that
