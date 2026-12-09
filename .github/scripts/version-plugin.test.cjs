@@ -3,19 +3,22 @@ const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require(
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const test = require('node:test');
-const { prepare } = require('./version-plugin.cjs');
+const { prepare, validate } = require('./version-plugin.cjs');
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'bkpr-version-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const manifest = '[workspace]\nmembers = ["crates/bkpr", "crates/bkpr-server"]\n\n[workspace.package]\nversion = "0.4.2"\n';
+  const packages = ['bkpr', 'bkpr-server', 'bkpr-protocol'];
+  const manifest = `[workspace]\nmembers = [${packages.map(name => `"crates/${name}"`).join(', ')}]\n\n[workspace.package]\nversion = "0.4.2"\n`;
   writeFileSync(join(cwd, 'Cargo.toml'), manifest);
-  for (const name of ['bkpr', 'bkpr-server']) {
+  for (const name of packages) {
     mkdirSync(join(cwd, 'crates', name), { recursive: true });
     writeFileSync(join(cwd, 'crates', name, 'Cargo.toml'), `[package]\nname = "${name}"\nversion.workspace = true\n`);
   }
-  const lock = ['bkpr', 'bkpr-server', 'unrelated'].map(name => `[[package]]\nname = "${name}"\nversion = "0.4.2"\n`).join('\n');
+  const lock = [...packages, 'unrelated'].map(name => `[[package]]\nname = "${name}"\nversion = "0.4.2"\n`).join('\n');
   writeFileSync(join(cwd, 'Cargo.lock'), lock);
+  mkdirSync(join(cwd, 'gui'));
+  writeFileSync(join(cwd, 'gui/Cargo.lock'), '[[package]]\nname = "bkpr-protocol"\nversion = "0.4.2"\n');
   return { cwd, manifest, lock };
 }
 
@@ -29,6 +32,11 @@ test('native workspace and daemon versions advance without changing dependencies
     assert.match(readFileSync(join(cwd, 'crates', name, 'Cargo.toml'), 'utf8'), /version\.workspace = true/);
   }
   assert.ok(lock.includes('name = "unrelated"\nversion = "0.4.2"'));
+  const gui = join(cwd, 'gui/Cargo.lock');
+  assert.match(readFileSync(gui, 'utf8'), /name = "bkpr-protocol"\nversion = "0\.5\.0"/);
+  validate(cwd, '0.5.0');
+  writeFileSync(gui, '[[package]]\nname = "bkpr-protocol"\nversion = "0.4.2"\n');
+  assert.throws(() => validate(cwd, '0.5.0'), /gui\/Cargo\.lock/);
 });
 
 test('missing workspace lock entry fails before either version file changes', t => {
