@@ -272,6 +272,13 @@ fn session_caption(group: &SessionGroup, spinner: char, width: u16) -> String {
     caption
 }
 
+/// View-local IDs to reconcile against the registry of a newly admitted attachment.
+pub(super) struct DisplayedWindow {
+    workspace: String,
+    window: String,
+    focused: Option<String>,
+}
+
 pub struct Controller {
     pub workspace: Option<String>,
     pub window: Option<String>,
@@ -288,10 +295,25 @@ pub struct Controller {
 }
 impl Controller {
     pub fn new(registry: &RegistrySnapshot) -> Self {
+        Self::with_displayed_window(registry, None)
+    }
+
+    /// Initialize selection and navigation from the same authoritative snapshot.
+    pub(super) fn with_displayed_window(
+        registry: &RegistrySnapshot,
+        displayed: Option<DisplayedWindow>,
+    ) -> Self {
+        let (workspace, window, focused) = displayed.map_or((None, None, None), |selection| {
+            (
+                Some(selection.workspace),
+                Some(selection.window),
+                selection.focused,
+            )
+        });
         let mut state = Self {
-            workspace: initial_workspace(registry).map(|w| w.id.clone()),
-            window: None,
-            focused: None,
+            workspace,
+            window,
+            focused,
             remembered: HashMap::new(),
             remembered_windows: HashMap::new(),
             prefix: false,
@@ -303,6 +325,17 @@ impl Controller {
         };
         state.reconcile(registry);
         state
+    }
+
+    /// Capture navigation IDs without retaining a view, input state or authority.
+    pub(super) fn displayed_window(&self) -> Option<DisplayedWindow> {
+        let workspace = self.workspace.as_ref()?;
+        let window = self.window.as_ref()?;
+        Some(DisplayedWindow {
+            workspace: workspace.clone(),
+            window: window.clone(),
+            focused: self.focused.clone(),
+        })
     }
     pub(crate) fn sidebar_rows(&self, size: Size, guide_rows: u16) -> usize {
         let sidebar = screen_geometry(size, self.sidebar.preferred_columns).0;

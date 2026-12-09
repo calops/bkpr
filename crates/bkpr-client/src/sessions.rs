@@ -169,12 +169,6 @@ enum Phase {
     Offline,
     Rejected,
 }
-struct DisplayedWindow {
-    workspace: String,
-    window: String,
-    focused: Option<String>,
-}
-
 struct Session {
     target: SessionTarget,
     generation: u64,
@@ -232,6 +226,10 @@ impl Session {
             presentation: None,
             stop: StopState::None,
         }
+    }
+
+    fn initial_controller(&mut self, registry: &RegistrySnapshot) -> Controller {
+        Controller::with_displayed_window(registry, self.reconnect_window.take())
     }
 
     fn record_failure(&mut self, error: &anyhow::Error, now: Instant) -> diagnostics::Outcome {
@@ -623,20 +621,25 @@ impl Coordinator {
         let tree = Arc::new(Mutex::new(crate::tree::Tree::new()));
         let toasts = Arc::new(Mutex::new(toast::ToastStack::default()));
         let diagnostics = Arc::new(Mutex::new(diagnostics::Store::default()));
+        let registry = empty_registry();
+        let state = Controller::new(&registry);
+        let socket = Endpoint::unavailable();
+        let input = InputPump::new(&socket)?;
         let offline = App::new(
-            Endpoint::unavailable(),
+            socket,
             options.clone(),
             None,
-            empty_registry(),
+            registry,
             size,
             AppRuntime {
                 jobs: jobs.scope()?,
-                input: None,
+                input,
+                state,
                 tree: Arc::clone(&tree),
                 toasts: Arc::clone(&toasts),
                 diagnostics: Arc::clone(&diagnostics),
             },
-        )?;
+        );
         let sessions = targets
             .into_iter()
             .map(|target| Session::new(target, Instant::now()))
@@ -938,16 +941,7 @@ impl Coordinator {
         let mut app = session.app.take();
         if let Some(app) = &mut app {
             if matches!(session.target, SessionTarget::Remote(_)) {
-                session.reconnect_window = app
-                    .state
-                    .workspace
-                    .as_ref()
-                    .zip(app.state.window.as_ref())
-                    .map(|(workspace, window)| DisplayedWindow {
-                        workspace: workspace.clone(),
-                        window: window.clone(),
-                        focused: app.state.focused.clone(),
-                    });
+                session.reconnect_window = app.state.displayed_window();
             }
             app.chat.cancel_file_action();
             app.backgrounded = true;
@@ -1458,7 +1452,8 @@ impl Coordinator {
                     let initialized = self
                         .jobs
                         .scope_for(matches!(&owner, Attachment::Remote(_)))
-                        .and_then(|jobs| {
+                        .map(|jobs| {
+                            let state = self.sessions[index].initial_controller(&registry);
                             App::new(
                                 owner.endpoint(),
                                 self.options.clone(),
@@ -1467,7 +1462,8 @@ impl Coordinator {
                                 size,
                                 AppRuntime {
                                     jobs,
-                                    input: Some(input),
+                                    input,
+                                    state,
                                     tree: Arc::clone(&self.tree),
                                     toasts: Arc::clone(&self.toasts),
                                     diagnostics: Arc::clone(&self.diagnostics),
@@ -1492,12 +1488,6 @@ impl Coordinator {
                     app.namespace = (index as u64 + 1, completion.generation);
                     app.state.remote = self.sessions[index].target.provenance();
                     app.notification_source = Some(self.sessions[index].target.label());
-                    if let Some(window) = self.sessions[index].reconnect_window.take() {
-                        app.state.workspace = Some(window.workspace);
-                        app.state.window = Some(window.window);
-                        app.state.focused = window.focused;
-                        app.state.reconcile(&app.registry);
-                    }
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);
                     } else {
@@ -2789,6 +2779,65 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    #[test]
+    fn reconnect_restores_navigation_after_failed_retry_without_leaking_to_another_session() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        let app = coordinator.sessions[0].app.as_mut().unwrap();
+        let leaf = |pane_id: &str| LayoutNode::Leaf {
+            pane_id: pane_id.into(),
+        };
+        let window = |id: &str, layout| Window {
+            id: id.into(),
+            name: id.into(),
+            revision: 1,
+            layout: Some(layout),
+        };
+        app.registry.workspaces.push(Workspace {
+            id: "workspace".into(),
+            name: "Workspace".into(),
+            revision: 1,
+            windows: vec![
+                window("first", leaf("focused-pane")),
+                window(
+                    "later",
+                    LayoutNode::Split {
+                        axis: Axis::Horizontal,
+                        ratio: 500,
+                        first: Box::new(leaf("left")),
+                        second: Box::new(leaf("right")),
+                    },
+                ),
+            ],
+        });
+        app.registry.panes[0].workspace_id = Some("workspace".into());
+        app.registry.panes[0].window_id = Some("first".into());
+        for id in ["left", "right"] {
+            let mut pane = app.registry.panes[0].clone();
+            pane.id = id.into();
+            pane.window_id = Some("later".into());
+            app.registry.panes.push(pane);
+        }
+        let registry = app.registry.clone();
+        app.state.reconcile(&registry);
+        app.state.switch_window("later".into(), &registry);
+        app.state.focus("right".into());
+        coordinator
+            .fail(0, anyhow::anyhow!("transport lost"))
+            .unwrap();
+        coordinator.sessions[0]
+            .queue_reconnect(Instant::now())
+            .unwrap();
+        coordinator
+            .fail(0, anyhow::anyhow!("SSH unavailable"))
+            .unwrap();
+
+        let other = coordinator.sessions[1].initial_controller(&registry);
+        assert_eq!(other.current_window(&registry).unwrap().id, "first");
+        let restored = coordinator.sessions[0].initial_controller(&registry);
+        assert_eq!(restored.current_window(&registry).unwrap().id, "later");
+        assert_eq!(restored.focused.as_deref(), Some("right"));
     }
 
     fn composer_channels(app: &mut App) -> (ChannelId, ChannelId) {
