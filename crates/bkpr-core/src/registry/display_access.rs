@@ -13,9 +13,12 @@ use crate::control_lease::ControlLease;
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::display::{
     DisplayAgent, DisplayControl, DisplayController, DisplayGeometry, DisplayInput,
+    DisplayModifiers,
 };
 use gesture::Gesture;
 use std::sync::Arc;
+
+const FOCUS_EVENTS: usize = DisplayModifiers::KEYSYMS.len() + 1;
 
 pub(super) enum Holder {
     Attachment(Arc<ClientLease>),
@@ -144,6 +147,15 @@ impl Control {
         } {
             return Ok(self.snapshot());
         }
+        self.install(holder, geometry, send)
+    }
+
+    fn install(
+        &mut self,
+        holder: Option<Holder>,
+        geometry: DisplayGeometry,
+        send: impl FnMut(DisplayInput) -> Result<()>,
+    ) -> Result<DisplayControl> {
         let revision = self
             .revision
             .checked_add(1)
@@ -155,6 +167,48 @@ impl Control {
             holder.principal().ensure_live()?;
         }
         self.holder = holder;
+        Ok(self.snapshot())
+    }
+
+    pub(super) fn focus(
+        &mut self,
+        client: &Arc<ClientLease>,
+        observed: Option<DisplayGeometry>,
+        current: DisplayGeometry,
+        first: Option<(DisplayModifiers, DisplayInput)>,
+        mut send: impl FnMut(&[DisplayInput]) -> Result<()>,
+    ) -> Result<DisplayControl> {
+        ensure!(
+            observed.is_none_or(|stamp| stamp == current),
+            "stale display geometry"
+        );
+        Principal::Attachment(client).ensure_live()?;
+        let revision = self
+            .revision
+            .checked_add(1)
+            .context("display control revision exhausted")?;
+        let mut next = Gesture::default();
+        let mut events = [DisplayInput::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 0,
+        }; FOCUS_EVENTS];
+        let mut count = 0;
+        if let Some((modifiers, input)) = first {
+            for event in modifiers.presses().chain(std::iter::once(input)) {
+                next.write(current, event, |_| Ok(()))?;
+                events[count] = event;
+                count += 1;
+            }
+        }
+        self.gesture.release(current, |event| send(&[event]))?;
+        Principal::Attachment(client).ensure_live()?;
+        if count != 0 {
+            send(&events[..count])?;
+        }
+        self.revision = revision;
+        self.holder = Some(Holder::Attachment(client.clone()));
+        self.gesture = next;
         Ok(self.snapshot())
     }
 
@@ -322,6 +376,124 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn deliberate_focus_applies_first_press_only_if_the_painted_geometry_is_current() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = Registry::open(&root.path().join("state")).unwrap();
+        let (first, _first_socket) = registry.test_role_client();
+        let (second, _second_socket) = registry.test_role_client();
+        let mut control = Control::new(None);
+        let geometry = DisplayGeometry {
+            revision: 3,
+            width: 640,
+            height: 480,
+        };
+        let stale = DisplayGeometry {
+            revision: 1,
+            ..geometry
+        };
+        let old_press = DisplayInput::Pointer {
+            x: 80,
+            y: 60,
+            buttons: 1,
+        };
+        let new_press = DisplayInput::Pointer {
+            x: 30,
+            y: 40,
+            buttons: 1,
+        };
+        let mut writes = Vec::new();
+        let initial = control
+            .focus(
+                &first,
+                Some(geometry),
+                geometry,
+                Some((DisplayModifiers::default(), old_press)),
+                |events| {
+                    writes.extend_from_slice(events);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            control
+                .focus(
+                    &second,
+                    Some(stale),
+                    geometry,
+                    Some((DisplayModifiers::default(), new_press)),
+                    |_| { panic!("stale focus sent input or released the controller") }
+                )
+                .is_err()
+        );
+        assert_eq!(control.snapshot(), initial);
+        let modifiers = DisplayModifiers::from_bits(0b0000_1001);
+        let shift = DisplayInput::Key {
+            keysym: 0xffe1,
+            down: true,
+        };
+        let control_right = DisplayInput::Key {
+            keysym: 0xffe4,
+            down: true,
+        };
+        let old_release = DisplayInput::Pointer {
+            x: 80,
+            y: 60,
+            buttons: 0,
+        };
+        assert!(
+            control
+                .focus(
+                    &second,
+                    Some(geometry),
+                    geometry,
+                    Some((modifiers, new_press)),
+                    |events| {
+                        match events {
+                            [event] if *event == old_release => {
+                                writes.push(*event);
+                                Ok(())
+                            }
+                            [a, b, c] if [*a, *b, *c] == [shift, control_right, new_press] => {
+                                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into())
+                            }
+                            _ => panic!("sent part of the unconfirmed gesture"),
+                        }
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(control.snapshot(), initial);
+        let newer = control
+            .focus(
+                &second,
+                Some(geometry),
+                geometry,
+                Some((modifiers, new_press)),
+                |events| {
+                    assert_eq!(events, [shift, control_right, new_press]);
+                    writes.extend_from_slice(events);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            writes,
+            [old_press, old_release, shift, control_right, new_press]
+        );
+        assert_eq!(newer.revision, initial.revision + 1);
+        assert!(
+            control
+                .release(
+                    Principal::Attachment(&first),
+                    initial.revision,
+                    geometry,
+                    |_| { panic!("displaced gesture wrote a release") }
+                )
+                .is_err()
+        );
     }
 
     #[test]

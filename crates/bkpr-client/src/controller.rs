@@ -40,12 +40,11 @@ pub enum FormKind {
     CloseDisplay {
         pane: String,
     },
-    /// Confirm takeover or select one exact live binding for a control grant.
+    /// Select one exact live binding for a control grant.
     DisplayControl {
         target: bkpr_protocol::display::DisplayTarget,
         control: bkpr_protocol::display::DisplayControl,
         agents: Vec<(String, bkpr_protocol::display::DisplayAgent)>,
-        grant: bool,
     },
     RenameWorkspace,
     RenameWindow,
@@ -84,7 +83,6 @@ impl FormKind {
             | Self::CloseWorkspace => "Close",
             Self::StopSession(_) => "Stop session",
             Self::ConfirmClipboardPaths(_) => "Attach",
-            Self::DisplayControl { grant: false, .. } => "Take control",
             _ => return None,
         };
         Some(ChoiceLabels {
@@ -140,8 +138,7 @@ impl Form {
             FormKind::CreateWorkspace | FormKind::CreateWindow => Context::Create,
             FormKind::CreateDisplay { managed: true, .. } => Context::Create,
             FormKind::CreateDisplay { managed: false, .. } => Context::Edit,
-            FormKind::DisplayControl { grant: true, .. } => Context::Chooser,
-            FormKind::DisplayControl { grant: false, .. } => Context::Confirmation,
+            FormKind::DisplayControl { .. } => Context::Chooser,
             FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane => {
                 Context::Edit
             }
@@ -2164,8 +2161,7 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
         FormKind::CloseDisplay { .. } => {
             "Close display? Managed apps stop; external sources stay running."
         }
-        FormKind::DisplayControl { grant: true, .. } => "Grant exclusive control to an agent",
-        FormKind::DisplayControl { grant: false, .. } => "Take exclusive display control?",
+        FormKind::DisplayControl { .. } => "Grant exclusive control to an agent",
         FormKind::RenameWorkspace => "Rename workspace",
         FormKind::RenameWindow => "Rename window",
         FormKind::RenamePane => "Rename pane",
@@ -2248,10 +2244,7 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             false,
         ));
     } else if let FormKind::DisplayControl {
-        control,
-        agents,
-        grant,
-        ..
+        control, agents, ..
     } = &form.kind
     {
         let holder = match &control.holder {
@@ -2268,18 +2261,16 @@ pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &Regist
             format!("Current controller: {holder}"),
             false,
         ));
-        if *grant {
-            let rows = usize::from(size.rows.saturating_sub(4));
-            let start = form.selection.saturating_sub(rows.saturating_sub(1));
-            for (index, (label, _)) in agents.iter().enumerate().skip(start).take(rows) {
-                lines.push(line(
-                    x,
-                    2 + (index - start) as u16,
-                    width,
-                    label,
-                    index == form.selection,
-                ));
-            }
+        let rows = usize::from(size.rows.saturating_sub(4));
+        let start = form.selection.saturating_sub(rows.saturating_sub(1));
+        for (index, (label, _)) in agents.iter().enumerate().skip(start).take(rows) {
+            lines.push(line(
+                x,
+                2 + (index - start) as u16,
+                width,
+                label,
+                index == form.selection,
+            ));
         }
     } else if let FormKind::ConfirmClipboardPaths(paths) = &form.kind {
         lines.push(line(
@@ -4333,6 +4324,7 @@ mod tests {
                     id: "external".into(),
                     generation: 1,
                 },
+                managed: false,
             });
         state.reconcile(&registry);
         state.cycle_pane(&registry);

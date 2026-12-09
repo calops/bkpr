@@ -42,6 +42,23 @@ pub(super) fn write_request(
             let offset = g::DisplayTakeover::create(b, *expected_revision);
             g::DisplayAction::create_display_takeover(b, offset)
         }
+        DisplayAction::Focus { geometry, input } => {
+            let geometry = write_geometry(b, *geometry)?;
+            let input = input.map(|event| write_input(b, event));
+            let offset = g::DisplayFocus::create(b, geometry, input);
+            g::DisplayAction::create_display_focus(b, offset)
+        }
+        DisplayAction::ModifiedFocus {
+            geometry,
+            modifiers,
+            input,
+        } => {
+            let geometry =
+                g::DisplayGeometry::create(b, geometry.revision, geometry.width, geometry.height);
+            let input = write_input(b, *input);
+            let offset = g::DisplayModifiedFocus::create(b, geometry, modifiers.bits(), input);
+            g::DisplayAction::create_display_modified_focus(b, offset)
+        }
         DisplayAction::Input {
             control_revision,
             geometry,
@@ -49,16 +66,7 @@ pub(super) fn write_request(
         } => {
             let geometry =
                 g::DisplayGeometry::create(b, geometry.revision, geometry.width, geometry.height);
-            let input = match *input {
-                DisplayInput::Key { keysym, down } => {
-                    let offset = g::DisplayKey::create(b, keysym, down);
-                    g::DisplayInput::create_display_key(b, offset)
-                }
-                DisplayInput::Pointer { x, y, buttons } => {
-                    let offset = g::DisplayPointer::create(b, x, y, buttons);
-                    g::DisplayInput::create_display_pointer(b, offset)
-                }
-            };
+            let input = write_input(b, *input);
             let offset = g::DisplaySend::create(b, *control_revision, geometry, input);
             g::DisplayAction::create_display_send(b, offset)
         }
@@ -96,19 +104,19 @@ pub(super) fn read_request(
         g::DisplayActionRef::DisplayTakeover(v) => DisplayAction::Takeover {
             expected_revision: v.expected_revision()?,
         },
+        g::DisplayActionRef::DisplayFocus(v) => DisplayAction::Focus {
+            geometry: read_geometry(v.geometry()?)?,
+            input: v.input()?.map(read_input).transpose()?,
+        },
+        g::DisplayActionRef::DisplayActionReserved9(_) => anyhow::bail!("reserved display action"),
+        g::DisplayActionRef::DisplayModifiedFocus(v) => DisplayAction::ModifiedFocus {
+            geometry: decode_geometry(v.geometry()?)?,
+            modifiers: DisplayModifiers::from_bits(v.modifiers()?),
+            input: read_input(v.input()?)?,
+        },
         g::DisplayActionRef::DisplaySend(v) => {
             let geometry = v.geometry()?;
-            let input = match v.input()? {
-                g::DisplayInputRef::DisplayKey(key) => DisplayInput::Key {
-                    keysym: key.keysym()?,
-                    down: key.down()?,
-                },
-                g::DisplayInputRef::DisplayPointer(pointer) => DisplayInput::Pointer {
-                    x: pointer.x()?,
-                    y: pointer.y()?,
-                    buttons: pointer.buttons()?,
-                },
-            };
+            let input = read_input(v.input()?)?;
             DisplayAction::Input {
                 control_revision: v.control_revision()?,
                 geometry: DisplayGeometry {
@@ -200,6 +208,33 @@ pub(super) fn read_response(
     })
 }
 
+fn write_input(b: &mut Builder, input: DisplayInput) -> UnionOffset<g::DisplayInput> {
+    match input {
+        DisplayInput::Key { keysym, down } => {
+            let offset = g::DisplayKey::create(b, keysym, down);
+            g::DisplayInput::create_display_key(b, offset)
+        }
+        DisplayInput::Pointer { x, y, buttons } => {
+            let offset = g::DisplayPointer::create(b, x, y, buttons);
+            g::DisplayInput::create_display_pointer(b, offset)
+        }
+    }
+}
+
+fn read_input(input: g::DisplayInputRef<'_>) -> Result<DisplayInput> {
+    Ok(match input {
+        g::DisplayInputRef::DisplayKey(key) => DisplayInput::Key {
+            keysym: key.keysym()?,
+            down: key.down()?,
+        },
+        g::DisplayInputRef::DisplayPointer(pointer) => DisplayInput::Pointer {
+            x: pointer.x()?,
+            y: pointer.y()?,
+            buttons: pointer.buttons()?,
+        },
+    })
+}
+
 fn write_geometry(
     b: &mut Builder,
     geometry: Option<DisplayGeometry>,
@@ -213,17 +248,17 @@ fn write_geometry(
 }
 
 fn read_geometry(value: Option<g::DisplayGeometryRef<'_>>) -> Result<Option<DisplayGeometry>> {
-    value
-        .map(|v| {
-            let geometry = DisplayGeometry {
-                revision: v.revision()?,
-                width: v.width()?,
-                height: v.height()?,
-            };
-            geometry.validate()?;
-            Ok(geometry)
-        })
-        .transpose()
+    value.map(decode_geometry).transpose()
+}
+
+fn decode_geometry(v: g::DisplayGeometryRef<'_>) -> Result<DisplayGeometry> {
+    let geometry = DisplayGeometry {
+        revision: v.revision()?,
+        width: v.width()?,
+        height: v.height()?,
+    };
+    geometry.validate()?;
+    Ok(geometry)
 }
 
 fn write_agent(
@@ -347,6 +382,96 @@ mod tests {
         assert!(matches!(decoded.operation, Operation::Agent {
             request: AgentRequest::Display { request: actual }, ..
         } if *actual == request));
+    }
+
+    #[test]
+    fn focus_round_trips_the_first_pointer_event_and_rejects_missing_geometry() {
+        let geometry = DisplayGeometry {
+            revision: 3,
+            width: 640,
+            height: 480,
+        };
+        let input = DisplayInput::Pointer {
+            x: 639,
+            y: 479,
+            buttons: 1,
+        };
+        let request = DisplayRequest {
+            target: target(),
+            action: DisplayAction::Focus {
+                geometry: Some(geometry),
+                input: Some(input),
+            },
+        };
+        let mut codec = Codec::new();
+        let frame = codec
+            .encode_request(&Request::new(Operation::Display {
+                request: request.clone(),
+            }))
+            .unwrap();
+        assert!(matches!(wire::decode_request(frame).unwrap().operation,
+            Operation::Display { request: actual } if request == actual));
+        let invalid = DisplayRequest {
+            action: DisplayAction::Focus {
+                geometry: None,
+                input: Some(input),
+            },
+            ..request
+        };
+        assert!(
+            codec
+                .encode_request(&Request::new(Operation::Display { request: invalid }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn modified_focus_keeps_native_modifier_sides_and_requires_a_first_press() {
+        let geometry = DisplayGeometry {
+            revision: 3,
+            width: 640,
+            height: 480,
+        };
+        let modifiers = DisplayModifiers::from_bits(0b0000_1001);
+        let press = DisplayInput::Pointer {
+            x: 100,
+            y: 120,
+            buttons: 1,
+        };
+        let encode = |input| Operation::Display {
+            request: DisplayRequest {
+                target: target(),
+                action: DisplayAction::ModifiedFocus {
+                    geometry,
+                    modifiers,
+                    input,
+                },
+            },
+        };
+        let mut codec = Codec::new();
+        let request = Request::new(encode(press));
+        let frame = codec.encode_request(&request).unwrap();
+        assert!(matches!(wire::decode_request(frame).unwrap().operation,
+            Operation::Display { request: DisplayRequest { action: DisplayAction::ModifiedFocus {
+                modifiers: actual, geometry: exact, input
+            }, .. } } if actual == modifiers && exact == geometry && input == press));
+        for invalid in [
+            DisplayInput::Pointer {
+                x: 100,
+                y: 120,
+                buttons: 0,
+            },
+            DisplayInput::Key {
+                keysym: 0x61,
+                down: false,
+            },
+        ] {
+            assert!(
+                codec
+                    .encode_request(&Request::new(encode(invalid)))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

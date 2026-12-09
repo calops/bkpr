@@ -385,6 +385,7 @@ impl Registry {
                 id: Uuid::new_v4().to_string(),
                 generation,
             },
+            managed: source.is_managed(),
         };
         let target = display_target(&pane, &self.inner.session.session_instance_id);
         next.registry.graphical_panes.push(pane);

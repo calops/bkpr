@@ -13,6 +13,7 @@
 * **tui:** attach, launch, and close graphical panes from the terminal UI. Managed displays accept keyboard and pointer input from one controller at a time; users can grant control to a live agent or take it back ([#157](https://github.com/calops/bkpr/issues/157)).
 * **tui:** accept a shell command line for managed graphical apps and run it using the owning session's shell, including over SSH. Confirmation dialogs share keyboard and mouse buttons that default to the non-affirmative choice.
 * **agents:** discover graphical panes, launch managed Xvnc apps, capture PNG screenshots without a TUI, and send typed input with an exact controller grant ([#158](https://github.com/calops/bkpr/issues/158)).
+* **tui:** give managed graphical pane control to the last writable client that deliberately focuses or interacts with it, without a confirmation dialog ([#168](https://github.com/calops/bkpr/issues/168)).
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
@@ -27,6 +28,7 @@
 * **graphical:** bound display handshake waits and isolate slow input startup to its own source. A busy managed input connection no longer discards control; loss after possible input requires recreating the display.
 * **tui:** render remote cursors in graphical panes and show a pane-local notice instead of exiting when live views exhaust the scene's graphics budget.
 * **graphical:** warn before opening an external viewer, allow attach and close without shell defaults, and release held input when the submitted view becomes invalid.
+* **tui:** preserve held modifiers on the first input to a managed graphical pane, release displaced gestures, and discard pending focus requests that are no longer eligible.
 * **agents:** keep graphical screenshots read-only when managed input is unavailable, preserve server-painted pointers, and discard late images when a harness conversation changes.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)

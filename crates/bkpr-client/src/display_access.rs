@@ -132,6 +132,15 @@ impl Endpoint {
     /// Serialize input calls in source order. A lost receipt cannot be replayed.
     /// Use [`Self::open_display`] for observation streams.
     pub fn display_request(&self, request: DisplayRequest) -> Result<DisplayResponse> {
+        self.display_request_if(request, || true)?
+            .context("unconditional display request was not dispatched")
+    }
+
+    pub(crate) fn display_request_if(
+        &self,
+        request: DisplayRequest,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Option<DisplayResponse>> {
         ensure!(
             self.lease.authority.is_some(),
             "display access requires registration"
@@ -141,13 +150,19 @@ impl Endpoint {
             DisplayAction::Inspect {}
             | DisplayAction::Grant { .. }
             | DisplayAction::Revoke { .. }
-            | DisplayAction::Takeover { .. } => true,
+            | DisplayAction::Takeover { .. }
+            | DisplayAction::Focus { .. }
+            | DisplayAction::ModifiedFocus { .. } => true,
             DisplayAction::Input { .. } | DisplayAction::Release { .. } => false,
         };
-        let payload = self.checked_payload(Operation::Display { request })?;
+        let Some(payload) = self.checked_payload_if(Operation::Display { request }, admit)? else {
+            return Ok(None);
+        };
         match (control, payload) {
             (true, Payload::Display(response @ DisplayResponse::Control { .. }))
-            | (false, Payload::Display(response @ DisplayResponse::Applied {})) => Ok(response),
+            | (false, Payload::Display(response @ DisplayResponse::Applied {})) => {
+                Ok(Some(response))
+            }
             _ => Err(mark_outcome_unknown(anyhow::anyhow!(
                 "unexpected display control receipt"
             ))),

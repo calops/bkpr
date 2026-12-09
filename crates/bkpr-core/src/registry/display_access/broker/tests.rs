@@ -10,7 +10,7 @@ const GREETING: [u8; 24] = [
     0, 64, 0, 64, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-async fn start(access: &Arc<Access>, activation: Option<u64>) -> UnixStream {
+async fn start(access: &Arc<Access>, activation: Admission) -> UnixStream {
     let (client, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(&GREETING).await.unwrap();
     access
@@ -35,15 +35,22 @@ async fn duplicate_cold_requests_finish_without_waiting_for_the_source() {
     let (client, mut peer) = UnixStream::pair().unwrap();
     let waiting = tokio::spawn({
         let cold = cold.clone();
-        async move { cold.ensure_input(None, ready(Ok(client))).await }
+        async move {
+            cold.ensure_input(Admission::Passive, ready(Ok(client)))
+                .await
+        }
     });
     timeout(Duration::from_secs(2), async {
         assert_eq!(peer.read_u8().await.unwrap(), 1);
         for _ in 0..8 {
-            assert!(cold.ensure_input(None, pending()).await.is_err());
+            assert!(
+                cold.ensure_input(Admission::Passive, pending())
+                    .await
+                    .is_err()
+            );
         }
         let healthy = Arc::new(Access::new(None));
-        let _healthy_peer = start(&healthy, None).await;
+        let _healthy_peer = start(&healthy, Admission::Passive).await;
         assert!(matches!(
             healthy.state.lock().unwrap().input,
             Input::Live(_)
@@ -57,18 +64,64 @@ async fn duplicate_cold_requests_finish_without_waiting_for_the_source() {
 }
 
 #[tokio::test]
+async fn managed_observation_joins_the_cold_start_without_holding_control_admission() {
+    let access = Arc::new(Access::new(None));
+    let (client, mut peer) = UnixStream::pair().unwrap();
+    let startup = tokio::spawn({
+        let access = access.clone();
+        async move {
+            access
+                .ensure_input(Admission::Observation, ready(Ok(client)))
+                .await
+        }
+    });
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
+        let mut joined = std::pin::pin!(access.ensure_input(Admission::Observation, async {
+            panic!("joined view opened a second input connection")
+        }));
+        let poll =
+            std::future::poll_fn(|ctx| std::task::Poll::Ready(joined.as_mut().poll(ctx))).await;
+        assert!(poll.is_pending());
+        assert!(
+            access
+                .ensure_input(Admission::Focus, pending())
+                .await
+                .is_err()
+        );
+        peer.write_all(&GREETING).await.unwrap();
+        joined.await.unwrap();
+        let state = access.state.lock().unwrap();
+        assert!(matches!(&state.input, Input::Live(connection)
+            if connection.geometry.width == 64 && connection.geometry.height == 64));
+        assert!(state.control.snapshot().holder.is_none());
+    })
+    .await
+    .unwrap();
+    startup.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn lost_geometry_only_connection_requires_fresh_activation_and_fences_old_events() {
     timeout(Duration::from_secs(2), async {
         let access = Arc::new(Access::new(None));
-        let peer = start(&access, None).await;
+        let peer = start(&access, Admission::Passive).await;
         let old = access.state.lock().unwrap().control.snapshot().revision;
         access.update(1, Update::Resize(72, 80)).unwrap();
         disconnect(peer).await;
         let retired = access.state.lock().unwrap().control.snapshot();
         assert!(retired.holder.is_none() && retired.revision > old);
-        access.ensure_input(None, pending()).await.unwrap();
-        assert!(access.ensure_input(Some(old), pending()).await.is_err());
-        let _peer = start(&access, Some(retired.revision)).await;
+        access
+            .ensure_input(Admission::Passive, pending())
+            .await
+            .unwrap();
+        assert!(
+            access
+                .ensure_input(Admission::AtRevision(old), pending())
+                .await
+                .is_err()
+        );
+        let _peer = start(&access, Admission::AtRevision(retired.revision)).await;
         assert!(access.update(1, Update::Resize(80, 72)).is_err());
         access.state.lock().unwrap().retire_input(1);
         let state = access.state.lock().unwrap();
@@ -89,7 +142,7 @@ async fn lost_geometry_only_connection_requires_fresh_activation_and_fences_old_
 async fn lost_connection_after_input_cannot_activate_a_replacement() {
     timeout(Duration::from_secs(2), async {
         let access = Arc::new(Access::new(None));
-        let mut peer = start(&access, None).await;
+        let mut peer = start(&access, Admission::Passive).await;
         {
             let mut state = access.state.lock().unwrap();
             let Input::Live(connection) = &mut state.input else {
@@ -109,7 +162,7 @@ async fn lost_connection_after_input_cannot_activate_a_replacement() {
         let revision = access.state.lock().unwrap().control.snapshot().revision;
         assert!(
             access
-                .ensure_input(Some(revision), pending())
+                .ensure_input(Admission::AtRevision(revision), pending())
                 .await
                 .is_err()
         );
@@ -126,7 +179,7 @@ async fn lost_connection_after_input_cannot_activate_a_replacement() {
 async fn zero_byte_backpressure_does_not_send_or_track_the_original_key() {
     timeout(Duration::from_secs(2), async {
         let access = Arc::new(Access::new(None));
-        let mut peer = start(&access, None).await;
+        let mut peer = start(&access, Admission::Passive).await;
         let mut connection = {
             let mut state = access.state.lock().unwrap();
             let Input::Live(connection) = std::mem::replace(&mut state.input, Input::Closed) else {
@@ -195,7 +248,7 @@ async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
             },
             lease.clone(),
         ))));
-        let mut peer = start(&access, None).await;
+        let mut peer = start(&access, Admission::Passive).await;
         {
             let mut state = access.state.lock().unwrap();
             let State { control, input, .. } = &mut *state;
@@ -254,7 +307,7 @@ async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
         };
 
         let neighbor = Arc::new(Access::new(None));
-        let _neighbor_peer = start(&neighbor, None).await;
+        let _neighbor_peer = start(&neighbor, Admission::Passive).await;
         neighbor.stop();
 
         let mut filled = vec![1; queued];
