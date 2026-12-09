@@ -22,3 +22,11 @@ Use `SectionTitle` for section headings and pass only the text. It owns the prop
 | Push and distribution | Pair with an optional relay separately from SSH. OS-delivered notifications carry only the approved session name/status. Separate debug builds from store versioning, signing and publication. | Foreground sockets closed while an OS notification arrives. Explicit enrollment, revocation and expiry. Protected Android AAB signing/Play gates only with publisher authorization; iOS packaging/device proof later on macOS. |
 
 Do not treat static replay as editor throughput, an APK as device proof, an SSH handshake as permission to type, or a debug signature as release authorization. No SDK license acceptance, real-host enrollment, persistent credentials, store upload or service deployment is implicit in these gates.
+
+## Remote session refusal
+
+The app and remote `bkpr` helper must support the same native wire family, and the helper must match the running `bkprd`. The helper reports a failed read-only identity check before registration. A lost reply after a possible session open still isn't a refusal.
+
+The catalog shows an explicit refusal on the session card and when opening the session. Back keeps the saved remote and session choice without reconnecting. The refused session's workspace cache is discarded and no create actions are available. An SSH pin or authentication failure still retires the visit.
+
+A completed `bkpr list` failure publishes no new rows. Manage sessions shows its diagnostic and keeps any already-discovered rows. If no catalog was loaded, use Retry after correcting the remote; a command failure isn't retried automatically.

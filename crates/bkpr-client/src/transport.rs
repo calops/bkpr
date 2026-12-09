@@ -20,6 +20,7 @@ pub fn checked_cancellable(
     operation: Operation,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<Value> {
+    let tracks_outcome = tracks_outcome(&operation);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -30,7 +31,7 @@ pub fn checked_cancellable(
                 biased;
                 _ = cancellation.cancelled() => {
                     let error = anyhow::anyhow!("native request cancelled");
-                    Err(if dispatched.get() { error.context(OutcomeUnknown) } else { error })
+                    Err(if tracks_outcome && dispatched.get() { mark_outcome_unknown(error) } else { error })
                 },
                 response = async {
                     let mut stream = tokio::net::UnixStream::connect(socket)
@@ -43,6 +44,10 @@ pub fn checked_cancellable(
         })
 }
 
+fn tracks_outcome(operation: &Operation) -> bool {
+    !matches!(operation, Operation::SessionInfo | Operation::DaemonInfo)
+}
+
 /// Reads exactly one frame, leaving a coalesced lifetime event on the socket.
 pub(crate) async fn request_async(
     stream: &mut tokio::net::UnixStream,
@@ -51,7 +56,12 @@ pub(crate) async fn request_async(
 ) -> Result<Response> {
     let mut codec = Codec::new();
     let frame = wire::encode_frame(Kind::Request, codec.encode_request(request)?)?;
-    request_frame_async(stream, frame, response_limit).await
+    let result = exchange_frame_async(stream, frame, response_limit).await;
+    if tracks_outcome(&request.operation) {
+        result.context(OutcomeUnknown)
+    } else {
+        result
+    }
 }
 
 pub(crate) async fn request_client_async(
@@ -72,6 +82,16 @@ async fn request_frame_async(
     frame: Vec<u8>,
     response_limit: usize,
 ) -> Result<Response> {
+    exchange_frame_async(stream, frame, response_limit)
+        .await
+        .context(OutcomeUnknown)
+}
+
+async fn exchange_frame_async(
+    stream: &mut tokio::net::UnixStream,
+    frame: Vec<u8>,
+    response_limit: usize,
+) -> Result<Response> {
     use tokio::io::AsyncWriteExt;
     tokio::time::timeout(Duration::from_secs(15), async {
         stream.write_all(&frame).await?;
@@ -80,7 +100,6 @@ async fn request_frame_async(
     .await
     .context("native response deadline")
     .and_then(|response| response)
-    .context(OutcomeUnknown)
 }
 
 async fn read_response_async(
@@ -123,7 +142,8 @@ impl std::fmt::Display for RequestBusy {
 }
 impl std::error::Error for RequestBusy {}
 
-pub(crate) fn mark_outcome_unknown(error: anyhow::Error) -> anyhow::Error {
+/// An operation may have changed native state, but its outcome could not be verified.
+pub fn mark_outcome_unknown(error: anyhow::Error) -> anyhow::Error {
     error.context(OutcomeUnknown)
 }
 

@@ -27,7 +27,7 @@ export struct CatalogOverview {
 }
 
 export enum SummaryStatus { pending, ready, unavailable }
-export struct SessionSummary { workspaces: [SessionWorkspace], status: SummaryStatus }
+export struct SessionSummary { workspaces: [SessionWorkspace], status: SummaryStatus, diagnostic: string }
 
 export struct SavedRemote {
     id: string,
@@ -127,6 +127,7 @@ export component ForegroundCatalog inherits Rectangle {
     private property <bool> managing: root.route == CatalogRoute.manage;
     private property <bool> browsing: root.route == CatalogRoute.workspaces;
     private property <bool> opening: root.route == CatalogRoute.opening-session;
+    private property <bool> workspace-actions: root.browsing && root.enabled && !root.workspace-form-open && !root.creating;
     private property <bool> verifying: root.managing && root.enabled && root.host-verification-id != ""
         && root.host-verification-fingerprint != "";
     private property <bool> enrolling: root.managing && root.enabled && !root.verifying
@@ -180,6 +181,7 @@ export component ForegroundCatalog inherits Rectangle {
                         initially-attached: self.entry.initially-attached,
                     };
                     live-workspaces: self.summary.workspaces;
+                    error: self.summary.diagnostic;
                     show-attention: false;
                     status: self.summary.status == SummaryStatus.pending ? "Loading workspaces…"
                         : self.summary.status == SummaryStatus.unavailable ? "Workspaces unavailable"
@@ -510,7 +512,7 @@ export component ForegroundCatalog inherits Rectangle {
         workspace-list := SceneScroll {
             x: (parent.width - self.width) / 2;
             width: min(parent.width, 574px); height: parent.height;
-            enabled: root.browsing && root.enabled && !root.workspace-form-open && !root.creating;
+            enabled: (root.opening && root.enabled) || root.workspace-actions;
             background: Theme.backdrop; clip: true;
             body-height: workspaces.preferred-height;
             scroll-y <=> root.workspace-scroll;
@@ -525,6 +527,8 @@ export component ForegroundCatalog inherits Rectangle {
                 }
                 if root.showing-opening || ((root.workspace-back-openness >= 0 || root.browsing) && root.message != ""): Text {
                     text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                    min-width: 0px;
+                    accessible-live-region: polite;
                 }
                 if !root.showing-opening && root.overview.workspaces.length == 0: Text {
                     text: "No workspaces in this session."; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
@@ -542,7 +546,7 @@ export component ForegroundCatalog inherits Rectangle {
                     changed locating => { self.locate-on-entry(); }
                     visible: !root.showing-opening;
                     workspace: entry; pane-windows: root.overview.pane-windows[index];
-                    enabled: workspace-list.enabled;
+                    enabled: root.workspace-actions;
                     read-only: true; compact: root.height < 630px;
                     can-create-shell: true; creating: root.creating;
                     new-shell => { root.create-shell(self.workspace-id); }
@@ -562,7 +566,7 @@ export component ForegroundCatalog inherits Rectangle {
         new-workspace := GlassIconButton {
             x: workspace-list.x + workspace-list.width - self.width - root.gutter;
             y: parent.height - self.height - 16px;
-            visible: root.browsing; enabled: workspace-list.enabled;
+            visible: root.browsing; enabled: root.workspace-actions;
             icon: @image-url("../icons/add.svg"); label: "New workspace";
             activated => { root.workspace-form-open = true; }
         }

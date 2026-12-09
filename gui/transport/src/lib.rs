@@ -53,8 +53,8 @@ pub use bkpr_protocol::{
     PushEndpointPolicy, PushRevision, PushSubscription, SessionInfo, Size,
 };
 pub use catalog::{
-    CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry,
-    create_shell, list_existing_panes, list_existing_sessions,
+    CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, SessionListFailed,
+    WorkspaceEntry, create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
     AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate, DownloadedAttachment,
@@ -458,6 +458,23 @@ impl std::fmt::Display for AuthorityChanged {
 }
 
 impl std::error::Error for AuthorityChanged {}
+
+/// A helper refused session negotiation before granting any native authority.
+#[derive(Debug)]
+pub struct SessionRefused {
+    /// The bounded diagnostic returned by the authenticated helper.
+    pub diagnostic: String,
+    /// The client and helper families, if the refusal explicitly identified them.
+    pub family_mismatch: Option<remote_wire::NativeFamilyMismatch>,
+}
+
+impl fmt::Display for SessionRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+
+impl std::error::Error for SessionRefused {}
 
 /// An SSH authentication refusal explicitly advertised SSH password auth.
 #[derive(Debug)]
@@ -1246,6 +1263,7 @@ async fn with_registration<T>(
     work: impl AsyncFnOnce(&mut NativeClient<'_>, &mut NativeStream) -> Result<T>,
 ) -> Result<(NativeStream, SessionInfo, T)> {
     let mut control = open_stream(opens).await?.compat();
+    let client_family = hello.native_family;
     let hello = Control::Hello(hello);
     let mut codec = remote_wire::Codec::new();
     send_control_frame(&mut control, codec.encode(&hello)?)
@@ -1257,7 +1275,21 @@ async fn with_registration<T>(
     {
         Control::Welcome(welcome) => welcome,
         Control::Failure(failure) => {
-            let error = anyhow::anyhow!("remote helper rejected session: {}", failure.message);
+            ensure!(
+                failure
+                    .incompatible_native_family
+                    .is_none_or(|family| family.get() != client_family),
+                AuthorityChanged("remote helper named the client's own wire family in a refusal")
+            );
+            let error = anyhow::Error::new(SessionRefused {
+                diagnostic: failure.message,
+                family_mismatch: failure.incompatible_native_family.map(|helper_family| {
+                    remote_wire::NativeFamilyMismatch {
+                        client_family,
+                        helper_family,
+                    }
+                }),
+            });
             return Err(if fence.is_some() {
                 error.context(AuthorityChanged("selected session is unavailable"))
             } else {
@@ -1861,40 +1893,101 @@ mod tests {
                 "selected session instance changed",
             ),
         ] {
-            let hello = Hello {
-                session_name: "selected".into(),
-                native_family: PROTOCOL_VERSION,
-                required_capabilities: wire::SUPPORTED_CAPABILITIES,
-                connection_nonce: [1; remote_wire::NONCE_LEN],
-                forward_agent: false,
-            };
-            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-            let (opens, requests) = mpsc::channel(1);
-            let client_mux = yamux::Connection::new(
-                client_io.compat(),
-                yamux::Config::default(),
-                yamux::Mode::Client,
-            );
-            let result = timeout(Duration::from_secs(5), async {
-                tokio::select! {
-                    result = with_registration(&opens, hello, Some(fence), None, async |_, _| -> Result<()> {
-                        panic!("stale selection reached native work")
-                    }) => result,
-                    result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
-                    () = send_replacement_welcome(server_io) => unreachable!(),
-                }
-            })
-            .await
-            .expect("stale selection stalled");
-            let Err(error) = result else {
-                panic!("stale selection registered");
-            };
+            let error = rejected_registration(fence, replacement_welcome).await;
             assert!(error.is::<AuthorityChanged>());
             assert_eq!(error.to_string(), diagnostic);
         }
     }
 
-    async fn send_replacement_welcome(server_io: tokio::io::DuplexStream) {
+    #[tokio::test]
+    async fn framed_session_refusals_stop_before_native_registration() {
+        let client_family = PROTOCOL_VERSION;
+        let mismatch = remote_wire::NativeFamilyMismatch {
+            client_family,
+            helper_family: (client_family + 1).try_into().unwrap(),
+        };
+        for (failure, family_mismatch) in [
+            (
+                remote_wire::Failure::new(
+                    "could not start remote session: daemon rejected the helper's protocol",
+                ),
+                None,
+            ),
+            (remote_wire::Failure::incompatible(mismatch), Some(mismatch)),
+        ] {
+            let fence = SessionFence {
+                session_id: "session",
+                daemon_id: "daemon",
+                session_instance_id: None,
+            };
+            let diagnostic = failure.message.clone();
+            let error = rejected_registration(fence, |hello| {
+                assert_eq!(hello.session_name, "selected");
+                Control::Failure(failure)
+            })
+            .await;
+            assert!(error.is::<AuthorityChanged>());
+            let refusal = error.downcast_ref::<SessionRefused>().unwrap();
+            assert_eq!(refusal.diagnostic, diagnostic);
+            assert_eq!(refusal.family_mismatch, family_mismatch);
+        }
+    }
+
+    async fn rejected_registration(
+        fence: SessionFence<'_>,
+        response: impl FnOnce(Hello) -> Control,
+    ) -> anyhow::Error {
+        let hello = Hello {
+            session_name: "selected".into(),
+            native_family: PROTOCOL_VERSION,
+            required_capabilities: wire::SUPPORTED_CAPABILITIES,
+            connection_nonce: [1; remote_wire::NONCE_LEN],
+            forward_agent: false,
+        };
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (opens, requests) = mpsc::channel(1);
+        let client_mux = yamux::Connection::new(
+            client_io.compat(),
+            yamux::Config::default(),
+            yamux::Mode::Client,
+        );
+        let result = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = with_registration(&opens, hello, Some(fence), None, async |_, _| -> Result<()> {
+                    panic!("refused selection reached native work")
+                }) => result,
+                result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                () = reply_to_hello(server_io, response) => unreachable!(),
+            }
+        })
+        .await
+        .expect("session refusal stalled");
+        let Err(error) = result else {
+            panic!("refused session registered");
+        };
+        error
+    }
+
+    fn replacement_welcome(hello: Hello) -> Control {
+        Control::Welcome(Welcome {
+            session: SessionInfo {
+                name: hello.session_name,
+                session_id: "session".into(),
+                daemon_id: "daemon".into(),
+                session_instance_id: "current-instance".into(),
+            },
+            connection_nonce: hello.connection_nonce,
+            capabilities: hello.required_capabilities,
+            agent_socket: None,
+            heartbeat_interval_ms: 1000,
+            lease_timeout_ms: 5000,
+        })
+    }
+
+    async fn reply_to_hello(
+        server_io: tokio::io::DuplexStream,
+        response: impl FnOnce(Hello) -> Control,
+    ) {
         let mut mux = yamux::Connection::new(
             server_io.compat(),
             yamux::Config::default(),
@@ -1909,24 +2002,7 @@ mod tests {
             let Control::Hello(hello) = recv_control(&mut control).await.unwrap() else {
                 panic!("expected Hello");
             };
-            send_control(
-                &mut control,
-                Control::Welcome(Welcome {
-                    session: SessionInfo {
-                        name: hello.session_name,
-                        session_id: "session".into(),
-                        daemon_id: "daemon".into(),
-                        session_instance_id: "current-instance".into(),
-                    },
-                    connection_nonce: hello.connection_nonce,
-                    capabilities: hello.required_capabilities,
-                    agent_socket: None,
-                    heartbeat_interval_ms: 1000,
-                    lease_timeout_ms: 5000,
-                }),
-            )
-            .await
-            .unwrap();
+            send_control(&mut control, response(hello)).await.unwrap();
             std::future::pending::<()>().await;
         };
         tokio::select! {
