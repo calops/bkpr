@@ -5,6 +5,34 @@ use crate::{
 };
 use std::sync::atomic::Ordering;
 
+pub(super) struct ForegroundPane {
+    pub(super) id: String,
+    pub(super) pane: Pane,
+    root: Process,
+}
+
+impl ForegroundPane {
+    pub(super) fn check_peer(&self, peer: &Peer) -> Result<()> {
+        let caller = peer.current()?;
+        context_lineage(&caller, &self.root)?;
+        ensure!(
+            proc::foreground(&caller, &self.root),
+            "bkpr launch requires the pane's foreground job"
+        );
+        Ok(())
+    }
+
+    pub(super) fn current<'a>(&self, state: &'a State) -> Result<&'a PaneInfo> {
+        let (pane, info) = context_pane(state, &self.id)?;
+        ensure!(
+            Arc::ptr_eq(&pane.shared, &self.pane.shared)
+                && pane.shared.root.lock().unwrap().as_ref() == Some(&self.root),
+            "pane execution changed during graphical launch"
+        );
+        Ok(info)
+    }
+}
+
 impl Registry {
     pub(super) fn pane_context(&self, id: &str) -> Result<Value> {
         let pane = {
@@ -23,6 +51,19 @@ impl Registry {
     }
 
     pub(super) fn context_for_peer(&self, peer: &Peer) -> Result<Value> {
+        let (id, pane, root) = self.execution_for_peer(peer)?;
+        self.publish_context(&id, &pane, &root)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn foreground_pane(&self, peer: &Peer) -> Result<ForegroundPane> {
+        let (id, pane, root) = self.execution_for_peer(peer)?;
+        let execution = ForegroundPane { id, pane, root };
+        execution.check_peer(peer)?;
+        Ok(execution)
+    }
+
+    fn execution_for_peer(&self, peer: &Peer) -> Result<(String, Pane, Process)> {
         let mut caller = peer.current()?;
         ensure!(
             !caller.stopped && caller.tty != 0,
@@ -68,7 +109,7 @@ impl Registry {
         // execution and reads current labels rather than the selection snapshot.
         let caller = peer.current()?;
         context_lineage(&caller, &root)?;
-        self.publish_context(&id, &pane, &root)
+        Ok((id, pane, root))
     }
 
     fn select_context(&self, caller: &Process) -> Result<Option<(String, Pane, Process)>> {

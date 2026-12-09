@@ -39,7 +39,9 @@ impl InputLane {
     pub(crate) fn request(request: &PaneRequest) -> Self {
         match request {
             PaneRequest::Clipboard { .. } => Self::Clipboard,
-            PaneRequest::Update { .. } | PaneRequest::Pin { .. } => Self::Policy,
+            PaneRequest::Update { .. } | PaneRequest::Activate { .. } | PaneRequest::Pin { .. } => {
+                Self::Policy
+            }
             _ => Self::Commands,
         }
     }
@@ -130,6 +132,7 @@ impl Drop for InputPermit {
 fn payload_bytes(pane: &str, request: &PaneRequest) -> usize {
     let view = match request {
         PaneRequest::Update { view_id, .. }
+        | PaneRequest::Activate { view_id, .. }
         | PaneRequest::Detach { view_id }
         | PaneRequest::Poll { view_id, .. }
         | PaneRequest::Pin { view_id, .. }
@@ -220,8 +223,9 @@ impl InputFailure {
         };
         let (name, view) = match request {
             PaneRequest::Inspect => ("inspect", None),
-            PaneRequest::Attach { .. } => ("attach", None),
+            PaneRequest::Attach { .. } | PaneRequest::AttachDeferred { .. } => ("attach", None),
             PaneRequest::Update { view_id, .. } => ("update", Some(view_id)),
+            PaneRequest::Activate { view_id, .. } => ("activate", Some(view_id)),
             PaneRequest::Detach { view_id } => ("detach", Some(view_id)),
             PaneRequest::Poll { view_id, .. } => ("poll", Some(view_id)),
             PaneRequest::Pin { view_id, .. } => ("pin", Some(view_id)),
@@ -1037,6 +1041,7 @@ mod tests {
                     visible: false,
                     interactive: false,
                     clipboard: false,
+                    kitty_graphics: false,
                     input: true,
                 },
             )
@@ -1362,6 +1367,7 @@ mod tests {
             visible: false,
             interactive: false,
             clipboard: false,
+            kitty_graphics: false,
             input: true,
         };
         let policies = (0..MAX_POLICY_REQUESTS)

@@ -57,6 +57,44 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if let Some(args) = matches.subcommand_matches("launch") {
+        let socket = std::env::var_os("BKPR_SOCKET")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .context("bkpr launch requires a running Bkpr pane")?;
+        anyhow::ensure!(
+            !["pane", "session", "socket", "state-root"]
+                .iter()
+                .any(|option| matches.value_source(option)
+                    == Some(clap::parser::ValueSource::CommandLine)),
+            "bkpr launch targets only its current pane"
+        );
+        use bkpr_protocol::GuiPlacement;
+        let placement = if args.get_flag("right") {
+            GuiPlacement::Right
+        } else if args.get_flag("down") {
+            GuiPlacement::Down
+        } else if args.get_flag("window") {
+            GuiPlacement::Window
+        } else {
+            GuiPlacement::Replace
+        };
+        let argv = args
+            .get_many::<String>("argv")
+            .context("bkpr launch needs a program after --")?
+            .cloned()
+            .collect();
+        bkpr_client::transport::checked_payload_using(
+            &socket,
+            Operation::PaneGuiLaunch {
+                placement,
+                argv,
+                cwd: std::env::current_dir()?,
+            },
+            bkpr_protocol::wire::Codec::new().with_graphical_panes(),
+        )?;
+        return Ok(());
+    }
     let roots = session::Roots::inherited()?;
     if command == "list" {
         println!("{}", serde_json::to_string(&session::list(&roots)?)?);
@@ -345,7 +383,7 @@ mod tests {
         );
         let oversized = vec![b' '; bkpr_protocol::wire::MAX_REQUEST + 1];
         assert!(read_request("-", oversized.as_slice()).is_err());
-        assert!(read_request("-", br#"{"version":11,"op":"notifications","request":{"method":"push","request":{"method":"public_key","unexpected":"secret"}}}"#.as_slice()).is_err());
+        assert!(read_request("-", br#"{"version":12,"op":"notifications","request":{"method":"push","request":{"method":"public_key","unexpected":"secret"}}}"#.as_slice()).is_err());
     }
 
     use std::os::{

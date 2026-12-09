@@ -108,6 +108,7 @@ pub(crate) struct ClientLease {
     agent_socket: std::sync::OnceLock<Option<PathBuf>>,
     activation_order: std::sync::atomic::AtomicU64,
     role_events: AtomicBool,
+    pub(super) gui_selection: Mutex<Option<GuiSelection>>,
 }
 impl ClientLease {
     pub(crate) fn ensure_active(&self) -> Result<()> {
@@ -308,6 +309,7 @@ impl Registry {
             agent_socket: std::sync::OnceLock::new(),
             activation_order: std::sync::atomic::AtomicU64::new(0),
             role_events: AtomicBool::new(false),
+            gui_selection: Mutex::new(None),
         });
         let mut clients = self.inner.clients.lock().unwrap();
         {
@@ -413,6 +415,7 @@ impl Registry {
             | Operation::Shutdown
             | Operation::DaemonInfo
             | Operation::SessionOpen { .. }
+            | Operation::PaneGuiLaunch { .. }
             | Operation::DaemonShutdown { .. }
             | Operation::HarnessBegin { .. }
             | Operation::HarnessEvent { .. }

@@ -158,6 +158,7 @@ fn observations_beyond_old_socket_and_poll_counts_leave_controls_available() {
                         interactive: false,
                         input: false,
                         clipboard: false,
+                        kitty_graphics: false,
                     },
                 },
             },

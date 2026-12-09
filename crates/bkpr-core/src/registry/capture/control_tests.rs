@@ -189,6 +189,7 @@ fn human_view(f: &ControlFixture) -> String {
                     interactive: true,
                     input: true,
                     clipboard: true,
+                    kitty_graphics: false,
                 },
             },
         }))
@@ -1417,6 +1418,7 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
                 interactive: true,
                 input: true,
                 clipboard: true,
+                kitty_graphics: false,
             },
         },
     }));
@@ -1598,6 +1600,7 @@ fn authenticated_end_revokes_control_before_automatic_intent_durability_finishes
                     interactive: false,
                     input: true,
                     clipboard: false,
+                    kitty_graphics: false,
                 },
             },
             &lease,

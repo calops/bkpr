@@ -3,10 +3,19 @@ use anyhow::{Result, bail};
 use bkpr_protocol::{Size, ViewInfo, ViewSpec, valid_size};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+static ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_activity() -> u64 {
+    ACTIVITY.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// Retained attachment policy and local activity/inspection state.
 pub struct ViewRecord {
@@ -17,6 +26,7 @@ pub struct ViewRecord {
     pub spec: ViewSpec,
     /// Monotonic activity order used for owner selection.
     pub activity: u64,
+    deferred_activation: Option<u64>,
     /// Inspection lifetime changes only when visibility is revoked/restored;
     /// sizing activity and independent capability updates do not retire a drag.
     pub(crate) inspection_epoch: u64,
@@ -43,6 +53,13 @@ impl ViewRecord {
         }
     }
 }
+
+pub(crate) struct TerminalFocus {
+    pub(crate) client: Arc<crate::registry::sessions::ClientLease>,
+    pub(crate) view: String,
+    pub(crate) activity: u64,
+}
+
 /// View registry and desired size lease for one pane.
 #[derive(Default)]
 pub struct Authority {
@@ -50,11 +67,69 @@ pub struct Authority {
     pub views: BTreeMap<String, ViewRecord>,
     /// Explicit size lease, or `None` for latest-eligible arbitration.
     pub pinned: Option<(String, Size)>,
-    clock: u64,
+    latest_activation: u64,
+    terminal_focus: Option<(String, u64)>,
     /// Revision of accepted attachment and lease changes.
     pub generation: u64,
 }
 impl Authority {
+    pub(crate) fn set_terminal_focus(&mut self, view: Option<&str>, activity: u64) {
+        if self
+            .terminal_focus
+            .as_ref()
+            .is_some_and(|(current, _)| Some(current.as_str()) == view)
+        {
+            return;
+        }
+        self.terminal_focus = view
+            .filter(|id| {
+                self.views.get(*id).is_some_and(|view| {
+                    view.client.is_some()
+                        && view.spec.input
+                        && view.spec.kitty_graphics
+                        && eligible(view)
+                })
+            })
+            .map(|id| (id.to_owned(), activity));
+    }
+
+    pub(crate) fn focus_eligible(&self, id: &str) -> bool {
+        self.views
+            .get(id)
+            .is_some_and(|view| view.spec.input && eligible(view))
+    }
+
+    pub(crate) fn take_deferred_activation(&mut self, id: &str) -> Option<u64> {
+        self.views.get_mut(id)?.deferred_activation.take()
+    }
+
+    pub(crate) fn terminal_focus(&self) -> Option<TerminalFocus> {
+        let (id, activity) = self.terminal_focus.as_ref()?;
+        let view = self.views.get(id)?;
+        let client = view.client.as_ref()?;
+        (view.spec.input && view.spec.kitty_graphics && eligible(view)).then(|| TerminalFocus {
+            client: client.clone(),
+            view: id.clone(),
+            activity: *activity,
+        })
+    }
+
+    pub(crate) fn matches_terminal_focus(&self, stamp: &TerminalFocus) -> bool {
+        self.terminal_focus.as_ref().is_some_and(|(id, activity)| {
+            id == &stamp.view
+                && *activity == stamp.activity
+                && self.views.get(id).is_some_and(|view| {
+                    view.spec.input
+                        && view.spec.kitty_graphics
+                        && eligible(view)
+                        && view
+                            .client
+                            .as_ref()
+                            .is_some_and(|client| Arc::ptr_eq(client, &stamp.client))
+                })
+        })
+    }
+
     /// Refresh liveness; reject unknown views or a revoked client attachment.
     pub fn touch(&mut self, id: &str) -> Result<()> {
         let view = self
@@ -82,26 +157,57 @@ impl Authority {
     }
     /// Add an unowned local view; reject invalid terminal dimensions.
     pub fn attach(&mut self, spec: ViewSpec) -> Result<String> {
-        self.attach_owned(spec, None)
+        self.attach_at(spec, None, next_activity())
     }
-    pub(crate) fn attach_owned(
+
+    pub(crate) fn attach_at(
         &mut self,
         spec: ViewSpec,
         client: Option<Arc<crate::registry::sessions::ClientLease>>,
+        activity: u64,
+    ) -> Result<String> {
+        self.attach_with_activation(spec, client, activity, false)
+    }
+
+    pub(crate) fn attach_deferred(
+        &mut self,
+        spec: ViewSpec,
+        client: Arc<crate::registry::sessions::ClientLease>,
+        activity: u64,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            !spec.visible && !spec.interactive && !spec.clipboard,
+            "deferred activation requires a hidden view without sizing or clipboard authority"
+        );
+        self.attach_with_activation(spec, Some(client), activity, true)
+    }
+
+    fn attach_with_activation(
+        &mut self,
+        spec: ViewSpec,
+        client: Option<Arc<crate::registry::sessions::ClientLease>>,
+        admission: u64,
+        deferred: bool,
     ) -> Result<String> {
         if let Some(client) = &client {
             client.ensure_active()?;
         }
         valid_size(spec.size)?;
         let id = Uuid::new_v4().to_string();
-        self.clock += 1;
+        let activity = if spec.visible && spec.interactive {
+            admission
+        } else {
+            0
+        };
+        self.latest_activation = self.latest_activation.max(activity);
         self.views.insert(
             id.clone(),
             ViewRecord {
                 id: id.clone(),
                 client,
                 spec,
-                activity: self.clock,
+                activity,
+                deferred_activation: deferred.then_some(admission),
                 inspection_epoch: 1,
                 scrollback_offset: 0,
                 last_seen: Instant::now(),
@@ -110,9 +216,11 @@ impl Authority {
         self.generation += 1;
         Ok(id)
     }
-    /// Replace policy and refresh activity; reject invalid size, unknown views or revoked clients.
-    pub fn update(&mut self, id: &str, spec: ViewSpec) -> Result<()> {
+    pub(crate) fn update(&mut self, id: &str, spec: ViewSpec, activity: Option<u64>) -> Result<()> {
         valid_size(spec.size)?;
+        if activity.is_some() && (!spec.visible || !spec.interactive) {
+            bail!("activation requires a visible, sizing-eligible view");
+        }
         let view = self
             .views
             .get_mut(id)
@@ -126,9 +234,33 @@ impl Authority {
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("view inspection epoch exhausted"))?;
         }
-        self.clock += 1;
+        if !spec.visible || !spec.interactive {
+            view.activity = 0;
+            view.deferred_activation = None;
+        } else {
+            let candidate = if activity.is_some() {
+                view.deferred_activation = None;
+                activity
+            } else if !view.spec.visible || !view.spec.interactive {
+                view.deferred_activation
+            } else {
+                None
+            };
+            if let Some(activity) = candidate.filter(|activity| *activity > self.latest_activation)
+            {
+                self.latest_activation = activity;
+                view.activity = activity;
+            }
+        }
+        if self
+            .terminal_focus
+            .as_ref()
+            .is_some_and(|(focused, _)| focused == id)
+            && !(spec.input && spec.kitty_graphics && spec.visible && spec.interactive)
+        {
+            self.terminal_focus = None;
+        }
         view.spec = spec;
-        view.activity = self.clock;
         view.last_seen = Instant::now();
         if self.pinned.as_ref().is_some_and(|(owner, _)| owner == id) && !eligible(view) {
             self.pinned = None;
@@ -136,6 +268,61 @@ impl Authority {
         self.generation += 1;
         Ok(())
     }
+    pub(crate) fn activate_view(&mut self, id: &str, activity: u64) -> bool {
+        let Some(view) = self.views.get_mut(id).filter(|view| eligible(view)) else {
+            return false;
+        };
+        Self::activate(
+            view,
+            activity,
+            &mut self.latest_activation,
+            &mut self.generation,
+        )
+    }
+
+    pub(crate) fn activate_client(
+        &mut self,
+        client: &Arc<crate::registry::sessions::ClientLease>,
+        activity: u64,
+    ) -> bool {
+        let Some(view) = self
+            .views
+            .values_mut()
+            .filter(|view| {
+                eligible(view)
+                    && view
+                        .client
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, client))
+            })
+            .max_by_key(|view| view.activity)
+        else {
+            return false;
+        };
+        Self::activate(
+            view,
+            activity,
+            &mut self.latest_activation,
+            &mut self.generation,
+        )
+    }
+
+    fn activate(
+        view: &mut ViewRecord,
+        activity: u64,
+        latest: &mut u64,
+        generation: &mut u64,
+    ) -> bool {
+        if activity <= *latest {
+            return false;
+        }
+        let changed = view.activity == 0 || view.activity != *latest;
+        view.activity = activity;
+        *latest = activity;
+        *generation += u64::from(changed);
+        changed
+    }
+
     pub(crate) fn resize_without_activity(&mut self, id: &str, size: Size) -> Result<()> {
         valid_size(size)?;
         let view = self
@@ -171,7 +358,7 @@ impl Authority {
         }
         self.views
             .values()
-            .filter(|v| eligible(v))
+            .filter(|v| eligible(v) && v.activity != 0)
             .max_by_key(|v| v.activity)
             .map(|v| (v.id.as_str(), v.spec.size))
     }
@@ -225,7 +412,7 @@ impl Authority {
     pub fn clipboard_owner(&self) -> Option<String> {
         self.views
             .values()
-            .filter(|v| eligible(v) && v.spec.clipboard)
+            .filter(|v| eligible(v) && v.spec.clipboard && v.activity != 0)
             .max_by_key(|v| v.activity)
             .map(|v| v.id.clone())
     }
@@ -273,6 +460,7 @@ mod tests {
             visible: true,
             input: false,
             clipboard: false,
+            kitty_graphics: false,
         }
     }
     #[test]
@@ -282,14 +470,32 @@ mod tests {
         let second = a.attach(spec(40)).unwrap();
         assert_eq!(a.owner().unwrap().0, second);
         a.pin(&first, Some(spec(90).size)).unwrap();
-        a.update(&second, spec(50)).unwrap();
+        a.update(&second, spec(50), Some(next_activity())).unwrap();
         assert_eq!(a.owner().unwrap().1.cols, 90);
         a.detach(&first).unwrap();
         assert_eq!(a.owner().unwrap().0, second);
         let mut hidden = spec(20);
         hidden.visible = false;
-        a.update(&second, hidden).unwrap();
+        a.update(&second, hidden, None).unwrap();
         assert!(a.owner().is_none());
+    }
+
+    #[test]
+    fn late_geometry_and_old_activation_cannot_displace_a_new_owner() {
+        let mut authority = Authority::default();
+        let admitted_earlier = next_activity();
+        let owner = authority.attach(spec(92)).unwrap();
+        let delayed = authority
+            .attach_at(spec(61), None, admitted_earlier)
+            .unwrap();
+        authority.update(&delayed, spec(62), None).unwrap();
+        authority
+            .resize_without_activity(&delayed, spec(63).size)
+            .unwrap();
+        assert_eq!(authority.owner(), Some((owner.as_str(), spec(92).size)));
+        assert!(!authority.activate_view(&delayed, admitted_earlier));
+        assert!(authority.activate_view(&delayed, next_activity()));
+        assert_eq!(authority.owner(), Some((delayed.as_str(), spec(63).size)));
     }
 
     #[test]
@@ -324,7 +530,7 @@ mod tests {
         assert_eq!(a.owner().unwrap().0, reader);
         a.detach(&writer).unwrap();
         assert!(a.input(&writer).is_err());
-        assert!(a.update(&writer, spec(90)).is_err());
+        assert!(a.update(&writer, spec(90), None).is_err());
     }
     #[test]
     fn expired_pinned_owner_releases_to_live_view_without_input_grant() {

@@ -111,19 +111,14 @@ impl View {
         })
     }
 
-    pub(crate) fn resize(&mut self, size: Size, foreground: bool) {
+    pub(crate) fn resize(&mut self, size: Size, foreground: bool, activate: bool) {
         if let Some(sizing) = &self.sizing {
             sizing.send_if_modified(|current| {
-                if current.is_some_and(|previous| foreground && previous.size == size) {
-                    return false;
-                }
-                let mut next = desired_size(size, foreground, self.activation);
-                if let Some(next) = &mut next
-                    && current.is_none()
-                {
+                let active = foreground && (activate || current.is_some());
+                if activate {
                     self.activation += 1;
-                    next.activation = self.activation;
                 }
+                let next = desired_size(size, active, self.activation);
                 if next == *current {
                     return false;
                 }
@@ -285,15 +280,14 @@ async fn send_sizes(
     mut desired: watch::Receiver<Option<Sizing>>,
 ) -> Result<()> {
     'activations: loop {
-        let activation = loop {
-            let request = *desired.borrow_and_update();
-            if let Some(request) = request {
-                break request.activation;
+        loop {
+            if desired.borrow_and_update().is_some() {
+                break;
             }
             if desired.changed().await.is_err() {
                 return Ok(());
             }
-        };
+        }
         let open = endpoint.open_viewport(target.clone(), &publisher.cancellation);
         tokio::pin!(open);
         let mut stream = loop {
@@ -303,7 +297,7 @@ async fn send_sizes(
                     if changed.is_err() {
                         return Ok(());
                     }
-                    if desired.borrow_and_update().is_none_or(|size| size.activation != activation) {
+                    if desired.borrow_and_update().is_none() {
                         continue 'activations;
                     }
                 }
@@ -315,12 +309,13 @@ async fn send_sizes(
             let Some(request) = *desired.borrow_and_update() else {
                 break;
             };
-            if request.activation != activation {
-                break;
-            }
-            if sent != Some(request.size) {
-                stream.write_all(&encode_viewport(request.size)).await?;
-                sent = Some(request.size);
+            if sent != Some(request) {
+                let activate =
+                    sent.is_some_and(|previous: Sizing| request.activation != previous.activation);
+                stream
+                    .write_all(&encode_viewport(request.size, activate))
+                    .await?;
+                sent = Some(request);
             }
             tokio::select! {
                 biased;

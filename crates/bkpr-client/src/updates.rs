@@ -190,16 +190,16 @@ pub fn pane(
         })
     })
 }
-pub fn registry(socket: &Endpoint, after: u64) -> Result<Pump<RegistrySnapshot>> {
+pub fn registry(socket: &Endpoint, after: u64) -> Result<Pump<RegistryUpdate>> {
     let socket = socket.to_owned();
     let mut after = after;
     Pump::start(move || {
-        let value: RegistryResult = serde_json::from_value(socket.checked(Operation::Wait {
+        let value: RegistryUpdate = serde_json::from_value(socket.checked(Operation::Wait {
             after,
             wait_ms: 1000,
         })?)?;
         after = value.registry.revision;
-        Ok(value.registry)
+        Ok(value)
     })
 }
 

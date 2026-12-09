@@ -1019,6 +1019,7 @@ impl VisiblePane {
                         visible: true,
                         input: true,
                         clipboard: false,
+                        kitty_graphics: false,
                     },
                 },
             })?)?;

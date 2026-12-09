@@ -393,6 +393,9 @@ impl App {
             return;
         }
         let Some(stamp) = self.display_stamp(pane) else {
+            if action == MouseAction::Press {
+                self.select_current_lease();
+            }
             return;
         };
         let point = self
@@ -406,6 +409,10 @@ impl App {
         } else {
             graphical_input::PointerModifiers::default()
         };
+        if action == MouseAction::Press && point.is_none() {
+            self.select_current_lease();
+            return;
+        }
         let input = if action == MouseAction::Press && point.is_some() {
             self.input_for_focused_display()
         } else {

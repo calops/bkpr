@@ -123,6 +123,7 @@ fn view(registry: &Registry, pane_id: &str, cols: u16) -> String {
                     interactive: true,
                     input: true,
                     clipboard: true,
+                    kitty_graphics: false,
                 },
             },
         },

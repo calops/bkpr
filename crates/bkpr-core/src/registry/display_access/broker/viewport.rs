@@ -2,7 +2,10 @@ use super::{
     ADMISSION, Access, Admission, Connection, ConnectionIo, FENCE_BEFORE, FENCE_REQUEST,
     GraphicalSource, Input, LIVENESS, State, send_fence,
 };
-use crate::{authority::Authority, registry::sessions::ClientLease};
+use crate::{
+    authority::{Authority, next_activity},
+    registry::sessions::ClientLease,
+};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     Size, ViewSpec,
@@ -26,6 +29,7 @@ const COALESCE: Duration = Duration::from_millis(32);
 
 #[derive(Default)]
 pub(super) struct Sizing {
+    pub(super) resize_gate: tokio::sync::Mutex<()>,
     authority: Mutex<Authority>,
     pub(super) changed: Notify,
     failed: CancellationToken,
@@ -36,6 +40,7 @@ pub(crate) struct Viewport {
     source: Arc<GraphicalSource>,
     client: Arc<ClientLease>,
     id: Option<String>,
+    activity: u64,
 }
 
 impl Viewport {
@@ -44,6 +49,7 @@ impl Viewport {
             source,
             client,
             id: None,
+            activity: next_activity(),
         }
     }
 
@@ -74,31 +80,56 @@ impl Viewport {
                         return Ok(());
                     }
                     stream.read_exact(&mut packet[count..]).await?;
-                    self.update(decode_viewport(packet)?)?;
+                    let (size, activate) = decode_viewport(packet)?;
+                    self.update(size, activate)?;
                 }
             } => result,
         }
     }
 
-    fn update(&mut self, size: Size) -> Result<()> {
+    fn update_lease(
+        authority: &mut Authority,
+        client: &Arc<ClientLease>,
+        id: &mut Option<String>,
+        admission: u64,
+        size: Size,
+        activate: bool,
+    ) -> Result<()> {
+        if let Some(id) = id {
+            authority.resize_without_activity(id, size)?;
+            if activate {
+                authority.activate_view(id, next_activity());
+            }
+        } else {
+            *id = Some(authority.attach_at(
+                ViewSpec {
+                    size,
+                    visible: true,
+                    interactive: true,
+                    input: false,
+                    clipboard: false,
+                    kitty_graphics: false,
+                },
+                Some(client.clone()),
+                admission,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, size: Size, activate: bool) -> Result<()> {
         ensure!(self.client.role_connected(), "display attachment ended");
         let sizing = &self.source.access.sizing;
         {
             let mut authority = sizing.authority.lock().unwrap();
-            if let Some(id) = &self.id {
-                authority.resize_without_activity(id, size)?;
-            } else {
-                self.id = Some(authority.attach_owned(
-                    ViewSpec {
-                        size,
-                        visible: true,
-                        interactive: true,
-                        input: false,
-                        clipboard: false,
-                    },
-                    Some(self.client.clone()),
-                )?);
-            }
+            Self::update_lease(
+                &mut authority,
+                &self.client,
+                &mut self.id,
+                self.activity,
+                size,
+                activate,
+            )?;
         }
         sizing.started.get_or_init(|| {
             let source = self.source.clone();
@@ -132,6 +163,17 @@ impl Drop for Viewport {
 }
 
 impl Sizing {
+    pub(super) fn activate(&self, client: &Arc<ClientLease>, activity: u64) {
+        if self
+            .authority
+            .lock()
+            .unwrap()
+            .activate_client(client, activity)
+        {
+            self.changed.notify_one();
+        }
+    }
+
     async fn run(&self, source: &GraphicalSource) -> Result<()> {
         let access = &source.access;
         let mut host = source.open_viewport_host()?;
@@ -142,6 +184,7 @@ impl Sizing {
         loop {
             self.changed.notified().await;
             sleep(COALESCE).await;
+            let _admission = self.resize_gate.lock().await;
             if let Some(next) = self.apply(access, &mut host, applied).await? {
                 applied = Some(next);
             }
@@ -363,20 +406,11 @@ impl Access {
         Ok(true)
     }
 
-    pub(super) async fn observation_geometry(&self) -> Option<DisplayGeometry> {
-        loop {
-            let changed = self.geometry_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let state = self.state.lock().unwrap();
-                match &state.input {
-                    Input::Live(connection) if !state.resizing => return Some(connection.geometry),
-                    Input::Live(_) => {}
-                    _ => return None,
-                }
-            }
-            changed.await;
+    pub(super) fn observation_geometry(&self) -> Option<DisplayGeometry> {
+        let state = self.state.lock().unwrap();
+        match &state.input {
+            Input::Live(connection) if !state.resizing => Some(connection.geometry),
+            _ => None,
         }
     }
 

@@ -111,7 +111,7 @@ struct Validated {
 struct Active {
     validated: Validated,
     registry: RegistrySnapshot,
-    registry_pump: Pump<RegistrySnapshot>,
+    registry_pump: Pump<RegistryUpdate>,
     input: InputPump,
 }
 enum Admission {
@@ -179,7 +179,7 @@ struct Session {
     owner: Option<Attachment>,
     app: Option<App>,
     reconnect_window: Option<DisplayedWindow>,
-    registry: Option<Pump<RegistrySnapshot>>,
+    registry: Option<Pump<RegistryUpdate>>,
     notifications: Option<crate::observation::Observer<bkpr_protocol::NotificationPage>>,
     catalog: Option<crate::observation::Observer<crate::catalog_updates::Update>>,
     notifications_attempted: bool,
@@ -311,6 +311,7 @@ struct OfferOrigin {
 pub(super) struct Coordinator {
     sessions: Vec<Session>,
     selected: usize,
+    activate_on_admission: Option<usize>,
     offline: App,
     options: Options,
     jobs: jobs::Scope<Background>,
@@ -649,6 +650,7 @@ impl Coordinator {
         Ok(Self {
             sessions,
             selected: 0,
+            activate_on_admission: Some(0),
             offline,
             options,
             jobs,
@@ -835,7 +837,7 @@ impl Coordinator {
         let remote = matches!(&validated.owner, Attachment::Remote(_));
         self.publish(index, generation, move || {
             let initialized =
-                (|| -> Result<(RegistrySnapshot, Pump<RegistrySnapshot>, InputPump)> {
+                (|| -> Result<(RegistrySnapshot, Pump<RegistryUpdate>, InputPump)> {
                     validated.owner.activate(detach_others, &cancellation)?;
                     anyhow::ensure!(!cancellation.is_cancelled(), "session activation cancelled");
                     let endpoint = validated.owner.endpoint();
@@ -1281,6 +1283,7 @@ impl Coordinator {
         if target.node == Node::Session && action == Action::ActivateSelected {
             self.select(index, size)?;
             if self.selected == index {
+                self.activate_selected_session();
                 self.app_mut().finish_sidebar(preserve_hover);
             }
             return Ok(());
@@ -1288,9 +1291,13 @@ impl Coordinator {
         if self.sessions[index].app.is_none() {
             return Ok(());
         }
+        let changed_session = self.selected != index;
         self.select(index, size)?;
         if self.selected != index {
             return Ok(());
+        }
+        if changed_session {
+            self.activate_selected_session();
         }
         let app = self.app_mut();
         app.synchronize_tree_focus();
@@ -1306,6 +1313,14 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    fn activate_selected_session(&mut self) {
+        if let Some(app) = self.sessions[self.selected].app.as_mut() {
+            app.activate_layout();
+        } else {
+            self.activate_on_admission = Some(self.selected);
+        }
     }
 
     fn select(&mut self, index: usize, size: Size) -> Result<()> {
@@ -1333,6 +1348,7 @@ impl Coordinator {
             self.offline.host_focused = host_focused;
         }
         self.selected = index;
+        self.activate_on_admission = None;
         if let Some(app) = self.sessions[index].app.as_mut() {
             transfer_terminal(&mut self.offline, app);
             app.backgrounded = false;
@@ -1493,6 +1509,9 @@ impl Coordinator {
                     app.notification_source = Some(self.sessions[index].target.label());
                     if index == self.selected {
                         transfer_terminal(&mut self.offline, &mut app);
+                        if self.activate_on_admission.take() == Some(index) {
+                            app.activate_layout();
+                        }
                     } else {
                         app.host_focused = false;
                         app.role_activity(Some(false), false);
@@ -1572,12 +1591,10 @@ impl Coordinator {
                     app.expire_devices()?;
                     let keys = app.flush_key_releases();
                     app.scope_input_result(keys)?;
-                    if let Some(registry) = session.registry.as_mut().unwrap().latest()?
-                        && registry.revision >= app.registry.revision
+                    if let Some(update) = session.registry.as_mut().unwrap().latest()?
+                        && update.registry.revision >= app.registry.revision
                     {
-                        app.observe_resize(&registry);
-                        app.registry = registry;
-                        app.state.reconcile(&app.registry);
+                        app.apply_registry_update(update, index == self.selected);
                     }
                     if index != self.selected {
                         // Complete late attaches directly into retirement, never

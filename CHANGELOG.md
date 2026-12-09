@@ -1,5 +1,9 @@
 ## Unreleased
 
+### Breaking changes
+
+* **protocol:** native family 12 separates view policy updates from deliberate pane activation. Use matching `bkpr` and `bkprd` binaries on local and SSH hosts. Existing daemons aren't restarted on a mismatch; use the explicit `bkpr daemon stop` before replacing a running daemon.
+
 ### Features
 
 * **mobile:** render channel messages as Markdown without collapsing paragraph breaks. Wide tables scroll horizontally instead of wrapping their cells. Show message tags and attachment cards, with PNG previews and verified file saves on Android.
@@ -15,6 +19,7 @@
 * **agents:** discover graphical panes, launch managed Xvnc apps, capture PNG screenshots without a TUI, and send typed input with an exact controller grant ([#158](https://github.com/calops/bkpr/issues/158)).
 * **tui:** give managed graphical pane control to the last writable client that deliberately focuses or interacts with it, without a confirmation dialog ([#168](https://github.com/calops/bkpr/issues/168)).
 * **tui:** size managed graphical panes to the foreground Kitty view's content pixels locally and over SSH. Other views fit locally, and detached displays keep the last size ([#170](https://github.com/calops/bkpr/issues/170)).
+* **tui:** claim PTY and managed graphical pane sizing on deliberate attach, show or interaction. Already-focused Kitty windows no longer need to lose and regain focus before sizing. Passive viewers and repaint don't claim ownership ([#172](https://github.com/calops/bkpr/issues/172)).
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
@@ -23,6 +28,8 @@
 ### Bug Fixes
 
 * **mobile:** keep the current view when switching apps. Chat resyncs in place; terminal input stays paused until explicitly resumed.
+* **tui:** preserve activation order when pane views finish opening late, deliver a reclaiming terminal click after its focus report, and keep late graphical launch hints from taking over keyboard-owned surfaces.
+
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).
 * **tui:** return to the last displayed remote window after reconnecting ([#191](https://github.com/calops/bkpr/issues/191)).
 * **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.

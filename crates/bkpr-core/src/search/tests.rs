@@ -22,6 +22,7 @@ fn spec() -> ViewSpec {
         visible: true,
         input: false,
         clipboard: false,
+        kitty_graphics: false,
     }
 }
 impl Fixture {

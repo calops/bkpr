@@ -219,6 +219,7 @@ impl Registry {
                 visible: true,
                 input,
                 clipboard: false,
+                kitty_graphics: false,
             },
         };
         let attached = match origin {

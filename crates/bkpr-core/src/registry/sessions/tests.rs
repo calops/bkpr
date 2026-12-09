@@ -191,7 +191,156 @@ fn spec() -> ViewSpec {
         interactive: true,
         input: true,
         clipboard: true,
+        kitty_graphics: false,
     }
+}
+
+#[test]
+fn graphical_replacement_confirmation_cannot_follow_a_focus_handoff() {
+    use crate::authority::{Authority, next_activity};
+
+    let server = Server::new("launch-focus");
+    let first = server.register();
+    let second = server.register();
+    assert_eq!(server.activate(&first, false)["ok"], true);
+    assert_eq!(server.activate(&second, false)["ok"], true);
+    let lease = |client: &Client| {
+        server.registry.inner.clients.lock().unwrap()[&client.authority.client_id].clone()
+    };
+    let mut authority = Authority::default();
+    let mut terminal = spec();
+    terminal.kitty_graphics = true;
+    let a = authority
+        .attach_at(terminal.clone(), Some(lease(&first)), next_activity())
+        .unwrap();
+    let b = authority
+        .attach_at(terminal.clone(), Some(lease(&second)), next_activity())
+        .unwrap();
+    authority.set_terminal_focus(Some(&a), next_activity());
+    let original = authority.terminal_focus().unwrap();
+    assert!(authority.matches_terminal_focus(&original));
+
+    authority.update(&a, spec(), None).unwrap();
+    assert!(authority.terminal_focus().is_none());
+    authority.update(&a, terminal, None).unwrap();
+    assert!(authority.terminal_focus().is_none());
+    assert!(!authority.matches_terminal_focus(&original));
+
+    authority.set_terminal_focus(Some(&a), next_activity());
+    let reconfirmed = authority.terminal_focus().unwrap();
+    authority.set_terminal_focus(Some(&b), next_activity());
+    assert!(!authority.matches_terminal_focus(&reconfirmed));
+    assert!(Arc::ptr_eq(
+        &authority.terminal_focus().unwrap().client,
+        &lease(&second)
+    ));
+}
+
+#[test]
+fn delayed_terminal_projection_cannot_displace_a_newer_client() {
+    let server = Server::new("deferred-terminal");
+    let a = server.register();
+    let b = server.register();
+    assert_eq!(server.activate(&a, false)["ok"], true);
+    assert_eq!(server.activate(&b, false)["ok"], true);
+    let pane_id = server.spawn();
+    let pane = server.registry.inner.state.lock().unwrap().live[&pane_id].clone();
+    let send = |client, request| {
+        let response = server.managed(
+            client,
+            Operation::Pane {
+                pane_id: pane_id.clone(),
+                request,
+            },
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        response["result"].clone()
+    };
+    let owners = || {
+        let authority = pane.shared.authority.lock().unwrap();
+        (
+            authority.owner().map(|(id, _)| id.to_owned()),
+            authority.terminal_focus().map(|focus| focus.view),
+        )
+    };
+    let mut visible = spec();
+    visible.kitty_graphics = true;
+    let mut hidden = visible.clone();
+    hidden.visible = false;
+    hidden.interactive = false;
+    hidden.clipboard = false;
+    let delayed = send(
+        &a,
+        PaneRequest::AttachDeferred {
+            spec: hidden.clone(),
+        },
+    )["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(owners(), (None, None));
+    let current = send(
+        &b,
+        PaneRequest::Attach {
+            spec: visible.clone(),
+        },
+    )["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &b,
+        PaneRequest::Focus {
+            view_id: current.clone(),
+            focused: true,
+        },
+    );
+
+    send(
+        &a,
+        PaneRequest::Update {
+            view_id: delayed.clone(),
+            spec: visible.clone(),
+        },
+    );
+    send(
+        &a,
+        PaneRequest::Focus {
+            view_id: delayed.clone(),
+            focused: true,
+        },
+    );
+    let incumbent = (Some(current.clone()), Some(current));
+    assert_eq!(owners(), incumbent);
+
+    let passive = send(&a, PaneRequest::Attach { spec: hidden })["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send(
+        &a,
+        PaneRequest::Update {
+            view_id: passive,
+            spec: visible.clone(),
+        },
+    );
+    assert_eq!(owners(), incumbent);
+
+    send(
+        &a,
+        PaneRequest::Activate {
+            view_id: delayed.clone(),
+            spec: visible,
+        },
+    );
+    send(
+        &a,
+        PaneRequest::Focus {
+            view_id: delayed.clone(),
+            focused: true,
+        },
+    );
+    assert_eq!(owners(), (Some(delayed.clone()), Some(delayed)));
 }
 
 #[test]
@@ -667,11 +816,11 @@ fn managed_native_poll_delivers_binary_scene_through_dispatch_and_framing() {
     assert!(!response.ok);
 }
 
-fn acknowledge_native_turn(pane: &crate::Pane) {
+fn acknowledge_native_turn(pane: &crate::Pane, view_id: &str) {
     let (result, receive) = std::sync::mpsc::sync_channel(1);
     pane.commands
         .try_send(crate::Command {
-            mutation: crate::Mutation::Focus(false),
+            mutation: crate::Mutation::Focus(view_id.into(), None),
             client: None,
             control: None,
             result,
@@ -997,7 +1146,7 @@ fn queued_native_commands_lose_client_grant_but_accepted_releases_remain_cleanup
         view_id: view_id.clone(),
         inspection_epoch: epoch,
     });
-    let release = queued(crate::Mutation::Focus(false));
+    let release = queued(crate::Mutation::Focus(view_id.clone(), None));
     pane.shared.paste.lock().unwrap().origins.insert(
         10_000,
         crate::PasteOrigin {
@@ -1351,7 +1500,7 @@ fn takeover_retires_a_captured_sizing_lease_before_native_resize() {
             Operation::Pane {
                 pane_id: pane_id.clone(),
                 request: PaneRequest::Update {
-                    view_id,
+                    view_id: view_id.clone(),
                     spec: changed
                 },
             }
@@ -1368,7 +1517,7 @@ fn takeover_retires_a_captured_sizing_lease_before_native_resize() {
     let newcomer = server.register();
     assert_eq!(server.activate(&newcomer, true)["ok"], true);
     resume.send(()).unwrap();
-    acknowledge_native_turn(&pane);
+    acknowledge_native_turn(&pane, &view_id);
     let snapshot = wire(
         &server.socket,
         Operation::Pane {
@@ -1454,14 +1603,16 @@ fn expiry_driven_resize_cannot_outlive_its_managed_client_or_view() {
                     &client,
                     Operation::Pane {
                         pane_id: pane_id.clone(),
-                        request: PaneRequest::Detach { view_id },
+                        request: PaneRequest::Detach {
+                            view_id: view_id.clone()
+                        },
                     }
                 )["ok"],
                 true
             );
         }
         resume.send(()).unwrap();
-        acknowledge_native_turn(&pane);
+        acknowledge_native_turn(&pane, &view_id);
         assert_eq!(
             pane.request(PaneRequest::Inspect)
                 .unwrap()
@@ -1497,7 +1648,13 @@ fn managed_views_follow_the_client_lifetime_not_a_poll_heartbeat() {
     server.activate(&client, false);
     let lease = server.registry.inner.clients.lock().unwrap()[&client.authority.client_id].clone();
     let mut authority = crate::authority::Authority::default();
-    let view = authority.attach_owned(spec(), Some(lease.clone())).unwrap();
+    let view = authority
+        .attach_at(
+            spec(),
+            Some(lease.clone()),
+            crate::authority::next_activity(),
+        )
+        .unwrap();
     let now = Instant::now();
     authority.views.get_mut(&view).unwrap().last_seen = now - Duration::from_secs(60);
     assert!(authority.expire(now).is_empty());

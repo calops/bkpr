@@ -344,6 +344,7 @@ pub(super) fn pane_view_spec(input: bool) -> ViewSpec {
         interactive: false,
         input,
         clipboard: false,
+        kitty_graphics: false,
     }
 }
 

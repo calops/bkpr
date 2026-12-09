@@ -49,6 +49,7 @@ fn policy_spec(cols: u16) -> ViewSpec {
         interactive: true,
         input: false,
         clipboard: false,
+        kitty_graphics: false,
     }
 }
 fn geometry(registry: &Registry, pane_id: &str, view_id: &str) -> (u16, u16) {
@@ -730,6 +731,53 @@ fn wait_history_frame(
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn terminal_focus_out_from_a_displaced_view_does_not_blur_the_current_view() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let home = fixture.home("focus-transfer");
+    let pane = spawn_shell(
+        registry,
+        &home,
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r"stty raw -echo; printf '\033[?1004hfocus-ready'; exec head -c 10 > focus-events"
+                .into(),
+        ],
+    );
+    let first = view(registry, &pane, 80);
+    let second = view(registry, &pane, 60);
+    wait_history_frame(registry, &pane, &first, |frame| {
+        history_text(frame).contains("focus-ready")
+    });
+    let focus = |view_id: &str, focused| {
+        pane_request(
+            registry,
+            &pane,
+            PaneRequest::Focus {
+                view_id: view_id.into(),
+                focused,
+            },
+        )
+        .unwrap()
+    };
+    focus(&first, true);
+    focus(&second, true);
+    focus(&first, false);
+    focus(&second, false);
+    pane_request(
+        registry,
+        &pane,
+        PaneRequest::Input {
+            view_id: second,
+            data: b"!".to_vec(),
+        },
+    )
+    .unwrap();
+    wait_file(&home.join("focus-events"), b"\x1b[I\x1b[I\x1b[O!");
 }
 
 #[test]

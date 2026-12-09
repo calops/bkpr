@@ -4,12 +4,13 @@ use super::{
     observe::Observation,
     observe_source::{
         self, FENCE_AFTER, FENCE_BEFORE, FENCE_BYTES, FENCE_MESSAGE, FENCE_REQUEST, Greeting,
-        Update,
+        RESIZE_WITH_FENCE, Update,
     },
 };
 
 mod viewport;
 use crate::{
+    authority::next_activity,
     control_lease::ControlLease,
     registry::{Registry, graphical::GraphicalSource},
 };
@@ -288,23 +289,29 @@ impl Resolved {
 
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
-        if self.source.supports_control() {
+        let managed = self.source.supports_control();
+        if managed {
             // Observation needs a geometry fence before its baseline, not a lease.
             // A broken managed input channel must not prevent read-only viewing.
             let _ = access
                 .ensure_input(Admission::Observation, self.source.connect_display())
                 .await;
         }
-        // Take this fence before connecting the observer. Sampling it after
-        // the greeting could stamp an old A baseline with the revision of a
-        // subsequent A–B–A resize.
-        let geometry = access.observation_geometry().await;
-        let observation = tokio::select! {
+        let (geometry, observation) = tokio::select! {
             biased;
             _ = access.stopped.cancelled() => bail!("display source retired"),
             result = timeout(ADMISSION, async {
                 let socket = self.source.connect_display().await?;
-                Ok::<_, anyhow::Error>(Observation::admit(socket).await?)
+                // Xvnc can close a newly initialized client on RandR until it
+                // has processed DesktopSize support. Exclude resize only from
+                // this local handshake, never from the downstream viewer setup.
+                let _resize = if managed {
+                    Some(access.sizing.resize_gate.lock().await)
+                } else {
+                    None
+                };
+                let geometry = access.observation_geometry();
+                Ok::<_, anyhow::Error>((geometry, Observation::admit(socket, managed).await?))
             }) => result.context("display observation admission timed out")??,
         };
         self.caller.principal()?;
@@ -319,6 +326,11 @@ impl Resolved {
     pub(crate) async fn request(self) -> Result<DisplayResponse> {
         let access = &self.source.access;
         let inspect = matches!(self.action, DisplayAction::Inspect {});
+        let activity = matches!(
+            &self.action,
+            DisplayAction::Focus { .. } | DisplayAction::ModifiedFocus { .. }
+        )
+        .then(next_activity);
         if !self.source.supports_control() {
             ensure!(inspect, "external display supports observation only");
             self.caller.principal()?;
@@ -457,7 +469,14 @@ impl Resolved {
                         _ => unreachable!("focus action matched above"),
                     };
                     ensure!(observed.is_none() || !resizing, "stale display geometry");
-                    control.focus(client, observed, geometry, first, &mut send)?
+                    control.focus(
+                        client,
+                        activity.expect("focus activity"),
+                        observed,
+                        geometry,
+                        first,
+                        &mut send,
+                    )?
                 }
                 DisplayAction::Input {
                     control_revision,
@@ -485,6 +504,12 @@ impl Resolved {
         if send_failed {
             state.retire_input(generation);
             access.geometry_changed.notify_waiters();
+        }
+        drop(state);
+        if result.is_ok()
+            && let (Some(activity), Caller::Attachment(client)) = (activity, &self.caller)
+        {
+            access.sizing.activate(client, activity);
         }
         result
     }
@@ -570,8 +595,7 @@ impl Access {
                 socket.write_all(&[1]).await?;
                 let greeting = Greeting::read(&mut socket).await?;
                 socket.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
-                // DesktopSize (-223) and Fence (-312) on the private input stream only.
-                socket.write_all(&[2, 0, 0, 2, 255, 255, 255, 33, 255, 255, 254, 200]).await?;
+                socket.write_all(&RESIZE_WITH_FENCE).await?;
                 let mut first = PIXEL;
                 first[1] = 0;
                 socket.write_all(&first).await?;

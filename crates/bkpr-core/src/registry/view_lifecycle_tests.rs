@@ -12,6 +12,7 @@ fn observer(registry: &Registry, pane_id: &str) -> String {
                     interactive: false,
                     input: false,
                     clipboard: false,
+                    kitty_graphics: false,
                 },
             },
         },

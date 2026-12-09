@@ -115,6 +115,7 @@ fn spec() -> ViewSpec {
         visible: true,
         input: false,
         clipboard: false,
+        kitty_graphics: false,
     }
 }
 fn event(action: SelectionAction, x: f32) -> SelectionEvent {

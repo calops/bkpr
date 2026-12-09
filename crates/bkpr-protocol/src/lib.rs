@@ -43,7 +43,7 @@ pub use payload::*;
 pub mod remote_wire;
 pub mod wire;
 /// Native wire family; peers with a different family are rejected.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Maximum aggregate input, paste or clipboard-response payload accepted per request.
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum UTF-8 query bytes; rejected rather than truncated.
@@ -65,6 +65,9 @@ pub struct ViewSpec {
     pub input: bool,
     /// Whether this view may handle clipboard requests.
     pub clipboard: bool,
+    /// Positive Kitty graphics evidence for this exact attached frontend.
+    #[serde(default)]
+    pub kitty_graphics: bool,
 }
 /// Reject zero or excessive grid and cell-pixel dimensions.
 pub fn valid_size(size: Size) -> Result<()> {
@@ -85,12 +88,27 @@ pub enum PaneRequest {
         /// Initial view policy.
         spec: ViewSpec,
     },
-    /// Accept policy changes independently of blocked native input or device callbacks.
+    /// Reserve an activation at attach admission without making the view eligible.
+    /// The first eligible Update and Focus use that order; Activate takes a fresh order.
+    AttachDeferred {
+        #[serde(flatten)]
+        /// Initial hidden, non-interactive policy without clipboard access.
+        spec: ViewSpec,
+    },
+    /// Replace policy without new sizing activity; may apply a deferred attach's reservation.
     Update {
         /// Attachment whose policy is being replaced.
         view_id: String,
         #[serde(flatten)]
         /// Complete replacement policy.
+        spec: ViewSpec,
+    },
+    /// Replace a visible view's policy and claim sizing activity after deliberate interaction.
+    Activate {
+        /// Exact attachment being activated.
+        view_id: String,
+        #[serde(flatten)]
+        /// Complete visible, sizing-eligible view policy.
         spec: ViewSpec,
     },
     /// Revoke the view and release admission immediately; never terminates the pane.

@@ -15,6 +15,9 @@ pub(super) const FENCE_BYTES: usize = 64;
 pub(super) const FENCE_REQUEST: u32 = 1 << 31;
 pub(super) const FENCE_BEFORE: u32 = 1;
 pub(super) const FENCE_AFTER: u32 = 2;
+// SetEncodings for DesktopSize (-223), with or without Fence (-312).
+pub(super) const RESIZE_WITH_FENCE: [u8; 12] = [2, 0, 0, 2, 255, 255, 255, 33, 255, 255, 254, 200];
+const RESIZE_ONLY: [u8; 8] = [2, 0, 0, 1, 255, 255, 255, 33];
 const MAX_NAME: usize = 4096;
 const MAX_RECTANGLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -61,6 +64,35 @@ impl Greeting {
         viewer.write_all(&self.header).await?;
         viewer.write_all(&self.name).await
     }
+}
+
+pub(super) async fn admit_resize_safe(
+    source: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> io::Result<()> {
+    source.write_all(&RESIZE_WITH_FENCE).await?;
+    // TigerVNC solicits a Fence only after installing the encoding list. This
+    // proves DesktopSize is active without asking for or discarding pixels.
+    let mut reply = [0; 9 + FENCE_BYTES];
+    loop {
+        match source.read_u8().await? {
+            2 => {} // A bell before admission has no viewer.
+            3 => skip_clipboard(source, &mut reply).await?,
+            FENCE_MESSAGE => {
+                let (flags, count) = read_fence(source, &mut reply[9..]).await?;
+                if flags != FENCE_REQUEST {
+                    return Err(invalid("unexpected managed display admission fence"));
+                }
+                reply[0] = FENCE_MESSAGE;
+                reply[1..8].fill(0);
+                reply[8] = count as u8;
+                source.write_all(&reply[..9 + count]).await?;
+                break;
+            }
+            _ => return Err(invalid("expected managed display admission fence")),
+        }
+    }
+    // The fence extension is private to admission, not part of the relay.
+    source.write_all(&RESIZE_ONLY).await
 }
 
 pub(super) enum Update<'a> {
@@ -121,31 +153,44 @@ pub(super) async fn serve(
                 update(Update::Complete)?;
             }
             2 => viewer.write_all(&tag).await?, // Bell.
-            3 => {
-                let mut header = [0; 7];
-                source.read_exact(&mut header).await?;
-                let bytes = i32::from_be_bytes(header[3..].try_into().expect("clipboard length"))
-                    .unsigned_abs() as usize;
-                if bytes > MAX_CLIPBOARD_BYTES {
-                    return Err(invalid("RFB clipboard exceeds display policy"));
-                }
-                copy(&mut source, &mut tokio::io::sink(), &mut buffer, bytes).await?;
-            }
+            3 => skip_clipboard(&mut source, &mut buffer).await?,
             FENCE_MESSAGE if input_fences => {
-                let mut header = [0; 8];
-                source.read_exact(&mut header).await?;
-                let flags = u32::from_be_bytes(header[3..7].try_into().expect("fence flags"));
-                let count = usize::from(header[7]);
-                if count > FENCE_BYTES {
-                    return Err(invalid("RFB fence exceeds display policy"));
-                }
-                source.read_exact(&mut buffer[..count]).await?;
+                let (flags, count) = read_fence(&mut source, &mut buffer).await?;
                 update(Update::Fence(flags, &buffer[..count]))?;
             }
             _ => return Err(invalid("unexpected display source message")),
         }
     }
     Ok(())
+}
+
+async fn skip_clipboard(
+    source: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut header = [0; 7];
+    source.read_exact(&mut header).await?;
+    let bytes = i32::from_be_bytes(header[3..].try_into().expect("clipboard length")).unsigned_abs()
+        as usize;
+    if bytes > MAX_CLIPBOARD_BYTES {
+        return Err(invalid("RFB clipboard exceeds display policy"));
+    }
+    copy(source, &mut tokio::io::sink(), buffer, bytes).await
+}
+
+async fn read_fence(
+    source: &mut (impl AsyncRead + Unpin),
+    payload: &mut [u8],
+) -> io::Result<(u32, usize)> {
+    let mut header = [0; 8];
+    source.read_exact(&mut header).await?;
+    let flags = u32::from_be_bytes(header[3..7].try_into().expect("fence flags"));
+    let count = usize::from(header[7]);
+    if count > FENCE_BYTES {
+        return Err(invalid("RFB fence exceeds display policy"));
+    }
+    source.read_exact(&mut payload[..count]).await?;
+    Ok((flags, count))
 }
 
 fn length(bytes: &[u8]) -> usize {

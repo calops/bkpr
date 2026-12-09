@@ -1904,6 +1904,7 @@ mod tests {
                 read_request(&mut control).operation,
                 Operation::Client { .. }
             ));
+            lifetime.shutdown(std::net::Shutdown::Both).unwrap();
             drop(lifetime);
             accepted.send(()).unwrap();
             // Cancellation closes the request connection, rather than waiting

@@ -83,6 +83,8 @@ struct Record {
     recovery_titles: BTreeMap<String, String>,
     #[serde(default)]
     channel_participants: BTreeMap<String, recovery::SavedParticipant>,
+    #[serde(skip)]
+    gui_replacements: BTreeMap<String, graphical::GuiReplacement>,
 }
 // Persistence is an explicit intent whitelist, not serialization of live facts.
 // Borrow the record: a metadata write need not copy every foreground observation.
@@ -609,6 +611,7 @@ impl Registry {
             automatic_titles: BTreeSet::new(),
             recovery_titles: BTreeMap::new(),
             channel_participants: BTreeMap::new(),
+            gui_replacements: BTreeMap::new(),
             registry: RegistrySnapshot {
                 revision: 0,
                 workspaces: Vec::new(),
@@ -1208,6 +1211,7 @@ impl Registry {
             Operation::Context { pane_id: None } => {
                 bail!("automatic pane context requires OS-authenticated transport")
             }
+            Operation::PaneGuiLaunch { .. } => bail!("bkpr launch requires an OS-authenticated foreground pane"),
             Operation::RecoveryList => self.recovery_list(),
             Operation::PaneResume { pane_id, expected } => self.resume(&pane_id, expected),
             Operation::HarnessBegin { .. }
@@ -1235,7 +1239,14 @@ impl Registry {
                     })
                     .unwrap();
                 healthy(&state)?;
-                Ok(json!({"registry":registry_snapshot(&state)}))
+                let gui_selection = client.as_ref()
+                    .filter(|client| supports_graphical && client.is_active())
+                    .and_then(|client| client.gui_selection.lock().unwrap().as_ref()
+                        .filter(|selection| selection.revision > after).cloned());
+                Ok(serde_json::to_value(RegistryUpdate {
+                    registry: registry_snapshot(&state),
+                    gui_selection,
+                })?)
             }
             Operation::WorkspaceCreate { name, initial } => {
                 let id = Uuid::new_v4().to_string();
@@ -1494,7 +1505,7 @@ impl Registry {
                         .cloned()
                         .with_context(|| terminal_unavailable(&state, &pane_id))?
                 };
-                if matches!(&request, PaneRequest::Attach { .. })
+                if matches!(&request, PaneRequest::Attach { .. } | PaneRequest::AttachDeferred { .. })
                     && pane
                         .shared
                         .finished
@@ -2216,6 +2227,10 @@ impl Registry {
         info.harness_status = None;
         info.harness_status_changed_at_ms = None;
         info.project = None;
+        if !closing {
+            next.gui_replacements
+                .retain(|_, entry| entry.shell_id != id);
+        }
         let retired_workspace = if status == PaneStatus::Exited && !closing && !reserved {
             close_membership(&mut next.registry, id)?
         } else {
@@ -3533,7 +3548,7 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
         channel_participants: &record.channel_participants,
         registry: DurableRegistry {
             revision: record.registry.revision,
-            workspaces: graphical::DurableWorkspaces(&record.registry),
+            workspaces: graphical::DurableWorkspaces(record),
             panes: DurablePanes(&record.registry.panes),
         },
     }
@@ -3680,10 +3695,12 @@ fn commit(
 }
 fn commit_projected<T>(
     inner: &Inner,
-    next: Record,
+    mut next: Record,
     publish: impl FnOnce(&mut State),
     response: impl FnOnce(&State) -> T,
 ) -> Result<T> {
+    next.gui_replacements
+        .retain(|id, entry| entry.is_placed(&next.registry, id));
     #[cfg(test)]
     {
         let barrier = inner.persist_barrier.lock().unwrap().take();

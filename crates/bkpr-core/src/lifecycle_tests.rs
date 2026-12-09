@@ -29,6 +29,7 @@ fn last_view_detaches_without_killing_and_explicit_termination_reaps_stopped_job
         interactive: true,
         input: true,
         clipboard: false,
+        kitty_graphics: false,
     };
     let first = pane
         .request(Request::Attach { spec: spec.clone() })
@@ -134,6 +135,7 @@ fn explicit_termination_does_not_type_eof_into_a_live_raw_child() {
                 interactive: true,
                 input: true,
                 clipboard: false,
+                kitty_graphics: false,
             },
         })
         .unwrap()
@@ -297,6 +299,7 @@ mod live_input {
                         interactive: true,
                         input,
                         clipboard,
+                        kitty_graphics: false,
                     },
                 })
                 .unwrap()

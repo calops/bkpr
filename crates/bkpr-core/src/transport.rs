@@ -804,7 +804,7 @@ impl BoundSocket {
                                 anyhow::bail!("channel operations require a registered user client")
                             }
                             operation @ (Operation::Context { .. } | Operation::HarnessBegin { .. } | Operation::HarnessEvent { .. }
-                            | Operation::HarnessContext { .. } | Operation::Agent { .. }) => {
+                            | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
                                 let peer = authenticated_peer(&stream)?;
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), supports_graphical)?
                             }

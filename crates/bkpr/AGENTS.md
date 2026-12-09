@@ -4,6 +4,7 @@ Own user CLI/bootstrap, utility dispatch and native harness adapters; the defaul
 
 The launcher waits for one bounded readiness record on daemon stdout, then checks the private host socket and identity. Closing the readiness pipe cancels the wait, not the daemon. Do not infer readiness from the socket file alone.
 - The headless local `request` command opts in to graphical registry metadata. `graphical_attach` selects the exact owner runtime/window and uses an owner-host private Unix socket locator; it never creates viewer authority or starts a display.
+- `launch` routes once to the session socket inherited by a pane; the daemon proves foreground job ancestry. The CLI passes literal argv and its current directory, unlike the owner-shell graphical form.
 
 Only an initial interactive SSH attachment may invoke `__remote-helper --stdio --open-session COLS ROWS CELL_WIDTH CELL_HEIGHT`. Validate the compatible hello and any requested forwarded agent socket before resolving or starting the host. Open or recover through `session::ensure_server` with the helper host's own roots, working directory, HOME, shell and matching sibling `bkprd`. The plain `--stdio` invocation is existing-only, including headless access and reconnect. Keep daemon stdin null, readiness stdout private and stderr logged; never inherit the connection's SSH context into a long-lived daemon. Agent forwarding remains attachment-scoped and is not bootstrap state.
 
