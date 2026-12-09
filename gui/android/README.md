@@ -267,6 +267,22 @@ The controlled baseline uses the optimized offline preview at `7bedc9682c04c5724
 | Chat fixture | 32.90 | 36.53 |
 | Native Android Settings | 16.68 | 17.23 |
 
-These are the last 127 SurfaceFlinger presentations, not complete-gesture averages or touch-to-photon latency. The emulator does not reproduce the reported phone ordering of cards being slower than chat. The readiness-fenced, six-second 37-card Perfetto capture is dominated by emulator graphics transport/page pinning, not evidence that phone card layout or shadows are the bottleneck. Raw traces, workload metadata, APK hashes and analysis are retained in `target/smoke/mobile-scrolling.LZ6q0c9o/`.
+These are the last 127 SurfaceFlinger presentations, not complete-gesture averages or touch-to-photon latency. The extra 30 cards contain no panes, so that comparison does not establish performance with dense expanded cards. The emulator does not reproduce the reported phone ordering of cards being slower than chat. The readiness-fenced, six-second 37-card Perfetto capture is dominated by emulator graphics transport/page pinning, not evidence that phone card layout or shadows are the bottleneck. Raw traces, workload metadata, APK hashes and analysis are retained in `target/smoke/mobile-scrolling.LZ6q0c9o/`.
 
 Slint caches blurred shadow images; moving cards still requires alpha compositing, but not a fresh shadow blur per frame. The pinned Android backend already uses Choreographer and forwards historical touch samples. Flickable's child-press forwarding delay is not a drag delay. No shadow, glass, animation or fidelity reduction was made to improve these numbers. Quantifying the phone's additional input latency needs a trace from that device; this emulator's native Slint surface has no app FrameTimeline tokens.
+
+#### Expanded pane density
+
+A follow-up at `7708ea00616e05e4f202e705bfe030f80dc9dedf` uses the same release profile, renderer, emulator geometry and eight-drag workload. Both workload APKs seed all seven cards expanded; the sparse model has the original 16 panes, while the dense model has 24 panes per card, 168 total. No styling changes are made. A final sparse run checks ordering effects.
+
+| Expanded workload | Median interval (ms) | P95 interval (ms) | Maximum interval (ms) |
+|---|---:|---:|---:|
+| 16 panes | 16.75 | 33.72 | 50.45 |
+| 168 panes | 16.73 | 33.36 | 36.77 |
+| 16 panes, repeated | 16.70 | 33.36 | 51.15 |
+
+SurfaceFlinger history is sampled after each gesture and deduplicated without a ring overrun. Each interval's two presentations must fall inside the same Perfetto-marked drag, excluding only inter-gesture idle time; 305, 311 and 314 intervals remain respectively. This is presentation cadence, not touch-to-photon latency.
+
+The Android main thread consumes approximately 92% of one CPU during every run. CPU leaf samples are dominated by `goldfish_pipe_read_write` and page pinning in both workloads. The dense test does not expose a density-related regression on this emulator; it does not rule one out on a phone or with live model updates. Expanded panes are eager, but collapsed pane delegates are already removed. There is no measured justification here for a virtualization rewrite or reduced visual fidelity.
+
+The temporary fixture changes were reverted. Matched APKs, fixture sources, controllers, immutable content-ready screenshots, complete traces, per-gesture histories, CPU samples and analysis are retained under `target/smoke/mobile206-dense/`. Both owned emulator/ADB processes exited with no survivors. The phone's reported slowdown and input latency still require a trace from that device.
