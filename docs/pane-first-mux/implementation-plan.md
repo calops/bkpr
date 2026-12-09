@@ -43,13 +43,14 @@ The [notification design](../notifications.md) now has a backend foundation: aut
 
 ### Graphical pane ownership
 
-External graphical panes use the same authoritative layout and retirement
-transactions as terminals, without a PTY. Registration and source identity are
-runtime-only. The headless RFB library, managed Xvnc launcher, authorized viewer
-transport and compositor are separate slices of [#151](https://github.com/calops/bkpr/issues/151).
-The private socket convention matches the Xvnc setup reviewed in
-`52baf2e7f6:gui/android/smoke/stream-emulator.sh`; this slice copies no launcher,
-proxy or pixel code.
+Graphical panes use the same authoritative layout and retirement transactions as
+terminals, without a PTY. Registration and source identity are runtime-only.
+Linux managed launches own a private Xvnc and app tree; external registrations
+do not own their display processes. No client or originating launch owns the
+display lifetime. A managed source retains only verified agent launch and
+binding attribution for the access policy, not a durable grant. Viewer
+authorization, transport and presentation remain separate slices of
+[#151](https://github.com/calops/bkpr/issues/151).
 
 
 ## Reuse and design decisions
@@ -86,6 +87,17 @@ Repository `calops/bkpr`, inspected main `9ad93bd809f8fb0dbd0c28bcbc267a682a2143
 | Typed control/context | `context.rs`, `context_contract.rs`, `control.rs`, `control/{arguments,operations,native}.rs` | Reuse useful intent/schema ideas; design endpoint/pane capabilities and new identities rather than emulate old native operations. |
 
 No disconnected copies of these domains are retained just to make them compile. When a domain is implemented, select useful code and tests against the new requirements; discarded mechanisms do not create regression obligations.
+
+The private Xvnc host setup follows [`gui/android/smoke/stream-emulator.sh` at
+`52baf2e7f6`](https://github.com/calops/bkpr/blob/52baf2e7f6/gui/android/smoke/stream-emulator.sh):
+separate server and client X authority, `-displayfd` readiness, and a private
+authenticated RFB Unix socket with clipboard and client resize disabled. The
+Linux-only `bkpr-xvnc-host` Nix package uses the pinned nixpkgs TigerVNC
+1.16.2 (GPL-2.0-or-later) and xauth. It supplies tools, not another viewer or
+codec, and is not in the base Bkpr closure. The browser fixture is unchanged.
+Use a dedicated Linux child subreaper for each managed display. The long-lived
+daemon's terminal ownership sampler cannot safely attribute an unobserved
+orphan back to a display after it has already been adopted by the daemon.
 
 The native capture implementation revisited this same main revision before porting:
 

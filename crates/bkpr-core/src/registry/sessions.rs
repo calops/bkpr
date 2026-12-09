@@ -404,7 +404,7 @@ impl Registry {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
                 })
             }
-            operation @ Operation::GraphicalAttach { .. } => {
+            operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
                 Self::admit_user_client(&client)?;
                 self.request_for_client(Request::new(operation), Some(client), supports_graphical)
             }

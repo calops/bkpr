@@ -839,6 +839,9 @@ fn validate_targets(
             window_id,
             ..
         } => window(workspace_id, window_id),
+        Operation::GraphicalLaunch { spec } => {
+            window(&spec.placement.workspace_id, &spec.placement.window_id)
+        }
         Operation::PaneReopen {
             workspace_id,
             window_id,

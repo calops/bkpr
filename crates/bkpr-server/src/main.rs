@@ -32,6 +32,9 @@ struct Cli {
     /// Initial pane working directory (defaults to invocation cwd).
     #[arg(long)]
     cwd: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, requires_all = ["cwd", "argv"])]
+    managed_x11_geometry: Option<String>,
     /// Initial terminal width in character cells.
     #[arg(long, default_value_t = 100)]
     cols: u16,
@@ -56,6 +59,16 @@ fn main() {
     }
 }
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(geometry) = cli.managed_x11_geometry {
+        return bkpr_core::run_managed_x11_supervisor(
+            cli.cwd
+                .context("missing managed display working directory")?,
+            geometry,
+            cli.argv,
+        );
+    }
+
     let socket = cli
         .socket
         .map(Ok)

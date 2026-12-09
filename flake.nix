@@ -84,6 +84,9 @@
           inherit bkpr libghostty-vt;
           default = bkpr;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          bkpr-xvnc-host = pkgs.callPackage ./nix/packages/bkpr-xvnc-host/package.nix { };
+        }
       );
 
       apps = forAllSystems (system: {

@@ -145,8 +145,10 @@ impl Serialize for DurablePanes<'_> {
 struct State {
     record: Record,
     live: BTreeMap<String, Pane>,
-    graphical_sources: BTreeMap<String, Arc<graphical::ExternalSource>>,
+    graphical_sources: BTreeMap<String, Arc<graphical::GraphicalSource>>,
     spawning: usize,
+    #[cfg(target_os = "linux")]
+    spawning_graphical: usize,
     spawn_workspaces: BTreeSet<String>,
     spawn_workspace_names: BTreeMap<String, String>,
     closing_workspaces: BTreeSet<String>,
@@ -449,11 +451,17 @@ struct SpawnReservation {
     resume_pane: Option<String>,
     committed: bool,
     count: usize,
+    #[cfg(target_os = "linux")]
+    graphical: bool,
 }
 impl Drop for SpawnReservation {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().unwrap();
         state.spawning -= self.count;
+        #[cfg(target_os = "linux")]
+        if self.graphical {
+            state.spawning_graphical -= self.count;
+        }
         if !self.committed
             && let Some(id) = &self.resume_pane
         {
@@ -655,6 +663,8 @@ impl Registry {
                     live: BTreeMap::new(),
                     graphical_sources: BTreeMap::new(),
                     spawning: 0,
+                    #[cfg(target_os = "linux")]
+                    spawning_graphical: 0,
                     spawn_workspaces: BTreeSet::new(),
                     spawn_workspace_names: BTreeMap::new(),
                     closing_workspaces: BTreeSet::new(),
@@ -1347,6 +1357,18 @@ impl Registry {
                 graphical::require_graphical_support(supports_graphical)?;
                 self.attach_external_graphical(spec, client.as_deref())
             }
+            Operation::GraphicalLaunch { spec } => {
+                graphical::require_graphical_support(supports_graphical)?;
+                #[cfg(target_os = "linux")]
+                {
+                    self.launch_managed_graphical(spec, client.as_deref(), control)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = spec;
+                    bail!("managed Xvnc displays require a Linux host");
+                }
+            }
             Operation::PaneSpawn {
                 workspace_id,
                 window_id,
@@ -1744,6 +1766,8 @@ impl Registry {
             resume_pane: resume.as_ref().map(|_| id.clone()),
             committed: false,
             count,
+            #[cfg(target_os = "linux")]
+            graphical: false,
         };
         // Size validation uses a bounded sink, outside registry and writer locks.
         serde_json::to_writer(RecordSize(0), &durable_record(&candidate))?;
@@ -1958,7 +1982,7 @@ impl Registry {
         for id in completed {
             self.record_completion(&id)?;
         }
-        Ok(pending)
+        Ok(self.drain_graphical_completions()? || pending)
     }
     fn forget(&self, id: &str, control: Option<&control::ControlOrigin<'_>>) -> Result<Value> {
         let pane = {
@@ -2221,7 +2245,7 @@ impl Registry {
         supports_graphical: bool,
     ) -> Result<Value> {
         self.observe_control(control)?;
-        let (panes, closing_documents, reserves_workspace) = {
+        let (panes, graphical_sources, closing_documents, reserves_workspace) = {
             let _transaction = self.inner.transaction.lock().unwrap();
             self.authorize_control(control)?;
             let mut state = self.inner.state.lock().unwrap();
@@ -2351,16 +2375,34 @@ impl Registry {
                 state.closing_windows.insert(window_id.to_owned());
             }
             state.closing_document_panes.extend(removed.iter().cloned());
-            (panes, removed, reserves_workspace)
+            let graphical_sources = removed
+                .iter()
+                .filter_map(|id| {
+                    state
+                        .graphical_sources
+                        .get(id)
+                        .map(|source| (id.clone(), source.clone()))
+                })
+                .collect::<Vec<_>>();
+            (panes, graphical_sources, removed, reserves_workspace)
         };
         // Native waits must not hold the durable writer or global state locks.
         let mut failures = Vec::new();
+        let graphical_deadline = graphical::cleanup_deadline();
+        for (_, source) in &graphical_sources {
+            source.request_stop();
+        }
         for pane in panes {
             if let Err(error) = pane.request(PaneRequest::Shutdown) {
                 failures.push(format!("{}: {error:#}", pane.shared.pane_id));
             }
             if let Err(error) = self.record_completion(&pane.shared.pane_id) {
                 failures.push(format!("{} completion: {error:#}", pane.shared.pane_id));
+            }
+        }
+        for (id, source) in graphical_sources {
+            if let Err(error) = source.wait_stopped(graphical_deadline) {
+                failures.push(format!("{id}: {error:#}"));
             }
         }
         let result = (|| -> Result<Value> {
@@ -2505,19 +2547,26 @@ impl Registry {
         // Observe while the process tree still exists; never derive intent from teardown.
         self.checkpoint_processes();
         let directory_capture = self.flush_directories();
-        let panes = {
+        let (panes, graphical_sources) = {
             let _transaction = self.inner.transaction.lock().unwrap();
             let mut state = self.inner.state.lock().unwrap();
             state.closing = true;
-            state.graphical_sources.clear();
+            let graphical_sources = std::mem::take(&mut state.graphical_sources);
             let mut captures = self.inner.captures.lock().unwrap();
             for launch in captures.launches.values() {
                 launch.control.revoke();
             }
             captures.launches.clear();
             self.inner.changed.notify_all();
-            state.live.values().cloned().collect::<Vec<_>>()
+            (
+                state.live.values().cloned().collect::<Vec<_>>(),
+                graphical_sources,
+            )
         };
+        let graphical_deadline = graphical::cleanup_deadline();
+        for source in graphical_sources.values() {
+            source.request_stop();
+        }
         self.inner.channels.invalidate();
         self.inner.channel_expiry.stop();
         if let Some(attention) = self.inner.standalone_attention.get() {
@@ -2539,6 +2588,13 @@ impl Registry {
                 first_error = Some(error);
             }
             if let Err(error) = self.record_completion(&pane.shared.pane_id)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for source in graphical_sources.into_values() {
+            if let Err(error) = source.wait_stopped(graphical_deadline)
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -2928,7 +2984,15 @@ pub fn validate_spawn_defaults(defaults: &SpawnDefaults) -> Result<()> {
     validate_spawn_arguments(&defaults.argv, &defaults.cwd, &defaults.home)
 }
 fn validate_spawn_arguments(argv: &[String], cwd: &Path, home: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
+    validate_spawn_command(argv, cwd)?;
+    ensure!(
+        home.is_absolute() && !home.as_os_str().as_encoded_bytes().contains(&0),
+        "invalid spawn paths"
+    );
+    Ok(())
+}
+
+fn validate_spawn_command(argv: &[String], cwd: &Path) -> Result<()> {
     ensure!(
         !argv.is_empty()
             && !argv[0].is_empty()
@@ -2938,10 +3002,7 @@ fn validate_spawn_arguments(argv: &[String], cwd: &Path, home: &Path) -> Result<
         "invalid or excessive argv"
     );
     ensure!(
-        cwd.is_absolute()
-            && home.is_absolute()
-            && !cwd.as_os_str().as_bytes().contains(&0)
-            && !home.as_os_str().as_bytes().contains(&0),
+        cwd.is_absolute() && !cwd.as_os_str().as_encoded_bytes().contains(&0),
         "invalid spawn paths"
     );
     Ok(())

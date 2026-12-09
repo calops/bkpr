@@ -66,6 +66,24 @@ pub(super) fn write_operation(
             let offset = g::OperationGraphicalAttach::create(builder, placement, title, socket);
             g::Operation::create_operation_graphical_attach(builder, offset)
         }
+        Operation::GraphicalLaunch { spec } => {
+            let placement = write_graphical_placement(builder, &spec.placement, budget, depth + 1)?;
+            let title = write_text(builder, &spec.title, budget)?;
+            let argv = write_argv(builder, &spec.argv, budget)?;
+            let cwd = path_bytes(&spec.cwd)?;
+            budget.bytes(cwd.len())?;
+            let cwd = builder.create_vector(cwd.as_ref());
+            let offset = g::OperationGraphicalLaunch::create(
+                builder,
+                placement,
+                title,
+                argv,
+                cwd,
+                spec.width,
+                spec.height,
+            );
+            g::Operation::create_operation_graphical_launch(builder, offset)
+        }
         Operation::SessionInfo => {
             let offset = g::OperationSessionInfo::create(builder);
             g::Operation::create_operation_session_info(builder, offset)
@@ -632,6 +650,20 @@ pub(super) fn read_operation(
                     placement: read_graphical_placement(value.placement()?, budget, depth + 1)?,
                     title: read_text(value.title()?, budget)?,
                     socket: read_path(socket)?,
+                },
+            }
+        }
+        g::OperationRef::OperationGraphicalLaunch(value) => {
+            let cwd = value.cwd()?;
+            budget.bytes(cwd.len())?;
+            Operation::GraphicalLaunch {
+                spec: GraphicalLaunchSpec {
+                    placement: read_graphical_placement(value.placement()?, budget, depth + 1)?,
+                    title: read_text(value.title()?, budget)?,
+                    argv: read_argv(value.argv()?, budget)?,
+                    cwd: read_path(cwd)?,
+                    width: value.width()?,
+                    height: value.height()?,
                 },
             }
         }

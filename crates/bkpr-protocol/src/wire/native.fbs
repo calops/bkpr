@@ -589,6 +589,14 @@ table OperationGraphicalAttach {
   title:string (required);
   socket:[ubyte] (required);
 }
+table OperationGraphicalLaunch {
+  placement:GraphicalPlacement (required);
+  title:string (required);
+  argv:[string] (required);
+  cwd:[ubyte] (required);
+  width:ushort;
+  height:ushort;
+}
 union Operation {
   OperationSessionInfo,
   OperationClientRegister,
@@ -627,7 +635,8 @@ union Operation {
   OperationNotifications,
   OperationChannels,
   OperationRoles,
-  OperationGraphicalAttach
+  OperationGraphicalAttach,
+  OperationGraphicalLaunch
 }
 table PaneRequestInspect {
 
