@@ -1,6 +1,6 @@
 use super::{
-    ADMISSION, Access, Admission, FENCE_BEFORE, FENCE_REQUEST, GraphicalSource, Input, LIVENESS,
-    State, send_fence,
+    ADMISSION, Access, Admission, Connection, ConnectionIo, FENCE_BEFORE, FENCE_REQUEST,
+    GraphicalSource, Input, LIVENESS, State, send_fence,
 };
 use crate::{authority::Authority, registry::sessions::ClientLease};
 use anyhow::{Context, Result, bail, ensure};
@@ -142,77 +142,150 @@ impl Sizing {
         loop {
             self.changed.notified().await;
             sleep(COALESCE).await;
-            let (size, previous) = {
-                let authority = self.authority.lock().unwrap();
-                let Some((_, size)) = authority.owner() else {
-                    continue;
-                };
-                let size = viewport_pixels(size)?;
-                if applied == Some(size) {
-                    continue;
-                }
-                let previous = match access.begin_resize(size)? {
-                    ResizeAdmission::Releasing => continue,
-                    ResizeAdmission::Current => None,
-                    ResizeAdmission::Fenced(previous) => Some(previous),
-                };
-                (size, previous)
-            };
-            let operation = async {
-                if let Some(previous) = previous {
-                    access.wait_for_input_barrier(previous).await?;
-                }
-                host.writable().await?;
-                {
-                    let authority = self.authority.lock().unwrap();
-                    if authority
-                        .owner()
-                        .and_then(|(_, wanted)| viewport_pixels(wanted).ok())
-                        != Some(size)
-                    {
-                        return Ok(false);
-                    }
-                    let [x1, x2] = size.0.to_be_bytes();
-                    let [y1, y2] = size.1.to_be_bytes();
-                    ensure!(
-                        host.try_write(&[x1, x2, y1, y2])? == 4,
-                        "incomplete private Xvnc resize command"
-                    );
-                }
-                ensure!(host.read_u8().await? == 1, "private Xvnc resize rejected");
-                if let Some(previous) = previous {
-                    access.wait_for_resize(size, previous).await?;
-                }
-                Ok::<_, anyhow::Error>(true)
-            };
-            let outcome = timeout(ADMISSION, operation)
-                .await
-                .context("private Xvnc resize timed out")
-                .and_then(|result| result);
-            if let Some(resize) = previous {
-                access.finish_resize(resize, outcome.is_ok());
+            if let Some(next) = self.apply(access, &mut host, applied).await? {
+                applied = Some(next);
             }
-            if outcome? {
-                applied = Some(size);
+        }
+    }
+
+    fn wanted(authority: &Authority) -> Option<(u16, u16)> {
+        authority
+            .owner()
+            .and_then(|(_, wanted)| viewport_pixels(wanted).ok())
+    }
+
+    async fn apply(
+        &self,
+        access: &Access,
+        host: &mut UnixStream,
+        applied: Option<Resize>,
+    ) -> Result<Option<Resize>> {
+        let (size, before, mut fence) = {
+            let authority = self.authority.lock().unwrap();
+            let Some(size) = Self::wanted(&authority) else {
+                return Ok(None);
+            };
+            match access.begin_resize(size, applied)? {
+                ResizeAdmission::Skip => return Ok(None),
+                ResizeAdmission::Fit(before) => (size, before, None),
+                ResizeAdmission::Fenced(fence) => (size, fence.before, Some(fence)),
+            }
+        };
+        let operation = async {
+            if let Some(fence) = &fence {
+                if !self.write_resize_fence(fence, size).await? {
+                    return Ok(None);
+                }
+                access.wait_for_input_barrier(before).await?;
+            }
+            host.writable().await?;
+            {
+                let authority = self.authority.lock().unwrap();
+                if Self::wanted(&authority) != Some(size) {
+                    return Ok(None);
+                }
+                let [x1, x2] = size.0.to_be_bytes();
+                let [y1, y2] = size.1.to_be_bytes();
+                if !access.with_current(before, || match host.try_write(&[x1, x2, y1, y2])? {
+                    4 => Ok(()),
+                    _ => Err(io::Error::other("incomplete private Xvnc resize command")),
+                })? {
+                    self.changed.notify_one();
+                    return Ok(None);
+                }
+            }
+            ensure!(host.read_u8().await? == 1, "private Xvnc resize rejected");
+            let applied = if fence.is_some() {
+                access.wait_for_resize(size, before).await?
+            } else {
+                before
+            };
+            Ok(Some(applied))
+        };
+        let outcome = timeout(ADMISSION, operation)
+            .await
+            .context("private Xvnc resize timed out")
+            .and_then(|result| result);
+        if let Some(fence) = &mut fence {
+            fence.keep_input = outcome.is_ok();
+        }
+        outcome
+    }
+
+    async fn write_resize_fence(
+        &self,
+        fence: &ResizeFence<'_>,
+        size: (u16, u16),
+    ) -> io::Result<bool> {
+        loop {
+            fence.io.write.writable().await?;
+            let authority = self.authority.lock().unwrap();
+            if Self::wanted(&authority) != Some(size) {
+                return Ok(false);
+            }
+            match fence.access.with_current(fence.before, || {
+                send_fence(
+                    &fence.io.write,
+                    FENCE_REQUEST | FENCE_BEFORE,
+                    &fence.before.geometry.revision.to_be_bytes(),
+                )
+            }) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Ok(false) => {
+                    self.changed.notify_one();
+                    return Ok(false);
+                }
+                result => return result,
             }
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Resize {
     generation: u64,
-    revision: u64,
+    geometry: DisplayGeometry,
 }
 
-enum ResizeAdmission {
-    Releasing,
-    Current,
-    Fenced(Resize),
+impl From<&Connection> for Resize {
+    fn from(connection: &Connection) -> Self {
+        Self {
+            generation: connection.generation,
+            geometry: connection.geometry,
+        }
+    }
+}
+
+struct ResizeFence<'a> {
+    access: &'a Access,
+    before: Resize,
+    io: Arc<ConnectionIo>,
+    keep_input: bool,
+}
+
+impl Drop for ResizeFence<'_> {
+    fn drop(&mut self) {
+        let mut state = self.access.state.lock().unwrap();
+        if !self.keep_input {
+            state.retire_input(self.before.generation);
+        }
+        state.resizing = false;
+        self.access.geometry_changed.notify_waiters();
+    }
+}
+
+enum ResizeAdmission<'a> {
+    Skip,
+    Fit(Resize),
+    Fenced(ResizeFence<'a>),
 }
 
 impl Access {
-    fn begin_resize(&self, size: (u16, u16)) -> Result<ResizeAdmission> {
+    fn begin_resize(
+        &self,
+        size: (u16, u16),
+        applied: Option<Resize>,
+    ) -> Result<ResizeAdmission<'_>> {
         let mut state = self.state.lock().unwrap();
         let State {
             control,
@@ -224,51 +297,54 @@ impl Access {
         let Input::Live(connection) = input else {
             bail!("managed display geometry observation ended");
         };
+        let before = Resize::from(&*connection);
         if connection.release_pending.is_some() {
-            return Ok(ResizeAdmission::Releasing);
+            return Ok(ResizeAdmission::Skip);
         }
-        let geometry = connection.geometry;
-        let generation = connection.generation;
-        if (geometry.width, geometry.height) == size {
-            return Ok(ResizeAdmission::Current);
+        if (before.geometry.width, before.geometry.height) == size {
+            return Ok(if applied == Some(before) {
+                ResizeAdmission::Skip
+            } else {
+                ResizeAdmission::Fit(before)
+            });
         }
-        let release = control.resize(geometry, |event| Ok(connection.send(event)?));
+        let release = control.resize(before.geometry, |event| Ok(connection.send(event)?));
         if release.as_ref().is_err_and(super::would_block) {
             connection.defer_release(control.revision, None);
-            return Ok(ResizeAdmission::Releasing);
+            return Ok(ResizeAdmission::Skip);
         }
-        let result = release.and_then(|()| {
-            Ok(send_fence(
-                &connection.io.write,
-                FENCE_REQUEST | FENCE_BEFORE,
-                &geometry.revision.to_be_bytes(),
-            )?)
-        });
-        if let Err(error) = result {
-            if error
-                .downcast_ref::<io::Error>()
-                .is_none_or(|e| e.kind() != io::ErrorKind::WouldBlock)
-            {
-                state.retire_input(generation);
-                self.geometry_changed.notify_waiters();
-            }
+        if let Err(error) = release {
+            state.retire_input(before.generation);
+            self.geometry_changed.notify_waiters();
             return Err(error);
         }
         *input_barrier = None;
         *resizing = true;
-        Ok(ResizeAdmission::Fenced(Resize {
-            generation,
-            revision: geometry.revision,
+        Ok(ResizeAdmission::Fenced(ResizeFence {
+            access: self,
+            before,
+            io: Arc::clone(&connection.io),
+            keep_input: false,
         }))
     }
 
-    fn finish_resize(&self, resize: Resize, committed: bool) {
-        let mut state = self.state.lock().unwrap();
-        if !committed {
-            state.retire_input(resize.generation);
+    fn with_current(
+        &self,
+        expected: Resize,
+        write: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let state = self.state.lock().unwrap();
+        let Input::Live(connection) = &state.input else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        if connection.generation != expected.generation {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        state.resizing = false;
-        self.geometry_changed.notify_waiters();
+        if connection.geometry != expected.geometry {
+            return Ok(false);
+        }
+        write()?;
+        Ok(true)
     }
 
     pub(super) async fn observation_geometry(&self) -> Option<DisplayGeometry> {
@@ -290,14 +366,16 @@ impl Access {
 
     async fn wait_for_input_barrier(&self, previous: Resize) -> io::Result<()> {
         self.wait_for_input(previous.generation, |state, _| {
-            state.input_barrier == Some(previous.revision)
+            state.input_barrier == Some(previous.geometry.revision)
         })
         .await
+        .map(|_| ())
     }
 
-    async fn wait_for_resize(&self, size: (u16, u16), previous: Resize) -> io::Result<()> {
+    async fn wait_for_resize(&self, size: (u16, u16), previous: Resize) -> io::Result<Resize> {
         self.wait_for_input(previous.generation, |_, geometry| {
-            geometry.revision > previous.revision && (geometry.width, geometry.height) == size
+            geometry.revision > previous.geometry.revision
+                && (geometry.width, geometry.height) == size
         })
         .await
     }
@@ -306,7 +384,7 @@ impl Access {
         &self,
         generation: u64,
         ready: impl Fn(&State, DisplayGeometry) -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Resize> {
         loop {
             let changed = self.geometry_changed.notified();
             tokio::pin!(changed);
@@ -320,10 +398,13 @@ impl Access {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
                 if ready(&state, connection.geometry) {
-                    return Ok(());
+                    return Ok(Resize::from(connection));
                 }
             }
             changed.await;
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

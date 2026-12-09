@@ -10,7 +10,7 @@ const GREETING: [u8; 24] = [
     0, 64, 0, 64, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-async fn start(access: &Arc<Access>, activation: Admission) -> UnixStream {
+pub(super) async fn start(access: &Arc<Access>, activation: Admission) -> UnixStream {
     let (client, mut peer) = UnixStream::pair().unwrap();
     peer.write_all(&GREETING).await.unwrap();
     access
