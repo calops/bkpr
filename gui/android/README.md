@@ -190,7 +190,7 @@ Android notification permission, choose **Pair notifications**, then select
 the distributor. Leave **Allowed private CIDRs** blank for public HTTPS; if you
 run a private provider, enter only the exact trusted provider networks. All
 enrolled remotes use the same explicitly selected distributor. If none is
-installed, push is unavailable. There is no polling or background SSH fallback.
+installed, push is unavailable. Notification delivery has no polling or background SSH fallback.
 
 The host must run a compatible native daemon and a Bkpr executable with the
 notification helper. Keep the app in the foreground for encrypted confirmation
@@ -201,6 +201,19 @@ Revoke before editing or deleting a saved host if the route should also be
 removed from its daemon. A pre-release build's old confirmation is not carried
 over to the durable notification store; if the phone is no longer paired,
 choose **Pair notifications** again.
+
+While pairing in foreground Settings, Bkpr checks the exact challenge's host
+delivery outcome every five seconds until confirmation or expiry. Provider
+rejections (including their HTTP status), unavailable diagnostics and expiry stop
+the spinner and explain the failure. Distributor registration times out after
+thirty seconds. A failed pending device remains visible for explicit revocation;
+Bkpr never silently replays enrollment or treats provider acceptance as confirmation.
+
+ntfy's public server can return HTTP 507 when it cannot identify a distinct
+subscriber rate-limit identity, including when publisher and subscriber share
+the same public IP. A connected ntfy app alone does not exclude this case.
+Trying the phone on mobile data is a useful diagnostic; see the upstream
+[subscriber check](https://github.com/binwiederhier/ntfy/blob/main/server/server.go).
 
 An alert displays the session name and a semantic status without opening SSH.
 Tapping it opens the workspace list for the original still-running session

@@ -6,9 +6,9 @@ use super::{
 use anyhow::{Result, ensure};
 use bkpr_protocol::{
     NotificationPage, NotificationQuery, NotificationRequest, NotificationScope, Operation,
-    PROTOCOL_VERSION, Payload, PushDestinationInfo, PushDestinationPage, PushEndpointPolicy,
-    PushEnrollmentReceipt, PushMutationReceipt, PushPublicKey, PushRequest, PushRevision,
-    PushSubscription, Request, Response,
+    PROTOCOL_VERSION, Payload, PushDestinationInfo, PushDestinationPage, PushDiagnostics,
+    PushEndpointPolicy, PushEnrollmentReceipt, PushMutationReceipt, PushPublicKey, PushRequest,
+    PushRevision, PushSubscription, Request, Response,
 };
 use serde::de::DeserializeOwned;
 use std::{cell::Cell, fmt, time::Duration};
@@ -107,6 +107,18 @@ impl<'a> HostPush<'a> {
             );
         }
         Ok(page.destinations)
+    }
+
+    /// Read bounded provider outcomes without subscription secrets or implying device delivery.
+    pub async fn diagnostics(&self) -> Result<PushDiagnostics> {
+        let diagnostics: PushDiagnostics = self.push(PushRequest::Diagnostics {}, false).await?;
+        ensure!(
+            diagnostics.retained_limit <= 128
+                && diagnostics.jobs.len() <= usize::from(diagnostics.retained_limit)
+                && !diagnostics.acceptance_is_delivery,
+            PushHostError::Unavailable
+        );
+        Ok(diagnostics)
     }
 
     /// Admit one encrypted challenge; acceptance does not activate the destination.

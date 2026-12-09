@@ -50,7 +50,7 @@ pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
 pub use bkpr_protocol::{
     HarnessKind, NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
-    PushEndpointPolicy, PushRevision, PushSubscription, SessionInfo, Size,
+    PushEndpointPolicy, PushJobDiagnostic, PushRevision, PushSubscription, SessionInfo, Size,
 };
 pub use catalog::{
     CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry,
