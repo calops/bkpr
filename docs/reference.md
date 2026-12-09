@@ -2298,9 +2298,10 @@ restart live programs automatically.
 Conventional Commits and the existing pre-1.0 policy remain: features and
 breaking changes advance the `0.x` minor version; fixes advance patch versions;
 maintenance alone is not releasable unless an explicit patch is requested.
-Leaving `0.x` requires a deliberate policy change. The manual **Tag next release**
-workflow previews or publishes the next version. Policy checks use Node.js and
-the locked npm dependencies:
+Leaving `0.x` requires a deliberate policy change. Dispatch **Prepare or publish
+release** on `main` with `dry_run` unchecked to create or refresh the release PR.
+Dry runs preview the version and changelog without creating a PR. Policy checks
+use Node.js and the locked npm dependencies:
 
 ```sh
 npm --prefix .github ci
@@ -2308,17 +2309,27 @@ node --test .github/scripts/*.test.cjs .github/scripts/*.test.mjs
 ```
 
 `npm --prefix .github run release -- --dry-run` previews the version on `main` without tagging.
-Publishing atomically updates `main` and its immutable version tag, then
-dispatches **Build, cache and publish**. That single workflow shows the
-three-platform Nix/Cachix matrix, packaged executable loader checks, macOS
-installer verification and release publication as one job graph. The separate **Tag next release** workflow
-is the manual version/tag entrypoint.
+The release PR contains the changelog, Cargo workspace version and both Cargo
+lockfiles. Enable **Allow GitHub Actions to create and approve pull requests**
+under repository **Settings → Actions → General → Workflow permissions**; the
+workflow creates the PR but never approves or merges it. If other changes land
+while reviewing, dispatch preparation again to refresh the PR before merging.
 
-Every platform build must succeed before publishing a tagged release or
-advancing `unstable`; release tags also require the macOS installer checks.
-Branch dispatch runs the package builds and loader checks without publishing
-or advancing `unstable`.
-Every PR and push to `main` runs the three native package builds and loader checks with read-only Cachix access. New commits cancel superseded builds for the same PR or branch, not builds for other PRs or release tags.
+Merging the release PR tags its exact commit and dispatches **Build, cache and
+publish**. If dispatch alone fails after tagging, rerun the publish job or
+dispatch `cache.yml` on the existing tag. Do not move the tag.
+
+Only the tagged run builds publishable assets. Its Nix/Cachix matrix and packaged
+loader checks, clean macOS installer test, and signed ARM64 phone APK must all
+succeed before GitHub Release publication or advancement of `unstable` for a
+release tag. The macOS installer and signed APK are release assets; Android
+preview/debug builds are not. Branch dispatch never publishes or advances
+`unstable`.
+
+Ordinary PRs and pushes to `main` still run native and Android build checks.
+Superseded builds for the same PR or branch are cancelled. The generated release
+PR and its merge skip the duplicate package jobs; preparation validates the
+version and both lockfiles before opening or updating the PR.
 Historical versions remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Workspace channel API

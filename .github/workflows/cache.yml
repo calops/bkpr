@@ -13,6 +13,7 @@ on:
         default: false
 permissions:
   contents: read
+  pull-requests: read
 concurrency:
   group: cache-${{ github.ref }}
   cancel-in-progress: true
@@ -32,13 +33,31 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: >-
+            ${{ github.event_name == 'pull_request' &&
+                github.event.pull_request.user.login == 'github-actions[bot]' &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                startsWith(github.event.pull_request.head.ref, 'bkpr-release/v') }}
         run: |
+          version_only() {
+            [[ "$(git diff --name-only HEAD^ HEAD)" == $'CHANGELOG.md\nCargo.lock\nCargo.toml\ngui/Cargo.lock' ]]
+          }
           if [[ "$REF_TYPE" == tag || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             echo 'upload_cache=true' >> "$GITHUB_OUTPUT"
           fi
           if [[ "$REF_TYPE" == tag ]]; then
             bash .github/scripts/tag-policy.sh build "$TAG" >> "$GITHUB_OUTPUT"
             bash .github/scripts/classify-tag.sh "$TAG" >> "$GITHUB_OUTPUT"
+          elif [[ "$RELEASE_PR" == true ]] && version_only; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] && version_only &&
+               gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+                 jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" \
+                   'any(.[]; .merge_commit_sha == $sha and .base.ref == "main" and
+                     .user.login == "github-actions[bot]" and .head.repo.full_name == $repo and
+                     (.head.ref | startswith("bkpr-release/v")))' >/dev/null; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
           else
             # Branch and PR checks never publish release assets or move tags.
             echo 'build=true' >> "$GITHUB_OUTPUT"
@@ -98,6 +117,12 @@ jobs:
           path: ${{ runner.temp }}/bkpr-macos-arm64-unsigned.pkg
           if-no-files-found: error
           overwrite: true
+  android-preview:
+    if: github.ref_type != 'tag' && needs.prepare.outputs.build == 'true'
+    needs: prepare
+    uses: ./.github/workflows/mobile-preview.yml
+    with:
+      phone-test: false
   android-phone-test:
     if: needs.prepare.outputs.release == 'true'
     needs: prepare
@@ -128,11 +153,13 @@ jobs:
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' && github.ref_name != 'unstable' &&
       needs.build.result == 'success' &&
-      (needs.prepare.outputs.release != 'true' || needs.verify-macos-installer.result == 'success')
+      (needs.prepare.outputs.release != 'true' ||
+       (needs.verify-macos-installer.result == 'success' && needs.android-phone-test.result == 'success'))
     needs:
       - prepare
       - build
       - verify-macos-installer
+      - android-phone-test
     runs-on: ubuntu-24.04
     concurrency:
       group: unstable-tag-promotion
@@ -154,6 +181,7 @@ jobs:
       - prepare
       - build
       - verify-macos-installer
+      - android-phone-test
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -164,6 +192,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: bkpr-macos-arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkpr-mobile-phone-test-arm64-v8a
       - name: Prepare release notes
         env:
           TAG: ${{ github.ref_name }}
@@ -174,7 +205,9 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           body_path: release-notes.md
-          files: bkpr-macos-arm64-unsigned.pkg
+          files: |
+            bkpr-macos-arm64-unsigned.pkg
+            bkpr-mobile-phone-test-arm64-v8a.apk
           fail_on_unmatched_files: true
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           tag_name: ${{ github.ref_name }}

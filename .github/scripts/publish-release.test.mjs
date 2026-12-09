@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { publishRelease } from './publish-release.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const cli = join(root, '.github/scripts/tag-release.mjs');
@@ -51,6 +50,8 @@ module.exports = config;
     writeFileSync(join(cwd, 'crates', name, 'Cargo.toml'), `[package]\nname = "${name}"\nversion.workspace = true\n`);
   }
   writeFileSync(join(cwd, 'Cargo.lock'), packages.map(name => `[[package]]\nname = "${name}"\nversion = "0.1.0"\n`).join('\n'));
+  mkdirSync(join(cwd, 'gui'));
+  writeFileSync(join(cwd, 'gui/Cargo.lock'), '[[package]]\nname = "bkpr-protocol"\nversion = "0.1.0"\n');
   writeFileSync(join(cwd, 'flake.nix'), 'version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;\n');
   writeFileSync(join(cwd, 'CHANGELOG.md'), '# Changelog\n\n## 0.1.0\n');
   git('add', '.');
@@ -61,12 +62,20 @@ module.exports = config;
   const head = git('rev-parse', 'HEAD');
   writeFileSync(join(remote, 'hooks/update'), `#!/bin/sh
 case "$1" in
-  refs/notes/*) echo 'missing necessary objects (fixture notes rejection)' >&2; exit 1 ;;
+  refs/heads/main) [ "\${ALLOW_MAIN:-}" = 1 ] || exit 1 ;;
   refs/tags/*) if [ "\${REJECT_TAG:-}" = 1 ]; then exit 1; fi ;;
 esac
 `, { mode: 0o755 });
   writeFileSync(join(bin, 'gh'), `#!/bin/sh
 set -eu
+if [ "$1" = pr ]; then
+  case "$2" in
+    list) echo "\${RELEASE_PRS:-[]}" ;;
+    create|edit) printf '%s\\n' "$@" > "$DISPATCH_LOG.pr" ;;
+    *) exit 2 ;;
+  esac
+  exit
+fi
 git --git-dir="$FIXTURE_REMOTE" rev-parse "refs/tags/$5" > "$DISPATCH_TAG"
 printf '%s\\n' "$@" > "$DISPATCH_LOG"
 [ "\${FAIL_DISPATCH:-}" != 1 ]
@@ -74,32 +83,67 @@ printf '%s\\n' "$@" > "$DISPATCH_LOG"
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
   const remoteRef = ref => git('--git-dir', remote, 'rev-parse', '--verify', ref);
   const noRemoteRef = ref => assert.throws(() => remoteRef(ref));
-  return { cwd, remote, env, git, head, run, remoteRef, noRemoteRef };
+  const publish = (sha, version = '0.1.1') => run('--publish-merged', version, sha);
+  function merge(version = '0.1.1') {
+    git('fetch', 'origin', `refs/heads/bkpr-release/v${version}`);
+    git('reset', '--hard', 'origin/main');
+    git('merge', '--squash', 'FETCH_HEAD');
+    git('commit', '-m', `chore(release): ${version} (#123)`);
+    env.ALLOW_MAIN = '1';
+    git('push', 'origin', 'main');
+    delete env.ALLOW_MAIN;
+    return remoteRef('refs/heads/main');
+  }
+  return { cwd, remote, env, git, head, run, remoteRef, noRemoteRef, merge, publish };
 }
 
-function published(f) {
-  const tag = f.remoteRef('refs/tags/v0.1.1');
-  assert.notEqual(tag, f.head);
-  assert.equal(f.remoteRef('refs/heads/main'), tag);
-  assert.equal(readFileSync(f.env.DISPATCH_TAG, 'utf8').trim(), tag);
-  assert.equal(readFileSync(f.env.DISPATCH_LOG, 'utf8'), 'workflow\nrun\ncache.yml\n--ref\nv0.1.1\n');
-  assert.match(readFileSync(join(f.cwd, 'Cargo.toml'), 'utf8'), /version = "0.1.1"/);
-  assert.equal((readFileSync(join(f.cwd, 'Cargo.lock'), 'utf8').match(/version = "0.1.1"/g) || []).length, 7);
-  assert.equal(readFileSync(join(f.cwd, 'flake.nix'), 'utf8'), 'version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;\n');
-  assert.match(readFileSync(join(f.cwd, 'CHANGELOG.md'), 'utf8'), /0\.1\.1/);
-  assert.equal(f.git('show', '-s', '--format=%s', tag), 'chore(release): 0.1.1');
-}
-
-test('real planning and publication dispatch despite a remote that rejects channel notes', t => {
-  const f = fixture(t);
-  f.git('notes', '--ref=semantic-release-v0.1.0', 'add', '-m', '{"channels":[null]}', 'v0.1.0');
-  assert.throws(() => f.git('push', 'origin', 'refs/notes/semantic-release-v0.1.0'), /missing necessary objects/);
-  f.git('tag', 'unrelated-local-tag');
-  const result = f.run();
+function succeeds(result) {
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  published(f);
-  f.noRemoteRef('refs/notes/semantic-release-v0.1.1');
-  f.noRemoteRef('refs/tags/unrelated-local-tag');
+}
+
+test('preparation opens a PR without touching protected main or tagging', t => {
+  const f = fixture(t);
+  succeeds(f.run());
+  const pr = f.remoteRef('refs/heads/bkpr-release/v0.1.1');
+  assert.equal(f.git('rev-parse', `${pr}^`), f.head);
+  assert.equal(f.remoteRef('refs/heads/main'), f.head);
+  assert.match(readFileSync(`${f.env.DISPATCH_LOG}.pr`, 'utf8'), /pr\ncreate\n--base\nmain\n--head\nbkpr-release\/v0\.1\.1\n/);
+  assert.equal((readFileSync(join(f.cwd, 'Cargo.lock'), 'utf8').match(/version = "0.1.1"/g) || []).length, 7);
+  assert.match(readFileSync(join(f.cwd, 'gui/Cargo.lock'), 'utf8'), /name = "bkpr-protocol"\nversion = "0\.1\.1"/);
+  f.noRemoteRef('refs/tags/v0.1.1');
+  assert.throws(() => readFileSync(f.env.DISPATCH_LOG));
+});
+
+test('preparation refreshes the same automation-owned PR when main changes', t => {
+  const f = fixture(t);
+  succeeds(f.run());
+  const previous = f.remoteRef('refs/heads/bkpr-release/v0.1.1');
+  f.git('reset', '--hard', 'origin/main');
+  f.git('commit', '--allow-empty', '-m', 'fix: include a late change');
+  f.env.ALLOW_MAIN = '1';
+  f.git('push', 'origin', 'main');
+  delete f.env.ALLOW_MAIN;
+  f.env.RELEASE_PRS = JSON.stringify([{ author: { login: 'app/github-actions' }, number: 42, headRefOid: previous }]);
+  succeeds(f.run());
+  const refreshed = f.remoteRef('refs/heads/bkpr-release/v0.1.1');
+  assert.equal(f.git('rev-parse', `${refreshed}^`), f.remoteRef('refs/heads/main'));
+  assert.match(readFileSync(`${f.env.DISPATCH_LOG}.pr`, 'utf8'), /pr\nedit\n42\n/);
+  f.noRemoteRef('refs/tags/v0.1.1');
+});
+
+test('publication tags the exact merged commit even after main advances', t => {
+  const f = fixture(t);
+  succeeds(f.run());
+  const merge = f.merge();
+  f.env.ALLOW_MAIN = '1';
+  f.git('commit', '--allow-empty', '-m', 'fix: unrelated subsequent change');
+  f.git('push', 'origin', 'main');
+  delete f.env.ALLOW_MAIN;
+  f.git('checkout', '--detach', merge);
+  succeeds(f.publish(merge));
+  assert.equal(f.remoteRef('refs/tags/v0.1.1'), merge);
+  assert.notEqual(f.remoteRef('refs/heads/main'), merge);
+  assert.equal(readFileSync(f.env.DISPATCH_TAG, 'utf8').trim(), merge);
 });
 
 test('dry run leaves versions, main, tags and dispatch untouched', t => {
@@ -114,60 +158,46 @@ test('dry run leaves versions, main, tags and dispatch untouched', t => {
   assert.throws(() => readFileSync(f.env.DISPATCH_LOG));
 });
 
-test('tag rejection atomically leaves remote main unchanged and never dispatches', t => {
+test('rejects a release branch commit that has not been merged', t => {
   const f = fixture(t);
-  f.env.REJECT_TAG = '1';
-  const result = f.run();
-  assert.notEqual(result.status, 0, result.stdout + result.stderr);
-  assert.equal(f.remoteRef('refs/heads/main'), f.head);
+  succeeds(f.run());
+  const result = f.publish(f.git('rev-parse', 'HEAD'));
+  assert.notEqual(result.status, 0);
   f.noRemoteRef('refs/tags/v0.1.1');
   assert.throws(() => readFileSync(f.env.DISPATCH_LOG));
 });
 
-test('a concurrently published immutable tag cannot be overwritten or advance main', async t => {
+test('an existing immutable tag cannot be moved', t => {
   const f = fixture(t);
+  succeeds(f.run());
+  const merge = f.merge();
   f.git('--git-dir', f.remote, 'update-ref', 'refs/tags/v0.1.1', f.head);
-  await assert.rejects(publishRelease({ nextRelease: {
-    version: '0.1.1', gitTag: 'v0.1.1', notes: '## 0.1.1\n',
-  } }, f));
+  const result = f.publish(merge);
+  assert.match(result.stderr, /already points at another commit/);
   assert.equal(f.remoteRef('refs/tags/v0.1.1'), f.head);
-  assert.equal(f.remoteRef('refs/heads/main'), f.head);
   assert.throws(() => readFileSync(f.env.DISPATCH_LOG));
 });
 
-test('dispatch failure stays visible without moving the published tag', t => {
+test('dispatch failure can be retried without moving the merged tag', t => {
   const f = fixture(t);
+  succeeds(f.run());
+  const merge = f.merge();
   f.env.FAIL_DISPATCH = '1';
-  const result = f.run();
+  const result = f.publish(merge);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Do not move the tag; run gh workflow run cache.yml --ref v0\.1\.1/);
-  published(f);
+  assert.match(result.stderr, /Do not move the tag/);
+  assert.equal(f.remoteRef('refs/tags/v0.1.1'), merge);
+  delete f.env.FAIL_DISPATCH;
+  succeeds(f.publish(merge));
+  assert.equal(readFileSync(f.env.DISPATCH_TAG, 'utf8').trim(), merge);
 });
 
-test('breaking commits plan and publish the next 0.x minor release', t => {
+test('breaking commits prepare the next 0.x minor version', t => {
   const f = fixture(t);
   f.git('commit', '--allow-empty', '-m', 'feat!: change the fixture protocol');
-  f.git('push', 'origin', 'main');
-  const result = f.run();
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  const tag = f.remoteRef('refs/tags/v0.2.0');
-  assert.equal(f.remoteRef('refs/heads/main'), tag);
+  succeeds(f.run());
   assert.match(readFileSync(join(f.cwd, 'Cargo.toml'), 'utf8'), /version = "0\.2\.0"/);
-  assert.equal(readFileSync(f.env.DISPATCH_LOG, 'utf8'), 'workflow\nrun\ncache.yml\n--ref\nv0.2.0\n');
+  f.remoteRef('refs/heads/bkpr-release/v0.2.0');
   f.noRemoteRef('refs/tags/v1.0.0');
-});
-
-test('nonzero-major releases are rejected before any mutation or dispatch', async t => {
-  for (const version of ['1.0.0', '1.1.0', '2.0.0']) {
-    const f = fixture(t);
-    await assert.rejects(
-      publishRelease({ nextRelease: { version, gitTag: `v${version}`, notes: '' } }, f),
-      /Automatic releases must remain in 0\.x/,
-    );
-    assert.equal(f.remoteRef('refs/heads/main'), f.head);
-    assert.equal(f.git('rev-parse', 'HEAD'), f.head);
-    assert.equal(f.git('status', '--porcelain'), '');
-    f.noRemoteRef(`refs/tags/v${version}`);
-    assert.throws(() => readFileSync(f.env.DISPATCH_LOG));
-  }
+  assert.match(f.publish(f.head, '1.0.0').stderr, /Automatic releases must remain in 0\.x/);
 });

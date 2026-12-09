@@ -1,11 +1,14 @@
-name: Tag next release
+name: Prepare or publish release
 
 on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
 
     inputs:
       dry_run:
-        description: Preview the next version and changelog without tagging or building
+        description: Preview the next version and changelog without creating a PR
         type: boolean
         default: true
       release_type:
@@ -16,15 +19,15 @@ on:
           - patch
         default: auto
 permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: version-tag
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  tag:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    concurrency: version-tag
+    permissions:
+      contents: write
+      pull-requests: write
     runs-on: ubuntu-24.04
     env:
       RELEASE_TYPE: ${{ inputs.release_type }}
@@ -43,9 +46,38 @@ jobs:
       - name: Preview version and changelog
         if: inputs.dry_run
         run: npm --prefix .github run release -- --dry-run
-      - name: Create conventional release tag and start cache build
+      - name: Create or refresh the release PR
         if: ${{ !inputs.dry_run }}
         run: npm --prefix .github run release
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.pull_request.merged &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'bkpr-release/v')
+    concurrency: version-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: .github/package-lock.json
+      - run: npm --prefix .github ci
+      - name: Tag the merged release and dispatch the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: npm --prefix .github run release -- --publish-merged "${RELEASE_BRANCH#bkpr-release/v}" "$MERGE_SHA"
