@@ -203,16 +203,17 @@ over to the durable notification store; if the phone is no longer paired,
 choose **Pair notifications** again.
 
 While pairing in foreground Settings, Bkpr checks the exact challenge's host
-delivery outcome every five seconds until confirmation or expiry. Provider
+delivery outcome every five seconds until confirmation or expiry. Permanent provider
 rejections (including their HTTP status), unavailable diagnostics and expiry stop
 the spinner and explain the failure. Distributor registration times out after
 thirty seconds. A failed pending device remains visible for explicit revocation;
 Bkpr never silently replays enrollment or treats provider acceptance as confirmation.
 
-ntfy's public server can return HTTP 507 when it cannot identify a distinct
-subscriber rate-limit identity, including when publisher and subscriber share
-the same public IP. A connected ntfy app alone does not exclude this case.
-Trying the phone on mobile data is a useful diagnostic; see the upstream
+ntfy may return HTTP 507 before its subscriber connection is ready, even though
+Android has already returned the new endpoint. The daemon retries this definite
+rejection through its existing bounded outbox without replaying enrollment.
+Other connection failures still require diagnostics rather than assumptions
+about the phone's network. See the upstream
 [subscriber check](https://github.com/binwiederhier/ntfy/blob/main/server/server.go).
 
 An alert displays the session name and a semantic status without opening SSH.
