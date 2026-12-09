@@ -186,7 +186,7 @@ impl Control {
             "stale display geometry"
         );
         ensure!(
-            !matches!(first, Some(DisplayInput::Wheel { buttons, .. }) if buttons != 0),
+            !matches!(first, Some((_, DisplayInput::Wheel { buttons, .. })) if buttons != 0),
             "display focus releases held buttons before the wheel notch"
         );
         ensure!(activity > self.focus_activity, "stale display activation");
