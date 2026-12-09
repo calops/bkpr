@@ -448,17 +448,17 @@ mod tests {
             width: 640,
             height: 480,
         };
-        let input = DisplayInput::Wheel {
+        let notch = |buttons| DisplayInput::Wheel {
             x: 639,
             y: 479,
             direction: DisplayWheelDirection::Down,
-            buttons: 0,
+            buttons,
         };
         let request = DisplayRequest {
             target: target(),
             action: DisplayAction::Focus {
                 geometry: Some(geometry),
-                input: Some(input),
+                input: Some(notch(0)),
             },
         };
         let mut codec = Codec::new();
@@ -480,18 +480,31 @@ mod tests {
         );
         assert!(matches!(wire::decode_request(body).unwrap().operation,
             Operation::Display { request: actual } if request == actual));
-        let invalid = DisplayRequest {
-            action: DisplayAction::Focus {
+        for action in [
+            DisplayAction::Focus {
                 geometry: None,
-                input: Some(input),
+                input: Some(notch(0)),
             },
-            ..request
-        };
-        assert!(
-            codec
-                .encode_request(&Request::new(Operation::Display { request: invalid }))
-                .is_err()
-        );
+            DisplayAction::Focus {
+                geometry: Some(geometry),
+                input: Some(notch(1)),
+            },
+            DisplayAction::ModifiedFocus {
+                geometry,
+                modifiers: DisplayModifiers::from_bits(1 << 3),
+                input: notch(1),
+            },
+        ] {
+            let invalid = DisplayRequest {
+                target: target(),
+                action,
+            };
+            assert!(
+                codec
+                    .encode_request(&Request::new(Operation::Display { request: invalid }))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

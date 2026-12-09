@@ -186,6 +186,7 @@ pub enum DisplayAction {
         /// Exact submitted geometry, required when this focus carries an input event.
         geometry: Option<DisplayGeometry>,
         /// First event of the new gesture, applied under the acquired lease.
+        /// A wheel notch must start with no held buttons.
         input: Option<DisplayInput>,
     },
     /// Acquires attachment control and writes a modifier prefix plus the first
@@ -195,7 +196,7 @@ pub enum DisplayAction {
         geometry: DisplayGeometry,
         /// Nonempty native left/right modifier mask.
         modifiers: DisplayModifiers,
-        /// Initial key press or one new pointer button press.
+        /// Initial key press, new pointer button press, or wheel notch with no held buttons.
         input: DisplayInput,
     },
     /// Writes one event on the controller's ordered input path.
@@ -231,6 +232,10 @@ impl DisplayRequest {
                 if let Some(input) = input {
                     input
                         .validate(geometry.context("focusing input requires display geometry")?)?;
+                    ensure!(
+                        !matches!(input, DisplayInput::Wheel { buttons, .. } if *buttons != 0),
+                        "focusing wheel notch cannot carry held buttons"
+                    );
                 }
                 return Ok(());
             }
