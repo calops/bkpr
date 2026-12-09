@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import type { ProtocolHandler } from '@oh-my-pi/pi-coding-agent/internal-urls';
 import * as ompTimeout from '@oh-my-pi/pi-coding-agent/mcp/timeout';
 import { spawn } from 'node:child_process';
@@ -161,16 +161,22 @@ function openMcp(native: NativeCallbacks) {
 }
 
 function toolResult(name: string, reply: Json) {
-  if (!Array.isArray(reply.content) || reply.content.length !== 1 || typeof reply.isError !== 'boolean') {
-    throw new Error('Malformed Bkpr tool response after dispatch; outcome unknown, do not replay mutations');
-  }
-  const block = object(reply.content[0]);
-  if (block.type !== 'text' || typeof block.text !== 'string') {
-    throw new Error('Malformed Bkpr tool content after dispatch; outcome unknown, do not replay mutations');
-  }
+  const malformed = 'Malformed Bkpr tool response after dispatch; outcome unknown, do not replay mutations';
+  if (!Array.isArray(reply.content) || reply.content.length < 1 || reply.content.length > 2 ||
+      typeof reply.isError !== 'boolean') throw new Error(malformed);
+  const [first, second] = reply.content;
+  const text = object(first);
   const isError = reply.isError;
+  if (text.type !== 'text' || typeof text.text !== 'string') throw new Error(malformed);
+  const content: AgentToolResult['content'] = [{ type: 'text', text: isError ? `Error: ${text.text}` : text.text }];
+  if (reply.content.length === 2) {
+    const image = object(second);
+    if (isError || image.type !== 'image' || image.mimeType !== 'image/png' ||
+        typeof image.data !== 'string' || !image.data.length) throw new Error(malformed);
+    content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+  }
   return {
-    content: [{ type: 'text' as const, text: isError ? `Error: ${block.text}` : block.text }],
+    content,
     details: { serverName: 'bkpr', mcpToolName: name, isError, rawContent: reply.content, structuredContent: reply.structuredContent },
     isError,
   };
@@ -288,6 +294,12 @@ export async function registerBkprTools(
           const reply = await mcp.request('tools/call', {
             name: tool.name, arguments: args, _meta: { 'bkpr/ompConversation': selection.binding },
           }, signal);
+          if (Array.isArray(reply.content) && reply.content.some(block => block?.type === 'image')) {
+            signal.throwIfAborted();
+            if (ctx.agent.kind !== 'main' || root(ctx.sessionManager.getSessionId()) !== selection || !mounted(tool.publicName)) {
+              throw new Error('Bkpr screenshot no longer belongs to this live root conversation');
+            }
+          }
           return toolResult(tool.name, reply);
         },
       });

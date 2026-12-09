@@ -248,6 +248,12 @@ impl Resolved {
 
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
+        if matches!(&self.caller, Caller::Agent { .. }) && self.source.supports_control() {
+            // Cold capture can obtain geometry without activating or repairing input.
+            let _ = access
+                .ensure_input(None, self.source.connect_display())
+                .await;
+        }
         // Take this fence before connecting the observer. Sampling it after
         // the greeting could stamp an old A baseline with the revision of a
         // subsequent A–B–A resize.
@@ -282,6 +288,25 @@ impl Resolved {
             return Ok(DisplayResponse::Control {
                 control: access.state.lock().unwrap().control.snapshot(),
             });
+        }
+        if inspect && matches!(&self.caller, Caller::Agent { .. }) {
+            // Capture publication shares the exact source and caller admission,
+            // but must not depend on the input channel opening or accepting writes.
+            let state = access.state.lock().unwrap();
+            self.caller.principal()?;
+            ensure!(!access.stopped.is_cancelled(), "display source retired");
+            let mut control = state.control.snapshot();
+            if let Some(holder) = &state.control.holder
+                && holder.principal().ensure_live().is_err()
+            {
+                control.holder = None;
+            }
+            if let Input::Live(connection) = &state.input
+                && connection.release_pending.is_none()
+            {
+                control.geometry = Some(connection.geometry);
+            }
+            return Ok(DisplayResponse::Control { control });
         }
         let activate = match &self.action {
             DisplayAction::Grant {

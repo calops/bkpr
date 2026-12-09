@@ -1,5 +1,7 @@
 use super::{ConnectionPurpose, DetachedBeforeDispatch, Endpoint, Inflight, Lease};
-use crate::transport::{checked_payload_response, mark_outcome_unknown, request_frame_async};
+use crate::transport::{
+    DISPLAY_RECEIPT_LIMIT, checked_payload_response, mark_outcome_unknown, request_frame_async,
+};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::display::{DisplayAction, DisplayRequest, DisplayResponse, DisplayTarget};
 use bkpr_protocol::{Operation, Payload, wire};
@@ -14,8 +16,6 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
-
-const ADMISSION_LIMIT: usize = 16 * 1024;
 
 /// Shared RFB observation through a registered Bkpr attachment.
 ///
@@ -98,7 +98,7 @@ impl Endpoint {
             )?;
             self.ensure_live()?;
             dispatched.store(true, Ordering::Relaxed);
-            let response = request_frame_async(&mut stream, frame, ADMISSION_LIMIT).await?;
+            let response = request_frame_async(&mut stream, frame, DISPLAY_RECEIPT_LIMIT).await?;
             match checked_payload_response(response)? {
                 Payload::Display(DisplayResponse::Opened { geometry }) => Ok(DisplayStream {
                     stream,

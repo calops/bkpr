@@ -1070,6 +1070,7 @@ impl Registry {
         peer: &Peer,
         request: AgentRequest,
         is_connected: &dyn Fn() -> bool,
+        supports_graphical: bool,
     ) -> Result<Payload> {
         self.admit_agent_callback(&mut launch, peer)?;
         #[cfg(test)]
@@ -1080,7 +1081,7 @@ impl Registry {
             }
             request => request,
         };
-        self.agent_request_value(launch, peer, request, is_connected)
+        self.agent_request_value(launch, peer, request, is_connected, supports_graphical)
             .map(Payload::Control)
     }
 
@@ -1090,6 +1091,7 @@ impl Registry {
         peer: &Peer,
         request: AgentRequest,
         is_connected: &dyn Fn() -> bool,
+        supports_graphical: bool,
     ) -> Result<Value> {
         let id = &launch.grant.launch_id;
         match request {
@@ -1143,6 +1145,16 @@ impl Registry {
                     scope != AgentScope::Repository,
                     "repository-scoped control is not supported; explicitly select workspace or session scope"
                 );
+                let graphical = supports_graphical
+                    && scope == AgentScope::Workspace
+                    && launch.binding_guard.is_some()
+                    && launch.managed.conversation.is_some();
+                if matches!(request.as_ref(), Operation::GraphicalLaunch { .. }) {
+                    ensure!(
+                        graphical,
+                        "graphical launch requires an exact native binding in workspace scope"
+                    );
+                }
                 let contexts =
                     self.agent_contexts(false, id, ContextSelection::default(), false)?;
                 let own = contexts.get(id).context("live agent context unavailable")?;
@@ -1205,8 +1217,11 @@ impl Registry {
                             workspace.clone(),
                             Some((&launch, peer)),
                         )?;
-                        let result =
-                            super::control::scope_control_result(result, workspace.as_deref());
+                        let result = super::control::scope_control_result(
+                            result,
+                            workspace.as_deref(),
+                            false,
+                        );
                         match reply {
                             bkpr_protocol::control::ControlReply::Receipt => {
                                 bkpr_protocol::control::mutation_receipt(&operation, result)
@@ -1216,7 +1231,9 @@ impl Registry {
                     }
                     operation => {
                         ensure!(is_connected(), "agent control caller disconnected");
-                        self.request_for_control(operation, &launch, peer, workspace, reply)
+                        self.request_for_control(
+                            operation, &launch, peer, workspace, reply, graphical,
+                        )
                     }
                 }
             }
@@ -1291,6 +1308,7 @@ impl Registry {
                 );
                 identity["protocol_version"] = json!(bkpr_protocol::PROTOCOL_VERSION);
                 identity["session_id"] = json!(self.session_info().session_id);
+                identity["session_instance_id"] = json!(self.session_info().session_instance_id);
                 identity["binding_revision"] = json!(own.binding_revision);
                 Ok(identity)
             }

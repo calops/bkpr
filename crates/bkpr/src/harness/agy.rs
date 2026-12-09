@@ -212,8 +212,8 @@ fn tools() -> Value {
 
 enum InputEvent {
     Frame,
-    TransferFinished,
     Eof,
+    ToolFinished,
 }
 
 fn read_frame<R: Read>(
@@ -223,7 +223,7 @@ fn read_frame<R: Read>(
 ) -> Result<InputEvent> {
     loop {
         if completed(input.get_ref(), !input.buffer().is_empty())? {
-            return Ok(InputEvent::TransferFinished);
+            return Ok(InputEvent::ToolFinished);
         }
         let available = input.fill_buf()?;
         if available.is_empty() {
@@ -285,19 +285,19 @@ fn transfer_finished(
     }
 }
 
-struct Transfer<'scope> {
+struct ActiveTool<'scope> {
     id: Value,
     cancel: CancellationToken,
     completion: UnixStream,
-    worker: ScopedJoinHandle<'scope, Option<Value>>,
+    worker: ScopedJoinHandle<'scope, Option<agent::ToolResult>>,
 }
 
-impl Transfer<'_> {
+impl ActiveTool<'_> {
     fn finish(self, output: &mut impl Write) -> Result<bool> {
         let result = self
             .worker
             .join()
-            .map_err(|_| anyhow::anyhow!("AGY MCP transfer worker panicked"))?;
+            .map_err(|_| anyhow::anyhow!("AGY MCP tool worker panicked"))?;
         respond_to_tool(output, self.id, result)
     }
 }
@@ -306,18 +306,19 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn respond_to_tool(output: &mut impl Write, id: Value, result: Option<Value>) -> Result<bool> {
-    let response = match result {
-        Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-        None => {
-            write_frame(
-                output,
-                &rpc_error(id, -32001, "AGY capture authorization is no longer live"),
-            )?;
-            return Ok(false);
-        }
+fn respond_to_tool(
+    output: &mut impl Write,
+    id: Value,
+    result: Option<agent::ToolResult>,
+) -> Result<bool> {
+    let Some(result) = result else {
+        write_frame(
+            output,
+            &rpc_error(id, -32001, "AGY capture authorization is no longer live"),
+        )?;
+        return Ok(false);
     };
-    write_frame(output, &response)?;
+    agent::write_tool_result(output, id, result)?;
     Ok(true)
 }
 
@@ -327,13 +328,14 @@ fn call_tool(
     instructions: &str,
     mut message: Value,
     cancel: &CancellationToken,
-) -> Value {
-    let whoami =
-        |guard: &AgentBindingGuard| agent::call(capture, "whoami", json!({}), guard, cancel);
+) -> agent::ToolResult {
+    let whoami = |guard: &AgentBindingGuard| {
+        agent::call(capture, "whoami", json!({}), guard, cancel)?.into_json()
+    };
     let mut origin = None;
     let mut binding = None;
     let mut dispatched = false;
-    let result = (|| -> Result<Value> {
+    let result = (|| -> Result<agent::ToolOutput> {
         ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
         binding = Some(bind_root(capture, root_metadata(&message)?)?);
         let guard = binding.as_ref().expect("authenticated root binding");
@@ -366,25 +368,25 @@ fn call_tool(
         let ready = identity["notification_ready"] == true;
         ensure!(!cancel.is_cancelled(), "request cancelled before dispatch");
         let mut value = if let Some(context) = context {
-            context
+            agent::ToolOutput::Json(context)
         } else if name == "read_result" {
-            pages.read(
+            agent::ToolOutput::Json(pages.read(
                 origin.as_ref().expect("authenticated tool origin"),
                 arguments,
-            )?
+            )?)
         } else if name == "whoami" && arguments.as_object().is_some_and(|value| value.is_empty()) {
-            identity
+            agent::ToolOutput::Json(identity)
         } else {
             dispatched = true;
             // The transfer client distinguishes cancellation before FIN from a missing
             // receipt after FIN. A late cancellation does not overwrite its outcome.
             agent::call(capture, name, arguments, guard, cancel)?
         };
-        if !ready {
+        if !ready && let agent::ToolOutput::Json(value) = &mut value {
             if let Some(object) = value.as_object_mut() {
                 object.insert("receiver_instructions".into(), json!(instructions));
             } else {
-                value = json!({"result":value,"receiver_instructions":instructions});
+                *value = json!({"result":value,"receiver_instructions":instructions});
             }
         }
         Ok(value)
@@ -394,7 +396,7 @@ fn call_tool(
     } else {
         result.map_err(agent::before_dispatch_error)
     };
-    agent::tool_result(pages, result, origin.as_ref(), || {
+    agent::present_tool(pages, result, origin.as_ref(), || {
         let guard = binding
             .as_ref()
             .context("missing authenticated AGY root binding")?;
@@ -407,7 +409,7 @@ fn serve(
     output: &mut impl Write,
     instructions: &str,
     authenticate: impl Fn() -> Result<()> + Sync,
-    call: impl Fn(Value, &CancellationToken) -> Value + Sync,
+    call: impl Fn(Value, &CancellationToken) -> agent::ToolResult + Sync,
 ) -> Result<()> {
     authenticate()?; // Authenticate source before advertising even the tool descriptions.
     let mut input = BufReader::new(input);
@@ -417,19 +419,19 @@ fn serve(
     let serial = CancellationToken::new();
     let (authenticate, call) = (&authenticate, &call);
     thread::scope(|scope| {
-        let mut active: Option<Transfer<'_>> = None;
+        let mut active: Option<ActiveTool<'_>> = None;
         let result = (|| -> Result<()> {
             loop {
                 match read_frame(&mut input, &mut frame, |input, buffered| {
-                    if let Some(transfer) = &active {
-                        transfer_finished(input, &transfer.completion, buffered)
+                    if let Some(tool) = &active {
+                        transfer_finished(input, &tool.completion, buffered)
                     } else {
                         Ok(false)
                     }
                 })? {
                     InputEvent::Eof => return Ok(()),
-                    InputEvent::TransferFinished => {
-                        if !active.take().expect("active transfer").finish(output)? {
+                    InputEvent::ToolFinished => {
+                        if !active.take().expect("active tool").finish(output)? {
                             return Ok(());
                         }
                         continue;
@@ -466,20 +468,20 @@ fn serve(
                     match method {
                         "notifications/initialized" if initialized => ready = true,
                         "notifications/cancelled" => {
-                            if let Some(transfer) = &active
-                                && message["params"].get("requestId") == Some(&transfer.id)
+                            if let Some(tool) = &active
+                                && message["params"].get("requestId") == Some(&tool.id)
                             {
-                                transfer.cancel.cancel();
+                                tool.cancel.cancel();
                             }
                         }
                         _ => {}
                     }
                     continue;
                 };
-                // Do not admit a second bind or native call while a transfer owns
+                // Do not admit a second bind or native call while a worker owns
                 // the serial slot. Transport-only ping does not touch the daemon.
-                if let Some(transfer) = &active {
-                    let response = if id == &transfer.id {
+                if let Some(tool) = &active {
+                    let response = if id == &tool.id {
                         rpc_error(Value::Null, -32600, "Duplicate active request ID")
                     } else if method == "ping" {
                         json!({"jsonrpc":"2.0","id":id,"result":{}})
@@ -487,19 +489,18 @@ fn serve(
                         rpc_error(
                             id.clone(),
                             -32000,
-                            "AGY transfer in progress; request was not dispatched",
+                            "AGY tool in progress; request was not dispatched",
                         )
                     };
                     write_frame(output, &response)?;
                     continue;
                 }
                 let id = id.clone();
-                if method == "tools/call"
-                    && ready
-                    && message["params"]["name"]
-                        .as_str()
-                        .is_some_and(agent::attachment_tool)
-                {
+                let params = &message["params"];
+                let concurrent = params["name"].as_str().is_some_and(agent::attachment_tool)
+                    || (params["name"] == "control"
+                        && params["arguments"]["operation"] == "display.screenshot");
+                if method == "tools/call" && ready && concurrent {
                     let (completion, signal) = UnixStream::pair()?;
                     let cancel = CancellationToken::new();
                     let worker_cancel = cancel.clone();
@@ -507,7 +508,7 @@ fn serve(
                         let _signal = signal;
                         authenticate().ok().map(|()| call(message, &worker_cancel))
                     })?;
-                    active = Some(Transfer {
+                    active = Some(ActiveTool {
                         id,
                         cancel,
                         completion,
@@ -553,8 +554,8 @@ fn serve(
                         }
                     }
                     "tools/call" if ready => {
-                        let result = call(message, &serial);
-                        json!({"jsonrpc":"2.0","id":id,"result":result})
+                        respond_to_tool(output, id, Some(call(message, &serial)))?;
+                        continue;
                     }
                     "initialize" => rpc_error(id, -32600, "MCP connection is already initialized"),
                     "tools/list"
@@ -568,12 +569,12 @@ fn serve(
                 write_frame(output, &response)?;
             }
         })();
-        if let Some(transfer) = active {
-            transfer.cancel.cancel();
+        if let Some(tool) = active {
+            tool.cancel.cancel();
             if result.is_ok() {
-                transfer.finish(output)?; // Input EOF can leave the response pipe open.
+                tool.finish(output)?; // Input EOF can leave the response pipe open.
             } else {
-                let _ = transfer.worker.join();
+                let _ = tool.worker.join();
             }
         }
         result
@@ -728,6 +729,20 @@ mod tests {
 
     #[test]
     fn cancellation_notification_targets_only_the_active_transfer() {
+        assert_active_tool_cancellation(false);
+    }
+
+    #[test]
+    fn screenshot_allows_ping_and_matching_cancellation_without_a_second_bind() {
+        assert_active_tool_cancellation(true);
+    }
+
+    fn assert_active_tool_cancellation(screenshot: bool) {
+        let name = if screenshot {
+            "control"
+        } else {
+            "channel_upload"
+        };
         const ROOT: &str = "2b0ec54f-1f81-4c9c-821b-38d4fdc8d8af";
         const OTHER: &str = "7e62d6da-6990-46ed-929a-ec04b9192044";
         thread::scope(|scope| {
@@ -741,16 +756,30 @@ mod tests {
                     || Ok(()),
                     |message, cancel| {
                         assert_eq!(root_metadata(&message).unwrap(), ROOT);
-                        if message["params"]["name"] == "channel_upload" {
+                        if message["params"]["name"] == name {
                             started.send(cancel.clone()).unwrap();
                             await_cancellation(cancel);
                         }
-                        json!({"root":ROOT})
+                        json!({"root":ROOT}).into()
                     },
                 )
             });
             let mut replies = initialize_client(&mut client);
-            write_frame(&mut client, &tool(2, "channel_upload", ROOT)).unwrap();
+            let mut request = tool(2, name, ROOT);
+            if screenshot {
+                request["params"]["arguments"] = json!({
+                    "operation": "display.screenshot",
+                    "arguments": {
+                        "target": {
+                            "session_instance_id": "runtime",
+                            "pane_id": "pane",
+                            "source_id": "display",
+                            "source_generation": 1,
+                        }
+                    }
+                });
+            }
+            write_frame(&mut client, &request).unwrap();
             let cancel = waiting.recv_timeout(TEST_TIMEOUT).unwrap();
             write_frame(
                 &mut client,
@@ -815,7 +844,7 @@ mod tests {
                         |_, cancel| {
                             started.send(cancel.clone()).unwrap();
                             await_cancellation(cancel);
-                            json!({"cancelled":true})
+                            json!({"cancelled":true}).into()
                         },
                     )
                 });

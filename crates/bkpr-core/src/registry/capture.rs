@@ -50,13 +50,14 @@ impl Registry {
     }
     #[cfg(test)]
     pub(crate) fn request_authenticated(&self, request: Request, peer: &Peer) -> Result<Payload> {
-        self.request_authenticated_cancellable(request, peer, &|| true)
+        self.request_authenticated_cancellable(request, peer, &|| true, false)
     }
     pub(crate) fn request_authenticated_cancellable(
         &self,
         request: Request,
         peer: &Peer,
         is_connected: &dyn Fn() -> bool,
+        supports_graphical: bool,
     ) -> Result<Payload> {
         ensure!(
             request.version == PROTOCOL_VERSION,
@@ -74,7 +75,7 @@ impl Registry {
                 request,
             } => {
                 let launch = self.lookup_agent_callback(&launch_id, &token, guard)?;
-                return self.agent_request(launch, peer, request, is_connected);
+                return self.agent_request(launch, peer, request, is_connected, supports_graphical);
             }
             Operation::HarnessBegin { kind } => self.begin_capture(peer, kind, is_connected),
             Operation::HarnessEvent {

@@ -691,6 +691,46 @@ test('a pending resource read cannot expose its contents after Omp suspends the 
   await expect(pending).rejects.toThrow('resource unavailable');
 }));
 
+test.each(['live', 'cancelled', 'replaced', 'unmounted'] as const)(
+  'native Omp handles a late PNG with a %s tool context',
+  async (state) => withFixture(async fixture => {
+    fixture.mcpToolName = 'control';
+    await fixture.emit('session_start');
+    fixture.holdTools = true;
+    const target = { pane_id: 'graphical-pane', session_instance_id: 'runtime', source_id: 'display', source_generation: 3 };
+    const args = { operation: 'display.screenshot', arguments: { target } };
+    const metadata = { target, width: 1, height: 1, geometry: { width: 1, height: 1, revision: 7 } };
+    const text = { type: 'text', text: JSON.stringify(metadata) };
+    const image = {
+      type: 'image', mimeType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12MQMgkDAAD4AJ0dST4nAAAAAElFTkSuQmCC',
+    };
+    const [tool] = fixture.tools;
+    const cancel = new AbortController();
+    const pending = tool.execute('image', args, cancel.signal, undefined, fixture.context());
+    const outcome = pending.then(value => ({ value }), error => ({ error }));
+    await settle();
+    const request = fixture.frames.at(-1)!;
+    if (state === 'cancelled') cancel.abort();
+    if (state === 'replaced') {
+      fixture.session = 'native-two';
+      await fixture.emit('session_switch');
+      fixture.session = 'native-one';
+      await fixture.emit('session_switch');
+    }
+    if (state === 'unmounted') fixture.suspended = true;
+    fixture.reply(request.id!, {
+      result: { content: [text, image], isError: false },
+    });
+    const result = await outcome;
+    if (state === 'live') {
+      expect(result).toMatchObject({ value: { content: [text, image], isError: false } });
+    } else {
+      expect(result).toMatchObject({ error: expect.any(Error) });
+    }
+  }),
+);
+
 function uploadReceipt(id: string) {
   const structuredContent = { kind: 'attachment_uploaded', attachment: { id } };
   return { result: { content: [{ type: 'text', text: JSON.stringify(structuredContent) }], structuredContent, isError: false } };

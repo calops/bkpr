@@ -463,7 +463,7 @@ impl LayoutNode {
 }
 
 /// Exact runtime, owner and window revision for registering a graphical pane.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalPlacement {
     /// Runtime instance selected on the owning session endpoint.
@@ -479,7 +479,7 @@ pub struct GraphicalPlacement {
 }
 
 /// Split one visible leaf to make space for the graphical pane.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalSplit {
     /// Existing terminal or graphical leaf in the target window.
@@ -517,7 +517,7 @@ impl std::fmt::Debug for GraphicalAttachSpec {
 }
 
 /// User-authorized launch of an application on a private Linux Xvnc display.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalLaunchSpec {
     /// Exact runtime and layout placement.
@@ -528,6 +528,7 @@ pub struct GraphicalLaunchSpec {
     pub argv: Vec<String>,
     /// Absolute working directory on the owning host.
     #[serde(with = "crate::path_wire")]
+    #[schemars(with = "crate::path_wire::PathSchema")]
     pub cwd: PathBuf,
     /// Source framebuffer width in pixels (1–4096).
     pub width: u16,

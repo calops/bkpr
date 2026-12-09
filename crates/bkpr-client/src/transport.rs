@@ -297,6 +297,42 @@ pub fn checked_payload(socket: &Path, operation: Operation) -> Result<Payload> {
     checked_payload_response(request(socket, &Request::new(operation))?)
 }
 
+/// Dispatch once with the caller's response capabilities and retain the typed reply.
+pub fn checked_payload_using(socket: &Path, operation: Operation, codec: Codec) -> Result<Payload> {
+    checked_payload_response(request_using(socket, &Request::new(operation), codec)?)
+}
+
+pub(crate) const DISPLAY_RECEIPT_LIMIT: usize = 16 * 1024;
+
+/// Send one authenticated agent display request on a caller-owned async socket.
+///
+/// The caller owns cancellation and must drop the stream after cancellation or
+/// failure. A successful `Opened` reply leaves the socket ready for read-only
+/// RFB. The daemon authenticates the launch, binding, workspace and action.
+pub async fn agent_display_request(
+    stream: &mut tokio::net::UnixStream,
+    operation: Operation,
+) -> Result<bkpr_protocol::display::DisplayResponse> {
+    anyhow::ensure!(
+        matches!(
+            &operation,
+            Operation::Agent {
+                guard: Some(_),
+                request: bkpr_protocol::AgentRequest::Display { .. },
+                ..
+            }
+        ),
+        "expected a binding-guarded display request"
+    );
+    let response = request_async(stream, &Request::new(operation), DISPLAY_RECEIPT_LIMIT).await?;
+    match checked_payload_response(response)? {
+        Payload::Display(reply) => Ok(reply),
+        _ => Err(mark_outcome_unknown(anyhow::anyhow!(
+            "unexpected display receipt"
+        ))),
+    }
+}
+
 /// Dispatch once on a connection whose lifetime and deadlines the caller owns.
 pub fn checked_stream(stream: &mut UnixStream, operation: Operation) -> Result<Value> {
     checked_stream_payload(stream, operation)?.into_json()

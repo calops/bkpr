@@ -19,6 +19,10 @@ Managed launches obtain authority through the backend's verified launcher/PTY an
 
 `harness/assets.rs` owns private credential files; `integration/shared/native.ts` owns native callback subprocesses. Shared MCP belongs to `harness/agent.rs`; extensions bind native sessions and receivers rather than duplicating tools. Ordinary execution never edits native profiles. Explicit durable operations belong to `harness/install.rs` and its native definitions; preserve unrelated configuration and refuse conflicts. Inspect/dry-run must not create files or invoke onboarding.
 
+`harness/agent_display.rs` decodes one complete fresh RFB baseline off the MCP reader thread and uses the existing `png` and `base64` crates for a bounded image result. Preserve server-painted cursors. Match only the opening geometry against the handshake; an observed DesktopSize always clears it. A final authorized inspection can invalidate, never restamp, captured pixels and must not require healthy input. Capture slots cover image response write or drop. Images aren't generic paged results. Display launch, observation and input require a harness-authenticated exact binding; native consent defaults do not grant them.
+
+Screenshot dimensions and fences are JSON text beside the MCP image block, not `structuredContent`: [OpenCode may discard image blocks in favor of structured content](https://github.com/anomalyco/opencode/issues/32832).
+
 `harness/collaboration.rs` owns the exact default native tool names for Claude and Codex. Defaults cannot replace native ask/deny/filter policy or approve control, terminal input or file transfers. Claude defaults stay launch-local alongside the exact verified MCP registration; preserve external MCP sources and never write account-wide name-only grants. Explicit update/uninstall may remove only identifiable legacy owned rules, respecting the schema-1 journal's preserved entries.
 
 Codex thread defaults query the existing private app server through a loopback WebSocket only after admitting an exact fresh user selection. Recheck its connection and sequence after unlocked config I/O. Use Tungstenite's handshake-only build (no TLS); the 0.30 release reuses the workspace's existing `rand` 0.10 and `http` 1 dependencies.
@@ -38,6 +42,8 @@ Bulk updates enumerate and validate records and pending journals under the same 
 Omp's compiled legacy shim traverses relative imports, not `file:` re-exports; its discovery loader uses `pathdiff` so native package imports are rewritten. Keep the main-context binding guard. Parse TOML documents with `toml::from_str`; `Value::from_str` parses an individual value.
 
 The managed Omp extension owns its MCP child. Keep the tool catalog and execution in the Rust MCP server, and leave unrelated servers under Omp's configured host. Never accept another Omp process's daemon as proof of the caller's launch.
+
+Omp forwards a successful MCP PNG block as native image content alongside its text metadata. Keep image bytes out of the text block and structured metadata; error results remain text-only.
 
 Use Omp's native discovery at activation to detect competing MCP registrations; the installer owns its recorded profile files, not project or third-party configuration.
 

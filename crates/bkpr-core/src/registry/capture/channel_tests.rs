@@ -2683,6 +2683,7 @@ fn role_wake_replacement_and_subscriber_backpressure_preserve_pending_work() {
                         }),
                         &peer,
                         &|| connected.load(Ordering::Acquire),
+                        false,
                     )
                     .and_then(Payload::into_json);
                 let _ = done.send(reply);

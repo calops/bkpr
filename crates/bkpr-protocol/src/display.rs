@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Exact display identity in the owning session runtime.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayTarget {
     /// Session opening that published this source; not the durable session ID.
@@ -40,7 +40,7 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
 }
 
 /// One live agent binding selected by the user or authenticated at launch.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayAgent {
     /// Exact authenticated launch, never a display label.
@@ -62,7 +62,7 @@ impl DisplayAgent {
 }
 
 /// Public identity of the current controller, not an input capability.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayController {
     /// An exact registered user attachment.
@@ -78,7 +78,7 @@ pub enum DisplayController {
 }
 
 /// Control state for an exact live source, independent of observer streams.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayControl {
     /// Nonzero fence replaced on each controller change, including revocation.
@@ -106,8 +106,9 @@ pub enum DisplayAction {
     /// Opens a shared read-only RFB stream on this native connection. Close it to detach.
     Open {},
     /// Reads the current control fence without opening an observation stream.
-    /// A managed source may initialize its separate input connection; inspection
-    /// can fail if that connection cannot be established or prior input is uncertain.
+    /// An agent inspects without starting or recovering input; geometry is absent
+    /// when the managed input fence is unavailable. A user attachment may
+    /// initialize the managed input connection and report errors from that path.
     Inspect {},
     /// Grants an authenticated user-selected agent the only controller lease.
     Grant {
@@ -173,7 +174,7 @@ impl DisplayRequest {
 }
 
 /// Typed result of a display request; errors are native request failures.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayResponse {
     /// RFB bytes follow the native admission receipt.
@@ -195,7 +196,7 @@ pub enum DisplayResponse {
 }
 
 /// The exact source geometry used to interpret input or an observed image.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayGeometry {
     /// A runtime-local revision, replaced on each observed resize, including an A–B–A resize.
@@ -219,7 +220,7 @@ impl DisplayGeometry {
 }
 
 /// One ordered input event in source pixels or X11 keysym space.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayInput {
     /// Changes the state of one key. Repeated presses are allowed.

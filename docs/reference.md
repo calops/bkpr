@@ -870,6 +870,7 @@ explicit passthrough invocations remain unchanged.
 | `role_request`, `role_status`, `role_release` | Ask for Coordinator, inspect your request and current grant, or release an exact tenure |
 | `control` | Discover help/schema; inspect and manage native workspaces, windows, panes, layouts and recovery |
 | `terminal_input` | Explicit literal text, bracketed paste, key events or raw bytes against an exact pane |
+| `display_input` | Typed X11 keysym or source-pixel pointer events, or release held controls, for an exact display controller |
 | `read_result` | Temporary, authenticated pages for an explicitly oversized result |
 
 The user chooses the lead for the current authenticated request only, not for
@@ -2037,6 +2038,46 @@ The display outlives the request process and detached clients. `pane_terminate`
 stops Xvnc, the app and its descendants. Normal app exit retires the pane.
 Closing or restarting the session never recovers the display, credentials, or
 app command. This operation does not open a viewer or send input.
+
+### Graphical panes from managed agents
+
+The managed Omp, OpenCode 2 and Antigravity MCP servers accept graphical
+operations from an exact live native binding. The display must belong to the
+agent's current workspace. The agent runs on the display's owning host,
+including when the user views that workspace over SSH. These operations aren't
+available through the terminal input tool or standalone `bkpr api call`.
+
+1. Use `control` with `session.inspect` in workspace scope. Graphical entries
+   include a `display_target` identifying the owning session runtime, pane,
+   source and generation. `whoami` supplies `session_instance_id` for placement.
+2. With the user's authorization, use `control` with `display.launch`. Its
+   `spec` has the same fields as the managed launch above. Use the returned
+   `display_target`; agents cannot register arbitrary external sockets.
+3. Use `control` with `display.screenshot` and that identity as `target`.
+   It opens a fresh read-only observation and returns a complete source PNG in
+   an MCP image block, with a separate metadata block. No TUI is needed.
+   The PNG is lossless, unscaled and limited to 8 MiB. It includes a pointer
+   if the server paints one into the framebuffer. On timeout or overflow the
+   operation fails rather than returning a partial image or lowering quality.
+4. Read `control.revision` from `display.inspect`. Send `display.input` through
+   `display_input` with the exact `target`, `control_revision`, and `geometry`
+   returned by the screenshot. Pointer coordinates are zero-based source
+   pixels; use a press (button mask `1` for the left button) and a release
+   (`0`) for a click. A key uses an X11 keysym and explicit `down`. Check the
+   schema with `control` and `api.schema`.
+
+`geometry: null` means the image cannot be used for input. This includes
+external observation-only sources, unavailable managed input, and a capture
+that overlapped a resize. Inspection doesn't reestablish managed input for an agent.
+Capture again for a new geometry fence; never stamp an old screenshot with a
+new `display.inspect` revision. Acceptance is not proof of changed pixels:
+capture again to observe the result. Do not replay ambiguous input.
+
+A creator starts as the sole controller of its own managed display. Another
+agent can observe but can't control it until the user grants control to that
+exact binding. User takeback, binding replacement and launch exit revoke
+control and release held input; the managed pane survives. Harness-native tool
+approval preferences still apply.
 
 ### Atomic pane creation and placement
 

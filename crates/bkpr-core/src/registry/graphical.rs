@@ -1,9 +1,19 @@
 use super::*;
+use bkpr_protocol::display::DisplayTarget;
 use std::os::unix::{fs::FileTypeExt, net::SocketAddr};
 
 const MAX_GRAPHICAL_PANES: usize = 128;
 #[cfg(target_os = "linux")]
 const MAX_MANAGED_STARTUPS: usize = 4;
+
+pub(super) fn display_target(pane: &GraphicalPaneInfo, session_instance_id: &str) -> DisplayTarget {
+    DisplayTarget {
+        session_instance_id: session_instance_id.into(),
+        pane_id: pane.id.clone(),
+        source_id: pane.source.id.clone(),
+        source_generation: pane.source.generation,
+    }
+}
 
 pub(super) struct GraphicalSource {
     locator: SocketLocator,
@@ -366,7 +376,7 @@ impl Registry {
         window.revision = next_revision(window.revision)?;
         owner.revision = next_revision(owner.revision)?;
         next.registry.revision = generation;
-        next.registry.graphical_panes.push(GraphicalPaneInfo {
+        let pane = GraphicalPaneInfo {
             id: pane_id.clone(),
             workspace_id,
             window_id,
@@ -375,7 +385,9 @@ impl Registry {
                 id: Uuid::new_v4().to_string(),
                 generation,
             },
-        });
+        };
+        let target = display_target(&pane, &self.inner.session.session_instance_id);
+        next.registry.graphical_panes.push(pane);
         validate_record(&next)?;
         let receipt = commit_projected(
             &self.inner,
@@ -385,7 +397,7 @@ impl Registry {
                     .graphical_sources
                     .insert(pane_id.clone(), source.clone());
             },
-            |state| json!({"registry": registry_snapshot(state), "pane_id": pane_id}),
+            |state| json!({"registry": registry_snapshot(state), "pane_id": pane_id, "display_target": target}),
         )?;
         drop(transaction);
         #[cfg(target_os = "linux")]
