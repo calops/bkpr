@@ -792,7 +792,14 @@ fn uncertain_previous_input() -> anyhow::Error {
 }
 
 fn send_events(write: &OwnedWriteHalf, events: &[DisplayInput]) -> io::Result<()> {
-    let mut packet = [0; super::FOCUS_EVENTS * 8];
+    send_inputs(events, |packet| write.try_write(packet))
+}
+
+fn send_inputs(
+    events: &[DisplayInput],
+    write: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    let mut packet = [0; super::DisplayModifiers::KEYSYMS.len() * 8 + 12];
     let mut len = 0;
     for &event in events {
         match event {
@@ -807,9 +814,33 @@ fn send_events(write: &OwnedWriteHalf, events: &[DisplayInput]) -> io::Result<()
                 packet[len..len + 6].copy_from_slice(&[5, buttons, x1, x2, y1, y2]);
                 len += 6;
             }
+            DisplayInput::Wheel {
+                x,
+                y,
+                direction,
+                buttons,
+            } => {
+                let [xh, xl] = x.to_be_bytes();
+                let [yh, yl] = y.to_be_bytes();
+                packet[len..len + 12].copy_from_slice(&[
+                    5,
+                    buttons | direction.button_mask(),
+                    xh,
+                    xl,
+                    yh,
+                    yl,
+                    5,
+                    buttons,
+                    xh,
+                    xl,
+                    yh,
+                    yl,
+                ]);
+                len += 12;
+            }
         }
     }
-    write_packet(write, &packet[..len])
+    write_complete(write, &packet[..len])
 }
 
 fn send_fence(write: &OwnedWriteHalf, flags: u32, payload: &[u8]) -> io::Result<()> {
@@ -822,9 +853,11 @@ fn send_fence(write: &OwnedWriteHalf, flags: u32, payload: &[u8]) -> io::Result<
 }
 
 fn write_packet(write: &OwnedWriteHalf, packet: &[u8]) -> io::Result<()> {
-    // Never queue or retry a partial input write. Dropping this connection retires
-    // its source-side input state; the broker rejects further input for this source.
-    let written = write.try_write(packet)?;
+    write_complete(|packet| write.try_write(packet), packet)
+}
+
+fn write_complete(write: impl FnOnce(&[u8]) -> io::Result<usize>, packet: &[u8]) -> io::Result<()> {
+    let written = write(packet)?;
     if written == 0 {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }

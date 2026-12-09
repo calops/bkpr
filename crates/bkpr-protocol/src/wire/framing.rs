@@ -30,6 +30,7 @@ pub const CAP_WORKSPACE_ROLES: u64 = 16;
 pub(super) const CAP_ROLE_DECISION_GENERATION: u64 = 32;
 /// Per-request requirement for typed graphical display access.
 pub const CAP_DISPLAY_ACCESS: u64 = 256;
+pub(super) const CAP_DISPLAY_WHEEL_NOTCH: u64 = 512;
 
 /// Native payload category used for header admission and size limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +63,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_WORKSPACE_ROLES
             | CAP_ROLE_DECISION_GENERATION
             | CAP_DISPLAY_ACCESS
+            | CAP_DISPLAY_WHEEL_NOTCH
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -150,7 +152,9 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                 g::AgentRequestRef::AgentRequestRoleRequest(_)
                 | g::AgentRequestRef::AgentRequestRoleRelease(_)
                 | g::AgentRequestRef::AgentRequestRoleStatus(_) => return Ok(CAP_WORKSPACE_ROLES),
-                g::AgentRequestRef::AgentRequestDisplay(_) => return Ok(CAP_DISPLAY_ACCESS),
+                g::AgentRequestRef::AgentRequestDisplay(display) => {
+                    return display_capabilities(display.request()?);
+                }
                 _ => return Ok(0),
             },
             g::OperationRef::OperationChannels(channels) => channels.request()?,
@@ -163,7 +167,7 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                         0
                     });
             }
-            g::OperationRef::OperationDisplay(_) => return Ok(CAP_DISPLAY_ACCESS),
+            g::OperationRef::OperationDisplay(display) => return display_capabilities(display),
             _ => return Ok(0),
         };
         return Ok(source_capability(match channel {
@@ -181,6 +185,21 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
         }));
     }
     Ok(0)
+}
+
+fn display_capabilities(display: g::OperationDisplayRef<'_>) -> planus::Result<u64> {
+    let input = match display.action()? {
+        g::DisplayActionRef::DisplaySend(send) => Some(send.input()?),
+        g::DisplayActionRef::DisplayFocus(focus) => focus.input()?,
+        g::DisplayActionRef::DisplayModifiedFocus(focus) => Some(focus.input()?),
+        _ => None,
+    };
+    Ok(CAP_DISPLAY_ACCESS
+        | if matches!(input, Some(g::DisplayInputRef::DisplayWheel(_))) {
+            CAP_DISPLAY_WHEEL_NOTCH
+        } else {
+            0
+        })
 }
 
 fn source_capability(required: bool) -> u64 {

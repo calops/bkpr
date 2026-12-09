@@ -1,7 +1,7 @@
 use super::types::{read_text, write_text};
 use super::{Budget, g};
 use crate::display::*;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use planus::{Builder, Offset, UnionOffset};
 
 pub(super) fn write_request(
@@ -146,9 +146,12 @@ pub(super) fn write_response(
     budget: &mut Budget,
 ) -> Result<UnionOffset<g::DisplayResponse>> {
     Ok(match response {
-        DisplayResponse::Opened { geometry } => {
+        DisplayResponse::Opened {
+            geometry,
+            supports_wheel_notch,
+        } => {
             let geometry = write_geometry(b, *geometry)?;
-            let offset = g::DisplayOpened::create(b, geometry);
+            let offset = g::DisplayOpened::create(b, geometry, *supports_wheel_notch);
             g::DisplayResponse::create_display_opened(b, offset)
         }
         DisplayResponse::Control { control } => {
@@ -188,6 +191,7 @@ pub(super) fn read_response(
     Ok(match response {
         g::DisplayResponseRef::DisplayOpened(v) => DisplayResponse::Opened {
             geometry: read_geometry(v.geometry()?)?,
+            supports_wheel_notch: v.supports_wheel_notch()?,
         },
         g::DisplayResponseRef::DisplayControl(v) => {
             let revision = v.revision()?;
@@ -227,6 +231,21 @@ fn write_input(b: &mut Builder, input: DisplayInput) -> UnionOffset<g::DisplayIn
             let offset = g::DisplayPointer::create(b, x, y, buttons);
             g::DisplayInput::create_display_pointer(b, offset)
         }
+        DisplayInput::Wheel {
+            x,
+            y,
+            direction,
+            buttons,
+        } => {
+            let direction = match direction {
+                DisplayWheelDirection::Up => g::DisplayWheelDirection::Up,
+                DisplayWheelDirection::Down => g::DisplayWheelDirection::Down,
+                DisplayWheelDirection::Left => g::DisplayWheelDirection::Left,
+                DisplayWheelDirection::Right => g::DisplayWheelDirection::Right,
+            };
+            let offset = g::DisplayWheel::create(b, x, y, direction, buttons);
+            g::DisplayInput::create_display_wheel(b, offset)
+        }
     }
 }
 
@@ -240,6 +259,18 @@ fn read_input(input: g::DisplayInputRef<'_>) -> Result<DisplayInput> {
             x: pointer.x()?,
             y: pointer.y()?,
             buttons: pointer.buttons()?,
+        },
+        g::DisplayInputRef::DisplayWheel(wheel) => DisplayInput::Wheel {
+            x: wheel.x()?,
+            y: wheel.y()?,
+            direction: match wheel.direction()? {
+                g::DisplayWheelDirection::Unspecified => bail!("missing display wheel direction"),
+                g::DisplayWheelDirection::Up => DisplayWheelDirection::Up,
+                g::DisplayWheelDirection::Down => DisplayWheelDirection::Down,
+                g::DisplayWheelDirection::Left => DisplayWheelDirection::Left,
+                g::DisplayWheelDirection::Right => DisplayWheelDirection::Right,
+            },
+            buttons: wheel.buttons()?,
         },
     })
 }
@@ -299,7 +330,7 @@ mod tests {
     use super::*;
     use crate::wire::{
         self, CAP_DISPLAY_ACCESS, Codec, HEADER_LEN, Kind, MAX_REQUEST, SUPPORTED_CAPABILITIES,
-        framing::frame_payload_len_with_capabilities,
+        framing::{CAP_DISPLAY_WHEEL_NOTCH, frame_payload_len_with_capabilities},
     };
     use crate::{AgentRequest, ClientAuthority, Operation, Request};
 
@@ -369,15 +400,16 @@ mod tests {
                     width: 640,
                     height: 480,
                 },
-                input: DisplayInput::Pointer {
+                input: DisplayInput::Wheel {
                     x: 639,
                     y: 479,
+                    direction: DisplayWheelDirection::Left,
                     buttons: 1,
                 },
             },
         };
         let mut codec = Codec::new();
-        let frame = codec
+        let body = codec
             .encode_request(&Request::new(Operation::Agent {
                 launch_id: "launch".into(),
                 token: "secret".into(),
@@ -387,51 +419,92 @@ mod tests {
                 },
             }))
             .unwrap();
-        let decoded = wire::decode_request(frame).unwrap();
+        let frame = wire::encode_frame(Kind::Request, body).unwrap();
+        let legacy = SUPPORTED_CAPABILITIES | CAP_DISPLAY_ACCESS;
+        let header = &frame[..HEADER_LEN];
+        assert!(
+            frame_payload_len_with_capabilities(header, Kind::Request, MAX_REQUEST, legacy)
+                .is_err()
+        );
+        assert!(
+            frame_payload_len_with_capabilities(
+                header,
+                Kind::Request,
+                MAX_REQUEST,
+                legacy | CAP_DISPLAY_WHEEL_NOTCH
+            )
+            .is_ok()
+        );
+        let decoded = wire::decode_request(body).unwrap();
         assert!(matches!(decoded.operation, Operation::Agent {
             request: AgentRequest::Display { request: actual }, ..
         } if *actual == request));
     }
 
     #[test]
-    fn focus_round_trips_the_first_pointer_event_and_rejects_missing_geometry() {
+    fn focus_applies_one_wheel_notch_only_with_geometry_and_peer_support() {
         let geometry = DisplayGeometry {
             revision: 3,
             width: 640,
             height: 480,
         };
-        let input = DisplayInput::Pointer {
+        let notch = |buttons| DisplayInput::Wheel {
             x: 639,
             y: 479,
-            buttons: 1,
+            direction: DisplayWheelDirection::Down,
+            buttons,
         };
         let request = DisplayRequest {
             target: target(),
             action: DisplayAction::Focus {
                 geometry: Some(geometry),
-                input: Some(input),
+                input: Some(notch(0)),
             },
         };
         let mut codec = Codec::new();
-        let frame = codec
+        let body = codec
             .encode_request(&Request::new(Operation::Display {
                 request: request.clone(),
             }))
             .unwrap();
-        assert!(matches!(wire::decode_request(frame).unwrap().operation,
-            Operation::Display { request: actual } if request == actual));
-        let invalid = DisplayRequest {
-            action: DisplayAction::Focus {
-                geometry: None,
-                input: Some(input),
-            },
-            ..request
-        };
+        let frame = wire::encode_frame(Kind::Request, body).unwrap();
+        let legacy = SUPPORTED_CAPABILITIES | CAP_DISPLAY_ACCESS;
         assert!(
-            codec
-                .encode_request(&Request::new(Operation::Display { request: invalid }))
-                .is_err()
+            frame_payload_len_with_capabilities(
+                &frame[..HEADER_LEN],
+                Kind::Request,
+                MAX_REQUEST,
+                legacy
+            )
+            .is_err()
         );
+        assert!(matches!(wire::decode_request(body).unwrap().operation,
+            Operation::Display { request: actual } if request == actual));
+        for action in [
+            DisplayAction::Focus {
+                geometry: None,
+                input: Some(notch(0)),
+            },
+            DisplayAction::Focus {
+                geometry: Some(geometry),
+                input: Some(notch(1)),
+            },
+            DisplayAction::ModifiedFocus {
+                geometry,
+                modifiers: DisplayModifiers::from_bits(1 << 3),
+                input: notch(1),
+            },
+        ] {
+            let invalid = DisplayRequest {
+                target: target(),
+                action,
+            };
+            assert!(
+                codec
+                    .encode_request(&Request::new(Operation::Display { request: invalid }))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

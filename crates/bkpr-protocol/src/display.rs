@@ -186,6 +186,7 @@ pub enum DisplayAction {
         /// Exact submitted geometry, required when this focus carries an input event.
         geometry: Option<DisplayGeometry>,
         /// First event of the new gesture, applied under the acquired lease.
+        /// A wheel notch must start with no held buttons.
         input: Option<DisplayInput>,
     },
     /// Acquires attachment control and writes a modifier prefix plus the first
@@ -195,7 +196,7 @@ pub enum DisplayAction {
         geometry: DisplayGeometry,
         /// Nonempty native left/right modifier mask.
         modifiers: DisplayModifiers,
-        /// Initial key press or one new pointer button press.
+        /// Initial key press, new pointer button press, or wheel notch with no held buttons.
         input: DisplayInput,
     },
     /// Writes one event on the controller's ordered input path.
@@ -231,6 +232,10 @@ impl DisplayRequest {
                 if let Some(input) = input {
                     input
                         .validate(geometry.context("focusing input requires display geometry")?)?;
+                    ensure!(
+                        !matches!(input, DisplayInput::Wheel { buttons, .. } if *buttons != 0),
+                        "focusing wheel notch cannot carry held buttons"
+                    );
                 }
                 return Ok(());
             }
@@ -248,6 +253,7 @@ impl DisplayRequest {
                         DisplayInput::Pointer { buttons, .. } => {
                             buttons.count_ones() == 1 && buttons & 0x80 == 0
                         }
+                        DisplayInput::Wheel { buttons: 0, .. } => true,
                         _ => false,
                     },
                     "modified focus requires a first press"
@@ -288,6 +294,9 @@ pub enum DisplayResponse {
         /// initial geometry and must be discarded on any observed resize.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         geometry: Option<DisplayGeometry>,
+        /// The owner supports a single ordered wheel-notch request.
+        #[serde(default)]
+        supports_wheel_notch: bool,
     },
     /// Observed or newly committed controller state.
     Control {
@@ -358,6 +367,32 @@ impl DisplayModifiers {
     }
 }
 
+/// Direction of one graphical wheel notch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayWheelDirection {
+    /// Vertical scroll up.
+    Up,
+    /// Vertical scroll down.
+    Down,
+    /// Horizontal scroll left.
+    Left,
+    /// Horizontal scroll right.
+    Right,
+}
+
+impl DisplayWheelDirection {
+    /// The momentary RFB button used to encode this direction.
+    pub const fn button_mask(self) -> u8 {
+        match self {
+            Self::Up => 8,
+            Self::Down => 16,
+            Self::Left => 32,
+            Self::Right => 64,
+        }
+    }
+}
+
 /// One ordered input event in source pixels or X11 keysym space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
@@ -378,6 +413,17 @@ pub enum DisplayInput {
         /// Button bit mask: bit zero is button one; zero releases all buttons.
         buttons: u8,
     },
+    /// Presses and releases one wheel button as one ordered operation.
+    Wheel {
+        /// Horizontal source pixel coordinate.
+        x: u16,
+        /// Vertical source pixel coordinate.
+        y: u16,
+        /// Button to pulse, without changing any other button.
+        direction: DisplayWheelDirection,
+        /// Expected currently held buttons, excluding the pulsed button.
+        buttons: u8,
+    },
 }
 
 impl DisplayInput {
@@ -385,15 +431,29 @@ impl DisplayInput {
     /// The caller still has to verify that this is the current geometry revision.
     pub fn validate(self, geometry: DisplayGeometry) -> Result<()> {
         geometry.validate()?;
-        match self {
+        let (x, y) = match self {
             Self::Key { keysym, .. } => {
-                ensure!((1..=0x1fff_ffff).contains(&keysym), "invalid X11 keysym")
+                ensure!((1..=0x1fff_ffff).contains(&keysym), "invalid X11 keysym");
+                return Ok(());
             }
-            Self::Pointer { x, y, .. } => ensure!(
-                x < geometry.width && y < geometry.height,
-                "pointer is outside the source pixels"
-            ),
-        }
+            Self::Pointer { x, y, .. } => (x, y),
+            Self::Wheel {
+                x,
+                y,
+                direction,
+                buttons,
+            } => {
+                ensure!(
+                    buttons & direction.button_mask() == 0,
+                    "wheel button is already pressed"
+                );
+                (x, y)
+            }
+        };
+        ensure!(
+            x < geometry.width && y < geometry.height,
+            "pointer is outside the source pixels"
+        );
         Ok(())
     }
 }

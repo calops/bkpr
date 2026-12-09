@@ -57,6 +57,7 @@ fn superseded_focus_does_not_dispatch_after_delayed_release_or_connect() {
         thread::scope(|scope| {
             scope.spawn(move || {
                 lane.run(
+                    || true,
                     |_, action, admit| {
                         if delay_release == matches!(action, DisplayAction::Release { .. }) {
                             started.send(()).unwrap();
@@ -120,6 +121,7 @@ fn failed_same_target_focus_releases_previous_receipt_and_drops_dependent_tails(
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     match action {
@@ -208,6 +210,7 @@ fn modified_first_key_and_subsequent_chord_keep_one_native_modifier_hold() {
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     let reply = if matches!(action, DisplayAction::ModifiedFocus { .. }) {
@@ -279,6 +282,7 @@ fn aggregate_only_pointer_modifier_is_balanced_without_a_physical_keyup() {
     thread::scope(|scope| {
         scope.spawn(move || {
             lane.run(
+                || true,
                 |_, action, admit| {
                     assert!(admit());
                     let reply = match action {
@@ -331,4 +335,189 @@ fn aggregate_only_pointer_modifier_is_balanced_without_a_physical_keyup() {
             }
         );
     });
+}
+
+#[test]
+fn owner_wheel_capability_controls_dispatch_without_retry_after_lost_receipt() {
+    use crate::transport::{
+        RegisteredClient,
+        client_lifetime::{ConnectionPurpose, Connector},
+        outcome_unknown,
+        test_wire::{read_request, write_response},
+    };
+    use bkpr_protocol::{Operation, PROTOCOL_VERSION, Payload, Response, SessionInfo};
+    use std::{net::Shutdown, os::unix::net::UnixStream, pin::Pin, sync::mpsc::Sender};
+    use tokio_util::sync::CancellationToken;
+
+    struct Owner(Sender<UnixStream>);
+
+    impl Connector for Owner {
+        fn connect(&self, _: ConnectionPurpose) -> Result<UnixStream> {
+            let (client, peer) = UnixStream::pair()?;
+            peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+            self.0.send(peer)?;
+            Ok(client)
+        }
+
+        fn connect_async<'a>(
+            &'a self,
+            purpose: ConnectionPurpose,
+            _: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<UnixStream>> + Send + 'a>> {
+            Box::pin(async move { self.connect(purpose) })
+        }
+    }
+
+    let reply = |peer: &mut UnixStream, payload| {
+        write_response(
+            peer,
+            &Response {
+                version: PROTOCOL_VERSION,
+                ok: true,
+                result: Some(payload),
+                error: None,
+                failure: None,
+            },
+        )
+        .unwrap();
+    };
+
+    for supports_wheel_notch in [false, true] {
+        let mut input = fixture();
+        let target = (*input.target).clone();
+        let identity = SessionInfo {
+            name: "wheel".into(),
+            session_id: "session".into(),
+            daemon_id: "daemon".into(),
+            session_instance_id: target.session_instance_id.clone(),
+        };
+        let (opened, peers) = channel();
+        let accept = |expected| {
+            let mut peer = read(&peers);
+            assert!(matches!(
+                read_request(&mut peer).unwrap().operation,
+                Operation::Client { request, .. }
+                    if matches!(request.as_ref(), Operation::Display { request }
+                        if request.target == target && request.action == expected)
+            ));
+            peer
+        };
+        thread::scope(|scope| {
+            let expected = identity.clone();
+            let registration = scope.spawn(move || {
+                RegisteredClient::register_connector(Arc::new(Owner(opened)), expected, None)
+            });
+            let mut lifetime = read(&peers);
+            assert!(matches!(
+                read_request(&mut lifetime).unwrap().operation,
+                Operation::ClientRegister { .. }
+            ));
+            reply(
+                &mut lifetime,
+                serde_json::json!({
+                    "session": identity, "client": {"client_id": "fixture", "token": "test-token"}
+                })
+                .into(),
+            );
+            let client = registration.join().unwrap().unwrap();
+            let endpoint = client.endpoint().clone();
+            let observation_target = target.clone();
+            let observer = scope.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(endpoint.open_display(observation_target, &CancellationToken::new()))
+                    .unwrap();
+                endpoint
+            });
+            let mut observation = accept(DisplayAction::Open {});
+            reply(
+                &mut observation,
+                Payload::Display(DisplayResponse::Opened {
+                    geometry: Some(GEOMETRY),
+                    supports_wheel_notch,
+                }),
+            );
+            let endpoint = observer.join().unwrap();
+
+            let lane = Arc::clone(&input.lane);
+            let (wake, error_ready) = channel();
+            let worker = scope.spawn(move || {
+                lane.run(
+                    || endpoint.supports_wheel_notch(),
+                    |target, action, admit| {
+                        endpoint.display_request_if(
+                            DisplayRequest {
+                                target: target.clone(),
+                                action,
+                            },
+                            admit,
+                        )
+                    },
+                    |error| wake.send(error).unwrap(),
+                );
+            });
+            let modifier = PointerModifiers::from_report(1 << 3, 2);
+            let mouse = |input: &mut Input, point, button, action| {
+                input
+                    .pointer(GEOMETRY, Some(point), button, action, modifier)
+                    .unwrap();
+            };
+            let pointer = |x, y, buttons| DisplayInput::Pointer { x, y, buttons };
+            mouse(&mut input, (4, 8), MouseButton::Left, MouseAction::Press);
+            let mut focus = accept(DisplayAction::ModifiedFocus {
+                geometry: GEOMETRY,
+                modifiers: DisplayModifiers::from_bits(1 << 3),
+                input: pointer(4, 8, 1),
+            });
+            reply(&mut focus, Payload::Display(confirmed(9)));
+
+            let send = |input| DisplayAction::Input {
+                control_revision: 9,
+                geometry: GEOMETRY,
+                input,
+            };
+            mouse(
+                &mut input,
+                (16, 20),
+                MouseButton::WheelDown,
+                MouseAction::Press,
+            );
+            if supports_wheel_notch {
+                let lost = accept(send(DisplayInput::Wheel {
+                    x: 16,
+                    y: 20,
+                    direction: DisplayWheelDirection::Down,
+                    buttons: 1,
+                }));
+                mouse(
+                    &mut input,
+                    (16, 20),
+                    MouseButton::Left,
+                    MouseAction::Release,
+                );
+                lost.shutdown(Shutdown::Both).unwrap();
+                assert!(read(&error_ready).is_none());
+                assert!(outcome_unknown(&input.take_error().unwrap()));
+            } else {
+                for buttons in [17, 1] {
+                    reply(
+                        &mut accept(send(pointer(16, 20, buttons))),
+                        Payload::Display(DisplayResponse::Applied {}),
+                    );
+                }
+            }
+
+            drop(input);
+            reply(
+                &mut accept(DisplayAction::Release {
+                    control_revision: 9,
+                }),
+                Payload::Display(DisplayResponse::Applied {}),
+            );
+            worker.join().unwrap();
+            assert!(peers.try_recv().is_err());
+        });
+    }
 }

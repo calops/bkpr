@@ -193,7 +193,10 @@ mod display_rebaseline {
             let endpoint = fixture.client.endpoint();
             let cancel = CancellationToken::new();
             let initial = DisplayGeometry { revision: 1, width: 800, height: 600 };
-            let opened = |geometry| accepted(Payload::Display(DisplayResponse::Opened { geometry: Some(geometry) }));
+            let opened = |geometry| accepted(Payload::Display(DisplayResponse::Opened {
+                geometry: Some(geometry),
+                supports_wheel_notch: true,
+            }));
             let mut active = Vec::new();
             for pane in [&top, &lower] {
                 let (reader, (rfb_relay, _)) = tokio::join!(

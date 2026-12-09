@@ -128,6 +128,7 @@ pub(super) fn serve(
     let viewer = runtime.block_on(resolved.open())?;
     let response = DisplayResponse::Opened {
         geometry: viewer.geometry(),
+        supports_wheel_notch: true,
     };
     serve_stream(
         runtime,

@@ -109,7 +109,7 @@ async fn capture_png(
     let mut stream = UnixStream::connect(&capture.socket)
         .await
         .context("connect display daemon")?;
-    let DisplayResponse::Opened { geometry } =
+    let DisplayResponse::Opened { geometry, .. } =
         request(&mut stream, capture, guard, &target, DisplayAction::Open {}).await?
     else {
         bail!("display observation omitted its admission receipt");
