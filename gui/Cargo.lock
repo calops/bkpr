@@ -535,6 +535,7 @@ dependencies = [
  "anyhow",
  "bkpr-foreground-transport",
  "bkpr-mobile-preview",
+ "chrono",
  "slint",
  "tempfile",
  "tokio",

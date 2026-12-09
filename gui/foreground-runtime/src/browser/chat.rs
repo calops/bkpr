@@ -197,6 +197,17 @@ impl Rows {
                     .unwrap_or_default()
                     .into(),
                 author: message.author.into(),
+                timestamp: message
+                    .presentation
+                    .posted_at_ms
+                    .and_then(|ms| chrono::DateTime::from_timestamp_millis(i64::try_from(ms).ok()?))
+                    .map(|time| {
+                        slint::format!(
+                            "{}",
+                            time.with_timezone(&chrono::Local).format("%b %-d · %H:%M")
+                        )
+                    })
+                    .unwrap_or_default(),
                 body: chat_markdown(&message.text),
                 intent: match message.presentation.intent {
                     PostIntent::Note => ChatIntent::Note,

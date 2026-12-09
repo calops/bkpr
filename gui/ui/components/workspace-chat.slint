@@ -14,6 +14,7 @@ export struct ChatBlock {
 export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool }
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
+    timestamp: string,
     attachments: [ChatAttachment],
 }
 export struct ChatPage { rows: [ChatRow] }
@@ -132,6 +133,7 @@ component AttachmentCard inherits Rectangle {
 
 component Post inherits VerticalLayout {
     in property <string> author;
+    in property <string> timestamp;
     in property <[ChatBlock]> body;
     in property <bool> own;
     in property <ChatIntent> intent;
@@ -146,10 +148,17 @@ component Post inherits VerticalLayout {
     callback save-attachment(string);
     callback preview-attachment(string);
     spacing: 5px;
-    Text {
-        text: root.author; color: root.own ? Theme.secondary : Theme.ink;
-        font-family: Theme.mono; font-weight: 700; font-size: 13px;
-        min-width: 0px; overflow: elide;
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.author; color: root.own ? Theme.secondary : Theme.ink;
+            font-family: Theme.mono; font-weight: 700; font-size: 13px;
+            min-width: 0px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center;
+        }
+        if root.timestamp != "": Text {
+            text: root.timestamp; color: Theme.muted; font-size: 12px;
+            horizontal-alignment: right; vertical-alignment: center;
+        }
     }
     if root.intent != ChatIntent.note || root.reply || root.source || root.coordinator: HorizontalLayout {
         alignment: start; spacing: 5px;
@@ -181,6 +190,7 @@ component HistoryPosts inherits VerticalLayout {
     spacing: 19px;
     for row in root.rows: Post {
         author: row.author; body: row.body; attachments: row.attachments; intent: row.intent;
+        timestamp: row.timestamp;
         reply: row.reply; source: row.source; coordinator: row.coordinator;
         preview: root.preview.post == row.id ? root.preview : {};
         attachments-available: root.attachments-available;

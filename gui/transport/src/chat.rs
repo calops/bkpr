@@ -79,6 +79,8 @@ pub struct MessageEntry {
 pub struct MessagePresentation {
     /// Immutable identity of a retained post.
     pub id: Option<MessageId>,
+    /// Backend commit time in Unix milliseconds.
+    pub posted_at_ms: Option<u64>,
     /// Author-selected attention intent.
     pub intent: PostIntent,
     /// Same-channel target, independent of whether it is still retained.
@@ -337,6 +339,7 @@ fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> Pos
             sequence: message.sequence,
             presentation: MessagePresentation {
                 id: Some(message.id),
+                posted_at_ms: Some(message.posted_at_ms),
                 ..MessagePresentation::default()
             },
             attachments: Vec::new(),
@@ -1001,6 +1004,7 @@ fn project_history(
                 sequence: entry.message.sequence,
                 presentation: MessagePresentation {
                     id: Some(entry.message.id),
+                    posted_at_ms: Some(entry.message.posted_at_ms),
                     intent: entry.message.intent,
                     reply_to: entry.message.reply_to,
                     has_source: entry.message.source.is_some(),
