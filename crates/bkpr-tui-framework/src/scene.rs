@@ -131,17 +131,17 @@ fn intersects(a: Rect, b: Rect) -> bool {
 mod popup_perimeter;
 #[path = "live_pixel_admission.rs"]
 mod live_pixel_admission;
+pub(crate) use live_pixel_admission::PixelBudget;
 
 /// Cell opacity and image participation for a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SurfaceContent {
+pub enum SurfaceContent<'a> {
     /// Opaque cells and image placements from the frame.
     #[default]
     All,
-    /// Opaque live pixels from [`crate::pixel_view::View`]. The renderer admits
-    /// the complete visible surface after ordinary graphics, or shows a limit
-    /// notice that cannot target the pixel view.
-    LivePixels,
+    /// Opaque live pixels. Composition may retain the last complete submission
+    /// while the current fit is being retiled within the shared graphics budget.
+    LivePixels(crate::pixel_view::Live<'a>),
     /// Opaque popup with a rounded outline. Omit the outline when the composed
     /// backgrounds around its exposed edges distinguish its fill.
     AdaptivePopup {
@@ -215,7 +215,7 @@ pub struct Surface<'a> {
     /// Presentation colors for defaults and indexed colors, never explicit RGB.
     pub palette: Option<PaletteOverride<'a>>,
     /// Which cells and images participate in composition.
-    pub content: SurfaceContent,
+    pub content: SurfaceContent<'a>,
     /// Source-local selection spans, sorted by row with at most one span per row.
     pub selection: &'a [SelectionSpan],
     /// Source-local search spans sorted by row/start; selection takes precedence.
@@ -256,7 +256,10 @@ impl<'a> Surface<'a> {
     fn cell_rect(&self) -> Option<Rect> {
         match self.content {
             SurfaceContent::Graphics => None,
-            SurfaceContent::All | SurfaceContent::LivePixels | SurfaceContent::AdaptivePopup { .. } | SurfaceContent::Cells => Some(self.rect),
+            SurfaceContent::All
+            | SurfaceContent::LivePixels(_)
+            | SurfaceContent::AdaptivePopup { .. }
+            | SurfaceContent::Cells => Some(self.rect),
             SurfaceContent::CellsClipped(clip)
             | SurfaceContent::CellsWithUnderlay(clip)
             | SurfaceContent::Annotation(clip) => {
@@ -337,7 +340,7 @@ impl Scene<'_> {
             .iter()
             .rev()
             .find(|s| s.interaction_rect().is_some_and(|rect| rect.contains(x, y)))
-            .filter(|s| s.content != SurfaceContent::LivePixels)
+            .filter(|s| !matches!(s.content, SurfaceContent::LivePixels(_)))
             .map(|s| s.id)
     }
     /// Capture cell geometry without submitting it. Live pixels are blocked
@@ -357,7 +360,8 @@ impl Scene<'_> {
                         id: s.id.to_owned(),
                         rect,
                         interactive: s.interactive(),
-                        blocked: s.content == SurfaceContent::LivePixels && !pixel_presented(index),
+                        blocked: matches!(s.content, SurfaceContent::LivePixels(_))
+                            && !pixel_presented(index),
                     })
                 })
                 .collect(),
@@ -1472,9 +1476,11 @@ pub struct Renderer {
     scoped_surfaces: HashSet<String>,
     next_alias: u32,
     canvas: Option<Frame>,
-    layout: Vec<(String, Rect, SurfaceContent, Option<Rect>)>,
+    layout: Vec<(String, Rect, bool, Option<Rect>)>,
     visible: Vec<Vec<Rect>>,
     presented_pixels: Vec<usize>,
+    pixel_scratch: Vec<usize>,
+    pixel_hits_changed: bool,
     scaled: Vec<ScaledGlyph>,
 }
 impl Renderer {
@@ -1503,6 +1509,12 @@ impl Renderer {
     /// render. A limit notice never admits input to that view.
     pub fn pixel_view_presented(&self, index: usize) -> bool {
         self.presented_pixels.binary_search(&index).is_ok()
+    }
+
+    /// Whether admitted live layer indices changed on the last successful draw.
+    /// Use the current scene to rebuild hits if the indices or layout changed.
+    pub fn pixel_view_hits_changed(&self) -> bool {
+        self.pixel_hits_changed
     }
 
     /// Compose layers and emit text damage, image changes and cursor state through `out`.
@@ -1537,7 +1549,7 @@ impl Renderer {
         artwork: Option<&CellArtwork>,
         scaled: Option<(&str, &[ScaledGlyph])>,
     ) -> Result<()> {
-        let mut presented_pixels = std::mem::take(&mut self.presented_pixels);
+        let mut presented_pixels = std::mem::take(&mut self.pixel_scratch);
         presented_pixels.clear();
         let artwork = artwork.filter(|art| {
             !art.groups.is_empty() && art.frame.size == scene.size && host.graphics.supported()
@@ -1558,10 +1570,10 @@ impl Renderer {
             .is_none_or(|canvas| canvas.size != scene.size)
             || self.layout.len() != scene.surfaces.len()
             || self.layout.iter().zip(&scene.surfaces).any(
-                |((id, rect, content, cells), surface)| {
+                |((id, rect, annotation, cells), surface)| {
                     id != surface.id
                         || *rect != surface.rect
-                        || *content != surface.content
+                        || *annotation != matches!(surface.content, SurfaceContent::Annotation(_))
                         || *cells != surface.cell_rect()
                 },
             );
@@ -1569,7 +1581,14 @@ impl Renderer {
             self.layout = scene
                 .surfaces
                 .iter()
-                .map(|s| (s.id.to_owned(), s.rect, s.content, s.cell_rect()))
+                .map(|s| {
+                    (
+                        s.id.to_owned(),
+                        s.rect,
+                        matches!(s.content, SurfaceContent::Annotation(_)),
+                        s.cell_rect(),
+                    )
+                })
                 .collect();
             self.visible = scene
                 .surfaces
@@ -1700,10 +1719,10 @@ impl Renderer {
             ) {
                 continue;
             }
-            if surface.content == SurfaceContent::LivePixels {
+            if matches!(surface.content, SurfaceContent::LivePixels(_)) {
                 live_pixels.push((index, depth));
                 depth = depth
-                    .checked_add(i32::try_from(surface.frame.placements.len())?)
+                    .checked_add(1)
                     .context("scene image depth capacity exhausted")?;
                 continue;
             }
@@ -1727,21 +1746,45 @@ impl Renderer {
         } else {
             prepared.images.len()
         };
-        for (index, depth) in live_pixels {
-            let available_images = geometry::MAX_IMAGES.saturating_sub(images_used);
-            let available_placements = geometry::MAX_PLACEMENTS.saturating_sub(prepared.placements.len());
-            let Some((view, images)) = live_pixel_admission::project(
-                scene, index, depth, available_images, available_placements,
-            )? else {
-                live_pixel_admission::show_limit(canvas, scene, index, &self.visible[index]);
-                continue;
+        use live_pixel_admission::{Choice, Offer};
+        let available = PixelBudget::MAX.remaining(PixelBudget {
+            images: images_used,
+            placements: prepared.placements.len(),
+        });
+        let mut offers = live_pixels
+            .into_iter()
+            .map(|(index, depth)| Offer::new(scene, index, depth + 1))
+            .collect::<Result<Vec<_>>>()?;
+        let prior = if live_pixel_admission::all_fit(&offers, available) {
+            Vec::new()
+        } else {
+            offers.iter().map(|offer| offer.view.previous()).collect()
+        };
+        let choices = live_pixel_admission::select(&mut offers, &prior, available)?;
+        let mut publications = Vec::new();
+        for (offer, (choice, pressure)) in offers.iter().zip(choices) {
+            let index = offer.index;
+            let (layer, current) = match choice {
+                Choice::Limit => {
+                    live_pixel_admission::show_limit(canvas, scene, index, &self.visible[index]);
+                    publications.push((offer.view, false, pressure));
+                    continue;
+                }
+                Choice::Pending => {
+                    publications.push((offer.view, false, pressure));
+                    continue;
+                }
+                Choice::Previous(layer) => (layer, false),
+                Choice::Latest(layer) => (layer, true),
             };
-            let id = scene.surfaces[index].id;
-            if !view.placements.is_empty() {
+            let (view, cost) = layer;
+            let visible = !view.placements.is_empty();
+            if visible {
                 presented_pixels.push(index);
             }
-            images_used += images;
-            append_layer(&mut prepared, view, Ok, |key| alias(id, key))?;
+            publications.push((offer.view, current && visible, pressure));
+            images_used += cost.images;
+            append_layer(&mut prepared, view, Ok, |key| alias(scene.surfaces[index].id, key))?;
         }
         if let (Some(art), Some(index), Some(depth)) = (artwork, artwork_cells, artwork_depth) {
             compose_cell_artwork(
@@ -1804,7 +1847,14 @@ impl Renderer {
             },
             prepared,
         )?;
-        self.presented_pixels = presented_pixels;
+        for (view, current, pressure) in publications {
+            if current {
+                view.submitted_current();
+            }
+            view.set_pressure(pressure);
+        }
+        self.pixel_hits_changed = self.presented_pixels != presented_pixels;
+        self.pixel_scratch = std::mem::replace(&mut self.presented_pixels, presented_pixels);
         Ok(())
     }
 }
@@ -1825,10 +1875,10 @@ mod scene_tests {
             let source = (u32::from(bounds.width) * size.cell_width, 32);
             let fit = crate::pixel_view::Fit::new(source, bounds.size(size)).unwrap();
             let mut view = crate::pixel_view::View::new(fit);
-            let tiles = crate::pixel_view::TileDamage::new(fit)
+            let baseline = crate::pixel_view::TileDamage::new(fit)
                 .rasterize(&vec![255; (source.0 * source.1 * 4) as usize], PixelFormat::Rgba, 1)
-                .unwrap();
-            view.apply(tiles, &mut Vec::new());
+                .unwrap().expect("baseline pixels");
+            view.apply(baseline, &mut Vec::new());
             view
         };
         let a = fit_view(left);
@@ -1904,6 +1954,164 @@ mod scene_tests {
                 draw(&mut renderer, &mut terminal, &scene);
                 assert!(small.source_at("right", &renderer.hit_map(&scene), right.x, 0).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn adaptive_damage_preserves_both_stock_fit_siblings_until_compaction() {
+        use crate::pixel_view::{Fit, TileDamage, View};
+        let size = Size {
+            cols: 68,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let rect = |x, width| Rect {
+            x,
+            y: 0,
+            width,
+            height: 8,
+        };
+        let filler = rect(0, 4);
+        let left = rect(4, 32);
+        let right = rect(36, 32);
+        let fit = Fit::new((256, 128), left.size(size)).unwrap();
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let id = std::str::from_utf8(&query)
+            .unwrap()
+            .split("i=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        let overlay = graphics_frame(size);
+        for (images, placements, divider) in [
+            (geometry::MAX_IMAGES - 4, geometry::MAX_IMAGES - 4, false),
+            (1, geometry::MAX_PLACEMENTS - 5, true),
+        ] {
+            let mut ordinary = graphics_frame(filler.size(size));
+            ordinary.images.extend((1..=images as u32).map(|id| {
+                Arc::new(Image {
+                    id,
+                    generation: 1,
+                    width: 1,
+                    height: 1,
+                    format: PixelFormat::Rgba,
+                    pixels: vec![8, 24, 48, 255],
+                    source: None,
+                })
+            }));
+            ordinary
+                .placements
+                .extend((0..placements).map(|index| Placement {
+                    image_id: (index % images + 1) as u32,
+                    generation: 1,
+                    placement_id: index as u32 + 1,
+                    col: i32::from(index == placements - 1),
+                    row: 0,
+                    offset_x: 0,
+                    offset_y: 0,
+                    width: 1,
+                    height: 1,
+                    source_x: 0,
+                    source_y: 0,
+                    source_width: 1,
+                    source_height: 1,
+                    layer: ImageLayer::BelowText,
+                    z: -1,
+                }));
+            let mut a = View::new(fit);
+            let mut b = View::new(fit);
+            let mut a_damage = TileDamage::new(fit);
+            let mut b_damage = TileDamage::new(fit);
+            let mut pixels = vec![255; 256 * 128 * 4];
+            let apply = |view: &mut View, damage: &mut TileDamage, pixels: &[u8], generation| {
+                view.apply(
+                    damage
+                        .rasterize(pixels, PixelFormat::Rgba, generation)
+                        .unwrap()
+                        .unwrap(),
+                    &mut Vec::new(),
+                );
+            };
+            apply(&mut a, &mut a_damage, &pixels, 1);
+            apply(&mut b, &mut b_damage, &pixels, 2);
+
+            let mut renderer = Renderer::default();
+            let mut terminal = terminal();
+            let mut draw = |a: &View, b: &View, cover: bool, release: bool| {
+                let surface = |id, frame, rect, content| Surface {
+                    id,
+                    frame,
+                    rect,
+                    content,
+                    palette: None,
+                    selection: &[],
+                    search: &[],
+                    focused: false,
+                    faint: false,
+                };
+                let mut surfaces = vec![
+                    surface("ordinary", &ordinary, filler, SurfaceContent::All),
+                    a.surface("left", left, size, &host).unwrap(),
+                    b.surface("right", right, size, &host).unwrap(),
+                ];
+                if cover {
+                    surfaces.push(surface(
+                        "divider",
+                        &overlay,
+                        rect(left.x + 3, 1),
+                        SurfaceContent::Cells,
+                    ));
+                }
+                if release {
+                    surfaces.push(surface(
+                        "release",
+                        &overlay,
+                        rect(1, 1),
+                        SurfaceContent::Cells,
+                    ));
+                }
+                let scene = Scene { size, surfaces };
+                let mut out = Vec::new();
+                renderer
+                    .render(&mut out, &scene, &host, &mut terminal)
+                    .unwrap();
+                let hits = renderer.hit_map(&scene);
+                assert_eq!(hits.hit_test(left.x, 0), Some("left"));
+                assert_eq!(hits.hit_test(right.x, 0), Some("right"));
+                assert_eq!(
+                    hits.hit_test(left.x + 3, 0),
+                    Some(if cover { "divider" } else { "left" })
+                );
+                out
+            };
+            draw(&a, &b, false, false);
+            pixels[..256 * 16 * 4].fill(42);
+            a_damage.damage(0..256, 0..16);
+            b_damage.damage(0..256, 0..16);
+            apply(&mut a, &mut a_damage, &pixels, 3);
+            apply(&mut b, &mut b_damage, &pixels, 4);
+            let out = draw(&a, &b, divider, false);
+            assert!(!String::from_utf8_lossy(&out).contains("Limit"));
+            assert!(a.needs_fixed_tiles() && b.needs_fixed_tiles());
+
+            a_damage.set_fixed(true);
+            let (format, compact) = a.complete_crops().unwrap().packed();
+            assert_eq!(format, PixelFormat::Rgba);
+            assert_eq!(compact, pixels);
+            apply(&mut a, &mut a_damage, &compact, 5);
+            draw(&a, &b, divider, false);
+            assert!(b.needs_fixed_tiles());
+            b_damage.set_fixed(true);
+            apply(&mut b, &mut b_damage, &pixels, 6);
+            draw(&a, &b, divider, false);
+            assert!(a.needs_fixed_tiles() && b.needs_fixed_tiles());
+            draw(&a, &b, divider, true);
+            assert!(!a.needs_fixed_tiles() && !b.needs_fixed_tiles());
         }
     }
 
@@ -3573,7 +3781,7 @@ mod scene_tests {
     #[test]
     fn clipped_cells_keep_source_origin_and_bound_wide_glyphs_cursor_hits_and_images() {
         for content in [
-            SurfaceContent::CellsClipped as fn(Rect) -> SurfaceContent,
+            SurfaceContent::CellsClipped as fn(Rect) -> SurfaceContent<'static>,
             SurfaceContent::CellsWithUnderlay,
         ] {
             let size = Size {
@@ -3693,7 +3901,7 @@ mod scene_tests {
     #[test]
     fn clipped_cells_intersect_overflowing_clips_with_source_and_viewport() {
         for content in [
-            SurfaceContent::CellsClipped as fn(Rect) -> SurfaceContent,
+            SurfaceContent::CellsClipped as fn(Rect) -> SurfaceContent<'static>,
             SurfaceContent::CellsWithUnderlay,
         ] {
             let size = Size {

@@ -66,10 +66,15 @@ External registration never grants writable access.
 
 The TUI uses the same observation worker locally and over SSH. It consumes
 completed updates in order, combines damage while a publication is queued,
-and projects changed tiles through the existing Kitty compositor. Each view
-fits its own pixels without resizing the display and asks the RFB server to
-paint the remote pointer into the framebuffer. Without verified Kitty support,
-the pane shows why it cannot be displayed and opens no stream.
+and projects lossless uploads through the existing Kitty compositor. Scaled
+views keep fixed tiles. For eligible native-size views, wide shallow damage
+can upload a shorter band and reuse unchanged tile crops. Each view checks
+prospective retained raw and encoded bytes before admitting a band. Under
+pressure it retiles the affected slab, or the whole view if that slab still
+doesn't fit. The fallback changes neither pixels nor pacing. Each view
+fits its own pixels and asks the RFB server to paint the remote pointer into
+the framebuffer. Without verified Kitty support, the pane shows why it cannot
+be displayed and opens no stream.
 
 The compositor admits each live view's visible image resources and placements
 as a unit after ordinary scene graphics. When the remaining budget cannot hold

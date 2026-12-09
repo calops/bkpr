@@ -176,7 +176,7 @@ impl<T> ContextMenu<T> {
 
 /// Cell projection for a painted menu. Ready graphical chrome replaces the
 /// outer rim; otherwise the full painted rectangle stays visible.
-pub fn content(size: Size, decorated: bool) -> SurfaceContent {
+pub fn content(size: Size, decorated: bool) -> SurfaceContent<'static> {
     if decorated {
         SurfaceContent::CellsClipped(window::content(size))
     } else {
