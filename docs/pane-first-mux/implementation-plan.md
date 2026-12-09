@@ -47,9 +47,23 @@ Graphical panes use the same authoritative layout and retirement transactions as
 terminals, without a PTY. Registration and source identity are runtime-only.
 Linux managed launches own a private Xvnc and app tree; external registrations
 do not own their display processes. No client or originating launch owns the
-display lifetime. A managed source retains only verified agent launch and
-binding attribution for the access policy, not a durable grant. Viewer
-authorization, transport and presentation remain separate slices of
+display lifetime. A managed source may grant initial control to its verified
+agent creator's exact binding. Registered user attachments can inspect, grant,
+revoke or take over control. Each controller change fences older revisions and
+releases held keys and buttons. A separate managed input connection tracks
+source geometry; stale geometry is rejected instead of scaled or replayed.
+
+The display API opens shared, read-only observation on the native session
+endpoint, locally or through a bounded stream of the existing SSH attachment.
+The broker reuses `bkpr-rfb` security negotiation and passes permitted encoded
+rectangles without decoding a framebuffer. It strips clipboard output and
+refuses raw input, clipboard, resize and exclusive mode from viewers. Bkpr
+enforces shared admission on managed Xvnc. For an external source, honoring
+the mandatory shared request is an operator prerequisite, not a verified
+admission property: RFB cannot report that policy before connecting. An
+external server that ignores the request may disconnect other viewers.
+External registration never grants writable access.
+Display presentation and interactive actions are separate slices of
 [#151](https://github.com/calops/bkpr/issues/151).
 
 

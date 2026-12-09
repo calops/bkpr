@@ -7,6 +7,7 @@ mod agents;
 #[cfg(test)]
 mod channel_tests;
 mod channels;
+mod display;
 mod framing;
 #[rustfmt::skip]
 #[allow(dead_code, unused_imports, clippy::all)]
@@ -201,6 +202,12 @@ impl Codec {
                         let payload = g::RolePayload::create(&mut self.builder, response);
                         g::Payload::create_role_payload(&mut self.builder, payload)
                     }
+                    Payload::Display(response) => {
+                        let response =
+                            display::write_response(&mut self.builder, response, &mut budget)?;
+                        let payload = g::DisplayPayload::create(&mut self.builder, response);
+                        g::Payload::create_display_payload(&mut self.builder, payload)
+                    }
                 };
                 Ok(g::OptionalPayload::create(&mut self.builder, value))
             })
@@ -339,6 +346,9 @@ fn decode_response_inner(bytes: &[u8], owner: Option<&bytes::Bytes>) -> Result<R
                 ),
                 g::PayloadRef::RolePayload(payload) => {
                     Payload::Roles(roles::read_response(payload.response()?, &mut budget)?)
+                }
+                g::PayloadRef::DisplayPayload(payload) => {
+                    Payload::Display(display::read_response(payload.response()?, &mut budget)?)
                 }
             })
         })

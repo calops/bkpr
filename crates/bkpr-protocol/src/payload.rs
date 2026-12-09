@@ -27,6 +27,11 @@ pub enum Payload {
         /// Typed result of the user role operation.
         crate::roles::RoleResponse,
     ),
+    /// Exact display admission or input/control receipt.
+    Display(
+        /// Display reply without RFB stream bytes.
+        crate::display::DisplayResponse,
+    ),
 }
 /// Pane reply whose binary scene is kept outside its metadata object.
 #[derive(Clone, Debug)]
@@ -66,6 +71,7 @@ impl Payload {
             }
             Self::Channels(reply) => Ok(serde_json::to_value(reply)?),
             Self::Roles(reply) => Ok(serde_json::to_value(reply)?),
+            Self::Display(reply) => Ok(serde_json::to_value(reply)?),
         }
     }
 }
@@ -85,6 +91,7 @@ impl Serialize for Payload {
             }
             Self::Channels(reply) => reply.serialize(serializer),
             Self::Roles(reply) => reply.serialize(serializer),
+            Self::Display(reply) => reply.serialize(serializer),
         }
     }
 }

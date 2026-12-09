@@ -1,0 +1,497 @@
+use super::{
+    Control, Holder,
+    caller::Caller,
+    observe::Observation,
+    observe_source::{self, Greeting, Update},
+};
+use crate::{
+    control_lease::ControlLease,
+    registry::{Registry, graphical::GraphicalSource},
+};
+use anyhow::{Context, Result, bail, ensure};
+use bkpr_protocol::{
+    GraphicalSourceIdentity,
+    display::{
+        DisplayAction, DisplayAgent, DisplayGeometry, DisplayInput, DisplayRequest, DisplayResponse,
+    },
+};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncWriteExt, sink},
+    net::{UnixStream, unix::OwnedWriteHalf},
+    time::{MissedTickBehavior, interval, timeout},
+};
+use tokio_util::sync::CancellationToken;
+
+const ADMISSION: Duration = Duration::from_secs(3);
+const LIVENESS: Duration = Duration::from_millis(150);
+// Request one pixel to keep DesktopSize notifications flowing without decoding a framebuffer.
+const PIXEL: [u8; 10] = [3, 1, 0, 0, 0, 0, 0, 1, 0, 1];
+
+pub(in crate::registry) struct Access {
+    stopped: CancellationToken,
+    starting: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+}
+
+struct State {
+    control: Control,
+    input: Input,
+    geometry_revision: u64,
+}
+
+enum Input {
+    Unopened,
+    Live(Connection),
+    Closed,
+    Uncertain,
+}
+
+struct Connection {
+    write: OwnedWriteHalf,
+    generation: u64,
+    geometry: DisplayGeometry,
+    possible_input: bool,
+}
+
+impl Connection {
+    fn send(&mut self, event: DisplayInput) -> io::Result<()> {
+        let result = send_event(&self.write, event);
+        self.possible_input |= match &result {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::WriteZero,
+        };
+        result
+    }
+}
+
+impl State {
+    fn retire_input(&mut self, generation: u64) {
+        if let Input::Live(connection) = &self.input
+            && connection.generation == generation
+        {
+            self.input = if connection.possible_input {
+                Input::Uncertain
+            } else {
+                Input::Closed
+            };
+            self.control.retire_input();
+        }
+    }
+}
+
+pub(crate) struct Resolved {
+    source: Arc<GraphicalSource>,
+    caller: Caller,
+    action: DisplayAction,
+    recipient: Option<Holder>,
+}
+
+pub(crate) struct Viewer {
+    source: Arc<GraphicalSource>,
+    caller: Caller,
+    observation: Observation<UnixStream>,
+}
+
+impl Registry {
+    pub(crate) fn resolve_display(
+        &self,
+        caller: Caller,
+        request: DisplayRequest,
+    ) -> Result<Resolved> {
+        let identity = GraphicalSourceIdentity {
+            id: request.target.source_id,
+            generation: request.target.source_generation,
+        };
+        let pane_id = request.target.pane_id;
+        let workspace = {
+            let state = self.inner.state.lock().unwrap();
+            let pane = state
+                .record
+                .registry
+                .graphical_panes
+                .iter()
+                .find(|pane| pane.id == pane_id && pane.source == identity)
+                .context("graphical source registration is not current")?;
+            caller.check_workspace(&pane.workspace_id)?;
+            match &request.action {
+                DisplayAction::Grant { .. } => Some(pane.workspace_id.clone()),
+                _ => None,
+            }
+        };
+        let source = self.resolve_graphical_source(
+            &request.target.session_instance_id,
+            &pane_id,
+            &identity,
+        )?;
+        let recipient = match &request.action {
+            DisplayAction::Grant { agent, .. } => Some(self.display_grant_recipient(
+                workspace.as_deref().expect("grant workspace"),
+                agent.clone(),
+            )?),
+            _ => None,
+        };
+        Ok(Resolved {
+            source,
+            caller,
+            action: request.action,
+            recipient,
+        })
+    }
+}
+
+impl Resolved {
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(self.action, DisplayAction::Open {})
+    }
+
+    pub(crate) async fn open(self) -> Result<Viewer> {
+        let access = &self.source.access;
+        let observation = tokio::select! {
+            biased;
+            _ = access.stopped.cancelled() => bail!("display source retired"),
+            result = timeout(ADMISSION, async {
+                let socket = self.source.connect_display().await?;
+                Ok::<_, anyhow::Error>(Observation::admit(socket).await?)
+            }) => result.context("display observation admission timed out")??,
+        };
+        self.caller.principal()?;
+        Ok(Viewer {
+            source: self.source,
+            caller: self.caller,
+            observation,
+        })
+    }
+
+    pub(crate) async fn request(self) -> Result<DisplayResponse> {
+        let access = &self.source.access;
+        let inspect = matches!(self.action, DisplayAction::Inspect {});
+        if !self.source.supports_control() {
+            ensure!(inspect, "external display supports observation only");
+            self.caller.principal()?;
+            ensure!(!access.stopped.is_cancelled(), "display source retired");
+            return Ok(DisplayResponse::Control {
+                control: access.state.lock().unwrap().control.snapshot(),
+            });
+        }
+        let activate = match &self.action {
+            DisplayAction::Grant {
+                expected_revision, ..
+            }
+            | DisplayAction::Takeover { expected_revision } => Some(*expected_revision),
+            _ => None,
+        };
+        if inspect || activate.is_some() {
+            access
+                .ensure_input(activate, self.source.connect_display())
+                .await?;
+        }
+        let mut state = access.state.lock().unwrap();
+        ensure!(!access.stopped.is_cancelled(), "display source retired");
+        let principal = self.caller.principal()?;
+        let State { control, input, .. } = &mut *state;
+        let connection = match input {
+            Input::Live(connection) => connection,
+            Input::Closed if inspect => {
+                return Ok(DisplayResponse::Control {
+                    control: control.snapshot(),
+                });
+            }
+            Input::Uncertain => return Err(uncertain_previous_input()),
+            _ => bail!("managed display input path is not available; take control to reconnect"),
+        };
+        let geometry = connection.geometry;
+        let generation = connection.generation;
+        let mut send_failed = false;
+        let mut send = |event| {
+            connection.send(event).map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    anyhow::Error::new(error)
+                        .context("display input busy; the blocked event was not sent")
+                } else {
+                    send_failed = true;
+                    error.into()
+                }
+            })
+        };
+        let result = (|| {
+            control.revoke_retired(geometry, &mut send)?;
+            let mut snapshot = match self.action {
+                DisplayAction::Inspect {} => control.snapshot(),
+                DisplayAction::Grant {
+                    expected_revision, ..
+                } => control.replace(expected_revision, self.recipient, geometry, &mut send)?,
+                DisplayAction::Revoke { expected_revision } => {
+                    control.replace(expected_revision, None, geometry, &mut send)?
+                }
+                DisplayAction::Takeover { expected_revision } => {
+                    let Caller::Attachment(client) = &self.caller else {
+                        bail!("display takeover requires a user attachment")
+                    };
+                    control.replace(
+                        expected_revision,
+                        Some(Holder::Attachment(client.clone())),
+                        geometry,
+                        &mut send,
+                    )?
+                }
+                DisplayAction::Input {
+                    control_revision,
+                    geometry: observed,
+                    input,
+                } => {
+                    control.input(
+                        principal,
+                        control_revision,
+                        observed,
+                        geometry,
+                        input,
+                        &mut send,
+                    )?;
+                    return Ok(DisplayResponse::Applied {});
+                }
+                DisplayAction::Release { control_revision } => {
+                    control.release(principal, control_revision, geometry, &mut send)?;
+                    return Ok(DisplayResponse::Applied {});
+                }
+                DisplayAction::Open {} => bail!("observation requires a stream"),
+            };
+            snapshot.geometry = Some(geometry);
+            Ok(DisplayResponse::Control { control: snapshot })
+        })();
+        if send_failed {
+            state.retire_input(generation);
+        }
+        result
+    }
+}
+
+impl Viewer {
+    pub(crate) async fn serve(self, client: UnixStream) -> io::Result<()> {
+        let live = async {
+            let mut ticker = interval(LIVENESS);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if self.caller.principal().is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.source.access.stopped.cancelled() => Ok(()),
+            _ = live => Ok(()),
+            result = self.observation.serve(client, ADMISSION) => result,
+        }
+    }
+}
+
+impl Access {
+    pub(in crate::registry) fn new(creator: Option<(DisplayAgent, ControlLease)>) -> Self {
+        Self {
+            stopped: CancellationToken::new(),
+            starting: tokio::sync::Mutex::new(()),
+            state: Mutex::new(State {
+                control: Control::new(creator),
+                input: Input::Unopened,
+                geometry_revision: 0,
+            }),
+        }
+    }
+
+    pub(in crate::registry) fn stop(&self) {
+        self.stopped.cancel();
+        self.state.lock().unwrap().input = Input::Closed;
+    }
+
+    async fn ensure_input(
+        self: &Arc<Self>,
+        activation: Option<u64>,
+        connect: impl Future<Output = Result<UnixStream>>,
+    ) -> Result<()> {
+        if !self.needs_input(activation)? {
+            return Ok(());
+        }
+        let _starting = self
+            .starting
+            .try_lock()
+            .context("display input is starting")?;
+        if !self.needs_input(activation)? {
+            return Ok(());
+        }
+        let (socket, greeting) = tokio::select! {
+            biased;
+            _ = self.stopped.cancelled() => bail!("display source retired"),
+            result = timeout(ADMISSION, async {
+                let mut socket = connect.await?;
+                socket.write_all(&[1]).await?;
+                let greeting = Greeting::read(&mut socket).await?;
+                socket.write_all(&[0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]).await?;
+                socket.write_all(&[2, 0, 0, 1, 255, 255, 255, 33]).await?; // DesktopSize (-223).
+                let mut first = PIXEL;
+                first[1] = 0;
+                socket.write_all(&first).await?;
+                Ok::<_, anyhow::Error>((socket, greeting))
+            }) => result.context("managed display input admission timed out")??,
+        };
+        let (width, height) = greeting.dimensions();
+        let (read, write) = socket.into_split();
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(!self.stopped.is_cancelled(), "display source retired");
+            let revision = state
+                .geometry_revision
+                .checked_add(1)
+                .context("display geometry revision exhausted")?;
+            state.geometry_revision = revision;
+            state.input = Input::Live(Connection {
+                write,
+                generation: revision,
+                geometry: DisplayGeometry {
+                    revision,
+                    width,
+                    height,
+                },
+                possible_input: false,
+            });
+            revision
+        };
+        let access = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(LIVENESS);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let watch = async {
+                loop {
+                    ticker.tick().await;
+                    if let Err(error) = access.revoke_retired(generation)
+                        && error
+                            .downcast_ref::<io::Error>()
+                            .is_none_or(|error| error.kind() != io::ErrorKind::WouldBlock)
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = access.stopped.cancelled() => {},
+                _ = watch => {},
+                _ = observe_source::serve(read, sink(), |event| access.update(generation, event)) => {},
+            }
+            access.state.lock().unwrap().retire_input(generation);
+        });
+        Ok(())
+    }
+
+    fn needs_input(&self, activation: Option<u64>) -> Result<bool> {
+        ensure!(!self.stopped.is_cancelled(), "display source retired");
+        let state = self.state.lock().unwrap();
+        match state.input {
+            Input::Live(_) => Ok(false),
+            Input::Unopened => Ok(true),
+            Input::Uncertain => Err(uncertain_previous_input()),
+            Input::Closed => {
+                let Some(expected) = activation else {
+                    return Ok(false);
+                };
+                ensure!(
+                    expected == state.control.snapshot().revision,
+                    "stale display control revision"
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    fn revoke_retired(&self, generation: u64) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let State { control, input, .. } = &mut *state;
+        let Input::Live(connection) = input else {
+            bail!("display input ended");
+        };
+        ensure!(
+            connection.generation == generation,
+            "display input was replaced"
+        );
+        control.revoke_retired(connection.geometry, |event| Ok(connection.send(event)?))
+    }
+
+    fn update(&self, generation: u64, event: Update) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let State {
+            control,
+            input,
+            geometry_revision,
+        } = &mut *state;
+        let Input::Live(connection) = input else {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        };
+        if connection.generation != generation {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match event {
+            Update::Resize(width, height) => {
+                let revision = geometry_revision
+                    .checked_add(1)
+                    .ok_or_else(|| observe_source_error("display geometry revision exhausted"))?;
+                let next = DisplayGeometry {
+                    revision,
+                    width,
+                    height,
+                };
+                next.validate().map_err(io::Error::other)?;
+                control
+                    .resize(next, |event| Ok(connection.send(event)?))
+                    .map_err(io::Error::other)?;
+                *geometry_revision = revision;
+                connection.geometry = next;
+                Ok(())
+            }
+            Update::Complete => write_packet(&connection.write, &PIXEL),
+        }
+    }
+}
+
+fn uncertain_previous_input() -> anyhow::Error {
+    anyhow::anyhow!(
+        "previous display input is uncertain; recreate the managed display to regain control"
+    )
+}
+
+fn send_event(write: &OwnedWriteHalf, event: DisplayInput) -> io::Result<()> {
+    match event {
+        DisplayInput::Key { keysym, down } => {
+            let mut bytes = [4, u8::from(down), 0, 0, 0, 0, 0, 0];
+            bytes[4..].copy_from_slice(&keysym.to_be_bytes());
+            write_packet(write, &bytes)
+        }
+        DisplayInput::Pointer { x, y, buttons } => {
+            let [x1, x2] = x.to_be_bytes();
+            let [y1, y2] = y.to_be_bytes();
+            write_packet(write, &[5, buttons, x1, x2, y1, y2])
+        }
+    }
+}
+
+fn write_packet(write: &OwnedWriteHalf, packet: &[u8]) -> io::Result<()> {
+    // Never queue or retry a partial input write. Dropping this connection retires
+    // its source-side input state; the broker rejects further input for this source.
+    if write.try_write(packet)? != packet.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "partial display write; outcome unknown",
+        ));
+    }
+    Ok(())
+}
+
+fn observe_source_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests;

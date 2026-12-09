@@ -1346,6 +1346,9 @@ impl Registry {
                 Ok(json!({"updated":true}))
             }
             AgentRequest::Channels { .. } => unreachable!("channel request dispatched above"),
+            AgentRequest::Display { .. } => {
+                bail!("display requests require authenticated display transport")
+            }
         }
     }
     fn agent_receiver_register(

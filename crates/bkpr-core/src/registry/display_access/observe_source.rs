@@ -1,0 +1,153 @@
+use super::observe::invalid;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+// Only the formats advertised by bkpr-rfb. The broker reads framing lengths
+// to suppress side messages; the viewer owns pixel decoding and all deltas.
+pub(super) const RAW: i32 = 0;
+pub(super) const COPY_RECT: i32 = 1;
+pub(super) const ZRLE: i32 = 16;
+pub(super) const DESKTOP_SIZE: i32 = -223;
+pub(super) const LAST_RECT: i32 = -224;
+pub(super) const CURSOR: i32 = -239;
+const MAX_NAME: usize = 4096;
+const MAX_RECTANGLE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const PIXEL_BYTES: usize = 4;
+
+pub(super) fn allowed_encoding(code: i32) -> bool {
+    matches!(
+        code,
+        RAW | COPY_RECT | ZRLE | DESKTOP_SIZE | LAST_RECT | CURSOR
+    )
+}
+
+pub(super) struct Greeting {
+    header: [u8; 24],
+    name: Box<[u8]>,
+}
+
+impl Greeting {
+    pub(super) fn dimensions(&self) -> (u16, u16) {
+        (
+            u16::from_be_bytes([self.header[0], self.header[1]]),
+            u16::from_be_bytes([self.header[2], self.header[3]]),
+        )
+    }
+
+    pub(super) async fn read(source: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
+        let mut header = [0; 24];
+        source.read_exact(&mut header).await?;
+        let width = u16::from_be_bytes([header[0], header[1]]);
+        let height = u16::from_be_bytes([header[2], header[3]]);
+        if width == 0 || height == 0 {
+            return Err(invalid("empty display source"));
+        }
+        let name = length(&header[20..]);
+        if name > MAX_NAME {
+            return Err(invalid("RFB desktop name exceeds display policy"));
+        }
+        let mut name = vec![0; name].into_boxed_slice();
+        source.read_exact(&mut name).await?;
+        Ok(Self { header, name })
+    }
+
+    pub(super) async fn write(&self, viewer: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        viewer.write_all(&self.header).await?;
+        viewer.write_all(&self.name).await
+    }
+}
+
+pub(super) enum Update {
+    Resize(u16, u16),
+    Complete,
+}
+
+pub(super) async fn serve(
+    mut source: impl AsyncRead + Unpin,
+    mut viewer: impl AsyncWrite + Unpin,
+    mut update: impl FnMut(Update) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut buffer = [0; 16 * 1024];
+    let mut tag = [0];
+    while source.read(&mut tag).await? != 0 {
+        match tag[0] {
+            0 => {
+                let mut header = [0; 4];
+                source.read_exact(&mut header[1..]).await?;
+                viewer.write_all(&header).await?;
+                let rectangles = u16::from_be_bytes([header[2], header[3]]);
+                for _ in 0..rectangles {
+                    let mut rectangle = [0; 12];
+                    source.read_exact(&mut rectangle).await?;
+                    let width = usize::from(u16::from_be_bytes([rectangle[4], rectangle[5]]));
+                    let height = usize::from(u16::from_be_bytes([rectangle[6], rectangle[7]]));
+                    let code =
+                        i32::from_be_bytes(rectangle[8..].try_into().expect("encoding field"));
+                    let mut compressed = [0; 4];
+                    let pixels = match code {
+                        RAW => width.saturating_mul(height).saturating_mul(PIXEL_BYTES),
+                        COPY_RECT => 4,
+                        ZRLE => {
+                            source.read_exact(&mut compressed).await?;
+                            length(&compressed)
+                        }
+                        CURSOR => (width * PIXEL_BYTES + width.div_ceil(8)).saturating_mul(height),
+                        DESKTOP_SIZE | LAST_RECT => 0,
+                        _ => return Err(invalid("unexpected display source encoding")),
+                    };
+                    if pixels > MAX_RECTANGLE_BYTES {
+                        return Err(invalid("RFB rectangle exceeds display policy"));
+                    }
+                    if code == DESKTOP_SIZE {
+                        update(Update::Resize(width as u16, height as u16))?;
+                    }
+                    viewer.write_all(&rectangle).await?;
+                    if code == ZRLE {
+                        viewer.write_all(&compressed).await?;
+                    }
+                    copy(&mut source, &mut viewer, &mut buffer, pixels).await?;
+                    if code == LAST_RECT {
+                        break;
+                    }
+                }
+                update(Update::Complete)?;
+            }
+            2 => viewer.write_all(&tag).await?, // Bell.
+            3 => {
+                let mut header = [0; 7];
+                source.read_exact(&mut header).await?;
+                let bytes = i32::from_be_bytes(header[3..].try_into().expect("clipboard length"))
+                    .unsigned_abs() as usize;
+                if bytes > MAX_CLIPBOARD_BYTES {
+                    return Err(invalid("RFB clipboard exceeds display policy"));
+                }
+                copy(&mut source, &mut tokio::io::sink(), &mut buffer, bytes).await?;
+            }
+            _ => return Err(invalid("unexpected display source message")),
+        }
+    }
+    Ok(())
+}
+
+fn length(bytes: &[u8]) -> usize {
+    u32::from_be_bytes(bytes.try_into().expect("length field")) as usize
+}
+
+async fn copy(
+    read: &mut (impl AsyncRead + Unpin),
+    write: &mut (impl AsyncWrite + Unpin),
+    buffer: &mut [u8],
+    mut count: usize,
+) -> io::Result<()> {
+    while count != 0 {
+        let step = count.min(buffer.len());
+        let read = read.read(&mut buffer[..step]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        write.write_all(&buffer[..read]).await?;
+        count -= read;
+    }
+    Ok(())
+}

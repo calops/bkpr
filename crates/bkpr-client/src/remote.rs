@@ -105,8 +105,13 @@ pub struct ResolvedSession {
 
 struct OpenPair {
     stream: UnixStream,
-    permit: OwnedSemaphorePermit,
+    permit: StreamPermit,
     reply: OpenReply,
+}
+
+struct StreamPermit {
+    _capacity: OwnedSemaphorePermit,
+    _display: Option<OwnedSemaphorePermit>,
 }
 
 enum OpenReply {
@@ -136,26 +141,52 @@ struct RemoteConnector {
     control: Arc<Semaphore>,
     observations: Arc<Semaphore>,
     bulk: Arc<Semaphore>,
+    displays: Arc<Semaphore>,
 }
 
 impl RemoteConnector {
-    async fn reserve(&self, purpose: ConnectionPurpose) -> Result<OwnedSemaphorePermit> {
+    async fn reserve(&self, purpose: ConnectionPurpose) -> Result<StreamPermit> {
         let pool = match purpose {
             ConnectionPurpose::Lifetime => &self.lifetime,
             ConnectionPurpose::Control => &self.control,
             ConnectionPurpose::Observation => &self.observations,
             ConnectionPurpose::Bulk => {
-                return self
+                let capacity = self
                     .bulk
                     .clone()
                     .try_acquire_owned()
-                    .context("remote bulk streams busy");
+                    .context("remote bulk streams busy")?;
+                return Ok(StreamPermit {
+                    _capacity: capacity,
+                    _display: None,
+                });
+            }
+            ConnectionPurpose::Display => {
+                let display = self
+                    .displays
+                    .clone()
+                    .try_acquire_owned()
+                    .context("remote display streams busy")?;
+                let capacity = self
+                    .observations
+                    .clone()
+                    .try_acquire_owned()
+                    .context("remote observation streams busy")?;
+                return Ok(StreamPermit {
+                    _capacity: capacity,
+                    _display: Some(display),
+                });
             }
         };
-        pool.clone()
+        let capacity = pool
+            .clone()
             .acquire_owned()
             .await
-            .context("remote native transport closed")
+            .context("remote native transport closed")?;
+        Ok(StreamPermit {
+            _capacity: capacity,
+            _display: None,
+        })
     }
 }
 
@@ -470,6 +501,7 @@ impl RemoteSession {
             control: Arc::new(Semaphore::new(15)),
             observations: Arc::new(Semaphore::new(77)),
             bulk: Arc::new(Semaphore::new(2)),
+            displays: Arc::new(Semaphore::new(4)),
         });
         let (stop, stop_rx) = watch::channel(false);
         let (ready, ready_rx) = sync::sync_channel(1);

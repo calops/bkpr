@@ -1928,6 +1928,14 @@ read-only display; assume the same user without a new permissions framework.
 
 ### Register an external graphical pane
 
+Before opening a view, configure the external RFB server to honor shared
+connections. For [TigerVNC](https://tigervnc.org/doc/Xvnc.html), use
+`-AlwaysShared` and leave `NeverShared` off. Bkpr always requests shared mode
+and keeps its viewer read-only. RFB doesn't report whether the server will
+honor the request before the connection opens. A misconfigured server may
+disconnect existing viewers. Bkpr configures its own managed displays to keep
+existing viewers connected.
+
 On the window's owning host, use `bkpr --session NAME request -` from a user
 process outside the daemon's pane tree. Read `session_info` for the
 `session.session_instance_id` and `supports_graphical_panes`. Read `inspect` for

@@ -20,6 +20,7 @@
 * **omp:** restore managed Bkpr tools and wakes without disabling Omp's shared MCP servers. Run `bkpr install omp --update` for each previously installed profile, using its original profile or directory override ([#118](https://github.com/calops/bkpr/issues/118), [#119](https://github.com/calops/bkpr/issues/119)).
 * **tui:** return to the last displayed remote window after reconnecting ([#191](https://github.com/calops/bkpr/issues/191)).
 * **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.
+* **graphical:** bound display handshake waits and isolate slow input startup to its own source. A busy managed input connection no longer discards control; loss after possible input requires recreating the display.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 

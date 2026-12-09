@@ -597,6 +597,38 @@ table OperationGraphicalLaunch {
   width:ushort;
   height:ushort;
 }
+table DisplayTarget {
+  session_instance_id:string (required);
+  pane_id:string (required);
+  source_id:string (required);
+  source_generation:ulong;
+}
+table DisplayAgent {
+  launch_id:string (required);
+  binding_generation:ulong;
+}
+table DisplayGeometry { revision:ulong; width:ushort; height:ushort; }
+table DisplayKey { keysym:uint; down:bool; }
+table DisplayPointer { x:ushort; y:ushort; buttons:ubyte; }
+union DisplayInput { DisplayKey, DisplayPointer }
+table DisplayOpen {}
+table DisplayInspect {}
+table DisplayGrant { expected_revision:ulong; agent:DisplayAgent (required); }
+table DisplayRevoke { expected_revision:ulong; }
+table DisplayTakeover { expected_revision:ulong; }
+table DisplaySend {
+  control_revision:ulong;
+  geometry:DisplayGeometry (required);
+  input:DisplayInput (required);
+}
+table DisplayRelease { control_revision:ulong; }
+union DisplayAction {
+  DisplayOpen, DisplayInspect, DisplayGrant, DisplayRevoke, DisplayTakeover, DisplaySend, DisplayRelease
+}
+table OperationDisplay {
+  target:DisplayTarget (required);
+  action:DisplayAction (required);
+}
 union Operation {
   OperationSessionInfo,
   OperationClientRegister,
@@ -636,7 +668,8 @@ union Operation {
   OperationChannels,
   OperationRoles,
   OperationGraphicalAttach,
-  OperationGraphicalLaunch
+  OperationGraphicalLaunch,
+  OperationDisplay
 }
 table PaneRequestInspect {
 
@@ -909,7 +942,8 @@ table AgentRequestChannelAck {
 table AgentRequestRoleRequest { role:WorkspaceRole = Coordinator; }
 table AgentRequestRoleRelease { role:WorkspaceRole = Coordinator; grant_id:string (required); }
 table AgentRequestRoleStatus { role:WorkspaceRole = Coordinator; }
-union AgentRequest { AgentRequestWhoami, AgentRequestControl, AgentRequestSetTitle, AgentRequestDiscoverAgents, AgentRequestSendMessage, AgentRequestReadInbox, AgentRequestAckMessage, AgentRequestInspectOutbox, AgentRequestReceiverRegister, AgentRequestReceiverSubscribe, AgentRequestWakeValidate, AgentRequestWakeOutcome, AgentRequestReadMessage, AgentRequestChannels, AgentRequestChannelWake, AgentRequestChannelRead, AgentRequestChannelDirectPost, AgentRequestChannelAck, AgentRequestRoleRequest, AgentRequestRoleRelease, AgentRequestRoleStatus }
+table AgentRequestDisplay { request:OperationDisplay (required); }
+union AgentRequest { AgentRequestWhoami, AgentRequestControl, AgentRequestSetTitle, AgentRequestDiscoverAgents, AgentRequestSendMessage, AgentRequestReadInbox, AgentRequestAckMessage, AgentRequestInspectOutbox, AgentRequestReceiverRegister, AgentRequestReceiverSubscribe, AgentRequestWakeValidate, AgentRequestWakeOutcome, AgentRequestReadMessage, AgentRequestChannels, AgentRequestChannelWake, AgentRequestChannelRead, AgentRequestChannelDirectPost, AgentRequestChannelAck, AgentRequestRoleRequest, AgentRequestRoleRelease, AgentRequestRoleStatus, AgentRequestDisplay }
 table AgentWakeOutcomeAccepted {
 
 }
@@ -1158,7 +1192,14 @@ table RoleResponseSnapshot {
 table RoleResponseUpdated { grant:RoleGrant; }
 union RoleResponse { RoleResponseActivity, RoleResponseSnapshot, RoleResponseUpdated }
 table RolePayload { response:RoleResponse (required); }
-union Payload { ControlPayload, PanePayload, ImageResourcePayload, ChannelPayload, RolePayload }
+table DisplayAttachment { client_id:string (required); }
+union DisplayController { DisplayAttachment, DisplayAgent }
+table DisplayControl { revision:ulong; holder:DisplayController; geometry:DisplayGeometry; }
+table DisplayOpened {}
+table DisplayApplied {}
+union DisplayResponse { DisplayOpened, DisplayControl, DisplayApplied }
+table DisplayPayload { response:DisplayResponse (required); }
+union Payload { ControlPayload, PanePayload, ImageResourcePayload, ChannelPayload, RolePayload, DisplayPayload }
 table Request {
   version:uint;
   operation:Operation (required);

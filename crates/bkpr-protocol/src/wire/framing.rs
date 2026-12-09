@@ -28,6 +28,8 @@ pub(super) const CAP_CHANNEL_POST_SOURCE: u64 = 8;
 /// Per-request requirement for typed workspace role operations.
 pub const CAP_WORKSPACE_ROLES: u64 = 16;
 pub(super) const CAP_ROLE_DECISION_GENERATION: u64 = 32;
+/// Per-request requirement for typed graphical display access.
+pub const CAP_DISPLAY_ACCESS: u64 = 256;
 
 /// Native payload category used for header admission and size limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +61,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_CHANNEL_POST_SOURCE
             | CAP_WORKSPACE_ROLES
             | CAP_ROLE_DECISION_GENERATION
+            | CAP_DISPLAY_ACCESS
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -147,6 +150,7 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                 g::AgentRequestRef::AgentRequestRoleRequest(_)
                 | g::AgentRequestRef::AgentRequestRoleRelease(_)
                 | g::AgentRequestRef::AgentRequestRoleStatus(_) => return Ok(CAP_WORKSPACE_ROLES),
+                g::AgentRequestRef::AgentRequestDisplay(_) => return Ok(CAP_DISPLAY_ACCESS),
                 _ => return Ok(0),
             },
             g::OperationRef::OperationChannels(channels) => channels.request()?,
@@ -159,6 +163,7 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                         0
                     });
             }
+            g::OperationRef::OperationDisplay(_) => return Ok(CAP_DISPLAY_ACCESS),
             _ => return Ok(0),
         };
         return Ok(source_capability(match channel {

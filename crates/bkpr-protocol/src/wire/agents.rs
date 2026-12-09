@@ -202,6 +202,11 @@ pub(super) fn write_agent_request(
             let table = g::AgentRequestRoleStatus::create(builder, super::roles::write_role(*role));
             g::AgentRequest::create_agent_request_role_status(builder, table)
         }
+        AgentRequest::Display { request } => {
+            let request = super::display::write_request(builder, request, budget, depth + 1)?;
+            let table = g::AgentRequestDisplay::create(builder, request);
+            g::AgentRequest::create_agent_request_display(builder, table)
+        }
     })
 }
 
@@ -339,6 +344,13 @@ pub(super) fn read_agent_request(
         },
         g::AgentRequestRef::AgentRequestRoleStatus(v) => AgentRequest::RoleStatus {
             role: super::roles::read_role(v.role()?),
+        },
+        g::AgentRequestRef::AgentRequestDisplay(value) => AgentRequest::Display {
+            request: Box::new(super::display::read_request(
+                value.request()?,
+                budget,
+                depth + 1,
+            )?),
         },
     })
 }

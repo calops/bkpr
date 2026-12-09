@@ -356,6 +356,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bkpr-protocol",
+ "bkpr-rfb",
  "bkpr-terminal-engine",
  "bytes",
  "crossbeam-channel",
@@ -381,6 +382,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-util",
  "uuid",
  "web-push",
 ]
