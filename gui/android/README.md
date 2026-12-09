@@ -160,7 +160,9 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 ## Foreground SSH lab
 
-`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`. It uses `INTERNET` for foreground SSH, `POST_NOTIFICATIONS` for notification presentation and UnifiedPush's `WAKE_LOCK` during reception. It remembers enabled remotes and selected sessions, not open terminal views.
+`bash gui/android/build-apk.sh x86_64 foreground` builds the connected **bkpr** app, `dev.bkpr`, separately from the offline preview. It uses `INTERNET` for foreground SSH, `POST_NOTIFICATIONS` for notification presentation and UnifiedPush's `WAKE_LOCK` during reception. It remembers enabled remotes and selected sessions, not open terminal views.
+
+The production application ID changed from `dev.bkpr.foreground` to `dev.bkpr`. Android treats this as a separate installation: remove the old app, authorize the new device public key and pair notifications again. Settings and AndroidKeyStore credentials do not transfer between these package sandboxes; old host enrollments are not silently migrated or revoked.
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. The private key never leaves AndroidKeyStore. Forgetting it on the device does not revoke the corresponding line on the server.
 2. In **Manage sessions**, add the hostname or IP address and SSH username. SSH defaults to port 22; use `host:port` or `[IPv6]:port` to override it. Saving does not contact the host. **Advanced options** lets you set an absolute path if `bkpr` is not on the remote non-interactive SSH `PATH`, or paste a trusted Ed25519 host public key if you already have it.

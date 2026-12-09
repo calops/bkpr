@@ -144,7 +144,7 @@ if [[ $preview ]]; then device install "$preview"; fi
 app=dev.bkpr.preview
 if [[ $foreground ]]; then
     device install "$foreground"
-    app=dev.bkpr.foreground
+    app=dev.bkpr
 fi
 launch=$(device shell am start -W -n "$app/dev.bkpr.android.BkprActivity")
 printf '%s\n' "$launch"

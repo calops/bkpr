@@ -19,7 +19,7 @@ from watch import anchored_scene, label_control, label_matches, ocr_rows
 if TYPE_CHECKING:
     from PIL.Image import Image
 
-PACKAGE = "dev.bkpr.foreground"
+PACKAGE = "dev.bkpr"
 ACTIVITY_CLASS = "dev.bkpr.android.BkprActivity"
 ACTIVITY = f"{PACKAGE}/{ACTIVITY_CLASS}"
 SERIAL = "emulator-5556"

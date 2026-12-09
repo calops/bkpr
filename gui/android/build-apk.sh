@@ -113,7 +113,7 @@ ET.register_namespace("tools", "http://schemas.android.com/tools")
 android = "{" + ns + "}"
 tree = ET.parse(sys.argv[1])
 root = tree.getroot()
-root.set("package", "dev.bkpr.foreground")
+root.set("package", "dev.bkpr")
 app = root.find("application")
 app.set(android + "label", "bkpr")
 for permission in ("INTERNET", "POST_NOTIFICATIONS"):
@@ -155,7 +155,7 @@ rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
 "$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" "${extra_link[@]}" \
     -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
 if [[ $flavor == foreground ]]; then
-    java_sources+=("$stage/generated/"{dev/bkpr/foreground,org/unifiedpush/android/connector}/R.java)
+    java_sources+=("$stage/generated/"{dev/bkpr,org/unifiedpush/android/connector}/R.java)
 fi
 classpath=$(IFS=:; printf '%s' "$ANDROID_JAR${java_deps[*]:+:}${java_deps[*]}")
 javac --release 8 -classpath "$classpath" -d "$stage/classes" "${java_sources[@]}"

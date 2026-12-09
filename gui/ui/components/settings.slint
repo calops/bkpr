@@ -95,7 +95,7 @@ export component SettingsCard inherits RouteCard {
             }
             SectionTitle { text: "Notifications"; }
             Text {
-                text: !root.push-supported ? "Push notifications are available in the Android foreground app."
+                text: !root.push-supported ? "Push notifications are available in the Android app."
                     : "Opt in for each SSH host. Android receives encrypted session and status alerts through your UnifiedPush distributor without leaving an SSH connection open.";
                 color: Theme.secondary; font-size: 14px; wrap: word-wrap;
             }
