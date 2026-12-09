@@ -350,9 +350,7 @@ impl Client {
                     self.applying = true;
                     let rect = rect.into();
                     self.framebuffer.fill(rect, pixel);
-                    if self.baseline {
-                        self.damage.add(rect, self.framebuffer.size);
-                    }
+                    Some(rect)
                 }
                 VncEvent::Copy(dst, src) => {
                     self.applying = true;
