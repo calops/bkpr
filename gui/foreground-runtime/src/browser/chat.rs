@@ -50,6 +50,7 @@ pub(super) struct RetainedChat {
 struct Channels {
     first: ChannelPage,
     page: Option<ChannelPage>,
+    recent: VecDeque<ChannelEntry>,
 }
 
 struct ChannelHistory {
@@ -103,22 +104,36 @@ impl Channels {
         self.page.as_ref().unwrap_or(&self.first)
     }
 
-    fn choices(&self) -> (&[ChannelEntry], &[ChannelEntry]) {
-        let first = &self.first.channels;
-        if let Some(page) = &self.page {
-            // Pagination does not replace the first page's quick tabs.
-            (&first[..first.len().min(3)], &page.channels)
-        } else {
-            (first, &[])
-        }
+    fn choices(&self) -> impl Iterator<Item = &ChannelEntry> {
+        self.recent.iter().chain(
+            self.current()
+                .channels
+                .iter()
+                .filter(|channel| !self.recent.iter().any(|entry| entry.id == channel.id)),
+        )
     }
 
     fn find(&self, id: &str) -> Option<&ChannelEntry> {
-        let (first, page) = self.choices();
-        first
-            .iter()
-            .chain(page)
-            .find(|channel| channel.id.as_ref() == id)
+        self.choices().find(|channel| channel.id.as_ref() == id)
+    }
+
+    fn visit(&mut self, channel: ChannelEntry) {
+        self.recent.retain(|entry| entry.id != channel.id);
+        self.recent.truncate(2);
+        self.recent.push_front(channel);
+    }
+
+    fn reconcile_recent(&mut self) {
+        let current = self.page.as_ref().unwrap_or(&self.first);
+        for entry in &mut self.recent {
+            if let Some(new) = current
+                .channels
+                .iter()
+                .find(|channel| channel.id == entry.id)
+            {
+                entry.clone_from(new);
+            }
+        }
     }
 }
 
@@ -891,12 +906,22 @@ impl PaneBrowser {
                         None
                     };
                     if first {
+                        let recent = c
+                            .chat
+                            .channels
+                            .take()
+                            .map(|channels| channels.recent)
+                            .unwrap_or_default();
                         c.chat.channels = Some(Channels {
                             first: page,
                             page: None,
+                            recent,
                         });
                     } else if let Some(channels) = &mut c.chat.channels {
                         channels.page = Some(page);
+                    }
+                    if let Some(channels) = &mut c.chat.channels {
+                        channels.reconcile_recent();
                     }
                     preferred
                 };
@@ -924,25 +949,22 @@ impl PaneBrowser {
         let Some(channels) = chat.channels.as_ref() else {
             return;
         };
-        let (first, page) = channels.choices();
-        let len = first.len() + page.len();
+        let len = channels.choices().count();
         let selected = chat.selected.as_ref().and_then(|selected| {
-            first
-                .iter()
-                .chain(page)
+            channels
+                .choices()
                 .position(|channel| channel.id == selected.id)
         });
-        let outside_page = chat.selected.as_ref().filter(|_| selected.is_none());
-        let choices = || first.iter().chain(page).chain(outside_page);
         let model = self.view.get_chat_channels();
-        if model.row_count() != len + usize::from(outside_page.is_some())
-            || model.iter().zip(choices()).any(|(row, channel)| {
+        if model.row_count() != len
+            || model.iter().zip(channels.choices()).any(|(row, channel)| {
                 row.id.as_str() != channel.id.as_ref()
                     || row.label.as_str() != channel.name.as_str()
             })
         {
             self.view.set_chat_channels(ModelRc::new(VecModel::from(
-                choices()
+                channels
+                    .choices()
                     .map(|channel| ChannelChoice {
                         id: channel.id.as_ref().into(),
                         label: channel.name.as_str().into(),
@@ -950,11 +972,8 @@ impl PaneBrowser {
                     .collect::<Vec<_>>(),
             )));
         }
-        self.view.set_chat_channel(match (selected, outside_page) {
-            (Some(index), _) => index as i32,
-            (None, Some(_)) => len as i32,
-            (None, None) => -1,
-        });
+        self.view
+            .set_chat_channel(selected.map_or(-1, |index| index as i32));
         self.view.set_chat_channels_action_label(
             if channels.current().next_after.is_some() {
                 "More channels"
@@ -982,14 +1001,13 @@ impl PaneBrowser {
             {
                 return;
             }
-            let Some(selected) = chat
-                .channels
-                .as_ref()
-                .and_then(|pages| pages.find(id))
-                .cloned()
-            else {
+            let Some(channels) = &mut chat.channels else {
                 return;
             };
+            let Some(selected) = channels.find(id).cloned() else {
+                return;
+            };
+            channels.visit(selected.clone());
             chat.switch_to(selected, anchor)
         };
         self.clear_attachment_preview();
@@ -1128,6 +1146,7 @@ impl PaneBrowser {
                         self.runtime.borrow_mut().cancel_chat_post();
                     }
                     if let Some(channels) = chat.channels.as_mut() {
+                        channels.recent.retain(|entry| entry.id != closed.id);
                         channels
                             .first
                             .channels

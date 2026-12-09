@@ -243,9 +243,10 @@ export component WorkspaceBreadcrumb inherits Rectangle {
 
 component ChannelTab inherits ActionSurface {
     in property <bool> selected;
+    in property <length> label-padding: 6px;
     border-radius: self.height / 2;
     Text {
-        x: 0px; width: root.width;
+        x: root.label-padding; width: max(0px, root.width - 2 * self.x);
         text: root.label;
         color: root.selected ? Theme.ink : Theme.muted;
         font-size: root.width < 58px ? 12px : 14px;
@@ -513,7 +514,7 @@ export component WorkspaceChat inherits Rectangle {
             }
 
             messages := Rectangle {
-                y: root.connected ? status.y + status.height : rail.y + rail.height;
+                y: rail.y + rail.height;
                 width: thread.width; height: rows.y + rows.height;
                 prefix := HistoryPosts {
                     x: ChatFormatting.gutter; y: ChatFormatting.gutter;
@@ -552,7 +553,11 @@ export component WorkspaceChat inherits Rectangle {
     status := GlassSurface {
         x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
         width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
-        visible: root.connected;
+        property <bool> offered: root.connected && (root.busy || root.error-message != ""
+            || (root.channel-id != "" && (!root.live || !root.writable)));
+        opacity: self.offered ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.feedback; easing: Theme.curve; }
         status-items := HorizontalLayout {
             x: 10px; width: parent.width - 20px; height: parent.height;
             alignment: center; spacing: 8px;
@@ -560,14 +565,21 @@ export component WorkspaceChat inherits Rectangle {
                 width: 16px; height: 16px;
                 indeterminate: true; accessible-role: none;
             }
+            if !root.busy: Image {
+                width: 16px; height: 16px;
+                source: root.error-message != "" ? @image-url("../icons/warning.svg")
+                    : !root.live ? @image-url("../icons/offline.svg") : @image-url("../icons/lock.svg");
+                colorize: root.error-message != "" ? Theme.error : Theme.muted;
+                image-fit: contain; accessible-role: none;
+            }
             Caps {
                 text: root.busy
                     ? (root.loading-direction < 0 ? "Loading older messages…"
                         : root.loading-direction > 0 ? "Loading newer messages…"
                         : root.cached ? "Resyncing cached messages…" : "Loading messages…")
                     : root.error-message != "" ? root.error-message
-                    : root.live ? (root.writable ? "Live" : "Live · Read-only")
-                    : root.cached ? "Cached · Not live" : root.writable ? "Channel history" : "Read-only history";
+                    : !root.live ? (root.cached ? "Cached · Updates paused" : "Updates paused")
+                    : "Read-only";
                 min-width: 0px; horizontal-alignment: center;
                 accessible-description: root.error-message;
                 accessible-live-region: polite;
@@ -654,6 +666,7 @@ export component WorkspaceChat inherits Rectangle {
             for choice[index] in root.channels: GlassSurface {
                 height: 42px; tint: root.channel == index ? Theme.hover : Theme.canvas;
                 ChannelTab {
+                    label-padding: 12px;
                     label: choice.label; selected: root.channel == index; enabled: root.channels-open;
                     activated => { root.channels-open = false; root.select-channel(index); }
                 }
@@ -661,6 +674,7 @@ export component WorkspaceChat inherits Rectangle {
             if root.channels-action-label != "": GlassSurface {
                 height: 42px;
                 ChannelTab {
+                    label-padding: 12px;
                     label: root.channels-action-label;
                     enabled: root.channels-open && !root.busy;
                     activated => { root.channels-action(); }

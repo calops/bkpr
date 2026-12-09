@@ -223,19 +223,7 @@ impl ForegroundRuntime {
         completed: impl FnOnce(Result<PaneCatalog>) + 'static,
     ) -> Result<()> {
         self.lookup(
-            move || async move {
-                list_existing_panes(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &session,
-                    previous
-                        .as_ref()
-                        .map(|catalog| catalog.session.session_instance_id.as_str()),
-                    Duration::from_secs(30),
-                )
-                .await
-            },
+            move || async move { read_panes(&endpoint, &session, previous.as_deref()).await },
             completed,
         )
     }
@@ -399,6 +387,22 @@ async fn read_sessions(endpoint: &EndpointRequest) -> Result<Vec<SessionEntry>> 
         &endpoint.config,
         &endpoint.pin,
         &endpoint.identity,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn read_panes(
+    endpoint: &EndpointRequest,
+    session: &SessionEntry,
+    previous: Option<&PaneCatalog>,
+) -> Result<PaneCatalog> {
+    list_existing_panes(
+        &endpoint.config,
+        &endpoint.pin,
+        &endpoint.identity,
+        session,
+        previous.map(|catalog| catalog.session.session_instance_id.as_str()),
         Duration::from_secs(30),
     )
     .await

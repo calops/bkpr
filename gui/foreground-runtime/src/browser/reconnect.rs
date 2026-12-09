@@ -863,6 +863,7 @@ impl PaneBrowser {
             }
         }
         self.retire_remote(host);
+        self.load_home_summaries();
         self.start_pending();
     }
 
@@ -1071,6 +1072,7 @@ impl PaneBrowser {
         };
         if connected {
             self.publish_remotes();
+            self.load_home_summaries();
         } else {
             if !attempt.password {
                 self.open_password_prompt(host);
