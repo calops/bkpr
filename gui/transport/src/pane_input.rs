@@ -102,6 +102,7 @@ pub struct PaneInputReceiver {
     disable: mpsc::Receiver<Receipt>,
     gate: watch::Sender<Gate>,
     pub(super) running: watch::Sender<bool>,
+    pub(super) clipboard: Option<super::ClipboardReceiver>,
 }
 
 /// Create a bounded input queue and a separate priority slot for revocation.
@@ -122,6 +123,7 @@ pub fn pane_input_channel() -> (PaneInputSender, PaneInputReceiver) {
             disable: revocations,
             gate,
             running,
+            clipboard: None,
         },
     )
 }
@@ -331,7 +333,7 @@ fn native_key(key: String, modifiers: u16, repeat: bool) -> KeyEvent {
     }
 }
 
-pub(super) fn pane_view_spec(input: bool) -> ViewSpec {
+pub(super) fn pane_view_spec(input: bool, clipboard: bool) -> ViewSpec {
     ViewSpec {
         // This valid placeholder can never lease the PTY geometry.
         size: Size {
@@ -343,7 +345,7 @@ pub(super) fn pane_view_spec(input: bool) -> ViewSpec {
         visible: true,
         interactive: false,
         input,
-        clipboard: false,
+        clipboard,
         kitty_graphics: false,
     }
 }
@@ -388,11 +390,38 @@ impl WriteGate {
 }
 
 impl PaneInputReceiver {
+    /// Add clipboard consent for this view without granting keyboard input or sizing.
+    /// The caller must handle and explicitly answer the returned channel's pending requests.
+    pub fn with_clipboard(mut self, clipboard: super::ClipboardReceiver) -> Self {
+        self.clipboard = Some(clipboard);
+        self
+    }
+
     pub(super) async fn run(
+        mut self,
+        client: NativeClient<'_>,
+        pane_id: &str,
+        view_id: &str,
+    ) -> Result<()> {
+        let Some(clipboard) = self.clipboard.take() else {
+            return self.run_input(client, pane_id, view_id, false).await;
+        };
+        let clipboard_client = client.fork();
+        tokio::select! {
+            result = self.run_input(client, pane_id, view_id, true) => {
+                result?;
+                bail!("pane control attachment closed");
+            },
+            result = clipboard.run(clipboard_client, pane_id, view_id) => result,
+        }
+    }
+
+    async fn run_input(
         mut self,
         mut client: NativeClient<'_>,
         pane_id: &str,
         view_id: &str,
+        clipboard: bool,
     ) -> Result<()> {
         let mut running = self.running.subscribe();
         if running.wait_for(|running| *running).await.is_err() {
@@ -423,7 +452,7 @@ impl PaneInputReceiver {
                 _ = running.wait_for(|running| !*running) => break,
                 disable = self.disable.recv() => {
                     let Some(receipt) = disable else { break };
-                    revoke(&mut client, pane_id, view_id, &mut armed, Some(receipt)).await?;
+                    revoke(&mut client, pane_id, view_id, clipboard, &mut armed, Some(receipt)).await?;
                     continue;
                 }
                 command = self.commands.recv() => match command {
@@ -437,7 +466,15 @@ impl PaneInputReceiver {
             // A revocation admitted between the select's two receive polls
             // must still precede any newly fenced command from the queue.
             if let Ok(disable) = self.disable.try_recv() {
-                revoke(&mut client, pane_id, view_id, &mut armed, Some(disable)).await?;
+                revoke(
+                    &mut client,
+                    pane_id,
+                    view_id,
+                    clipboard,
+                    &mut armed,
+                    Some(disable),
+                )
+                .await?;
                 if self.gate.borrow().epoch != epoch {
                     continue;
                 }
@@ -450,7 +487,7 @@ impl PaneInputReceiver {
                         // A missing receipt retires the entire attachment rather than
                         // risk a late Enable after an independently processed Disable.
                         if let Err(error) =
-                            change_policy(&mut client, pane_id, view_id, true, || {
+                            change_policy(&mut client, pane_id, view_id, true, clipboard, || {
                                 ensure!(current(), "pane input grant fenced before dispatch");
                                 receipt.dispatched = true;
                                 Ok(())
@@ -543,12 +580,12 @@ impl PaneInputReceiver {
                     // view safe: the old command could still reach native admission.
                     bail!("native pane input outcome unknown; retiring attachment");
                 }
-                revoke(&mut client, pane_id, view_id, &mut armed, None).await?;
+                revoke(&mut client, pane_id, view_id, clipboard, &mut armed, None).await?;
             } else {
                 receipt.finish(result);
             }
         }
-        revoke(&mut client, pane_id, view_id, &mut armed, None).await
+        revoke(&mut client, pane_id, view_id, clipboard, &mut armed, None).await
     }
 }
 
@@ -564,11 +601,12 @@ async fn revoke(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     view_id: &str,
+    clipboard: bool,
     armed: &mut bool,
     mut receipt: Option<Receipt>,
 ) -> Result<()> {
     let result = if *armed {
-        change_policy(client, pane_id, view_id, false, || {
+        change_policy(client, pane_id, view_id, false, clipboard, || {
             if let Some(receipt) = receipt.as_mut() {
                 receipt.dispatched = true;
             }
@@ -595,13 +633,14 @@ async fn change_policy(
     pane_id: &str,
     view_id: &str,
     enabled: bool,
+    clipboard: bool,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let operation = Operation::Pane {
         pane_id: pane_id.to_owned(),
         request: PaneRequest::Update {
             view_id: view_id.to_owned(),
-            spec: pane_view_spec(enabled),
+            spec: pane_view_spec(enabled, clipboard),
         },
     };
     let response = timeout(

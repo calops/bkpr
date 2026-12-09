@@ -40,14 +40,21 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 mod catalog;
 mod chat;
+mod clipboard;
 mod enrollment;
 mod observer;
 mod pane_input;
 mod profile;
+mod prompts;
 mod push;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
+pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
+pub use bkpr_protocol::{
+    ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
+    ClipboardResponse, ClipboardResult,
+};
 pub use bkpr_protocol::{
     HarnessKind, NotificationKind, NotificationPolicy, NotificationScope, PushDestinationInfo,
     PushEndpointPolicy, PushJobDiagnostic, PushRevision, PushSubscription, SessionInfo, Size,
@@ -62,12 +69,16 @@ pub use chat::{
     MessagePresentation, PostOutcome, download_attachment, list_workspace_channels, new_post_key,
     post_channel, read_attachment_preview, read_channel_history, watch_channel,
 };
+pub use clipboard::{
+    ClipboardAccess, ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel,
+};
 pub use enrollment::enroll_ssh_key;
 pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
 pub use pane_input::{
     PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
     pane_input_channel,
 };
+pub use prompts::{RoleDecision, watch_role_approvals};
 pub use push::{HostPush, PushHostError, new_push_request_id, notification_catalog};
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;

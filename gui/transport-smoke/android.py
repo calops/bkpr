@@ -446,7 +446,7 @@ class AndroidLab:
         for value in (config["address"], config["username"]):
             enter(value)
         if pin is not None or config.get("remote_bkpr_bin"):
-            self.tap(find("advanced", "Advanced options"))
+            key("keyevent", "KEYCODE_ENTER")
             field("binary", "Remote Bkpr binary path")
             enter(config.get("remote_bkpr_bin", ""))
             if pin:

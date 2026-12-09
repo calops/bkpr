@@ -163,13 +163,10 @@ fn update_route(update: impl FnOnce(&mut Route)) {
     });
 }
 
-pub(super) fn with_activity<T>(
+pub(super) fn with_activity<T, E: From<jni::errors::Error>>(
     app: &AndroidApp,
-    call: impl for<'local, 'object> FnOnce(
-        &mut Env<'local>,
-        &JObject<'object>,
-    ) -> jni::errors::Result<T>,
-) -> jni::errors::Result<T> {
+    call: impl for<'local, 'object> FnOnce(&mut Env<'local>, &JObject<'object>) -> Result<T, E>,
+) -> Result<T, E> {
     // SAFETY: AndroidApp supplies the live, process-owned VM and borrows the
     // Activity global reference for as long as app is held.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };

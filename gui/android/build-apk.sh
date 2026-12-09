@@ -73,7 +73,7 @@ tree = ET.parse("AndroidManifest.xml")
 tree.getroot().find("application").set(f"{{{ns}}}debuggable", str(sys.argv[2] == "debug").lower())
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
-java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads}.java)
+java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
 if [[ $flavor == foreground ]]; then

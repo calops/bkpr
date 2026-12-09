@@ -253,4 +253,21 @@ public final class BkprActivity extends NativeActivity {
             cancel();
         }
     }
+
+    public android.content.ClipData clipboardSnapshot() {
+        return ClipboardBridge.snapshot(this);
+    }
+
+    public String[] clipboardFormats(android.content.ClipData clip) throws java.nio.charset.CharacterCodingException {
+        return ClipboardBridge.formats(clip);
+    }
+
+    public byte[] clipboardRepresentation(android.content.ClipData clip, boolean html, int maximum)
+            throws java.nio.charset.CharacterCodingException {
+        return ClipboardBridge.representation(clip, html, maximum);
+    }
+
+    public void clipboardReplace(String plain, String html, String[] formats) {
+        ClipboardBridge.replace(this, plain, html, formats);
+    }
 }

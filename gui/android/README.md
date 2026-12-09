@@ -234,3 +234,37 @@ and a Kotlin-compatible D8 compiler, before caching them under
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. Use its local receipts to verify runtime behavior; a successful ARM64 CI build only verifies packaging.
 
 The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal and that restoring an enabled remote does not reopen a backgrounded pane.
+
+### Backend confirmations
+
+Foreground attached sessions subscribe to native role approvals without opening a terminal. The shared consent dialog binds its buttons to the exact displayed request and decision generation. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
+
+After building the native pair and Linux foreground client, the private real-SSH role exercise verifies approval, denial and a held press across prompt replacement:
+
+```sh
+nix develop .#mobile -c bash -eu -c '
+  unshare --map-current-user --keep-caps --mount --propagation private \
+    --net --pid --fork --kill-child=TERM --mount-proc -- \
+    python3 -I -B gui/transport-smoke/prompts.py \
+      --pair "$PWD/target/debug" \
+      --client "$PWD/gui/target/debug/bkpr-foreground-pane" \
+      --out "$PWD/target/smoke/consent-native-$(date +%s%N)"
+'
+```
+
+`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, role consent and real OS clipboard decisions. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result.
+
+### Scrolling measurements
+
+The controlled baseline uses the optimized offline preview at `7bedc9682c04c57248c155fcbd4f283b20ebe1c3`, Slint 1.19.1/Skia OpenGL, and a private Android 15/API 35 x86-64 KVM emulator with SwiftShader, two cores, 2 GiB RAM, 1080×2160 pixels and 420 dpi. Inject eight alternating 1100-pixel drags between `(800, 700)` and `(800, 1800)`, each lasting 700 ms. Compare the workspace fixtures, chat fixture and Android Settings without changing the build profile.
+
+| Surface | Median presentation interval (ms) | P95 interval (ms) |
+|---|---:|---:|
+| Workspace fixture, 7 cards | 17.07 | 34.39 |
+| Workspace fixture, 37 cards | 17.11 | 34.37 |
+| Chat fixture | 32.90 | 36.53 |
+| Native Android Settings | 16.68 | 17.23 |
+
+These are the last 127 SurfaceFlinger presentations, not complete-gesture averages or touch-to-photon latency. The emulator does not reproduce the reported phone ordering of cards being slower than chat. The readiness-fenced, six-second 37-card Perfetto capture is dominated by emulator graphics transport/page pinning, not evidence that phone card layout or shadows are the bottleneck. Raw traces, workload metadata, APK hashes and analysis are retained in `target/smoke/mobile-scrolling.LZ6q0c9o/`.
+
+Slint caches blurred shadow images; moving cards still requires alpha compositing, but not a fresh shadow blur per frame. The pinned Android backend already uses Choreographer and forwards historical touch samples. Flickable's child-press forwarding delay is not a drag delay. No shadow, glass, animation or fidelity reduction was made to improve these numbers. Quantifying the phone's additional input latency needs a trace from that device; this emulator's native Slint surface has no app FrameTimeline tokens.

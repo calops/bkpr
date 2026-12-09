@@ -5,11 +5,11 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING, SessionInfo, Size,
-    scene_wire,
+    ClipboardPending, ImageKey, Operation, PaneRequest, Payload, SOURCES_SCENE_ENCODING,
+    SessionInfo, Size, scene_wire,
     wire::{self, Kind},
 };
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
     sync::{mpsc, oneshot, watch},
@@ -93,9 +93,9 @@ pub async fn watch_existing(
 
 /// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
 ///
-/// The watch attaches read-only first. An Enable on `commands` can grant input
-/// for that view only, without clipboard or sizing authority. Stop, failed projection,
-/// or lost attachment revokes the grant and cancels pending commands without replay.
+/// The watch attaches without input or sizing authority. `commands.with_clipboard`
+/// separately opts into clipboard consent for this exact view. Enable grants keyboard
+/// input only; stop, failed projection or lost attachment revokes every view grant.
 #[allow(clippy::too_many_arguments)]
 pub async fn watch_existing_with_input(
     config: &Config,
@@ -167,9 +167,35 @@ pub(super) async fn watch_registered<T: Send>(
     config: &Config,
     identity: &UserIdentity,
     prepared: PreparedNative<'_>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     updates: &mpsc::Sender<T>,
     work: impl AsyncFnOnce(&mut NativeClient<'_>) -> Result<()>,
+) -> Result<()> {
+    watch_registered_with_events(
+        config,
+        identity,
+        prepared,
+        stop,
+        updates,
+        async move |client, lifetime| {
+            tokio::select! {
+                biased;
+                result = native_detached(lifetime) => result,
+                result = work(client) => result,
+            }
+        },
+    )
+    .await
+}
+
+/// Run a registered foreground watch whose consumer handles native lifetime events.
+pub(super) async fn watch_registered_with_events<T: Send>(
+    config: &Config,
+    identity: &UserIdentity,
+    prepared: PreparedNative<'_>,
+    mut stop: watch::Receiver<bool>,
+    updates: &mpsc::Sender<T>,
+    work: impl AsyncFnOnce(&mut NativeClient<'_>, &mut NativeStream) -> Result<()>,
 ) -> Result<()> {
     let mut startup_stop = stop.clone();
     let mut stopped = std::pin::pin!(watch_stopped(&mut startup_stop, updates));
@@ -184,8 +210,7 @@ pub(super) async fn watch_registered<T: Send>(
             tokio::select! {
                 biased;
                 _ = watch_stopped(&mut stop, updates) => Ok(()),
-                result = native_detached(lifetime) => result,
-                result = work(client) => result,
+                result = work(client, lifetime) => result,
             }
         },
     ));
@@ -216,15 +241,7 @@ async fn watch_stopped<T>(stop: &mut watch::Receiver<bool>, updates: &mpsc::Send
 }
 
 async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
-    let mut header = [0; wire::HEADER_LEN];
-    lifetime
-        .read_exact(&mut header)
-        .await
-        .context("native watch lifetime closed")?;
-    let length = wire::frame_payload_len(&header, Kind::ClientEvent, wire::MAX_CLIENT_EVENT)?;
-    let mut frame = vec![0; length];
-    lifetime.read_exact(&mut frame).await?;
-    let event = wire::decode_client_event(&frame)?;
+    let event = read_client_event(lifetime).await?;
     ensure!(
         event.event == "client_detached",
         "unexpected native watch lifetime event"
@@ -233,14 +250,35 @@ async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
         .context(AuthorityChanged("native attachment was revoked")))
 }
 
+/// Decode one bounded native lifetime event, retaining its read future across selects.
+pub(super) async fn read_client_event(
+    lifetime: &mut NativeStream,
+) -> Result<bkpr_protocol::ClientEvent> {
+    let mut header = [0; wire::HEADER_LEN];
+    lifetime
+        .read_exact(&mut header)
+        .await
+        .context("native watch lifetime closed")?;
+    let length = wire::frame_payload_len(&header, Kind::ClientEvent, wire::MAX_CLIENT_EVENT)?;
+    let mut frame = vec![0; length];
+    timeout(WATCH_IO_TIMEOUT, lifetime.read_exact(&mut frame))
+        .await
+        .context("native client event deadline expired")??;
+    wire::decode_client_event(&frame)
+}
+
 async fn observe(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     scenes: &mpsc::Sender<PaneScene>,
     commands: Option<PaneInputReceiver>,
 ) -> Result<()> {
+    let clipboard = commands
+        .as_ref()
+        .and_then(|commands| commands.clipboard.as_ref())
+        .map(|clipboard| clipboard.pending.clone());
     let attach = PaneRequest::Attach {
-        spec: pane_view_spec(false),
+        spec: pane_view_spec(false, clipboard.is_some()),
     };
     let receipt = control_payload(
         timeout(WATCH_IO_TIMEOUT, client.pane(pane_id, attach, MAX_ACK))
@@ -259,7 +297,7 @@ async fn observe(
         .to_owned();
     drop(receipt);
     let Some(commands) = commands else {
-        return poll_scenes(client, pane_id, &view_id, scenes, None).await;
+        return poll_scenes(client, pane_id, &view_id, scenes, None, None).await;
     };
     let running = commands.running.clone();
     let input_client = client.fork();
@@ -268,7 +306,8 @@ async fn observe(
         pane_id,
         &view_id,
         scenes,
-        Some(&running)
+        Some(&running),
+        clipboard.as_ref()
     ));
     tokio::select! {
         biased;
@@ -286,6 +325,7 @@ async fn poll_scenes(
     view_id: &str,
     scenes: &mpsc::Sender<PaneScene>,
     running: Option<&watch::Sender<bool>>,
+    clipboard: Option<&watch::Sender<Option<Arc<ClipboardPending>>>>,
 ) -> Result<()> {
     let mut poll = Operation::Pane {
         pane_id: pane_id.to_owned(),
@@ -310,11 +350,29 @@ async fn poll_scenes(
         let Ok(delivery) = scenes.reserve().await else {
             return Ok(());
         };
-        let payload = timeout(WATCH_IO_TIMEOUT, client.request(&poll, wire::MAX_RESPONSE))
+        let mut payload = timeout(WATCH_IO_TIMEOUT, client.request(&poll, wire::MAX_RESPONSE))
             .await
             .context("native pane poll deadline expired")?
             .context("polling native pane")?;
+        let pending_clipboard = if clipboard.is_some() {
+            take_clipboard(&mut payload, pane_id, view_id)?
+        } else {
+            None
+        };
         let (scene, lifecycle) = cursor.accept(pane_id, payload)?;
+        if let Some(clipboard) = clipboard {
+            clipboard.send_if_modified(|previous| {
+                let unchanged = match &pending_clipboard {
+                    Some(pending) => super::clipboard::matches_pending(previous, pending),
+                    None => previous.is_none(),
+                };
+                if unchanged {
+                    return false;
+                }
+                *previous = pending_clipboard;
+                true
+            });
+        }
         if published_running
             && !cursor.running
             && let Some(running) = running
@@ -358,6 +416,35 @@ async fn poll_scenes(
         *frame_after = cursor.frame;
         *snapshot_after = cursor.snapshot;
     }
+}
+
+fn take_clipboard(
+    payload: &mut Payload,
+    pane_id: &str,
+    view_id: &str,
+) -> Result<Option<Arc<ClipboardPending>>> {
+    let Payload::Pane(reply) = payload else {
+        bail!("clipboard poll returned no pane metadata");
+    };
+    ensure!(
+        reply.metadata["pane_id"].as_str() == Some(pane_id),
+        "clipboard poll returned another pane"
+    );
+    let value = reply
+        .metadata
+        .get_mut("clipboard")
+        .context("native poll omitted clipboard metadata")?
+        .take();
+    let pending: Option<ClipboardPending> =
+        serde_json::from_value(value).context("invalid clipboard request metadata")?;
+    if let Some(pending) = &pending {
+        ensure!(
+            pending.view_id == view_id,
+            "clipboard request targets a different view"
+        );
+        super::validate_identity(&pending.request_id, "clipboard request ID")?;
+    }
+    Ok(pending.map(Arc::new))
 }
 
 async fn deliver_scene(
