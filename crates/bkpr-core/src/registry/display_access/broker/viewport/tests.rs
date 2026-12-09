@@ -18,6 +18,7 @@ fn attach(sizing: &Sizing, width: u16, height: u16) -> String {
             interactive: true,
             input: false,
             clipboard: false,
+            kitty_graphics: true,
         })
         .unwrap()
 }
@@ -67,7 +68,7 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
             };
             connection.io.clone()
         };
-        let before = access.observation_geometry().await.unwrap();
+        let before = access.observation_geometry().unwrap();
         let (mut host, mut supervisor) = UnixStream::pair().unwrap();
         let input = [4, 0, 0, 0, 0, 0, 0, 97];
         io.write.writable().await.unwrap();
@@ -89,7 +90,7 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
         let view = attach(sizing, 88, 80);
         sizing.changed.notify_one();
         assert!(superseded.await.unwrap().is_none());
-        assert_eq!(access.observation_geometry().await, Some(before));
+        assert_eq!(access.observation_geometry(), Some(before));
         let resize = async {
             sizing.changed.notified().await;
             sizing.apply(&access, &mut host, None).await
@@ -105,7 +106,7 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
             report_size(&mut rfb, 88, 80).await;
         });
         let applied = result.unwrap().unwrap();
-        assert_eq!(access.observation_geometry().await, Some(applied.geometry));
+        assert_eq!(access.observation_geometry(), Some(applied.geometry));
         sizing.authority.lock().unwrap().detach(&view).unwrap();
         attach(sizing, 96, 88);
         let (next, ()) = tokio::join!(sizing.apply(&access, &mut host, Some(applied)), async {
@@ -114,7 +115,7 @@ async fn full_input_socket_drains_before_resize_fence_without_replaying() {
             report_size(&mut rfb, 96, 88).await;
         });
         assert_eq!(
-            access.observation_geometry().await,
+            access.observation_geometry(),
             Some(next.unwrap().unwrap().geometry)
         );
     })
@@ -152,7 +153,7 @@ async fn fresh_view_restores_applied_size_after_headless_source_resize() {
                 .unwrap()
                 .is_none()
         );
-        let headless = access.observation_geometry().await.unwrap();
+        let headless = access.observation_geometry().unwrap();
         assert_eq!((headless.width, headless.height), (80, 72));
         attach(sizing, 64, 64);
         let (restored, ()) = tokio::join!(sizing.apply(&access, &mut host, Some(applied)), async {
@@ -162,7 +163,7 @@ async fn fresh_view_restores_applied_size_after_headless_source_resize() {
         });
         let restored = restored.unwrap().unwrap();
         assert!(restored.geometry.revision > headless.revision);
-        assert_eq!(access.observation_geometry().await, Some(restored.geometry));
+        assert_eq!(access.observation_geometry(), Some(restored.geometry));
         assert_eq!(
             (restored.geometry.width, restored.geometry.height),
             (64, 64)
