@@ -215,6 +215,7 @@ fn remote_notifications(roots: &session::Roots) -> Result<()> {
             **request,
             PushRequest::PublicKey {}
                 | PushRequest::List {}
+                | PushRequest::Diagnostics {}
                 | PushRequest::Enroll { .. }
                 | PushRequest::Confirm { .. }
                 | PushRequest::Revoke { .. }

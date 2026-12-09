@@ -323,6 +323,62 @@ fn cold_remote_resolver_opens_once_and_existing_only_reattaches() -> Result<()> 
 }
 
 #[test]
+fn remote_notification_helper_reads_diagnostics_but_cannot_queue_a_test() -> Result<()> {
+    use bkpr_protocol::{
+        NotificationRequest, Payload, PushDiagnostics, PushRequest, Request, Response,
+    };
+
+    let host = ColdHost::new()?;
+    let test_cli = Path::new(env!("CARGO_BIN_EXE_bkpr"));
+    let server = std::env::var_os("BKPR_TEST_SERVER")
+        .map_or_else(|| test_cli.with_file_name("bkprd"), PathBuf::from);
+    link_executable(&server, &host.root.join("bkprd"))?;
+    let session = resolve_cold_fixture(&host, true)?;
+
+    let run = |request| -> Result<_> {
+        let mut child = host
+            .command()
+            .args(["__remote-notifications", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        serde_json::to_writer(
+            child.stdin.take().context("missing helper stdin")?,
+            &Request::new(Operation::Notifications {
+                request: NotificationRequest::Push {
+                    request: Box::new(request),
+                },
+            }),
+        )?;
+        Ok(child.wait_with_output()?)
+    };
+    let diagnostic = run(PushRequest::Diagnostics {})?;
+    assert!(
+        diagnostic.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diagnostic.stderr)
+    );
+    let response: Response = serde_json::from_slice(&diagnostic.stdout)?;
+    assert!(response.ok && response.version == PROTOCOL_VERSION);
+    let Some(Payload::Control(diagnostics)) = response.result else {
+        anyhow::bail!("notification helper omitted diagnostics");
+    };
+    let diagnostics: PushDiagnostics = serde_json::from_value(diagnostics)?;
+    assert!(diagnostics.jobs.is_empty() && !diagnostics.acceptance_is_delivery);
+
+    let denied = run(PushRequest::Test {
+        request_id: "fixture-test".into(),
+        destination_id: "unpaired-device".into(),
+        generation: 1,
+    })?;
+    assert!(!denied.status.success());
+    assert!(denied.stdout.is_empty());
+    assert_eq!(resolve_cold_fixture(&host, false)?, session);
+    Ok(())
+}
+
+#[test]
 fn missing_remote_sibling_identifies_the_ssh_host_and_remote_option() -> Result<()> {
     let host = ColdHost::new()?;
     let (mut helper, mut client) = spawn_helper(host.command(), true)?;
