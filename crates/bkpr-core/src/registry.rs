@@ -2983,6 +2983,13 @@ fn existing_spawn_layout(node: &LayoutNode) -> SpawnLayoutNode {
 ///
 /// Rejects empty or excessive arguments and nonabsolute or NUL-containing paths.
 pub fn validate_spawn_defaults(defaults: &SpawnDefaults) -> Result<()> {
+    if let Some(shell) = &defaults.shell {
+        let bytes = shell.as_os_str().as_encoded_bytes();
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= 4096 && !bytes.contains(&0),
+            "invalid owner shell path"
+        );
+    }
     validate_spawn_arguments(&defaults.argv, &defaults.cwd, &defaults.home)
 }
 fn validate_spawn_arguments(argv: &[String], cwd: &Path, home: &Path) -> Result<()> {
@@ -2994,13 +3001,15 @@ fn validate_spawn_arguments(argv: &[String], cwd: &Path, home: &Path) -> Result<
     Ok(())
 }
 
-fn validate_spawn_command(argv: &[String], cwd: &Path) -> Result<()> {
+fn validate_spawn_command(argv: &[impl AsRef<std::ffi::OsStr>], cwd: &Path) -> Result<()> {
     ensure!(
         !argv.is_empty()
-            && !argv[0].is_empty()
+            && !argv[0].as_ref().is_empty()
             && argv.len() <= 256
-            && argv.iter().map(String::len).sum::<usize>() <= 128 * 1024
-            && argv.iter().all(|arg| !arg.contains('\0')),
+            && argv.iter().map(|arg| arg.as_ref().len()).sum::<usize>() <= 128 * 1024
+            && argv
+                .iter()
+                .all(|arg| !arg.as_ref().as_encoded_bytes().contains(&0)),
         "invalid or excessive argv"
     );
     ensure!(

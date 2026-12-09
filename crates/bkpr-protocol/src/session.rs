@@ -70,6 +70,13 @@ pub struct SpawnDefaults {
     pub home: std::path::PathBuf,
     /// Clear inherited environment and use the isolated launch environment.
     pub isolated_environment: bool,
+    /// Owning-side command interpreter, independent of the default pane program.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::path_wire::optional"
+    )]
+    pub shell: Option<std::path::PathBuf>,
 }
 
 /// Secret authority for one attached client; debug output redacts the token.

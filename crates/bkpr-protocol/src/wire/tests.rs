@@ -647,11 +647,14 @@ fn every_operation_and_optional_presence_roundtrips() {
         for bootstrap in [false, true] {
             assert_request(Operation::SessionOpen {
                 name: "work:日本語".into(),
-                defaults: configured.then(|| SpawnDefaults {
-                    argv: vec!["/bin/sh".into(), "-i".into()],
-                    cwd: "/work".into(),
-                    home: "/home/user".into(),
-                    isolated_environment: true,
+                defaults: configured.then(|| {
+                    Box::new(SpawnDefaults {
+                        argv: vec!["/bin/sh".into(), "-i".into()],
+                        cwd: "/work".into(),
+                        home: "/home/user".into(),
+                        isolated_environment: true,
+                        shell: bootstrap.then(|| "/owner/shell".into()),
+                    })
                 }),
                 initial: bootstrap.then(|| PaneSpawnSpec {
                     argv: vec!["/bin/sh".into(), "-i".into()],
@@ -668,6 +671,32 @@ fn every_operation_and_optional_presence_roundtrips() {
                 }),
             });
         }
+    }
+    let placement = GraphicalPlacement {
+        session_instance_id: "runtime".into(),
+        workspace_id: "workspace".into(),
+        window_id: "window".into(),
+        expected_revision: 23,
+        split: None,
+    };
+    for (argv, shell_command) in [
+        (vec!["app".into(), "literal *".into()], None),
+        (
+            vec![],
+            Some("  printf '%s\\n' '雪 *' | cat > 'output file'  ".into()),
+        ),
+    ] {
+        assert_request(Operation::GraphicalLaunch {
+            spec: GraphicalLaunchSpec {
+                placement: placement.clone(),
+                title: "Graphical app".into(),
+                argv,
+                shell_command,
+                cwd: "/tmp/native".into(),
+                width: 1280,
+                height: 720,
+            },
+        });
     }
     assert_request(Operation::ClientRegister {
         session_id: "日本語\0🦀".into(),

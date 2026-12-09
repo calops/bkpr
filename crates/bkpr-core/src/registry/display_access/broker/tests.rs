@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::control_lease::ControlLease;
+#[cfg(target_os = "linux")]
+use bkpr_protocol::display::DisplayAgent;
 use std::future::{pending, ready};
 use tokio::io::AsyncReadExt;
 
@@ -133,7 +137,7 @@ async fn zero_byte_backpressure_does_not_send_or_track_the_original_key() {
         let bytes = [0; 8192];
         let mut queued = 0;
         loop {
-            match connection.write.try_write(&bytes) {
+            match connection.io.write.try_write(&bytes) {
                 Ok(count) if count > 0 => queued += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 result => panic!("unexpected fixture write: {result:?}"),
@@ -155,7 +159,7 @@ async fn zero_byte_backpressure_does_not_send_or_track_the_original_key() {
             assert!(drained[..count].iter().all(|&byte| byte == 0));
             queued -= count;
         }
-        connection.write.writable().await.unwrap();
+        connection.io.write.writable().await.unwrap();
         connection
             .send(DisplayInput::Key {
                 keysym: u32::from(b'z'),
@@ -165,6 +169,115 @@ async fn zero_byte_backpressure_does_not_send_or_track_the_original_key() {
         let mut key = [0; 8];
         peer.read_exact(&mut key).await.unwrap();
         assert_eq!(key, [4, 1, 0, 0, 0, 0, 0, b'z']);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn blocked_release_drains_held_state_on_writability_without_a_caller() {
+    timeout(Duration::from_secs(2), async {
+        let process = crate::harness_process::process(std::process::id() as i32)
+            .unwrap()
+            .unwrap();
+        let lease = ControlLease::default();
+        lease.bind(&process, &process).unwrap();
+        let principal = || Principal::Agent {
+            launch_id: "held",
+            binding_generation: 1,
+            lease: &lease,
+        };
+        let access = Arc::new(Access::new(Some((
+            DisplayAgent {
+                launch_id: "held".into(),
+                binding_generation: 1,
+            },
+            lease.clone(),
+        ))));
+        let mut peer = start(&access, None).await;
+        {
+            let mut state = access.state.lock().unwrap();
+            let State { control, input, .. } = &mut *state;
+            let Input::Live(connection) = input else {
+                panic!("input not admitted");
+            };
+            for event in [
+                DisplayInput::Key {
+                    keysym: 0xffe1,
+                    down: true,
+                },
+                DisplayInput::Pointer {
+                    x: 11,
+                    y: 12,
+                    buttons: 1,
+                },
+            ] {
+                control
+                    .input(
+                        principal(),
+                        1,
+                        connection.geometry,
+                        connection.geometry,
+                        event,
+                        |event| Ok(connection.send(event)?),
+                    )
+                    .unwrap();
+            }
+        }
+        let mut input = [0; 14];
+        peer.read_exact(&mut input).await.unwrap();
+        assert_eq!(input, [4, 1, 0, 0, 0, 0, 0xff, 0xe1, 5, 1, 0, 11, 0, 12]);
+        let queued = {
+            let mut state = access.state.lock().unwrap();
+            let Input::Live(connection) = &state.input else {
+                panic!("input not admitted");
+            };
+            let generation = connection.generation;
+            let mut queued = 0;
+            loop {
+                match connection.io.write.try_write(&[0; 8192]) {
+                    Ok(count) if count > 0 => queued += count,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    result => panic!("unexpected fixture write: {result:?}"),
+                }
+            }
+            let mut receipt = state.release(principal(), 1).unwrap().unwrap();
+            assert!(matches!(
+                receipt.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            drop(receipt);
+            assert!(state.resume_release(generation + 1).unwrap());
+            assert!(state.release(principal(), 1).is_err());
+            queued
+        };
+
+        let neighbor = Arc::new(Access::new(None));
+        let _neighbor_peer = start(&neighbor, None).await;
+        neighbor.stop();
+
+        let mut filled = vec![1; queued];
+        peer.read_exact(&mut filled).await.unwrap();
+        assert!(filled.iter().all(|&byte| byte == 0));
+        let mut release = [0; 14];
+        peer.read_exact(&mut release).await.unwrap();
+        assert_eq!(release, [5, 0, 0, 11, 0, 12, 4, 0, 0, 0, 0, 0, 0xff, 0xe1]);
+        assert!(
+            access
+                .state
+                .lock()
+                .unwrap()
+                .release(principal(), 1)
+                .unwrap()
+                .is_none()
+        );
+        let mut extra = [0; 1];
+        assert_eq!(
+            peer.try_read(&mut extra).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        access.stop();
     })
     .await
     .unwrap();

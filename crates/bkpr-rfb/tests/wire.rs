@@ -226,6 +226,26 @@ async fn pixel_only_view_does_not_negotiate_local_cursor_drawing() {
 }
 
 #[tokio::test]
+async fn desktop_size_is_observable_even_when_the_dimensions_match() {
+    let (mut client, mut peer) = start().await;
+    timeout(LIMIT, async {
+        let mut baseline = vec![0, 0, 0, 2];
+        raw(&mut baseline, 0, 0, 4, 4, 0..16);
+        rect(&mut baseline, 0, 0, 4, 4, -223);
+        peer.write_all(&baseline).await.unwrap();
+        let update = client.next_update().await.unwrap();
+        assert_eq!(update.size, SIZE);
+        assert!(update.frame.is_some());
+        assert!(
+            update.resized,
+            "the baseline must not keep its original geometry stamp"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn resize_and_cursor_do_not_invent_baseline_pixels() {
     let (mut client, mut peer) = start().await;
     timeout(LIMIT, async {

@@ -171,13 +171,39 @@ impl Registry {
             cwd,
             width,
             height,
+            shell_command,
         } = spec;
         ensure!(
             placement.session_instance_id == self.inner.session.session_instance_id,
             "graphical target belongs to another session runtime"
         );
         valid_name(&title)?;
-        validate_spawn_command(&argv, &cwd)?;
+        let shell_argv = if let Some(command) = &shell_command {
+            use std::ffi::OsStr;
+
+            ensure!(
+                client.is_some() && control.is_none(),
+                "shell command launch requires a registered user attachment"
+            );
+            ensure!(
+                argv.is_empty() && !command.trim().is_empty(),
+                "enter a shell command without explicit argv"
+            );
+            let shell = self
+                .inner
+                .spawn_defaults
+                .get()
+                .and_then(|defaults| defaults.shell.as_deref())
+                .context(
+                    "the owning session has no configured shell; reopen it with a compatible Bkpr",
+                )?;
+            let native = [shell.as_os_str(), OsStr::new("-c"), OsStr::new(command)];
+            validate_spawn_command(&native, &cwd)?;
+            Some(native)
+        } else {
+            validate_spawn_command(&argv, &cwd)?;
+            None
+        };
         ensure!(
             (1..=4096).contains(&width) && (1..=4096).contains(&height),
             "managed display geometry must be 1..4096 pixels per axis"
@@ -211,11 +237,10 @@ impl Registry {
                 graphical: true,
             }
         };
-        let display = Arc::new(crate::managed_x11::ManagedX11::launch(
-            &cwd,
-            (width, height),
-            &argv,
-        )?);
+        let display = Arc::new(match shell_argv {
+            Some(argv) => crate::managed_x11::ManagedX11::launch(&cwd, (width, height), &argv)?,
+            None => crate::managed_x11::ManagedX11::launch(&cwd, (width, height), &argv)?,
+        });
         let result = (|| {
             let locator = SocketLocator::register(display.endpoint().0)?;
             self.observe_control(control)?;

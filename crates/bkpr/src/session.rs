@@ -31,18 +31,29 @@ pub fn spawn_defaults(
     home: Option<PathBuf>,
 ) -> Result<SpawnDefaults> {
     let isolated_environment = home.is_some();
+    let shell = PathBuf::from(
+        std::env::var_os("SHELL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into()),
+    );
+    let argv = match argv {
+        Some(argv) => argv,
+        None => vec![
+            shell
+                .to_str()
+                .context("default pane argv requires a UTF-8 shell path")?
+                .into(),
+            "-i".into(),
+        ],
+    };
     Ok(SpawnDefaults {
-        argv: argv.unwrap_or_else(|| {
-            vec![
-                std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                "-i".into(),
-            ]
-        }),
+        argv,
         cwd: cwd.map_or_else(std::env::current_dir, Ok)?,
         home: home
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .context("HOME is required")?,
         isolated_environment,
+        shell: Some(shell),
     })
 }
 
@@ -656,7 +667,7 @@ pub fn ensure_server(
         &host.socket,
         Operation::SessionOpen {
             name: paths.name.clone().context("host session needs a name")?,
-            defaults: Some(defaults),
+            defaults: Some(Box::new(defaults)),
             initial: Some(initial),
         },
         cancellation,
@@ -999,6 +1010,7 @@ mod tests {
                 cwd: self._directory.path().to_owned(),
                 home: self.home.clone(),
                 isolated_environment: true,
+                shell: None,
             };
             ensure_server(
                 &paths,
@@ -1221,6 +1233,7 @@ mod tests {
             cwd: directory.path().to_owned(),
             home: directory.path().to_owned(),
             isolated_environment: true,
+            shell: None,
         };
         let error = ensure_server(
             &paths,
@@ -1560,6 +1573,7 @@ mod tests {
             cwd: directory.path().to_owned(),
             home: directory.path().to_owned(),
             isolated_environment: true,
+            shell: None,
         };
         let size = Size {
             cols: 80,

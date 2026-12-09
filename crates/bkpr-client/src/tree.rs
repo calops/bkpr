@@ -50,6 +50,7 @@ impl TreeRow {
                 SidebarRowKind::Workspace { .. }
                     | SidebarRowKind::Window { .. }
                     | SidebarRowKind::Pane { .. }
+                    | SidebarRowKind::Graphical { .. }
             )
         )
     }
@@ -322,6 +323,14 @@ impl Tree {
                     .iter()
                     .find(|entry| entry.id == *pane)
                     .and_then(|pane| pane.window_id.as_ref())
+                    .or_else(|| {
+                        session
+                            .registry
+                            .graphical_panes
+                            .iter()
+                            .find(|entry| entry.id == *pane && &entry.workspace_id == workspace)
+                            .map(|entry| &entry.window_id)
+                    })
                     .and_then(|id| {
                         session
                             .rows
@@ -468,6 +477,13 @@ impl Tree {
                         target.as_ref().and_then(|target| self.parent(target)),
                         1 + u16::from(multi),
                     ),
+                    SidebarRowKind::Graphical { .. } => {
+                        let parent = target.as_ref().and_then(|target| self.parent(target));
+                        let grouped = parent.as_ref().is_some_and(|target| {
+                            matches!(&target.node, Node::Native(SidebarTarget::Window { .. }))
+                        });
+                        (parent, 1 + u16::from(grouped) + u16::from(multi))
+                    }
                     SidebarRowKind::Pane { index, .. } | SidebarRowKind::Detail { index } => {
                         let parent = target.as_ref().and_then(|target| self.parent(target));
                         let grouped = parent.as_ref().is_some_and(|target| {
@@ -547,7 +563,7 @@ impl Tree {
         for (index, row) in self.navigation.rows.iter_mut().enumerate() {
             let depth = usize::from(row.depth);
             if let (
-                Kind::Native(SidebarRowKind::Pane { .. }),
+                Kind::Native(SidebarRowKind::Pane { .. } | SidebarRowKind::Graphical { .. }),
                 Some(Target {
                     node: Node::Native(SidebarTarget::Pane { pane, .. }),
                     ..

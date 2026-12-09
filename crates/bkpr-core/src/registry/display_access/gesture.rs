@@ -116,18 +116,29 @@ mod tests {
             gesture.write(geometry, event, |_| Ok(())).unwrap();
         }
         let mut releases = Vec::new();
+        let resized = DisplayGeometry {
+            revision: 2,
+            width: 60,
+            height: 50,
+        };
+        let error = gesture
+            .release(resized, |event| {
+                if !releases.is_empty() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+                }
+                releases.push(event);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         gesture
-            .release(
-                DisplayGeometry {
-                    revision: 2,
-                    width: 60,
-                    height: 50,
-                },
-                |event| {
-                    releases.push(event);
-                    Ok(())
-                },
-            )
+            .release(resized, |event| {
+                releases.push(event);
+                Ok(())
+            })
             .unwrap();
         assert_eq!(
             releases,

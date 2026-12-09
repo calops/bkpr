@@ -10,6 +10,8 @@
 * **panes:** register an external graphical pane in a window through `bkpr request`. Registration survives client detach and shell exit, not a daemon restart. Closing the pane leaves the external display running ([#153](https://github.com/calops/bkpr/issues/153)).
 * **panes:** launch and supervise private Xvnc apps on Linux with the optional `bkpr-xvnc-host` package ([#154](https://github.com/calops/bkpr/issues/154)).
 * **tui:** show graphical panes from local and SSH sessions in Kitty without resizing the source. Terminals without Kitty graphics show why the pane can't be displayed ([#156](https://github.com/calops/bkpr/issues/156)).
+* **tui:** attach, launch, and close graphical panes from the terminal UI. Managed displays accept keyboard and pointer input from one controller at a time; users can grant control to a live agent or take it back ([#157](https://github.com/calops/bkpr/issues/157)).
+* **tui:** accept a shell command line for managed graphical apps and run it using the owning session's shell, including over SSH. Confirmation dialogs share keyboard and mouse buttons that default to the non-affirmative choice.
 * **channels:** new `#desk` channels use **Coordinator first** for user posts. Explicit agent mentions take precedence. An unaddressed post broadcasts only if the role is vacant, not when its holder is temporarily unavailable. Existing ordinary channels can opt in through Settings.
 * **install:** `bkpr install --update` updates all recorded Bkpr-owned harness profiles without installing new integrations ([#142](https://github.com/calops/bkpr/issues/142)).
 * **tui:** soften plain borders. Sidebar details keep their outline when the pane behind them matches their fill, and picker sections keep a divider when their fills match ([#147](https://github.com/calops/bkpr/issues/147)).
@@ -23,6 +25,7 @@
 * **rfb:** accept legacy desktop resize messages with unused coordinates, reject invalid RFB greetings before negotiation, and include the decoder's license notices in packaged builds.
 * **graphical:** bound display handshake waits and isolate slow input startup to its own source. A busy managed input connection no longer discards control; loss after possible input requires recreating the display.
 * **tui:** render remote cursors in graphical panes and show a pane-local notice instead of exiting when live views exhaust the scene's graphics budget.
+* **graphical:** warn before opening an external viewer, allow attach and close without shell defaults, and release held input when the submitted view becomes invalid.
 
 ## [0.12.0](https://github.com/calops/bkpr/compare/v0.11.0...v0.12.0) (2026-12-01)
 

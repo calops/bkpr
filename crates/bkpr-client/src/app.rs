@@ -11,6 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use bkpr_protocol::*;
+use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow};
 use bkpr_tui_framework::overlay::{
     OverlayStack, Placement as OverlayPlacement, PointerPhase, PointerRoute,
     Policy as OverlayPolicy,
@@ -174,6 +175,10 @@ mod composer_files;
 mod composer_paste;
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "graphical_input.rs"]
+mod graphical_input;
+#[path = "graphical_ui.rs"]
+mod graphical_ui;
 #[path = "identity_copy.rs"]
 mod identity_copy;
 #[path = "jobs.rs"]
@@ -206,6 +211,7 @@ use sessions::{Coordinator, SessionAction};
 
 enum Background {
     Management(management::Completion),
+    DisplayControl(Box<graphical_ui::Completion>),
     Resize(management::Completion),
     SessionStop(Result<()>),
     Recovery(Box<recovery_ui::Completion>),
@@ -247,6 +253,7 @@ enum PointerCapture {
     Resize,
     SidebarResize { size: Size, offset: i32 },
     Pane(Arc<PointerOrigin>),
+    Graphical,
     Selection(Arc<PointerOrigin>),
     ChatSelection,
     ChatDivider,
@@ -382,7 +389,13 @@ impl Attached {
             .map(Some)
     }
 }
+const CLIPBOARD_CHOICES: ChoiceLabels = ChoiceLabels {
+    cancel: "Deny",
+    affirm: "Allow",
+};
+
 struct DeviceConsent {
+    choices: ChoiceRow,
     pane: String,
     view: String,
     state: Consent,
@@ -564,6 +577,9 @@ struct App {
     views: HashMap<String, Attached>,
     display_runtime: Option<String>,
     graphical_views: HashMap<String, GraphicalView>,
+    display_input: Option<graphical_input::Input>,
+    display_release_error: Arc<Mutex<Option<anyhow::Error>>>,
+    submitted_display: Option<(pixel_view::Fit, bkpr_protocol::display::DisplayGeometry)>,
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
@@ -572,6 +588,8 @@ struct App {
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
     selection_epoch: u64,
+    modal_epoch: u64,
+    external_warning_presented: bool,
     responses: Vec<DeviceResponse>,
     held: HashMap<String, HeldKey>,
     role_keys: std::collections::HashSet<String>,
@@ -630,6 +648,13 @@ impl App {
         self.chat.cancel_button_press();
         self.chat.cancel_editor_press();
         self.recovery.cancel_button_press();
+        if let Some(form) = &mut self.state.form {
+            form.choices.cancel_press();
+        }
+        if let Some(consent) = &mut self.consent {
+            consent.choices.cancel_press();
+        }
+        self.roles.choices.cancel_press();
         if let Some(finder) = &mut self.finder {
             finder.cancel_copy_press();
         }
@@ -748,6 +773,7 @@ impl App {
     }
 
     fn open_diagnostic(&mut self, id: diagnostics::DiagnosticId) -> Result<()> {
+        self.retire_display_inspection();
         self.cancel_button_presses();
         self.state.prefix = false;
         self.diagnostic_view = Some(diagnostics::Viewer::new(id));
@@ -836,7 +862,12 @@ impl App {
     }
 
     fn begin_modal(&mut self) {
+        self.retire_display_inspection();
+        self.external_warning_presented = false;
         self.cancel_recovery();
+        if let Some(input) = self.display_input.as_mut() {
+            input.release();
+        }
         self.restore_theme_preview();
         if self.state.form.is_none() && !self.picker_open() {
             self.overlays.remove("ui:modal");
@@ -1011,9 +1042,11 @@ impl App {
         };
         let mut actions = Vec::new();
         let native = matches!(target.node, TreeNode::Native(_));
+        let graphical = matches!(&target.node, TreeNode::Native(SidebarTarget::Pane { pane, .. })
+            if session.registry.graphical_panes.iter().any(|entry| &entry.id == pane));
         if native {
             actions.push(item("󰏌", "Open", Action::ActivateSelected));
-            if !self.options.read_only {
+            if !self.options.read_only && !graphical {
                 actions.push(item("󰏫", "Rename", Action::RenameSelected));
             }
         }
@@ -1050,6 +1083,25 @@ impl App {
                 }
                 _ => {}
             }
+            if matches!(
+                target.node,
+                TreeNode::Native(SidebarTarget::Pane { .. } | SidebarTarget::Window { .. })
+            ) {
+                actions.push(item("󰍹", "Attach display", Action::AttachDisplay));
+                actions.push(item("󰐕", "Launch graphical app", Action::LaunchDisplay));
+            }
+            if graphical {
+                actions.push(item(
+                    "󰍹",
+                    "Take display control",
+                    Action::TakeDisplayControl,
+                ));
+                actions.push(item(
+                    "󰁍",
+                    "Grant display control",
+                    Action::GrantDisplayControl,
+                ));
+            }
             if native {
                 actions.push(item("󰅖", "Close", Action::CloseSelected));
             } else if !empty && session.can_stop {
@@ -1061,6 +1113,7 @@ impl App {
         let Some(placement) = widget.placement(size) else {
             return;
         };
+        self.retire_display_inspection();
         self.overlays.remove(crate::popover::SURFACE_ID);
         self.overlays
             .present(SIDEBAR_MENU, placement, OverlayPolicy::MODAL, None);
@@ -1133,6 +1186,18 @@ impl App {
 
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
         use crate::keyguide::Action;
+        if matches!(action, Action::AttachDisplay | Action::LaunchDisplay) {
+            return !self.options.read_only
+                && self.display_runtime.is_some()
+                && (self.state.sidebar.active
+                    || self.state.current_window(&self.registry).is_some());
+        }
+        if matches!(
+            action,
+            Action::TakeDisplayControl | Action::GrantDisplayControl
+        ) {
+            return !self.options.read_only && self.focused_display_target().is_some();
+        }
         if action == Action::ShowDiagnostics {
             return self.latest_diagnostic().is_some();
         }
@@ -1172,6 +1237,25 @@ impl App {
         }
         if self.image_viewer.is_some() {
             return action == Action::Cancel;
+        }
+        if !self.clipboard_prompt_open()
+            && self.role_prompt().is_some()
+            && matches!(
+                action,
+                Action::CycleChoice
+                    | Action::ActivateChoice
+                    | Action::ApproveRole
+                    | Action::DenyRole
+            )
+        {
+            return self.roles.choices_actionable();
+        }
+        if matches!(action, Action::CycleChoice | Action::ActivateChoice) {
+            return self.consent_prompt_open()
+                || self.state.form.as_ref().is_some_and(|form| {
+                    form.kind.choices().is_some()
+                        && (form.can_dismiss() || form.can_affirm(self.options.read_only))
+                });
         }
         if let Some(form) = &self.state.form {
             if action == Action::Cancel {
@@ -1344,6 +1428,12 @@ impl App {
                 | FormKind::ConfirmClipboardPaths(_) => ModalContext::Confirmation,
                 FormKind::ProjectDetails => ModalContext::Details,
                 FormKind::ReopenPane { .. } => ModalContext::Chooser,
+                FormKind::CreateDisplay { managed: true, .. } => ModalContext::Create,
+                FormKind::CreateDisplay { managed: false, .. } => ModalContext::Edit,
+                FormKind::CloseDisplay { .. } | FormKind::DisplayControl { grant: false, .. } => {
+                    ModalContext::Confirmation
+                }
+                FormKind::DisplayControl { grant: true, .. } => ModalContext::Chooser,
             })
         } else if self.finder.is_some() {
             Some(ModalContext::Finder)
@@ -1614,6 +1704,8 @@ impl App {
                     FormKind::TerminatePane | FormKind::CloseWorkspace | FormKind::CloseWindow,
                 ) => (88, 9),
                 Some(FormKind::ReopenPane { .. }) => (100, 12),
+                Some(FormKind::CreateDisplay { .. } | FormKind::CloseDisplay { .. }) => (88, 12),
+                Some(FormKind::DisplayControl { .. }) => (96, screen.rows.min(14)),
                 Some(FormKind::StopSession(_)) => (112, 20),
                 Some(FormKind::ConfirmClipboardPaths(_)) => {
                     (screen.cols, screen.rows.saturating_sub(4))
@@ -1637,6 +1729,21 @@ impl App {
         if !matches!(kind, FormKind::StopSession(_)) {
             self.socket.ensure_live()?;
         }
+        let directory = if kind.has_directory() {
+            let defaults = self.defaults()?;
+            Some(if matches!(kind, FormKind::CreateWindow) {
+                self.state
+                    .focused
+                    .as_ref()
+                    .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
+                    .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
+                    .unwrap_or_else(|| defaults.cwd.clone())
+            } else {
+                defaults.cwd.clone()
+            })
+        } else {
+            None
+        };
         self.begin_modal();
         self.finder = None;
         self.popover.hide();
@@ -1683,21 +1790,64 @@ impl App {
                 }
                 _ => None,
             });
-        let defaults = self.defaults()?;
-        let directory = if matches!(kind, FormKind::CreateWindow) {
-            self.state
-                .focused
-                .as_ref()
-                .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
-                .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
-                .unwrap_or_else(|| defaults.cwd.clone())
-        } else {
-            defaults.cwd.clone()
-        };
         self.state.open(kind, value);
         let form = self.state.form.as_mut().unwrap();
-        form.fields.inherit_directory(directory);
+        if let Some(directory) = directory {
+            form.fields.inherit_directory(directory);
+        }
         form.target = target;
+        Ok(())
+    }
+
+    fn open_display_form(&mut self, managed: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self.options.read_only,
+            "read-only client cannot add displays"
+        );
+        let placement = GraphicalPlacement {
+            session_instance_id: self
+                .display_runtime
+                .clone()
+                .context("display attachment unavailable")?,
+            workspace_id: self
+                .state
+                .current(&self.registry)
+                .context("no owning workspace")?
+                .id
+                .clone(),
+            window_id: self
+                .state
+                .current_window(&self.registry)
+                .context("no owning window")?
+                .id
+                .clone(),
+            expected_revision: self
+                .state
+                .current_window(&self.registry)
+                .context("no owning window")?
+                .revision,
+            split: self.state.focused.clone().map(|pane_id| GraphicalSplit {
+                pane_id,
+                axis: Axis::Horizontal,
+                ratio: 500,
+            }),
+        };
+        self.open_form(
+            FormKind::CreateDisplay { placement, managed },
+            String::new(),
+        )?;
+        let fields = &mut self.state.form.as_mut().unwrap().fields;
+        fields.primary_label = Some(if managed {
+            "Shell command (on owning host)"
+        } else {
+            fields.warning = Some(&[
+                "Observation only.",
+                "Enable shared viewing on the RFB server.",
+                "If it ignores Bkpr's shared-view request,",
+                "attaching may disconnect existing viewers.",
+            ]);
+            "Absolute RFB Unix socket on owning host"
+        });
         Ok(())
     }
     fn focus(&mut self, pane: String) {
@@ -1819,6 +1969,9 @@ impl App {
                     | management::Command::Create { .. }
                     | management::Command::CreateWindow { .. }
                     | management::Command::Reopen { .. }
+                    | management::Command::Single(
+                        Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
+                    )
             );
         let scope = match &command {
             management::Command::Spawn { window, .. } => format!("window:{}", window.id),
@@ -1837,6 +1990,14 @@ impl App {
                 | Operation::LayoutUpdate { window_id, .. } => format!("window:{window_id}"),
                 Operation::PaneRename { pane_id, .. } | Operation::PaneTerminate { pane_id } => {
                     format!("pane:{pane_id}")
+                }
+                Operation::GraphicalAttach {
+                    spec: GraphicalAttachSpec { placement, .. },
+                }
+                | Operation::GraphicalLaunch {
+                    spec: GraphicalLaunchSpec { placement, .. },
+                } => {
+                    format!("window:{}", placement.window_id)
                 }
                 _ => bail!("unsupported interactive management operation"),
             },
@@ -1943,11 +2104,15 @@ impl App {
                 &mut projected,
             );
             if projected.contains(&selection.pane)
-                && self.registry.panes.iter().any(|pane| {
+                && (self.registry.panes.iter().any(|pane| {
                     pane.id == selection.pane
                         && pane.workspace_id.as_ref() == Some(&selection.workspace)
                         && pane.window_id.as_ref() == Some(&selection.window)
-                })
+                }) || self.registry.graphical_panes.iter().any(|pane| {
+                    pane.id == selection.pane
+                        && pane.workspace_id == selection.workspace
+                        && pane.window_id == selection.window
+                }))
             {
                 self.chat.close();
                 self.state.switch(selection.workspace, &self.registry);
@@ -2023,6 +2188,11 @@ impl App {
                     }
                     self.accept_management(result, intent);
                     self.notify(format!("{} completed", completion.key));
+                }
+                Ok(Background::DisplayControl(result)) => {
+                    if let Err(error) = self.complete_display_control(*result, form_pending) {
+                        self.report_failure("Couldn't update display control.", &error);
+                    }
                 }
                 Ok(Background::Resize(_)) => bail!("resize completion lost its captured intent"),
                 Ok(Background::SessionStop(_)) => {
@@ -3185,8 +3355,8 @@ impl App {
         }
         self.notify_focus()
     }
-    fn focused_application(&self) -> Option<(String, String)> {
-        if self.host_focused
+    fn application_has_focus(&self) -> bool {
+        self.host_focused
             && self.state.form.is_none()
             && !self.picker_open()
             && self.image_viewer.is_none()
@@ -3195,14 +3365,16 @@ impl App {
             && self.sidebar_menu.is_none()
             && !self.search_open()
             && !self.consent_prompt_open()
-        {
-            self.active()
-        } else {
-            None
-        }
+    }
+
+    fn focused_application(&self) -> Option<(String, String)> {
+        self.application_has_focus()
+            .then(|| self.active())
+            .flatten()
     }
 
     fn notify_focus(&mut self) -> Result<()> {
+        self.settle_display_focus();
         let focused = self.focused_application();
         if focused != self.notified_focus
             && let Some(previous) = self.notified_focus.take()
@@ -3352,20 +3524,32 @@ impl App {
         )
     }
     fn show_existing(&mut self, pane: String) -> Result<()> {
-        let owner = self
+        let display = self
             .registry
-            .panes
+            .graphical_panes
             .iter()
-            .find(|entry| entry.id == pane)
-            .context("terminal no longer exists")?;
-        let workspace_id = owner
-            .workspace_id
-            .clone()
-            .context("administrative terminal has no owning workspace")?;
-        let window_id = owner
-            .window_id
-            .clone()
-            .context("terminal has no owning window")?;
+            .find(|entry| entry.id == pane);
+        let graphical = display.is_some();
+        let (workspace_id, window_id) = if let Some(display) = display {
+            (display.workspace_id.clone(), display.window_id.clone())
+        } else {
+            let owner = self
+                .registry
+                .panes
+                .iter()
+                .find(|entry| entry.id == pane)
+                .context("terminal no longer exists")?;
+            (
+                owner
+                    .workspace_id
+                    .clone()
+                    .context("administrative terminal has no owning workspace")?,
+                owner
+                    .window_id
+                    .clone()
+                    .context("terminal has no owning window")?,
+            )
+        };
         let window = self
             .registry
             .workspaces
@@ -3384,10 +3568,20 @@ impl App {
         leaves(window.layout.as_ref(), &mut visible);
         if !visible.contains(&pane) {
             if self.options.read_only {
-                bail!("read-only client cannot restore a removed terminal projection");
+                bail!("read-only client cannot restore a removed pane projection");
             }
             let target = self.state.focused.as_deref().unwrap_or("");
-            let layout = split_leaf(window.layout, target, &pane, Axis::Horizontal);
+            let layout = if graphical {
+                crate::controller::split_owned_leaf(
+                    window.layout,
+                    target,
+                    &pane,
+                    Axis::Horizontal,
+                    true,
+                )
+            } else {
+                split_leaf(window.layout, target, &pane, Axis::Horizontal)
+            };
             return self.manage(
                 management::Command::Single(Operation::LayoutUpdate {
                     workspace_id: workspace_id.clone(),
@@ -3683,7 +3877,11 @@ impl App {
             }
             let allowed = self.options.clipboard_policy == "allow"
                 || matches!(pending.request.operation, ClipboardOperation::Write { .. });
+            if !allowed {
+                self.retire_display_inspection();
+            }
             self.consent = Some(DeviceConsent {
+                choices: ChoiceRow::default(),
                 pane,
                 view,
                 reply: None,
@@ -3725,6 +3923,7 @@ impl App {
                     .context("enhanced paste listing lost its origin")?;
                 consent.allowed = true;
                 self.consent = Some(DeviceConsent {
+                    choices: ChoiceRow::default(),
                     pane,
                     view,
                     state: consent,
@@ -3782,6 +3981,59 @@ impl App {
         }
         Ok(())
     }
+    fn choose_clipboard(&mut self, choice: Choice) -> Result<()> {
+        if self.clipboard_prompt_open() {
+            match choice {
+                Choice::Cancel => self.finish_consent(ClipboardResponse::denied())?,
+                Choice::Affirm => {
+                    let consent = self.consent.as_mut().unwrap();
+                    consent.choices.cancel_press();
+                    consent.state.allowed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn form_choice_enabled(form: &Form, size: Size, read_only: bool) -> [bool; 2] {
+        let visible = match &form.kind {
+            FormKind::ConfirmClipboardPaths(paths) => clipboard_paths_visible(size, paths),
+            _ => true,
+        };
+        [form.can_dismiss(), form.can_affirm(read_only) && visible]
+    }
+
+    fn choose_form(&mut self, choice: Choice, size: Size) {
+        match choice {
+            Choice::Cancel => self.cancel_modal(),
+            Choice::Affirm => {
+                let local = self.modal_geometry(size).1.size(size);
+                if let Some(form) = &mut self.state.form
+                    && Self::form_choice_enabled(form, local, self.options.read_only)[1]
+                {
+                    form.choices.cancel_press();
+                    form.confirmed = true;
+                    self.submit_form(size);
+                }
+            }
+        }
+    }
+
+    fn submit_form(&mut self, size: Size) {
+        if let Err(error) = self.apply_form(size) {
+            let ambiguous = transport::outcome_unknown(&error);
+            self.report_failure("Couldn't complete this action.", &error);
+            if let Some(form) = &mut self.state.form {
+                form.ambiguous |= ambiguous;
+                form.error = Some(if ambiguous {
+                    "The result couldn't be confirmed. Don't repeat this action.".into()
+                } else {
+                    "Couldn't complete this action. Ctrl-b ! opens diagnostics.".into()
+                });
+            }
+        }
+    }
+
     fn apply_form(&mut self, size: Size) -> Result<()> {
         let Some(form) = self.state.form.as_ref().cloned() else {
             return Ok(());
@@ -3952,6 +4204,74 @@ impl App {
                     title: form.fields.primary.value,
                 })?;
             }
+            FormKind::CreateDisplay { placement, managed } => {
+                anyhow::ensure!(
+                    !self.options.read_only,
+                    "read-only client cannot add displays"
+                );
+                let operation = if managed {
+                    anyhow::ensure!(
+                        !form.fields.primary.value.trim().is_empty(),
+                        "enter a shell command"
+                    );
+                    let cwd = form.fields.directory();
+                    Operation::GraphicalLaunch {
+                        spec: GraphicalLaunchSpec {
+                            placement,
+                            title: "Graphical app".into(),
+                            argv: Vec::new(),
+                            shell_command: Some(form.fields.primary.value),
+                            cwd,
+                            width: 1280,
+                            height: 720,
+                        },
+                    }
+                } else {
+                    anyhow::ensure!(
+                        self.external_warning_presented,
+                        "show the external display warning before attaching"
+                    );
+                    Operation::GraphicalAttach {
+                        spec: GraphicalAttachSpec {
+                            placement,
+                            title: "External display".into(),
+                            socket: std::path::PathBuf::from(&form.fields.primary.value),
+                        },
+                    }
+                };
+                self.operation(operation)?;
+            }
+            FormKind::CloseDisplay { pane } => {
+                if form.confirmed && !self.options.read_only {
+                    self.operation(Operation::PaneTerminate { pane_id: pane })?;
+                }
+            }
+            FormKind::DisplayControl {
+                target,
+                control,
+                agents,
+                grant,
+            } => {
+                let action = if grant {
+                    let (_, agent) = agents
+                        .get(form.selection)
+                        .context("no selected agent binding")?;
+                    bkpr_protocol::display::DisplayAction::Grant {
+                        expected_revision: control.revision,
+                        agent: agent.clone(),
+                    }
+                } else {
+                    anyhow::ensure!(form.confirmed, "takeover not confirmed");
+                    bkpr_protocol::display::DisplayAction::Takeover {
+                        expected_revision: control.revision,
+                    }
+                };
+                self.queue_display_control(
+                    target,
+                    action,
+                    graphical_ui::Stage::Changed { takeover: !grant },
+                )?;
+            }
             FormKind::TerminatePane => {
                 if form.confirmed {
                     if self.options.read_only {
@@ -4097,6 +4417,20 @@ impl App {
                 }
             }
             SidebarTarget::Pane { pane, .. } => {
+                if let Some(display) = self
+                    .registry
+                    .graphical_panes
+                    .iter()
+                    .find(|entry| entry.id == *pane && entry.workspace_id == workspace.id)
+                {
+                    anyhow::ensure!(close, "graphical display renaming is not available");
+                    return self.open_form(
+                        FormKind::CloseDisplay {
+                            pane: display.id.clone(),
+                        },
+                        String::new(),
+                    );
+                }
                 let pane = self
                     .registry
                     .panes
@@ -4151,6 +4485,10 @@ impl App {
                 | Action::CreateTerminal
                 | Action::RenameSelected
                 | Action::CloseSelected
+                | Action::AttachDisplay
+                | Action::LaunchDisplay
+                | Action::TakeDisplayControl
+                | Action::GrantDisplayControl
                 | Action::StopSession
                 | Action::ReopenPane
                 | Action::SplitHorizontal
@@ -4197,25 +4535,36 @@ impl App {
                     self.state.switch_window(window.clone(), &self.registry);
                 }
                 SidebarTarget::Pane { workspace, pane } => {
-                    let pane = self
+                    if let Some(display) = self
                         .registry
-                        .panes
+                        .graphical_panes
                         .iter()
-                        .find(|entry| {
-                            entry.id == *pane && entry.workspace_id.as_ref() == Some(workspace)
-                        })
-                        .context("selected terminal no longer exists")?;
-                    let window = pane
-                        .window_id
-                        .clone()
-                        .context("selected terminal has no window")?;
-                    if !self.state.current(&self.registry).is_some_and(|workspace| {
-                        workspace.windows.iter().any(|entry| entry.id == window)
-                    }) {
-                        bail!("selected terminal's owning window no longer exists");
+                        .find(|entry| entry.id == *pane && &entry.workspace_id == workspace)
+                    {
+                        self.state
+                            .switch_window(display.window_id.clone(), &self.registry);
+                        self.state.focus(display.id.clone());
+                    } else {
+                        let pane = self
+                            .registry
+                            .panes
+                            .iter()
+                            .find(|entry| {
+                                entry.id == *pane && entry.workspace_id.as_ref() == Some(workspace)
+                            })
+                            .context("selected terminal no longer exists")?;
+                        let window = pane
+                            .window_id
+                            .clone()
+                            .context("selected terminal has no window")?;
+                        if !self.state.current(&self.registry).is_some_and(|workspace| {
+                            workspace.windows.iter().any(|entry| entry.id == window)
+                        }) {
+                            bail!("selected terminal's owning window no longer exists");
+                        }
+                        self.state.switch_window(window, &self.registry);
+                        self.state.focus(pane.id.clone());
                     }
-                    self.state.switch_window(window, &self.registry);
-                    self.state.focus(pane.id.clone());
                 }
             }
             self.state.sidebar.select(target.clone());
@@ -4228,6 +4577,12 @@ impl App {
             }
             Action::RenameSelected => self.edit_sidebar(false)?,
             Action::CloseSelected => self.edit_sidebar(true)?,
+            Action::AttachDisplay | Action::LaunchDisplay => {
+                self.open_display_form(action == Action::LaunchDisplay)?
+            }
+            Action::TakeDisplayControl | Action::GrantDisplayControl => {
+                self.inspect_display_control(action == Action::GrantDisplayControl)?
+            }
             Action::CreateWorkspace => self.open_form(FormKind::CreateWorkspace, String::new())?,
             Action::CreateTerminal => self.open_form(FormKind::CreateWindow, String::new())?,
             Action::ProjectDetails => self.open_form(FormKind::ProjectDetails, String::new())?,
@@ -4450,6 +4805,7 @@ impl App {
             _ => {}
         }
         if event.action == KeyAction::Release {
+            self.display_key(&event);
             self.search_release(&event.key);
             if let Some(held) = self.held.get_mut(&event.key) {
                 held.release = event;
@@ -4587,12 +4943,21 @@ impl App {
             use crate::keyguide::{self, Action, Context};
             self.state.suppressed.insert(event.key.clone());
             match keyguide::lookup(Context::ClipboardConsent, &event) {
-                Some(Action::AllowClipboard) => {
-                    self.consent.as_mut().unwrap().state.allowed = true;
-                    self.begin_consent(out)?;
+                Some(Action::AllowClipboard) => self.choose_clipboard(Choice::Affirm)?,
+                Some(Action::DenyClipboard) => self.choose_clipboard(Choice::Cancel)?,
+                Some(Action::CycleChoice) => self.consent.as_mut().unwrap().choices.cycle(),
+                Some(Action::ActivateChoice) => {
+                    let choice = self.consent.as_ref().unwrap().choices.selected();
+                    self.choose_clipboard(choice)?;
                 }
-                Some(Action::DenyClipboard) => self.finish_consent(ClipboardResponse::denied())?,
                 _ => {}
+            }
+            if self
+                .consent
+                .as_ref()
+                .is_some_and(|consent| consent.state.allowed)
+            {
+                self.begin_consent(out)?;
             }
             return Ok(false);
         }
@@ -4606,7 +4971,15 @@ impl App {
             }
             use crate::keyguide::{HistoryAction, Navigation};
             if event.action == KeyAction::Press {
-                match keyguide::lookup(Context::RoleConsent, &event) {
+                match keyguide::lookup_with(Context::RoleConsent, &event, |action| {
+                    !matches!(
+                        action,
+                        Action::CycleChoice
+                            | Action::ActivateChoice
+                            | Action::ApproveRole
+                            | Action::DenyRole
+                    ) || self.roles.choices_actionable()
+                }) {
                     Some(Action::Cancel) => self.roles.dismiss(),
                     Some(Action::Navigate(Navigation::Previous)) => self.roles.scroll(-1, false),
                     Some(Action::Navigate(Navigation::Next)) => self.roles.scroll(1, false),
@@ -4614,6 +4987,10 @@ impl App {
                     Some(Action::History(HistoryAction::PageDown)) => self.roles.scroll(1, true),
                     Some(Action::ApproveRole) => self.decide_role(true),
                     Some(Action::DenyRole) => self.decide_role(false),
+                    Some(Action::CycleChoice) => self.roles.choices.cycle(),
+                    Some(Action::ActivateChoice) => {
+                        self.decide_role(self.roles.choices.selected() == Choice::Affirm);
+                    }
                     _ => {}
                 }
             }
@@ -4665,6 +5042,15 @@ impl App {
                 self.cancel_modal();
                 return Ok(false);
             }
+            if context == Context::Confirmation {
+                match action {
+                    Some(Action::Submit) => self.choose_form(Choice::Affirm, size),
+                    Some(Action::ActivateChoice) => self.choose_form(form.choices.selected(), size),
+                    Some(Action::CycleChoice) => self.state.form.as_mut().unwrap().choices.cycle(),
+                    _ => {}
+                }
+                return Ok(false);
+            }
             if form.pending.is_some()
                 || form.ambiguous
                 || (matches!(form.kind, FormKind::StopSession(_)) && form.error.is_some())
@@ -4672,21 +5058,7 @@ impl App {
                 return Ok(false);
             }
             if action == Some(Action::Submit) {
-                if context == Context::Confirmation {
-                    self.state.form.as_mut().unwrap().confirmed = true;
-                }
-                if let Err(error) = self.apply_form(size) {
-                    let ambiguous = transport::outcome_unknown(&error);
-                    self.report_failure("Couldn't complete this action.", &error);
-                    if let Some(form) = &mut self.state.form {
-                        form.ambiguous |= ambiguous;
-                        form.error = Some(if ambiguous {
-                            "The result couldn't be confirmed. Don't repeat this action.".into()
-                        } else {
-                            "Couldn't complete this action. Ctrl-b ! opens diagnostics.".into()
-                        });
-                    }
-                }
+                self.submit_form(size);
                 return Ok(false);
             }
             let form_size = self.modal_geometry(size).1.size(size);
@@ -4697,6 +5069,7 @@ impl App {
                         project_detail_lines(form_size, form, &self.registry).len()
                     }
                     FormKind::ReopenPane { .. } => 2,
+                    FormKind::DisplayControl { ref agents, .. } => agents.len(),
                     _ => 0,
                 };
                 let last = count.saturating_sub(1);
@@ -4711,7 +5084,7 @@ impl App {
                 };
             } else if matches!(context, Context::Create | Context::Edit) {
                 form.error = None;
-                form.fields.edit(&event, context == Context::Create);
+                form.fields.edit(&event, form.kind.has_directory());
             }
             return Ok(false);
         }
@@ -4825,6 +5198,10 @@ impl App {
                     self.open_form(FormKind::ProjectDetails, String::new())?
                 }
                 Some(Action::ReopenPane) => self.confirm_reopen()?,
+                Some(Action::AttachDisplay) => self.open_display_form(false)?,
+                Some(Action::LaunchDisplay) => self.open_display_form(true)?,
+                Some(Action::TakeDisplayControl) => self.inspect_display_control(false)?,
+                Some(Action::GrantDisplayControl) => self.inspect_display_control(true)?,
                 Some(Action::SplitHorizontal) => self.spawn(size, Axis::Horizontal)?,
                 Some(Action::SplitVertical) => self.spawn(size, Axis::Vertical)?,
                 Some(Action::RemovePaneFromLayout) => {
@@ -4907,6 +5284,15 @@ impl App {
         if self.history_key(&event, rects)? {
             return Ok(false);
         }
+        if self
+            .state
+            .focused
+            .as_ref()
+            .is_some_and(|id| self.graphical_views.contains_key(id))
+        {
+            self.display_key(&event);
+            return Ok(false);
+        }
         if !self.options.read_only {
             self.notify_focus()?;
             let target = if event.action == KeyAction::Repeat {
@@ -4960,6 +5346,7 @@ impl App {
             self.notify("Image viewing requires Kitty graphics support".into());
             return Ok(());
         }
+        self.retire_display_inspection();
         self.image_viewer = Some(image_viewer::ImageViewer::new(image));
         self.state.prefix = false;
         self.clear_tree_pointer();
@@ -5025,6 +5412,28 @@ impl App {
             (event_button, action)
         });
         let point = (mouse.x, mouse.y);
+        if matches!(self.pointer_capture, Some(PointerCapture::Graphical)) {
+            if !wheel {
+                self.last_button = button;
+            }
+            if self
+                .display_input
+                .as_ref()
+                .is_some_and(|input| input.pointer_held())
+                && let Some(pane) = self.state.focused.clone()
+            {
+                self.display_pointer(hits, &pane, point, event_button, action);
+            }
+            if action == MouseAction::Release
+                && self
+                    .display_input
+                    .as_ref()
+                    .is_none_or(|input| !input.pointer_held())
+            {
+                self.pointer_capture = None;
+            }
+            return Ok(());
+        }
         let scene_target = hits.hit_test(mouse.x, mouse.y);
         let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
@@ -5264,51 +5673,60 @@ impl App {
             let route = self
                 .overlays
                 .route_pointer(mouse.x, mouse.y, phase, event_button);
-            if self.role_prompt().is_some()
-                && matches!(
-                    route,
-                    PointerRoute::Target {
-                        id: "ui:modal",
-                        content: true
+            let in_modal = matches!(
+                route,
+                PointerRoute::Target {
+                    id: "ui:modal",
+                    content: true
+                }
+            ) && scene_target == Some("ui:modal");
+            let modal_point = in_modal.then_some(point);
+            if self.clipboard_prompt_open() {
+                let consent = self.consent.as_mut().unwrap();
+                if let Some(choice) =
+                    consent
+                        .choices
+                        .pointer(modal_point, event_button, action, [true; 2])
+                {
+                    self.choose_clipboard(choice)?;
+                }
+                if in_modal {
+                    return Ok(());
+                }
+            } else if self.role_prompt().is_some() {
+                if in_modal {
+                    match event_button {
+                        MouseButton::WheelUp => self.roles.scroll(-3, false),
+                        MouseButton::WheelDown => self.roles.scroll(3, false),
+                        _ => {}
                     }
-                )
-            {
-                self.button_pointer = Some(("ui:modal", point));
-                match event_button {
-                    MouseButton::WheelUp => self.roles.scroll(-3, false),
-                    MouseButton::WheelDown => self.roles.scroll(3, false),
-                    _ => {}
+                }
+                if let Some(approve) = self.roles.pointer(modal_point, event_button, action) {
+                    self.decide_role(approve);
+                }
+                if in_modal {
+                    return Ok(());
                 }
             }
-            if self.role_prompt().is_some()
-                && event_button == MouseButton::Left
-                && matches!(action, MouseAction::Press | MouseAction::Release)
+            if !consent_open
+                && let Some(form) = self.state.form.as_mut()
+                && form.kind.choices().is_some()
             {
-                let hit = self.overlays.layer("ui:modal").and_then(|layer| {
-                    if !matches!(
-                        route,
-                        PointerRoute::Target {
-                            id: "ui:modal",
-                            content: true
-                        }
-                    ) {
-                        return None;
-                    }
-                    let body = layer.placement.content;
-                    if !body.contains(mouse.x, mouse.y) {
-                        return None;
-                    }
-                    roles_ui::buttons(body.width, body.height)
-                        .into_iter()
-                        .find_map(|(rect, _, choice)| {
-                            rect.contains(mouse.x - body.x, mouse.y - body.y)
-                                .then_some(choice)
-                        })
-                });
-                if let Some(choice) = self.roles.pointer(hit, action == MouseAction::Release) {
-                    self.decide_role(choice);
+                let local = self
+                    .overlays
+                    .layer("ui:modal")
+                    .map(|layer| layer.placement.content.size(size))
+                    .unwrap_or(size);
+                let enabled = Self::form_choice_enabled(form, local, self.options.read_only);
+                if let Some(choice) =
+                    form.choices
+                        .pointer(modal_point, event_button, action, enabled)
+                {
+                    self.choose_form(choice, size);
                 }
-                return Ok(());
+                if in_modal {
+                    return Ok(());
+                }
             }
             if primary_release
                 && (consent_open
@@ -5731,6 +6149,21 @@ impl App {
         let Some((pane, rect)) = target else {
             return Ok(());
         };
+        if origin.is_none() && self.graphical_views.contains_key(pane) {
+            if action == MouseAction::Press && event_button == MouseButton::Left {
+                self.leave_sidebar();
+                self.focus(pane.clone());
+            }
+            self.display_pointer(hits, pane, point, event_button, action);
+            if self
+                .display_input
+                .as_ref()
+                .is_some_and(|input| input.pointer_held())
+            {
+                self.pointer_capture = Some(PointerCapture::Graphical);
+            }
+            return Ok(());
+        }
         if origin.is_none()
             && action == MouseAction::Motion
             && event_button == MouseButton::None
@@ -6085,12 +6518,17 @@ impl App {
             views: HashMap::new(),
             display_runtime: None,
             graphical_views: HashMap::new(),
+            display_input: None,
+            display_release_error: Default::default(),
+            submitted_display: None,
             pane_feedback: HashMap::new(),
             retiring: Vec::new(),
             retiring_candidates: Vec::new(),
             jobs,
             management: HashMap::new(),
             selection_epoch: 0,
+            modal_epoch: 0,
+            external_warning_presented: false,
             responses: Vec::new(),
             held: HashMap::new(),
             role_keys: Default::default(),
@@ -6724,6 +7162,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let mut modal_graphical = false;
             let mut channel_choice_rect = None;
             let mut role_presented = None;
+            let mut external_warning_visible = false;
             if let Some((outer, _)) = placement
                 && let Some(layout) = &picker_cards
             {
@@ -6881,14 +7320,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let pointer = app.button_pointer.and_then(|(id, (x, y))| {
                     (id == "ui:modal" && inner.contains(x, y)).then(|| (x - inner.x, y - inner.y))
                 });
-                if let Some(prompt) = app.role_prompt() {
+                let mut place = graphics.form_control_painter();
+                let mut choice_face = |frame: &mut Frame, rect, state, choice: Choice| {
+                    place(frame, rect, state, choice.into())
+                };
+                if role_open {
+                    let view = app.roles.view();
+                    let (prompt, choices) = app.roles.prompt_choices();
                     role_presented = Some(role_paint.paint(
                         &mut popup_surface,
-                        local,
+                        (inner, size),
                         &theme,
                         prompt,
-                        app.roles.view(),
-                        (pointer, graphics.button_painter(true)),
+                        view,
+                        (choices, &mut choice_face),
                     ));
                 } else if consent_open {
                     popup_surface.paint(
@@ -6917,6 +7362,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             },
                             role: Role::Warning,
                         }],
+                    );
+                    app.consent.as_mut().unwrap().choices.paint(
+                        &mut popup_surface.frame,
+                        inner,
+                        CLIPBOARD_CHOICES,
+                        theme.style(Role::Accent),
+                        [true; 2],
+                        &mut choice_face,
                     );
                 } else if let Some(picker) = &mut app.theme_picker {
                     picker.paint(
@@ -6966,9 +7419,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         app.options.read_only,
                         &graphics,
                     );
-                } else if let Some(form) = &app.state.form {
+                } else if let Some(form) = &mut app.state.form {
                     modal(&mut popup_surface, local, form, &app.registry);
                     theme_modal(&mut popup_surface, form_palette, form);
+                    external_warning_visible = form.fields.warning_fits(local);
+                    if let Some(labels) = form.kind.choices() {
+                        let enabled = App::form_choice_enabled(form, local, app.options.read_only);
+                        form.choices.paint(
+                            &mut popup_surface.frame,
+                            inner,
+                            labels,
+                            form_palette.style(Role::Accent),
+                            enabled,
+                            choice_face,
+                        );
+                    }
                 }
             }
             let menu_placement = if placement.is_none() && app.diagnostic_view.is_none() {
@@ -8288,8 +8753,31 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     Some(&tree_artwork),
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
-                if hits.is_none() {
-                    hits = Some(renderer.hit_map(&scene));
+                let submitted_display = app.display_input.as_ref().and_then(|input| {
+                    let pane = &input.target.pane_id;
+                    if !scene.surfaces.iter().enumerate().any(|(index, surface)| {
+                        surface.id == pane && renderer.pixel_view_presented(index)
+                    }) {
+                        return None;
+                    }
+                    let view = app.graphical_views.get(pane)?.view.as_ref()?;
+                    Some((view.scene()?.fit(), view.geometry()?))
+                });
+                let ready_hits = hits.is_none().then(|| renderer.hit_map(&scene));
+                app.external_warning_presented = external_warning_visible
+                    && app.image_viewer.is_none()
+                    && !app.diagnostic_active();
+                if ready_hits.is_some() {
+                    if submitted_display != app.submitted_display
+                        && let Some(input) = app.display_input.as_mut()
+                    {
+                        input.release();
+                    }
+                    app.submitted_display = submitted_display;
+                    app.settle_display_focus();
+                }
+                if let Some(ready_hits) = ready_hits {
+                    hits = Some(ready_hits);
                     if chat_rect.is_some() {
                         app.chat.attend(
                             chat_focused
@@ -8355,6 +8843,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 size
             };
             if geometry_changed {
+                if size != input_size {
+                    app.external_warning_presented = false;
+                    app.invalidate_display_submission();
+                }
                 composer_drop.retire(Some(app), terminal.drop_device(), &mut out)?;
                 app.roles.mark_presented(false);
                 app.composer_paths_presented(false);
@@ -8706,7 +9198,11 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         app.popover.refresh_receipt(owner, &target, known);
                         accumulate_cleanup(&mut cleanup, result.context(completion.key));
                     }
-                    Ok(Background::Management(_) | Background::Resize(_)) => {}
+                    Ok(
+                        Background::Management(_)
+                        | Background::Resize(_)
+                        | Background::DisplayControl(_),
+                    ) => {}
                     Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
@@ -9020,6 +9516,7 @@ pub(super) mod tests {
                     cwd: PathBuf::from("/fixture"),
                     home: PathBuf::from("/fixture/home"),
                     isolated_environment: true,
+                    shell: Some("/bin/sh".into()),
                 }),
                 registry,
                 state,
@@ -9028,12 +9525,17 @@ pub(super) mod tests {
                 views: HashMap::new(),
                 display_runtime: None,
                 graphical_views: HashMap::new(),
+                display_input: None,
+                display_release_error: Default::default(),
+                submitted_display: None,
                 pane_feedback: HashMap::new(),
                 retiring: Vec::new(),
                 retiring_candidates: Vec::new(),
                 jobs: jobs::Scope::new(8).unwrap(),
                 management: HashMap::new(),
                 selection_epoch: 0,
+                modal_epoch: 0,
+                external_warning_presented: false,
                 responses: Vec::new(),
                 held: HashMap::new(),
                 role_keys: Default::default(),
@@ -9914,6 +10416,7 @@ pub(super) mod tests {
     }
     fn consent(paste: bool) -> DeviceConsent {
         DeviceConsent {
+            choices: ChoiceRow::default(),
             pane: "origin-pane".into(),
             view: "origin-view".into(),
             reply: None,

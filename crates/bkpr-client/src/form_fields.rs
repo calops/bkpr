@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub struct FormFields {
     pub primary: TextInput,
     pub directory: TextInput,
+    pub(crate) primary_label: Option<&'static str>,
+    pub(crate) warning: Option<&'static [&'static str]>,
     active_directory: bool,
     inherited_directory: PathBuf,
 }
@@ -17,6 +19,8 @@ impl FormFields {
         Self {
             primary: TextInput::new(value, crate::TEXT_INPUT_LIMIT),
             directory: TextInput::new(String::new(), crate::TEXT_INPUT_LIMIT),
+            primary_label: None,
+            warning: None,
             active_directory: false,
             inherited_directory,
         }
@@ -58,6 +62,15 @@ impl FormFields {
             &mut self.primary
         }
     }
+    pub(crate) fn warning_fits(&self, size: Size) -> bool {
+        self.warning.is_some_and(|lines| {
+            lines.len() <= usize::from(size.rows.saturating_sub(4))
+                && lines
+                    .iter()
+                    .all(|line| bkpr_tui_framework::text_width(line) <= usize::from(size.cols))
+        })
+    }
+
     pub fn paint(
         &self,
         surface: &mut UiSurface,
@@ -110,6 +123,8 @@ impl FormFields {
                 1,
                 if showing_directory {
                     "Working directory".into()
+                } else if let Some(label) = self.primary_label {
+                    label.into()
                 } else if creation {
                     "Name (blank chooses automatically)".into()
                 } else {
@@ -142,6 +157,19 @@ impl FormFields {
             );
             if self.active_directory {
                 column = directory_column;
+            }
+        }
+        if let Some(warning) = self.warning {
+            if self.warning_fits(size) {
+                for (offset, line) in warning.iter().enumerate() {
+                    row(3 + offset as u16, (*line).into(), false);
+                }
+            } else if size.rows >= 5 {
+                row(
+                    3,
+                    "Resize to read the warning before attaching.".into(),
+                    false,
+                );
             }
         }
         if size.rows > 1
@@ -204,6 +232,11 @@ impl FormFields {
             row(3, Role::Muted);
             row(4, if pending { Role::Muted } else { Role::Panel });
             row(5, Role::Muted);
+        }
+        if self.warning.is_some() {
+            for y in 3..size.rows.saturating_sub(1) {
+                row(y, Role::Warning);
+            }
         }
         if size.rows > 1 && status_rows != 0 {
             row(

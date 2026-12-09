@@ -1,5 +1,5 @@
 use super::{
-    Control, Holder,
+    Control, Holder, Principal,
     caller::Caller,
     observe::Observation,
     observe_source::{self, Greeting, Update},
@@ -23,6 +23,7 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, sink},
     net::{UnixStream, unix::OwnedWriteHalf},
+    sync::{Notify, oneshot},
     time::{MissedTickBehavior, interval, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -52,20 +53,45 @@ enum Input {
 }
 
 struct Connection {
-    write: OwnedWriteHalf,
+    io: Arc<ConnectionIo>,
     generation: u64,
     geometry: DisplayGeometry,
     possible_input: bool,
+    release_pending: Option<HeldRelease>,
+    poll_after_release: bool,
+}
+
+struct ConnectionIo {
+    write: OwnedWriteHalf,
+    cleanup: Notify,
+}
+
+struct HeldRelease {
+    revision: u64,
+    receipt: Option<oneshot::Sender<()>>,
 }
 
 impl Connection {
     fn send(&mut self, event: DisplayInput) -> io::Result<()> {
-        let result = send_event(&self.write, event);
+        let result = send_event(&self.io.write, event);
         self.possible_input |= match &result {
             Ok(()) => true,
             Err(error) => error.kind() == io::ErrorKind::WriteZero,
         };
         result
+    }
+
+    fn require_released(&self) -> Result<()> {
+        ensure!(
+            self.release_pending.is_none(),
+            "display release is still pending"
+        );
+        Ok(())
+    }
+
+    fn defer_release(&mut self, revision: u64, receipt: Option<oneshot::Sender<()>>) {
+        self.release_pending = Some(HeldRelease { revision, receipt });
+        self.io.cleanup.notify_one();
     }
 }
 
@@ -82,6 +108,76 @@ impl State {
             self.control.retire_input();
         }
     }
+
+    fn release(
+        &mut self,
+        principal: Principal<'_>,
+        revision: u64,
+    ) -> Result<Option<oneshot::Receiver<()>>> {
+        let Input::Live(connection) = &mut self.input else {
+            bail!("managed display input path is not available");
+        };
+        connection.require_released()?;
+        let generation = connection.generation;
+        let mut write_error = None;
+        let result = self
+            .control
+            .release(principal, revision, connection.geometry, |event| {
+                connection.send(event).map_err(|error| {
+                    write_error = Some(error.kind());
+                    error.into()
+                })
+            });
+        match write_error {
+            Some(io::ErrorKind::WouldBlock) => {
+                let (receipt, result) = oneshot::channel();
+                connection.defer_release(revision, Some(receipt));
+                return Ok(Some(result));
+            }
+            Some(_) => self.retire_input(generation),
+            None => {}
+        }
+        result?;
+        Ok(None)
+    }
+
+    fn resume_release(&mut self, generation: u64) -> Result<bool> {
+        let Input::Live(connection) = &mut self.input else {
+            return Ok(true);
+        };
+        if connection.generation != generation {
+            return Ok(true);
+        }
+        let Some(pending) = connection.release_pending.as_ref() else {
+            return Ok(true);
+        };
+        ensure!(
+            self.control.revision == pending.revision,
+            "display release fence changed"
+        );
+        let result = self
+            .control
+            .resize(connection.geometry, |event| Ok(connection.send(event)?));
+        if let Err(error) = result {
+            return if would_block(&error) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        if let Some(receipt) = connection.release_pending.as_mut().unwrap().receipt.take() {
+            let _ = receipt.send(());
+        }
+        if connection.poll_after_release {
+            match write_packet(&connection.io.write, &PIXEL) {
+                Ok(()) => connection.poll_after_release = false,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        connection.release_pending = None;
+        Ok(true)
+    }
 }
 
 pub(crate) struct Resolved {
@@ -93,6 +189,7 @@ pub(crate) struct Resolved {
 
 pub(crate) struct Viewer {
     source: Arc<GraphicalSource>,
+    geometry: Option<DisplayGeometry>,
     caller: Caller,
     observation: Observation<UnixStream>,
 }
@@ -151,6 +248,13 @@ impl Resolved {
 
     pub(crate) async fn open(self) -> Result<Viewer> {
         let access = &self.source.access;
+        // Take this fence before connecting the observer. Sampling it after
+        // the greeting could stamp an old A baseline with the revision of a
+        // subsequent A–B–A resize.
+        let geometry = match &access.state.lock().unwrap().input {
+            Input::Live(connection) => Some(connection.geometry),
+            _ => None,
+        };
         let observation = tokio::select! {
             biased;
             _ = access.stopped.cancelled() => bail!("display source retired"),
@@ -162,6 +266,7 @@ impl Resolved {
         self.caller.principal()?;
         Ok(Viewer {
             source: self.source,
+            geometry,
             caller: self.caller,
             observation,
         })
@@ -190,6 +295,17 @@ impl Resolved {
                 .ensure_input(activate, self.source.connect_display())
                 .await?;
         }
+        if let DisplayAction::Release { control_revision } = self.action {
+            let pending = {
+                let mut state = access.state.lock().unwrap();
+                ensure!(!access.stopped.is_cancelled(), "display source retired");
+                state.release(self.caller.principal()?, control_revision)?
+            };
+            if let Some(receipt) = pending {
+                receipt.await.map_err(|_| uncertain_previous_input())?;
+            }
+            return Ok(DisplayResponse::Applied {});
+        }
         let mut state = access.state.lock().unwrap();
         ensure!(!access.stopped.is_cancelled(), "display source retired");
         let principal = self.caller.principal()?;
@@ -204,6 +320,12 @@ impl Resolved {
             Input::Uncertain => return Err(uncertain_previous_input()),
             _ => bail!("managed display input path is not available; take control to reconnect"),
         };
+        if inspect && connection.release_pending.is_some() {
+            let mut control = control.snapshot();
+            control.geometry = Some(connection.geometry);
+            return Ok(DisplayResponse::Control { control });
+        }
+        connection.require_released()?;
         let geometry = connection.geometry;
         let generation = connection.generation;
         let mut send_failed = false;
@@ -254,10 +376,7 @@ impl Resolved {
                     )?;
                     return Ok(DisplayResponse::Applied {});
                 }
-                DisplayAction::Release { control_revision } => {
-                    control.release(principal, control_revision, geometry, &mut send)?;
-                    return Ok(DisplayResponse::Applied {});
-                }
+                DisplayAction::Release { .. } => unreachable!("release has its own cleanup path"),
                 DisplayAction::Open {} => bail!("observation requires a stream"),
             };
             snapshot.geometry = Some(geometry);
@@ -271,6 +390,10 @@ impl Resolved {
 }
 
 impl Viewer {
+    pub(crate) fn geometry(&self) -> Option<DisplayGeometry> {
+        self.geometry
+    }
+
     pub(crate) async fn serve(self, client: UnixStream) -> io::Result<()> {
         let live = async {
             let mut ticker = interval(LIVENESS);
@@ -341,6 +464,10 @@ impl Access {
         };
         let (width, height) = greeting.dimensions();
         let (read, write) = socket.into_split();
+        let io = Arc::new(ConnectionIo {
+            write,
+            cleanup: Notify::new(),
+        });
         let generation = {
             let mut state = self.state.lock().unwrap();
             ensure!(!self.stopped.is_cancelled(), "display source retired");
@@ -350,7 +477,7 @@ impl Access {
                 .context("display geometry revision exhausted")?;
             state.geometry_revision = revision;
             state.input = Input::Live(Connection {
-                write,
+                io: Arc::clone(&io),
                 generation: revision,
                 geometry: DisplayGeometry {
                     revision,
@@ -358,6 +485,8 @@ impl Access {
                     height,
                 },
                 possible_input: false,
+                release_pending: None,
+                poll_after_release: false,
             });
             revision
         };
@@ -368,11 +497,7 @@ impl Access {
             let watch = async {
                 loop {
                     ticker.tick().await;
-                    if let Err(error) = access.revoke_retired(generation)
-                        && error
-                            .downcast_ref::<io::Error>()
-                            .is_none_or(|error| error.kind() != io::ErrorKind::WouldBlock)
-                    {
+                    if access.revoke_retired(generation).is_err() {
                         break;
                     }
                 }
@@ -380,6 +505,7 @@ impl Access {
             tokio::select! {
                 _ = access.stopped.cancelled() => {},
                 _ = watch => {},
+                _ = access.release_when_writable(generation, &io) => {},
                 _ = observe_source::serve(read, sink(), |event| access.update(generation, event)) => {},
             }
             access.state.lock().unwrap().retire_input(generation);
@@ -407,6 +533,22 @@ impl Access {
         }
     }
 
+    async fn release_when_writable(&self, generation: u64, io: &ConnectionIo) -> Result<()> {
+        loop {
+            io.cleanup.notified().await;
+            timeout(ADMISSION, async {
+                loop {
+                    io.write.writable().await?;
+                    let mut state = self.state.lock().unwrap();
+                    if self.stopped.is_cancelled() || state.resume_release(generation)? {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
+        }
+    }
+
     fn revoke_retired(&self, generation: u64) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let State { control, input, .. } = &mut *state;
@@ -417,7 +559,16 @@ impl Access {
             connection.generation == generation,
             "display input was replaced"
         );
-        control.revoke_retired(connection.geometry, |event| Ok(connection.send(event)?))
+        if connection.release_pending.is_some() {
+            return Ok(());
+        }
+        let result =
+            control.revoke_retired(connection.geometry, |event| Ok(connection.send(event)?));
+        if result.as_ref().is_err_and(would_block) {
+            connection.defer_release(control.revision, None);
+            return Ok(());
+        }
+        result
     }
 
     fn update(&self, generation: u64, event: Update) -> io::Result<()> {
@@ -444,16 +595,31 @@ impl Access {
                     height,
                 };
                 next.validate().map_err(io::Error::other)?;
-                control
-                    .resize(next, |event| Ok(connection.send(event)?))
-                    .map_err(io::Error::other)?;
+                if connection.release_pending.is_none() {
+                    let result = control.resize(next, |event| Ok(connection.send(event)?));
+                    if result.as_ref().is_err_and(would_block) {
+                        connection.defer_release(control.revision, None);
+                    } else {
+                        result.map_err(io::Error::other)?;
+                    }
+                }
                 *geometry_revision = revision;
                 connection.geometry = next;
                 Ok(())
             }
-            Update::Complete => write_packet(&connection.write, &PIXEL),
+            Update::Complete if connection.release_pending.is_some() => {
+                connection.poll_after_release = true;
+                Ok(())
+            }
+            Update::Complete => write_packet(&connection.io.write, &PIXEL),
         }
     }
+}
+
+fn would_block(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
 }
 
 fn uncertain_previous_input() -> anyhow::Error {

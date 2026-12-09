@@ -245,7 +245,11 @@ impl HostDaemon {
                 name,
                 defaults,
                 initial,
-            } => serde_json::to_value(self.open_session(name, defaults, initial)?)?,
+            } => serde_json::to_value(self.open_session(
+                name,
+                defaults.map(|value| *value),
+                initial,
+            )?)?,
             Operation::DaemonShutdown { daemon_id } => {
                 ensure!(
                     daemon_id == self.info().daemon_id,

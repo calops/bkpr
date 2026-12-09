@@ -1278,8 +1278,10 @@ Creation has name and directory fields; Tab changes fields and a blank directory
 keeps the exact inherited native path. Blank workspace/window names are chosen
 atomically by the backend together with their first terminal.
 Name fields support cursor movement, Home/End, Backspace/Delete, Ctrl-u and paste.
-Enter submits, Esc cancels, and close confirmations also accept `y`/`n`. Failed
-submissions retain their fields and diagnostics; an unknown outcome blocks blind
+Enter submits editable fields; Esc cancels. Confirmation dialogs offer clickable
+buttons. Tab or Left/Right moves between them; Enter activates the selected button,
+which defaults to the non-affirmative choice. `y`/`n` remain direct shortcuts.
+Failed submissions retain their fields and diagnostics; an unknown outcome blocks blind
 resubmission. Modal targets stay bound to their original identities through
 background focus or registry changes.
 
@@ -1973,8 +1975,29 @@ viewer rights are recoverable. Register the source again explicitly.
 
 Native callers must opt in to graphical layout data. An older client gets a
 terminal-only projection. It can still use terminals, but cannot replace or
-close a document that owns a hidden graphical pane. This backend operation does
-not add TUI display or input.
+close a document that owns a hidden graphical pane.
+
+In the TUI, use `Ctrl-b V` to attach an owner-host Unix RFB socket. The attach
+form shows the shared-view requirement before accepting the socket. Use
+`Ctrl-b G` to launch a managed app. Enter a shell command line, including any
+quoting, pipes or redirections, and optionally a working directory. Bkpr runs the
+line with the owning session's shell (`shell -c`), even over SSH and even if
+the default terminal command is not a shell. It does not use the viewer's shell.
+If the owning session has no configured shell, the launch fails before starting
+an app. Native CLI and control requests still take an explicit argument array.
+Both TUI actions split the selected leaf and are also available in the sidebar menu.
+External attach and close don't need terminal spawn defaults. Closing a
+graphical pane stops its managed app or releases its external registration.
+Detaching the TUI does neither.
+
+With a managed graphical pane focused, `Ctrl-b C` takes control after
+confirmation and `Ctrl-b A` grants it to a selected live agent binding.
+External sources are observation-only. Input requires a submitted Kitty
+image with current geometry; pointer events use the painted cell centers,
+not the letterbox or overlying controls.
+When that presentation changes, Bkpr stops forwarding input until the new
+image is submitted and releases any held keys or buttons. If a release can't
+be confirmed, the TUI reports it.
 
 ### Launch a managed X11 app
 

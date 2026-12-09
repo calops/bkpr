@@ -222,6 +222,14 @@ pub enum Action {
     RenameSelected,
     /// Close the selected product entity, not merely remove it from a layout.
     CloseSelected,
+    /// Attach an existing RFB source to the current window.
+    AttachDisplay,
+    /// Launch an app on a new daemon-owned display.
+    LaunchDisplay,
+    /// Ask to control the focused graphical pane from this attachment.
+    TakeDisplayControl,
+    /// Choose a live agent to control the focused graphical pane.
+    GrantDisplayControl,
     OpenFinder,
     OpenThemes,
     /// Inspect and explicitly resume saved native conversations on their owner.
@@ -231,6 +239,8 @@ pub enum Action {
     /// Inspect retained failure details without retrying an operation.
     ShowDiagnostics,
     Submit,
+    CycleChoice,
+    ActivateChoice,
     Cancel,
     AllowClipboard,
     DenyClipboard,
@@ -328,6 +338,10 @@ impl Action {
             Self::CreateTerminal => "new terminal",
             Self::RenameSelected => "rename",
             Self::CloseSelected => "close",
+            Self::AttachDisplay => "attach display",
+            Self::LaunchDisplay => "launch graphical app",
+            Self::TakeDisplayControl => "take display control",
+            Self::GrantDisplayControl => "grant display control",
             Self::OpenFinder => "find panes",
             Self::OpenThemes => "themes",
             Self::OpenRecovery => "resume conversation",
@@ -343,6 +357,8 @@ impl Action {
                 Context::RecoveryDetails => "resume",
                 _ => "confirm",
             },
+            Self::CycleChoice => "switch button",
+            Self::ActivateChoice => "activate button",
             Self::Cancel if matches!(context, Context::Recovery | Context::RecoveryDetails) => {
                 "close picker"
             }
@@ -1031,6 +1047,10 @@ static BINDINGS: &[Binding] = &[
     text(PREFIX, "g", A::ToggleChrome, 31),
     text(PREFIX, "t", A::OpenThemes, 32),
     text(PREFIX, "r", A::OpenRecovery, 34),
+    text(PREFIX, "V", A::AttachDisplay, 45),
+    text(PREFIX, "G", A::LaunchDisplay, 46),
+    text(PREFIX, "C", A::TakeDisplayControl, 47),
+    text(PREFIX, "A", A::GrantDisplayControl, 48),
     physical(RECOVERY, "KeyR", CTRL, "r", A::RefreshRecovery, 3, false),
     text(PREFIX, "!", A::ShowDiagnostics, 33),
     text(PREFIX, "R", A::ReopenPane, 42),
@@ -1224,7 +1244,52 @@ static BINDINGS: &[Binding] = &[
     text(CONFIRM, "n", A::Cancel, 0),
     text(CONFIRM, "N", A::Cancel, 0),
     physical(
-        CREATE | EDIT | CONFIRM | FINDER | CHOOSER | THEME | RECOVERY | MENU,
+        CONFIRM | CLIPBOARD_CONSENT | ROLE_CONSENT,
+        "Enter",
+        0,
+        "Enter",
+        A::ActivateChoice,
+        2,
+        false,
+    ),
+    physical(
+        CONFIRM | CLIPBOARD_CONSENT | ROLE_CONSENT,
+        "Tab",
+        0,
+        "Tab",
+        A::CycleChoice,
+        3,
+        false,
+    ),
+    physical(
+        CONFIRM | CLIPBOARD_CONSENT | ROLE_CONSENT,
+        "Tab",
+        SHIFT,
+        "Tab",
+        A::CycleChoice,
+        3,
+        false,
+    ),
+    physical(
+        CONFIRM | CLIPBOARD_CONSENT | ROLE_CONSENT,
+        "ArrowLeft",
+        0,
+        "←",
+        A::CycleChoice,
+        3,
+        false,
+    ),
+    physical(
+        CONFIRM | CLIPBOARD_CONSENT | ROLE_CONSENT,
+        "ArrowRight",
+        0,
+        "→",
+        A::CycleChoice,
+        3,
+        false,
+    ),
+    physical(
+        CREATE | EDIT | FINDER | CHOOSER | THEME | RECOVERY | MENU,
         "Enter",
         0,
         "Enter",
@@ -1246,6 +1311,15 @@ static BINDINGS: &[Binding] = &[
     text(CLIPBOARD_CONSENT, "N", A::DenyClipboard, 0),
     text(CLIPBOARD_CONSENT, "y", A::AllowClipboard, 1),
     text(CLIPBOARD_CONSENT, "Y", A::AllowClipboard, 1),
+    physical(
+        CLIPBOARD_CONSENT,
+        "Escape",
+        0,
+        "Esc",
+        A::DenyClipboard,
+        0,
+        false,
+    ),
     text(ROLE_CONSENT, "n", A::DenyRole, 0),
     text(ROLE_CONSENT, "N", A::DenyRole, 0),
     text(ROLE_CONSENT, "y", A::ApproveRole, 1),
@@ -3109,7 +3183,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_consent_never_treats_enter_or_generic_confirmation_as_approval() {
+    fn clipboard_consent_requires_an_explicit_action_or_button_activation() {
         let context = Context::ClipboardConsent;
         assert_eq!(
             lookup(context, &event("KeyY", "y", 0, KeyAction::Press)),
@@ -3137,11 +3211,11 @@ mod tests {
         );
         assert_eq!(
             lookup(context, &event("Enter", "", 0, KeyAction::Press)),
-            None
+            Some(A::ActivateChoice)
         );
         assert_eq!(
             lookup(context, &event("Escape", "", 0, KeyAction::Press)),
-            None
+            Some(A::DenyClipboard)
         );
         assert!(!advertised(context).any(|action| matches!(action, A::Submit | A::Cancel)));
     }

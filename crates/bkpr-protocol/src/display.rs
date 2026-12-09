@@ -177,7 +177,12 @@ impl DisplayRequest {
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayResponse {
     /// RFB bytes follow the native admission receipt.
-    Opened {},
+    Opened {
+        /// A fence sampled before opening this stream. It may stamp only the
+        /// initial geometry and must be discarded on any observed resize.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        geometry: Option<DisplayGeometry>,
+    },
     /// Observed or newly committed controller state.
     Control {
         /// Current controller and fence.

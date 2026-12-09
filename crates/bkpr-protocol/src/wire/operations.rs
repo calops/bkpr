@@ -73,6 +73,11 @@ pub(super) fn write_operation(
             let cwd = path_bytes(&spec.cwd)?;
             budget.bytes(cwd.len())?;
             let cwd = builder.create_vector(cwd.as_ref());
+            let shell_command = spec
+                .shell_command
+                .as_deref()
+                .map(|command| write_text(builder, command, budget))
+                .transpose()?;
             let offset = g::OperationGraphicalLaunch::create(
                 builder,
                 placement,
@@ -81,6 +86,7 @@ pub(super) fn write_operation(
                 cwd,
                 spec.width,
                 spec.height,
+                shell_command,
             );
             g::Operation::create_operation_graphical_launch(builder, offset)
         }
@@ -627,7 +633,7 @@ pub(super) fn read_operation(
             name: read_text(value.name()?, budget)?,
             defaults: value
                 .defaults()?
-                .map(|value| read_spawn_defaults(value, budget, depth + 1))
+                .map(|value| read_spawn_defaults(value, budget, depth + 1).map(Box::new))
                 .transpose()?,
             initial: value
                 .initial()?
@@ -668,6 +674,10 @@ pub(super) fn read_operation(
                     cwd: read_path(cwd)?,
                     width: value.width()?,
                     height: value.height()?,
+                    shell_command: value
+                        .shell_command()?
+                        .map(|command| read_text(command, budget))
+                        .transpose()?,
                 },
             }
         }

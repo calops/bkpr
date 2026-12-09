@@ -42,6 +42,11 @@ pub enum RowKind {
         index: usize,
         projected: bool,
     },
+    /// A graphical leaf with no terminal process or metadata row.
+    Graphical {
+        index: usize,
+        projected: bool,
+    },
     Detail {
         index: usize,
     },
@@ -144,7 +149,18 @@ impl Sidebar {
                         })
                         .peekable();
                     let first = panes.next();
-                    if workspace.windows.len() > 1 && (first.is_none() || panes.peek().is_some()) {
+                    let graphical =
+                        registry
+                            .graphical_panes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, pane)| {
+                                pane.workspace_id == workspace.id && pane.window_id == window.id
+                            });
+                    let children = usize::from(first.is_some())
+                        + usize::from(panes.peek().is_some())
+                        + graphical.clone().take(2).count();
+                    if workspace.windows.len() > 1 && children != 1 {
                         self.rows.push(Row {
                             target: Some(SidebarTarget::Window {
                                 workspace: workspace.id.clone(),
@@ -181,6 +197,18 @@ impl Sidebar {
                                 kind: RowKind::Detail { index },
                             });
                         }
+                    }
+                    for (index, pane) in graphical {
+                        self.rows.push(Row {
+                            target: Some(SidebarTarget::Pane {
+                                workspace: workspace.id.clone(),
+                                pane: pane.id.clone(),
+                            }),
+                            kind: RowKind::Graphical {
+                                index,
+                                projected: projected.contains(pane.id.as_str()),
+                            },
+                        });
                     }
                 }
             }

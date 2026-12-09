@@ -460,12 +460,22 @@ pub(super) fn write_spawn_defaults(
         budget.bytes(bytes.len())?;
         builder.create_vector(bytes.as_ref())
     };
+    let shell = value
+        .shell
+        .as_deref()
+        .map(|shell| -> Result<_> {
+            let bytes = path_bytes(shell)?;
+            budget.bytes(bytes.len())?;
+            Ok(builder.create_vector(bytes.as_ref()))
+        })
+        .transpose()?;
     Ok(g::SpawnDefaults::create(
         builder,
         argv,
         cwd,
         home,
         value.isolated_environment,
+        shell,
     ))
 }
 
@@ -488,6 +498,13 @@ pub(super) fn read_spawn_defaults(
             read_path(bytes)?
         },
         isolated_environment: value.isolated_environment()?,
+        shell: value
+            .shell()?
+            .map(|bytes| -> Result<_> {
+                budget.bytes(bytes.len())?;
+                read_path(bytes)
+            })
+            .transpose()?,
     })
 }
 

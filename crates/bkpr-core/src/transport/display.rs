@@ -95,7 +95,10 @@ pub(super) fn serve(
     enter_stream();
     {
         let _receipt = track_receipt()?;
-        if send_native(stream, Ok(Payload::Display(DisplayResponse::Opened {}))).is_err() {
+        let response = DisplayResponse::Opened {
+            geometry: viewer.geometry(),
+        };
+        if send_native(stream, Ok(Payload::Display(response))).is_err() {
             return Ok(None);
         }
     }

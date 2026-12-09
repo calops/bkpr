@@ -6,7 +6,7 @@ use crate::{
 use bkpr_protocol::{Cursor, CursorShape, Frame, KeyEvent, MouseAction, MouseButton};
 use bkpr_tui_framework::{
     Rect, Role, RoleSpan, TextInput, Theme, UiSurface,
-    button::{Button, State},
+    button::{Choice, ChoiceLabels, ChoiceRow, State},
     form::input_line,
 };
 use std::{
@@ -29,14 +29,6 @@ pub(in crate::app) enum Action {
     Submit(PathBuf),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Confirm,
-    Cancel,
-}
-
-const CONTROLS: [Control; 2] = [Control::Confirm, Control::Cancel];
-
 /// Editable literal UTF-8 path with shared form faces and modal edit bindings.
 pub(in crate::app) struct PathForm {
     title: &'static str,
@@ -44,9 +36,7 @@ pub(in crate::app) struct PathForm {
     base: Option<BaseHint>,
     input: TextInput,
     rejection: Option<&'static str>,
-    buttons: [Option<Rect>; CONTROLS.len()],
-    pointer: Option<(u16, u16)>,
-    pressed: Option<Control>,
+    choices: ChoiceRow,
 }
 
 struct BaseHint {
@@ -96,9 +86,7 @@ impl PathForm {
             base: None,
             input: TextInput::new(value, MAX_PATH_BYTES),
             rejection: control_error.then_some(CONTROL_ERROR),
-            buttons: [None; CONTROLS.len()],
-            pointer: None,
-            pressed: None,
+            choices: ChoiceRow::unselected(),
         }
     }
 
@@ -126,8 +114,7 @@ impl PathForm {
 
     /// Retire the current pointer gesture on overlay or layout changes.
     pub(in crate::app) fn cancel_press(&mut self) {
-        self.pressed = None;
-        self.pointer = None;
+        self.choices.cancel_press();
     }
 
     /// Whether the displayed value can be confirmed without changing it.
@@ -175,30 +162,15 @@ impl PathForm {
         button: MouseButton,
         writable: bool,
     ) -> Action {
-        self.pointer = Some((mouse.x, mouse.y));
-        let hit = CONTROLS
-            .into_iter()
-            .zip(self.buttons)
-            .find_map(|(control, rect)| {
-                rect.filter(|rect| rect.contains(mouse.x, mouse.y))
-                    .map(|_| control)
-            });
-        match (action, button) {
-            (MouseAction::Press, MouseButton::Left) => {
-                self.pressed =
-                    hit.filter(|control| *control != Control::Confirm || self.can_submit(writable));
-            }
-            (MouseAction::Release, MouseButton::Left) => {
-                if let Some(control) = self.pressed.take().filter(|control| Some(*control) == hit) {
-                    return match control {
-                        Control::Confirm => self.submit(writable),
-                        Control::Cancel => Action::Close,
-                    };
-                }
-            }
-            _ => {}
+        let enabled = [true, self.can_submit(writable)];
+        match self
+            .choices
+            .pointer(Some((mouse.x, mouse.y)), button, action, enabled)
+        {
+            Some(Choice::Affirm) => self.submit(writable),
+            Some(Choice::Cancel) => Action::Close,
+            None => Action::None,
         }
-        Action::None
     }
 
     /// Paint the prompt into the existing modal text and below-text effects surfaces.
@@ -280,49 +252,23 @@ impl PathForm {
         });
         surface.paint(size, lines, cursor);
         surface.apply_theme(theme, Role::Panel, &spans);
-        let confirm = Button::new(self.submit);
-        let cancel = Button::new("Cancel");
-        let mut bounds = [None; CONTROLS.len()];
-        if size.rows >= 2 {
-            let rect = row(size.rows - 1);
-            let width = rect.width.min(confirm.width());
-            bounds[0] = Some(Rect {
-                x: rect.x + rect.width - width,
-                width,
-                ..rect
-            });
-            if rect.width > width + cancel.width() {
-                bounds[1] = Some(Rect {
-                    width: cancel.width(),
-                    ..rect
-                });
-            }
-        }
-        if self.buttons != bounds {
-            self.cancel_press();
-            self.buttons = bounds;
-        }
-        for ((control, button), rect) in CONTROLS.into_iter().zip([confirm, cancel]).zip(bounds) {
-            let Some(rect) = rect else { continue };
-            let state = if control != Control::Confirm || self.can_submit(writable) {
-                State::at(rect, self.pointer, self.pressed == Some(control))
-            } else {
-                State::Disabled
-            };
-            let face = if control == Control::Confirm {
-                FormControlFace::Action
-            } else {
-                FormControlFace::Neutral
-            };
-            let graphical = place(effects, rect, state, face);
-            button.paint(
-                &mut surface.frame,
-                rect,
-                theme.style(Role::Accent),
-                state,
-                graphical,
-            );
-        }
+        let enabled = [true, self.can_submit(writable)];
+        self.choices.paint(
+            &mut surface.frame,
+            Rect {
+                x: 0,
+                y: 0,
+                width: size.cols,
+                height: size.rows,
+            },
+            ChoiceLabels {
+                cancel: "Cancel",
+                affirm: self.submit,
+            },
+            theme.style(Role::Accent),
+            enabled,
+            |_, rect, state, choice| place(effects, rect, state, FormControlFace::from(choice)),
+        );
     }
 }
 
