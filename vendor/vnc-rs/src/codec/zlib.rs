@@ -23,7 +23,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 */
 
-use std::io::{Read, Result};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::io::{self, Read, Result};
 
 pub struct ZlibReader<'a> {
     decompressor: flate2::Decompress,
@@ -58,23 +59,64 @@ impl<'a> ZlibReader<'a> {
 
 impl Read for ZlibReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        let in_before = self.decompressor.total_in();
-        let out_before = self.decompressor.total_out();
-        let result =
-            self.decompressor
-                .decompress(self.input, output, flate2::FlushDecompress::None);
-        let consumed = (self.decompressor.total_in() - in_before) as usize;
-        let produced = (self.decompressor.total_out() - out_before) as usize;
-
-        self.input = &self.input[consumed..];
-        match result {
-            Ok(flate2::Status::Ok) => Ok(produced),
-            Ok(flate2::Status::BufError) => Ok(0),
-            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-            Ok(flate2::Status::StreamEnd) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+        match inflate(&mut self.decompressor, &mut self.input, output)? {
+            (Status::Ok, produced) => Ok(produced),
+            (Status::BufError, _) => Ok(0),
+            (Status::StreamEnd, _) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "zlib stream end",
             )),
         }
     }
+}
+
+/// Inflate exactly one Tight rectangle, returning whether its member ended.
+pub(super) fn inflate_tight(
+    decompressor: &mut Decompress,
+    mut input: &[u8],
+    mut output: &mut [u8],
+) -> Result<bool> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "incorrect Tight zlib length");
+    let mut extra = [0];
+    loop {
+        let remaining = input.len();
+        // A full output buffer can leave the flush or trailer unread.
+        let probing = output.is_empty();
+        let (status, produced) = inflate(
+            decompressor,
+            &mut input,
+            if probing { &mut extra } else { &mut *output },
+        )?;
+        if probing && produced != 0 {
+            return Err(invalid());
+        }
+        output = &mut output[produced..];
+        if status == Status::StreamEnd {
+            return if input.is_empty() && output.is_empty() {
+                Ok(true)
+            } else {
+                Err(invalid())
+            };
+        }
+        if probing && input.is_empty() {
+            return Ok(false);
+        }
+        if produced == 0 && input.len() == remaining {
+            return Err(invalid());
+        }
+    }
+}
+
+fn inflate(
+    decompressor: &mut Decompress,
+    input: &mut &[u8],
+    output: &mut [u8],
+) -> Result<(Status, usize)> {
+    let in_before = decompressor.total_in();
+    let out_before = decompressor.total_out();
+    let status = decompressor
+        .decompress(input, output, FlushDecompress::None)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    *input = &input[(decompressor.total_in() - in_before) as usize..];
+    Ok((status, (decompressor.total_out() - out_before) as usize))
 }

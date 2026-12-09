@@ -164,6 +164,13 @@
 //!             VncEvent::RawImage(rect, data) => {
 //!                 self.draw(rect, data)?;
 //!             }
+//!             VncEvent::Fill(rect, pixel) => {
+//!                 let color = u32::from_le_bytes(pixel) & 0x00_ff_ff_ff;
+//!                 for y in rect.y..rect.y + rect.height {
+//!                     let start = y as usize * self.width as usize + rect.x as usize;
+//!                     self.video[start..start + rect.width as usize].fill(color);
+//!                 }
+//!             }
 //!             VncEvent::Bell => {
 //!                 tracing::warn!("Bell event got, but ignore it");
 //!             }
@@ -217,6 +224,7 @@ pub use desktop::*;
 
 pub use client::VncClient;
 pub use client::VncConnector;
+pub use codec::tight_prefix::TightPrefix;
 pub use config::*;
 pub use error::*;
 pub use event::*;

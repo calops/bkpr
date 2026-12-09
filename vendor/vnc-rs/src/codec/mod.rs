@@ -1,6 +1,7 @@
 mod cursor;
 mod raw;
 mod tight;
+pub(crate) mod tight_prefix;
 mod trle;
 mod zlib;
 mod zrle;

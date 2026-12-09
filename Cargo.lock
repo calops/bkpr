@@ -365,6 +365,7 @@ dependencies = [
  "bkpr-terminal-engine",
  "bytes",
  "crossbeam-channel",
+ "flate2",
  "fs2",
  "httpdate",
  "ignore",
@@ -414,6 +415,7 @@ dependencies = [
 name = "bkpr-rfb"
 version = "0.12.0"
 dependencies = [
+ "flate2",
  "thiserror 2.0.21",
  "tokio",
  "vnc-rs",

@@ -11,4 +11,5 @@ tokio = { version = "1", features = ["io-util", "rt"] }
 vnc-rs = { version = "=0.6.1", path = "../../vendor/vnc-rs" }
 
 [dev-dependencies]
+flate2.workspace = true
 tokio = { version = "1", features = ["macros", "net", "time"] }
