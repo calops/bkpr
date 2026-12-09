@@ -86,13 +86,36 @@ impl<T> Publisher<T> {
     }
 
     pub(crate) async fn send(&mut self, endpoint: &Endpoint, value: Result<T>) -> bool {
-        tokio::select! {
+        self.reserve(endpoint)
+            .await
+            .is_some_and(|slot| slot.publish(value))
+    }
+
+    /// Reserve the sole queued publication before computing its payload.
+    pub(crate) async fn reserve(&self, endpoint: &Endpoint) -> Option<Publication<'_, T>> {
+        let permit = tokio::select! {
             biased;
-            _ = self.cancellation.cancelled() => return false,
-            _ = endpoint.wait_revoked() => return false,
-            result = self.sender.send(value) => if result.is_err() { return false; },
-        }
-        match self.notify.write_all(&[1]) {
+            _ = self.cancellation.cancelled() => return None,
+            _ = endpoint.wait_revoked() => return None,
+            result = self.sender.reserve() => result.ok()?,
+        };
+        Some(Publication {
+            permit,
+            notify: &self.notify,
+        })
+    }
+}
+
+pub(crate) struct Publication<'a, T> {
+    permit: mpsc::Permit<'a, Result<T>>,
+    notify: &'a UnixStream,
+}
+
+impl<T> Publication<'_, T> {
+    pub(crate) fn publish(self, value: Result<T>) -> bool {
+        self.permit.send(value);
+        let mut notify = self.notify;
+        match notify.write_all(&[1]) {
             Ok(()) => true,
             Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
         }

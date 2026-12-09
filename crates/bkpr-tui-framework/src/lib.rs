@@ -28,6 +28,7 @@ pub use navigation::{Navigation, NavigationRow, scrollbar_thumb};
 pub mod notification;
 pub mod overlay;
 pub mod picker;
+pub mod pixel_view;
 pub mod search_list;
 mod spinner;
 pub use spinner::Spinner;

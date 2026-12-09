@@ -63,8 +63,23 @@ the mandatory shared request is an operator prerequisite, not a verified
 admission property: RFB cannot report that policy before connecting. An
 external server that ignores the request may disconnect other viewers.
 External registration never grants writable access.
-Display presentation and interactive actions are separate slices of
-[#151](https://github.com/calops/bkpr/issues/151).
+
+The TUI uses the same observation worker locally and over SSH. It consumes
+completed updates in order, combines damage while a publication is queued,
+and projects changed tiles through the existing Kitty compositor. Each view
+fits its own pixels without resizing the display and asks the RFB server to
+paint the remote pointer into the framebuffer. Without verified Kitty support,
+the pane shows why it cannot be displayed and opens no stream.
+
+The compositor admits each live view's visible image resources and placements
+as a unit after ordinary scene graphics. When the remaining budget cannot hold
+the view, its cells show a limit notice instead of partial pixels or a pointer
+target. A later scene can admit it again when fit or occlusion frees capacity.
+
+The submitted scene supplies cell-center mapping, excluding letterboxing
+and covered cells. It does not grant input authority or provide the broker's
+geometry revision. Interactive actions and input routing are a separate
+slice of [#151](https://github.com/calops/bkpr/issues/151).
 
 
 ## Reuse and design decisions

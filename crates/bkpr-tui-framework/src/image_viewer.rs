@@ -206,25 +206,6 @@ fn aspect_fit(image: &Image, size: Size) -> Option<Placement> {
     )
 }
 
-fn fit_pixels(image: &Image, width: u32, height: u32) -> Option<(u32, u32)> {
-    if width == 0 || height == 0 || image.width == 0 || image.height == 0 {
-        return None;
-    }
-    let scaled_height = u64::from(width) * u64::from(image.height);
-    let scaled_width = u64::from(height) * u64::from(image.width);
-    Some(if scaled_height <= scaled_width {
-        (
-            width,
-            (scaled_height / u64::from(image.width)).max(1) as u32,
-        )
-    } else {
-        (
-            (scaled_width / u64::from(image.height)).max(1) as u32,
-            height,
-        )
-    })
-}
-
 /// Align fitted image pixels within their full destination box.
 pub(crate) enum Alignment {
     Center,
@@ -247,10 +228,9 @@ pub(crate) fn fit_placement(
         Alignment::Center => 0,
         Alignment::CellEnd { vertical_inset } => vertical_inset,
     };
-    let (width, height) = fit_pixels(
-        image,
-        available_width,
-        available_height.checked_sub(2 * inset)?,
+    let (width, height) = crate::pixel_view::aspect_fit(
+        (image.width, image.height),
+        (available_width, available_height.checked_sub(2 * inset)?),
     )?;
     let (x, y) = match alignment {
         Alignment::Center => (

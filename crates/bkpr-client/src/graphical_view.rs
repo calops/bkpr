@@ -1,0 +1,254 @@
+use crate::{
+    observation::{Observer, Publisher},
+    transport::Endpoint,
+};
+use anyhow::{Context, Result};
+use bkpr_protocol::{PixelFormat, Size, display::DisplayTarget};
+use bkpr_rfb::{Client, CursorMode, Frame, Size as SourceSize};
+use bkpr_tui_framework::{
+    PreparedTransport,
+    pixel_view::{self, ChangedTile, Fit, TileDamage},
+};
+use std::{
+    os::fd::{AsRawFd, RawFd},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Viewport {
+    size: Size,
+    revision: u64,
+}
+
+pub(crate) struct View {
+    viewport: watch::Sender<Viewport>,
+    worker: Option<Observer<Update>>,
+    scene: Option<pixel_view::View>,
+    too_large: bool,
+}
+
+impl View {
+    pub(crate) fn open(endpoint: &Endpoint, target: DisplayTarget, size: Size) -> Result<Self> {
+        let (viewport, sizes) = watch::channel(Viewport { size, revision: 0 });
+        let worker = Observer::spawn(
+            "graphical-view",
+            endpoint.clone(),
+            move |endpoint, mut publisher| async move {
+                let result = async {
+                    let stream = endpoint.open_display(target, &publisher.cancellation).await?;
+                    let client = tokio::select! {
+                        biased;
+                        _ = publisher.cancellation.cancelled() => return Ok(()),
+                        _ = endpoint.wait_revoked() => return Ok(()),
+                        client = Client::connect_with_cursor(stream, None, CursorMode::ServerPainted) => {
+                            client.context("negotiating display observation")?
+                        },
+                    };
+                    present(&endpoint, &publisher, client, sizes).await
+                }
+                .await;
+                if let Err(error) = result {
+                    publisher.send(&endpoint, Err(error)).await;
+                }
+            },
+        )?;
+        Ok(Self {
+            viewport,
+            worker: Some(worker),
+            scene: None,
+            too_large: false,
+        })
+    }
+
+    pub(crate) fn resize(&mut self, size: Size) {
+        if self.viewport.send_if_modified(|viewport| {
+            if viewport.size == size {
+                return false;
+            }
+            viewport.size = size;
+            viewport.revision += 1;
+            true
+        }) {
+            self.scene = None;
+            self.too_large = false;
+        }
+    }
+
+    pub(crate) fn wake_fd(&self) -> Option<RawFd> {
+        self.worker.as_ref().map(|worker| worker.wake.as_raw_fd())
+    }
+
+    pub(crate) fn poll(&mut self, transports: &mut Vec<PreparedTransport>) -> Result<()> {
+        let Some(update) = self.worker.as_mut().and_then(Observer::next) else {
+            return Ok(());
+        };
+        let update = match update {
+            Ok(update) => update,
+            Err(error) => {
+                self.worker = None;
+                self.scene = None;
+                return Err(error);
+            }
+        };
+        if update.viewport != *self.viewport.borrow() {
+            return Ok(());
+        }
+        self.too_large = matches!(update.presentation, Present::TooLarge);
+        match update.presentation {
+            Present::WaitingForBaseline | Present::TooLarge => self.scene = None,
+            Present::Tiles {
+                fit,
+                baseline,
+                tiles,
+            } => {
+                if baseline {
+                    self.scene = Some(pixel_view::View::new(fit));
+                }
+                if let Some(scene) = self.scene.as_mut() {
+                    scene.apply(tiles, transports);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn too_large(&self) -> bool {
+        self.too_large
+    }
+
+    pub(crate) fn scene(&self) -> Option<&pixel_view::View> {
+        self.scene.as_ref()
+    }
+}
+
+struct Update {
+    viewport: Viewport,
+    presentation: Present,
+}
+
+enum Present {
+    WaitingForBaseline,
+    TooLarge,
+    Tiles {
+        fit: Fit,
+        baseline: bool,
+        tiles: Vec<ChangedTile>,
+    },
+}
+
+enum Plan {
+    Unavailable(Option<Present>),
+    Image {
+        fit: Fit,
+        damage: TileDamage,
+        baseline: bool,
+        pending: bool,
+    },
+}
+
+impl Plan {
+    fn new(source: Option<SourceSize>, viewport: Size) -> Self {
+        let Some(source) = source else {
+            return Self::Unavailable(Some(Present::WaitingForBaseline));
+        };
+        let Some(fit) = Fit::new((source.width.into(), source.height.into()), viewport) else {
+            return Self::Unavailable(Some(Present::TooLarge));
+        };
+        Self::Image {
+            fit,
+            damage: TileDamage::new(fit),
+            baseline: true,
+            pending: true,
+        }
+    }
+
+    fn pending(&self, frame: Option<Frame<'_>>) -> bool {
+        match self {
+            Self::Unavailable(notice) => notice.is_some(),
+            Self::Image { pending, .. } => *pending && frame.is_some(),
+        }
+    }
+
+    fn rasterize(&mut self, frame: Option<Frame<'_>>) -> Result<Option<Present>> {
+        let (fit, damage, baseline, pending) = match self {
+            Self::Unavailable(notice) => return Ok(notice.take()),
+            Self::Image {
+                fit,
+                damage,
+                baseline,
+                pending,
+            } => (fit, damage, baseline, pending),
+        };
+        let Some(frame) = frame else {
+            // A canceled wait can have applied only part of an RFB update.
+            return Ok(None);
+        };
+        // Renderer resources are scoped by attachment and pane, not by each
+        // observer's connection. Never reuse a generation after opening again.
+        static GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .ok()
+            .context("graphical image generation exhausted")?;
+        let tiles = damage.rasterize(frame.rgba(), PixelFormat::Rgba, generation)?;
+        *pending = false;
+        Ok((!tiles.is_empty()).then(|| Present::Tiles {
+            fit: *fit,
+            baseline: std::mem::take(baseline),
+            tiles,
+        }))
+    }
+}
+
+/// Consume completed RFB messages even when the presentation slot is full. Only
+/// occupied tile coordinates accumulate; never queue snapshots or drop an RFB delta.
+async fn present(
+    endpoint: &Endpoint,
+    publisher: &Publisher<Update>,
+    mut client: Client,
+    mut viewport: watch::Receiver<Viewport>,
+) -> Result<()> {
+    let mut size = *viewport.borrow_and_update();
+    let mut source = None;
+    let mut plan = Plan::Unavailable(None);
+    loop {
+        let pending = plan.pending(client.frame());
+        tokio::select! {
+            biased;
+            _ = publisher.cancellation.cancelled() => return Ok(()),
+            _ = endpoint.wait_revoked() => return Ok(()),
+            changed = viewport.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                size = *viewport.borrow_and_update();
+                plan = Plan::new(source, size.size);
+            }
+            slot = publisher.reserve(endpoint), if pending => {
+                let Some(slot) = slot else { return Ok(()) };
+                if let Some(update) = plan.rasterize(client.frame())?
+                    && !slot.publish(Ok(Update { viewport: size, presentation: update }))
+                {
+                    return Ok(());
+                }
+            }
+            update = client.next_update() => {
+                let update = update.context("reading graphical pane update")?;
+                let observed = update.frame.map(Frame::size);
+                if update.size_changed || source != observed {
+                    source = observed;
+                    plan = Plan::new(source, size.size);
+                } else if let Plan::Image { damage, pending, .. } = &mut plan {
+                    for region in update.regions {
+                        let (x, y) = (u32::from(region.x), u32::from(region.y));
+                        damage.damage(x..x + u32::from(region.width), y..y + u32::from(region.height));
+                    }
+                    *pending |= !update.regions.is_empty();
+                }
+            }
+        }
+    }
+}

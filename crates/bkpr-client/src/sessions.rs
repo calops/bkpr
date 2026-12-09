@@ -46,6 +46,7 @@ impl Attachment {
             Self::Local(client) => client.endpoint().clone(),
             Self::Remote(session) => session.endpoint(),
         }
+        .with_graphical_panes()
     }
     fn info(&self) -> &SessionInfo {
         match self {
@@ -1487,6 +1488,7 @@ impl Coordinator {
                         }
                     };
                     app.namespace = (index as u64 + 1, completion.generation);
+                    app.display_runtime = Some(owner.info().session_instance_id.clone());
                     app.state.remote = self.sessions[index].target.provenance();
                     app.notification_source = Some(self.sessions[index].target.label());
                     if index == self.selected {

@@ -1,4 +1,5 @@
 use crate::appearance::Region;
+use crate::graphical_view;
 use crate::metadata::ProjectSpan;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
@@ -561,6 +562,8 @@ struct App {
     chat: chat::Chat,
     roles: roles_ui::State,
     views: HashMap<String, Attached>,
+    display_runtime: Option<String>,
+    graphical_views: HashMap<String, GraphicalView>,
     retiring: Vec<RetiringView>,
     pane_feedback: HashMap<String, pane_feedback::Feedback>,
     retiring_candidates: Vec<RetiringCandidate>,
@@ -614,6 +617,11 @@ struct App {
     focus_out_pending: HashSet<(String, String)>,
     lease_pending: HashSet<String>,
     host_focused: bool,
+}
+
+struct GraphicalView {
+    source: GraphicalSourceIdentity,
+    view: Option<graphical_view::View>,
 }
 impl App {
     fn cancel_button_presses(&mut self) {
@@ -2243,6 +2251,25 @@ impl App {
         }
         self.observe_recovery_bindings();
     }
+
+    fn poll_graphical_views(&mut self, transports: &mut Vec<PreparedTransport>) {
+        let mut failed = Vec::new();
+        for (pane, graphical) in &mut self.graphical_views {
+            if let Some(view) = graphical.view.as_mut()
+                && let Err(error) = view.poll(transports)
+            {
+                failed.push((pane.clone(), error));
+            }
+        }
+        for (pane, error) in failed {
+            self.fail_view(pane, "The graphical display connection stopped.", &error);
+        }
+    }
+
+    fn graphical_scene(&self, pane: &str) -> Option<&pixel_view::View> {
+        self.graphical_views.get(pane)?.view.as_ref()?.scene()
+    }
+
     fn barrier_target(&self) -> Option<(&str, &str)> {
         self.consent
             .as_ref()
@@ -2660,6 +2687,36 @@ impl App {
         if has_frame {
             return None;
         }
+        if self
+            .registry
+            .graphical_panes
+            .iter()
+            .any(|info| info.id == pane)
+        {
+            let (title, detail) = if self.colors.graphics.supported() {
+                if self
+                    .graphical_views
+                    .get(pane)
+                    .and_then(|graphical| graphical.view.as_ref())
+                    .is_some_and(graphical_view::View::too_large)
+                {
+                    (
+                        "Graphical view is too large",
+                        "Shrink this pane to display it.",
+                    )
+                } else {
+                    ("Loading graphical display…", "")
+                }
+            } else if self.colors.graphics.resolved() {
+                (
+                    "Graphical pane not displayed",
+                    "Kitty graphics support is required.",
+                )
+            } else {
+                ("Checking graphics support…", "")
+            };
+            return Some(NoticeText::pane(title, detail, "", Role::Muted));
+        }
         match self
             .registry
             .panes
@@ -2900,12 +2957,88 @@ impl App {
         }
     }
 
+    fn sync_graphical_views(
+        &mut self,
+        size: Size,
+        rects: &[(String, Rect)],
+        visible: &HashSet<String>,
+    ) {
+        if self.graphical_views.is_empty() && self.registry.graphical_panes.is_empty() {
+            return;
+        }
+        let runtime = self.display_runtime.as_deref().filter(|_| {
+            self.colors.graphics.supported() && !self.backgrounded && !self.socket.is_revoked()
+        });
+        self.graphical_views.retain(|pane, graphical| {
+            let keep = runtime.is_some()
+                && visible.contains(pane)
+                && self
+                    .registry
+                    .graphical_panes
+                    .iter()
+                    .any(|info| info.id == *pane && info.source == graphical.source);
+            if !keep {
+                self.view_failures.remove(pane);
+            }
+            keep
+        });
+        let Some(runtime) = runtime else { return };
+        let mut failed = Vec::new();
+        for (pane, outer) in rects {
+            if !visible.contains(pane) {
+                continue;
+            }
+            let viewport = self.pane_content(*outer).size(size);
+            if let Some(graphical) = self.graphical_views.get_mut(pane) {
+                if let Some(view) = graphical.view.as_mut() {
+                    view.resize(viewport);
+                }
+                continue;
+            }
+            let Some(info) = self
+                .registry
+                .graphical_panes
+                .iter()
+                .find(|info| &info.id == pane)
+            else {
+                continue;
+            };
+            let target = bkpr_protocol::display::DisplayTarget {
+                session_instance_id: runtime.to_owned(),
+                pane_id: pane.clone(),
+                source_id: info.source.id.clone(),
+                source_generation: info.source.generation,
+            };
+            let view = match graphical_view::View::open(&self.socket, target, viewport) {
+                Ok(view) => Some(view),
+                Err(error) => {
+                    failed.push((pane.clone(), error));
+                    None
+                }
+            };
+            self.graphical_views.insert(
+                pane.clone(),
+                GraphicalView {
+                    source: info.source.clone(),
+                    view,
+                },
+            );
+        }
+        for (pane, error) in failed {
+            self.fail_view(pane, "Could not open the graphical display.", &error);
+        }
+    }
+
     fn sync_views(&mut self, size: Size, rects: &[(String, Rect)]) -> Result<()> {
         let visible = rects
             .iter()
-            .filter(|(_, r)| self.pane_content(*r).height > 0)
+            .filter(|(_, outer)| {
+                let body = self.pane_content(*outer);
+                body.height != 0 && body.width != 0
+            })
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
+        self.sync_graphical_views(size, rects, &visible);
         self.pane_feedback.retain(|pane, _| visible.contains(pane));
         let removed = self
             .views
@@ -5950,6 +6083,8 @@ impl App {
             chat,
             roles: roles_ui::State::default(),
             views: HashMap::new(),
+            display_runtime: None,
+            graphical_views: HashMap::new(),
             pane_feedback: HashMap::new(),
             retiring: Vec::new(),
             retiring_candidates: Vec::new(),
@@ -6217,6 +6352,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut session_notice = pane_feedback::NoticeCard::new(initial_size);
         let mut session_fds = Vec::new();
         let mut fds = Vec::new();
+        let mut graphical_transports = Vec::new();
         'ui: loop {
             // UiSurface may retain identical text/theme inputs. Remove the last
             // transient effect before any ordinary styling/layout update.
@@ -6306,6 +6442,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
             app.sync_views(size, &rects)?;
             app.poll_views();
+            app.poll_graphical_views(&mut graphical_transports);
             app.sync_pane_feedback(size, &rects);
             let search = app.flush_search();
             app.scope_input_result(search)?;
@@ -6522,7 +6659,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             for (index, (id, rect)) in rects.iter().enumerate() {
                 let rect = app.pane_content(*rect);
-                let has_frame = app.views.get(id).is_some_and(|view| view.frame.is_some());
+                let has_frame = app.views.get(id).is_some_and(|view| view.frame.is_some())
+                    || app.graphical_scene(id).is_some();
                 let Some(text) = app
                     .pane_notice(id, has_frame)
                     .filter(|_| rect.height != 0 && rect.width != 0)
@@ -7386,6 +7524,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     revents: 0,
                 });
             }
+            fds.extend(app.graphical_views.values().filter_map(|graphical| {
+                Some(libc::pollfd {
+                    fd: graphical.view.as_ref()?.wake_fd()?,
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+            }));
             let escape = Duration::from_millis(50).saturating_sub(last_input.elapsed());
             let timeout = if escape.is_zero() {
                 1000
@@ -7437,6 +7582,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     view.transports.clear();
                 }
             }
+            if !graphical_transports.is_empty() {
+                terminal.register_prepared_transports(&graphical_transports);
+                graphical_transports.clear();
+            }
             let mut hits = None;
             let hits = loop {
                 title_animation.apply(&mut chrome_surface.frame);
@@ -7481,6 +7630,18 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 for (id, outer) in &rects {
                     let rect = app.pane_content(*outer);
                     if rect.height == 0 || rect.width == 0 {
+                        continue;
+                    }
+                    if let Some(surface) = app
+                        .graphical_scene(id)
+                        .and_then(|view| view.surface(id, rect, size, &app.colors))
+                    {
+                        if let Some(gutters) =
+                            surface.horizontal_gutters(content(*outer), &gutter_frame)
+                        {
+                            surfaces.extend(gutters);
+                        }
+                        surfaces.push(surface);
                         continue;
                     }
                     let palette = if let Some(preset) = preset {
@@ -8128,7 +8289,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 )?;
                 if hits.is_none() {
-                    hits = Some(scene.hit_map());
+                    hits = Some(renderer.hit_map(&scene));
                     if chat_rect.is_some() {
                         app.chat.attend(
                             chat_focused
@@ -8865,6 +9026,8 @@ pub(super) mod tests {
                 chat: chat::Chat::default(),
                 roles: roles_ui::State::default(),
                 views: HashMap::new(),
+                display_runtime: None,
+                graphical_views: HashMap::new(),
                 pane_feedback: HashMap::new(),
                 retiring: Vec::new(),
                 retiring_candidates: Vec::new(),
