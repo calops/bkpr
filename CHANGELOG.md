@@ -1,3 +1,9 @@
+## [0.13.1](https://github.com/calops/bkpr/compare/v0.13.0...v0.13.1) (2026-12-09)
+
+### Bug Fixes
+
+* **mobile:** harden Android builds and pairing feedback ([#198](https://github.com/calops/bkpr/issues/198)) ([ce5ab02](https://github.com/calops/bkpr/commit/ce5ab026c007001936c6c9a0e8e3f84be4233aad))
+
 ## Unreleased
 
 ### Bug Fixes
