@@ -129,6 +129,18 @@ impl Framebuffer {
         self.cover(rect);
     }
 
+    pub(crate) fn fill(&mut self, rect: Rect, mut pixel: [u8; 4]) {
+        pixel[3] = 255;
+        for y in rect.y..rect.y + rect.height {
+            let dst = row_pixels(self.size, rect, y);
+            self.rgba[dst.start * 4..dst.end * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .fill(pixel);
+        }
+        self.cover(rect);
+    }
+
     pub(crate) fn copy(&mut self, dst: Rect, src: Rect) -> bool {
         if let Some(missing) = &self.missing
             && (src.y..src.y + src.height).any(|y| !missing.contains(row_pixels(self.size, src, y)))

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{io::Write, time::Duration};
 
 use bkpr_rfb::{Client, CursorMode, Error, Input, Rect, Size};
 use flate2::{Compress, Compression, FlushCompress};
@@ -471,6 +471,46 @@ async fn tight_streams_survive_interleave_and_explicit_reset() {
         let pixels = update.unwrap().frame.unwrap().rgba();
         assert_eq!(&pixels[..32], &[4, 2, 9, 255].repeat(8));
         assert_eq!(&pixels[32..], &[20, 8, 7, 255].repeat(8));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tight_accepts_finished_members_and_reset_on_fill() {
+    let finish = |pixels: &[u8]| {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(pixels).unwrap();
+        encoder.finish().unwrap()
+    };
+    let (mut client, mut peer) = start().await;
+    timeout(LIMIT, async {
+        let mut baseline = vec![0, 0, 0, 1];
+        rect(&mut baseline, 0, 0, 4, 4, 7);
+        tight_block(&mut baseline, 0x20, None, &finish(&[3, 5, 7].repeat(16)));
+        peer.write_all(&baseline).await.unwrap();
+        assert_eq!(
+            client.next_update().await.unwrap().frame.unwrap().rgba(),
+            [3, 5, 7, 255].repeat(16)
+        );
+
+        let (update, ()) = tokio::join!(client.next_update(), async {
+            request(&mut peer, true, SIZE).await;
+            let mut update = vec![0, 0, 0, 2];
+            rect(&mut update, 2, 1, 2, 2, 7);
+            update.extend([0x84, 11, 13, 17]); // Fill resets stream 2.
+            rect(&mut update, 0, 3, 4, 1, 7);
+            tight_block(&mut update, 0x20, None, &finish(&[19, 23, 29].repeat(4)));
+            peer.write_all(&update).await.unwrap();
+        });
+        let old = [3, 5, 7, 255];
+        let fill = [11, 13, 17, 255];
+        let mixed = [old, old, fill, fill];
+        let expected = [[old; 4], mixed, mixed, [[19, 23, 29, 255]; 4]];
+        assert_eq!(
+            update.unwrap().frame.unwrap().rgba(),
+            expected.as_flattened().as_flattened()
+        );
     })
     .await
     .unwrap();

@@ -365,6 +365,7 @@ dependencies = [
  "bkpr-terminal-engine",
  "bytes",
  "crossbeam-channel",
+ "flate2",
  "fs2",
  "httpdate",
  "ignore",

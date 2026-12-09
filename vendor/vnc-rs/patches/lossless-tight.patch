@@ -1,13 +1,5 @@
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -217,6 +217,7 @@
- 
- pub use client::VncClient;
- pub use client::VncConnector;
-+pub use codec::tight_prefix::TightPrefix;
- pub use config::*;
- pub use error::*;
- pub use event::*;
+diff --git a/src/codec/mod.rs b/src/codec/mod.rs
+index 6c8e384..9513c4d 100644
 --- a/src/codec/mod.rs
 +++ b/src/codec/mod.rs
 @@ -1,6 +1,7 @@
@@ -18,13 +10,14 @@
  mod trle;
  mod zlib;
  mod zrle;
+diff --git a/src/codec/tight.rs b/src/codec/tight.rs
+index 0f3e722..bf60675 100644
 --- a/src/codec/tight.rs
 +++ b/src/codec/tight.rs
-@@ -1,33 +1,26 @@
+@@ -1,33 +1,33 @@
 -use crate::{PixelFormat, Rect, VncError, VncEvent};
--use std::future::Future;
+ use std::future::Future;
 -use std::io::Read;
-+use std::{future::Future, io::Read};
 +
  use tokio::io::{AsyncRead, AsyncReadExt};
 -use tracing::error;
@@ -33,19 +26,24 @@
 +use super::{
 +    initialized_vec,
 +    tight_prefix::{Filter, TightPrefix},
-+    zlib::ZlibReader,
++    zlib::inflate_tight,
 +};
 +use crate::{PixelFormat, Rect, VncError, VncEvent};
  
 -const MAX_PALETTE: usize = 256;
--
- #[derive(Default)]
++struct Stream {
++    inflater: flate2::Decompress,
++    ended: bool,
++}
+ 
+-#[derive(Default)]
  pub struct Decoder {
-     zlibs: [Option<flate2::Decompress>; 4],
+-    zlibs: [Option<flate2::Decompress>; 4],
 -    ctrl: u8,
 -    filter: u8,
 -    palette: Vec<u8>,
 -    alpha_shift: u32,
++    streams: [Stream; 4],
 +    prefix: TightPrefix,
  }
  
@@ -59,14 +57,17 @@
 -            let decompressor = flate2::Decompress::new(true);
 -            new.zlibs[i] = Some(decompressor);
 +        Self {
-+            zlibs: std::array::from_fn(|_| Some(flate2::Decompress::new(true))),
++            streams: std::array::from_fn(|_| Stream {
++                inflater: flate2::Decompress::new(true),
++                ended: false,
++            }),
 +            prefix: TightPrefix::default(),
          }
 -        new
      }
  
      pub async fn decode<S, F, Fut>(
-@@ -43,415 +36,149 @@
+@@ -43,415 +43,147 @@ impl Decoder {
          Fut: Future<Output = Result<(), VncError>>,
      {
          crate::limits::dimensions(rect.width, rect.height)?;
@@ -76,18 +77,11 @@
 -            || [format.red_max, format.green_max, format.blue_max] != [255; 3]
 -        {
 -            return Err(VncError::WrongPixelFormat);
-+        let layout = Layout::from_format(format)?;
-+        let (filter, filtered_len, compressed) = self.prefix.read(input, rect).await?;
-+        let control = self.prefix.wire()[0];
-+        for (i, zlib) in self.zlibs.iter_mut().enumerate() {
-+            if control & (1 << i) != 0 {
-+                zlib.as_mut().ok_or(VncError::InvalidImageData)?.reset(true);
-+            }
-         }
+-        }
 -        let pixel_mask = ((format.red_max as u32) << format.red_shift)
 -            | ((format.green_max as u32) << format.green_shift)
 -            | ((format.blue_max as u32) << format.blue_shift);
- 
+-
 -        self.alpha_shift = match pixel_mask {
 -            0xff_ff_ff_00 => 0,
 -            0xff_ff_00_ff => 8,
@@ -100,14 +94,14 @@
 -        for i in 0..4 {
 -            if (ctrl >> i) & 1 == 1 {
 -                self.zlibs[i] = Some(flate2::Decompress::new(true));
--            }
-+        let width = usize::from(rect.width);
-+        let height = usize::from(rect.height);
-+        let count = width * height;
-+        if matches!(filter, Filter::Fill) {
-+            let mut rgb = [0; 3];
-+            input.read_exact(&mut rgb).await?;
-+            return output_func(VncEvent::RawImage(*rect, layout.pixel(&rgb).repeat(count))).await;
++        let layout = Layout::from_format(format)?;
++        let (filter, filtered_len, compressed) = self.prefix.read(input, rect).await?;
++        let control = self.prefix.wire()[0];
++        for (i, stream) in self.streams.iter_mut().enumerate() {
++            if control & (1 << i) != 0 {
++                stream.inflater.reset(true);
++                stream.ended = false;
+             }
          }
  
 -        // Figure out filter
@@ -117,23 +111,7 @@
 -            8 => {
 -                // fill Rect
 -                self.fill_rect(format, rect, input, output_func).await
-+        let output_len = count * 4;
-+        let mut pixels;
-+        // Stage filtered bytes at the end of the output. Forward expansion
-+        // never overtakes unread input: every pixel consumes at most 3 bytes
-+        // and writes 4. Read the current pixel's input before overwriting it.
-+        let data = output_len - filtered_len;
-+        if compressed {
-+            let mut wire = initialized_vec(self.prefix.payload_len());
-+            input.read_exact(&mut wire).await?;
-+            pixels = initialized_vec(output_len);
-+            let stream = &mut self.zlibs[usize::from((control >> 4) & 3)];
-+            let mut inflater =
-+                ZlibReader::new(stream.take().ok_or(VncError::InvalidImageData)?, &wire);
-+            inflater.read_exact(&mut pixels[data..])?;
-+            if inflater.read(&mut [0])? != 0 {
-+                return Err(VncError::InvalidImageData);
-             }
+-            }
 -            9 => {
 -                // jpeg Rect
 -                self.jpeg_rect(format, rect, input, output_func).await
@@ -151,13 +129,13 @@
 -                error!("Illegal tight compression received ({})", self.ctrl);
 -                Err(VncError::InvalidImageData)
 -            }
-+            *stream = Some(inflater.into_inner()?);
-+        } else {
-+            pixels = initialized_vec(output_len);
-+            input.read_exact(&mut pixels[data..]).await?;
++        if matches!(filter, Filter::Fill) {
++            let mut rgb = [0; 3];
++            input.read_exact(&mut rgb).await?;
++            return output_func(VncEvent::Fill(*rect, layout.pixel(&rgb))).await;
          }
 -    }
- 
+-
 -    async fn read_data<S>(&mut self, input: &mut S) -> Result<Vec<u8>, VncError>
 -    where
 -        S: AsyncRead + Unpin,
@@ -173,14 +151,8 @@
 -                if byte & 0x80 == 0x80 {
 -                    byte = input.read_u8().await? as usize;
 -                    len |= byte << 14;
-+        match filter {
-+            Filter::Copy => {
-+                for i in 0..count {
-+                    let start = data + i * 3;
-+                    let pixel = layout.pixel(&pixels[start..start + 3]);
-+                    pixels[i * 4..i * 4 + 4].copy_from_slice(&pixel);
-                 }
-             }
+-                }
+-            }
 -            len
 -        };
 -        let mut data = initialized_vec(len);
@@ -206,30 +178,36 @@
 -        let mut image = Vec::with_capacity(rect.width as usize * rect.height as usize * bpp);
 -
 -        let true_color = self.to_true_color(format, &color);
--
+ 
 -        for _ in 0..rect.width {
 -            for _ in 0..rect.height {
 -                image.extend_from_slice(&true_color);
-+            Filter::Mono => {
-+                let stride = width.div_ceil(8);
-+                let palette = [
-+                    layout.pixel(self.prefix.palette_color(0)?),
-+                    layout.pixel(self.prefix.palette_color(1)?),
-+                ];
-+                for y in 0..height {
-+                    for x in 0..width {
-+                        let byte = pixels[data + y * stride + x / 8];
-+                        let index = usize::from((byte >> (7 - x % 8)) & 1);
-+                        let out = (y * width + x) * 4;
-+                        pixels[out..out + 4].copy_from_slice(&palette[index]);
-+                    }
-+                }
++        let width = usize::from(rect.width);
++        let height = usize::from(rect.height);
++        let count = width * height;
++        let output_len = count * 4;
++        let mut pixels;
++        // Stage filtered bytes at the end of the output. Forward expansion
++        // never overtakes unread input: every pixel consumes at most 3 bytes
++        // and writes 4. Read the current pixel's input before overwriting it.
++        let data = output_len - filtered_len;
++        if compressed {
++            let stream = &mut self.streams[usize::from((control >> 4) & 3)];
++            if stream.ended {
++                return Err(VncError::InvalidImageData);
              }
--        }
++            let mut wire = initialized_vec(self.prefix.payload_len());
++            input.read_exact(&mut wire).await?;
++            pixels = initialized_vec(output_len);
++            stream.ended = inflate_tight(&mut stream.inflater, &wire, &mut pixels[data..])?;
++        } else {
++            pixels = initialized_vec(output_len);
++            input.read_exact(&mut pixels[data..]).await?;
+         }
 -        output_func(VncEvent::RawImage(*rect, image)).await?;
 -        Ok(())
 -    }
--
+ 
 -    async fn jpeg_rect<S, F, Fut>(
 -        &mut self,
 -        _format: &PixelFormat,
@@ -264,13 +242,7 @@
 -                input.read_u8().await?
 -            } else {
 -                0
-+            Filter::Palette => {
-+                for i in 0..count {
-+                    let color = self.prefix.palette_color(usize::from(pixels[data + i]))?;
-+                    let pixel = layout.pixel(color);
-+                    pixels[i * 4..i * 4 + 4].copy_from_slice(&pixel);
-+                }
-             }
+-            }
 -        };
 -
 -        let stream_id = self.ctrl & 0x3;
@@ -284,16 +256,43 @@
 -                // palette
 -                self.palette_filter(stream_id, format, rect, input, output_func)
 -                    .await
--            }
++        match filter {
++            Filter::Copy => {
++                for i in 0..count {
++                    let start = data + i * 3;
++                    let pixel = layout.pixel(&pixels[start..start + 3]);
++                    pixels[i * 4..i * 4 + 4].copy_from_slice(&pixel);
++                }
+             }
 -            2 => {
 -                // gradient
 -                self.gradient_filter(stream_id, format, rect, input, output_func)
 -                    .await
--            }
++            Filter::Mono => {
++                let stride = width.div_ceil(8);
++                let palette = [
++                    layout.pixel(self.prefix.palette_color(0)?),
++                    layout.pixel(self.prefix.palette_color(1)?),
++                ];
++                for y in 0..height {
++                    for x in 0..width {
++                        let byte = pixels[data + y * stride + x / 8];
++                        let index = usize::from((byte >> (7 - x % 8)) & 1);
++                        let out = (y * width + x) * 4;
++                        pixels[out..out + 4].copy_from_slice(&palette[index]);
++                    }
++                }
+             }
 -            _ => {
 -                error!("Illegal tight filter received (filter: {})", self.filter);
 -                Err(VncError::InvalidImageData)
--            }
++            Filter::Palette => {
++                for i in 0..count {
++                    let color = self.prefix.palette_color(usize::from(pixels[data + i]))?;
++                    let pixel = layout.pixel(color);
++                    pixels[i * 4..i * 4 + 4].copy_from_slice(&pixel);
++                }
+             }
 +            Filter::Gradient => restore_gradient(&mut pixels, data, width, height, layout),
 +            Filter::Fill => unreachable!(),
          }
@@ -318,11 +317,7 @@
 -        if uncompressed_size == 0 {
 -            return Ok(());
 -        };
-+#[derive(Clone, Copy)]
-+struct Layout {
-+    rgb: [usize; 3],
-+}
- 
+-
 -        let data = self
 -            .read_tight_data(stream, input, uncompressed_size)
 -            .await?;
@@ -331,16 +326,7 @@
 -        while j < uncompressed_size {
 -            image.extend_from_slice(&self.to_true_color(format, &data[j..j + 3]));
 -            j += 3;
-+impl Layout {
-+    fn from_format(format: &PixelFormat) -> Result<Self, VncError> {
-+        format.validate()?;
-+        if format.bits_per_pixel != 32
-+            || format.depth != 24
-+            || format.true_color_flag == 0
-+            || [format.red_max, format.green_max, format.blue_max] != [255; 3]
-+        {
-+            return Err(VncError::WrongPixelFormat);
-         }
+-        }
 -
 -        output_func(VncEvent::RawImage(*rect, image)).await?;
 -
@@ -380,12 +366,25 @@
 -        let data = self
 -            .read_tight_data(stream, input, uncompressed_size)
 -            .await?;
--
++#[derive(Clone, Copy)]
++struct Layout {
++    rgb: [usize; 3],
++}
+ 
 -        if num_colors == 2 {
 -            self.mono_rect(data, rect, format, output_func).await?
 -        } else {
 -            self.palette_rect(data, rect, format, output_func).await?
--        }
++impl Layout {
++    fn from_format(format: &PixelFormat) -> Result<Self, VncError> {
++        format.validate()?;
++        if format.bits_per_pixel != 32
++            || format.depth != 24
++            || format.true_color_flag == 0
++            || [format.red_max, format.green_max, format.blue_max] != [255; 3]
++        {
++            return Err(VncError::WrongPixelFormat);
+         }
 -
 -        Ok(())
 -    }
@@ -415,6 +414,10 @@
 +        for shift in &mut rgb {
 +            if *shift % 8 != 0 {
 +                return Err(VncError::WrongPixelFormat);
++            }
++            *shift /= 8;
++            if format.big_endian_flag != 0 {
++                *shift = 3 - *shift;
              }
 -            offset -= 1;
 -            let sp = ((data[index as usize] >> offset) & 0x01) as usize * 3;
@@ -425,10 +428,6 @@
 -            let true_color = self.to_true_color(format, color);
 -            image[dp..dp + 4].copy_from_slice(&true_color);
 -            dp += 4;
-+            *shift /= 8;
-+            if format.big_endian_flag != 0 {
-+                *shift = 3 - *shift;
-+            }
          }
 -        output_func(VncEvent::RawImage(*rect, image)).await?;
 -        Ok(())
@@ -562,7 +561,7 @@
 -
 -        output_func(VncEvent::RawImage(*rect, image)).await?;
 -        Ok(())
-     }
+-    }
 -
 -    async fn read_tight_data<S>(
 -        &mut self,
@@ -600,8 +599,11 @@
 -            | ((color[2] as u32 & format.blue_max as u32) << format.blue_shift)
 -            | ((alpha as u32) << self.alpha_shift))
 -            .to_le_bytes()
--    }
+     }
  }
+diff --git a/src/codec/tight_prefix.rs b/src/codec/tight_prefix.rs
+new file mode 100644
+index 0000000..60acafa
 --- /dev/null
 +++ b/src/codec/tight_prefix.rs
 @@ -0,0 +1,145 @@
@@ -750,3 +752,136 @@
 +        Ok(len)
 +    }
 +}
+diff --git a/src/codec/zlib.rs b/src/codec/zlib.rs
+index a8a780c..61fadff 100644
+--- a/src/codec/zlib.rs
++++ b/src/codec/zlib.rs
+@@ -23,7 +23,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ DEALINGS IN THE SOFTWARE.
+ */
+ 
+-use std::io::{Read, Result};
++use flate2::{Decompress, FlushDecompress, Status};
++use std::io::{self, Read, Result};
+ 
+ pub struct ZlibReader<'a> {
+     decompressor: flate2::Decompress,
+@@ -58,23 +59,64 @@ impl<'a> ZlibReader<'a> {
+ 
+ impl Read for ZlibReader<'_> {
+     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+-        let in_before = self.decompressor.total_in();
+-        let out_before = self.decompressor.total_out();
+-        let result =
+-            self.decompressor
+-                .decompress(self.input, output, flate2::FlushDecompress::None);
+-        let consumed = (self.decompressor.total_in() - in_before) as usize;
+-        let produced = (self.decompressor.total_out() - out_before) as usize;
+-
+-        self.input = &self.input[consumed..];
+-        match result {
+-            Ok(flate2::Status::Ok) => Ok(produced),
+-            Ok(flate2::Status::BufError) => Ok(0),
+-            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+-            Ok(flate2::Status::StreamEnd) => Err(std::io::Error::new(
+-                std::io::ErrorKind::InvalidData,
++        match inflate(&mut self.decompressor, &mut self.input, output)? {
++            (Status::Ok, produced) => Ok(produced),
++            (Status::BufError, _) => Ok(0),
++            (Status::StreamEnd, _) => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
+                 "zlib stream end",
+             )),
+         }
+     }
+ }
++
++/// Inflate exactly one Tight rectangle, returning whether its member ended.
++pub(super) fn inflate_tight(
++    decompressor: &mut Decompress,
++    mut input: &[u8],
++    mut output: &mut [u8],
++) -> Result<bool> {
++    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "incorrect Tight zlib length");
++    let mut extra = [0];
++    loop {
++        let remaining = input.len();
++        // A full output buffer can leave the flush or trailer unread.
++        let probing = output.is_empty();
++        let (status, produced) = inflate(
++            decompressor,
++            &mut input,
++            if probing { &mut extra } else { &mut *output },
++        )?;
++        if probing && produced != 0 {
++            return Err(invalid());
++        }
++        output = &mut output[produced..];
++        if status == Status::StreamEnd {
++            return if input.is_empty() && output.is_empty() {
++                Ok(true)
++            } else {
++                Err(invalid())
++            };
++        }
++        if probing && input.is_empty() {
++            return Ok(false);
++        }
++        if produced == 0 && input.len() == remaining {
++            return Err(invalid());
++        }
++    }
++}
++
++fn inflate(
++    decompressor: &mut Decompress,
++    input: &mut &[u8],
++    output: &mut [u8],
++) -> Result<(Status, usize)> {
++    let in_before = decompressor.total_in();
++    let out_before = decompressor.total_out();
++    let status = decompressor
++        .decompress(input, output, FlushDecompress::None)
++        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    *input = &input[(decompressor.total_in() - in_before) as usize..];
++    Ok((status, (decompressor.total_out() - out_before) as usize))
++}
+diff --git a/src/event.rs b/src/event.rs
+index bc65b42..f7c5bb3 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -59,6 +59,8 @@ pub enum VncEvent {
+     /// Raw image data in the order followed by informed PixelFormat
+     ///
+     RawImage(Rect, ImageData),
++    /// Fill a rectangle with one 32-bit pixel in the negotiated format.
++    Fill(Rect, [u8; 4]),
+     /// Copy image data from the second rect to the first
+     ///
+     Copy(DstRect, SrcRect),
+diff --git a/src/lib.rs b/src/lib.rs
+index 5a05c94..0231a21 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -164,6 +164,13 @@
+ //!             VncEvent::RawImage(rect, data) => {
+ //!                 self.draw(rect, data)?;
+ //!             }
++//!             VncEvent::Fill(rect, pixel) => {
++//!                 let color = u32::from_le_bytes(pixel) & 0x00_ff_ff_ff;
++//!                 for y in rect.y..rect.y + rect.height {
++//!                     let start = y as usize * self.width as usize + rect.x as usize;
++//!                     self.video[start..start + rect.width as usize].fill(color);
++//!                 }
++//!             }
+ //!             VncEvent::Bell => {
+ //!                 tracing::warn!("Bell event got, but ignore it");
+ //!             }
+@@ -217,6 +224,7 @@ pub use desktop::*;
+ 
+ pub use client::VncClient;
+ pub use client::VncConnector;
++pub use codec::tight_prefix::TightPrefix;
+ pub use config::*;
+ pub use error::*;
+ pub use event::*;

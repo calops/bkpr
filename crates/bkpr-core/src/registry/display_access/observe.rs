@@ -177,7 +177,7 @@ async fn read_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{io::Write, time::Duration};
     use tokio::{net::UnixStream, time::timeout};
 
     const GREETING: [u8; 24] = [
@@ -368,7 +368,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tight_observation_preserves_resize_and_raw_fallback_but_not_input() {
+    async fn tight_observation_preserves_resize_and_compressed_data_before_raw_fallback() {
         timeout(Duration::from_secs(3), async {
             let (mut viewer, mut source, relay) = observed().await;
             configure(&mut viewer, &mut source, 7).await;
@@ -380,12 +380,20 @@ mod tests {
             assert_eq!(received, resize);
 
             forward(&mut viewer, &mut source, &[3, 0, 0, 0, 0, 0, 0, 65, 0, 65]).await;
-            let update = [
-                0, 0, 0, 2, // Tight fill newly in bounds, then mandatory Raw fallback.
-                0, 64, 0, 64, 0, 1, 0, 1, 0, 0, 0, 7, 0x8f, 4, 5, 6, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
-                0, 0, 12, 34, 56, 0,
-            ];
-            let mut received = [0; 36];
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(&[73; 48 * 3]).unwrap();
+            let block = encoder.finish().unwrap();
+            let len = block.len();
+            assert!((128..16_384).contains(&len));
+
+            let mut update = vec![0, 0, 0, 3];
+            update.extend([0, 64, 0, 64, 0, 1, 0, 1, 0, 0, 0, 7, 0x8f, 4, 5, 6]); // Tight fill.
+            update.extend([0, 0, 0, 1, 0, 48, 0, 1, 0, 0, 0, 7, 0x01]); // Tight zlib copy.
+            update.extend([(len as u8 & 0x7f) | 0x80, (len >> 7) as u8]);
+            update.extend(block);
+            update.extend([0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 12, 34, 56, 0]); // Raw.
+            let mut received = vec![0; update.len()];
             source.write_all(&update).await.unwrap();
             viewer.read_exact(&mut received).await.unwrap();
             assert_eq!(received, update);

@@ -1,24 +1,31 @@
-use std::{future::Future, io::Read};
+use std::future::Future;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{
     initialized_vec,
     tight_prefix::{Filter, TightPrefix},
-    zlib::ZlibReader,
+    zlib::inflate_tight,
 };
 use crate::{PixelFormat, Rect, VncError, VncEvent};
 
-#[derive(Default)]
+struct Stream {
+    inflater: flate2::Decompress,
+    ended: bool,
+}
+
 pub struct Decoder {
-    zlibs: [Option<flate2::Decompress>; 4],
+    streams: [Stream; 4],
     prefix: TightPrefix,
 }
 
 impl Decoder {
     pub fn new() -> Self {
         Self {
-            zlibs: std::array::from_fn(|_| Some(flate2::Decompress::new(true))),
+            streams: std::array::from_fn(|_| Stream {
+                inflater: flate2::Decompress::new(true),
+                ended: false,
+            }),
             prefix: TightPrefix::default(),
         }
     }
@@ -39,21 +46,22 @@ impl Decoder {
         let layout = Layout::from_format(format)?;
         let (filter, filtered_len, compressed) = self.prefix.read(input, rect).await?;
         let control = self.prefix.wire()[0];
-        for (i, zlib) in self.zlibs.iter_mut().enumerate() {
+        for (i, stream) in self.streams.iter_mut().enumerate() {
             if control & (1 << i) != 0 {
-                zlib.as_mut().ok_or(VncError::InvalidImageData)?.reset(true);
+                stream.inflater.reset(true);
+                stream.ended = false;
             }
+        }
+
+        if matches!(filter, Filter::Fill) {
+            let mut rgb = [0; 3];
+            input.read_exact(&mut rgb).await?;
+            return output_func(VncEvent::Fill(*rect, layout.pixel(&rgb))).await;
         }
 
         let width = usize::from(rect.width);
         let height = usize::from(rect.height);
         let count = width * height;
-        if matches!(filter, Filter::Fill) {
-            let mut rgb = [0; 3];
-            input.read_exact(&mut rgb).await?;
-            return output_func(VncEvent::RawImage(*rect, layout.pixel(&rgb).repeat(count))).await;
-        }
-
         let output_len = count * 4;
         let mut pixels;
         // Stage filtered bytes at the end of the output. Forward expansion
@@ -61,17 +69,14 @@ impl Decoder {
         // and writes 4. Read the current pixel's input before overwriting it.
         let data = output_len - filtered_len;
         if compressed {
+            let stream = &mut self.streams[usize::from((control >> 4) & 3)];
+            if stream.ended {
+                return Err(VncError::InvalidImageData);
+            }
             let mut wire = initialized_vec(self.prefix.payload_len());
             input.read_exact(&mut wire).await?;
             pixels = initialized_vec(output_len);
-            let stream = &mut self.zlibs[usize::from((control >> 4) & 3)];
-            let mut inflater =
-                ZlibReader::new(stream.take().ok_or(VncError::InvalidImageData)?, &wire);
-            inflater.read_exact(&mut pixels[data..])?;
-            if inflater.read(&mut [0])? != 0 {
-                return Err(VncError::InvalidImageData);
-            }
-            *stream = Some(inflater.into_inner()?);
+            stream.ended = inflate_tight(&mut stream.inflater, &wire, &mut pixels[data..])?;
         } else {
             pixels = initialized_vec(output_len);
             input.read_exact(&mut pixels[data..]).await?;

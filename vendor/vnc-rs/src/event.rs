@@ -59,6 +59,8 @@ pub enum VncEvent {
     /// Raw image data in the order followed by informed PixelFormat
     ///
     RawImage(Rect, ImageData),
+    /// Fill a rectangle with one 32-bit pixel in the negotiated format.
+    Fill(Rect, [u8; 4]),
     /// Copy image data from the second rect to the first
     ///
     Copy(DstRect, SrcRect),

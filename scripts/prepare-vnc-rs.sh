@@ -7,7 +7,7 @@ source_sha=0a6306bed7ebbdcc80c44c838a1c0496b589e496bb3b3750a1ed97d4eb26f4cf
 patch_sha=c0e212663242bce62df9dd74efcdffff6705d959bf3f5aa03ca85aac2b3589a5
 wire_patch_sha=625466ea103b85ab45ef956b150ae71a8682f7a2c5ec1ede4addb2b3d2800590
 auth_patch_sha=a42dfc31c11366990cc32e7cf19c709a409bc9f2473ab22b1376031724fbbe79
-tight_patch_sha=91ee33cb983bfcc1c8350be55916f7bc6e0bcec51bd9b09a5a5dba8fe4158d57
+tight_patch_sha=251107e2df109319f184f86c5005d4c4776ba456b1842bb8e9d04e7908352296
 repo=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
 cache=${CARGO_TARGET_DIR:-"$repo/target"}
 mkdir -p "$cache"

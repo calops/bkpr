@@ -294,6 +294,14 @@ impl Client {
                         self.damage.add(rect, self.framebuffer.size);
                     }
                 }
+                VncEvent::Fill(rect, pixel) => {
+                    self.applying = true;
+                    let rect = rect.into();
+                    self.framebuffer.fill(rect, pixel);
+                    if self.baseline {
+                        self.damage.add(rect, self.framebuffer.size);
+                    }
+                }
                 VncEvent::Copy(dst, src) => {
                     self.applying = true;
                     let dst = dst.into();
