@@ -8,6 +8,7 @@
 
 ### Bug Fixes
 
+- Include the release tag in downloadable APK and macOS package filenames so different versions can coexist.
 - Publish optimized, non-debuggable Android APKs with the existing signing identity and lowercase `bkpr` launcher label.
 - Stop notification pairing spinners on permanent provider rejection, unavailable status or expiry, retaining pending devices for explicit revocation.
 - Retry temporary HTTP 507 rejections while the UnifiedPush subscriber becomes ready.
