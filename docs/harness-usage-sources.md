@@ -38,6 +38,15 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   normalize existing headers without fetching. `AuthStorage.usage.reports()`
   fetches normalized provider reports using native authentication and cache
   policy; it is not a passive cache read.
+  Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
+  provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
+  ordinary quota refill are separate facts. One typed reset inventory retains
+  the native count. Aggregate next expiry is unknown unless the supplied credit
+  counts cover that inventory and every remaining credit has a valid timestamp.
+  Redemption eligibility, cooldown and individual credit facts remain in details.
+  Elapsed expiry never decrements the observed count. The native API may retain
+  an older credit listing inside a newer quota report and exposes no listing
+  measurement time; do not claim a fresh credit listing from `fetchedAt` alone.
 - Pi maintained source:
   [extension types](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/extensions/types.ts).
   `AfterProviderResponseEvent` contains only `status` and `headers`;

@@ -9,6 +9,7 @@ export type UsageWindow = {
   id: string; label: string; unit: Json; used: number | null; remaining: number | null;
   limit: number | null; resets_at_ms: number | null; duration_seconds: number | null;
   notes?: string[]; limited?: boolean | null;
+  next_expiry_at_ms?: number | null;
 };
 /** Provider-supplied identity, with optional launch-local observation disambiguation. */
 export type UsageAccount = {

@@ -40,6 +40,8 @@ Claude's data-only usage mod is packaged by `claude::USAGE_FILES` plus the gener
 
 `harness/agy_usage.rs` owns bounded, cancellable standalone quota utilities, joined on interactive exit. Require a parsed native version of at least 1.5.28 before `usage --json`; never use prompt mode or footer hooks. Retain the last good observation on refresh failure, without inventing account identity or selection.
 
+Omp reset inventory uses `UsageUnit::Resets` with its exact native count in `remaining`. `next_expiry_at_ms` requires complete, dated banked-credit coverage; never substitute redemption cooldown or quota refill. Keep per-credit facts in details, including paused credits, and do not age an observed balance into a different count.
+
 ## Installation boundaries
 
 `install/` describes native files and owned slots; maintained JSONC CST and `toml_edit` preserve unrelated syntax, while Saphyr only reads native Omp YAML policy. Use `url` for native file-URI resolution, not ad hoc escaping. Profile-scoped records bind executable/version and immutable asset hashes. Persistent commands carry `--installation` explicitly because native MCP clients may filter profile/XDG environment variables.

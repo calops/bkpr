@@ -13,6 +13,68 @@ const text = (value: unknown): string | null =>
 const credentialId = (value: unknown): string | null =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : text(value);
 
+const resetCount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+const isoInstant = (value: unknown): number | null =>
+  typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)
+    ? instant(Date.parse(value)) : null;
+
+function appendNote(notes: string[], value: string): void {
+  if (notes.length >= 256 || !text(value)) throw new Error('native usage qualifiers exceed capture bounds');
+  notes.push(value);
+}
+
+function bankedResetInventory(native: NonNullable<UsageReport['resetCredits']>, organization: string | null,
+  providerNotes?: readonly string[]): UsageWindow {
+  const notes: string[] = [];
+  const note = (value: string): void => appendNote(notes, value);
+  if (providerNotes) for (const value of providerNotes) note(value);
+  if (native.eligible !== undefined) note(`Eligible: ${native.eligible}`);
+  if (native.reason) note(native.reason);
+  if (organization) note(`Organization: ${organization}`);
+  if (native.redeemableCount !== undefined) note(`Redeemable resets: ${resetCount(native.redeemableCount) ?? 'unknown'}`);
+  if (native.nextCreditId) note(`Next redemption credit: ${native.nextCreditId}`);
+  if (native.cooldownUntil !== undefined) note(`Redemption cooldown: ${isoInstant(native.cooldownUntil) === null ? 'unknown' : native.cooldownUntil}`);
+  note('Native API does not expose a banked-credit listing measurement time');
+  const remaining = resetCount(native.availableCount);
+  let covered = 0;
+  let complete = native.credits !== undefined;
+  let earliest: number | null = null;
+  for (const [index, credit] of (native.credits ?? []).entries()) {
+    const prefix = `Credit ${index + 1}`;
+    for (const [key, label] of [['id', 'ID'], ['title', 'title'], ['program', 'program'], ['status', 'status']] as const) {
+      if (credit[key] !== undefined) note(`${prefix} ${label}: ${credit[key]}`);
+    }
+    const count = resetCount(credit.remainingCount);
+    note(`${prefix} remaining: ${count ?? 'unknown'}`);
+    for (const [key, label] of [['usable', 'usable'], ['requiresLimit', 'requires exhausted limit']] as const) {
+      if (credit[key] !== undefined) note(`${prefix} ${label}: ${credit[key]}`);
+    }
+    for (const [key, label] of [['grantedAt', 'granted'], ['expiresAt', 'expires']] as const) {
+      if (credit[key] !== undefined) note(`${prefix} ${label}: ${isoInstant(credit[key]) === null ? 'unknown' : credit[key]}`);
+    }
+    for (const [key, label] of [['clears', 'clears'], ['blocking', 'blocking']] as const) {
+      if (credit[key]) for (const value of credit[key]) note(`${prefix} ${label}: ${value}`);
+    }
+    if (credit.usedFractions) for (const [id, fraction] of Object.entries(credit.usedFractions)) {
+      const value = quantity(fraction);
+      if (value !== null) note(`${prefix} used fraction ${id}: ${value}`);
+    }
+    if (credit.status === 'expired' || credit.status === 'redeemed' || count === 0) continue;
+    if (count === null) { complete = false; continue; }
+    covered += count;
+    const expiry = isoInstant(credit.expiresAt);
+    if (expiry === null) complete = false;
+    else earliest = earliest === null ? expiry : Math.min(earliest, expiry);
+  }
+  return {
+    id: organization ? JSON.stringify(['reset-credits:available', organization]) : 'reset-credits:available',
+    label: 'Banked resets', unit: { kind: 'resets' }, used: null, remaining, limit: null,
+    resets_at_ms: null, duration_seconds: null, limited: null, notes,
+    next_expiry_at_ms: remaining !== null && remaining > 0 && complete && covered === remaining ? earliest : null,
+  };
+}
+
 /** Project normalized native reports, never raw payloads or credential material. */
 export function ompAllowances(reports: readonly UsageReport[]): Map<string, AccountObservation[]> {
   if (reports.length > 32) throw new Error('native usage account capacity exceeded');
@@ -43,10 +105,7 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
       const label = limit.label;
       if (!text(id) || !text(label)) throw new Error('native usage label exceeds capture bounds');
       const notes: string[] = [];
-      const note = (value: string): void => {
-        if (notes.length >= 256 || !text(value)) throw new Error('native usage qualifiers exceed capture bounds');
-        notes.push(value);
-      };
+      const note = (value: string): void => appendNote(notes, value);
       for (const value of report.notes ?? []) note(value);
       for (const value of limit.notes ?? []) note(value);
       for (const [name, value] of [
@@ -83,20 +142,7 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
     }
     if (report.resetCredits) {
       const account = text(metadata.accountId) ?? (groups.size === 1 ? groups.keys().next().value! : null);
-      const notes: string[] = [];
-      if (report.resetCredits.eligible !== undefined) notes.push(`Eligible: ${report.resetCredits.eligible}`);
-      if (report.resetCredits.reason) notes.push(report.resetCredits.reason);
-      if (report.resetCredits.cooldownUntil) notes.push(`Cooldown until: ${report.resetCredits.cooldownUntil}`);
-      const org = text(metadata.orgId);
-      if (org) notes.push(`Organization: ${org}`);
-      if (notes.some(value => !text(value))) throw new Error('native reset qualifiers exceed capture bounds');
-      for (const [id, label, value] of [
-        ['reset-credits:available', 'Banked resets', report.resetCredits.availableCount],
-        ['reset-credits:redeemable', 'Redeemable resets', report.resetCredits.redeemableCount],
-      ] as const) {
-        if (quantity(value) !== null) add(account, { id: org ? JSON.stringify([id, org]) : id, label, notes, unit: { kind: 'other', label: 'resets' },
-          used: null, remaining: value!, limit: null, resets_at_ms: null, duration_seconds: null });
-      }
+      add(account, bankedResetInventory(report.resetCredits, text(metadata.orgId), report.notes));
     }
     if (!groups.size) groups.set(text(metadata.accountId), []);
     let rows = providers.get(provider);

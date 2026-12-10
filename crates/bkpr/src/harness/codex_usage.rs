@@ -611,6 +611,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
                 .filter(|value| *value > 0),
             notes: Vec::new(),
             limited: None,
+            next_expiry_at_ms: None,
         });
     }
     if let Some(cap) = snapshot
@@ -634,6 +635,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
                 duration_seconds: None,
                 notes: Vec::new(),
                 limited: None,
+                next_expiry_at_ms: None,
             });
         }
     }
@@ -653,6 +655,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
             duration_seconds: None,
             notes: Vec::new(),
             limited: None,
+            next_expiry_at_ms: None,
         });
     }
     ensure!(windows.len() <= 64, "too many native usage windows");
