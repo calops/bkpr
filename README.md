@@ -302,6 +302,25 @@ Resizing the preview scales that recorded grid; it does not reflow it or resize 
 To regenerate the recording with the pinned native engine prepared, run
 `nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
 the checked-in scene and don't need Ghostty.
+**Provider usage** above the workspace cards expands to show passive native-harness
+observations. Each source retains every reported allowance window, its units,
+native scope/model notes and independent Limited status. Reset countdowns and
+observation ages use days/hours/minutes; a due reset never fabricates a refill.
+Used-fraction bars are green, yellow from 50%, and red from 80%; applications
+can supply another named threshold policy. Account labels appear only for
+multiple distinct identities per provider, including source-local unknown credentials.
+The overview has no focused harness, so fresh observations keep their severity
+colors regardless of a publisher's credential selection. Every backend observation
+remains visible, including ended sources explicitly marked stale and muted. Observer
+failure/reconnect retains cached observations without presenting them as fresh.
+Unknown usage never means zero. Relative labels advance
+only at their next displayed-unit deadline while expanded and visible. The connected
+overview subscribes only in the foreground. Synthetic offline observations never contact a provider.
+Native API/version requirements remain source-qualified, including sources with no
+account observations; an unidentified installed version stays explicitly unknown.
+These warnings do not turn provider/authentication failures into upgrade advice.
+Banked reset counts have a separate next-expiry countdown, never a refill label.
+Unknown expiry stays unknown; elapsed expiry never decrements or redeems inventory.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.

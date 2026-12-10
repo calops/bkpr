@@ -319,7 +319,8 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     view.set_hardware_keyboard(initial_keyboard);
-    let browser = PaneBrowser::bind(&view).map_err(|error| error.to_string())?;
+    let browser = PaneBrowser::bind(&view, bkpr_foreground_runtime::UsageThresholds::default())
+        .map_err(|error| error.to_string())?;
     browser.configure_clipboard(crate::clipboard::SystemClipboard::new(&app));
     let _downloads = downloads::Binding::new(&app, &view, &browser, files.clone())
         .map_err(|error| error.to_string())?;

@@ -6,6 +6,7 @@ import { SessionCard, SessionFixture, SessionWorkspace } from "session-card.slin
 import { Theme } from "theme.slint";
 import { RouteCard } from "route-card.slint";
 import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
+import { UsageCard, UsageAccountRow, UsageRequirementRow } from "usage-card.slint";
 
 export enum CatalogRoute { sessions, manage, settings, opening-session, workspaces, pane }
 
@@ -66,6 +67,12 @@ export component ForegroundCatalog inherits Rectangle {
     in property <CatalogRoute> route;
     in property <CatalogSessions> sessions;
     in property <CatalogOverview> overview;
+    in property <[UsageAccountRow]> usage-accounts;
+    in property <[UsageRequirementRow]> usage-requirements;
+    in-out property <bool> usage-expanded;
+    callback toggle-usage(bool);
+    in property <string> usage-notice;
+    in property <bool> usage-cached;
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -525,6 +532,16 @@ export component ForegroundCatalog inherits Rectangle {
                 }
                 if root.showing-opening || ((root.workspace-back-openness >= 0 || root.browsing) && root.message != ""): Text {
                     text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
+                }
+                if !root.showing-opening: UsageCard {
+                    accounts: root.usage-accounts;
+                    requirements: root.usage-requirements;
+                    notice: root.usage-notice;
+                    cached: root.usage-cached;
+                    enabled: workspace-list.enabled;
+                    expanded <=> root.usage-expanded;
+                    toggled(expanded) => { root.toggle-usage(expanded); }
+                    reveal(y, height) => { workspace-list.reveal(y, height); }
                 }
                 if !root.showing-opening && root.overview.workspaces.length == 0: Text {
                     text: "No workspaces in this session."; color: Theme.secondary; font-size: 15px; wrap: word-wrap;

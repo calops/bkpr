@@ -1,0 +1,162 @@
+import { ActionSurface, CardReveal, Panel, SectionTitle, CardDivider } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export enum UsageLevel { unknown, normal, warning, danger }
+export enum UsageLimitState { unknown, limited, not-limited }
+
+export struct UsageRequirementRow {
+    source: string,
+    message: string,
+    muted: bool,
+}
+
+export struct UsageWindowRow {
+    id: string,
+    label: string,
+    amounts: string,
+    reset: string,
+    expiry: string,
+    duration: string,
+    show-gauge: bool,
+    fraction: float,
+    level: UsageLevel,
+    native-limit: UsageLimitState,
+    scope: string,
+}
+
+export struct UsageAccountRow {
+    provider-id: string,
+    provider: string,
+    account: string,
+    source: string,
+    status: string,
+    muted: bool,
+    windows: [UsageWindowRow],
+}
+
+component UsageGauge inherits Rectangle {
+    in property <float> fraction;
+    in property <color> ink;
+    height: 6px;
+    border-radius: self.height / 2;
+    background: Theme.rule;
+    Rectangle {
+        x: 0px;
+        width: parent.width * clamp(root.fraction, 0, 1);
+        height: parent.height;
+        border-radius: self.height / 2;
+        background: root.ink;
+    }
+}
+
+export component UsageCard inherits Panel {
+    in property <[UsageAccountRow]> accounts;
+    in property <[UsageRequirementRow]> requirements;
+    in property <string> notice;
+    in property <bool> enabled: true;
+    in property <bool> cached;
+    in-out property <bool> expanded;
+    callback reveal(length, length);
+    callback toggled(bool);
+    preferred-height: contents.preferred-height;
+    contents := VerticalLayout {
+        padding: 14px; spacing: 8px;
+        ActionSurface {
+            height: 44px;
+            enabled: root.enabled;
+            label: root.expanded ? "Hide provider usage" : "Show provider usage";
+            activated => { root.expanded = !root.expanded; root.toggled(root.expanded); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+            HorizontalLayout {
+                spacing: 8px;
+                SectionTitle { text: "Provider usage"; vertical-alignment: center; horizontal-stretch: 1; }
+                Text {
+                    text: root.expanded ? "Hide" : "Show";
+                    color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                }
+            }
+        }
+        if root.notice != "": Text {
+            text: root.notice; color: Theme.secondary; font-size: 13px;
+            wrap: word-wrap; min-width: 0px;
+        }
+        CardReveal {
+            expanded: root.expanded;
+            content-height: accounts.preferred-height;
+            accounts := VerticalLayout {
+                width: parent.width; height: self.preferred-height;
+                spacing: 10px;
+                for requirement in root.requirements: VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: requirement.source; color: Theme.muted; font-size: 12px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: requirement.message;
+                        color: root.cached || requirement.muted ? Theme.muted : Theme.amber;
+                        font-size: 13px; wrap: char-wrap; min-width: 0px;
+                    }
+                    CardDivider {}
+                }
+                for account[index] in root.accounts: VerticalLayout {
+                    spacing: 6px;
+                    if index > 0: CardDivider {}
+                    SectionTitle { text: account.provider; }
+                    if account.account != "": Text {
+                        text: account.account; color: Theme.ink; font-size: 14px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: account.source; color: Theme.muted; font-size: 12px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: account.status; color: Theme.secondary; font-size: 12px;
+                        wrap: word-wrap; min-width: 0px;
+                    }
+                    for window in account.windows: VerticalLayout {
+                        spacing: 3px;
+                        private property <bool> quiet: root.cached || account.muted;
+                        Text {
+                            text: window.label; color: Theme.ink; font-size: 14px; font-weight: 600;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.amounts; color: parent.quiet ? Theme.muted : Theme.ink; font-size: 14px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.show-gauge: UsageGauge {
+                            fraction: window.fraction;
+                            ink: parent.quiet ? Theme.muted : window.level == UsageLevel.warning ? Theme.amber
+                                : window.level == UsageLevel.danger ? Theme.error : Theme.green;
+                        }
+                        Text {
+                            text: window.native-limit == UsageLimitState.limited ? "Limited"
+                                : window.native-limit == UsageLimitState.not-limited ? "Not limited" : "Limit status unknown";
+                            color: !parent.quiet && window.native-limit == UsageLimitState.limited ? Theme.error : Theme.muted;
+                            font-size: 12px; wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.scope == "" ? "Scope not reported" : window.scope;
+                            color: window.scope == "" ? Theme.muted : Theme.secondary; font-size: 12px;
+                            wrap: char-wrap; min-width: 0px;
+                        }
+                        if window.reset != "": Text {
+                            text: window.reset; color: Theme.secondary; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.expiry != "": Text {
+                            text: window.expiry; color: Theme.secondary; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.duration != "": Text {
+                            text: window.duration; color: Theme.muted; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
