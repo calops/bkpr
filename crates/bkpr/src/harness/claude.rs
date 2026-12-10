@@ -29,6 +29,7 @@ pub(super) const USAGE_FILES: &[(&str, &[u8])] = &[
         )
         .as_bytes(),
     ),
+    ("hooks/hooks.json", br#"{"modules":["./register.js"]}"#),
     (
         "claude/mod-usage.js",
         include_bytes!("../../../../integration/claude/mod-usage.js"),
@@ -51,7 +52,7 @@ pub(super) fn usage_entry(program: &Path) -> Result<String> {
             .context("Claude callback path is not UTF-8")?,
     )?;
     Ok(format!(
-        "import {{ registerUsage }} from '../claude/mod-usage.js';\nexport default (on) => registerUsage(on, {program});\n"
+        "import {{ registerUsage }} from '../claude/mod-usage.js';\nexport function register(on) {{ registerUsage(on, {program}); }}\n"
     ))
 }
 
