@@ -64,7 +64,7 @@ test('native header windows retain fractions, counts, independent resets and unk
   ]);
 });
 
-test('coalesced snapshots withdraw old selection and preserve sequence across extension reload', async () => {
+test('coalesced snapshots preserve observations independently of selection and extension reload', async () => {
   const first = Promise.withResolvers<Json>();
   const item = fixture(async report => report.sequence === 1 ? first.promise : { accepted: true, sequence: report.sequence });
   const collector = item.open();
@@ -75,9 +75,10 @@ test('coalesced snapshots withdraw old selection and preserve sequence across ex
   first.resolve({ accepted: true, sequence: 1 });
   await nextTurn();
   expect(item.reports.map(report => report.sequence)).toEqual([1, 3]);
+  const observed = structuredClone((item.reports[1].accounts as Json[])[0]);
   collector.select('anthropic');
   await nextTurn();
-  expect((item.reports.at(-1)!.accounts as Json[]).some(row => (row.account as Json).provider_id === 'openai-codex')).toBe(false);
+  expect((item.reports.at(-1)!.accounts as Json[]).find(row => (row.account as Json).provider_id === 'openai-codex')).toEqual(observed);
   const replacement = item.open();
   const previous = item.reports.at(-1)!.sequence as number;
   replacement.select('openai-codex');

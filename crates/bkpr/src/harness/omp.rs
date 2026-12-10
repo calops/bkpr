@@ -33,6 +33,14 @@ pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
         "shared/usage.ts",
         include_bytes!("../../../../integration/shared/usage.ts"),
     ),
+    (
+        "omp/usage.ts",
+        include_bytes!("../../../../integration/omp/usage.ts"),
+    ),
+    (
+        "shared/usage-poll.ts",
+        include_bytes!("../../../../integration/shared/usage-poll.ts"),
+    ),
 ];
 
 fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invocation> {

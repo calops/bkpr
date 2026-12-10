@@ -12,7 +12,7 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
 | Harness | Passive source | Reported limits | Missing facts and constraints |
 |---|---|---|---|
 | Codex | Existing private app-server TUI proxy | `account/rateLimits/updated`; responses to the TUI's own `account/rateLimits/read`, including `rateLimitsByLimitId`, primary/secondary windows, spend limits and credits | Notifications are sparse and lack account identity. Correlate native reads per connection and selected thread/provider. The current collector issues no additional native request. |
-| Omp | `after_provider_response`; native `AuthStorage.usage.reports({provider})` | Existing native headers; normalized native reports from approved read-only quota queries | Headers do not identify accounts. Current native quota reads fan out every stored credential of the selected provider; exact-account reads need an upstream API or explicit approval. Full-report collection remains in flight. |
+| Omp | `after_provider_response`; native `AuthStorage.usage.reports({signal})` | Existing native headers; every configured provider/account report, with all independent scopes/windows | The user approved native provider-pool reads as-is. Native credential IDs are source-local, not global account IDs; unknown current-account attribution remains unknown. |
 | Pi | `after_provider_response` extension event | Native response headers, including error/retry responses where supported | No account identity in this event. Coverage depends on provider/transport. Current native API also exposes `provider_stream_event`; session token totals are not allowances. |
 | Claude | Data-only native plugin mod: `$.session.usage()` and `session.measure` | Native `rateLimits` with kind, percentage used and optional reset instant | Plain usage consumes no model tokens. Ordinary user mods cannot read `$.session.identity()`; keep account identity unknown. Native 2.1.332 empty and fake-provider nonempty windows proven separately by the coordinator. |
 | Antigravity | Standalone `agy usage --json`, minimum 1.5.28 | Native quota buckets, remaining quantities, reset instant and optional account metadata | The minimum avoids fabricated missing counts as zero. Never send `/usage` as a prompt. Native collector implementation remains pending. |
@@ -78,10 +78,12 @@ observation time; retaining an old value is not a fresh observation. Preserve
 all independently reported windows and unknown fields. Neither a reset time
 passing nor a missing window establishes zero use or renewed availability.
 
-Only currently open harnesses and their relevant native provider/account scope
-belong in collection. A model/account selection change withdraws obsolete scope;
-focus changes only emphasis across open harnesses. Never guess an unknown active
-account. Failures must not freshen retained native quota timestamps.
+The latest user decision keeps collection and display broad for this iteration:
+use supported native provider/account-pool APIs as-is, without speculative
+exact-account filtering or an upstream dependency. Frontends display everything
+the backend has, including ended cached sources with explicit stale/muted
+presentation. Native selection changes emphasis, not retained observations.
+Never guess account identity or freshen old data during a failure.
 
 The user rejected all statusline/footer modification routes for Claude and
 Antigravity, including preserving wrappers. Do not configure a custom statusline,
@@ -97,11 +99,11 @@ correlation; provider-specific reads retain their selected-thread provenance.
 Sequence numbers belong to the supervisor, not transient proxy connections.
 
 Omp and Pi share a response-header projector and bounded latest-report publisher.
-Missing account identity remains unknown. Selection changes withdraw old response
-observations; late responses for another selected provider are ignored. Usage is
-launch-scoped, independent of conversation/MCP admission. Shutdown/reload cancels
-helpers; failed or ambiguous publication is not replayed. Managed and explicitly
-installed bundles use the same asset lists and publisher.
+Missing account identity remains unknown. Selection changes preserve prior native
+observations and their timestamps. Usage is launch-scoped, independent of
+conversation/MCP admission. Shutdown/reload cancels helpers; failed or ambiguous
+publication is not replayed. Managed and explicitly installed bundles use the
+same asset lists and publisher.
 
 `capture usage --stdin` validates a bounded full report and requires positive
 backend acceptance through the existing launch-authenticated capture transport.
