@@ -319,6 +319,8 @@ overview subscribes only in the foreground. Synthetic offline observations never
 Native API/version requirements remain source-qualified, including sources with no
 account observations; an unidentified installed version stays explicitly unknown.
 These warnings do not turn provider/authentication failures into upgrade advice.
+Banked reset counts have a separate next-expiry countdown, never a refill label.
+Unknown expiry stays unknown; elapsed expiry never decrements or redeems inventory.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.

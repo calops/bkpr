@@ -143,6 +143,14 @@ def main():
                 require(not (home / 'failed').exists(), (home / 'failed').read_text() if (home / 'failed').exists() else '')
                 return (home / 'ready').is_file()
 
+            def publish(update, label):
+                with fifo.open('w') as stream:
+                    stream.write(json.dumps({'kind': 'update', 'report': update}) + '\n')
+                wait_for(lambda: ((home / 'updated').is_file()
+                         and (home / 'updated').read_text() == str(update['sequence']))
+                         or (home / 'failed').exists(), label)
+                ready()
+
             wait_for(ready, 'launch-authenticated usage observation')
             original = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
             proof['initial_snapshot'] = original
@@ -165,11 +173,7 @@ def main():
             proof['unsupported'] = window.observe_label(ui, identifier, 'Usage requires Omp 99.0.0 or later',
                 'unsupported-native-version', time.monotonic() + 30,
                 present=('Reported version: unknown',), absent=('hidden@example.test', '0% used'))
-            with fifo.open('w') as stream:
-                stream.write(json.dumps({'kind': 'update', 'report': report(2, 0.34)}) + '\n')
-            wait_for(lambda: (home / 'updated').is_file() or (home / 'failed').exists(),
-                     'supported usage observation receipt')
-            ready()
+            publish(report(2, 0.34), 'supported usage observation receipt')
             supported = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
             current = next(candidate for candidate in supported['sources'] if candidate['launch_id'] == source['launch_id'])
             require(len(current['report']['accounts'][0]['observation']['windows']) == 3,
@@ -178,20 +182,12 @@ def main():
                 present=('Fixture Provider', 'Five hour', 'Weekly', 'Not limited',
                          'Applies only to coding models', 'code-large and code-small'),
                 absent=('hidden@example.test', 'Usage requires'))
-            with fifo.open('w') as stream:
-                stream.write(json.dumps({'kind': 'update', 'report': report(3, 0.61)}) + '\n')
-            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '3')
-                     or (home / 'failed').exists(), 'native usage update receipt')
-            ready()
+            publish(report(3, 0.61), 'native usage update receipt')
             proof['updated'] = window.observe_label(ui, identifier, '61% used', 'updated-usage', time.monotonic() + 30,
                 absent=('34% used', 'hidden@example.test'))
             countdown = report(4, 0.61)
             countdown['accounts'][0]['observation']['windows'][0]['resets_at_ms'] = int(time.time() * 1000) + 4000
-            with fifo.open('w') as stream:
-                stream.write(json.dumps({'kind': 'update', 'report': countdown}) + '\n')
-            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '4')
-                     or (home / 'failed').exists(), 'countdown observation receipt')
-            ready()
+            publish(countdown, 'countdown observation receipt')
             proof['countdown_pending'] = window.click_label(ui, identifier, 'Resets in', 'pending-reset',
                 time.monotonic() + 10, below=('Five hour', 140), observe_only=True)
             proof['countdown_due'] = window.click_label(ui, identifier, 'Reset due', 'due-reset',
@@ -219,6 +215,45 @@ def main():
             require(all(value in amounts for value in ('2 credits used', '-2 credits remaining', '0 credits limit')),
                     f'Native amount line changed: {amounts}')
             proof['overage']['amount_line'] = amounts
+            inventory = report(5, 0.61)
+            bucket = {'id': 'banked', 'label': 'Banked resets', 'unit': {'kind': 'resets'},
+                'used': None, 'remaining': 5.0, 'limit': None, 'resets_at_ms': None,
+                'duration_seconds': None, 'notes': ['Banked inventory; expiry is not a refill'],
+                'limited': None, 'next_expiry_at_ms': int(time.time() * 1000) + 5000}
+            inventory['accounts'][0]['observation']['windows'].append(bucket)
+            publish(inventory, 'native banked inventory receipt')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 3, 5,
+                           deadline=time.monotonic() + 10)
+            proof['expiry_pending'] = window.observe_label(ui, identifier, 'Next expiry in', 'pending-expiry',
+                time.monotonic() + 10, present=('Banked resets', '5 resets remaining'))
+            proof['expiry_elapsed'] = window.observe_label(ui, identifier, 'Next expiry elapsed', 'elapsed-expiry',
+                time.monotonic() + 10, present=('5 resets remaining',))
+            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            retained = next(candidate for candidate in unchanged['sources'] if candidate['launch_id'] == source['launch_id'])
+            require(retained['report']['sequence'] == 5
+                    and retained['report']['accounts'][0]['observation']['windows'][-1]['remaining'] == 5.0,
+                    'Passing expiry must not decrement banked inventory')
+            inventory['sequence'] = 6
+            bucket['remaining'] = 0.0
+            bucket['next_expiry_at_ms'] = None
+            publish(inventory, 'zero banked inventory receipt')
+            proof['expiry_unknown'] = window.observe_label(ui, identifier, 'resets remaining', 'zero-banked',
+                time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed',))
+            x, y, width, height = proof['expiry_unknown']['text_bounds']
+            geometry = window.geometry(identifier, time.monotonic() + 10)
+            left = max(0, x - 24)
+            crop = window.command('magick', args.out / 'zero-banked.png', '-crop',
+                f'{geometry["size"][0] - left - 10}x{height + 8}+{left}+{max(0, y - 4)}', 'png:-',
+                deadline=time.monotonic() + 10).stdout
+            zero = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '7',
+                '-c', 'tessedit_char_whitelist=0123456789abcdefghijklmnopqrstuvwxyz '],
+                input=crop, capture_output=True, env=client_env, check=True, timeout=10).stdout.decode()
+            require(' '.join(zero.split()) == '0 resets remaining', f'Zero inventory changed: {zero}')
+            inventory['sequence'] = 7
+            bucket['remaining'] = None
+            publish(inventory, 'unknown banked inventory receipt')
+            proof['inventory_unknown'] = window.observe_label(ui, identifier, 'Usage unknown', 'unknown-banked',
+                time.monotonic() + 10, present=('Next expiry unknown',), absent=('resets remaining',))
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
