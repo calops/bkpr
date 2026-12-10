@@ -90,6 +90,13 @@ Select a workspace name to open its channels, or select a pane to return to its
 native application. The disclosure arrow only folds the tree.
 Right-click a sidebar row for workspace, window and pane actions.
 
+Passive usage reports appear above the sidebar key hints. Each provider keeps its
+reported account and allowance windows, including model-specific buckets and reset
+times. Account labels appear only when that provider has multiple accounts.
+Unrelated or stale observations stay muted. Press `u` from the sidebar, then use
+arrows, Page Up/Down or Home/End to browse every window; Esc returns to the tree.
+The mouse wheel scrolls the card. Missing reports are shown as unknown, not zero.
+
 ## Work across sessions and machines
 
 Named sessions share one `bkprd` per host and user, but keep separate workspaces and layouts:
