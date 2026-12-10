@@ -1380,6 +1380,7 @@ impl PaneBrowser {
         self.view.set_workspace_scroll(0.0);
         self.view.set_locate_workspace("".into());
         self.view.set_usage_accounts(Default::default());
+        self.view.set_usage_requirements(Default::default());
         self.view.set_usage_notice("Usage unknown".into());
         self.view.set_usage_expanded(false);
         self.view.set_usage_cached(true);

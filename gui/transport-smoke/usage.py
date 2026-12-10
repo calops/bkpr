@@ -86,6 +86,11 @@ def report(sequence, fraction):
     }], 'active': [{'provider_id': 'fixture-provider', 'account_id': 'private-single-account'}]}
 
 
+def version_report():
+    return {'sequence': 1, 'accounts': [], 'active': [], 'version_requirement': {
+        'actual_version': None, 'minimum_version': '99.0.0'}}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--pair', type=Path, required=True)
@@ -120,7 +125,7 @@ def main():
             fifo = host_root / 'omp-commands'
             os.mkfifo(fifo, 0o600)
             seed = host_root / 'usage.json'
-            seed.write_text(json.dumps(report(1, 0.34)))
+            seed.write_text(json.dumps(version_report()))
             actor = host_root / 'omp-actor.py'
             actor.write_text(ACTOR)
             runner = freeze(native('sh'), host_root / 'omp')
@@ -142,8 +147,9 @@ def main():
             original = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
             proof['initial_snapshot'] = original
             source = next(source for source in original['sources'] if source['launch_id'] == (home / 'ready').read_text())
-            require(source['live'] and len(source['report']['accounts'][0]['observation']['windows']) == 3,
-                    'Backend lost a live independently reported window')
+            require(source['live'] and not source['report']['accounts']
+                    and source['report']['version_requirement']['actual_version'] is None,
+                    'Backend lost a zero-account native version requirement')
             tools = {name: native(name) for name in ('Xvfb', 'xdotool', 'xwininfo', 'magick', 'tesseract')}
             client_env = private_env(root / 'c')
             window = NativeWindow(owned, tools, client_env, args.out, SIZE)
@@ -156,21 +162,34 @@ def main():
             window.command('xdotool', 'windowfocus', '--sync', identifier, deadline=time.monotonic() + 10)
             window.click_label(ui, identifier, 'push-source', 'home-ready', time.monotonic() + 30)
             window.click_label(ui, identifier, 'Provider usage', 'usage-disclosure', time.monotonic() + 30)
+            proof['unsupported'] = window.observe_label(ui, identifier, 'Usage requires Omp 99.0.0 or later',
+                'unsupported-native-version', time.monotonic() + 30,
+                present=('Reported version: unknown',), absent=('hidden@example.test', '0% used'))
+            with fifo.open('w') as stream:
+                stream.write(json.dumps({'kind': 'update', 'report': report(2, 0.34)}) + '\n')
+            wait_for(lambda: (home / 'updated').is_file() or (home / 'failed').exists(),
+                     'supported usage observation receipt')
+            ready()
+            supported = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            current = next(candidate for candidate in supported['sources'] if candidate['launch_id'] == source['launch_id'])
+            require(len(current['report']['accounts'][0]['observation']['windows']) == 3,
+                    'Backend lost an independently reported window')
             proof['live'] = window.observe_label(ui, identifier, '34% used', 'live-usage', time.monotonic() + 30,
                 present=('Fixture Provider', 'Five hour', 'Weekly', 'Not limited',
                          'Applies only to coding models', 'code-large and code-small'),
-                absent=('hidden@example.test',))
+                absent=('hidden@example.test', 'Usage requires'))
             with fifo.open('w') as stream:
-                stream.write(json.dumps({'kind': 'update', 'report': report(2, 0.61)}) + '\n')
-            wait_for(lambda: (home / 'updated').is_file() or (home / 'failed').exists(), 'native usage update receipt')
+                stream.write(json.dumps({'kind': 'update', 'report': report(3, 0.61)}) + '\n')
+            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '3')
+                     or (home / 'failed').exists(), 'native usage update receipt')
             ready()
             proof['updated'] = window.observe_label(ui, identifier, '61% used', 'updated-usage', time.monotonic() + 30,
                 absent=('34% used', 'hidden@example.test'))
-            countdown = report(3, 0.61)
+            countdown = report(4, 0.61)
             countdown['accounts'][0]['observation']['windows'][0]['resets_at_ms'] = int(time.time() * 1000) + 4000
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'update', 'report': countdown}) + '\n')
-            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '3')
+            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '4')
                      or (home / 'failed').exists(), 'countdown observation receipt')
             ready()
             proof['countdown_pending'] = window.click_label(ui, identifier, 'Resets in', 'pending-reset',
@@ -179,7 +198,7 @@ def main():
                 time.monotonic() + 10, below=('Five hour', 140), observe_only=True, present=('61% used',))
             unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
             retained = next(candidate for candidate in unchanged['sources'] if candidate['launch_id'] == source['launch_id'])
-            require(retained['report']['sequence'] == 3
+            require(retained['report']['sequence'] == 4
                     and retained['report']['accounts'][0]['observation']['windows'][0]['used'] == 0.61,
                     'Passing a reset deadline must not refill the native observation')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
@@ -204,8 +223,8 @@ def main():
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
                            deadline=time.monotonic() + 10)
-            proof['retired'] = window.observe_label(ui, identifier, 'source ended', 'stale-usage', time.monotonic() + 30,
-                present=('61% used',))
+            proof['retired'] = window.observe_label(ui, identifier, 'No usage reported by native harnesses',
+                'closed-source', time.monotonic() + 30, absent=('61% used', 'Fixture Provider', 'Usage requires'))
             ui.terminate()
             ui.wait(timeout=10)
             host.stop()
