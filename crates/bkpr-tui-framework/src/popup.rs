@@ -3,7 +3,7 @@ use crate::decoration::{DecorationGeometry, DecorationStyle};
 use crate::graphics::SvgGraphics;
 use crate::{
     Rect, Role, RoleSpan, SurfaceContent, Theme, blank, caption_prefix, graphics_frame,
-    metric_card, text, window,
+    metric_card, text,
 };
 use bkpr_protocol::{Frame, ImageKey, Size};
 
@@ -21,13 +21,13 @@ impl Layout {
         width.saturating_sub(2 * Self::inset(width))
     }
 
-    /// Natural height for a title, body rows and top/bottom chrome.
+    /// Natural height for a first-row title, body rows and bottom lip.
     pub fn height(rows: usize) -> u16 {
-        rows.saturating_add(3).min(usize::from(u16::MAX)) as u16
+        rows.saturating_add(2).min(usize::from(u16::MAX)) as u16
     }
 
     fn inset(width: u16) -> u16 {
-        if width >= 8 { 2 } else { 1 }
+        u16::from(width > 2)
     }
 
     /// Place against the bottom of `area`; no text, hit region or shadow may escape it.
@@ -47,17 +47,17 @@ impl Layout {
     }
 
     /// Derive the same content and hit geometry from an already bounded footprint.
-    /// Returns `None` when fewer than three columns or four rows are available.
+    /// Returns `None` when fewer than three columns or three rows are available.
     pub fn new(outer: Rect) -> Option<Self> {
-        if outer.width < 3 || outer.height < 4 {
+        if outer.width < 3 || outer.height < 3 {
             return None;
         }
         let inset = Self::inset(outer.width);
         let interior = Rect {
             x: outer.x.saturating_add(inset),
-            y: outer.y.saturating_add(1),
+            y: outer.y,
             width: Self::body_width(outer.width),
-            height: outer.height - 2,
+            height: outer.height - 1,
         };
         let body = Rect {
             y: interior.y.saturating_add(1),
@@ -137,22 +137,19 @@ impl<'a> RenderContext<'a> {
         if !(2..=512).contains(&cw) || !(2..=512).contains(&ch) {
             return false;
         }
-        let padding = cw.div_ceil(2).min(ch);
-        let mx = i64::from(2 * cw - padding);
-        let my = i64::from(ch - padding);
         let outer = layout.outer;
-        self.graphics.decorate_window_with_geometry(
+        let placed = self.graphics.decorate_window_with_geometry(
             frame,
             outer,
             style,
             1,
-            &[layout.interior],
+            &[],
             DecorationGeometry {
                 bounds_px: [
-                    i64::from(outer.x) * i64::from(cw) + mx,
-                    i64::from(outer.y) * i64::from(ch) + my,
-                    (i64::from(outer.x) + i64::from(outer.width)) * i64::from(cw) - mx,
-                    (i64::from(outer.y) + i64::from(outer.height)) * i64::from(ch) - my,
+                    i64::from(outer.x) * i64::from(cw),
+                    i64::from(outer.y) * i64::from(ch),
+                    (i64::from(outer.x) + i64::from(outer.width)) * i64::from(cw),
+                    (i64::from(outer.y) + i64::from(outer.height)) * i64::from(ch),
                 ],
                 clip_px: [
                     u32::from(outer.x) * cw,
@@ -161,7 +158,13 @@ impl<'a> RenderContext<'a> {
                     (u32::from(outer.y) + u32::from(outer.height)) * ch,
                 ],
             },
-        )
+        );
+        if placed {
+            for placement in &mut frame.placements {
+                placement.layer = bkpr_protocol::ImageLayer::BelowText;
+            }
+        }
+        placed
     }
 }
 
@@ -318,23 +321,18 @@ impl Popup {
             cell.hyperlink = None;
             cell.style.clone_from(theme.style(Role::Panel));
         }
-        if !self.graphical {
-            for (rect, text, _) in window::PopupRim::Outline.rows(size, "") {
-                label(&mut self.frame, theme, rect, &text, Role::Border);
-            }
-        }
         let header = Rect {
             height: 1,
             ..layout.interior
         };
         let reserve = u16::from(!trailing.is_empty());
+        let (_, title_width) = caption_prefix(title, header.width.saturating_sub(2 * reserve));
         label(
             &mut self.frame,
             theme,
             Rect {
-                width: header
-                    .width
-                    .saturating_sub(reserve + u16::from(reserve > 0)),
+                x: header.x + header.width.saturating_sub(title_width) / 2,
+                width: title_width,
                 ..header
             },
             title,
@@ -372,7 +370,7 @@ impl Popup {
     pub fn effects(&self) -> &Frame {
         &self.effects
     }
-    /// Project only the shared interior over rounded chrome, or the complete Unicode fallback.
+    /// Project the rounded face's text or the complete borderless tinted fallback.
     pub fn content(&self) -> SurfaceContent<'_> {
         if self.graphical {
             SurfaceContent::CellsClipped(

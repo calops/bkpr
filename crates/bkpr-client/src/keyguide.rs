@@ -213,6 +213,8 @@ pub enum Action {
     LeaveSidebar,
     /// Move keyboard focus into the sidebar usage card.
     FocusUsage,
+    /// Switch the shared usage card between compact rows and complete native details.
+    ToggleUsageDetails,
     Navigate(Navigation),
     CycleView,
     CycleField,
@@ -293,6 +295,7 @@ impl Action {
             Self::LeaveSidebar if context == Context::Usage => "return to sidebar",
             Self::LeaveSidebar => "return to app",
             Self::FocusUsage => "usage limits",
+            Self::ToggleUsageDetails => "summary / details",
             Self::Navigate(Navigation::Previous)
                 if matches!(
                     context,
@@ -760,6 +763,7 @@ static BINDINGS: &[Binding] = &[
     selected(text(SIDEBAR, "R", A::RefreshCi, 6)),
     text(SIDEBAR | SESSIONS, "u", A::FocusUsage, 7),
     physical(USAGE, "Escape", 0, "Esc", A::LeaveSidebar, 0, false),
+    physical(USAGE, "Enter", 0, "Enter", A::ToggleUsageDetails, 1, false),
     physical(USAGE, "ArrowUp", 0, "↑", A::Navigate(N::Previous), 1, true),
     physical(USAGE, "ArrowDown", 0, "↓", A::Navigate(N::Next), 2, true),
     physical(
@@ -2057,11 +2061,10 @@ fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// Product-selected guide geometry and exact keycap spans. Layout is prepared
-/// with binding/capability changes, never inferred back from rendered text.
+/// Product-selected key-hint text and exact keycap spans.
+/// Prepared when bindings, capabilities or sidebar size change.
 #[derive(Default)]
 pub struct Guide {
-    pub columns: u16,
     pub expanded: Vec<String>,
     pub expanded_roles: Vec<RoleSpan>,
 }
@@ -2280,7 +2283,6 @@ fn render_hints(
     }
     expanded.splice(0..0, notice.iter().map(|line| line.to_string()));
     Guide {
-        columns,
         expanded,
         expanded_roles,
     }
@@ -2797,7 +2799,6 @@ mod tests {
         for sidebar_columns in [8, 20, 38, 80] {
             let constrained = render_hints(&hints, sidebar_columns, sidebar_columns, 8, None);
             let wider_screen = render_hints(&hints, sidebar_columns, sidebar_columns + 40, 8, None);
-            assert!(wider_screen.columns <= sidebar_columns);
             assert_eq!(wider_screen.expanded, constrained.expanded);
             assert_eq!(wider_screen.expanded_roles, constrained.expanded_roles);
         }
@@ -3301,19 +3302,16 @@ mod tests {
                             Some("Operation pending; other panes remain interactive"),
                         ),
                     ] {
-                        assert!(guide.columns <= columns);
                         assert!(guide.expanded.len() <= max_rows);
-                        assert!(
-                            guide
-                                .expanded
-                                .iter()
-                                .all(|row| width(row)
-                                    <= usize::from(guide.columns.saturating_sub(2)))
-                        );
+                        assert!(guide.expanded.iter().all(|row| width(row)
+                            <= usize::from(bkpr_tui_framework::popup::Layout::body_width(
+                                columns
+                            ))));
                         for span in &guide.expanded_roles {
                             assert!(usize::from(span.rect.y) < guide.expanded.len());
                             assert!(
-                                span.rect.x + span.rect.width <= guide.columns.saturating_sub(2)
+                                span.rect.x + span.rect.width
+                                    <= bkpr_tui_framework::popup::Layout::body_width(columns)
                             );
                         }
                     }

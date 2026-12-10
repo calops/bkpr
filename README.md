@@ -90,17 +90,20 @@ Select a workspace name to open its channels, or select a pane to return to its
 native application. The disclosure arrow only folds the tree.
 Right-click a sidebar row for workspace, window and pane actions.
 
-Passive usage reports appear in the same bounded popup as the sidebar key hints,
-immediately above them. Every reported window is retained, including model-specific
-buckets. Reset countdowns use days, hours and minutes; elapsed resets stay due until
-new data arrives. One account-level age marks the oldest displayed observation.
-Native restriction state is separate from percentage severity; scope/model notes
-wrap into scrollable rows. Missing qualifiers do not imply a universal allowance.
+Passive usage appears above the sidebar key hints in a shared full-width card.
+Each native window gets one compact row: identifying icon, normalized duration or
+bucket type, amount/indicator and bare relative reset time. Equivalent five-hour
+and weekly windows use `5h` and `7d`; independent model scopes remain independent.
+Banked resets show the reported count and next expiry, never a quota refill.
+Unknown (`?`) or elapsed (`past`) expiry does not change that count.
+
+Press `u` from the sidebar, then Enter or click the card title to switch between
+the summary and complete native details, including scope notes, account age and
+restriction facts. Arrows, Page Up/Down, Home/End and the wheel scroll; Esc returns
+to the tree. `󰋚` marks stale data and `󰌾` an actual native restriction.
 Account labels appear only when that provider has multiple accounts. Used-fraction
-bars are green below 50%, yellow from 50% and red from 80%; unrelated or stale
-observations stay muted. Press `u` from the sidebar, then use arrows, Page Up/Down
-or Home/End to browse every window; Esc returns to the tree. The mouse wheel scrolls
-the card. Missing usage and reset times stay unknown, never zero or renewed.
+indicators are green below 50%, yellow from 50% and red from 80%; unrelated or stale
+observations stay muted. Missing usage/reset times stay unknown, never zero or renewed.
 
 An incompatible native harness API produces one warning per live launch with its
 required minimum version and read-only Details. Unknown installed versions stay
