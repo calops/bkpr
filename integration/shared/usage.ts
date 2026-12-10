@@ -130,8 +130,9 @@ function account(provider: string): UsageAccount {
     account_id: null, account_label: null };
 }
 
-/** Launch-wide full snapshots survive native extension reloads without replaying reports. */
-export function createUsageCollector(native: Pick<NativeCallbacks, 'environment' | 'usage'>, warn: () => void): UsageCollector {
+/** Publish reload-safe launch snapshots with optional native API compatibility requirements. */
+export function createUsageCollector(native: Pick<NativeCallbacks, 'environment' | 'usage'>, warn: () => void,
+  versionRequirement?: { minimum_version: string; actual_version: string | null }): UsageCollector {
   const launch = native.environment.BKPR_CAPTURE_LAUNCH_ID;
   if (!launch) throw new Error('native usage collector has no launch identity');
   const runtime = globalThis as typeof globalThis & { [STATE]?: State };
@@ -194,6 +195,7 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
     }
     if (accounts.length > MAX_ACCOUNTS) { fail(); return; }
     pending = { sequence: ++current.sequence, accounts, active: current.active };
+    if (versionRequirement) pending.version_requirement = versionRequirement;
     void flush();
   };
   return {

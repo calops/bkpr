@@ -76,8 +76,10 @@ export interface OpenCodeUsageCollector {
 }
 
 /** Use the supported native TUI client; no URL guessing, credentials or model calls. */
-export function createOpenCodeUsageCollector(native: NativeCallbacks, ctx: Plugin.Context, warn: () => void): OpenCodeUsageCollector {
-  const publisher = createUsageCollector(native, warn);
+export function createOpenCodeUsageCollector(native: Pick<NativeCallbacks, 'environment' | 'usage'>, ctx: Plugin.Context, warn: () => void): OpenCodeUsageCollector {
+  const publisher = createUsageCollector(native, warn, !ctx.client.experimental?.usage?.limits
+    ? { minimum_version: '2.2.7', actual_version: ctx.app.version }
+    : undefined);
   let location: LocationRef | undefined;
   let locationKey: string | undefined;
   let generation = 0;

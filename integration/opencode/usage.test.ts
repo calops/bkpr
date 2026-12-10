@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test';
 import type { UsageLimits } from '@opencode/schema/usage-limits';
 import type { UsageWindow } from '../shared/usage.ts';
-import { opencodeAllowances } from './usage.ts';
+import type { Plugin } from '@opencode/plugin/tui';
+import type { Json } from '../shared/native.ts';
+import { createOpenCodeUsageCollector, opencodeAllowances } from './usage.ts';
 
 const info = {
   workspace: { id: 'native-workspace', name: 'Native workspace', usageURL: 'https://billing.example.invalid/usage' },
@@ -40,4 +42,38 @@ test('a native conditional model set is retained as individual notes rather than
   expect(windows[0].notes!.join('\n').length).toBeGreaterThan(256);
   expect(windows[0].notes!.filter(note => note.startsWith('Model: '))).toHaveLength(32);
   expect(windows[0].notes!.some(note => note.includes('native-provider/model-31'))).toBe(true);
+});
+
+test('only a missing native quota API requests a version upgrade, not signed-out or failed reads', async () => {
+  const location = { directory: '/fixture' };
+  for (const [name, limits, reason] of [
+    ['missing', undefined, 'Native OpenCode client does not expose usage limits'],
+    ['signed-out', async () => ({ location }), 'Native location is not signed in to OpenCode Console'],
+    ['failed', async () => { throw new Error('private fixture diagnostic'); }, 'Native OpenCode allowance query failed'],
+  ] as const) {
+    const received = Promise.withResolvers<Json>();
+    const ctx = {
+      app: { version: '2.0.0' }, location,
+      client: { experimental: { usage: { limits } } },
+      ui: { model: { current: () => undefined }, router: { current: () => ({ type: 'home' }) } },
+    } as unknown as Plugin.Context;
+    const collector = createOpenCodeUsageCollector({
+      environment: { BKPR_CAPTURE_LAUNCH_ID: `opencode-version-${name}` },
+      usage: async value => {
+        const accounts = value.accounts as { observation: { reason?: string } }[];
+        if (accounts.some(row => row.observation.reason === reason)) received.resolve(value);
+        return { accepted: true };
+      },
+    }, ctx, () => received.reject(new Error('native usage publication failed')));
+    try {
+      collector.observe();
+      const report = await received.promise;
+      expect(report.version_requirement).toEqual(name === 'missing'
+        ? { minimum_version: '2.2.7', actual_version: '2.0.0' } : undefined);
+      expect(report.accounts).toMatchObject([
+        { observation: { state: 'unavailable', reason } },
+        { observation: { state: 'unavailable', reason } },
+      ]);
+    } finally { collector.close(); }
+  }
 });
