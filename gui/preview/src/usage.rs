@@ -190,7 +190,7 @@ pub fn usage_projection(
 ) -> UsageProjection {
     let relevance = snapshot.selection_filter(None);
     let mut identities: HashMap<&str, HashSet<UsageAccountKey<'_>>> = HashMap::new();
-    for source in snapshot.sources.iter().filter(|source| source.live) {
+    for source in &snapshot.sources {
         for entry in &source.report.accounts {
             identities
                 .entry(&entry.account.provider_id)
@@ -201,7 +201,7 @@ pub fn usage_projection(
     let mut rows = Vec::new();
     let mut times = Vec::new();
     let mut requirements = Vec::new();
-    for source in snapshot.sources.iter().filter(|source| source.live) {
+    for source in &snapshot.sources {
         let provenance: slint::SharedString = format!(
             "{} · Pane {} · Launch {}",
             source.harness.display_name(),
@@ -211,7 +211,11 @@ pub fn usage_projection(
         .into();
         if let Some(requirement) = &source.report.version_requirement {
             requirements.push(UsageRequirementRow {
-                source: provenance.clone(),
+                source: if source.live {
+                    provenance.clone()
+                } else {
+                    format!("Stale · source ended · {provenance}").into()
+                },
                 message: format!(
                     "Usage requires {} {} or later\nReported version: {}",
                     source.harness.display_name(),
@@ -219,6 +223,7 @@ pub fn usage_projection(
                     requirement.actual_version.as_deref().unwrap_or("unknown")
                 )
                 .into(),
+                muted: !source.live,
             });
         }
         for entry in &source.report.accounts {
@@ -252,7 +257,11 @@ pub fn usage_projection(
                     .unwrap_or_default()
                     .to_owned()
             };
-            let origin = "Live source";
+            let origin = if source.live {
+                "Live source"
+            } else {
+                "Stale · source ended"
+            };
             let (prefix, source_at_ms, empty_windows, windows): (String, _, _, &[UsageWindow]) =
                 match &entry.observation {
                     UsageObservation::Available {
@@ -266,7 +275,7 @@ pub fn usage_projection(
                         &[],
                     ),
                 };
-            let muted = !relevance.matches(account.key(&source.launch_id));
+            let muted = !source.live || !relevance.matches(account.key(&source.launch_id));
             rows.push(UsageAccountRow {
                 provider_id: account.provider_id.as_str().into(),
                 provider: if account.provider_name.is_empty() {
@@ -406,7 +415,7 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
                 launch_id: "sample-claude".into(),
                 pane_id: "sample-review".into(),
                 harness: HarnessKind::Claude,
-                live: true,
+                live: false,
                 observed_at_ms: observed,
                 report: UsageReport {
                     sequence: 1,
@@ -470,7 +479,7 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
                 launch_id: "sample-omp-old".into(),
                 pane_id: "sample-legacy".into(),
                 harness: HarnessKind::Omp,
-                live: true,
+                live: false,
                 observed_at_ms: observed,
                 report: UsageReport {
                     sequence: 1,
@@ -1047,7 +1056,7 @@ mod tests {
         snapshot.sources[0].report.active[0].account_id = Some("first".into());
         assert_eq!(muted(&snapshot), [false, false, false]);
         snapshot.sources[0].live = false;
-        assert!(muted(&snapshot).is_empty());
+        assert_eq!(muted(&snapshot), [true, true, true]);
     }
 
     #[test]
@@ -1080,7 +1089,10 @@ mod tests {
         assert!(warning.message.contains("Reported version: 1.0.0"));
         snapshot.sources[0].live = false;
         let closed = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
-        assert_eq!(closed.requirements().row_count(), 0);
+        let warning = closed.requirements().row_data(0).unwrap();
+        assert!(warning.muted);
+        assert!(warning.source.starts_with("Stale · source ended"));
+        assert!(warning.message.contains("Reported version: 1.0.0"));
         snapshot.sources[0].report.version_requirement = None;
         let mut unrelated = source("two", None, "", vec![]);
         unrelated.report.accounts[0].observation = UsageObservation::Unavailable {
@@ -1096,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_closed_sources_never_reveal_account_labels_or_leave_usage_timers() {
+    fn ended_sources_preserve_independent_windows_identity_and_stale_state() {
         let current = source(
             "current",
             Some("private"),
@@ -1120,20 +1132,24 @@ mod tests {
             sources: vec![current, closed],
         };
         let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
-        assert_eq!(projection.accounts().row_count(), 1);
-        assert!(
-            projection
-                .accounts()
-                .row_data(0)
-                .unwrap()
-                .account
-                .is_empty()
+        let rows: Vec<_> = projection.accounts().iter().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].account, "private@example.test");
+        assert_eq!(rows[1].account, "other@example.test");
+        assert_eq!(rows[0].windows.row_data(0).unwrap().label, "current");
+        assert_eq!(rows[1].windows.row_data(0).unwrap().label, "closed");
+        assert!(!rows[0].muted);
+        assert!(rows[1].muted);
+        assert!(rows[1].status.contains("Stale · source ended"));
+        assert_eq!(
+            rows[1].windows.row_data(0).unwrap().amounts,
+            "25% used · 75% remaining · 100% limit"
         );
-        assert_eq!(projection.requirements().row_count(), 0);
+        assert!(projection.requirements().row_data(0).unwrap().muted);
         snapshot.sources[0].live = false;
         let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
-        assert_eq!(projection.accounts().row_count(), 0);
-        assert_eq!(projection.requirements().row_count(), 0);
-        assert!(projection.next_change_at_ms().is_none());
+        assert_eq!(projection.accounts().row_count(), 2);
+        assert!(projection.accounts().iter().all(|row| row.muted));
+        assert_eq!(projection.requirements().row_count(), 1);
     }
 }
