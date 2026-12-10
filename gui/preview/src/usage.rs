@@ -78,10 +78,9 @@ fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindow
     }
 }
 
-struct WindowTimes {
-    reset_at_ms: Option<u64>,
-    expiry_at_ms: Option<u64>,
-    banked: bool,
+enum WindowTime {
+    Reset(Option<u64>),
+    Expiry(Option<u64>),
 }
 
 struct AccountTimes {
@@ -89,7 +88,7 @@ struct AccountTimes {
     observed_at_ms: u64,
     source_at_ms: Option<u64>,
     empty_windows: bool,
-    windows: Vec<WindowTimes>,
+    windows: Vec<WindowTime>,
 }
 
 /// Resident mobile usage rows; time-only refresh preserves account and window model identity.
@@ -159,41 +158,37 @@ impl UsageProjection {
                 self.accounts.set_row_data(index, row.clone());
             }
             for (window_index, timing) in times.windows.iter().enumerate() {
-                let reset_label = if timing.banked && timing.reset_at_ms.is_none() {
-                    String::new()
-                } else {
-                    let reset = RelativeTime::until_reset(timing.reset_at_ms, now_ms);
-                    note_deadline(&mut next, reset);
-                    if reset.is_unknown() {
-                        "Reset unknown".into()
-                    } else if reset.is_due() {
-                        "Reset due · awaiting update".into()
-                    } else {
-                        format!("Resets in {reset}")
-                    }
-                };
-                let expiry_label = if !timing.banked && timing.expiry_at_ms.is_none() {
-                    String::new()
-                } else {
-                    let expiry = RelativeTime::until_reset(timing.expiry_at_ms, now_ms);
-                    note_deadline(&mut next, expiry);
-                    if expiry.is_unknown() {
-                        "Next expiry unknown".into()
-                    } else if expiry.is_due() {
-                        "Next expiry elapsed · awaiting update".into()
-                    } else {
-                        format!("Next expiry in {expiry}")
-                    }
-                };
                 let mut window = row
                     .windows
                     .row_data(window_index)
                     .expect("usage window timing row");
-                if window.reset.as_str() != reset_label.as_str()
-                    || window.expiry.as_str() != expiry_label.as_str()
-                {
-                    window.reset = reset_label.into();
-                    window.expiry = expiry_label.into();
+                let (timestamp, target, unknown, due, prefix) = match timing {
+                    WindowTime::Reset(timestamp) => (
+                        timestamp,
+                        &mut window.reset,
+                        "Reset unknown",
+                        "Reset due · awaiting update",
+                        "Resets in",
+                    ),
+                    WindowTime::Expiry(timestamp) => (
+                        timestamp,
+                        &mut window.expiry,
+                        "Next expiry unknown",
+                        "Next expiry elapsed · awaiting update",
+                        "Next expiry in",
+                    ),
+                };
+                let time = RelativeTime::until_reset(*timestamp, now_ms);
+                note_deadline(&mut next, time);
+                let label = if time.is_unknown() {
+                    unknown.into()
+                } else if time.is_due() {
+                    due.into()
+                } else {
+                    format!("{prefix} {time}")
+                };
+                if target.as_str() != label.as_str() {
+                    *target = label.into();
                     row.windows.set_row_data(window_index, window);
                 }
             }
@@ -331,10 +326,9 @@ pub fn usage_projection(
                 empty_windows,
                 windows: windows
                     .iter()
-                    .map(|window| WindowTimes {
-                        reset_at_ms: window.resets_at_ms,
-                        expiry_at_ms: window.next_expiry_at_ms,
-                        banked: matches!(window.unit, UsageUnit::Resets {}),
+                    .map(|window| match window.unit {
+                        UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
+                        _ => WindowTime::Reset(window.resets_at_ms),
                     })
                     .collect(),
             });
@@ -1212,7 +1206,7 @@ mod tests {
             sources: vec![source(
                 "one",
                 None,
-                "",
+                "Inventory",
                 vec![
                     UsageWindow {
                         used: None,
@@ -1239,6 +1233,9 @@ mod tests {
                 ],
             )],
         };
+        for source in &snapshot.sources {
+            source.report.validate().unwrap();
+        }
         let mut projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
         let windows = projection.accounts().row_data(0).unwrap().windows;
         assert_eq!(windows.row_data(0).unwrap().amounts, "5 resets remaining");
@@ -1270,27 +1267,52 @@ mod tests {
             sources: vec![source(
                 "one",
                 None,
-                "",
-                vec![UsageWindow {
-                    used: None,
-                    remaining: Some(5.0),
-                    limit: None,
-                    resets_at_ms: Some(NOW_MS + 600_000),
-                    next_expiry_at_ms: Some(NOW_MS + 30_000),
-                    ..window("both", UsageUnit::Resets {})
-                }],
+                "Inventory",
+                vec![
+                    UsageWindow {
+                        resets_at_ms: Some(NOW_MS + 600_000),
+                        ..window("quota", UsageUnit::Fraction {})
+                    },
+                    UsageWindow {
+                        used: None,
+                        remaining: Some(5.0),
+                        limit: None,
+                        resets_at_ms: None,
+                        next_expiry_at_ms: Some(NOW_MS + 30_000),
+                        ..window("banked", UsageUnit::Resets {})
+                    },
+                ],
             )],
         };
+        for source in &snapshot.sources {
+            source.report.validate().unwrap();
+        }
         let mut projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
         let windows = projection.accounts().row_data(0).unwrap().windows;
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 10m");
-        assert_eq!(windows.row_data(0).unwrap().expiry, "Next expiry in <1m");
+        assert!(windows.row_data(0).unwrap().expiry.is_empty());
+        assert!(windows.row_data(1).unwrap().reset.is_empty());
+        assert_eq!(windows.row_data(1).unwrap().expiry, "Next expiry in <1m");
         projection.refresh_time(NOW_MS + 30_000);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 9m");
         assert_eq!(
-            windows.row_data(0).unwrap().expiry,
+            windows.row_data(1).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
         );
-        assert_eq!(windows.row_data(0).unwrap().amounts, "5 resets remaining");
+        assert_eq!(windows.row_data(1).unwrap().amounts, "5 resets remaining");
+        projection.refresh_time(NOW_MS + 600_000);
+        assert_eq!(
+            windows.row_data(0).unwrap().reset,
+            "Reset due · awaiting update"
+        );
+        assert_eq!(
+            windows.row_data(0).unwrap().amounts,
+            "25% used · 75% remaining · 100% limit"
+        );
+        assert_eq!(windows.row_data(1).unwrap().amounts, "5 resets remaining");
+        assert_eq!(
+            windows.row_data(1).unwrap().expiry,
+            "Next expiry elapsed · awaiting update"
+        );
     }
 }
