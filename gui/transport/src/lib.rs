@@ -48,10 +48,12 @@ mod pane_input;
 mod profile;
 mod prompts;
 mod push;
+mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
+pub use bkpr_protocol::usage::UsageSnapshot;
 pub use bkpr_protocol::{
     ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
     ClipboardResponse, ClipboardResult,
@@ -80,6 +82,7 @@ pub use pane_input::{
 };
 pub use prompts::{RoleDecision, watch_role_approvals};
 pub use push::{HostPush, PushHostError, new_push_request_id, notification_catalog};
+pub use usage::watch_usage;
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 const MAX_ACK: usize = 64 * 1024;
