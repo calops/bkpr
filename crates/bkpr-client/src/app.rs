@@ -6082,7 +6082,7 @@ impl App {
                             {
                                 self.enter_sidebar();
                                 self.usage.focused = true;
-                                if layout.title_contains(mouse.x, mouse.y) {
+                                if layout.content_contains(mouse.x, mouse.y) {
                                     self.usage.toggle_details();
                                 }
                             }
@@ -7990,7 +7990,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 usage_surface.metrics(
                     &graphics.popup_context(&usage_theme, size, None),
                     layout,
-                    app.usage.title(),
                     app.usage.revision(),
                     app.usage.rows(),
                 );
@@ -8012,7 +8011,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 guide_surface.text(
                     &graphics.popup_context(&guide_theme, size, accent),
                     layout,
-                    app.guide_context().title(),
                     app.guide.revision,
                     &app.guide.content.expanded,
                     &app.guide.content.expanded_roles,

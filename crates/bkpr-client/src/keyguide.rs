@@ -587,43 +587,6 @@ impl Context {
             Self::ChatMembers => CHAT_MEMBERS,
         }
     }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Application => "Application",
-            Self::CommandPrefix => "Ctrl-b commands",
-            Self::Sidebar { .. } => "Sidebar",
-            Self::Sessions => "Sessions",
-            Self::Usage => "Usage limits",
-            Self::Create => "Create",
-            Self::Edit => "Edit",
-            Self::Confirmation => "Confirm",
-            Self::Finder => "Find panes",
-            Self::Theme => "Choose theme",
-            Self::Recovery => "Resume conversations",
-            Self::RecoveryDetails => "Conversation details",
-            Self::ImageViewer => "Image",
-            Self::History => "History",
-            Self::Search => "Search",
-            Self::Resize => "Resize",
-            Self::Chooser => "Choose",
-            Self::Menu => "Context menu",
-            Self::Details => "Details",
-            Self::ClipboardConsent => "Clipboard permission",
-            Self::RoleConsent => "Role permission",
-            Self::Chat => "Channel",
-            Self::ChatChannels => "Channels",
-            Self::ChatMention => "Mention an agent",
-            Self::ChatSlash => "Complete a command",
-            Self::ChatDropdown => "Choose an agent",
-            Self::ChatAssignment => "Coordinator",
-            Self::ChatInvite => "Channel",
-            Self::ChatAttachment { .. } => "Attachment",
-            Self::ChatControls => "Channel settings",
-            Self::LocalPath => "Local path",
-            Self::ChatMembers => "Channel members",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
