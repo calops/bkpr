@@ -24,8 +24,8 @@ function appendNote(notes: string[], value: string): void {
   notes.push(value);
 }
 
-function bankedResetInventory(native: NonNullable<UsageReport['resetCredits']>, organization: string | null,
-  providerNotes?: readonly string[]): UsageWindow {
+function bankedResetInventory(provider: string, native: NonNullable<UsageReport['resetCredits']>,
+  organization: string | null, providerNotes?: readonly string[]): UsageWindow {
   const notes: string[] = [];
   const note = (value: string): void => appendNote(notes, value);
   if (providerNotes) for (const value of providerNotes) note(value);
@@ -45,7 +45,10 @@ function bankedResetInventory(native: NonNullable<UsageReport['resetCredits']>, 
     for (const [key, label] of [['id', 'ID'], ['title', 'title'], ['program', 'program'], ['status', 'status']] as const) {
       if (credit[key] !== undefined) note(`${prefix} ${label}: ${credit[key]}`);
     }
-    const count = resetCount(credit.remainingCount);
+    // Omp's Codex listing has one reset per available record, without a count.
+    const singleCodexGrant = provider === 'openai-codex' && credit.remainingCount === undefined &&
+      (credit.status ?? 'available') === 'available';
+    const count = singleCodexGrant ? 1 : resetCount(credit.remainingCount);
     note(`${prefix} remaining: ${count ?? 'unknown'}`);
     for (const [key, label] of [['usable', 'usable'], ['requiresLimit', 'requires exhausted limit']] as const) {
       if (credit[key] !== undefined) note(`${prefix} ${label}: ${credit[key]}`);
@@ -142,7 +145,7 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
     }
     if (report.resetCredits) {
       const account = text(metadata.accountId) ?? (groups.size === 1 ? groups.keys().next().value! : null);
-      add(account, bankedResetInventory(report.resetCredits, text(metadata.orgId), report.notes));
+      add(account, bankedResetInventory(provider, report.resetCredits, text(metadata.orgId), report.notes));
     }
     if (!groups.size) groups.set(text(metadata.accountId), []);
     let rows = providers.get(provider);

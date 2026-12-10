@@ -43,6 +43,8 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   ordinary quota refill are separate facts. One typed reset inventory retains
   the native count. Aggregate next expiry is unknown unless the supplied credit
   counts cover that inventory and every remaining credit has a valid timestamp.
+  The [Codex listing](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage/openai-codex.ts#L760-L782)
+  supplies one reset per available record without a `remainingCount`.
   Redemption eligibility, cooldown and individual credit facts remain in details.
   Elapsed expiry never decrements the observed count. The native API may retain
   an older credit listing inside a newer quota report and exposes no listing
