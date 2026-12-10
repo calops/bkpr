@@ -14,7 +14,7 @@ from PIL import Image
 
 sys.dont_write_bytecode = True
 
-from capture import Host, Session, spawn_spec
+from capture import PALETTE, Host, Session, spawn_spec
 from composer import Surface, pasted_preview
 from attachments import png
 from runtime import OwnedProcesses, digest, native, private_environment, start_display, write_json
@@ -103,12 +103,14 @@ def run(pair: Path, evidence: Path, label: str) -> None:
     host = Host("markdown", env, pair, owned, root)
     session = Session("markdown", host, root)
     result = {"label": label, "mode": "debug", "pair": {name: digest(pair / name) for name in ("bkpr", "bkprd")}, "passed": False}
+    result["theme"] = {"name": "Catppuccin Mocha", "palette": PALETTE}
     try:
         session.start()
         session.request("workspace_create", name="Markdown", initial=spawn_spec(
             [tools["bash"], "--noprofile", "--norc"], root, env, "Private shell"))
         env["DISPLAY"] = start_display(owned, tools)
-        surface = Surface(owned, tools, root, [pair / "bkpr", "-s", "markdown", "--bkprd", pair / "bkprd", "--clipboard", "deny"])
+        surface = Surface(owned, tools, root, [pair / "bkpr", "-s", "markdown", "--bkprd", pair / "bkprd", "--clipboard", "deny"],
+                          palette=PALETTE)
         surface.click("Markdown")
         owned.command([tools["xdotool"], "mousemove", "1", "1"])
         surface.screen(lambda text: "#desk" in text and "Details" not in text, "Opened actual channel")

@@ -36,12 +36,13 @@ MANAGED_MARKER = '.bkpr-managed-artifacts-v1'
 
 
 class Surface:
-    def __init__(self, owned, tools, root, client):
+    def __init__(self, owned, tools, root, client, *, palette=None):
         self.owned, self.tools, self.root = owned, tools, root
         self.listen, self.output, self.input = (root / name for name in ('kitty', 'terminal.out', 'terminal.in'))
         options = dict(allow_remote_control='socket-only', confirm_os_window_close='0', remember_window_size='no',
                        hide_window_decorations='yes', window_padding_width='0', initial_window_width='140c',
                        initial_window_height='44c', font_family=owned.env.get('SHOWCASE_FONT', 'monospace'))
+        options.update(palette or {})
         self.terminal = owned.start('kitty', [tools['kitty'], '--config', 'NONE', '--listen-on', f'unix:{self.listen}',
             *(arg for key, value in options.items() for arg in ('-o', f'{key}={value}')), tools['script'], '--quiet',
             '--return', '--flush', '--echo', 'never', '--log-out', self.output, '--log-in', self.input,

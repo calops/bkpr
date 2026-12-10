@@ -30,8 +30,10 @@ pub struct Style {
     pub code_token: Option<CodeToken>,
     /// A heading or table column label.
     pub heading: bool,
-    /// A generated table border or structural list/quote prefix.
+    /// A generated layout marker, including structural list/quote prefixes.
     pub marker: bool,
+    /// A generated table edge or rule, using the shared border ink.
+    pub border: bool,
     /// Text within a block quote, including its marker.
     pub quote: bool,
     /// A link label or its inert, displayed destination.
@@ -909,6 +911,7 @@ impl<'a> Builder<'a> {
                 || self.headings != 0
                 || self.table.as_ref().is_some_and(table::Builder::header),
             marker: false,
+            border: false,
             inline_code,
             fenced_code: self.code_block,
             code_token: self.code_token,
@@ -1030,7 +1033,9 @@ pub fn paint_run(
     ink: Option<crate::Role>,
 ) -> u16 {
     let style = run.style;
-    let role = ink.unwrap_or(if style.marker {
+    let role = ink.unwrap_or(if style.border {
+        crate::Role::Border
+    } else if style.marker {
         crate::Role::Muted
     } else if style.heading {
         crate::Role::Accent

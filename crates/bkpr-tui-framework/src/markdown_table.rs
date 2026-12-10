@@ -80,6 +80,7 @@ impl Cell {
                 text,
                 style: Style {
                     marker: true,
+                    border: true,
                     ..Style::default()
                 },
                 source: None,
