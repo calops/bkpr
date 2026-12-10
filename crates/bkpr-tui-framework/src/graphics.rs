@@ -1213,14 +1213,14 @@ mod tests {
                 assert_eq!(plain.width, rich.width);
             }
         }
-        let content: String = card.frame().rows[2]
+        let content: String = card.frame().rows[usize::from(popup.local().body().y)]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
             .collect();
         assert!(content.contains("25% left"));
         assert!(
-            card.frame().rows[3]
+            card.frame().rows[usize::from(popup.local().body().y + 1)]
                 .cells
                 .iter()
                 .any(|cell| cell.text == "━")

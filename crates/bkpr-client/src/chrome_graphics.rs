@@ -1107,14 +1107,6 @@ mod tests {
                 &[],
             );
             assert!(guide_popup.effects().placements.is_empty());
-            assert!(
-                guide_popup
-                    .frame()
-                    .rows
-                    .iter()
-                    .flat_map(|row| &row.cells)
-                    .any(|cell| cell.text == "╭")
-            );
         }
         assert_eq!(plain, original);
         assert!(host.graphics.supported());

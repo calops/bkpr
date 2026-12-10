@@ -1595,7 +1595,7 @@ impl App {
                 height: size.rows,
                 ..sidebar
             },
-            self.guide.content.columns,
+            sidebar.width,
             size.rows,
             self.guide.content.expanded.len(),
         )
@@ -4935,6 +4935,7 @@ impl App {
         if self.usage.focused {
             match action {
                 Some(Action::LeaveSidebar) => self.usage.focused = false,
+                Some(Action::ToggleUsageDetails) => self.usage.toggle_details(),
                 Some(Action::Navigate(direction)) => {
                     if let Some(layout) = self.usage_layout(size) {
                         self.usage.scroll(
@@ -6079,6 +6080,9 @@ impl App {
                             {
                                 self.enter_sidebar();
                                 self.usage.focused = true;
+                                if layout.title_contains(mouse.x, mouse.y) {
+                                    self.usage.toggle_details();
+                                }
                             }
                             _ => {}
                         }
@@ -7984,11 +7988,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 usage_surface.metrics(
                     &graphics.popup_context(&usage_theme, size, None),
                     layout,
-                    if app.usage.focused {
-                        "Usage limits ◀"
-                    } else {
-                        "Usage limits"
-                    },
+                    app.usage.title(),
                     app.usage.revision(),
                     app.usage.rows(),
                 );
