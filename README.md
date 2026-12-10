@@ -102,6 +102,10 @@ observations stay muted. Press `u` from the sidebar, then use arrows, Page Up/Do
 or Home/End to browse every window; Esc returns to the tree. The mouse wheel scrolls
 the card. Missing usage and reset times stay unknown, never zero or renewed.
 
+An incompatible native harness API produces one warning per live launch with its
+required minimum version and read-only Details. Unknown installed versions stay
+unknown; Bkpr never upgrades programs or changes their settings automatically.
+
 ## Work across sessions and machines
 
 Named sessions share one `bkprd` per host and user, but keep separate workspaces and layouts:

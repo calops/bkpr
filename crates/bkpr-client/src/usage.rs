@@ -9,7 +9,7 @@ use bkpr_tui_framework::{
     metric_card::{Layout, Row, Scroll, Viewport},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -91,6 +91,10 @@ impl DisplayRow {
 
 /// Cached caller-policy projection of native usage, with viewport-local clocks.
 pub(crate) struct State {
+    instance_id: Option<String>,
+    warned_versions: HashMap<String, u64>,
+    warning_epoch: u64,
+    warning_cursor: usize,
     snapshot: Option<UsageSnapshot>,
     focused_launch: Option<String>,
     rows: Vec<DisplayRow>,
@@ -111,6 +115,10 @@ impl State {
     /// Use the application's named used-fraction severity policy.
     pub(crate) fn new(thresholds: UsageThresholds) -> Self {
         Self {
+            instance_id: None,
+            warned_versions: HashMap::new(),
+            warning_epoch: 0,
+            warning_cursor: 0,
             snapshot: None,
             focused_launch: None,
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
@@ -171,15 +179,41 @@ impl State {
     }
     /// Replace the session baseline, resetting scroll only for a new service incarnation.
     pub(crate) fn update(&mut self, snapshot: UsageSnapshot) {
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|old| old.instance_id != snapshot.instance_id)
-        {
+        if self.instance_id.as_deref() != Some(snapshot.instance_id.as_str()) {
+            self.instance_id = Some(snapshot.instance_id.clone());
             self.viewport = Viewport::default();
+            self.warned_versions.clear();
         }
+        self.warning_epoch = self.warning_epoch.wrapping_add(1);
+        let epoch = self.warning_epoch;
+        if !self.warned_versions.is_empty() {
+            for source in &snapshot.sources {
+                if let Some(seen) = self.warned_versions.get_mut(source.launch_id.as_str()) {
+                    *seen = epoch;
+                }
+            }
+            self.warned_versions.retain(|_, seen| *seen == epoch);
+        }
+        self.warning_cursor = 0;
         self.snapshot = Some(snapshot);
         self.rebuild();
+    }
+    /// Claim each typed incompatibility once per current live launch and service incarnation.
+    /// Transient observer unavailability does not repeat a claim.
+    pub(crate) fn next_version_warning(&mut self) -> Option<&UsageSource> {
+        let snapshot = self.snapshot.as_ref()?;
+        while let Some(source) = snapshot.sources.get(self.warning_cursor) {
+            self.warning_cursor += 1;
+            if source.live
+                && source.report.version_requirement.is_some()
+                && !self.warned_versions.contains_key(source.launch_id.as_str())
+            {
+                self.warned_versions
+                    .insert(source.launch_id.clone(), self.warning_epoch);
+                return Some(source);
+            }
+        }
+        None
     }
     /// Withdraw cached usage when its observer becomes unavailable.
     pub(crate) fn unavailable(&mut self, reason: &str) {
@@ -480,6 +514,7 @@ mod tests {
             observed_at_ms: 1000,
             live: true,
             report: UsageReport {
+                version_requirement: None,
                 sequence: 1,
                 active: vec![UsageSelection {
                     provider_id: "anthropic".into(),
@@ -1009,5 +1044,66 @@ mod tests {
         assert_eq!(role(&state, "Anthropic A"), Role::Warning);
         assert_eq!(role(&state, "Anthropic B"), Role::Muted);
         assert_eq!(role(&state, "OpenAI bucket"), Role::Warning);
+    }
+
+    #[test]
+    fn version_warning_claims_survive_reconnect_and_reset_with_the_service() {
+        let mut live = source("live", Some("a"), &[]);
+        live.report.version_requirement = Some(UsageVersionRequirement {
+            actual_version: None,
+            minimum_version: "9.0.0".into(),
+        });
+        let mut retired = live.clone();
+        retired.launch_id = "retired".into();
+        retired.live = false;
+        let mut snapshot = UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![retired, live],
+        };
+        let mut state = State::default();
+        state.update(snapshot.clone());
+        assert_eq!(state.next_version_warning().unwrap().launch_id, "live");
+        assert!(state.next_version_warning().is_none());
+        state.update(snapshot.clone());
+        assert!(state.next_version_warning().is_none());
+        state.unavailable("Observer disconnected; upgrade text is not a typed requirement");
+        assert!(state.next_version_warning().is_none());
+        state.update(snapshot.clone());
+        assert!(state.next_version_warning().is_none());
+        snapshot.sources[0].live = true;
+        state.update(snapshot.clone());
+        assert_eq!(state.next_version_warning().unwrap().launch_id, "retired");
+        assert!(state.next_version_warning().is_none());
+        for source in &mut snapshot.sources {
+            source.live = false;
+        }
+        state.update(snapshot.clone());
+        assert!(state.next_version_warning().is_none());
+        for source in &mut snapshot.sources {
+            source.live = true;
+        }
+        state.update(snapshot.clone());
+        assert!(state.next_version_warning().is_none());
+        snapshot.instance_id = "replacement".into();
+        state.update(snapshot.clone());
+        assert_eq!(state.next_version_warning().unwrap().launch_id, "retired");
+        assert_eq!(state.next_version_warning().unwrap().launch_id, "live");
+        assert!(state.next_version_warning().is_none());
+        snapshot.sources.clear();
+        state.update(snapshot.clone());
+        assert!(state.next_version_warning().is_none());
+        let mut replacement = source("new-launch", Some("a"), &[]);
+        replacement.report.version_requirement = Some(UsageVersionRequirement {
+            actual_version: Some("0.1.0".into()),
+            minimum_version: "9.0.0".into(),
+        });
+        snapshot.sources.push(replacement);
+        state.update(snapshot);
+        assert_eq!(
+            state.next_version_warning().unwrap().launch_id,
+            "new-launch"
+        );
+        assert!(state.next_version_warning().is_none());
     }
 }
