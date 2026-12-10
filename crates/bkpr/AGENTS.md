@@ -38,6 +38,8 @@ Usage capture is launch-scoped and independent of conversation binding or semant
 
 Claude's data-only usage mod is packaged by `claude::USAGE_FILES` plus the generated helper entry. Both installation modes use native `--plugin-dir` and the validated private capture file; installed bundles retain their shared lease. Never register a global marketplace or footer wrapper for this collector. Native mod checkpoints stay volatile and generation-fenced across clear/reload.
 
+`harness/agy_usage.rs` owns bounded, cancellable standalone quota utilities, joined on interactive exit. Require a parsed native version of at least 1.5.28 before `usage --json`; never use prompt mode or footer hooks. Retain the last good observation on refresh failure, without inventing account identity or selection.
+
 ## Installation boundaries
 
 `install/` describes native files and owned slots; maintained JSONC CST and `toml_edit` preserve unrelated syntax, while Saphyr only reads native Omp YAML policy. Use `url` for native file-URI resolution, not ad hoc escaping. Profile-scoped records bind executable/version and immutable asset hashes. Persistent commands carry `--installation` explicitly because native MCP clients may filter profile/XDG environment variables.

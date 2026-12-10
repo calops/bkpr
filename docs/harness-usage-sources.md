@@ -52,13 +52,20 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   `session.measure` expose native quota data without a second CLI process.
   Ignore context/cost-only changes when retaining quota observation timestamps.
   `$.session.identity()` requires organization-managed permission; do not bypass it.
-- Antigravity first-party
-  [statusline](https://antigravity.google/docs/cli/statusline/),
+- Antigravity first-party [standalone usage command](https://antigravity.google/docs/cli/commands/usage/),
   [settings schema](https://antigravity.google/schemas/v1/settings.json), and
   [changelog revision `65aa749fb1cb7ac54563d2318a90a5db063c3770`](https://github.com/google-antigravity/antigravity-cli/blob/65aa749fb1cb7ac54563d2318a90a5db063c3770/CHANGELOG.md).
-  Version 1.5.28 fixes unknown counts, 1.5.23 fixes superseded callback ordering,
-  and 1.5.16 improves native long-turn refresh. The implementation is proprietary;
-  public docs do not establish all pinned-version callback semantics.
+  The launch-owned collector requires 1.5.28: earlier releases fabricated zero
+  for unknown quantities. It checks the native version before invoking only
+  `agy usage --json`; it never uses prompt-mode commands or footer callbacks.
+  The native grouping, explicit zero, unknown counts, and epoch-reset sentinel
+  are corroborated by a [recorded 1.5.22 standalone response](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/provider/antigravityUsageLimits.test.ts).
+  That older recording is schema evidence, not acceptance of its quantities.
+  Missing account identity and selection remain unknown. Native fractions take
+  precedence over counts, with simultaneously supplied counts retained in notes.
+  Private native 1.5.6 and 1.5.28 launches verified minimum-version and unavailable
+  publication through managed and installed paths. Authenticated nonempty native
+  quotas remain unproven.
 - OpenCode inspected revision
   [`60350127951e223fb40a171d79637b4993468de2`](https://github.com/anomalyco/opencode/tree/60350127951e223fb40a171d79637b4993468de2):
   `packages/{schema,core}/src/usage-limits.ts`,
@@ -67,6 +74,9 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   Console Go exposes rolling/weekly/monthly meters; budgets expose monetary
   caps, scopes and model sets. The local endpoint's implementation fetches both
   vendor endpoints; that native read-only operation is now explicitly approved.
+  A missing native quota API reports a typed 2.2.7 requirement; signed-out and
+  network failures do not. Native 2.2.7 signed-out TUI-to-daemon publication was
+  verified without a model prompt; authenticated nonempty Console quotas remain unproven.
 
 ## Publication requirements
 
