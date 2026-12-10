@@ -19,6 +19,7 @@ class BindingBackend implements NativeCallbacks {
   requests: Json[] = [];
   dispatch?: (value: Json, commit: () => Json) => Promise<Json>;
   afterSnapshot?: () => Promise<void>;
+  async usage(value: Json): Promise<Json> { return { accepted: true, sequence: value.sequence }; }
   snapshot(): Json { return structuredClone({ revision: this.revision, conversation: this.active }); }
   async fact(...args: Parameters<NativeCallbacks['fact']>): Promise<void> {
     if (args[0] === 'bind') throw new Error('unconditional native bind is forbidden');
