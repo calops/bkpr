@@ -20,6 +20,9 @@ pub struct UsageAccount {
     pub account_id: Option<String>,
     /// Optional user-facing label; clients omit it unless accounts need disambiguation.
     pub account_label: Option<String>,
+    /// Opaque native observation identity, scoped to this launch and provider; never a secret.
+    #[serde(default)]
+    pub local_id: Option<String>,
 }
 
 /// One independently measured native allowance window or bucket.
@@ -106,6 +109,9 @@ pub struct UsageSelection {
     pub provider_id: String,
     /// Native account identity, if known.
     pub account_id: Option<String>,
+    /// Exact native source-local identity when the account isn't known.
+    #[serde(default)]
+    pub local_id: Option<String>,
 }
 
 /// Full launch-local snapshot. Omitted accounts withdraw previous source observations.
@@ -178,11 +184,12 @@ impl UsageReport {
                 text(&a.provider_id)
                     && text(&a.provider_name)
                     && a.account_id.as_deref().is_none_or(text)
-                    && a.account_label.as_deref().is_none_or(text),
+                    && a.account_label.as_deref().is_none_or(text)
+                    && a.local_id.as_deref().is_none_or(text),
                 "invalid usage account"
             );
             ensure!(
-                accounts.insert((&a.provider_id, &a.account_id)),
+                accounts.insert((&a.provider_id, &a.account_id, &a.local_id)),
                 "duplicate usage account"
             );
             match &item.observation {
@@ -228,14 +235,67 @@ impl UsageReport {
         let mut selected = HashSet::new();
         for a in &self.active {
             ensure!(
-                text(&a.provider_id) && a.account_id.as_deref().is_none_or(text),
+                text(&a.provider_id)
+                    && a.account_id.as_deref().is_none_or(text)
+                    && a.local_id.as_deref().is_none_or(text),
                 "invalid usage selection"
             );
             ensure!(
-                selected.insert((&a.provider_id, &a.account_id)),
+                selected.insert((&a.provider_id, &a.account_id, &a.local_id)),
                 "duplicate usage selection"
             );
         }
         Ok(())
+    }
+}
+
+/// Comparable account identity; unknown accounts remain launch- and observation-qualified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UsageAccountKey<'a> {
+    /// Native provider identity.
+    pub provider_id: &'a str,
+    /// Actual native account identity, when known.
+    pub account_id: Option<&'a str>,
+    /// Owning launch for an unknown account; absent for globally known accounts.
+    pub launch_id: Option<&'a str>,
+    /// Native source-local identity for an unknown account.
+    pub local_id: Option<&'a str>,
+}
+
+fn account_key<'a>(
+    provider_id: &'a str,
+    account_id: Option<&'a str>,
+    local_id: Option<&'a str>,
+    launch_id: &'a str,
+) -> UsageAccountKey<'a> {
+    UsageAccountKey {
+        provider_id,
+        account_id,
+        launch_id: account_id.is_none().then_some(launch_id),
+        local_id: if account_id.is_none() { local_id } else { None },
+    }
+}
+
+impl UsageAccount {
+    /// Qualify unknown observations without fabricating a global account identity.
+    pub fn key<'a>(&'a self, launch_id: &'a str) -> UsageAccountKey<'a> {
+        account_key(
+            &self.provider_id,
+            self.account_id.as_deref(),
+            self.local_id.as_deref(),
+            launch_id,
+        )
+    }
+}
+
+impl UsageSelection {
+    /// Resolve the selected identity using the same scope as account observations.
+    pub fn key<'a>(&'a self, launch_id: &'a str) -> UsageAccountKey<'a> {
+        account_key(
+            &self.provider_id,
+            self.account_id.as_deref(),
+            self.local_id.as_deref(),
+            launch_id,
+        )
     }
 }

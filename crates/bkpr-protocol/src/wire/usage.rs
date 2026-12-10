@@ -25,6 +25,12 @@ pub(super) fn write_report(
             .as_deref()
             .map(|s| write_text(b, s, budget))
             .transpose()?;
+        let local_id = a
+            .account
+            .local_id
+            .as_deref()
+            .map(|s| write_text(b, s, budget))
+            .transpose()?;
         let label = a
             .account
             .account_label
@@ -78,6 +84,7 @@ pub(super) fn write_report(
             reason,
             source_at,
             windows,
+            local_id,
         ));
     }
     let mut active = Vec::with_capacity(r.active.len());
@@ -89,7 +96,12 @@ pub(super) fn write_report(
             .as_deref()
             .map(|s| write_text(b, s, budget))
             .transpose()?;
-        active.push(g::UsageSelection::create(b, provider, id));
+        let local_id = a
+            .local_id
+            .as_deref()
+            .map(|s| write_text(b, s, budget))
+            .transpose()?;
+        active.push(g::UsageSelection::create(b, provider, id, local_id));
     }
     let accounts = b.create_vector(&accounts);
     let active = b.create_vector(&active);
@@ -126,6 +138,7 @@ pub(super) fn read_report(
                 .account_label()?
                 .map(|s| read_text(s, budget))
                 .transpose()?,
+            local_id: a.local_id()?.map(|s| read_text(s, budget)).transpose()?,
         };
         let windows = a.windows()?;
         ensure!(windows.len() <= MAX_WINDOWS, "too many usage windows");
@@ -182,6 +195,7 @@ pub(super) fn read_report(
         out.active.push(UsageSelection {
             provider_id: read_text(a.provider_id()?, budget)?,
             account_id: a.account_id()?.map(|s| read_text(s, budget)).transpose()?,
+            local_id: a.local_id()?.map(|s| read_text(s, budget)).transpose()?,
         });
     }
     out.validate()?;

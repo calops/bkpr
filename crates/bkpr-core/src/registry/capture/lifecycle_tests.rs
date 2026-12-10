@@ -115,6 +115,7 @@ fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status()
                 provider_name: "Anthropic".into(),
                 account_id: None,
                 account_label: None,
+                local_id: None,
             },
             observed_at_ms: 10,
             observation: UsageObservation::Unavailable {

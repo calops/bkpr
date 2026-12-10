@@ -22,7 +22,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
         }),
         wait_ms: MAX_WAIT_MS,
     });
-    let report = UsageReport {
+    let mut report = UsageReport {
         sequence: 17,
         accounts: vec![AccountUsage {
             account: UsageAccount {
@@ -30,6 +30,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
                 provider_name: "Provider".into(),
                 account_id: None,
                 account_label: None,
+                local_id: Some("credential-one".into()),
             },
             observed_at_ms: 123,
             observation: UsageObservation::Available {
@@ -71,8 +72,34 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
         active: vec![UsageSelection {
             provider_id: "provider".into(),
             account_id: None,
+            local_id: Some("credential-one".into()),
         }],
     };
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
+    let mut second = report.accounts[0].clone();
+    second.account.local_id = Some("credential-two".into());
+    assert_ne!(
+        report.accounts[0].account.key("launch"),
+        second.account.key("launch")
+    );
+    assert_ne!(
+        second.account.key("launch"),
+        second.account.key("another-launch")
+    );
+    let mut known = second.account.clone();
+    known.account_id = Some("actual-account".into());
+    let mut same_known = known.clone();
+    same_known.local_id = Some("another-credential".into());
+    assert_eq!(known.key("launch"), same_known.key("another-launch"));
+    assert_eq!(
+        report.active[0].key("launch"),
+        report.accounts[0].account.key("launch")
+    );
+    report.accounts.push(second);
     assert_request(Operation::HarnessUsage {
         launch_id: "launch".into(),
         token: "secret".into(),

@@ -661,6 +661,7 @@ table UsageCursor {
 table UsageSelection {
   provider_id:string (required);
   account_id:string;
+  local_id:string;
 }
 table UsageWindow {
   id:string (required);
@@ -682,6 +683,7 @@ table AccountUsage {
   unavailable_reason:string;
   source_at_ms:ulong = null;
   windows:[UsageWindow] (required);
+  local_id:string;
 }
 table UsageReport {
   sequence:ulong;

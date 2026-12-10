@@ -190,6 +190,7 @@ mod tests {
                         provider_name: "Provider".into(),
                         account_id: None,
                         account_label: None,
+                        local_id: None,
                     },
                     observed_at_ms: 10,
                     observation: UsageObservation::Unavailable {
