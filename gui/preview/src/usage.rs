@@ -409,6 +409,30 @@ mod tests {
     }
 
     #[test]
+    fn zero_capacity_and_native_overage_are_not_normalized_away() {
+        let snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![source(
+                "one",
+                None,
+                "",
+                vec![UsageWindow {
+                    used: Some(2.0),
+                    remaining: Some(-2.0),
+                    limit: Some(0.0),
+                    ..window("overage", UsageUnit::Credits {})
+                }],
+            )],
+        };
+        let account = usage_accounts(&snapshot).row_data(0).unwrap();
+        assert_eq!(
+            account.windows.row_data(0).unwrap().amounts,
+            "2 credits used · -2 credits remaining · 0 credits limit"
+        );
+    }
+
+    #[test]
     fn unavailable_stale_and_unknown_values_never_become_zero() {
         let mut source = source(
             "one",
