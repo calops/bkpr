@@ -191,7 +191,7 @@ impl State {
             .push(DisplayRow::text(clean(reason), "", Role::Muted));
         self.revision = self.revision.wrapping_add(1);
     }
-    /// Emphasize only the focused live launch's exact native account selections.
+    /// Apply native provider/credential relevance when known; otherwise retain fresh severity colors.
     pub(crate) fn focus(&mut self, launch: Option<&str>) {
         if self.focused_launch.as_deref() != launch {
             self.focused_launch = launch.map(str::to_owned);
@@ -240,9 +240,7 @@ impl State {
         for key in groups.keys() {
             *provider_counts.entry(key.provider_id).or_default() += 1;
         }
-        let active = snapshot.sources.iter().find(|source| {
-            source.live && Some(source.launch_id.as_str()) == self.focused_launch.as_deref()
-        });
+        let filter = snapshot.selection_filter(self.focused_launch.as_deref());
         self.rows.clear();
         for (key, observations) in &groups {
             let &(source, usage) = observations
@@ -250,13 +248,7 @@ impl State {
                 .max_by_key(|(source, usage)| observation_order(source, usage))
                 .expect("nonempty account group");
             let multiple = provider_counts[key.provider_id] > 1;
-            let relevant = active.is_some_and(|active| {
-                active
-                    .report
-                    .active
-                    .iter()
-                    .any(|selection| selection.key(&active.launch_id) == *key)
-            });
+            let relevant = filter.matches(*key);
             let role = if relevant && source.live {
                 provider_role(key.provider_id)
             } else {
@@ -293,19 +285,17 @@ impl State {
             let mut windows = BTreeMap::<&str, (&UsageSource, u64, &UsageWindow)>::new();
             for &(source, usage) in observations {
                 if let UsageObservation::Available {
-                    source_at_ms,
-                    windows: reported,
+                    windows: reported, ..
                 } = &usage.observation
                 {
+                    let order = observation_order(source, usage);
+                    let observed_at = order.0;
                     for window in reported {
-                        let observed_at = source_at_ms.unwrap_or(usage.observed_at_ms);
                         let entry =
                             windows
                                 .entry(&window.id)
                                 .or_insert((source, observed_at, window));
-                        if (source.live, observed_at, source.launch_id.as_str())
-                            > (entry.0.live, entry.1, entry.0.launch_id.as_str())
-                        {
+                        if order > entry.0.freshness_key(entry.1) {
                             *entry = (source, observed_at, window);
                         }
                     }
@@ -400,8 +390,14 @@ impl State {
     }
 }
 
-fn observation_order<'a>(source: &'a UsageSource, usage: &AccountUsage) -> (bool, u64, &'a str) {
-    (source.live, usage.observed_at_ms, &source.launch_id)
+fn observation_order<'a>(source: &'a UsageSource, usage: &AccountUsage) -> (u64, bool, &'a str) {
+    let observed_at = match &usage.observation {
+        bkpr_protocol::usage::UsageObservation::Available { source_at_ms, .. } => {
+            source_at_ms.unwrap_or(usage.observed_at_ms)
+        }
+        bkpr_protocol::usage::UsageObservation::Unavailable { .. } => usage.observed_at_ms,
+    };
+    source.freshness_key(observed_at)
 }
 
 fn unix_ms() -> u64 {
@@ -543,7 +539,15 @@ mod tests {
                     .any(|row| row.label == label && row.value == "25 % left")
             );
         }
-        assert!(state.rows.iter().all(|row| row.role == Role::Muted));
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.fraction.is_some())
+                .map(|row| row.role)
+                .collect::<Vec<_>>(),
+            vec![Role::Warning; 4]
+        );
         state.focus(Some("one"));
         assert!(
             state
@@ -572,7 +576,22 @@ mod tests {
         });
         state.focus(Some("old"));
         assert_eq!(state.rows.iter().filter(|row| row.label == "5h").count(), 2);
-        assert!(state.rows.iter().all(|row| row.role == Role::Muted));
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.label == "5h" && row.role == Role::Muted)
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.label == "5h" && row.role != Role::Muted)
+                .count(),
+            1
+        );
         assert!(state.rows.iter().any(|row| row.label == "Stale"));
     }
 
@@ -647,7 +666,13 @@ mod tests {
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active[0].local_id = None;
         state.update(snapshot);
-        assert!(state.rows.iter().all(|row| row.role == Role::Muted));
+        assert!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.label == "5h")
+                .all(|row| row.role != Role::Muted)
+        );
     }
 
     #[test]
@@ -865,5 +890,124 @@ mod tests {
                 && row.role == Role::Muted));
             assert!(state.rows.iter().any(|row| row.value == "Not limited"));
         }
+    }
+    #[test]
+    fn newer_retired_observation_wins_over_older_live_data_but_live_wins_a_time_tie() {
+        let mut live = source("live", Some("a"), &["5h"]);
+        live.observed_at_ms = 900_000;
+        live.report.accounts[0].observed_at_ms = 900_000;
+        live.report.accounts[0].account.account_label = Some("Older native observation".into());
+        let UsageObservation::Available {
+            source_at_ms,
+            windows,
+        } = &mut live.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        *source_at_ms = Some(1000);
+        windows[0].remaining = Some(0.8);
+        let mut retired = live.clone();
+        retired.launch_id = "retired".into();
+        retired.pane_id = "retired".into();
+        retired.live = false;
+        retired.observed_at_ms = 20_000;
+        retired.report.accounts[0].observed_at_ms = 20_000;
+        retired.report.accounts[0].account.account_label = Some("Newer native observation".into());
+        let UsageObservation::Available {
+            source_at_ms,
+            windows,
+        } = &mut retired.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        *source_at_ms = Some(6000);
+        windows[0].remaining = Some(0.2);
+        let mut state = State::default();
+        state.focus(Some("live"));
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![live, retired, source("other", Some("b"), &["Other bucket"])],
+        });
+        let row = state.rows.iter().find(|row| row.label == "5h").unwrap();
+        assert_eq!(row.value, "20 % left");
+        assert_eq!(row.role, Role::Muted);
+        assert!(state.rows.iter().any(|row| row.label == "Stale"));
+        assert!(
+            state
+                .rows
+                .iter()
+                .any(|row| row.label == "Newer native observation" && row.role == Role::Muted)
+        );
+        assert!(
+            !state
+                .rows
+                .iter()
+                .any(|row| row.label == "Older native observation")
+        );
+        let mut snapshot = state.snapshot.take().unwrap();
+        let UsageObservation::Available { source_at_ms, .. } =
+            &mut snapshot.sources[1].report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        *source_at_ms = Some(1000);
+        state.update(snapshot);
+        let row = state.rows.iter().find(|row| row.label == "5h").unwrap();
+        assert_eq!(row.value, "80 % left");
+        assert_eq!(row.role, Role::Success);
+        assert!(!state.rows.iter().any(|row| row.label == "Stale"));
+        assert!(
+            state
+                .rows
+                .iter()
+                .any(|row| row.label == "Older native observation")
+        );
+    }
+    #[test]
+    fn no_harness_or_selection_keeps_severity_and_provider_only_never_assigns_an_account() {
+        let first = source("one", Some("a"), &["Anthropic A"]);
+        let second = source("two", Some("b"), &["Anthropic B"]);
+        let mut openai = source("openai", Some("c"), &["OpenAI bucket"]);
+        openai.report.accounts[0].account.provider_id = "openai".into();
+        openai.report.accounts[0].account.provider_name = "OpenAI".into();
+        openai.report.active[0].provider_id = "openai".into();
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![first, second, openai],
+        });
+        let role = |state: &State, label: &str| {
+            state
+                .rows
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .role
+        };
+        for focus in [None, Some("shell")] {
+            state.focus(focus);
+            for label in ["Anthropic A", "Anthropic B", "OpenAI bucket"] {
+                assert_eq!(role(&state, label), Role::Warning);
+            }
+        }
+        state.focus(Some("one"));
+        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
+        assert_eq!(role(&state, "Anthropic B"), Role::Muted);
+        assert_eq!(role(&state, "OpenAI bucket"), Role::Muted);
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot.sources[0].report.active[0].account_id = None;
+        state.update(snapshot);
+        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
+        assert_eq!(role(&state, "Anthropic B"), Role::Warning);
+        assert_eq!(role(&state, "OpenAI bucket"), Role::Muted);
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot.sources[0].report.active.clear();
+        snapshot.sources[1].live = false;
+        state.update(snapshot);
+        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
+        assert_eq!(role(&state, "Anthropic B"), Role::Muted);
+        assert_eq!(role(&state, "OpenAI bucket"), Role::Warning);
     }
 }

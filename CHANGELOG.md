@@ -28,6 +28,9 @@
 
 ### Bug Fixes
 
+- Prefer newer native quota observations over older live publishers; keep selected retired data stale and muted.
+- Keep fresh quota severity colors without a native relevance filter; provider-only selections mute other providers without inventing account association.
+
 - Include the release tag in downloadable APK and macOS package filenames so different versions can coexist.
 - Publish optimized, non-debuggable Android APKs with the existing signing identity and lowercase `bkpr` launcher label.
 - Stop notification pairing spinners on permanent provider rejection, unavailable status or expiry, retaining pending devices for explicit revocation.
