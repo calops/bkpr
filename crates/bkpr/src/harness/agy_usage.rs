@@ -398,6 +398,7 @@ fn decode(bytes: &[u8]) -> Result<UsageObservation> {
                 },
                 notes: qualifier,
                 limited: None,
+                next_expiry_at_ms: None,
             });
         }
     }

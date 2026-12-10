@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { UsageReport } from '@oh-my-pi/pi-ai/usage';
 import { ompAllowances } from './usage.ts';
+import type { UsageWindow } from '../shared/usage.ts';
 
 const report = (metadata: Record<string, unknown>, used: number): UsageReport => ({
   provider: 'anthropic', fetchedAt: 1900000000000, metadata,
@@ -64,4 +65,93 @@ test('explicit native fractions retain precedence without discarding absolute qu
       amount: { unit: 'requests', used: 5, remaining: 5, limit: 10, usedFraction: 0.8 } }] }]).get('native-provider')![0];
   expect(account.observation).toMatchObject({ windows: [{ unit: { kind: 'fraction' }, used: 0.8, remaining: null, limit: null,
     notes: expect.arrayContaining(['Native used: 5 requests', 'Native remaining: 5 requests', 'Native limit: 10 requests']) }] });
+});
+
+const banked = (resetCredits: unknown, metadata: Record<string, unknown> = {}, fetchedAt = 1900000000000): UsageWindow[] => {
+  const native = report(metadata, 34);
+  native.fetchedAt = fetchedAt;
+  native.resetCredits = resetCredits as UsageReport['resetCredits'];
+  return ompAllowances([native]).get('anthropic')![0].observation.windows as UsageWindow[];
+};
+const earlyExpiry = 2001000000000;
+const lateExpiry = 2002000000000;
+const iso = (instant: number): string => new Date(instant).toISOString();
+const saved = {
+  availableCount: 4, redeemableCount: 0, eligible: true, reason: 'cooldown',
+  nextCreditId: 'late', cooldownUntil: iso(2000000000000),
+  credits: [
+    { id: 'late', title: 'Native grant', program: 'native-program', remainingCount: 1,
+      expiresAt: iso(lateExpiry), status: 'unavailable', usable: false, requiresLimit: true,
+      clears: ['anthropic:5h'], blocking: ['anthropic:7d'], usedFractions: { 'anthropic:5h': 0.34 } },
+    { id: 'early', remainingCount: 3, expiresAt: iso(earlyExpiry), status: 'paused', usable: false },
+    { id: 'spent', remainingCount: 0, expiresAt: iso(earlyExpiry - 1000), status: 'redeemed' },
+    { id: 'expired', remainingCount: 8, expiresAt: iso(earlyExpiry - 2000), status: 'expired' },
+  ],
+};
+
+test('one scoped banked inventory retains exact count and earliest expiry independently of redemption and quota refill', () => {
+  const windows = banked(saved, { accountId: 'native-account', orgId: 'native-org' });
+  const inventories = windows.filter(window => window.unit.kind === 'resets');
+  expect(inventories).toEqual([expect.objectContaining({
+    unit: { kind: 'resets' }, used: null, remaining: 4, limit: null,
+    resets_at_ms: null, duration_seconds: null, next_expiry_at_ms: earlyExpiry, limited: null,
+  })]);
+  expect(windows.find(window => window.label === 'Five hour')).toMatchObject({
+    resets_at_ms: 2000000000000, remaining: null,
+  });
+  expect(windows.some(window => window.label === 'Redeemable resets')).toBe(false);
+  const details = inventories[0].notes!.join('\n');
+  for (const value of ['Redeemable resets: 0', `Redemption cooldown: ${saved.cooldownUntil}`,
+    'Organization: native-org', 'Native grant', 'native-program', 'paused', iso(earlyExpiry),
+    'anthropic:5h', 'anthropic:7d', '0.34', 'requires exhausted limit: true']) expect(details).toContain(value);
+});
+
+test('zero, unknown and malformed banked counts never become a fabricated balance or refill', () => {
+  for (const [value, expected] of [[0, 0], [undefined, null], [null, null], [-1, null], [0.5, null],
+    [NaN, null], [Infinity, null], [Number.MAX_SAFE_INTEGER + 1, null], ['4', null]] as const) {
+    const inventory = banked({ ...saved, availableCount: value }).find(window => window.unit.kind === 'resets')!;
+    expect(inventory).toMatchObject({
+      remaining: expected, used: null, limit: null, resets_at_ms: null, duration_seconds: null, next_expiry_at_ms: null,
+    });
+  }
+});
+
+test('aggregate expiry is unknown when native credit counts or date coverage do not establish the earliest deadline', () => {
+  for (const credits of [
+    undefined, [], saved.credits.slice(0, 1),
+    [{ remainingCount: 4 }],
+    [{ expiresAt: iso(earlyExpiry) }],
+    [{ remainingCount: 0.5, expiresAt: iso(earlyExpiry) }],
+    [{ remainingCount: 4, expiresAt: 'not-an-instant' }],
+    [{ remainingCount: 4, expiresAt: '2033' }],
+    [{ remainingCount: 4, expiresAt: 2001000000000 }],
+    [{ remainingCount: 1, expiresAt: iso(earlyExpiry) }, { remainingCount: 3 }],
+  ]) {
+    const inventory = banked({ ...saved, credits }).find(window => window.unit.kind === 'resets')!;
+    expect(inventory.remaining).toBe(4);
+    expect(inventory.next_expiry_at_ms).toBeNull();
+    expect(inventory.resets_at_ms).toBeNull();
+  }
+});
+
+test('elapsed native expiry does not spend saved resets when the enclosing report is newer', () => {
+  const inventory = banked(saved, {}, lateExpiry + 100000).find(window => window.unit.kind === 'resets')!;
+  expect(inventory).toMatchObject({ remaining: 4, next_expiry_at_ms: earlyExpiry, resets_at_ms: null });
+});
+
+test('separately scoped inventories stay independent and only normalized native credit fields are disclosed', () => {
+  const first = report({ accountId: 'same-account', orgId: 'org-a' }, 34);
+  first.resetCredits = saved;
+  const second = report({ accountId: 'same-account', orgId: 'org-b' }, 65);
+  second.resetCredits = { availableCount: 2, credits: [{ remainingCount: 2, expiresAt: iso(lateExpiry),
+    accessToken: 'must-not-leak' }] } as UsageReport['resetCredits'];
+  Object.defineProperty(second.resetCredits, 'raw', { get() { throw new Error('raw reset data inspected'); } });
+  const accounts = ompAllowances([first, second]).get('anthropic')!;
+  const inventories = (accounts[0].observation.windows as UsageWindow[]).filter(window => window.unit.kind === 'resets');
+  expect(inventories).toMatchObject([
+    { remaining: 4, next_expiry_at_ms: earlyExpiry, notes: expect.arrayContaining(['Organization: org-a']) },
+    { remaining: 2, next_expiry_at_ms: lateExpiry, notes: expect.arrayContaining(['Organization: org-b']) },
+  ]);
+  expect(new Set(inventories.map(window => window.id)).size).toBe(2);
+  expect(JSON.stringify(accounts)).not.toContain('must-not-leak');
 });
