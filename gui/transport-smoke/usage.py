@@ -223,8 +223,8 @@ def main():
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
                            deadline=time.monotonic() + 10)
-            proof['retired'] = window.observe_label(ui, identifier, 'No usage reported by native harnesses',
-                'closed-source', time.monotonic() + 30, absent=('61% used', 'Fixture Provider', 'Usage requires'))
+            proof['retired'] = window.observe_label(ui, identifier, 'source ended', 'stale-usage',
+                time.monotonic() + 30, present=('61% used', 'Five hour', 'Weekly', 'Overage'))
             ui.terminate()
             ui.wait(timeout=10)
             host.stop()
