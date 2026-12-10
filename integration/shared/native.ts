@@ -43,6 +43,8 @@ export interface NativeCallbacks {
   fact(command: 'bind' | 'prompt-submitted', source: string, session: string, signal?: AbortSignal): Promise<void>;
   /** Dispatch one typed capture event using its exact binding generation. */
   event(value: Json, signal?: AbortSignal): Promise<Json>;
+  /** Publish one full passive allowance snapshot for this launch. */
+  usage(value: Json, signal?: AbortSignal): Promise<Json>;
 }
 
 /** Semantic state supplied by an authenticated native integration. */
@@ -305,7 +307,12 @@ export function createNativeCallbacks(kind: string, providedEnvironment?: NodeJS
     if (Buffer.byteLength(encoded) > MAX_FRAME) return Promise.reject(new Error('native capture event exceeds limit'));
     return callback(['capture', 'event', '--stdin'], encoded, signal);
   };
-  return { program, environment, request, fact, event };
+  const usage = (value: Json, signal?: AbortSignal): Promise<Json> => {
+    const encoded = JSON.stringify(value);
+    if (Buffer.byteLength(encoded) > MAX_FRAME) return Promise.reject(new Error('native usage report exceeds limit'));
+    return callback(['capture', 'usage', '--stdin'], encoded, signal);
+  };
+  return { program, environment, request, fact, event, usage };
 }
 
 /** Open one bounded status stream for an exact native conversation. */

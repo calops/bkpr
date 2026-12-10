@@ -240,11 +240,11 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
             Capture::from_environment()?.prompt_submitted(source, &id)?;
             Ok(0)
         }
-        Some(command) if command == "event" => {
+        Some(command) if command == "event" || command == "usage" => {
             if arguments.next().as_deref() != Some(OsStr::new("--stdin"))
                 || arguments.next().is_some()
             {
-                bail!("usage: bkpr capture event --stdin");
+                bail!("usage: bkpr capture {} --stdin", command.to_string_lossy());
             }
             let mut bytes = Vec::new();
             std::io::stdin()
@@ -252,11 +252,19 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                 .take((agent::MAX_FRAME + 1) as u64)
                 .read_to_end(&mut bytes)?;
             if bytes.len() > agent::MAX_FRAME {
-                bail!("capture event exceeds frame limit");
+                bail!("capture input exceeds frame limit");
             }
-            let event: CaptureEvent = serde_json::from_value(agy::strict_json(&bytes)?)
-                .map_err(|_| anyhow::anyhow!("invalid typed capture event"))?;
-            let value = Capture::from_environment()?.event(event)?;
+            let input = agy::strict_json(&bytes)?;
+            let capture = Capture::from_environment()?;
+            let value = if command == "usage" {
+                let report = serde_json::from_value(input)
+                    .map_err(|_| anyhow::anyhow!("invalid passive usage report"))?;
+                capture.usage(report)?
+            } else {
+                let event: CaptureEvent = serde_json::from_value(input)
+                    .map_err(|_| anyhow::anyhow!("invalid typed capture event"))?;
+                capture.event(event)?
+            };
             agent::write_frame(&mut std::io::stdout().lock(), &value)?;
             Ok(0)
         }
@@ -570,6 +578,18 @@ impl Capture {
             token: self.grant.token.clone(),
             event,
         })
+    }
+
+    /// Publish an authenticated passive observation, independently of conversation binding.
+    pub(super) fn usage(&self, report: bkpr_protocol::usage::UsageReport) -> Result<serde_json::Value> {
+        report.validate()?;
+        let receipt = self.request(Operation::HarnessUsage {
+            launch_id: self.grant.launch_id.clone(),
+            token: self.grant.token.clone(),
+            report,
+        })?;
+        anyhow::ensure!(receipt["accepted"] == true, "passive usage report was not accepted");
+        Ok(receipt)
     }
 
     pub(super) fn bind(&self, source: ConversationSource, id: &str) -> Result<()> {
