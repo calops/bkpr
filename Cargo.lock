@@ -284,7 +284,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bkpr"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-client"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-protocol"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-rfb"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-server"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bkpr-core",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-terminal-engine"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bkpr-protocol",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-tui-framework"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

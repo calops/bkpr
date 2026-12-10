@@ -1,3 +1,19 @@
+## [0.14.0](https://github.com/calops/bkpr/compare/v0.13.1...v0.14.0) (2026-12-10)
+
+### ⚠ BREAKING CHANGES
+
+* **mobile:** Android now installs as dev.bkpr rather than dev.bkpr.foreground. This is a new installation: authorize its SSH key and pair notifications again. Package-local settings and AndroidKeyStore credentials do not transfer.
+
+### Features
+
+* **channels:** acknowledge requests with replies and wake reply authors ([8bcaec1](https://github.com/calops/bkpr/commit/8bcaec1027af75f1a4b8aa990e5ea25a44a588f4))
+
+### Bug Fixes
+
+* **mobile:** handle backend confirmations and correct Android identity ([#206](https://github.com/calops/bkpr/issues/206)) ([66af8c6](https://github.com/calops/bkpr/commit/66af8c6f8bbc6b9cbc241e399864468a67b09ac7)), closes [#205](https://github.com/calops/bkpr/issues/205)
+* **mobile:** improve terminal sizing and channel navigation ([#207](https://github.com/calops/bkpr/issues/207)) ([6841a64](https://github.com/calops/bkpr/commit/6841a64667af4f66cb0dbaf72ba0da0936666ce5))
+* **release:** version downloadable asset filenames ([#204](https://github.com/calops/bkpr/issues/204)) ([e065ed2](https://github.com/calops/bkpr/commit/e065ed2a3d5a23ed4daec726e67a48785f03ec15)), closes [#203](https://github.com/calops/bkpr/issues/203)
+
 ## [0.13.1](https://github.com/calops/bkpr/compare/v0.13.0...v0.13.1) (2026-12-09)
 
 ### Bug Fixes
