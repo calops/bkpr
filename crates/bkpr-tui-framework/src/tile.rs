@@ -438,36 +438,17 @@ impl Materials {
     }
 
     fn place(self, graphics: &SvgGraphics, frame: &mut Frame, layout: Layout, base: u32) -> bool {
-        self.place_bounds(
-            graphics,
-            frame,
-            layout.origin,
-            layout.dimensions,
-            layout.outer,
-            base,
-        )
-    }
-
-    fn place_bounds(
-        self,
-        graphics: &SvgGraphics,
-        frame: &mut Frame,
-        origin: (u16, i32),
-        dimensions: Dimensions,
-        outer: Rect,
-        base: u32,
-    ) -> bool {
         let [cw, ch] = [frame.size.cell_width, frame.size.cell_height];
         if !graphics.is_enabled() || !(2..=512).contains(&cw) || !(2..=512).contains(&ch) {
             return false;
         }
-        let (x, y) = origin;
+        let (x, y) = layout.origin;
         let [x, y, cw64, ch64] = [i64::from(x), i64::from(y), i64::from(cw), i64::from(ch)];
-        let [width, height] = [dimensions.width, dimensions.height].map(i64::from);
+        let [width, height] = [layout.dimensions.width, layout.dimensions.height].map(i64::from);
         let seam = i64::from(vertical_inset(cw, ch));
         graphics.decorate_window_with_geometry(
             frame,
-            outer,
+            layout.outer,
             self.0,
             base,
             &[],
@@ -479,10 +460,10 @@ impl Materials {
                     (y + height) * ch64 - seam,
                 ],
                 clip_px: [
-                    u32::from(outer.x) * cw,
-                    u32::from(outer.y) * ch,
-                    (u32::from(outer.x) + u32::from(outer.width)) * cw,
-                    (u32::from(outer.y) + u32::from(outer.height)) * ch,
+                    u32::from(layout.outer.x) * cw,
+                    u32::from(layout.outer.y) * ch,
+                    (u32::from(layout.outer.x) + u32::from(layout.outer.width)) * cw,
+                    (u32::from(layout.outer.y) + u32::from(layout.outer.height)) * ch,
                 ],
             },
         )
@@ -543,7 +524,6 @@ pub struct RenderContext<'a> {
     buttons: Option<button::Materials>,
     material: Option<Materials>,
     fill: Background,
-    backdrop: Background,
     next_base: Option<u32>,
 }
 
@@ -578,46 +558,8 @@ impl<'a> RenderContext<'a> {
             buttons,
             material,
             fill: (theme.resolve_background(source), source),
-            backdrop: (theme.resolve_background(backdrop), backdrop),
             next_base: Some(base),
         }
-    }
-    /// Paint a scrollable metric card with the same active theme, capability and face policy.
-    /// Rows are sanitized caller content; the layout determines the sole display-row viewport.
-    pub fn paint_metrics<'r>(
-        &mut self,
-        layout: crate::metric_card::Layout,
-        title: &str,
-        rows: impl IntoIterator<Item = crate::metric_card::Row<'r>>,
-    ) {
-        let base = self.next_base;
-        self.next_base = base.and_then(|base| base.checked_add(MATERIAL_IDS));
-        let outer = layout.outer();
-        let graphical = self.effects.size == self.cells.size
-            && base.is_some_and(|base| base.checked_add(MATERIAL_IDS - 1).is_some())
-            && base.is_some_and(|base| {
-                self.material.is_some_and(|material| {
-                    material.place_bounds(
-                        self.graphics,
-                        self.effects,
-                        (outer.x, i32::from(outer.y)),
-                        Dimensions {
-                            width: outer.width,
-                            height: outer.height,
-                        },
-                        outer,
-                        base,
-                    )
-                })
-            });
-        crate::metric_card::paint(
-            self.cells,
-            self.theme,
-            layout,
-            title,
-            rows,
-            if graphical { self.backdrop } else { self.fill },
-        );
     }
 
     /// Paint after caller content, reserving a disjoint [`PLACEMENT_IDS`] range
