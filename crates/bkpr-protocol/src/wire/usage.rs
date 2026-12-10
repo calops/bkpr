@@ -114,7 +114,27 @@ pub(super) fn write_report(
     }
     let accounts = b.create_vector(&accounts);
     let active = b.create_vector(&active);
-    Ok(g::UsageReport::create(b, r.sequence, accounts, active))
+    let version_requirement = r
+        .version_requirement
+        .as_ref()
+        .map(|r| -> Result<_> {
+            budget.node(depth + 1)?;
+            let actual = r
+                .actual_version
+                .as_deref()
+                .map(|s| write_text(b, s, budget))
+                .transpose()?;
+            let minimum = write_text(b, &r.minimum_version, budget)?;
+            Ok(g::UsageVersionRequirement::create(b, actual, minimum))
+        })
+        .transpose()?;
+    Ok(g::UsageReport::create(
+        b,
+        r.sequence,
+        accounts,
+        active,
+        version_requirement,
+    ))
 }
 
 pub(super) fn read_report(
@@ -135,6 +155,19 @@ pub(super) fn read_report(
         sequence: r.sequence()?,
         accounts: Vec::with_capacity(accounts.len()),
         active: Vec::with_capacity(active.len()),
+        version_requirement: r
+            .version_requirement()?
+            .map(|r| -> Result<_> {
+                budget.node(depth + 1)?;
+                Ok(UsageVersionRequirement {
+                    actual_version: r
+                        .actual_version()?
+                        .map(|s| read_text(s, budget))
+                        .transpose()?,
+                    minimum_version: read_text(r.minimum_version()?, budget)?,
+                })
+            })
+            .transpose()?,
     };
     for a in accounts {
         budget.node(depth + 1)?;

@@ -198,6 +198,7 @@ mod tests {
                     },
                 }],
                 active: vec![],
+                version_requirement: None,
             },
         }
     }

@@ -687,10 +687,15 @@ table AccountUsage {
   windows:[UsageWindow] (required);
   local_id:string;
 }
+table UsageVersionRequirement {
+  actual_version:string;
+  minimum_version:string (required);
+}
 table UsageReport {
   sequence:ulong;
   accounts:[AccountUsage] (required);
   active:[UsageSelection] (required);
+  version_requirement:UsageVersionRequirement;
 }
 table OperationUsage {
   after:UsageCursor;

@@ -124,6 +124,16 @@ pub struct UsageSelection {
     pub local_id: Option<String>,
 }
 
+/// Native harness API requirement preventing usage collection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageVersionRequirement {
+    /// Installed version when the native source can identify it.
+    pub actual_version: Option<String>,
+    /// Minimum supported native harness version.
+    pub minimum_version: String,
+}
+
 /// Full launch-local snapshot. Omitted accounts withdraw previous source observations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +144,9 @@ pub struct UsageReport {
     pub accounts: Vec<AccountUsage>,
     /// Effective native selections; empty means unknown, not all providers selected.
     pub active: Vec<UsageSelection>,
+    /// Observed version/API incompatibility, independent of provider availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_requirement: Option<UsageVersionRequirement>,
 }
 
 /// Backend-qualified native source. No field constitutes authority or a credential.
@@ -187,6 +200,15 @@ impl UsageReport {
             self.accounts.len() <= MAX_ACCOUNTS && self.active.len() <= MAX_ACCOUNTS,
             "too many usage accounts"
         );
+        if let Some(requirement) = &self.version_requirement {
+            let version =
+                |s: &str| !s.trim().is_empty() && s.len() <= 64 && !s.chars().any(char::is_control);
+            ensure!(
+                version(&requirement.minimum_version)
+                    && requirement.actual_version.as_deref().is_none_or(version),
+                "invalid usage version requirement"
+            );
+        }
         let mut accounts = HashSet::new();
         for item in &self.accounts {
             let a = &item.account;
@@ -450,6 +472,7 @@ mod selection_tests {
                     sequence: 1,
                     accounts: vec![],
                     active: vec![],
+                    version_requirement: None,
                 },
             }],
         };

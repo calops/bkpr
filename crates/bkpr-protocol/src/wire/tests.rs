@@ -80,6 +80,10 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
             account_id: None,
             local_id: Some("credential-one".into()),
         }],
+        version_requirement: Some(UsageVersionRequirement {
+            actual_version: Some("18.19.0".into()),
+            minimum_version: "19.4.0".into(),
+        }),
     };
     assert_request(Operation::HarnessUsage {
         launch_id: "launch".into(),
@@ -106,6 +110,21 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
         report.accounts[0].account.key("launch")
     );
     report.accounts.push(second);
+    report.version_requirement.as_mut().unwrap().actual_version = None;
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
+    let mut invalid_version = report.clone();
+    invalid_version
+        .version_requirement
+        .as_mut()
+        .unwrap()
+        .minimum_version
+        .push('\n');
+    assert!(invalid_version.validate().is_err());
+    report.version_requirement = None;
     assert_request(Operation::HarnessUsage {
         launch_id: "launch".into(),
         token: "secret".into(),

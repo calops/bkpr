@@ -123,6 +123,7 @@ fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status()
             },
         }],
         active: vec![],
+        version_requirement: None,
     };
     let request = |token: String| {
         Request::new(Operation::HarnessUsage {
