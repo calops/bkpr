@@ -40,7 +40,8 @@ fn main() -> Result<()> {
     let window = ForegroundPane::new()?;
     let Some((session, pane)) = args.session.take().zip(args.pane.take()) else {
         window.set_can_connect(false);
-        let chooser = PaneBrowser::bind(&window)?;
+        let chooser =
+            PaneBrowser::bind(&window, bkpr_foreground_runtime::UsageThresholds::default())?;
         let focused = Rc::downgrade(&chooser);
         let availability = window.as_weak();
         window.window().on_winit_window_event(move |_, event| {

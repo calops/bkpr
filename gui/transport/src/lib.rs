@@ -53,7 +53,7 @@ pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
-pub use bkpr_protocol::usage::UsageSnapshot;
+pub use bkpr_protocol::usage::{UsageSnapshot, UsageThresholds};
 pub use bkpr_protocol::{
     ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
     ClipboardResponse, ClipboardResult,

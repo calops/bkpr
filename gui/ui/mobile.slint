@@ -29,7 +29,7 @@ export { HostDraft } from "components/host-profile.slint";
 import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 import { UsageCard, UsageAccountRow } from "components/usage-card.slint";
-export { UsageAccountRow, UsageWindowRow } from "components/usage-card.slint";
+export { UsageAccountRow, UsageWindowRow, UsageLevel, UsageLimitState } from "components/usage-card.slint";
 
 // Physical terminal geometry, excluding chrome, safe insets and the software composer.
 export struct TerminalViewport {
@@ -458,6 +458,10 @@ export component AppWindow inherits PhoneWindow {
 
     in property <[[PaneFixture]]> added-panes;
     in property <[[UsageAccountRow]]> usage-accounts;
+    in-out property <bool> usage-expanded;
+    out property <bool> usage-visible: root.view == -1 && root.usage-expanded;
+    callback usage-visibility-changed(bool);
+    changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
     in property <[Harness]> available-agents: [Harness.codex, Harness.claude];
     in property <[[string]]> posted-messages;
     in property <[string]> drafts;
@@ -602,6 +606,7 @@ export component AppWindow inherits PhoneWindow {
                         accounts: root.usage-accounts[root.session-index];
                         notice: "Sample observations · No provider requests";
                         enabled: root.view == -1;
+                        expanded <=> root.usage-expanded;
                         reveal(y, height) => { overview.reveal(y, height); }
                     }
 
@@ -898,6 +903,12 @@ export component ForegroundPane inherits PhoneWindow {
     in-out property <bool> usage-expanded;
     callback toggle-usage(bool);
     in property <string> usage-notice;
+    in property <bool> usage-cached;
+    out property <bool> usage-visible: root.manual-connection && root.route == CatalogRoute.workspaces
+        && !root.reading-chat && !root.watching && !root.workspace-form-open && !root.profile-open
+        && !root.backend-prompt-open && root.usage-expanded;
+    callback usage-visibility-changed(bool);
+    changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -1112,6 +1123,7 @@ export component ForegroundPane inherits PhoneWindow {
         enabled: root.can-connect && root.navigation-ready && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
         usage-accounts: root.usage-accounts; usage-notice: root.usage-notice;
+        usage-cached: root.usage-cached;
         usage-expanded <=> root.usage-expanded;
         toggle-usage(expanded) => { root.toggle-usage(expanded); }
         manage-back-openness: root.back-openness(BackPage.manage);

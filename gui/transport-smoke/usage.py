@@ -72,13 +72,16 @@ def report(sequence, fraction):
         'observation': {'state': 'available', 'source_at_ms': None, 'windows': [
             {'id': 'five-hour', 'label': 'Five hour', 'unit': {'kind': 'fraction'},
              'used': fraction, 'remaining': None, 'limit': None,
-             'resets_at_ms': 1796904000000, 'duration_seconds': 18000},
+             'resets_at_ms': 1796904000000, 'duration_seconds': 18000,
+             'notes': ['Applies only to coding models', 'Models: code-large and code-small'],
+             'limited': False},
             {'id': 'weekly', 'label': 'Weekly', 'unit': {'kind': 'tokens'},
              'used': 12000.0, 'remaining': None, 'limit': 50000.0,
-             'resets_at_ms': 1796983200000, 'duration_seconds': 604800},
+             'resets_at_ms': 1796983200000, 'duration_seconds': 604800,
+             'notes': ['Combined across model families'], 'limited': None},
             {'id': 'overage', 'label': 'Overage', 'unit': {'kind': 'credits'},
              'used': 2.0, 'remaining': -2.0, 'limit': 0.0,
-             'resets_at_ms': None, 'duration_seconds': None},
+             'resets_at_ms': None, 'duration_seconds': None, 'notes': [], 'limited': True},
         ]},
     }], 'active': [{'provider_id': 'fixture-provider', 'account_id': 'private-single-account'}]}
 
@@ -154,13 +157,31 @@ def main():
             window.click_label(ui, identifier, 'push-source', 'home-ready', time.monotonic() + 30)
             window.click_label(ui, identifier, 'Provider usage', 'usage-disclosure', time.monotonic() + 30)
             proof['live'] = window.observe_label(ui, identifier, '34% used', 'live-usage', time.monotonic() + 30,
-                present=('Fixture Provider', 'Five hour', 'Weekly'), absent=('hidden@example.test',))
+                present=('Fixture Provider', 'Five hour', 'Weekly', 'Not limited',
+                         'Applies only to coding models', 'code-large and code-small'),
+                absent=('hidden@example.test',))
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'update', 'report': report(2, 0.61)}) + '\n')
             wait_for(lambda: (home / 'updated').is_file() or (home / 'failed').exists(), 'native usage update receipt')
             ready()
             proof['updated'] = window.observe_label(ui, identifier, '61% used', 'updated-usage', time.monotonic() + 30,
                 absent=('34% used', 'hidden@example.test'))
+            countdown = report(3, 0.61)
+            countdown['accounts'][0]['observation']['windows'][0]['resets_at_ms'] = int(time.time() * 1000) + 4000
+            with fifo.open('w') as stream:
+                stream.write(json.dumps({'kind': 'update', 'report': countdown}) + '\n')
+            wait_for(lambda: ((home / 'updated').is_file() and (home / 'updated').read_text() == '3')
+                     or (home / 'failed').exists(), 'countdown observation receipt')
+            ready()
+            proof['countdown_pending'] = window.click_label(ui, identifier, 'Resets in', 'pending-reset',
+                time.monotonic() + 10, below=('Five hour', 140), observe_only=True)
+            proof['countdown_due'] = window.click_label(ui, identifier, 'Reset due', 'due-reset',
+                time.monotonic() + 10, below=('Five hour', 140), observe_only=True, present=('61% used',))
+            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            retained = next(candidate for candidate in unchanged['sources'] if candidate['launch_id'] == source['launch_id'])
+            require(retained['report']['sequence'] == 3
+                    and retained['report']['accounts'][0]['observation']['windows'][0]['used'] == 0.61,
+                    'Passing a reset deadline must not refill the native observation')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
                            deadline=time.monotonic() + 10)
             proof['overage'] = window.observe_label(ui, identifier, 'Overage', 'zero-limit-overage', time.monotonic() + 30,

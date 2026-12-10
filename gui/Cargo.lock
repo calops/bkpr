@@ -582,7 +582,6 @@ name = "bkpr-mobile-preview"
 version = "0.1.0"
 dependencies = [
  "bkpr-protocol",
- "chrono",
  "pulldown-cmark",
  "slint",
  "slint-build",

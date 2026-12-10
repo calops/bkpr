@@ -304,11 +304,16 @@ To regenerate the recording with the pinned native engine prepared, run
 the checked-in scene and don't need Ghostty.
 **Provider usage** above the workspace cards expands to show passive native-harness
 observations. Each source retains every reported allowance window, its units,
-reset time and observation timestamp. Account labels appear only when that
-provider has multiple accounts. Source-ended observations and cached views stay
-explicitly marked; unknown or unavailable usage never means zero. The connected
-overview subscribes only while visible in the foreground. The offline preview
-uses synthetic observations and never contacts a provider.
+native scope/model notes and independent Limited status. Reset countdowns and
+observation ages use days/hours/minutes; a due reset never fabricates a refill.
+Used-fraction bars are green, yellow from 50%, and red from 80%; applications
+can supply another named threshold policy. Account labels appear only for
+multiple distinct identities per provider, including source-local unknown credentials.
+The overview has no focused harness, so fresh observations keep their severity
+colors regardless of a publisher's credential selection. Stale and cached rows
+remain visible but muted; unknown usage never means zero. Relative labels advance
+only at their next displayed-unit deadline while expanded and visible. The connected
+overview subscribes only in the foreground. Synthetic offline observations never contact a provider.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.
