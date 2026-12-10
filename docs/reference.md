@@ -568,6 +568,12 @@ its native MCP entry. Antigravity uses its native MCP configuration and
 root-conversation metadata. Supported native profile/directory environment
 overrides are honored; for example, `OMP_PROFILE=work bkpr install omp`.
 
+Claude usage collection runs in a data-only native plugin mod. Managed launches
+load it from the verified installed bundle, or from the same assets in a private
+launch directory when no installation is present. It reads native quota
+measurements without replacing the statusline, changing tool permissions, or
+making model requests. Restart existing sessions after updating the integration.
+
 For Omp, a successful install or inspect confirms ownership of the loader, not
 that it can activate in every project. At launch the extension checks Omp’s
 effective MCP configuration for that directory. If another provider registers

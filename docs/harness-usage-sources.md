@@ -16,7 +16,7 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
 | Pi | `after_provider_response` extension event | Native response headers, including error/retry responses where supported | No account identity in this event. Coverage depends on provider/transport. Current native API also exposes `provider_stream_event`; session token totals are not allowances. |
 | Claude | Data-only native plugin mod: `$.session.usage()` and `session.measure` | Native `rateLimits` with kind, percentage used and optional reset instant | Plain usage consumes no model tokens. Ordinary user mods cannot read `$.session.identity()`; keep account identity unknown. Native 2.1.332 empty and fake-provider nonempty windows proven separately by the coordinator. |
 | Antigravity | Standalone `agy usage --json`, minimum 1.5.28 | Native quota buckets, remaining quantities, reset instant and optional account metadata | The minimum avoids fabricated missing counts as zero. Never send `/usage` as a prompt. Native collector implementation remains pending. |
-| OpenCode 2 | Native `experimental.usage.limits` endpoint | Console budgets and Go rolling/weekly/monthly meters | The user approved native read-only polling. Resolve the supported plugin/client access path rather than guessing private URLs or extracting auth. Implementation remains pending. |
+| OpenCode 2 | Native TUI `ctx.client.experimental.usage.limits({location}, {signal})` | Console budgets, conditional per-model caps and every Go meter | Read the actual selected native session location. Native response is `{location,data}`; unknown workspace identity stays unknown. No private URLs, credential access, or footer change. |
 
 ## Source ledger
 
