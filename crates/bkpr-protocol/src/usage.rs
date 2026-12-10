@@ -55,6 +55,9 @@ pub struct UsageWindow {
     /// Native reported restriction state, independent of the measured fraction.
     #[serde(default)]
     pub limited: Option<bool>,
+    /// Next banked reset expiry in Unix milliseconds, absent if the inventory does not establish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_expiry_at_ms: Option<u64>,
 }
 
 /// Native usage unit; no variant implies a reset period.
@@ -69,6 +72,8 @@ pub enum UsageUnit {
     Requests {},
     /// Credit count.
     Credits {},
+    /// Banked quota resets, with the available count in `UsageWindow::remaining`.
+    Resets {},
     /// Monetary allowance.
     Currency {
         /// Native currency identifier.
@@ -259,8 +264,24 @@ impl UsageReport {
                             UsageUnit::Other { label } => {
                                 ensure!(text(label), "invalid usage unit")
                             }
+                            UsageUnit::Resets {} => {
+                                ensure!(
+                                    w.used.is_none()
+                                        && w.limit.is_none()
+                                        && w.resets_at_ms.is_none()
+                                        && w.duration_seconds.is_none()
+                                        && w.remaining.is_none_or(|n| n >= 0.0 && n.fract() == 0.0)
+                                        && (w.next_expiry_at_ms.is_none()
+                                            || w.remaining.is_some_and(|n| n > 0.0)),
+                                    "invalid banked reset inventory"
+                                );
+                            }
                             _ => {}
                         }
+                        ensure!(
+                            w.next_expiry_at_ms.is_none() || matches!(w.unit, UsageUnit::Resets {}),
+                            "expiry requires a banked reset inventory"
+                        );
                     }
                 }
             }
