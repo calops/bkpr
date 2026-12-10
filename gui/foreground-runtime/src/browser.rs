@@ -12,11 +12,13 @@ use super::{
     SessionEntry,
 };
 use anyhow::Result;
-use bkpr_foreground_transport::{CreationOutcome, SessionInfo, Size, create_shell};
+use bkpr_foreground_transport::{
+    CreationOutcome, SessionInfo, Size, UsageThresholds, create_shell,
+};
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, Harness,
     OutgoingPage, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost,
-    SessionFixture, SessionSummary, UsageAccountRow, WorkspaceFixture,
+    SessionFixture, SessionSummary, UsageProjection, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
 use reconnect::Connections;
@@ -58,7 +60,7 @@ struct WorkspaceVisit {
     overview: CatalogOverview,
     expanded: ModelRc<bool>,
     scroll: f32,
-    usage: Option<ModelRc<UsageAccountRow>>,
+    usage: Option<Rc<RefCell<UsageProjection>>>,
     usage_expanded: bool,
 }
 
@@ -519,6 +521,7 @@ pub struct PaneBrowser {
     prompts: RefCell<prompts::Prompts>,
     clipboard: RefCell<clipboard::Clipboard>,
     usage: RefCell<usage::Usage>,
+    usage_thresholds: UsageThresholds,
     home_lookup: RefCell<Option<crate::FiniteWork>>,
     home_target: RefCell<Option<SharedString>>,
     attachment_export: RefCell<Option<chat::AttachmentExport>>,
@@ -532,8 +535,8 @@ pub struct PaneBrowser {
 }
 
 impl PaneBrowser {
-    /// Bind navigation and row selection without loading credentials or opening SSH.
-    pub fn bind(view: &ForegroundPane) -> Result<Rc<Self>> {
+    /// Bind navigation, caller-owned usage color policy and row selection without opening SSH.
+    pub fn bind(view: &ForegroundPane, usage_thresholds: UsageThresholds) -> Result<Rc<Self>> {
         let owner = Rc::new(Self {
             view: view.clone_strong(),
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
@@ -543,6 +546,7 @@ impl PaneBrowser {
             prompts: RefCell::new(prompts::Prompts::default()),
             clipboard: RefCell::new(clipboard::Clipboard::default()),
             usage: RefCell::new(usage::Usage::default()),
+            usage_thresholds,
             home_lookup: RefCell::new(None),
             home_target: RefCell::new(None),
             attachment_export: RefCell::new(None),
@@ -1084,6 +1088,7 @@ impl PaneBrowser {
         let endpoint = c.endpoint.clone();
         self.view.set_catalog_sessions(c.row.sessions.clone());
         let previous = c.visit_index(id).and_then(|index| c.visits.remove(index));
+        let usage_expanded = previous.as_ref().is_some_and(|visit| visit.usage_expanded);
         let warm = previous.as_ref().map(|visit| {
             self.publish_overview(visit);
             self.view.set_workspace_scroll(visit.scroll);
@@ -1096,6 +1101,7 @@ impl PaneBrowser {
         let host = c.row.id.clone();
         borrowed.selected = Some(host.clone());
         drop(borrowed);
+        self.view.set_usage_expanded(usage_expanded);
 
         self.view.set_locate_workspace("".into());
         let requested_cached = if warm.is_some() {
@@ -1332,13 +1338,20 @@ impl PaneBrowser {
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.workspace_id == requested.as_str());
-        if c.cache_workspaces(panes) {
+        let usage_expanded = if c.cache_workspaces(panes) {
             let visit = c.visits.front().expect("new workspace visit");
             let panes = visit.panes.clone();
+            let expanded = visit.usage_expanded;
             c.select_panes(Some(panes));
             self.publish_overview(c.visits.front().expect("new workspace visit"));
-        }
+            Some(expanded)
+        } else {
+            None
+        };
         drop(borrowed);
+        if let Some(expanded) = usage_expanded {
+            self.view.set_usage_expanded(expanded);
+        }
         self.view.set_catalog_status(if requested_exists {
             "".into()
         } else {
@@ -1359,7 +1372,6 @@ impl PaneBrowser {
     fn publish_overview(&self, visit: &WorkspaceVisit) {
         self.view.set_catalog_overview(visit.overview.clone());
         self.view.set_expanded_workspaces(visit.expanded.clone());
-        self.view.set_usage_expanded(visit.usage_expanded);
     }
 
     fn clear_overview(&self) {
@@ -1370,6 +1382,7 @@ impl PaneBrowser {
         self.view.set_usage_accounts(Default::default());
         self.view.set_usage_notice("Usage unknown".into());
         self.view.set_usage_expanded(false);
+        self.view.set_usage_cached(true);
     }
 
     fn locate_workspace(&self, id: &SharedString) -> bool {

@@ -2,12 +2,13 @@ use super::{Page, PaneBrowser};
 use crate::{EndpointRequest, FiniteWork};
 use anyhow::Result;
 use bkpr_foreground_transport::{AuthorityChanged, SessionInfo, watch_usage};
-use bkpr_mobile_preview::{UsageAccountRow, usage_accounts};
-use slint::{Model, ModelRc};
+use bkpr_mobile_preview::usage_projection;
+use slint::{Model, Timer, TimerMode};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -36,6 +37,8 @@ pub(super) struct Usage {
     attempted: bool,
     current: bool,
     error: Option<String>,
+    timer: Timer,
+    scheduled_at_ms: Option<u64>,
 }
 
 impl Default for Usage {
@@ -50,11 +53,18 @@ impl Default for Usage {
             attempted: false,
             current: false,
             error: None,
+            timer: Timer::default(),
+            scheduled_at_ms: None,
         }
     }
 }
 
 impl Usage {
+    fn stop_clock(&mut self) {
+        self.timer.stop();
+        self.scheduled_at_ms = None;
+    }
+
     fn stop(&mut self) {
         self.valid.set(false);
         if let Some(projection) = self.projection.take() {
@@ -63,6 +73,7 @@ impl Usage {
         FiniteWork::cancel(&mut self.worker);
         self.attempted = false;
         self.current = false;
+        self.stop_clock();
     }
 
     pub(super) fn shutdown(mut self) -> Result<()> {
@@ -84,16 +95,27 @@ impl PaneBrowser {
     pub(super) fn bind_usage(owner: &Rc<Self>) {
         owner.usage.borrow_mut().owner = Rc::downgrade(owner);
         let weak = Rc::downgrade(owner);
+        owner.view.on_usage_visibility_changed(move |visible| {
+            if let Some(owner) = weak.upgrade() {
+                if visible {
+                    owner.refresh_usage_time();
+                } else {
+                    owner.usage.borrow_mut().stop_clock();
+                }
+            }
+        });
+        let weak = Rc::downgrade(owner);
         owner.view.on_toggle_usage(move |expanded| {
-            if let Some(owner) = weak.upgrade()
-                && let Some(visit) = owner
-                    .remotes
-                    .borrow_mut()
-                    .selected_mut()
-                    .and_then(|catalog| catalog.visits.front_mut())
+            let Some(owner) = weak.upgrade() else { return };
+            if let Some(visit) = owner
+                .remotes
+                .borrow_mut()
+                .selected_mut()
+                .and_then(|catalog| catalog.visits.front_mut())
             {
                 visit.usage_expanded = expanded;
             }
+            owner.refresh_usage_time();
         });
     }
 
@@ -215,14 +237,14 @@ impl PaneBrowser {
         if !self.usage.borrow().valid.get() || !self.accepts_usage(source) {
             return;
         }
-        let accounts = usage_accounts(snapshot);
+        let projection = usage_projection(snapshot, display_now_ms(), &self.usage_thresholds);
         if let Some(visit) = self
             .remotes
             .borrow_mut()
             .selected_mut()
             .and_then(|catalog| catalog.visits.front_mut())
         {
-            visit.usage = Some(accounts);
+            visit.usage = Some(Rc::new(RefCell::new(projection)));
         }
         self.usage.borrow_mut().current = true;
         self.project_usage();
@@ -250,7 +272,7 @@ impl PaneBrowser {
     }
 
     fn project_usage(&self) {
-        let cached: Option<ModelRc<UsageAccountRow>> = self
+        let cached = self
             .remotes
             .borrow()
             .selected()
@@ -259,11 +281,11 @@ impl PaneBrowser {
         let notice = match (&cached, &usage.error) {
             (Some(_), Some(error)) => format!("Cached observations · {error}"),
             (None, Some(error)) => error.clone(),
-            (Some(accounts), None) if usage.current => {
-                if accounts.row_count() == 0 {
+            (Some(projection), None) if usage.current => {
+                if projection.borrow().accounts().row_count() == 0 {
                     "No usage reported by native harnesses".into()
                 } else {
-                    "Observation times are shown per account".into()
+                    "Observation ages are shown per account".into()
                 }
             }
             (Some(_), None) => if usage.attempted {
@@ -279,9 +301,62 @@ impl PaneBrowser {
             }
             .into(),
         };
-        self.view.set_usage_accounts(cached.unwrap_or_default());
+        let accounts = cached
+            .as_ref()
+            .map(|projection| projection.borrow().accounts())
+            .unwrap_or_default();
+        self.view.set_usage_accounts(accounts);
+        self.view.set_usage_cached(!usage.current);
         self.view.set_usage_notice(notice.into());
+        drop(usage);
+        self.refresh_usage_time();
     }
+
+    fn refresh_usage_time(&self) {
+        let visible = self.view.get_usage_visible()
+            && self.page.get() == Page::Workspaces
+            && self.terminal_foreground.get()
+            && !self.backgrounded.get()
+            && self.view.get_can_connect();
+        let eligible = self.usage.borrow().eligible;
+        if !visible || !eligible {
+            self.usage.borrow_mut().stop_clock();
+            return;
+        }
+        let projection = self
+            .remotes
+            .borrow()
+            .selected()
+            .and_then(|catalog| catalog.visits.front().and_then(|visit| visit.usage.clone()));
+        let now_ms = display_now_ms();
+        let next = projection.and_then(|projection| {
+            let mut projection = projection.borrow_mut();
+            projection.refresh_time(now_ms);
+            projection.next_change_at_ms()
+        });
+        let mut usage = self.usage.borrow_mut();
+        if usage.scheduled_at_ms == next && usage.timer.running() {
+            return;
+        }
+        usage.timer.stop();
+        usage.scheduled_at_ms = next;
+        if let Some(deadline) = next {
+            let weak = usage.owner.clone();
+            usage.timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(deadline.saturating_sub(now_ms).max(1)),
+                move || {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.refresh_usage_time();
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn display_now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -314,6 +389,7 @@ mod tests {
                             provider_name: "Provider".into(),
                             account_id: None,
                             account_label: None,
+                            local_id: None,
                         },
                         observed_at_ms: 0,
                         observation: UsageObservation::Unavailable {
@@ -378,7 +454,9 @@ mod tests {
     fn session_replacement_does_not_inherit_usage_or_disclosure() {
         let owner = browser();
         let target = admit(&owner);
+        owner.view.set_manual_connection(true);
         owner.receive_usage(&target, &snapshot("old runtime"));
+        owner.view.set_usage_expanded(true);
         owner.view.invoke_toggle_usage(true);
         owner.terminal_foreground.set(false);
         let mut replacement = owner

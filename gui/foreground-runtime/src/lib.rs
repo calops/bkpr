@@ -12,6 +12,7 @@ pub use settings::SavedHost;
 use anyhow::{Context, Result, anyhow};
 pub use bkpr_foreground_transport::DownloadedAttachment;
 pub use bkpr_foreground_transport::PushSubscription;
+pub use bkpr_foreground_transport::UsageThresholds;
 pub use bkpr_foreground_transport::{
     AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, RemotePreferences, SavedProfile,
     SecureSigner, SessionEntry, UserIdentity, WatchSession, p256_public_key,

@@ -1,3 +1,4 @@
+use bkpr_protocol::usage::UsageThresholds;
 #[cfg(feature = "foreground")]
 use slint::ModelExt;
 use slint::{ComponentHandle as _, Model, ModelRc, SharedString, VecModel};
@@ -9,7 +10,7 @@ slint::include_modules!();
 mod chat_markdown;
 pub use chat_markdown::chat_markdown;
 mod usage;
-pub use usage::usage_accounts;
+pub use usage::{UsageProjection, usage_projection};
 mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
@@ -530,7 +531,7 @@ fn fixture_history(
     rows(posts)
 }
 
-fn install_fixtures(app: &AppWindow) {
+fn install_fixtures(app: &AppWindow, thresholds: &UsageThresholds) {
     let mut sessions: Vec<_> = app.get_sessions().iter().collect();
     let mut workspaces: Vec<_> = app.get_workspaces().iter().collect();
     // Keep the Slint seed rows at their existing indices for comparison navigation.
@@ -595,11 +596,7 @@ fn install_fixtures(app: &AppWindow) {
         );
     }
     app.set_sessions(rows(sessions));
-    app.set_usage_accounts(rows(
-        (0..app.get_sessions().row_count())
-            .map(|_| usage::fixture_accounts())
-            .collect(),
-    ));
+    usage::bind_fixture_usage(app, thresholds);
     app.set_workspaces(rows(workspaces));
 }
 
@@ -1097,7 +1094,7 @@ fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint:
             }
         }
     });
-    install_fixtures(&app);
+    install_fixtures(&app, &UsageThresholds::default());
     install_session_summary(&app);
     install_local_actions(&app, comparison);
     #[cfg(target_arch = "wasm32")]
@@ -1182,7 +1179,7 @@ mod tests {
     fn offline_remote_hides_selected_sessions_until_reconnected() {
         set_platform(Box::new(Headless)).unwrap();
         let app = AppWindow::new().unwrap();
-        install_fixtures(&app);
+        install_fixtures(&app, &UsageThresholds::default());
         install_local_actions(&app, false);
 
         let remote = app
