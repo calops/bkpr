@@ -424,7 +424,7 @@ impl State {
                                 decode_snapshot(id, snapshot, &mut windows)?;
                             }
                             self.other_accounts.insert(provider.clone(), AccountUsage {
-                                account: UsageAccount { provider_name: provider.clone(), provider_id: provider, account_id: None, account_label: None },
+                                account: UsageAccount { provider_name: provider.clone(), provider_id: provider, account_id: None, account_label: None, local_id: None },
                                 observed_at_ms: now_ms(),
                                 observation: if windows.is_empty() { UsageObservation::Unavailable { reason: "Native provider has not reported allowance measurements".into() } }
                                     else { UsageObservation::Available { source_at_ms: None, windows } },
@@ -475,6 +475,7 @@ impl State {
                     provider_name: "OpenAI Codex".into(),
                     account_id: self.account_id.clone(),
                     account_label: self.account_label.clone(),
+                    local_id: None,
                 },
                 observed_at_ms: self.observed_at_ms,
                 observation,
@@ -498,6 +499,7 @@ impl State {
                         } else {
                             None
                         },
+                        local_id: None,
                     }
                 })
                 .into_iter()
@@ -606,6 +608,8 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
                 .as_u64()
                 .and_then(|value| value.checked_mul(60))
                 .filter(|value| *value > 0),
+            notes: Vec::new(),
+            limited: None,
         });
     }
     if let Some(cap) = snapshot
@@ -627,6 +631,8 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
                 limit: amount(&cap["limit"]),
                 resets_at_ms: seconds(&cap["resetsAt"]),
                 duration_seconds: None,
+                notes: Vec::new(),
+                limited: None,
             });
         }
     }
@@ -644,6 +650,8 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
             limit: None,
             resets_at_ms: None,
             duration_seconds: None,
+            notes: Vec::new(),
+            limited: None,
         });
     }
     ensure!(windows.len() <= 64, "too many native usage windows");
