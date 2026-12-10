@@ -50,6 +50,7 @@ type FixtureContext = {
   cwd: string;
   sessionManager: { getSessionId(): string };
   ui: { notify(message: string): void };
+  model?: { provider: string };
 };
 type Handler = (event: Record<string, unknown>, context: FixtureContext) => Promise<unknown>;
 
@@ -67,6 +68,8 @@ type Fixture = {
   commands: string[][];
   subscribers: FixtureChild[];
   requests: Record<string, unknown>[];
+  usage: Record<string, unknown>[];
+  provider?: string;
   callbacks: FixtureChild[];
   facts: { command: string; child: FixtureChild; event?: Record<string, unknown> }[];
   mcpChildren: FixtureChild[];
@@ -109,7 +112,7 @@ async function withFixture(
     }),
   }));
   const fixture: Fixture = {
-    commands: [], subscribers: [], requests: [], callbacks: [], facts: [], messages: [], warnings: [],
+    commands: [], subscribers: [], requests: [], usage: [], callbacks: [], facts: [], messages: [], warnings: [],
     mcpChildren: [], frames: [], tools: [], occupiedTools: [], holdTools: false, suspended: false,
     toolMetadataLookups: 0,
     timers: new Map(), callbackKills: 0, session: 'native-one',
@@ -127,7 +130,8 @@ async function withFixture(
       mcpNow = target;
     },
     context(kind = 'main') {
-      return { agent: { kind }, cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
+      return { agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
+        cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
         ui: { notify(message: string) { fixture.warnings.push(message); } } };
     },
     async emit(event, value = {}, kind = 'main') {
@@ -174,6 +178,14 @@ async function withFixture(
         if (fixture.holdCallback === true ||
             (fixture.holdCallback !== undefined && fixture.holdCallback === request.method)) return;
         child.stdout.write(fixture.callbackResponse ?? JSON.stringify(request.method === 'wake_validate' ? { current: true } : {}) + '\n');
+        child.finish();
+      });
+    } else if (command === 'usage') {
+      let input = '';
+      child.stdin.on('data', chunk => { input += chunk.toString(); });
+      child.stdin.on('end', () => {
+        fixture.usage.push(JSON.parse(input));
+        child.stdout.write('{"accepted":true}\n');
         child.finish();
       });
     } else if (command === 'event') {
@@ -914,3 +926,36 @@ test('unmanaged Omp installs no live tools, callbacks or resource handlers', asy
   expect(fixture.tools).toEqual([]);
   expect(resourceHandlers.size).toBe(0);
 }, false));
+
+test('main Omp response metadata publishes passive limits and ignores subagent callbacks', async () => {
+  await withFixture(async fixture => {
+    fixture.provider = 'anthropic';
+    await fixture.emit('session_start');
+    const headers = {
+      'anthropic-ratelimit-unified-5h-utilization': '0.34',
+      'anthropic-ratelimit-unified-5h-reset': '2000000000',
+      'anthropic-ratelimit-unified-7d-utilization': '0.82',
+      'anthropic-ratelimit-unified-7d_oi-utilization': '0.12',
+    };
+    await fixture.emit('after_provider_response', { status: 200, headers });
+    await settle();
+    expect(fixture.usage.at(-1)).toMatchObject({
+      active: [{ provider_id: 'anthropic', account_id: null }],
+      accounts: [{ observation: { state: 'available', windows: [
+        { id: 'unified:5h', used: 0.34, resets_at_ms: 2000000000000 },
+        { id: 'unified:7d', used: 0.82 }, { id: 'unified:7d_oi', used: 0.12 },
+      ] } }],
+    });
+    const published = fixture.usage.length;
+    await fixture.emit('after_provider_response', { status: 200, headers }, 'subagent');
+    await settle();
+    expect(fixture.usage).toHaveLength(published);
+    expect(fixture.requests).toEqual([]);
+    const observed = structuredClone((fixture.usage.at(-1)!.accounts as Record<string, unknown>[])[0]);
+    fixture.provider = 'openai-codex';
+    await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+    await settle();
+    expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+    expect((fixture.usage.at(-1)!.accounts as Record<string, unknown>[])[0]).toEqual(observed);
+  });
+});

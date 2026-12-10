@@ -442,36 +442,44 @@ fn managed(
         cwd: &cwd,
         registration: &registration,
     });
-    let status = startup::supervise(
-        tui,
-        listener,
-        &socket,
-        &mut server.0,
-        &cancelled,
-        defaults.as_ref(),
-        |method, id| {
-            if method == "turn/start" {
-                let (source, selected) = selected_thread
-                    .as_ref()
-                    .context("Codex submitted a prompt before binding its native thread")?;
-                if selected != id {
-                    bail!("Codex prompt does not match the bound native thread");
-                }
-                return capture.prompt_submitted(*source, id);
-            }
-            let source = match method {
-                "thread/start" => ConversationSource::CodexStart,
-                "thread/resume" => ConversationSource::CodexResume,
-                "thread/fork" => ConversationSource::CodexFork,
-                _ => bail!("unexpected Codex selection method"),
-            };
-            receiver.select(id, || {
-                capture
-                    .bind(source, id)
-                    .context("bind TUI-selected Codex native thread before response")
-            })?;
-            selected_thread = Some((source, id.to_owned()));
-            Ok(())
+    let status = super::codex_usage::observe(
+        |report| capture.usage(report).map(|_| ()),
+        |usage| {
+            startup::supervise(
+                tui,
+                listener,
+                &socket,
+                &mut server.0,
+                &cancelled,
+                defaults.as_ref(),
+                startup::Callbacks {
+                    usage,
+                    selected: |method: &str, id: &str| {
+                        if method == "turn/start" {
+                            let (source, selected) = selected_thread.as_ref().context(
+                                "Codex submitted a prompt before binding its native thread",
+                            )?;
+                            if selected != id {
+                                bail!("Codex prompt does not match the bound native thread");
+                            }
+                            return capture.prompt_submitted(*source, id);
+                        }
+                        let source = match method {
+                            "thread/start" => ConversationSource::CodexStart,
+                            "thread/resume" => ConversationSource::CodexResume,
+                            "thread/fork" => ConversationSource::CodexFork,
+                            _ => bail!("unexpected Codex selection method"),
+                        };
+                        receiver.select(id, || {
+                            capture
+                                .bind(source, id)
+                                .context("bind TUI-selected Codex native thread before response")
+                        })?;
+                        selected_thread = Some((source, id.to_owned()));
+                        Ok(())
+                    },
+                },
+            )
         },
     );
     let signal = cancelled.load(Ordering::Acquire);

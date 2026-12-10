@@ -1,20 +1,22 @@
-# Passive harness usage sources
+# Native harness usage sources
 
-Research for [#210](https://github.com/calops/bkpr/issues/210). Native limits are
+Research and implementation evidence for
+[#210](https://github.com/calops/bkpr/issues/210). Native limits are
 provider/account facts, not token-cost estimates or semantic harness status.
-Collectors must observe existing native traffic without issuing model or provider
-requests, reading credentials, parsing PTYs, or inventing missing windows.
+Observe existing native traffic first. The user also approved supported native
+read-only quota APIs, including provider requests made by those APIs. Never issue
+model requests, scrape credentials, parse PTYs, or invent missing windows.
 
 ## Supported native surfaces
 
 | Harness | Passive source | Reported limits | Missing facts and constraints |
 |---|---|---|---|
-| Codex | Existing private app-server TUI proxy | `account/rateLimits/updated`; responses to the TUI's own `account/rateLimits/read`, including `rateLimitsByLimitId`, primary/secondary windows, spend limits and credits | Notifications are sparse and lack account identity. Correlate native reads per connection. Never issue an extra read: it performs provider HTTP requests. |
-| Omp | `after_provider_response` extension event | Native response headers; maintained pure Claude/Codex header normalizers | Headers do not identify the credential/account. Keep account identity unknown. `AuthStorage.usage.reports()` fetches from providers and is not a passive cache read. |
+| Codex | Existing private app-server TUI proxy | `account/rateLimits/updated`; responses to the TUI's own `account/rateLimits/read`, including `rateLimitsByLimitId`, primary/secondary windows, spend limits and credits | Notifications are sparse and lack account identity. Correlate native reads per connection and selected thread/provider. The current collector issues no additional native request. |
+| Omp | `after_provider_response`; native `AuthStorage.usage.reports()` | Existing native headers; normalized native account/provider reports from approved read-only quota queries | Headers do not identify the credential/account. Native report credential IDs are source-local identities, not global account IDs. Full-report collection remains pending. |
 | Pi | `after_provider_response` extension event | Native response headers, including error/retry responses where supported | No account identity in this event. Coverage depends on provider/transport. Current native API also exposes `provider_stream_event`; session token totals are not allowances. |
-| Claude | Native `statusLine.command` stdin | Independently optional five-hour, seven-day and gateway spend windows with reset instants | No account identity or complete model-specific quota map. Single user-owned command slot; existing command and native interface must remain intact. Existing command hooks do not carry quota windows. |
-| Antigravity | Native `statusLine.command` stdin | Arbitrary quota bucket IDs, remaining fraction/count, reset instant, email and optional plan | No stable account subject, explicit duration, capacity or model-to-bucket mapping. Pinned 1.5.6 predates the 1.5.28 fix for fabricated missing counts as zero. Single command slot; private settings merge semantics need verification. |
-| OpenCode 2 | Native plugin model/AI-SDK hooks | Native model/provider association; no proven passive full allowance subscription | `experimental.usage.limits` actively reads Console budgets and Go allowances. Calling it from a collector would violate passive-only collection. |
+| Claude | Native `statusLine.command` stdin; SDK experimental `get_usage` control request | Statusline has independently optional five-hour, seven-day and gateway spend windows with reset instants; SDK types describe additional native windows | No attachable SDK stream for an existing interactive CLI. Single user-owned statusline slot; preserve command and flags. Native custom statuslines suppress some built-in footer hints, even when collection needs no visible output. Implementation remains pending. |
+| Antigravity | Native `statusLine.command` stdin; newer standalone `agy usage --json` | Arbitrary quota bucket IDs, remaining fraction/count, reset instant, email and optional plan | No stable account subject, explicit duration, capacity or model-to-bucket mapping. Pinned 1.5.6 predates the 1.5.28 fix for fabricated missing counts as zero and the standalone quota command. Implementation remains pending. |
+| OpenCode 2 | Native `experimental.usage.limits` endpoint | Console budgets and Go rolling/weekly/monthly meters | The user approved native read-only polling. Resolve the supported plugin/client access path rather than guessing private URLs or extracting auth. Implementation remains pending. |
 
 ## Source ledger
 
@@ -33,12 +35,16 @@ requests, reading credentials, parsing PTYs, or inventing missing windows.
   `packages/ai/src/{types,usage,auth/usage}.ts`, and
   `packages/ai/src/usage/{claude,openai-codex}.ts`.
   The pure `parseClaudeRateLimitHeaders` and `parseCodexRateLimitHeaders` exports
-  normalize existing headers without fetching. Provider modules also contain
-  active fetch APIs; those must not be called by passive collectors.
+  normalize existing headers without fetching. `AuthStorage.usage.reports()`
+  fetches normalized provider reports using native authentication and cache
+  policy; it is not a passive cache read.
 - Pi maintained source:
   [extension types](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/extensions/types.ts).
   `AfterProviderResponseEvent` contains only `status` and `headers`;
   `ModelSelectEvent` reports the selected native model.
+  Pinned Pi 1.5.2 exposes both events. Pinned Omp 18.19.0 exposes response metadata
+  but no `model_select` extension event: observe `ctx.model` at supported root
+  session/turn/prompt callbacks, without claiming an immediate idle-picker event.
 - Claude first-party [statusline](https://code.claude.com/docs/en/statusline) and
   [hooks](https://code.claude.com/docs/en/hooks) references; published
   [`@anthropic-ai/claude-agent-sdk@0.3.337`](https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.337/sdk.d.ts).
@@ -59,7 +65,7 @@ requests, reading credentials, parsing PTYs, or inventing missing windows.
   `packages/plugin/src/promise/{plugin,aisdk,event}.ts`.
   Console Go exposes rolling/weekly/monthly meters; budgets expose monetary
   caps, scopes and model sets. The local endpoint's implementation fetches both
-  vendor endpoints, so its existence is not permission to poll it.
+  vendor endpoints; that native read-only operation is now explicitly approved.
 
 ## Publication requirements
 
@@ -76,3 +82,52 @@ replace a user's command, enable a disabled callback, hide native output, edit
 profiles during ordinary execution, or parse rendered status text. Any unsupported
 surface remains unavailable with a concrete reason, not a successful empty or
 fabricated observation.
+
+## Implemented collector slice
+
+Codex observes existing private native traffic on a bounded off-forwarding worker.
+It preserves all native limit buckets, sparse updates, native duration/reset
+values, spend caps and credit balances. Account changes and reconnects invalidate
+correlation; provider-specific reads retain their selected-thread provenance.
+Sequence numbers belong to the supervisor, not transient proxy connections.
+
+Omp and Pi share a response-header projector and bounded latest-report publisher.
+Missing account identity remains unknown. Selection-only reports preserve the
+provider observation timestamp. Shutdown/reload cancels helpers; failed or
+ambiguous publication is not replayed. Managed and explicitly installed bundles
+use the same asset lists and publisher.
+
+`capture usage --stdin` validates a bounded full report and requires positive
+backend acceptance through the existing launch-authenticated capture transport.
+Usage publication does not require conversation binding or confer semantic
+status. Launch retirement, not one-shot helper EOF, determines source liveness.
+
+### Dependency decision
+
+Reuse the existing native proxy, capture transport, Serde and native extension
+events. Omp's maintained header normalizers establish the field contracts, but
+importing its package into independent Pi would introduce a runtime harness
+dependency. The shared portable field projector is narrow glue, not a provider
+SDK: it copies only documented quota fields and makes no network/auth calls.
+No new dependency was needed for this slice.
+
+### Verification
+
+Incremental debug Rust 1.96.1, Linux 7.3.5 x86-64, private native Unix/WebSocket
+fixtures and offline callback executable; no real providers or live sessions.
+
+- `cargo test --locked -p bkpr --bin bkpr harness::codex`: 43 passed, one
+  intentionally ignored subprocess fixture. Includes byte-preserving native
+  requests and pre-binding usage publication.
+- `cargo test --locked -p bkpr --bin bkpr harness::install::pi`: one passed.
+- `cargo clippy --locked -p bkpr --all-targets -- -D warnings`: passed after the
+  final Rust edit; touched-file `rustfmt --check` passed.
+- Separate `bun test` processes for `integration/shared/usage.test.ts`,
+  `integration/pi/index.test.ts`, `integration/pi/activation.test.ts` and
+  `integration/omp/index.test.ts`: 38 passed. The Omp file was rerun after replacing
+  its unsupported model-selection event with supported native callbacks.
+- Actual `Observer::response` micro-workload: 32 warmup and 512 samples of
+  8,665-byte irrelevant native output messages, optimization level 1 with debug
+  assertions. p50 4,303 ns, p95 4,593 ns, p99 4,797 ns, max 7,866 ns.
+  Raw evidence: `target/smoke/usage-observer/results.log`. This measures observer
+  overhead, not terminal input-to-presentation latency.

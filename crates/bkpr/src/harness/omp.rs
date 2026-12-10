@@ -29,6 +29,10 @@ pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
         "shared/native.ts",
         include_bytes!("../../../../integration/shared/native.ts"),
     ),
+    (
+        "shared/usage.ts",
+        include_bytes!("../../../../integration/shared/usage.ts"),
+    ),
 ];
 
 fn interactive_arguments(arguments: &[OsString]) -> Option<super::install::Invocation> {

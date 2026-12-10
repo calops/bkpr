@@ -5,6 +5,7 @@ mod assets;
 mod claude;
 mod claude_inbox;
 mod codex;
+mod codex_usage;
 mod collaboration;
 pub(crate) mod install;
 mod omp;
@@ -581,14 +582,20 @@ impl Capture {
     }
 
     /// Publish an authenticated passive observation, independently of conversation binding.
-    pub(super) fn usage(&self, report: bkpr_protocol::usage::UsageReport) -> Result<serde_json::Value> {
+    pub(super) fn usage(
+        &self,
+        report: bkpr_protocol::usage::UsageReport,
+    ) -> Result<serde_json::Value> {
         report.validate()?;
         let receipt = self.request(Operation::HarnessUsage {
             launch_id: self.grant.launch_id.clone(),
             token: self.grant.token.clone(),
             report,
         })?;
-        anyhow::ensure!(receipt["accepted"] == true, "passive usage report was not accepted");
+        anyhow::ensure!(
+            receipt["accepted"] == true,
+            "passive usage report was not accepted"
+        );
         Ok(receipt)
     }
 
