@@ -871,7 +871,7 @@ explicit passthrough invocations remain unchanged.
 | `channel_list`, `channel_members` | Accessible workspace channels and policy; exact channel roster and member IDs |
 | `channel_create`, `channel_post` | Create a named group channel or post to `#team`, `#desk`, an exact channel ID, or an exact live launch for a DM |
 | `channel_history`, `channel_read` | Up to ten body-free summaries, or an exact message in UTF-8 byte pages |
-| `channel_ack` | Explicitly acknowledge an exact delivered and read message after processing it |
+| `channel_ack` | Take responsibility for an exact delivered and read message without posting a reply |
 | `channel_upload`, `channel_fetch` | Stage a local file, resolve a readable attachment, or explicitly save it to a new local file; metadata only |
 | `channel_wake` | Look up a native wake batch for this launch and optionally read one post, without acknowledging it |
 | `role_request`, `role_status`, `role_release` | Ask for Coordinator, inspect your request and current grant, or release an exact tenure |
@@ -1038,10 +1038,24 @@ Use the wake hint's `batch_id` with `channel_wake`, then `channel_read` with
 the exact `channel_id` and `message_id` for any body pages you need. Metadata-only
 wake lookups and history do not record a delivery read. A body page records a
 read of the selected delivery, not of a linked source preview. To acknowledge a
-source that was delivered separately, read it with `channel_read` first. After
-processing, call `channel_ack` with the exact channel and message IDs. It returns
-`acknowledged: true` when it records acknowledgement, or `false` when already
-acknowledged by that recipient. A wake alone is not a reason to acknowledge.
+source that was delivered separately, read it with `channel_read` first.
+
+If you can answer usefully now, post with `reply_to` and
+`acknowledge_reply: true`; no separate acknowledgement is needed. Otherwise,
+call `channel_ack` first, then work and reply when useful. Acknowledgement means
+taking responsibility, not finishing the work. Don't post filler to acknowledge.
+Both paths require a read delivery for the calling launch and binding.
+Acknowledging one message never acknowledges the other messages in its batch.
+
+A combined reply and acknowledgement commit atomically. Retrying the identical
+post returns its original acknowledgement receipt without posting or waking
+again. Standalone `channel_ack` returns `acknowledged: true` for a new
+acknowledgement and `false` if already acknowledged.
+
+Replies automatically wake their original agent author if that agent is still
+eligible in the channel, including channels whose normal wake policy is None.
+No explicit mention is needed. Self-replies and unavailable or excluded authors
+do not create a wake; replying never grants access or revives an exited launch.
 
 This is a breaking MCP change. `send_message`, `read_inbox`, `read_message`,
 `ack_message`, and `inspect_outbox` are removed. Use the channel tools for direct
