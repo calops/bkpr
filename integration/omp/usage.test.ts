@@ -106,6 +106,29 @@ test('one scoped banked inventory retains exact count and earliest expiry indepe
     'anthropic:5h', 'anthropic:7d', '0.34', 'requires exhausted limit: true']) expect(details).toContain(value);
 });
 
+test('Codex listing records count as single resets only when they cover the native balance', () => {
+  const credits = [
+    { expiresAt: iso(lateExpiry) },
+    { status: 'available', expiresAt: iso(earlyExpiry) },
+  ];
+  const inventory = (availableCount: number, listed: typeof credits) => {
+    const native: UsageReport = {
+      provider: 'openai-codex', fetchedAt: 1900000000000, limits: [],
+      resetCredits: { availableCount, credits: listed },
+    };
+    const [account] = ompAllowances([native]).get('openai-codex')!;
+    return (account.observation.windows as UsageWindow[])[0];
+  };
+  expect(inventory(1, credits.slice(0, 1))).toMatchObject({
+    unit: { kind: 'resets' }, remaining: 1, next_expiry_at_ms: lateExpiry, resets_at_ms: null,
+  });
+  expect(inventory(2, credits)).toMatchObject({ remaining: 2, next_expiry_at_ms: earlyExpiry });
+  expect(inventory(3, credits)).toMatchObject({ remaining: 3, next_expiry_at_ms: null });
+  expect(inventory(2, [credits[0], { ...credits[1], status: 'redeemed' }])).toMatchObject({
+    remaining: 2, next_expiry_at_ms: null,
+  });
+});
+
 test('zero, unknown and malformed banked counts never become a fabricated balance or refill', () => {
   for (const [value, expected] of [[0, 0], [undefined, null], [null, null], [-1, null], [0.5, null],
     [NaN, null], [Infinity, null], [Number.MAX_SAFE_INTEGER + 1, null], ['4', null]] as const) {
