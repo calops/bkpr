@@ -1,6 +1,6 @@
 //! Scrollable, variable-height metric cards with caller-owned labels and semantic ink.
-use crate::{Rect, Role, Theme, caption_prefix, text, text_width};
-use bkpr_protocol::{ColorSource, Frame};
+use crate::{Rect, Role, Theme, caption_prefix, popup, text, text_width};
+use bkpr_protocol::Frame;
 
 /// One sanitized display row; no provider, account or measurement policy lives here.
 #[derive(Clone, Copy, Debug)]
@@ -63,50 +63,59 @@ impl Viewport {
 /// One clipped footprint used by text, graphical faces, scrolling and hit testing.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
-    outer: Rect,
+    popup: popup::Layout,
     body: Rect,
     offset: usize,
     total: usize,
 }
 
 impl Layout {
-    /// Bottom-align within `area`, bounded by `max_height` and the content's natural height.
-    /// Return `None` when no content or no complete title/content/padding footprint fits.
-    pub fn bottom(area: Rect, max_height: u16, total: usize, viewport: Viewport) -> Option<Self> {
-        let height = total.saturating_add(2).min(usize::from(u16::MAX)) as u16;
-        let height = height.min(area.height).min(max_height);
-        if total == 0 || area.width < 3 || height < 3 {
-            return None;
-        }
-        let outer = Rect {
-            y: area.y.saturating_add(area.height - height),
-            height,
-            ..area
-        };
-        let body = Rect {
-            x: outer.x.saturating_add(1),
-            y: outer.y.saturating_add(1),
-            width: outer.width - 2,
-            height: height - 2,
-        };
-        Some(Self {
-            outer,
+    /// Apply a retained viewport to the shared popup's content area.
+    pub fn new(popup: popup::Layout, total: usize, viewport: Viewport) -> Self {
+        let body = popup.body();
+        Self {
+            popup,
             body,
             offset: viewport
                 .offset
                 .min(total.saturating_sub(usize::from(body.height))),
             total,
-        })
+        }
+    }
+
+    /// Shared chrome, content and pointer footprint.
+    pub fn popup(self) -> popup::Layout {
+        self.popup
+    }
+
+    /// Translate the footprint into its retained local surface.
+    pub fn local(self) -> Self {
+        let popup = self.popup.local();
+        Self {
+            popup,
+            body: popup.body(),
+            ..self
+        }
     }
 
     /// Complete face and pointer footprint, identical in both presentation modes.
     pub fn outer(self) -> Rect {
-        self.outer
+        self.popup.outer()
     }
 
     /// Display-row range currently visible within the content viewport.
     pub fn visible(self) -> std::ops::Range<usize> {
         self.offset..(self.offset + usize::from(self.body.height)).min(self.total)
+    }
+
+    /// Hint indicating additional rows before or after this viewport.
+    pub fn indicator(self) -> &'static str {
+        match (self.offset > 0, self.visible().end < self.total) {
+            (true, true) => "↕",
+            (true, false) => "↑",
+            (false, true) => "↓",
+            _ => "",
+        }
     }
 }
 
@@ -114,55 +123,8 @@ pub(crate) fn paint<'a>(
     cells: &mut Frame,
     theme: &Theme,
     layout: Layout,
-    title: &str,
     rows: impl IntoIterator<Item = Row<'a>>,
-    background: ([u8; 3], ColorSource),
 ) {
-    let (foreground, backdrop) = theme.defaults();
-    cells.foreground = foreground;
-    cells.background = backdrop;
-    cells.palette.clear();
-    cells.cursor.visible = false;
-    let outer = layout.outer;
-    for y in outer.y..outer.y.saturating_add(outer.height).min(cells.size.rows) {
-        for x in outer.x..outer.x.saturating_add(outer.width).min(cells.size.cols) {
-            let cell = &mut cells.rows[usize::from(y)].cells[usize::from(x)];
-            cell.text.clear();
-            cell.text.push(' ');
-            cell.width = 1;
-            cell.hyperlink = None;
-            cell.style.clone_from(theme.style(Role::Base));
-            cell.style.background = background.0;
-            cell.style.background_source = background.1;
-        }
-    }
-    let header = Rect {
-        y: outer.y,
-        height: 1,
-        ..layout.body
-    };
-    let before = layout.offset > 0;
-    let after = layout.visible().end < layout.total;
-    label(cells, theme, header, title, Role::Title, 2);
-    let indicator = match (before, after) {
-        (true, true) => "↕",
-        (true, false) => "↑",
-        (false, true) => "↓",
-        _ => "",
-    };
-    let right = header.x.saturating_add(header.width.saturating_sub(1));
-    label(
-        cells,
-        theme,
-        Rect {
-            x: right,
-            width: 1,
-            ..header
-        },
-        indicator,
-        Role::Muted,
-        0,
-    );
     for (index, row) in rows
         .into_iter()
         .skip(layout.offset)
@@ -276,50 +238,48 @@ mod tests {
             height: 20,
         };
         let mut viewport = Viewport::default();
-        let layout = Layout::bottom(area, 7, 40, viewport).unwrap();
-        assert_eq!(layout.outer().y, 15);
+        let fit = |total, viewport| {
+            Layout::new(
+                popup::Layout::bottom(area, area.width, 8, total).unwrap(),
+                total,
+                viewport,
+            )
+        };
+        let layout = fit(40, viewport);
         assert_eq!(layout.visible(), 0..5);
         viewport.scroll(Scroll::Last, layout);
-        let layout = Layout::bottom(area, 7, 40, viewport).unwrap();
+        let layout = fit(40, viewport);
         assert_eq!(layout.visible(), 35..40);
         viewport.scroll(Scroll::Pages(-1), layout);
-        assert_eq!(
-            Layout::bottom(area, 7, 40, viewport).unwrap().visible(),
-            30..35
-        );
-        assert_eq!(
-            Layout::bottom(area, 7, 2, viewport).unwrap().visible(),
-            0..2
-        );
+        assert_eq!(fit(40, viewport).visible(), 30..35);
+        assert_eq!(fit(2, viewport).visible(), 0..2);
     }
 
     #[test]
     fn narrow_cards_keep_values_and_whole_graphemes_inside_the_viewport() {
         let size = bkpr_protocol::Size {
             cols: 12,
-            rows: 4,
+            rows: 5,
             cell_width: 10,
             cell_height: 20,
         };
         let mut frame = crate::blank(size);
-        let layout = Layout::bottom(
-            Rect {
+        let layout = Layout::new(
+            popup::Layout::new(Rect {
                 x: 0,
                 y: 0,
                 width: 12,
-                height: 4,
-            },
-            4,
+                height: 5,
+            })
+            .unwrap(),
             2,
             Viewport::default(),
-        )
-        .unwrap();
+        );
         let theme = Theme::default();
         paint(
             &mut frame,
             &theme,
             layout,
-            "Metrics",
             [
                 Row::Text {
                     label: "👩‍💻 model",
@@ -332,23 +292,16 @@ mod tests {
                     role: Role::Muted,
                 },
             ],
-            ([9; 3], ColorSource::Rgb([9; 3])),
         );
-        let row: String = frame.rows[1]
+        let row: String = frame.rows[2]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
             .collect();
         assert!(row.contains("25% left"));
-        assert!(
-            frame.rows[1]
-                .cells
-                .iter()
-                .all(|cell| cell.style.background_source == ColorSource::Rgb([9; 3]))
-        );
         assert!(!row.contains('👩'));
         assert!(
-            !frame.rows[2]
+            !frame.rows[3]
                 .cells
                 .iter()
                 .any(|cell| matches!(cell.text.as_str(), "━" | "─"))

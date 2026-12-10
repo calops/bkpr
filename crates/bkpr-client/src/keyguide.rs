@@ -2209,18 +2209,10 @@ pub fn render_with(
         return Guide::default();
     }
     let hints = hints_with(context, supported);
-    render_hints(
-        context,
-        &hints,
-        sidebar_columns,
-        max_columns,
-        max_rows,
-        notice,
-    )
+    render_hints(&hints, sidebar_columns, max_columns, max_rows, notice)
 }
 
 fn render_hints(
-    context: Context,
     hints: &[Hint],
     sidebar_columns: u16,
     max_columns: u16,
@@ -2231,19 +2223,15 @@ fn render_hints(
         return Guide::default();
     }
     let body = Body::new(hints);
-    let title_columns = width(context.title()) + 5;
-    let limit = usize::from(max_columns.min(sidebar_columns.max(72)));
-    let provisional = (body.key_width + 2 + body.description + 4)
-        .max(title_columns)
-        .max(usize::from(sidebar_columns))
-        .min(limit);
-    let padding = usize::from(provisional >= 8);
-    let overhead = 2 + 2 * padding;
-    let inner_columns = provisional.saturating_sub(overhead);
+    let columns = max_columns.min(sidebar_columns);
+    if columns < 3 {
+        return Guide::default();
+    }
+    let inner_columns = usize::from(bkpr_tui_framework::popup::Layout::body_width(columns));
     // Reserve notice rows before laying out whole logical groups. A notice must
     // never force the caller to truncate a chord group or its explanation.
     let notice: Vec<_> = notice
-        .filter(|_| provisional >= 8)
+        .filter(|_| columns >= 8)
         .map(|text| {
             textwrap::wrap(text, inner_columns)
                 .into_iter()
@@ -2276,33 +2264,21 @@ fn render_hints(
         .max()
         .unwrap_or(0)
         .saturating_sub(left);
-    let notice_columns = notice.iter().map(|line| width(line)).max().unwrap_or(0);
-    let columns = (outline.max(notice_columns) + overhead)
-        .max(title_columns)
-        .max(usize::from(sidebar_columns))
-        .min(limit) as u16;
-    let offset = padding + (usize::from(columns).saturating_sub(overhead + outline)) / 2;
+    let offset = usize::from(bkpr_tui_framework::popup::Layout::body_width(columns))
+        .saturating_sub(outline)
+        / 2;
     let indent = " ".repeat(offset);
     for row in &mut expanded {
         row.truncate(row.trim_end().len());
         row.replace_range(..left.min(row.len()), "");
-        row.reserve(indent.len() + padding);
+        row.reserve(indent.len());
         row.insert_str(0, &indent);
-        row.extend(std::iter::repeat_n(' ', padding));
     }
     for span in &mut expanded_roles {
         span.rect.x = span.rect.x.saturating_sub(left as u16) + offset as u16;
         span.rect.y += notice.len() as u16;
     }
-    let notice_padding = " ".repeat(padding);
-    expanded.splice(
-        0..0,
-        notice
-            .iter()
-            .map(|line| format!("{notice_padding}{line}{notice_padding}")),
-    );
-    // Keep the shared right margin outside content centering and wrapping.
-    let columns = columns.saturating_add(1).min(max_columns);
+    expanded.splice(0..0, notice.iter().map(|line| line.to_string()));
     Guide {
         columns,
         expanded,
@@ -2452,7 +2428,7 @@ mod tests {
             action: A::MovePane(D::Right),
             aliases: vec![modified("→", &["Shift"])],
         });
-        let guide = render_hints(Context::CommandPrefix, &[group], 38, 120, 8, None);
+        let guide = render_hints(&[group], 38, 120, 8, None);
         assert_eq!(
             keycaps(&guide.expanded, &guide.expanded_roles),
             ["Shift-", "←", "/", "→"]
@@ -2562,7 +2538,7 @@ mod tests {
                 );
             }
         }
-        let guide = render_hints(context, &rows, 38, 120, 8, None);
+        let guide = render_hints(&rows, 38, 120, 8, None);
         assert_eq!(
             guide.expanded.len(),
             2,
@@ -2591,7 +2567,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [A::FocusPane(D::Right), A::FocusPane(D::Down)]
         );
-        let guide = render_hints(Context::CommandPrefix, &rows, 38, 120, 8, None);
+        let guide = render_hints(&rows, 38, 120, 8, None);
         assert_eq!(guide.expanded.len(), 1);
         assert_eq!(keycaps(&guide.expanded, &guide.expanded_roles), ["→", "↓"]);
         for (direction, expected) in [
@@ -2668,13 +2644,24 @@ mod tests {
                 );
             }
         }
-        let guide = render_hints(Context::Resize, &rows, 38, 120, 8, None);
-        assert_eq!(guide.expanded.len(), 2);
-        assert!(guide.expanded[1].contains("Shift-("));
+        let guide = render_hints(&rows, 38, 120, 8, None);
+        assert!(guide.expanded.iter().any(|row| row.contains("Shift-(")));
         assert_eq!(
-            keycaps(&guide.expanded, &guide.expanded_roles),
-            ["←", "→", "↑", "↓", "Shift-", "←", "→", "↑", "↓"]
+            keycaps(&guide.expanded, &guide.expanded_roles)
+                .into_iter()
+                .filter(|key| key != "Shift-")
+                .collect::<Vec<_>>(),
+            ["←", "→", "↑", "↓", "←", "→", "↑", "↓"]
         );
+        for row in guide
+            .expanded
+            .iter()
+            .skip_while(|row| !row.contains("Shift-"))
+        {
+            if row.chars().any(|key| "←→↑↓".contains(key)) {
+                assert!(row.contains("Shift-"));
+            }
+        }
     }
 
     #[test]
@@ -2773,31 +2760,31 @@ mod tests {
     #[test]
     fn notices_reserve_rows_before_whole_group_layout() {
         let hints = [wrapping_group()];
-        let normal = render_hints(Context::CommandPrefix, &hints, 34, 34, 2, None);
+        let normal = render_hints(&hints, 34, 34, 2, None);
         assert_eq!(normal.expanded.len(), 2);
         assert!(!normal.expanded_roles.is_empty());
-        let omitted = render_hints(Context::CommandPrefix, &hints, 34, 34, 2, Some("pending"));
+        let omitted = render_hints(&hints, 34, 34, 2, Some("pending"));
         assert_eq!(omitted.expanded.len(), 2);
         assert!(omitted.expanded[0].contains("pending"));
         assert!(
             omitted.expanded_roles.is_empty(),
             "notice cannot truncate a multiline group"
         );
-        let complete = render_hints(Context::CommandPrefix, &hints, 34, 34, 3, Some("pending"));
+        let complete = render_hints(&hints, 34, 34, 3, Some("pending"));
         assert_eq!(complete.expanded.len(), 3);
         assert!(complete.expanded_roles.iter().all(|span| span.rect.y >= 1));
         assert_eq!(
             keycaps(&complete.expanded, &complete.expanded_roles),
             ["Ctrl-", "LongKeyA", "Ctrl-", "LongKeyB"]
         );
-        let notice_only = render_hints(Context::CommandPrefix, &hints, 34, 34, 1, Some("pending"));
+        let notice_only = render_hints(&hints, 34, 34, 1, Some("pending"));
         assert_eq!(notice_only.expanded.len(), 1);
         assert!(notice_only.expanded[0].contains("pending"));
         assert!(notice_only.expanded_roles.is_empty());
     }
 
     #[test]
-    fn every_keybind_popup_extends_right_without_moving_its_content() {
+    fn keybind_popups_stay_within_the_sidebar_even_on_a_wider_screen() {
         let hints = [
             hint(
                 A::ActivateSelected,
@@ -2807,61 +2794,13 @@ mod tests {
             ),
             hint(A::ToggleSidebar, &[plain("b")], "open", 1),
         ];
-        for context in [
-            Context::Application,
-            Context::CommandPrefix,
-            Context::Sidebar { selected: true },
-            Context::Sidebar { selected: false },
-            Context::Sessions,
-            Context::Create,
-            Context::Edit,
-            Context::Confirmation,
-            Context::Finder,
-            Context::Chooser,
-            Context::Details,
-            Context::ClipboardConsent,
-            Context::History,
-            Context::Search,
-            Context::Resize,
-        ] {
-            for sidebar_columns in [38, 80] {
-                let constrained =
-                    render_hints(context, &hints, sidebar_columns, sidebar_columns, 8, None);
-                let padded = render_hints(
-                    context,
-                    &hints,
-                    sidebar_columns,
-                    sidebar_columns + 1,
-                    8,
-                    None,
-                );
-                assert_eq!(constrained.columns, sidebar_columns);
-                assert_eq!(padded.columns, sidebar_columns + 1);
-                assert_eq!(padded.expanded, constrained.expanded);
-                assert_eq!(padded.expanded_roles, constrained.expanded_roles);
-            }
+        for sidebar_columns in [8, 20, 38, 80] {
+            let constrained = render_hints(&hints, sidebar_columns, sidebar_columns, 8, None);
+            let wider_screen = render_hints(&hints, sidebar_columns, sidebar_columns + 40, 8, None);
+            assert!(wider_screen.columns <= sidebar_columns);
+            assert_eq!(wider_screen.expanded, constrained.expanded);
+            assert_eq!(wider_screen.expanded_roles, constrained.expanded_roles);
         }
-    }
-
-    #[test]
-    fn asymmetric_descriptions_keep_a_content_sized_gutter() {
-        let hint = hint(
-            A::RemovePaneFromLayout,
-            &[plain("x")],
-            "remove the layout entry while keeping the terminal process",
-            0,
-        );
-        let guide = render_hints(Context::CommandPrefix, &[hint], 20, 120, 8, None);
-        let key = &guide.expanded_roles[0].rect;
-        let key_end = key.x + key.width;
-        assert!(
-            key_end < guide.columns / 3,
-            "an asymmetric table must not center its gutter"
-        );
-        assert_eq!(
-            guide.expanded[0].find("remove the layout entry"),
-            Some(usize::from(key_end + 2))
-        );
     }
 
     #[test]
@@ -2875,7 +2814,7 @@ mod tests {
             ),
             hint(A::ToggleSidebar, &[plain("b")], "open", 1),
         ];
-        let guide = render_hints(Context::CommandPrefix, &hints, 38, 120, 8, None);
+        let guide = render_hints(&hints, 38, 120, 8, None);
         let endpoints: Vec<_> = (0..guide.expanded.len())
             .map(|row| {
                 guide
@@ -2907,7 +2846,7 @@ mod tests {
                 1,
             ),
         ];
-        let guide = render_hints(Context::CommandPrefix, &hints, 24, 120, 2, None);
+        let guide = render_hints(&hints, 24, 120, 2, None);
         assert!(guide.expanded[0].contains("apply"));
         assert!(guide.expanded[1].contains("more"));
         assert_eq!(guide.expanded_roles.len(), 1);

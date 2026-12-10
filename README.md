@@ -90,12 +90,17 @@ Select a workspace name to open its channels, or select a pane to return to its
 native application. The disclosure arrow only folds the tree.
 Right-click a sidebar row for workspace, window and pane actions.
 
-Passive usage reports appear above the sidebar key hints. Each provider keeps its
-reported account and allowance windows, including model-specific buckets and reset
-times. Account labels appear only when that provider has multiple accounts.
-Unrelated or stale observations stay muted. Press `u` from the sidebar, then use
-arrows, Page Up/Down or Home/End to browse every window; Esc returns to the tree.
-The mouse wheel scrolls the card. Missing reports are shown as unknown, not zero.
+Passive usage reports appear in the same bounded popup as the sidebar key hints,
+immediately above them. Every reported window is retained, including model-specific
+buckets. Reset countdowns use days, hours and minutes; elapsed resets stay due until
+new data arrives. One account-level age marks the oldest displayed observation.
+Native restriction state is separate from percentage severity; scope/model notes
+wrap into scrollable rows. Missing qualifiers do not imply a universal allowance.
+Account labels appear only when that provider has multiple accounts. Used-fraction
+bars are green below 50%, yellow from 50% and red from 80%; unrelated or stale
+observations stay muted. Press `u` from the sidebar, then use arrows, Page Up/Down
+or Home/End to browse every window; Esc returns to the tree. The mouse wheel scrolls
+the card. Missing usage and reset times stay unknown, never zero or renewed.
 
 ## Work across sessions and machines
 

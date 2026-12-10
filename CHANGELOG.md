@@ -24,7 +24,7 @@
 
 ### Features
 
-- Show passive provider usage limits above the TUI sidebar key hints, with provider icons, conditional account labels, all reported windows and reset times. Keep unrelated providers muted and support keyboard/mouse scrolling through the shared plain/fancy metric card (#210).
+- Show passive provider usage limits above the sidebar key hints through one shared fancy/plain popup, bounded to the sidebar. Preserve provider icons, conditional account labels, every reported window and complete native scope notes/restriction state. Use relative reset countdowns, one honest account age and caller-configurable 50/80%-used semantic bar colors. Keep unrelated/stale rates muted and support keyboard/mouse scrolling (#210).
 
 ### Bug Fixes
 
