@@ -79,6 +79,7 @@ pub(crate) struct Captures {
     pub version: u64,
     pub native_status: BTreeMap<String, NativeStatusChannel>,
     native_contexts: BTreeMap<String, NativeContexts>,
+    pub usage: std::sync::Arc<crate::registry::usage::Service>,
 }
 
 const NATIVE_CONTEXT_CACHE_BYTES: usize = 64 * 1024;
@@ -499,6 +500,7 @@ impl Captures {
     }
     /// Revoke a launch and release its volatile capture resources.
     pub fn retire_launch(&mut self, launch_id: &str) {
+        self.usage.retire(launch_id);
         if let Some(launch) = self.launches.remove(launch_id) {
             launch.control.revoke();
         }
@@ -513,6 +515,7 @@ impl Captures {
     pub fn retire_pane(&mut self, pane_id: &str) {
         self.launches.retain(|_, launch| {
             if launch.grant.pane_id == pane_id {
+                self.usage.retire(&launch.grant.launch_id);
                 launch.control.revoke();
                 false
             } else {

@@ -101,6 +101,93 @@ fn seed_launch_command(
         },
     )
 }
+
+#[test]
+fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status() {
+    use bkpr_protocol::usage::*;
+    let fixture = Fixture::new();
+    let (_, grant, peer) = seed_launch_command(&fixture, HarnessKind::Claude, "IFS= read -r hold");
+    let report = UsageReport {
+        sequence: 1,
+        accounts: vec![AccountUsage {
+            account: UsageAccount {
+                provider_id: "anthropic".into(),
+                provider_name: "Anthropic".into(),
+                account_id: None,
+                account_label: None,
+            },
+            observed_at_ms: 10,
+            observation: UsageObservation::Unavailable {
+                reason: "Native quota unavailable".into(),
+            },
+        }],
+        active: vec![],
+    };
+    let request = |token: String| {
+        Request::new(Operation::HarnessUsage {
+            launch_id: grant.launch_id.clone(),
+            token,
+            report: report.clone(),
+        })
+    };
+    assert!(
+        fixture
+            .registry
+            .request_authenticated(request("wrong".into()), &peer)
+            .is_err()
+    );
+    fixture
+        .registry
+        .request_authenticated(request(grant.token.clone()), &peer)
+        .unwrap();
+    assert!(
+        fixture
+            .registry
+            .request_authenticated(request(grant.token.clone()), &peer)
+            .is_err()
+    );
+    let snapshot = || {
+        let value = fixture
+            .registry
+            .request(Request::new(Operation::Usage {
+                after: None,
+                wait_ms: 0,
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        serde_json::from_value::<UsageSnapshot>(value).unwrap()
+    };
+    assert!(
+        snapshot()
+            .sources
+            .iter()
+            .any(|s| s.launch_id == grant.launch_id && s.live)
+    );
+    fixture
+        .registry
+        .request_authenticated(
+            Request::new(Operation::HarnessEvent {
+                launch_id: grant.launch_id.clone(),
+                token: grant.token.clone(),
+                event: CaptureEvent::End,
+            }),
+            &peer,
+        )
+        .unwrap();
+    assert!(
+        snapshot()
+            .sources
+            .iter()
+            .any(|s| s.launch_id == grant.launch_id && !s.live)
+    );
+    assert!(
+        fixture
+            .registry
+            .request_authenticated(request(grant.token.clone()), &peer)
+            .is_err()
+    );
+}
 #[test]
 fn native_prompt_fact_is_launch_scoped_and_never_invents_semantic_status() {
     let fixture = Fixture::new();

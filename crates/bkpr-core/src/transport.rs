@@ -800,11 +800,16 @@ impl BoundSocket {
                                     !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
                                 })?
                             }
+                            Operation::Usage { after, wait_ms } => {
+                                registry.request_usage(after, wait_ms, &|| {
+                                    !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
+                                })?
+                            }
                             Operation::Channels { .. } => {
                                 anyhow::bail!("channel operations require a registered user client")
                             }
                             operation @ (Operation::Context { .. } | Operation::HarnessBegin { .. } | Operation::HarnessEvent { .. }
-                            | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
+                            | Operation::HarnessUsage { .. } | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
                                 let peer = authenticated_peer(&stream)?;
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), supports_graphical)?
                             }

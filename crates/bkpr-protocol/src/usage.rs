@@ -34,7 +34,7 @@ pub struct UsageWindow {
     pub unit: UsageUnit,
     /// Used amount, absent when not reported.
     pub used: Option<f64>,
-    /// Remaining amount, absent when not reported.
+    /// Remaining amount, including native overage/debt; absent when not reported.
     pub remaining: Option<f64>,
     /// Total allowance, absent when not reported.
     pub limit: Option<f64>,
@@ -184,10 +184,16 @@ impl UsageReport {
                         ensure!(text(&w.id) && text(&w.label) && ids.insert(&w.id), "invalid or duplicate usage window");
                         ensure!(w.used.is_some() || w.remaining.is_some(), "usage window has no measurement");
                         for n in [w.used, w.remaining, w.limit].into_iter().flatten() {
-                            ensure!(n.is_finite() && n >= 0.0, "invalid usage amount");
+                            ensure!(n.is_finite(), "invalid usage amount");
                         }
-                        ensure!(w.limit != Some(0.0), "usage limit must be positive");
-                        ensure!(w.duration_seconds != Some(0), "usage window duration must be positive");
+                        ensure!(
+                            w.used.is_none_or(|n| n >= 0.0) && w.limit.is_none_or(|n| n >= 0.0),
+                            "negative usage or capacity"
+                        );
+                        ensure!(
+                            w.duration_seconds != Some(0),
+                            "usage window duration must be positive"
+                        );
                         match &w.unit {
                             UsageUnit::Currency { code } => ensure!(text(code), "invalid usage currency"),
                             UsageUnit::Other { label } => ensure!(text(label), "invalid usage unit"),
