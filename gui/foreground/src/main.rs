@@ -10,7 +10,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEve
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 #[derive(Parser)]
-#[command(about = "Browse live panes over pinned SSH without taking over their size")]
+#[command(about = "Browse existing panes over pinned SSH")]
 struct Args {
     /// SSH host profile in an existing private directory. The chooser can create it.
     #[arg(long)]

@@ -598,6 +598,23 @@ impl PaneBrowser {
             }
         });
         let weak = Rc::downgrade(&owner);
+        view.on_terminal_viewport_changed(move || {
+            if let Some(owner) = weak.upgrade()
+                && let Some(input) = owner.runtime.borrow().pane_input()
+            {
+                input.refresh_viewport();
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_activated(move || {
+            if let Some(owner) = weak.upgrade()
+                && owner.terminal_available()
+                && let Some(input) = owner.runtime.borrow().pane_input()
+            {
+                input.activate_viewport();
+            }
+        });
+        let weak = Rc::downgrade(&owner);
         view.on_terminal_text(move |text| {
             if !text.is_empty()
                 && let Some(owner) = weak.upgrade()
@@ -675,14 +692,20 @@ impl PaneBrowser {
         false
     }
 
-    /// Cancel I/O when the current surface temporarily loses focus. Only a
-    /// previously selected chat is eligible for automatic foreground resync.
+    /// Revoke terminal interaction on focus loss while retaining a visible pane watch.
+    /// Background and surface loss additionally stop its transport.
     pub fn pause_focus(&self) {
         self.view.invoke_back_interrupted();
         self.pause_prompts();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
+        if self.page.get() == Page::Watching && !self.backgrounded.get() {
+            if let Some(input) = self.runtime.borrow().pane_input() {
+                input.set_foreground(false);
+            }
+            return;
+        }
         if self.pause_pane_focus() {
             return;
         }

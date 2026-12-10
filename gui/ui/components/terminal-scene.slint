@@ -48,16 +48,18 @@ component Placement inherits Image {
 }
 
 export component TerminalScene inherits Rectangle {
+    in property <bool> fit: true;
     background: Theme.inset;
     clip: true;
     grid := Rectangle {
         x: 0px; y: 0px;
-        width: min(root.width, root.height * Recording.columns * Recording.cell-width
-            / max(1, Recording.rows * Recording.cell-height));
+        width: root.fit ? min(root.width, root.height * Recording.columns * Recording.cell-width
+            / max(1, Recording.rows * Recording.cell-height))
+            : Recording.columns * Recording.cell-width * 1phx;
         height: Recording.rows * self.ch;
         clip: true;
         property <length> cw: self.width / max(1, Recording.columns);
-        property <length> unit: self.cw / max(1, Recording.cell-width);
+        property <length> unit: root.fit ? self.cw / max(1, Recording.cell-width) : 1phx;
         property <length> ch: self.unit * Recording.cell-height;
         for item[index] in Recording.behind: Placement {
             draw: item; unit: grid.unit; source: Recording.behind-textures[index];
@@ -82,7 +84,7 @@ export component TerminalScene inherits Rectangle {
                 Text {
                     text: glyph.text; font-family: TerminalFont.family;
                     font-weight: glyph.bold ? 700 : 400; font-italic: glyph.italic;
-                    font-size: grid.ch * 0.79; color: parent.ink;
+                    font-size: root.fit ? grid.ch * 0.79 : TerminalFont.size; color: parent.ink;
                     vertical-alignment: center; horizontal-alignment: center; wrap: no-wrap;
                 }
                 if glyph.underline: Rectangle { y: grid.ch * 0.90; height: grid.unit; background: Theme.terminal-color(glyph.line-slot, glyph.line-color); }

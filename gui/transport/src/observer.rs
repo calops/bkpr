@@ -93,9 +93,10 @@ pub async fn watch_existing(
 
 /// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
 ///
-/// The watch attaches without input or sizing authority. `commands.with_clipboard`
-/// separately opts into clipboard consent for this exact view. Enable grants keyboard
-/// input only; stop, failed projection or lost attachment revokes every view grant.
+/// The watch initially attaches without input or sizing authority. The sender's
+/// viewport updates independently opt into focused sizing; clipboard consent is
+/// also independent. Enable grants keyboard input only. Stop, failed projection
+/// or lost attachment revokes every view grant.
 #[allow(clippy::too_many_arguments)]
 pub async fn watch_existing_with_input(
     config: &Config,

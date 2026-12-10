@@ -118,6 +118,17 @@ impl Input {
         }
     }
 
+    pub(super) fn refresh_viewport(&self) {
+        self.state.refresh_viewport();
+    }
+
+    pub(super) fn activate_viewport(&self) {
+        if self.state.foreground.load(Ordering::Acquire) && !self.state.retired.get() {
+            self.state.refresh_viewport();
+            self.state.transport.activate_viewport();
+        }
+    }
+
     pub(super) fn write(&self, command: PaneInput) -> bool {
         self.state.write(command)
     }
@@ -137,6 +148,7 @@ impl Input {
             return;
         }
         self.state.disable();
+        self.state.refresh_viewport();
         self.state.receipts.borrow_mut().take();
         self.state.publish();
     }
@@ -153,6 +165,26 @@ impl Drop for Input {
 }
 
 impl State {
+    fn refresh_viewport(&self) {
+        let size = self.view.upgrade().and_then(|view| {
+            let viewport = view.get_terminal_viewport();
+            (self.generation.get() == self.current
+                && !self.retired.get()
+                && self.foreground.load(Ordering::Acquire)
+                && viewport.cols > 0
+                && viewport.rows > 0)
+                .then_some(bkpr_foreground_transport::Size {
+                    cols: viewport.cols as u16,
+                    rows: viewport.rows as u16,
+                    cell_width: viewport.cell_width as u32,
+                    cell_height: viewport.cell_height as u32,
+                })
+        });
+        self.transport
+            .set_viewport(size)
+            .expect("bounded Slint terminal viewport");
+    }
+
     fn write(&self, command: PaneInput) -> bool {
         if self.mode.get() != Mode::On || !self.can_write() {
             if self.notice.get().is_empty() {
@@ -231,6 +263,7 @@ impl State {
     }
 
     fn reconcile(&self) {
+        self.refresh_viewport();
         if self.can_enable() {
             match self.submit(Kind::Enable, PaneInput::Enable) {
                 Ok(()) => self.mode.set(Mode::Enabling),
