@@ -71,11 +71,6 @@ impl Viewport {
         self.offset = 0;
     }
 
-    /// Whether the full content is selected.
-    pub fn details(self) -> bool {
-        self.details
-    }
-
     /// Borrow the active content without caller-owned presentation branches.
     pub fn select<'a, T>(self, summary: &'a [T], details: &'a [T]) -> &'a [T] {
         if self.details { details } else { summary }
@@ -148,10 +143,12 @@ impl Layout {
     pub fn visible(self) -> std::ops::Range<usize> {
         self.offset..(self.offset + usize::from(self.body.height)).min(self.total)
     }
-    /// Whether a pointer hits the shared disclosure title, never its body or resize rim.
-    pub fn title_contains(self, x: u16, y: u16) -> bool {
-        let title = self.popup.interior();
-        y == title.y && x >= title.x && x < title.x.saturating_add(title.width)
+    /// Whether a pointer hits visible metric/detail content, excluding the rim and footer.
+    pub fn content_contains(self, x: u16, y: u16) -> bool {
+        x >= self.body.x
+            && x < self.body.x.saturating_add(self.body.width)
+            && y >= self.body.y
+            && y < self.body.y.saturating_add(self.body.height)
     }
 
     /// Hint indicating additional rows before or after this viewport.
@@ -165,14 +162,80 @@ impl Layout {
     }
 }
 
-pub(crate) fn paint<'a>(
-    cells: &mut Frame,
-    theme: &Theme,
-    layout: Layout,
-    rows: impl IntoIterator<Item = Row<'a>>,
-) {
+struct Columns {
+    icon: Rect,
+    caption: Rect,
+    state: Rect,
+    value: Rect,
+    track: Rect,
+    trailing: Rect,
+    gauge_caption: u16,
+}
+
+impl Columns {
+    fn new<'a>(bounds: Rect, rows: impl Iterator<Item = Row<'a>>) -> Self {
+        let (mut icon, mut caption, mut state, mut value) = (0, 0, 0, 0);
+        let mut gauge_caption = 0;
+        for row in rows {
+            if let Row::Metric {
+                icon: i,
+                label: l,
+                state: s,
+                value: v,
+                ..
+            } = row
+            {
+                icon = icon.max(text_width(i));
+                caption = caption.max(text_width(l));
+                state = state.max(text_width(s));
+                value = value.max(text_width(v));
+            }
+            if let Row::Gauge { label, .. } = row {
+                gauge_caption = gauge_caption.max(text_width(label));
+            }
+        }
+        let width = bounds.width;
+        let icon = (icon.min(usize::from(width))) as u16;
+        let trailing = (width / 4).clamp(3, 6).min(width.saturating_sub(icon + 1));
+        let caption = caption.min(usize::from((width / 3).max(2))) as u16;
+        let state = state.min(usize::from(
+            width.saturating_sub(icon + trailing + caption + 3),
+        )) as u16;
+        let value = value.min(usize::from(
+            width.saturating_sub(icon + caption + state + trailing + 3),
+        )) as u16;
+        let column = |x, width| Rect {
+            x: bounds.x + x,
+            y: 0,
+            width,
+            height: 1,
+        };
+        let caption_x = icon + u16::from(icon > 0);
+        let state_x = caption_x + caption;
+        let value_x = state_x + state + 1;
+        let track_x = value_x + value + 1;
+        let trailing_x = width - trailing;
+        let track = trailing_x.saturating_sub(track_x + 1);
+        Self {
+            icon: column(0, icon),
+            caption: column(caption_x, caption),
+            state: column(state_x, state),
+            value: column(value_x, value),
+            track: column(track_x, if track >= 4 { track } else { 0 }),
+            trailing: column(trailing_x, trailing),
+            gauge_caption: gauge_caption.min(usize::from(width.saturating_sub(4))) as u16,
+        }
+    }
+}
+
+pub(crate) fn paint<'a, I>(cells: &mut Frame, theme: &Theme, layout: Layout, rows: I)
+where
+    I: IntoIterator<Item = Row<'a>>,
+    I::IntoIter: Clone,
+{
+    let rows = rows.into_iter();
+    let columns = Columns::new(layout.body, rows.clone());
     for (index, row) in rows
-        .into_iter()
         .skip(layout.offset)
         .take(usize::from(layout.body.height))
         .enumerate()
@@ -209,8 +272,7 @@ pub(crate) fn paint<'a>(
                 label: caption,
                 role,
             } => {
-                let caption_width =
-                    text_width(caption).min(usize::from(bounds.width.saturating_sub(4))) as u16;
+                let caption_width = columns.gauge_caption;
                 let gauge_width = bounds
                     .width
                     .saturating_sub(caption_width + u16::from(caption_width > 0));
@@ -247,100 +309,40 @@ pub(crate) fn paint<'a>(
                 trailing,
                 role,
             } => {
-                let trailing_width = text_width(trailing).min(usize::from(
-                    (bounds.width / 3)
-                        .max(3)
-                        .min(bounds.width.saturating_sub(4)),
-                )) as u16;
-                let trailing_x = bounds.x + bounds.width - trailing_width;
+                let at = |column: Rect| Rect {
+                    y: bounds.y,
+                    ..column
+                };
+                label(cells, theme, at(columns.icon), icon, role, 0);
+                clipped_label(cells, theme, at(columns.caption), caption, role);
+                label(cells, theme, at(columns.state), state, state_role, 0);
+                let value_width = text_width(value).min(usize::from(columns.value.width)) as u16;
                 clipped_label(
                     cells,
                     theme,
                     Rect {
-                        x: trailing_x,
-                        width: trailing_width,
-                        ..bounds
-                    },
-                    trailing,
-                    role,
-                );
-                let left_width = bounds
-                    .width
-                    .saturating_sub(trailing_width + u16::from(trailing_width > 0));
-                let (_, icon_width) = caption_prefix(icon, left_width);
-                label(
-                    cells,
-                    theme,
-                    Rect {
-                        width: icon_width,
-                        ..bounds
-                    },
-                    icon,
-                    role,
-                    0,
-                );
-                let mut x = bounds.x + icon_width + u16::from(icon_width > 0);
-                let available = (bounds.x + left_width).saturating_sub(x);
-                let (_, state_width) = caption_prefix(state, available);
-                let value_budget =
-                    available.saturating_sub(state_width + text_width(caption).min(2) as u16 + 1);
-                let (_, value_width) = caption_prefix(value, value_budget);
-                let caption_width = available
-                    .saturating_sub(state_width + value_width + u16::from(value_width > 0));
-                let (_, caption_width) = caption_prefix(caption, caption_width);
-                label(
-                    cells,
-                    theme,
-                    Rect {
-                        x,
-                        width: caption_width,
-                        ..bounds
-                    },
-                    caption,
-                    role,
-                    0,
-                );
-                x += caption_width;
-                label(
-                    cells,
-                    theme,
-                    Rect {
-                        x,
-                        width: state_width,
-                        ..bounds
-                    },
-                    state,
-                    state_role,
-                    0,
-                );
-                x += state_width + u16::from(value_width > 0);
-                clipped_label(
-                    cells,
-                    theme,
-                    Rect {
-                        x,
+                        x: columns.value.x + columns.value.width - value_width,
                         width: value_width,
-                        ..bounds
+                        ..at(columns.value)
                     },
                     value,
                     role,
                 );
-                x += value_width;
-                let spare = (bounds.x + left_width).saturating_sub(x);
-                if spare >= 5
-                    && let Some(fraction) = fraction
-                {
-                    gauge(
-                        cells,
-                        theme,
-                        Rect {
-                            x: x + 1,
-                            width: spare - 1,
-                            ..bounds
-                        },
-                        fraction,
-                        role,
-                    );
+                let time_width =
+                    text_width(trailing).min(usize::from(columns.trailing.width)) as u16;
+                clipped_label(
+                    cells,
+                    theme,
+                    Rect {
+                        x: columns.trailing.x + columns.trailing.width - time_width,
+                        width: time_width,
+                        ..at(columns.trailing)
+                    },
+                    trailing,
+                    role,
+                );
+                if let Some(fraction) = fraction {
+                    gauge(cells, theme, at(columns.track), fraction, role);
                 }
             }
         }
@@ -385,6 +387,11 @@ fn gauge(cells: &mut Frame, theme: &Theme, bounds: Rect, fraction: f64, role: Ro
             if x < filled { role } else { Role::Muted },
             0,
         );
+        if x >= filled {
+            cells.rows[usize::from(bounds.y)].cells[usize::from(bounds.x + x)]
+                .style
+                .faint = true;
+        }
     }
 }
 
@@ -414,6 +421,83 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_amounts_and_times_share_track_ends_and_only_the_unfilled_track_is_faint() {
+        let mut frame = crate::blank(bkpr_protocol::Size {
+            cols: 40,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        });
+        let popup = popup::Layout::new(Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 4,
+        })
+        .unwrap();
+        let rows = [
+            Row::Metric {
+                icon: "\u{ec82}",
+                label: "5h",
+                value: "0%",
+                state: "",
+                state_role: Role::Muted,
+                fraction: Some(0.0),
+                trailing: "<1m",
+                role: Role::Success,
+            },
+            Row::Metric {
+                icon: "\u{ec82}",
+                label: "7d",
+                value: "25%",
+                state: "",
+                state_role: Role::Muted,
+                fraction: Some(0.25),
+                trailing: "2d3h",
+                role: Role::Success,
+            },
+        ];
+        paint(
+            &mut frame,
+            &Theme::default(),
+            Layout::new(popup, 2, Viewport::default()),
+            rows,
+        );
+        let span = |y: usize| {
+            let cells = &frame.rows[y].cells;
+            (
+                cells
+                    .iter()
+                    .position(|cell| matches!(cell.text.as_str(), "━" | "─"))
+                    .unwrap(),
+                cells
+                    .iter()
+                    .rposition(|cell| matches!(cell.text.as_str(), "━" | "─"))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(span(0), span(1));
+        for row in &frame.rows[..2] {
+            for cell in &row.cells {
+                if cell.text == "─" {
+                    assert!(cell.style.faint);
+                }
+                if cell.text == "━" {
+                    assert!(!cell.style.faint);
+                }
+            }
+        }
+        let percent = |y: usize| {
+            frame.rows[y]
+                .cells
+                .iter()
+                .position(|cell| cell.text == "%")
+                .unwrap()
+        };
+        assert_eq!(percent(0), percent(1));
+    }
+
     #[test]
     fn compact_metrics_keep_identity_amount_states_and_bare_time_on_a_narrow_row() {
         let mut frame = crate::blank(bkpr_protocol::Size {
@@ -445,7 +529,7 @@ mod tests {
                 state_role: Role::Muted,
             }],
         );
-        let row: String = frame.rows[1]
+        let row: String = frame.rows[0]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
@@ -454,8 +538,8 @@ mod tests {
             assert!(row.contains(value), "{row:?} lost {value:?}");
         }
         assert!(row.trim_end().ends_with("2d3h"));
-        assert!(layout.title_contains(3, 0));
-        assert!(!layout.title_contains(3, 1));
+        assert!(layout.content_contains(3, 0));
+        assert!(!layout.content_contains(0, 0));
     }
 
     #[test]
@@ -475,12 +559,12 @@ mod tests {
             )
         };
         let layout = fit(40, viewport);
-        assert_eq!(layout.visible(), 0..6);
+        assert_eq!(layout.visible(), 0..7);
         viewport.scroll(Scroll::Last, layout);
         let layout = fit(40, viewport);
-        assert_eq!(layout.visible(), 34..40);
+        assert_eq!(layout.visible(), 33..40);
         viewport.scroll(Scroll::Pages(-1), layout);
-        assert_eq!(fit(40, viewport).visible(), 28..34);
+        assert_eq!(fit(40, viewport).visible(), 26..33);
         assert_eq!(fit(2, viewport).visible(), 0..2);
     }
 
@@ -522,7 +606,7 @@ mod tests {
                 },
             ],
         );
-        let row: String = frame.rows[1]
+        let row: String = frame.rows[0]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
@@ -530,7 +614,7 @@ mod tests {
         assert!(row.contains("25% left"));
         assert!(!row.contains('👩'));
         assert!(
-            !frame.rows[2]
+            !frame.rows[1]
                 .cells
                 .iter()
                 .any(|cell| matches!(cell.text.as_str(), "━" | "─"))

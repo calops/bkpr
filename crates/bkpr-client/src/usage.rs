@@ -303,22 +303,12 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Semantic disclosure title; skin and geometry remain framework-owned.
-    pub(crate) fn title(&self) -> &'static str {
-        match (self.viewport.details(), self.focused) {
-            (false, false) => "Usage limits ▸",
-            (false, true) => "Usage limits ▸ ◀",
-            (true, false) => "Usage details ▾",
-            (true, true) => "Usage details ▾ ◀",
-        }
-    }
-
     /// Apply keyboard or pointer scrolling against the current popup geometry.
     pub(crate) fn scroll(&mut self, scroll: Scroll, layout: Layout) {
         self.viewport.scroll(scroll, layout);
     }
     /// Borrow cached semantic content without formatting on the render path.
-    pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> + Clone {
         self.active_rows().iter().map(DisplayRow::row)
     }
 
@@ -498,11 +488,7 @@ impl State {
                     Clock::Reset(window.resets_at_ms)
                 });
                 summary.compact = Some(Compact {
-                    icon: if banked {
-                        "\u{f19c}"
-                    } else {
-                        provider_icon(key.provider_id)
-                    },
+                    icon: provider_icon(key.provider_id),
                     state: match (!source.live, window.limited == Some(true)) {
                         (true, true) => "\u{f02da}\u{f033e}",
                         (true, false) => "\u{f02da}",
@@ -584,7 +570,7 @@ fn unix_ms() -> u64 {
 
 fn window_caption(window: &UsageWindow) -> String {
     if matches!(window.unit, UsageUnit::Resets {}) {
-        return "Banked".into();
+        return "Resets".into();
     }
     if let Some(seconds) = window.duration_seconds.filter(|seconds| *seconds > 0) {
         let mut label = String::new();
@@ -603,7 +589,7 @@ fn window_caption(window: &UsageWindow) -> String {
         UsageUnit::Tokens {} => "Tokens".into(),
         UsageUnit::Requests {} => "Requests".into(),
         UsageUnit::Credits {} => "Credits".into(),
-        UsageUnit::Resets {} => "Banked".into(),
+        UsageUnit::Resets {} => "Resets".into(),
         UsageUnit::Currency { code } => clean(code),
         UsageUnit::Other { label } => clean(label),
     }
@@ -856,6 +842,8 @@ mod tests {
             (None, None),
         ] {
             let mut reported = source("one", Some("a"), &["bank"]);
+            reported.report.accounts[0].account.provider_id = "openai-codex".into();
+            reported.report.active[0].provider_id = "openai-codex".into();
             let UsageObservation::Available { windows, .. } =
                 &mut reported.report.accounts[0].observation
             else {
@@ -875,7 +863,8 @@ mod tests {
             let now = Instant::now();
             state.rebuild_at(1_000_000, now);
             assert_eq!(state.len(), 1);
-            assert_eq!(state.summary[0].label, "Banked");
+            assert_eq!(state.summary[0].label, "Resets");
+            assert_eq!(state.summary[0].compact.as_ref().unwrap().icon, "\u{ec81}");
             assert_eq!(
                 state.summary[0].value,
                 count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
@@ -1175,7 +1164,7 @@ mod tests {
             x: 0,
             y: 0,
             width: 32,
-            height: 3,
+            height: 2,
         })
         .unwrap();
         let fit = |state: &State| Layout::new(popup, state.len(), state.viewport());

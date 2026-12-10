@@ -760,7 +760,6 @@ mod tests {
         card.metrics(
             &chrome.popup_context(&theme, size, None),
             layout,
-            "Usage limits",
             1,
             [metric_card::Row::Text {
                 label: "5h",
@@ -994,7 +993,6 @@ mod tests {
             guide_popup.text(
                 &chrome.popup_context(&guide_theme, size, accent),
                 guide_layout,
-                "Guide",
                 1,
                 &["Retained content".into()],
                 &[],
@@ -1101,7 +1099,6 @@ mod tests {
             guide_popup.text(
                 &chrome.popup_context(&guide_theme, size, accent),
                 guide_layout,
-                "Guide",
                 1,
                 &["Retained content".into()],
                 &[],
