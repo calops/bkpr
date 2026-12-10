@@ -469,6 +469,7 @@ impl State {
         };
         UsageReport {
             sequence,
+            version_requirement: None,
             accounts: vec![AccountUsage {
                 account: UsageAccount {
                     provider_id: PROVIDER.into(),
