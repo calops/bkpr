@@ -16,6 +16,22 @@ pub(super) fn write_operation(
 ) -> Result<UnionOffset<g::Operation>> {
     budget.node(depth)?;
     Ok(match value {
+        Operation::Usage { after, wait_ms } => {
+            anyhow::ensure!(*wait_ms <= crate::usage::MAX_WAIT_MS, "usage wait exceeds limit");
+            let after = after.as_ref().map(|cursor| {
+                let id = write_text(builder, &cursor.instance_id, budget)?;
+                Ok::<_, anyhow::Error>(g::UsageCursor::create(builder, id, cursor.revision))
+            }).transpose()?;
+            let offset = g::OperationUsage::create(builder, after, *wait_ms);
+            g::Operation::create_operation_usage(builder, offset)
+        }
+        Operation::HarnessUsage { launch_id, token, report } => {
+            let launch = write_text(builder, launch_id, budget)?;
+            let token = write_text(builder, token, budget)?;
+            let report = super::usage::write_report(builder, report, budget, depth + 1)?;
+            let offset = g::OperationHarnessUsage::create(builder, launch, token, report);
+            g::Operation::create_operation_harness_usage(builder, offset)
+        }
         Operation::DaemonInfo => {
             let offset = g::OperationDaemonInfo::create(builder);
             g::Operation::create_operation_daemon_info(builder, offset)
@@ -646,6 +662,22 @@ pub(super) fn read_operation(
 ) -> Result<Operation> {
     budget.node(depth)?;
     Ok(match value {
+        g::OperationRef::OperationUsage(value) => {
+            let wait_ms = value.wait_ms()?;
+            anyhow::ensure!(wait_ms <= crate::usage::MAX_WAIT_MS, "usage wait exceeds limit");
+            let after = value.after()?.map(|cursor| {
+                Ok::<_, anyhow::Error>(crate::usage::UsageCursor {
+                    instance_id: read_text(cursor.instance_id()?, budget)?,
+                    revision: cursor.revision()?,
+                })
+            }).transpose()?;
+            Operation::Usage { after, wait_ms }
+        }
+        g::OperationRef::OperationHarnessUsage(value) => Operation::HarnessUsage {
+            launch_id: read_text(value.launch_id()?, budget)?,
+            token: read_text(value.token()?, budget)?,
+            report: super::usage::read_report(value.report()?, budget, depth + 1)?,
+        },
         g::OperationRef::OperationDaemonInfo(_) => Operation::DaemonInfo,
         g::OperationRef::OperationSessionOpen(value) => Operation::SessionOpen {
             name: read_text(value.name()?, budget)?,

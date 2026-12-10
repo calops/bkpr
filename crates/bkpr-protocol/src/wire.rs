@@ -22,6 +22,7 @@ mod roles;
 mod tests;
 mod types;
 mod value;
+mod usage;
 
 use crate::{
     ClientAuthority, ClientEvent, Operation, PROTOCOL_VERSION, PanePayload, Payload, Request,

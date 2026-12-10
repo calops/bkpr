@@ -654,6 +654,49 @@ table OperationDisplay {
   target:DisplayTarget (required);
   action:DisplayAction (required);
 }
+table UsageCursor {
+  instance_id:string (required);
+  revision:ulong;
+}
+table UsageSelection {
+  provider_id:string (required);
+  account_id:string;
+}
+table UsageWindow {
+  id:string (required);
+  label:string (required);
+  unit:ubyte;
+  unit_label:string;
+  used:double = null;
+  remaining:double = null;
+  limit:double = null;
+  resets_at_ms:ulong = null;
+  duration_seconds:ulong = null;
+}
+table AccountUsage {
+  provider_id:string (required);
+  provider_name:string (required);
+  account_id:string;
+  account_label:string;
+  observed_at_ms:ulong;
+  unavailable_reason:string;
+  source_at_ms:ulong = null;
+  windows:[UsageWindow] (required);
+}
+table UsageReport {
+  sequence:ulong;
+  accounts:[AccountUsage] (required);
+  active:[UsageSelection] (required);
+}
+table OperationUsage {
+  after:UsageCursor;
+  wait_ms:uint;
+}
+table OperationHarnessUsage {
+  launch_id:string (required);
+  token:string (required);
+  report:UsageReport (required);
+}
 union Operation {
   OperationSessionInfo,
   OperationClientRegister,
@@ -695,7 +738,9 @@ union Operation {
   OperationGraphicalAttach,
   OperationGraphicalLaunch,
   OperationDisplay,
-  OperationPaneGuiLaunch
+  OperationPaneGuiLaunch,
+  OperationUsage,
+  OperationHarnessUsage
 }
 table PaneRequestInspect {
 

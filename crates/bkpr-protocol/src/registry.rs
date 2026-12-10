@@ -87,6 +87,22 @@ pub enum Operation {
         /// Retained source identity that must still match.
         target: crate::CiRefreshTarget,
     },
+    /// Read or wait for the session's passive harness usage observations.
+    Usage {
+        /// Previous exact baseline, or `None` for an immediate snapshot.
+        after: Option<crate::usage::UsageCursor>,
+        /// Bounded long-poll duration in milliseconds.
+        wait_ms: u32,
+    },
+    /// Publish a full passive report from a managed harness launch.
+    HarnessUsage {
+        /// Exact managed launch identity.
+        launch_id: String,
+        /// Launch capture capability.
+        token: String,
+        /// Ordered account observations and active selection.
+        report: crate::usage::UsageReport,
+    },
     /// Query live execution membership; omission selects the authenticated OS peer's pane.
     Context {
         /// Exact pane, or `None` for the authenticated peer's pane.
