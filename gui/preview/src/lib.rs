@@ -8,6 +8,8 @@ use wasm_bindgen::prelude::*;
 slint::include_modules!();
 mod chat_markdown;
 pub use chat_markdown::chat_markdown;
+mod usage;
+pub use usage::usage_accounts;
 mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
@@ -593,6 +595,11 @@ fn install_fixtures(app: &AppWindow) {
         );
     }
     app.set_sessions(rows(sessions));
+    app.set_usage_accounts(rows(
+        (0..app.get_sessions().row_count())
+            .map(|_| usage::fixture_accounts())
+            .collect(),
+    ));
     app.set_workspaces(rows(workspaces));
 }
 
