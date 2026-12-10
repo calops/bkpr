@@ -1,28 +1,52 @@
 import { ActionSurface, CardReveal, Panel, SectionTitle, CardDivider } from "controls.slint";
 import { Theme } from "theme.slint";
 
+export enum UsageLevel { unknown, normal, warning, danger }
+export enum UsageLimitState { unknown, limited, not-limited }
+
 export struct UsageWindowRow {
     id: string,
     label: string,
     amounts: string,
     reset: string,
     duration: string,
+    show-gauge: bool,
+    fraction: float,
+    level: UsageLevel,
+    native-limit: UsageLimitState,
+    scope: string,
 }
 
 export struct UsageAccountRow {
     provider-id: string,
-    account-key: string,
     provider: string,
     account: string,
     source: string,
     status: string,
+    muted: bool,
     windows: [UsageWindowRow],
+}
+
+component UsageGauge inherits Rectangle {
+    in property <float> fraction;
+    in property <color> ink;
+    height: 6px;
+    border-radius: self.height / 2;
+    background: Theme.rule;
+    Rectangle {
+        x: 0px;
+        width: parent.width * clamp(root.fraction, 0, 1);
+        height: parent.height;
+        border-radius: self.height / 2;
+        background: root.ink;
+    }
 }
 
 export component UsageCard inherits Panel {
     in property <[UsageAccountRow]> accounts;
     in property <string> notice;
     in property <bool> enabled: true;
+    in property <bool> cached;
     in-out property <bool> expanded;
     callback reveal(length, length);
     callback toggled(bool);
@@ -72,13 +96,30 @@ export component UsageCard inherits Panel {
                     }
                     for window in account.windows: VerticalLayout {
                         spacing: 3px;
+                        private property <bool> quiet: root.cached || account.muted;
                         Text {
                             text: window.label; color: Theme.ink; font-size: 14px; font-weight: 600;
                             wrap: word-wrap; min-width: 0px;
                         }
                         Text {
-                            text: window.amounts; color: Theme.ink; font-size: 14px;
+                            text: window.amounts; color: parent.quiet ? Theme.muted : Theme.ink; font-size: 14px;
                             wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.show-gauge: UsageGauge {
+                            fraction: window.fraction;
+                            ink: parent.quiet ? Theme.muted : window.level == UsageLevel.warning ? Theme.amber
+                                : window.level == UsageLevel.danger ? Theme.error : Theme.green;
+                        }
+                        Text {
+                            text: window.native-limit == UsageLimitState.limited ? "Limited"
+                                : window.native-limit == UsageLimitState.not-limited ? "Not limited" : "Limit status unknown";
+                            color: !parent.quiet && window.native-limit == UsageLimitState.limited ? Theme.error : Theme.muted;
+                            font-size: 12px; wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.scope == "" ? "Scope not reported" : window.scope;
+                            color: window.scope == "" ? Theme.muted : Theme.secondary; font-size: 12px;
+                            wrap: char-wrap; min-width: 0px;
                         }
                         Text {
                             text: window.reset; color: Theme.secondary; font-size: 12px;

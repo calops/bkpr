@@ -71,6 +71,7 @@ export component ForegroundCatalog inherits Rectangle {
     in-out property <bool> usage-expanded;
     callback toggle-usage(bool);
     in property <string> usage-notice;
+    in property <bool> usage-cached;
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -534,6 +535,7 @@ export component ForegroundCatalog inherits Rectangle {
                 if !root.showing-opening: UsageCard {
                     accounts: root.usage-accounts;
                     notice: root.usage-notice;
+                    cached: root.usage-cached;
                     enabled: workspace-list.enabled;
                     expanded <=> root.usage-expanded;
                     toggled(expanded) => { root.toggle-usage(expanded); }
