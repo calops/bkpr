@@ -58,6 +58,7 @@ pub(super) fn write_report(
                 UsageUnit::Credits {} => (3, None),
                 UsageUnit::Currency { code } => (4, Some(code.as_str())),
                 UsageUnit::Other { label } => (5, Some(label.as_str())),
+                UsageUnit::Resets {} => (6, None),
             };
             let detail = detail.map(|s| write_text(b, s, budget)).transpose()?;
             budget.vector(w.notes.len(), std::mem::size_of::<planus::Offset<str>>())?;
@@ -80,6 +81,7 @@ pub(super) fn write_report(
                 w.duration_seconds,
                 notes,
                 w.limited,
+                w.next_expiry_at_ms,
             ));
         }
         let windows = b.create_vector(&offsets);
@@ -197,6 +199,7 @@ pub(super) fn read_report(
                 (3, None) => UsageUnit::Credits {},
                 (4, Some(code)) => UsageUnit::Currency { code },
                 (5, Some(label)) => UsageUnit::Other { label },
+                (6, None) => UsageUnit::Resets {},
                 _ => bail!("invalid native usage unit"),
             };
             let mut notes = Vec::new();
@@ -222,6 +225,7 @@ pub(super) fn read_report(
                 duration_seconds: w.duration_seconds()?,
                 notes,
                 limited: w.limited()?,
+                next_expiry_at_ms: w.next_expiry_at_ms()?,
             });
         }
         let observation = match a.unavailable_reason()? {

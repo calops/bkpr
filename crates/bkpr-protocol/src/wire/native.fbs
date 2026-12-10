@@ -675,6 +675,7 @@ table UsageWindow {
   duration_seconds:ulong = null;
   notes:[string];
   limited:bool = null;
+  next_expiry_at_ms:ulong = null;
 }
 table AccountUsage {
   provider_id:string (required);
