@@ -31,9 +31,12 @@ pub(in crate::app) struct Entry {
     pub(super) message: ChannelMessage,
     document: markdown::Document,
     width: u16,
+    graphics: bool,
     layout: markdown::Layout,
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
+    inline_files: Vec<Option<usize>>,
+    trailing_files: Vec<usize>,
 }
 
 impl Entry {
@@ -44,10 +47,27 @@ impl Entry {
             .iter()
             .map(|file| cards::file_label(copy, file))
             .collect();
+        let inline_files: Vec<_> = document
+            .images()
+            .iter()
+            .map(|image| {
+                let id = image.destination.strip_prefix("attachment:")?;
+                message
+                    .attachments
+                    .iter()
+                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
+            })
+            .collect();
+        let trailing_files = (0..message.attachments.len())
+            .filter(|slot| !inline_files.contains(&Some(*slot)))
+            .collect();
         Self {
             message,
             document,
             width: 0,
+            graphics: false,
+            inline_files,
+            trailing_files,
             files,
             file_grid: Vec::new(),
             layout: markdown::Layout::default(),
@@ -58,16 +78,23 @@ impl Entry {
         self.message.message.sequence
     }
 
-    fn wrap(&mut self, width: u16) {
-        if self.width == width {
+    fn wrap(&mut self, width: u16, graphics: bool) {
+        if self.width == width && self.graphics == graphics {
             return;
         }
         self.width = width;
-        self.document.layout(width.into(), &mut self.layout);
+        self.graphics = graphics;
+        let height = markdown::Illustration::new(width, graphics).height();
+        self.document
+            .layout_illustrations(width.into(), &mut self.layout, |index| {
+                self.inline_files[index].map(|_| height)
+            });
         tile::pack(
             &mut self.file_grid,
             width,
-            self.files.iter().map(tile::Content::widths),
+            self.trailing_files
+                .iter()
+                .map(|&slot| self.files[slot].widths()),
         );
     }
 
@@ -144,7 +171,10 @@ fn mention_runs(
     push(&run.text[range_start..], active_role);
 }
 
-fn row_glyphs(row: markdown::RowView<'_>, x: u16) -> impl Iterator<Item = (u16, u16, &str)> {
+fn row_glyphs<'a, 'layout>(
+    row: markdown::RowView<'a, 'layout>,
+    x: u16,
+) -> impl Iterator<Item = (u16, u16, &'a str)> + use<'a, 'layout> {
     row.runs()
         .flat_map(|run| run.text.graphemes(true))
         .scan(x, |col, glyph| {
@@ -273,7 +303,7 @@ struct HistoryRow {
 }
 
 impl HistoryRow {
-    fn text(self, entries: &VecDeque<Entry>) -> Option<markdown::RowView<'_>> {
+    fn text(self, entries: &VecDeque<Entry>) -> Option<markdown::RowView<'_, '_>> {
         let index = entries
             .binary_search_by_key(&self.sequence, Entry::sequence)
             .ok()?;
@@ -2486,7 +2516,7 @@ fn paint_history(
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry.wrap(width);
+        entry.wrap(width, graphics);
         let len = entry.len(compact) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
@@ -2683,26 +2713,17 @@ fn paint_history(
             for run in wrapped.runs() {
                 let style = run.style;
                 mention_runs(run, &meta.mention_spans, |value, mention_role| {
-                    let role = if let Some(mention) = mention_role {
-                        mention
-                    } else if style.link {
-                        Role::Info
-                    } else if style.inline_code || style.fenced_code {
-                        Role::Secondary
-                    } else if style.quote {
-                        Role::Muted
-                    } else {
-                        Role::Base
-                    };
-                    col += draw(
+                    col += markdown::paint_run(
                         &mut paint.surface.frame,
                         theme,
                         col,
                         y,
-                        value,
-                        role,
-                        false,
-                        Some(style),
+                        markdown::Run {
+                            text: value,
+                            style,
+                            source: None,
+                        },
+                        mention_role,
                     );
                 });
             }
@@ -2715,7 +2736,6 @@ fn paint_history(
                 end: col,
             });
         }
-        line += entry.text_rows();
         paint.target(
             Rect {
                 x: area.x,
@@ -2725,7 +2745,55 @@ fn paint_history(
             },
             Hit::History(Some(index)),
         );
+        for block in entry.layout.illustrations() {
+            let image_line = line + block.rows.start;
+            if image_line >= end || line + block.rows.end <= start {
+                continue;
+            }
+            let slot = entry.inline_files[block.image].expect("resolved inline attachment");
+            let file = &entry.message.attachments[slot];
+            let illustration = markdown::Illustration::new(width, graphics);
+            let origin = image_line as i32 - start as i32;
+            let mounted = if graphics {
+                wanted.push(file.id.clone());
+                images.visible(channel, &file.id).is_some_and(|image| {
+                    illustration.mount(&mut paint.images, image, (i32::from(x - area.x), origin))
+                })
+            } else {
+                false
+            };
+            if !mounted {
+                illustration.placeholder(
+                    &mut paint.surface.frame,
+                    theme,
+                    (x, i32::from(area.y) + origin),
+                    area,
+                    &entry.document.images()[block.image].alt_text,
+                );
+            }
+            let (caption_x, caption_y) =
+                illustration.caption_origin((x, i32::from(area.y) + origin));
+            cards::paint_content(
+                paint,
+                images,
+                wanted,
+                channel,
+                file,
+                &entry.files[slot],
+                CardKey { sequence, slot },
+                tile::Dimensions {
+                    width,
+                    height: tile::Dimensions::HEIGHT,
+                },
+                caption_x,
+                caption_y,
+                theme,
+                false,
+            );
+        }
+        line += entry.text_rows();
         for (slot, bounds) in entry.file_grid.iter().enumerate() {
+            let slot = entry.trailing_files[slot];
             let item_line = line + usize::from(bounds.y);
             if item_line >= end {
                 break;
@@ -4557,5 +4625,102 @@ mod tests {
         assert!(app.chat.history_selection_spans().is_empty());
         assert!(app.pointer_capture.is_none());
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn inline_images_keep_attachment_authority_actions_and_following_prose() {
+        let mut message = attachment_post(1, &["diagram.png", "report.pdf"]).message;
+        message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
+        message.text = "Before\n\n![diagram 界](attachment:file-1-0)\n\nAfter".into();
+        for graphics in [false, true] {
+            for width in [24, 64] {
+                let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message.clone())]);
+                let area = Rect {
+                    x: 2,
+                    y: 1,
+                    width,
+                    height: 50,
+                };
+                let screen = Size {
+                    cols: width + 4,
+                    rows: 54,
+                    ..size()
+                };
+                let target = CardKey {
+                    sequence: 1,
+                    slot: 0,
+                };
+                let mut paint = Paint {
+                    history: area,
+                    surface: UiSurface::new(screen),
+                    images: graphics_frame(area.size(screen)),
+                    ..Paint::default()
+                };
+                paint.cards.focus = Some((target, 0));
+                let mut wanted = Vec::new();
+                paint_history(
+                    &mut paint,
+                    &mut entries,
+                    &mut chat_images::Cache::default(),
+                    &mut wanted,
+                    &ChannelId("fixture-channel".into()),
+                    None,
+                    &Theme::default(),
+                    graphics,
+                );
+                let entry = &entries[0];
+                assert_eq!(entry.trailing_files, [1]);
+                assert_eq!(entry.file_grid.len(), 1);
+                assert_eq!(entry.layout.illustrations().len(), 1);
+                assert_eq!(
+                    wanted,
+                    if graphics {
+                        vec![AttachmentId("file-1-0".into())]
+                    } else {
+                        vec![]
+                    }
+                );
+                let lines: Vec<String> = paint
+                    .surface
+                    .frame
+                    .rows
+                    .iter()
+                    .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+                    .collect();
+                let before = lines
+                    .iter()
+                    .position(|line| line.contains("Before"))
+                    .unwrap();
+                let after = lines
+                    .iter()
+                    .position(|line| line.contains("After"))
+                    .unwrap();
+                assert!(after > before + markdown::Illustration::new(width, graphics).height());
+                let button = paint
+                    .hits
+                    .iter()
+                    .find_map(|&(rect, hit)| (hit == Hit::FileAction(target, 0)).then_some(rect))
+                    .unwrap();
+                assert_eq!(
+                    paint.hit(button.x, button.y),
+                    Some(Hit::FileAction(target, 0))
+                );
+                assert_eq!(
+                    paint
+                        .hits
+                        .iter()
+                        .filter(|(_, hit)| *hit == Hit::File(target))
+                        .count(),
+                    1
+                );
+            }
+        }
+        let mut unowned = attachment_post(2, &[]).message;
+        unowned.text = "![not in this post](attachment:file-1-0)".into();
+        let mut entry = Entry::new(CopyAction::Save, unowned);
+        entry.wrap(40, true);
+        assert!(entry.layout.illustrations().is_empty());
+        assert_eq!(entry.inline_files, [None]);
+        assert!(entry.file_grid.is_empty());
     }
 }

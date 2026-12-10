@@ -1,8 +1,15 @@
 //! Parse CommonMark into inert, styled text for the shared scene compositor.
-use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{fmt::Write as _, ops::Range};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+
+#[path = "markdown_table.rs"]
+mod table;
+
+#[path = "markdown_image.rs"]
+mod illustration;
+pub use illustration::{Illustration, IllustrationBlock};
 
 /// Semantic flags that a caller can project into its own theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,6 +22,10 @@ pub struct Style {
     pub inline_code: bool,
     /// Block code, fenced or indented.
     pub fenced_code: bool,
+    /// A heading or table column label.
+    pub heading: bool,
+    /// A generated table border or code gutter.
+    pub marker: bool,
     /// Text within a block quote, including its marker.
     pub quote: bool,
     /// A link label or its inert, displayed destination.
@@ -38,7 +49,7 @@ pub struct Run<'a> {
 pub struct Row<'a> {
     /// Printable text runs, already laid out in order without splitting graphemes.
     pub runs: Vec<Run<'a>>,
-    /// Cell width of a repeated layout prefix on a continuation row.
+    /// Cell width of the layout-only prefix omitted when copying continuation or code rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap to the next row of this logical line.
     /// `None` marks the end of the logical line.
@@ -49,7 +60,9 @@ pub struct Row<'a> {
 #[derive(Debug, Default)]
 pub struct Layout {
     columns: usize,
-    rows: Vec<RowRange>,
+    rows: Vec<LayoutRow>,
+    cells: Vec<table::Cell>,
+    illustrations: Vec<IllustrationBlock>,
 }
 
 impl Layout {
@@ -62,6 +75,18 @@ impl Layout {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    /// Inline illustration slots in this width-specific layout.
+    pub fn illustrations(&self) -> &[IllustrationBlock] {
+        &self.illustrations
+    }
+}
+
+#[derive(Debug)]
+enum LayoutRow {
+    Text(RowRange),
+    Table(Range<usize>),
+    Illustration,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,21 +108,39 @@ impl RowRange {
 }
 
 /// One row borrowing its text and semantic styles from the parsed document.
-pub struct RowView<'a> {
+pub struct RowView<'a, 'layout> {
+    line: Option<LineView<'a>>,
     document: &'a Document,
-    range: RowRange,
-    prefix: [&'a str; 3],
-    /// Cell width of a repeated layout prefix on a continuation row.
+    cells: &'layout [table::Cell],
+    /// Cell width of the layout-only prefix omitted when copying continuation or code rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap; `None` ends the logical line.
     pub join_spaces: Option<usize>,
 }
 
-impl<'a> RowView<'a> {
+impl<'a, 'layout> RowView<'a, 'layout> {
     /// Printable runs in display order without copying text or allocating run storage.
     pub fn runs(self) -> impl Iterator<Item = Run<'a>> {
+        self.line.into_iter().flat_map(LineView::runs).chain(
+            self.cells
+                .iter()
+                .flat_map(move |cell| cell.runs(self.document)),
+        )
+    }
+}
+
+struct LineView<'a> {
+    document: &'a Document,
+    range: RowRange,
+    prefix: [&'a str; 4],
+}
+
+impl<'a> LineView<'a> {
+    fn runs(self) -> impl Iterator<Item = Run<'a>> {
         let line = &self.document.lines[self.range.line];
         let prefix_style = Style {
+            marker: true,
+            fenced_code: line.verbatim,
             quote: line.prefix.quote,
             ..Style::default()
         };
@@ -129,15 +172,26 @@ pub struct Document {
     markers: String,
     lines: Vec<Line>,
     spans: Vec<Span>,
+    tables: Vec<table::Table>,
+    images: Vec<ImageLink>,
 }
 
+/// An inert Markdown image destination; clients resolve only authorized resources.
+#[derive(Debug)]
+pub struct ImageLink {
+    /// Original parser destination, never fetched or opened by the renderer.
+    pub destination: String,
+    /// Sanitized alt-text fallback, including its image label.
+    pub alt_text: String,
+    lines: Range<usize>,
+}
 impl Document {
     /// Parse bounded UTF-8 input, retaining line breaks and spacing between blocks.
     /// Raw HTML is omitted, images are alt-text labels, and links are plain text.
     /// Escape terminal controls and directional formatting before reflow.
     pub fn parse(source: &str) -> Self {
         let mut builder = Builder::default();
-        for (event, range) in Parser::new(source).into_offset_iter() {
+        for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
             match event {
                 Event::Start(tag) => builder.start(tag, range),
                 Event::End(tag) => builder.end(tag, source),
@@ -147,14 +201,10 @@ impl Document {
                         let mut offset = offset;
                         for part in text.split_inclusive('\n') {
                             if let Some(line) = part.strip_suffix('\n') {
-                                builder.safe(
-                                    line.strip_suffix('\r').unwrap_or(line),
-                                    offset,
-                                    false,
-                                );
+                                builder.code_text(line.strip_suffix('\r').unwrap_or(line), offset);
                                 builder.finish_line(true);
                             } else {
-                                builder.safe(part, offset, false);
+                                builder.code_text(part, offset);
                             }
                             offset = offset.map(|start| start + part.len());
                         }
@@ -183,94 +233,179 @@ impl Document {
     /// An unpaintable grapheme gets a one-cell replacement; prefixes compact
     /// before they take the columns needed for body text.
     pub fn wrap(&self, columns: usize) -> Vec<Row<'_>> {
-        let mut rows = Vec::with_capacity(if columns == 0 { 0 } else { self.lines.len() });
-        self.reflow(columns, |range, join_spaces| {
-            let row = self.row_view(columns, range, join_spaces);
+        let mut layout = Layout::default();
+        self.layout(columns, &mut layout);
+        let mut rows = Vec::with_capacity(layout.len());
+        for index in 0..layout.len() {
+            let row = self.row(&layout, index).expect("laid out row");
             rows.push(Row {
                 continuation_prefix: row.continuation_prefix,
                 join_spaces: row.join_spaces,
                 runs: row.runs().collect(),
             });
-        });
+        }
         rows
     }
 
+    /// Inert image references in source order.
+    pub fn images(&self) -> &[ImageLink] {
+        &self.images
+    }
     /// Replace the layout with compact row ranges for this document and width.
     /// At zero columns the layout is empty.
     pub fn layout(&self, columns: usize, layout: &mut Layout) {
+        self.layout_illustrations(columns, layout, |_| None);
+    }
+
+    /// Lay out authorized illustrations at caller-supplied component heights.
+    /// Returning `None` retains the image's alt-text fallback. Heights are rows.
+    pub fn layout_illustrations(
+        &self,
+        columns: usize,
+        layout: &mut Layout,
+        mut height: impl FnMut(usize) -> Option<usize>,
+    ) {
         layout.columns = columns;
         layout.rows.clear();
-        if columns != 0 {
-            layout.rows.reserve(self.lines.len());
-        }
-        self.reflow(columns, |range, _| layout.rows.push(range));
-    }
-
-    /// Borrow a row from a layout built for this document, or `None` out of bounds.
-    pub fn row(&self, layout: &Layout, index: usize) -> Option<RowView<'_>> {
-        let range = *layout.rows.get(index)?;
-        let join_spaces = layout
-            .rows
-            .get(index + 1)
-            .filter(|next| next.line == range.line)
-            .map(|next| range.join_spaces(next.start));
-        Some(self.row_view(layout.columns, range, join_spaces))
-    }
-
-    fn reflow(&self, columns: usize, mut emit: impl FnMut(RowRange, Option<usize>)) {
+        layout.cells.clear();
+        layout.illustrations.clear();
         if columns == 0 {
             return;
         }
-        for (line_index, line) in self.lines.iter().enumerate() {
-            let prefix = self.prefix(&line.prefix, columns);
-            let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
-            let mut spans = &self.spans[line.spans.clone()];
-            let mut start = line.text.start;
-            loop {
-                let rest = &self.text[start..line.text.end];
-                if !rest.is_empty() {
-                    span_at(&mut spans, start);
+        layout.rows.reserve(self.lines.len());
+        let mut table_index = 0;
+        let mut line = 0;
+        let mut image_index = 0;
+        while line < self.lines.len() {
+            if let Some(image) = self.images.get(image_index)
+                && image.lines.start == line
+            {
+                if let Some(height) = height(image_index).filter(|height| *height != 0) {
+                    let start = layout.rows.len();
+                    layout
+                        .rows
+                        .extend((0..height).map(|_| LayoutRow::Illustration));
+                    layout.illustrations.push(IllustrationBlock {
+                        image: image_index,
+                        rows: start..start + height,
+                    });
+                    line = image.lines.end;
+                    image_index += 1;
+                    continue;
                 }
-                let cut = row_cut(rest, body_columns, line.verbatim, start, spans);
-                let next = start + cut.next;
-                let range = RowRange {
-                    line: line_index,
-                    start,
-                    end: if cut.replace { start } else { start + cut.end },
-                };
-                emit(
-                    range,
-                    (next < line.text.end).then(|| range.join_spaces(next)),
-                );
-                start = next;
-                if start == line.text.end {
-                    break;
-                }
+                image_index += 1;
+            }
+            if let Some(table) = self.tables.get(table_index)
+                && table.lines.start == line
+            {
+                table.layout(self, columns, layout);
+                line = table.lines.end;
+                table_index += 1;
+            } else {
+                self.reflow_line(line, columns, |range| {
+                    layout.rows.push(LayoutRow::Text(range))
+                });
+                line += 1;
             }
         }
     }
 
-    fn row_view(&self, columns: usize, range: RowRange, join_spaces: Option<usize>) -> RowView<'_> {
-        let line = &self.lines[range.line];
-        let first = range.start == line.text.start;
-        let mut prefix = self.prefix(&line.prefix, columns);
-        if !first || !line.prefix.show_marker {
-            prefix[2] = &SPACES[..prefix[2].len()];
-        }
-        RowView {
-            document: self,
-            range,
-            prefix,
-            continuation_prefix: if first {
-                0
-            } else {
-                prefix.iter().map(|text| text.len()).sum()
-            },
-            join_spaces,
+    /// Borrow a row from a layout built for this document, or `None` out of bounds.
+    pub fn row<'a, 'layout>(
+        &'a self,
+        layout: &'layout Layout,
+        index: usize,
+    ) -> Option<RowView<'a, 'layout>> {
+        match layout.rows.get(index)? {
+            LayoutRow::Text(range) => {
+                let join_spaces = match layout.rows.get(index + 1) {
+                    Some(LayoutRow::Text(next)) if next.line == range.line => {
+                        Some(range.join_spaces(next.start))
+                    }
+                    _ => None,
+                };
+                let line = &self.lines[range.line];
+                let first = range.start == line.text.start;
+                let code_prefix = usize::from(line.verbatim && layout.columns >= 4) * 2;
+                let mut prefix = self.prefix(&line.prefix, layout.columns - code_prefix);
+                if !first || !line.prefix.show_marker {
+                    prefix[2] = &SPACES[..prefix[2].len()];
+                }
+                if code_prefix != 0 {
+                    prefix[3] = if first { "│ " } else { "↪ " };
+                }
+                let continuation_prefix = if first && !line.verbatim {
+                    0
+                } else {
+                    prefix.iter().map(|text| crate::text_width(text)).sum()
+                };
+                Some(RowView {
+                    line: Some(LineView {
+                        document: self,
+                        range: *range,
+                        prefix,
+                    }),
+                    document: self,
+                    cells: &[],
+                    continuation_prefix,
+                    join_spaces,
+                })
+            }
+            LayoutRow::Table(cells) => Some(RowView {
+                line: None,
+                document: self,
+                cells: &layout.cells[cells.clone()],
+                continuation_prefix: 0,
+                join_spaces: None,
+            }),
+            LayoutRow::Illustration => Some(RowView {
+                line: None,
+                document: self,
+                cells: &[],
+                continuation_prefix: 0,
+                join_spaces: None,
+            }),
         }
     }
 
-    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 3] {
+    fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
+        let line = &self.lines[line_index];
+        let code_prefix = usize::from(line.verbatim && columns >= 4) * 2;
+        let prefix = self.prefix(&line.prefix, columns - code_prefix);
+        let body_columns =
+            columns - prefix.iter().map(|text| text.len()).sum::<usize>() - code_prefix;
+        let mut start = line.text.start;
+        loop {
+            let (range, next) = self.cut_line(line_index, start, body_columns);
+            emit(range);
+            start = next;
+            if start == line.text.end {
+                break;
+            }
+        }
+    }
+
+    fn cut_line(&self, line: usize, start: usize, columns: usize) -> (RowRange, usize) {
+        let logical = &self.lines[line];
+        let spans = &self.spans[logical.spans.clone()];
+        let cut = row_cut(
+            &self.text[start..logical.text.end],
+            columns,
+            logical.verbatim,
+            start,
+            spans,
+        );
+        (
+            RowRange {
+                line,
+                start,
+                end: if cut.replace { start } else { start + cut.end },
+            },
+            start + cut.next,
+        )
+    }
+
+    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 4] {
         // Leave room for an ordinary double-width glyph even in nested blocks.
         let budget = columns.saturating_sub(2);
         let marker = prefix.item.as_ref().map_or("", |item| {
@@ -292,7 +427,7 @@ impl Document {
             ""
         };
         let indent = prefix.indent.min(budget - marker.len() - quote.len());
-        [quote, &SPACES[..indent], marker]
+        [quote, &SPACES[..indent], marker, ""]
     }
 
     fn row_runs<'a>(
@@ -461,11 +596,14 @@ struct Builder<'a> {
     block_gap: bool,
     bold: usize,
     italic: usize,
+    headings: usize,
     quotes: usize,
     code_block: bool,
     images: usize,
     lists: Vec<List>,
     links: Vec<Option<(CowStr<'a>, Range<usize>)>>,
+    table: Option<table::Builder>,
+    image_start: Option<(String, usize)>,
 }
 
 struct List {
@@ -487,7 +625,11 @@ enum Marker {
 impl<'a> Builder<'a> {
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
-            Tag::Strong | Tag::Heading { .. } => self.bold += 1,
+            Tag::Strong => self.bold += 1,
+            Tag::Heading { .. } => {
+                self.bold += 1;
+                self.headings += 1;
+            }
             Tag::Emphasis => self.italic += 1,
             Tag::BlockQuote(_) => {
                 self.finish_line(false);
@@ -526,9 +668,29 @@ impl<'a> Builder<'a> {
                     && !matches!(link_type, LinkType::Autolink | LinkType::Email);
                 self.links.push(show_target.then_some((dest_url, range)));
             }
-            Tag::Image { .. } => {
+            Tag::Image { dest_url, .. } => {
+                if self.images == 0 && self.table.is_none() && dest_url.starts_with("attachment:") {
+                    self.finish_line(false);
+                    self.open_line();
+                    self.image_start = Some((dest_url.into_string(), self.doc.lines.len()));
+                }
                 self.images += 1;
                 self.literal("[image: ");
+            }
+            Tag::Table(alignments) => {
+                self.finish_line(false);
+                // Materialize the block gap outside the table's cell range.
+                self.open_line();
+                self.open = None;
+                self.table = Some(table::Builder::new(self.doc.lines.len(), alignments));
+            }
+            Tag::TableHead | Tag::TableRow => {
+                self.table.as_mut().expect("table row").start_row();
+            }
+            Tag::TableCell => {
+                self.open_line();
+                let line = self.doc.lines.len();
+                self.table.as_mut().expect("table cell").cell(line);
             }
             _ => (),
         }
@@ -538,6 +700,7 @@ impl<'a> Builder<'a> {
         match tag {
             TagEnd::Heading(_) => {
                 self.bold -= 1;
+                self.headings -= 1;
                 self.end_block();
             }
             TagEnd::Strong => self.bold -= 1,
@@ -572,6 +735,30 @@ impl<'a> Builder<'a> {
             TagEnd::Image => {
                 self.literal("]");
                 self.images -= 1;
+                if self.images == 0
+                    && let Some((destination, start)) = self.image_start.take()
+                {
+                    self.finish_line(false);
+                    let text_start = self.doc.lines[start].text.start;
+                    let alt_text = self.doc.text[text_start..].to_owned();
+                    self.doc.images.push(ImageLink {
+                        destination,
+                        alt_text,
+                        lines: start..self.doc.lines.len(),
+                    });
+                }
+            }
+            TagEnd::TableCell => self.finish_line(true),
+            TagEnd::TableHead | TagEnd::TableRow => self.finish_line(false),
+            TagEnd::Table => {
+                self.finish_line(false);
+                let table = self
+                    .table
+                    .take()
+                    .expect("open table")
+                    .finish(self.doc.lines.len());
+                self.doc.tables.push(table);
+                self.block_gap = true;
             }
             _ => (),
         }
@@ -641,13 +828,34 @@ impl<'a> Builder<'a> {
 
     fn style(&self, inline_code: bool) -> Style {
         Style {
-            bold: self.bold != 0,
+            bold: self.bold != 0 || self.table.as_ref().is_some_and(table::Builder::header),
             italic: self.italic != 0,
+            heading: self.headings != 0 || self.table.as_ref().is_some_and(table::Builder::header),
+            marker: false,
             inline_code,
             fenced_code: self.code_block,
             quote: self.quotes != 0,
             link: !self.links.is_empty(),
         }
+    }
+
+    fn code_text(&mut self, value: &str, source: Option<usize>) {
+        let mut start = 0;
+        let mut column = self.open.as_ref().map_or(0, |line| {
+            crate::text_width(&self.doc.text[line.text.start..])
+        });
+        for (at, glyph) in value.grapheme_indices(true) {
+            if glyph == "\t" {
+                self.safe(&value[start..at], source.map(|s| s + start), false);
+                let spaces = 4 - column % 4;
+                self.literal(&SPACES[..spaces]);
+                column += spaces;
+                start = at + 1;
+            } else {
+                column += crate::text_width(glyph);
+            }
+        }
+        self.safe(&value[start..], source.map(|s| s + start), false);
     }
 
     fn literal(&mut self, value: &str) {
@@ -714,6 +922,51 @@ fn source_offset(source: &str, value: &CowStr<'_>, range: Range<usize>) -> Optio
     (source.get(range.clone()) == Some(value.as_ref())).then_some(range.start)
 }
 
+/// Paint one semantic Markdown run with the shared theme and an optional application ink.
+/// Returns the painted cell width, clipped to the frame. Input must be a parsed run.
+pub fn paint_run(
+    frame: &mut bkpr_protocol::Frame,
+    theme: &crate::Theme,
+    x: u16,
+    y: u16,
+    run: Run<'_>,
+    ink: Option<crate::Role>,
+) -> u16 {
+    let style = run.style;
+    let role = ink.unwrap_or(if style.marker {
+        crate::Role::Muted
+    } else if style.heading {
+        crate::Role::Accent
+    } else if style.link {
+        crate::Role::Info
+    } else if style.inline_code || style.fenced_code {
+        crate::Role::Secondary
+    } else if style.quote {
+        crate::Role::Muted
+    } else {
+        crate::Role::Base
+    });
+    crate::text(frame, x, y, run.text, false);
+    let width =
+        crate::text_width(run.text).min(usize::from(frame.size.cols.saturating_sub(x))) as u16;
+    if let Some(row) = frame.rows.get_mut(usize::from(y)) {
+        for cell in row
+            .cells
+            .iter_mut()
+            .skip(usize::from(x))
+            .take(usize::from(width))
+        {
+            let inverse = cell.style.inverse;
+            cell.style.clone_from(theme.style(role));
+            cell.style.inverse |= inverse;
+            cell.style.bold |= style.bold;
+            cell.style.italic |= style.italic;
+            cell.style.underline = cell.style.underline.max(u8::from(style.link));
+        }
+    }
+    width
+}
+
 fn unsafe_for_display(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -743,7 +996,7 @@ mod tests {
         assert_eq!(text(&rows[1]), "> 4. next");
         assert_eq!(
             rows[2..].iter().map(text).collect::<Vec<_>>(),
-            ["", "  code", "", "  more"]
+            ["", "│   code", "│ ", "│   more"]
         );
         for (label, style) in [
             (
@@ -824,10 +1077,10 @@ mod tests {
                 "",
                 "> quoted two",
                 "",
-                "code one",
-                "",
-                "",
-                "code two",
+                "│ code one",
+                "│ ",
+                "│ ",
+                "│ code two",
                 "",
                 "1. loose one",
                 "",
@@ -910,5 +1163,114 @@ mod tests {
             rows.iter().map(text).collect::<Vec<_>>(),
             ["a", " ", " ", "b", "", "x", " \u{301}", "z"]
         );
+    }
+
+    #[test]
+    fn tables_keep_columns_wrapped_cells_alignment_and_source_ranges() {
+        let source = "| Work | Status | Count |\n| :--- | :---: | ---: |\n| 界**e**\u{301} | a long status with words to wrap | 12 |\n| Empty | | 3 |";
+        let document = Document::parse(source);
+        for width in [0, 1, 2, 8, 24, 35, 48, 80] {
+            let rows = document.wrap(width);
+            assert_eq!(rows.is_empty(), width == 0);
+            for row in &rows {
+                assert!(
+                    row.runs
+                        .iter()
+                        .map(|run| text_width(run.text))
+                        .sum::<usize>()
+                        <= width
+                );
+                for run in &row.runs {
+                    if let Some(range) = &run.source {
+                        assert_eq!(&source[range.clone()], run.text);
+                    }
+                }
+            }
+            if width >= 35 {
+                let lines: Vec<_> = rows.iter().map(text).collect();
+                assert!(lines.first().unwrap().starts_with('╭'));
+                assert!(lines.last().unwrap().ends_with('╯'));
+                let table_width = text_width(&lines[0]);
+                assert!(lines.iter().all(|line| text_width(line) == table_width));
+                assert!(lines.iter().any(|line| line.contains("界e\u{301}")));
+                assert!(lines.iter().any(|line| line.ends_with("12 │")));
+                assert!(
+                    rows.iter()
+                        .flat_map(|row| &row.runs)
+                        .any(|run| { run.text == "Count" && run.style.heading && run.style.bold })
+                );
+            } else if width == 24 {
+                let lines: Vec<_> = rows.iter().map(text).collect();
+                assert!(lines.iter().any(|line| line == "Status"));
+                assert!(lines.iter().any(|line| line == "  a long status with"));
+            }
+        }
+    }
+
+    #[test]
+    fn code_wraps_keep_tabs_indentation_and_literal_spaces_distinct_from_prose() {
+        let document = Document::parse(
+            "```rust\n\tif 界 {\n\t\tcall(\"a  b Cafe\u{301}\");\n\t}\n```\n\nordinary words wrap here",
+        );
+        for width in [1, 2, 3, 12, 32] {
+            let rows = document.wrap(width);
+            let mut logical = String::new();
+            for row in &rows {
+                assert!(text_width(&text(row)) <= width);
+                let code = row.runs.iter().any(|run| run.style.fenced_code);
+                if code {
+                    for run in row.runs.iter().filter(|run| !run.style.marker) {
+                        logical.push_str(run.text);
+                    }
+                    if row.join_spaces.is_none() {
+                        logical.push('\n');
+                    }
+                }
+            }
+            let wide = if width == 1 { "�" } else { "界" };
+            assert_eq!(
+                logical,
+                format!("    if {wide} {{\n        call(\"a  b Cafe\u{301}\");\n    }}\n")
+            );
+            if width == 12 {
+                assert!(rows.iter().any(|row| text(row).starts_with("↪ ")));
+            }
+        }
+    }
+
+    #[test]
+    fn only_resolved_attachment_images_replace_alt_text_in_source_order() {
+        let document = Document::parse(
+            "Before ![diagram 界](attachment:owned) after.\n\n![missing](attachment:missing)\n\n![remote](https://example.test/no-fetch.png)\n\nAfter",
+        );
+        assert_eq!(document.images().len(), 2);
+        let mut layout = Layout::default();
+        document.layout_illustrations(24, &mut layout, |image| (image == 0).then_some(7));
+        let block = &layout.illustrations()[0];
+        assert_eq!(block.rows.len(), 7);
+        assert_eq!(block.image, 0);
+        assert!(
+            document
+                .row(&layout, block.rows.start)
+                .unwrap()
+                .runs()
+                .next()
+                .is_none()
+        );
+        let lines: Vec<String> = (0..layout.len())
+            .map(|index| {
+                document
+                    .row(&layout, index)
+                    .unwrap()
+                    .runs()
+                    .map(|run| run.text)
+                    .collect()
+            })
+            .collect();
+        assert!(lines.iter().position(|line| line == "Before ").unwrap() < block.rows.start);
+        assert!(lines.iter().position(|line| line == " after.").unwrap() >= block.rows.end);
+        assert!(lines.iter().any(|line| line == "[image: missing]"));
+        assert!(lines.iter().any(|line| line == "[image: remote]"));
+        assert_eq!(document.images()[0].alt_text, "[image: diagram 界]");
     }
 }

@@ -13,7 +13,8 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from capture import Host, Session, spawn_spec
-from composer import Surface
+from composer import Surface, pasted_preview
+from attachments import png
 from runtime import OwnedProcesses, digest, native, private_environment, start_display, write_json
 
 
@@ -70,6 +71,12 @@ def posted(text: str, marker: str) -> bool:
         label in text for label in ("Normal chrome", "Fancy chrome requested", "Details")
     )
 
+def presentation(surface: Surface, mode: str) -> None:
+    surface.key("ctrl+b")
+    surface.key("g")
+    label = "Normal chrome" if mode == "plain" else "Fancy chrome requested"
+    surface.screen(lambda text: label in text, f"Applied {mode} presentation")
+
 
 
 def run(pair: Path, evidence: Path, label: str) -> None:
@@ -97,10 +104,8 @@ def run(pair: Path, evidence: Path, label: str) -> None:
             surface.screen(lambda text: marker in text, f"Pasted complete {name} draft")
             surface.key("Return")
             surface.screen(lambda text: posted(text, marker), f"Posted {name}")
-            for mode in ("fancy", "plain"):
-                if mode == "plain":
-                    surface.key("ctrl+b")
-                    surface.key("g")
+            for mode in ("plain", "fancy"):
+                presentation(surface, mode)
                 for width in (140, 96):
                     before = surface.output.stat().st_size
                     surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", str(width), "--height", "48")
@@ -109,9 +114,26 @@ def run(pair: Path, evidence: Path, label: str) -> None:
                                           f"Complete {name} at {width} columns")
                     surface.capture(f"{name}-{mode}-{width}", text)
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", "140", "--height", "48")
-                if mode == "plain":
-                    surface.key("ctrl+b")
-                    surface.key("g")
+        workspace = session.registry()["workspaces"][0]["id"]
+        source = root / "illustration.png"
+        source.write_bytes(png("markdown"))
+        probe = native(pair / "markdown_fixture")
+        seeded = owned.command([probe, session.endpoint, workspace, source])
+        receipt = json.loads(seeded.stdout)
+        surface.screen(lambda text: posted(text, "Illustration complete."), "Inline illustration post")
+        result["illustration"] = receipt
+        for mode in ("plain", "fancy"):
+            presentation(surface, mode)
+            for width in (140, 96):
+                surface.rc("resize-os-window", "--action", "resize", "--unit", "cells",
+                           "--width", str(width), "--height", "48")
+                content = surface.screen(lambda text: posted(text, "Illustration complete."),
+                                         "Complete inline illustration")
+                proof = pasted_preview(surface, content, full_height=True)
+                if proof["size_px"][0] < 100:
+                    raise RuntimeError(f"Only a thumbnail appeared, not an inline illustration: {proof}")
+                result[f"inline-{mode}-{width}"] = proof
+                surface.capture(f"inline-{mode}-{width}")
         surface.key("ctrl+b")
         surface.key("d")
         if surface.terminal.wait(timeout=20) != 0:
@@ -121,6 +143,9 @@ def run(pair: Path, evidence: Path, label: str) -> None:
         result["passed"] = True
     finally:
         result["cleanup"] = owned.close()["survivors"]
+        for name in ("terminal.in", "terminal.out"):
+            if (root / name).exists():
+                shutil.copyfile(root / name, evidence / name)
         write_json(evidence / "result.json", result)
         shutil.rmtree(root)
 
