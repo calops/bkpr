@@ -7,7 +7,7 @@ use crate::{
 };
 use bkpr_protocol::{Frame, ImageKey, Size};
 
-/// Shared outer, title and body geometry, including the complete graphical ownership clip.
+/// Shared untitled body geometry, including the complete graphical ownership clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     outer: Rect,
@@ -21,9 +21,9 @@ impl Layout {
         width.saturating_sub(2 * Self::inset(width))
     }
 
-    /// Natural height for a first-row title, body rows and bottom lip.
+    /// Natural height for body rows and the bottom lip.
     pub fn height(rows: usize) -> u16 {
-        rows.saturating_add(2).min(usize::from(u16::MAX)) as u16
+        rows.saturating_add(1).min(usize::from(u16::MAX)) as u16
     }
 
     fn inset(width: u16) -> u16 {
@@ -31,7 +31,7 @@ impl Layout {
     }
 
     /// Place against the bottom of `area`; no text, hit region or shadow may escape it.
-    /// Returns `None` when a complete title and one content row cannot fit.
+    /// Returns `None` when a complete content row and bottom lip cannot fit.
     pub fn bottom(area: Rect, width: u16, max_height: u16, rows: usize) -> Option<Self> {
         if rows == 0 {
             return None;
@@ -47,9 +47,9 @@ impl Layout {
     }
 
     /// Derive the same content and hit geometry from an already bounded footprint.
-    /// Returns `None` when fewer than three columns or three rows are available.
+    /// Returns `None` when fewer than three columns or two rows are available.
     pub fn new(outer: Rect) -> Option<Self> {
-        if outer.width < 3 || outer.height < 3 {
+        if outer.width < 3 || outer.height < 2 {
             return None;
         }
         let inset = Self::inset(outer.width);
@@ -59,11 +59,7 @@ impl Layout {
             width: Self::body_width(outer.width),
             height: outer.height - 1,
         };
-        let body = Rect {
-            y: interior.y.saturating_add(1),
-            height: interior.height - 1,
-            ..interior
-        };
+        let body = interior;
         Some(Self {
             outer,
             interior,
@@ -75,11 +71,11 @@ impl Layout {
     pub fn outer(self) -> Rect {
         self.outer
     }
-    /// Content rectangle below the title, identical in both presentation modes.
+    /// Untitled content rectangle, identical in both presentation modes.
     pub fn body(self) -> Rect {
         self.body
     }
-    /// Title and content rectangle, excluding the chrome.
+    /// Content rectangle excluding the chrome and bottom lip.
     pub fn interior(self) -> Rect {
         self.interior
     }
@@ -173,7 +169,6 @@ struct Painted {
     revision: (u64, usize),
     theme: u64,
     material: Option<ImageKey>,
-    title: String,
     trailing: String,
 }
 
@@ -203,66 +198,59 @@ impl Popup {
         &mut self,
         context: &RenderContext<'_>,
         layout: Layout,
-        title: &str,
         revision: u64,
         rows: &[String],
         roles: &[RoleSpan],
     ) {
-        self.paint(
-            context,
-            layout,
-            title,
-            "",
-            (revision, 0),
-            |frame, area, theme| {
-                for (index, row) in rows.iter().take(usize::from(area.height)).enumerate() {
-                    label(
-                        frame,
-                        theme,
-                        Rect {
-                            y: area.y + index as u16,
-                            height: 1,
-                            ..area
-                        },
-                        row,
-                        Role::Base,
-                    );
+        self.paint(context, layout, "", (revision, 0), |frame, area, theme| {
+            for (index, row) in rows.iter().take(usize::from(area.height)).enumerate() {
+                label(
+                    frame,
+                    theme,
+                    Rect {
+                        y: area.y + index as u16,
+                        height: 1,
+                        ..area
+                    },
+                    row,
+                    Role::Base,
+                );
+            }
+            for span in roles {
+                let rect = span.rect;
+                if rect.y >= area.height || rect.x >= area.width {
+                    continue;
                 }
-                for span in roles {
-                    let rect = span.rect;
-                    if rect.y >= area.height || rect.x >= area.width {
-                        continue;
-                    }
-                    style(
-                        frame,
-                        Rect {
-                            x: area.x + rect.x,
-                            y: area.y + rect.y,
-                            width: rect.width.min(area.width - rect.x),
-                            height: rect.height.min(area.height - rect.y),
-                        },
-                        theme,
-                        span.role,
-                    );
-                }
-            },
-        );
+                style(
+                    frame,
+                    Rect {
+                        x: area.x + rect.x,
+                        y: area.y + rect.y,
+                        width: rect.width.min(area.width - rect.x),
+                        height: rect.height.min(area.height - rect.y),
+                    },
+                    theme,
+                    span.role,
+                );
+            }
+        });
     }
 
     /// Paint a generic metric viewport through the same popup frame and skin as text bodies.
-    pub fn metrics<'r>(
+    pub fn metrics<'r, I>(
         &mut self,
         context: &RenderContext<'_>,
         layout: metric_card::Layout,
-        title: &str,
         revision: u64,
-        rows: impl IntoIterator<Item = metric_card::Row<'r>>,
-    ) {
+        rows: I,
+    ) where
+        I: IntoIterator<Item = metric_card::Row<'r>>,
+        I::IntoIter: Clone,
+    {
         let layout = layout.local();
         self.paint(
             context,
             layout.popup(),
-            title,
             layout.indicator(),
             (revision, layout.visible().start),
             |frame, _, theme| {
@@ -275,7 +263,6 @@ impl Popup {
         &mut self,
         context: &RenderContext<'_>,
         layout: Layout,
-        title: &str,
         trailing: &str,
         revision: (u64, usize),
         paint: impl FnOnce(&mut Frame, Rect, &Theme),
@@ -302,7 +289,6 @@ impl Popup {
                 && old.revision == revision
                 && old.theme == context.theme.revision()
                 && old.material == material
-                && old.title == title
                 && old.trailing == trailing
         });
         if unchanged {
@@ -321,31 +307,15 @@ impl Popup {
             cell.hyperlink = None;
             cell.style.clone_from(theme.style(Role::Panel));
         }
-        let header = Rect {
-            height: 1,
-            ..layout.interior
-        };
-        let reserve = u16::from(!trailing.is_empty());
-        let (_, title_width) = caption_prefix(title, header.width.saturating_sub(2 * reserve));
-        label(
-            &mut self.frame,
-            theme,
-            Rect {
-                x: header.x + header.width.saturating_sub(title_width) / 2,
-                width: title_width,
-                ..header
-            },
-            title,
-            Role::Title,
-        );
-        if reserve > 0 {
+        if !trailing.is_empty() {
             label(
                 &mut self.frame,
                 theme,
                 Rect {
-                    x: header.x + header.width - 1,
+                    x: layout.body.x + layout.body.width - 1,
+                    y: layout.body.y + layout.body.height,
                     width: 1,
-                    ..header
+                    height: 1,
                 },
                 trailing,
                 Role::Muted,
@@ -357,7 +327,6 @@ impl Popup {
             revision,
             theme: theme.revision(),
             material,
-            title: title.into(),
             trailing: trailing.into(),
         });
     }

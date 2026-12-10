@@ -1188,7 +1188,6 @@ mod tests {
         card.metrics(
             &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
             layout,
-            "Allowances",
             1,
             rows,
         );
@@ -1199,7 +1198,6 @@ mod tests {
         card.metrics(
             &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
             layout,
-            "Allowances",
             1,
             rows,
         );
@@ -1230,7 +1228,6 @@ mod tests {
         card.metrics(
             &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
             layout,
-            "Allowances",
             1,
             rows,
         );
@@ -1240,7 +1237,6 @@ mod tests {
         card.metrics(
             &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
             layout,
-            "Allowances",
             1,
             rows,
         );
