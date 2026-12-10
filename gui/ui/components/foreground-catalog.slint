@@ -6,7 +6,7 @@ import { SessionCard, SessionFixture, SessionWorkspace } from "session-card.slin
 import { Theme } from "theme.slint";
 import { RouteCard } from "route-card.slint";
 import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
-import { UsageCard, UsageAccountRow } from "usage-card.slint";
+import { UsageCard, UsageAccountRow, UsageRequirementRow } from "usage-card.slint";
 
 export enum CatalogRoute { sessions, manage, settings, opening-session, workspaces, pane }
 
@@ -68,6 +68,7 @@ export component ForegroundCatalog inherits Rectangle {
     in property <CatalogSessions> sessions;
     in property <CatalogOverview> overview;
     in property <[UsageAccountRow]> usage-accounts;
+    in property <[UsageRequirementRow]> usage-requirements;
     in-out property <bool> usage-expanded;
     callback toggle-usage(bool);
     in property <string> usage-notice;
@@ -534,6 +535,7 @@ export component ForegroundCatalog inherits Rectangle {
                 }
                 if !root.showing-opening: UsageCard {
                     accounts: root.usage-accounts;
+                    requirements: root.usage-requirements;
                     notice: root.usage-notice;
                     cached: root.usage-cached;
                     enabled: workspace-list.enabled;

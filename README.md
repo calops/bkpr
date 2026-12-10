@@ -310,10 +310,14 @@ Used-fraction bars are green, yellow from 50%, and red from 80%; applications
 can supply another named threshold policy. Account labels appear only for
 multiple distinct identities per provider, including source-local unknown credentials.
 The overview has no focused harness, so fresh observations keep their severity
-colors regardless of a publisher's credential selection. Stale and cached rows
-remain visible but muted; unknown usage never means zero. Relative labels advance
+colors regardless of a publisher's credential selection. Cached observations stay
+visible but muted during observer failure/reconnect; confirmed closed harnesses disappear.
+Unknown usage never means zero. Relative labels advance
 only at their next displayed-unit deadline while expanded and visible. The connected
 overview subscribes only in the foreground. Synthetic offline observations never contact a provider.
+Native API/version requirements remain source-qualified, including sources with no
+account observations; an unidentified installed version stays explicitly unknown.
+These warnings do not turn provider/authentication failures into upgrade advice.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.
