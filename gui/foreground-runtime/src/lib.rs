@@ -4,7 +4,7 @@ mod browser;
 mod clipboard;
 mod input;
 mod settings;
-pub use bkpr_foreground_transport::ClipboardAccess;
+pub use bkpr_foreground_transport::ConsentAccess;
 pub use browser::{PaneBrowser, PushChallenge, PushDistributor, PushPlatform, PushTap};
 pub use clipboard::ClipboardPlatform;
 pub use settings::SavedHost;

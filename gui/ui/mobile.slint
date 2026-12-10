@@ -91,6 +91,7 @@ component PhoneWindow inherits Window {
     out property <BackPage> motion-page: root.back-motion == BackMotion.idle ? root.back-page : root.back-origin;
     out property <bool> can-handle-back: root.back-page != BackPage.none;
     private property <bool> back-started-with-keyboard;
+    private property <bool> back-key-pending;
     out property <bool> navigation-ready: root.back-motion != BackMotion.committing;
     // Keep platform ownership separate from the painted transition. If an
     // async route change drops the preview, its late invoke must not pop a new page.
@@ -118,13 +119,14 @@ component PhoneWindow inherits Window {
         || (root.back-motion == BackMotion.committing && root.back-travel >= 1 && root.page-openness <= 0);
     changed back-finished => { if (root.back-finished) { root.abort-back(); } }
     changed back-page => {
+        root.back-key-pending = false;
         if (root.back-motion != BackMotion.idle && root.back-page !=
             (root.back-motion == BackMotion.committing ? root.back-destination : root.back-origin)) {
             root.abort-back();
         }
     }
     changed back-allowed => {
-        if (!root.back-allowed) { root.abort-back(); }
+        if (!root.back-allowed) { root.back-key-pending = false; root.abort-back(); }
     }
 
     protected function abort-back() {
@@ -138,11 +140,13 @@ component PhoneWindow inherits Window {
     }
 
     protected function interrupt-back() {
+        root.back-key-pending = false;
         root.gesture-pending = false;
         root.abort-back();
     }
 
     protected function invalidate-back-preview() {
+        root.back-key-pending = false;
         if (root.back-motion != BackMotion.committing) { root.abort-back(); }
     }
 
@@ -248,14 +252,18 @@ component PhoneWindow inherits Window {
             focus-on-tab-navigation: false;
             capture-key-pressed(event) => {
                 if (event.text != Key.Back || root.native-back-enabled || !root.can-handle-back) { return reject; }
-                if (!event.repeat) { root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px; }
+                if (!event.repeat) {
+                    root.back-key-pending = root.back-allowed;
+                    root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px;
+                }
                 return accept;
             }
             capture-key-released(event) => {
                 if (event.text == Key.Back && !root.native-back-enabled && root.can-handle-back) {
                     if (root.back-started-with-keyboard || root.virtual-keyboard-size.height > 0px) { root.focus-navigation(); }
-                    else { root.request-back(); }
+                    else if (root.back-key-pending) { root.request-back(); }
                     root.back-started-with-keyboard = false;
+                    root.back-key-pending = false;
                     return accept;
                 }
                 return reject;
@@ -832,6 +840,7 @@ export component ForegroundPane inherits PhoneWindow {
         if (root.backend-prompt-open) { consent.focus-dialog(); }
         else { root.focus-pane-or-navigation(); }
     }
+    changed backend-prompt-key => { root.invalidate-back-preview(); }
     in property <bool> can-connect: true;
     in property <string> message: "Connecting to pane…";
     in property <string> key-fingerprint;

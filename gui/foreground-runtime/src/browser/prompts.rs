@@ -1,12 +1,15 @@
 use super::{PaneBrowser, SessionEntry};
-use crate::{EndpointRequest, FiniteWork};
+use crate::{ConsentAccess, EndpointRequest, FiniteWork};
 use anyhow::{Context, Result};
 use bkpr_foreground_transport::{RoleApproval, RoleDecision, watch_role_approvals};
 use slint::Model;
 use std::{
     collections::{HashMap, VecDeque},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -15,7 +18,7 @@ struct Target {
     host: String,
     endpoint: Arc<EndpointRequest>,
     session: SessionEntry,
-    eligibility: Arc<()>,
+    eligibility: Arc<AtomicBool>,
 }
 
 impl Target {
@@ -33,6 +36,7 @@ impl Target {
 struct Source {
     target: Target,
     generation: u64,
+    access: ConsentAccess,
     decisions: mpsc::Sender<RoleDecision>,
 }
 
@@ -69,6 +73,9 @@ impl Prompts {
     /// Withdraw current observations and decisions without changing window focus eligibility.
     pub(super) fn stop(&mut self) {
         if let Some(desired) = &self.desired {
+            for target in desired.borrow().iter() {
+                target.eligibility.store(false, Ordering::Release);
+            }
             desired.send_replace(Vec::new());
         }
         self.pending.clear();
@@ -181,7 +188,7 @@ impl PaneBrowser {
                             host: catalog.row.id.to_string(),
                             endpoint: catalog.endpoint.clone(),
                             session: session.clone(),
-                            eligibility: Arc::new(()),
+                            eligibility: Arc::new(AtomicBool::new(true)),
                         })
                 })
                 .collect::<Vec<_>>()
@@ -196,6 +203,11 @@ impl PaneBrowser {
         let mut prompts = self.prompts.borrow_mut();
         if let Some(desired) = &prompts.desired {
             let previous = desired.borrow();
+            for old in previous.iter() {
+                if !targets.iter().any(|target| old.same(target)) {
+                    old.eligibility.store(false, Ordering::Release);
+                }
+            }
             for target in &mut targets {
                 if let Some(old) = previous.iter().find(|old| old.same(target)) {
                     *target = old.clone();
@@ -317,6 +329,7 @@ impl PaneBrowser {
         if prompts.deciding.is_none() && self.project_clipboard_prompt() {
             return;
         }
+        self.view.set_backend_prompt_error("".into());
         self.view.set_backend_prompt_notice(false);
         let Some((source, approval)) = prompts
             .deciding
@@ -387,6 +400,7 @@ impl PaneBrowser {
             .decisions
             .try_send(RoleDecision {
                 approval: approval.clone(),
+                access: source.access.clone(),
                 approve,
                 receipt,
             })
@@ -476,6 +490,7 @@ async fn watch_targets(
             let (stop, cancelled) = watch::channel(false);
             let (decisions, commands) = mpsc::channel(1);
             let source = Arc::new(Source {
+                access: ConsentAccess::new(target.eligibility.clone()),
                 target: target.clone(),
                 generation,
                 decisions,
@@ -509,3 +524,6 @@ async fn watch_targets(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,5 @@
 use super::{Page, PaneBrowser};
-use crate::{ClipboardAccess, ClipboardPlatform, FiniteWork};
+use crate::{ClipboardPlatform, ConsentAccess, FiniteWork};
 use anyhow::{Context, Result};
 use bkpr_foreground_transport::{
     ClipboardDecision, ClipboardOperation, ClipboardPending, ClipboardReceiver, ClipboardResponse,
@@ -31,7 +31,7 @@ pub(super) struct Clipboard {
     pending: Option<Arc<ClipboardPending>>,
     inflight: Option<Arc<ClipboardPending>>,
     answered: Option<String>,
-    access: Option<ClipboardAccess>,
+    access: Option<ConsentAccess>,
     notice: Option<String>,
     observer: Option<slint::JoinHandle<()>>,
     receipt: Option<slint::JoinHandle<()>>,
@@ -278,7 +278,7 @@ impl PaneBrowser {
                 owner.project_role_prompt();
             }
         });
-        let access = ClipboardAccess::new(source.foreground.clone());
+        let access = ConsentAccess::new(source.foreground.clone());
         clipboard.access = Some(access.clone());
         if !approve {
             drop(clipboard);

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bkpr_foreground_transport::{ClipboardAccess, ClipboardRequest, ClipboardResponse};
+use bkpr_foreground_transport::{ClipboardRequest, ClipboardResponse, ConsentAccess};
 
 /// Native clipboard I/O performed off the event thread after explicit user consent.
 pub trait ClipboardPlatform: Send + Sync + 'static {
@@ -10,6 +10,6 @@ pub trait ClipboardPlatform: Send + Sync + 'static {
     fn perform(
         &self,
         request: &ClipboardRequest,
-        access: &ClipboardAccess,
+        access: &ConsentAccess,
     ) -> Result<ClipboardResponse>;
 }

@@ -12,3 +12,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+bkpr-protocol = { path = "../../crates/bkpr-protocol" }

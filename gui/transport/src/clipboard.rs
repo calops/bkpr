@@ -1,44 +1,11 @@
-use super::{MAX_ACK, NativeClient, control_payload, native_payload};
+use super::{ConsentAccess, MAX_ACK, NativeClient, control_payload, native_payload};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ClipboardPending, ClipboardResponse, Operation, PaneRequest};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::timeout,
 };
-
-/// Cancellation fence for one clipboard decision and its original foreground pane.
-#[derive(Clone)]
-pub struct ClipboardAccess {
-    foreground: Arc<AtomicBool>,
-    current: Arc<AtomicBool>,
-}
-
-impl ClipboardAccess {
-    /// Bind one explicit decision to the original pane's foreground lifetime.
-    pub fn new(foreground: Arc<AtomicBool>) -> Self {
-        Self {
-            foreground,
-            current: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    /// Whether the original pane is foregrounded and this decision has not been revoked.
-    pub fn is_current(&self) -> bool {
-        self.foreground.load(Ordering::Acquire) && self.current.load(Ordering::Acquire)
-    }
-
-    /// Fence any subsequent OS or native-response dispatch for this request.
-    pub fn revoke(&self) {
-        self.current.store(false, Ordering::Release);
-    }
-}
 
 /// One response to the exact pending request displayed by the foreground client.
 /// Dropping the receipt cancels dispatch where it has not already begun.
@@ -46,7 +13,7 @@ pub struct ClipboardDecision {
     /// Original immutable request, including its view and correlation identity.
     pub pending: Arc<ClipboardPending>,
     /// Original pane and request permission, rechecked immediately before native dispatch.
-    pub access: ClipboardAccess,
+    pub access: ConsentAccess,
     /// Exact MIME bytes or an explicit failure; remembered permissions are not supported.
     pub response: ClipboardResponse,
     /// Backend acceptance, not evidence that the application consumed clipboard contents.

@@ -1,6 +1,6 @@
 use crate::back::with_activity;
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{ClipboardAccess, ClipboardPlatform};
+use bkpr_foreground_runtime::{ClipboardPlatform, ConsentAccess};
 use bkpr_protocol::{
     ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardRequest, ClipboardResponse,
     ClipboardResult, MAX_INPUT_BYTES,
@@ -58,7 +58,7 @@ impl ClipboardPlatform for SystemClipboard {
     fn perform(
         &self,
         request: &ClipboardRequest,
-        access: &ClipboardAccess,
+        access: &ConsentAccess,
     ) -> Result<ClipboardResponse> {
         ensure!(access.is_current(), "clipboard access revoked");
         if request.location != ClipboardLocation::Standard || request.paste_offer_id.is_some() {

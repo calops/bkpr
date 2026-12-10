@@ -37,8 +37,8 @@ export component ConsentDialog inherits Rectangle {
                 }
                 return accept;
             }
-            if (event.text == Key.Escape && !root.busy) {
-                root.decide(false);
+            if (event.text == Key.Escape) {
+                if (!root.busy && !event.repeat) { root.decide(false); }
                 return accept;
             }
             return accept;

@@ -239,7 +239,13 @@ The connected emulator exercise seeds 65 posts in `#desk`, opens the latest hist
 
 ### Backend confirmations
 
-Foreground attached sessions subscribe to native role approvals without opening a terminal. The shared consent dialog binds its buttons to the exact displayed request and decision generation. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
+Foreground attached sessions subscribe to native role approvals without opening a terminal. The shared consent dialog binds its buttons and dismissal inputs to the exact displayed request and decision generation. Source retirement synchronously revokes queued decisions before asynchronous teardown; transport rechecks that fence at native dispatch. Held Back, legacy Back releases and repeated Escape cannot dismiss a replacement prompt. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
+
+Headless regressions cover queued role decisions retired while awaiting a native stream, synchronous focus revocation, dismissal replacement and cross-kind dialog errors:
+
+```sh
+nix develop .#mobile -c cargo test --manifest-path gui/Cargo.toml --workspace prompts::tests
+```
 
 After building the native pair and Linux foreground client, the private real-SSH role exercise verifies approval, denial and a held press across prompt replacement:
 

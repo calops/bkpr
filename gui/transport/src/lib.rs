@@ -41,6 +41,7 @@ use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 mod catalog;
 mod chat;
 mod clipboard;
+mod consent;
 mod enrollment;
 mod observer;
 mod pane_input;
@@ -69,9 +70,8 @@ pub use chat::{
     MessagePresentation, PostOutcome, download_attachment, list_workspace_channels, new_post_key,
     post_channel, read_attachment_preview, read_channel_history, watch_channel,
 };
-pub use clipboard::{
-    ClipboardAccess, ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel,
-};
+pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
+pub use consent::ConsentAccess;
 pub use enrollment::enroll_ssh_key;
 pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
 pub use pane_input::{
