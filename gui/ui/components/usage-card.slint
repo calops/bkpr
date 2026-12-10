@@ -1,0 +1,96 @@
+import { ActionSurface, CardReveal, Panel, SectionTitle, CardDivider } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct UsageWindowRow {
+    id: string,
+    label: string,
+    amounts: string,
+    reset: string,
+    duration: string,
+}
+
+export struct UsageAccountRow {
+    provider-id: string,
+    account-key: string,
+    provider: string,
+    account: string,
+    source: string,
+    status: string,
+    windows: [UsageWindowRow],
+}
+
+export component UsageCard inherits Panel {
+    in property <[UsageAccountRow]> accounts;
+    in property <string> notice;
+    in property <bool> enabled: true;
+    in-out property <bool> expanded;
+    callback reveal(length, length);
+    callback toggled(bool);
+    preferred-height: contents.preferred-height;
+    contents := VerticalLayout {
+        padding: 14px; spacing: 8px;
+        ActionSurface {
+            height: 44px;
+            enabled: root.enabled;
+            label: root.expanded ? "Hide provider usage" : "Show provider usage";
+            activated => { root.expanded = !root.expanded; root.toggled(root.expanded); }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+            HorizontalLayout {
+                spacing: 8px;
+                SectionTitle { text: "Provider usage"; vertical-alignment: center; horizontal-stretch: 1; }
+                Text {
+                    text: root.expanded ? "Hide" : "Show";
+                    color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                }
+            }
+        }
+        if root.notice != "": Text {
+            text: root.notice; color: Theme.secondary; font-size: 13px;
+            wrap: word-wrap; min-width: 0px;
+        }
+        CardReveal {
+            expanded: root.expanded;
+            content-height: accounts.preferred-height;
+            accounts := VerticalLayout {
+                width: parent.width; height: self.preferred-height;
+                spacing: 10px;
+                for account[index] in root.accounts: VerticalLayout {
+                    spacing: 6px;
+                    if index > 0: CardDivider {}
+                    SectionTitle { text: account.provider; }
+                    if account.account != "": Text {
+                        text: account.account; color: Theme.ink; font-size: 14px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: account.source; color: Theme.muted; font-size: 12px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: account.status; color: Theme.secondary; font-size: 12px;
+                        wrap: word-wrap; min-width: 0px;
+                    }
+                    for window in account.windows: VerticalLayout {
+                        spacing: 3px;
+                        Text {
+                            text: window.label; color: Theme.ink; font-size: 14px; font-weight: 600;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.amounts; color: Theme.ink; font-size: 14px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.reset; color: Theme.secondary; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.duration != "": Text {
+                            text: window.duration; color: Theme.muted; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

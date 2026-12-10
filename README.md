@@ -302,6 +302,13 @@ Resizing the preview scales that recorded grid; it does not reflow it or resize 
 To regenerate the recording with the pinned native engine prepared, run
 `nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
 the checked-in scene and don't need Ghostty.
+**Provider usage** above the workspace cards expands to show passive native-harness
+observations. Each source retains every reported allowance window, its units,
+reset time and observation timestamp. Account labels appear only when that
+provider has multiple accounts. Source-ended observations and cached views stay
+explicitly marked; unknown or unavailable usage never means zero. The connected
+overview subscribes only while visible in the foreground. The offline preview
+uses synthetic observations and never contacts a provider.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.
