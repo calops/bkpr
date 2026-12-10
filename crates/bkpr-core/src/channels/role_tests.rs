@@ -710,6 +710,7 @@ fn version_seventeen_upgrade_retries_archive_recovery_without_rewriting_settled_
          BEGIN SELECT RAISE(ABORT, 'blocked archive recovery'); END;
          CREATE TRIGGER preserve_settled BEFORE UPDATE ON channel_batches WHEN OLD.outcome IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'settled wake rewritten'); END;
+         ALTER TABLE posts DROP COLUMN reply_acknowledged;
          PRAGMA user_version=17;",
     );
     let f = f.reopen();

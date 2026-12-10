@@ -444,6 +444,7 @@ mod tests {
                         reply_to: None,
                         attachments: vec![],
                         source: None,
+                        acknowledge_reply: false,
                     },
                 },
             },

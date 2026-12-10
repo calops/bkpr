@@ -372,14 +372,29 @@ fn v9(root: &Path, snapshot: &Value) -> ChannelId {
         source: None,
         role: None,
     };
-    insert_post(
+    tx.execute(
+        "INSERT INTO posts(id,channel_id,sequence,author_id,request_key,fingerprint,summary,body,wake_count,attention)
+         VALUES(?1,?2,1,?3,?4,X'',?5,?6,1,0)",
+        params![
+            message.id.as_ref(),
+            channel.as_ref(),
+            message.author.id.as_ref(),
+            format!("\u{1}{}", message.id.as_ref()),
+            serde_json::to_string(&message).unwrap(),
+            "canonical SQLite body \r\nλ",
+        ],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE channels SET last_sequence=1 WHERE id=?1",
+        [channel.as_ref()],
+    )
+    .unwrap();
+    super::super::add_change(
         &tx,
         &channel,
-        &message,
-        &format!("\u{1}{}", message.id.as_ref()),
-        &[],
-        "canonical SQLite body \r\nλ",
-        (1, false),
+        bkpr_protocol::channels::ChannelChangeKind::Post,
+        None,
     )
     .unwrap();
     tx.execute(

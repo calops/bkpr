@@ -389,6 +389,7 @@ table ChannelPost {
   attachments:[string] (required);
   mention_spans:[ChannelMentionSpan];
   source:ChannelSource;
+  acknowledge_reply:bool;
 }
 table ChannelCursor { channel_id:string (required); sequence:ulong; }
 table ChannelRequestList {
@@ -1104,11 +1105,16 @@ table ChannelResponseMembers {
   next_after:string;
 }
 table ChannelResponseChannel { channel:ChannelSummary (required); }
+table ChannelReplyAck {
+  message_id:string (required);
+  acknowledged:bool;
+}
 table ChannelResponsePosted {
   message:ChannelMessageSummary (required);
   wake_count:uint;
   attention:bool;
   channel_id:string;
+  reply_ack:ChannelReplyAck;
 }
 table ChannelResponseHistory {
   messages:[ChannelMessage] (required);

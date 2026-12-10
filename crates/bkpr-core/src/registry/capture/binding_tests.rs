@@ -121,6 +121,7 @@ fn send(to: &CaptureGrant, key: &str) -> AgentRequest {
             reply_to: None,
             attachments: Vec::new(),
             source: None,
+            acknowledge_reply: false,
         }),
     }
 }
@@ -241,6 +242,52 @@ fn guarded_channel_reads_posts_and_title_updates_are_fenced_at_the_consumer() {
         let who = own_call(&f, AgentRequest::Whoami { detail: true }).unwrap();
         assert_ne!(who["title"], "must-not-commit");
     }
+}
+
+#[test]
+fn direct_reply_ack_does_not_adopt_retired_binding_delivery() {
+    let f = ControlFixture::new();
+    bind(&f, "root-A");
+    let (other, peer) = other(&f);
+    let registry = &f.fixture.registry;
+    let receive = |key| {
+        let incoming = call(registry, &other, &peer, None, send(&f.grant, key)).unwrap();
+        let (channel_id, message_id) = delivery(&incoming);
+        own_call(
+            &f,
+            AgentRequest::ChannelRead {
+                channel_id,
+                message_id: message_id.clone(),
+                offset: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap();
+        message_id
+    };
+    let reply = |key, message_id| {
+        let mut request = send(&other, key);
+        let AgentRequest::ChannelDirectPost { post, .. } = &mut request else {
+            unreachable!();
+        };
+        post.reply_to = Some(message_id);
+        post.acknowledge_reply = true;
+        request
+    };
+    let stale = guard(&f);
+    let prior = reply("stale-reply", receive("prior"));
+    conditional_bind(&f, "root-A", snapshot(&f).revision);
+    assert!(call(registry, &f.grant, &f.peer, Some(stale), prior.clone()).is_err());
+    assert!(own_call(&f, prior).is_err());
+
+    let parent = receive("fresh");
+    let fresh = reply("fresh-reply", parent.clone());
+    let receipt = own_call(&f, fresh.clone()).unwrap();
+    assert_eq!(
+        receipt["reply_ack"],
+        json!({"message_id": parent, "acknowledged": true}),
+    );
+    assert_eq!(own_call(&f, fresh).unwrap(), receipt);
 }
 
 #[test]

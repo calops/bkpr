@@ -450,6 +450,7 @@ impl Draft {
             reply_to: self.reply_to.clone(),
             attachments: Vec::new(),
             source: None,
+            acknowledge_reply: false,
         };
         Ok(match coordinator_grant_id {
             Some(grant) => ChannelRequest::PostUserWithCoordinator {

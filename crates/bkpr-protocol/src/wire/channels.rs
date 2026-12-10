@@ -607,11 +607,31 @@ pub(super) fn write_response(
             message,
             wake_count,
             attention,
+            reply_ack,
         } => {
+            let reply_ack = reply_ack
+                .as_ref()
+                .map(|ack| {
+                    budget.node(1)?;
+                    ensure!(
+                        message.reply_to.as_ref() == Some(&ack.message_id),
+                        "channel reply acknowledgment does not match the reply target"
+                    );
+                    valid_id(ack.message_id.as_ref())?;
+                    let id = write_text(b, ack.message_id.as_ref(), budget)?;
+                    Ok(g::ChannelReplyAck::create(b, id, ack.acknowledged))
+                })
+                .transpose()?;
             let message = write_message(b, message, None, budget, 1)?;
             let channel_id = write_reply_id(b, channel_id.as_ref(), budget)?;
-            let offset =
-                g::ChannelResponsePosted::create(b, message, *wake_count, *attention, channel_id);
+            let offset = g::ChannelResponsePosted::create(
+                b,
+                message,
+                *wake_count,
+                *attention,
+                channel_id,
+                reply_ack,
+            );
             G::create_channel_response_posted(b, offset)
         }
         ChannelResponse::History {
@@ -770,12 +790,31 @@ pub(super) fn read_response(
         R::ChannelResponseChannel(v) => ChannelResponse::Channel {
             channel: read_summary(v.channel()?, budget, 1)?,
         },
-        R::ChannelResponsePosted(v) => ChannelResponse::Posted {
-            channel_id: read_optional_id(v.channel_id()?, ChannelId, budget)?,
-            message: read_message(v.message()?, None, budget, 1)?,
-            wake_count: v.wake_count()?,
-            attention: v.attention()?,
-        },
+        R::ChannelResponsePosted(v) => {
+            let message = read_message(v.message()?, None, budget, 1)?;
+            let reply_ack = v
+                .reply_ack()?
+                .map(|ack| {
+                    budget.node(1)?;
+                    let message_id = MessageId(read_id(ack.message_id()?, budget)?);
+                    ensure!(
+                        message.reply_to.as_ref() == Some(&message_id),
+                        "channel reply acknowledgment does not match the reply target"
+                    );
+                    Ok(ChannelReplyAck {
+                        message_id,
+                        acknowledged: ack.acknowledged()?,
+                    })
+                })
+                .transpose()?;
+            ChannelResponse::Posted {
+                channel_id: read_optional_id(v.channel_id()?, ChannelId, budget)?,
+                message,
+                wake_count: v.wake_count()?,
+                attention: v.attention()?,
+                reply_ack,
+            }
+        }
         R::ChannelResponseHistory(v) => {
             let mut remaining = MAX_HISTORY_BYTES;
             let messages = read_vector(v.messages()?, MAX_PAGE_LIMIT.into(), budget, |v, b| {
@@ -917,6 +956,7 @@ pub(super) fn write_post(
         attachments,
         mention_spans,
         source,
+        value.acknowledge_reply,
     ))
 }
 
@@ -934,6 +974,7 @@ pub(super) fn read_post(
         reply_to: read_optional_id(v.reply_to()?, MessageId, budget)?,
         attachments: read_ids(v.attachments()?, MAX_ATTACHMENTS, AttachmentId, budget)?,
         source: read_source(v.source()?, budget, depth + 1)?,
+        acknowledge_reply: v.acknowledge_reply()?,
         mention_spans: v
             .mention_spans()?
             .map(|spans| {

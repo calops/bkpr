@@ -173,6 +173,7 @@ fn post() -> ChannelPost {
         attachments: vec![attachment_id()],
         mention_spans: Vec::new(),
         source: None,
+        acknowledge_reply: false,
     }
 }
 
@@ -653,6 +654,87 @@ fn source_post_frames_fail_legacy_header_admission_without_breaking_ordinary_pos
 }
 
 #[test]
+fn reply_ack_is_explicitly_negotiated_on_agent_posts() {
+    let legacy_capabilities = SUPPORTED_CAPABILITIES | framing::CAP_CHANNEL_POST_SOURCE;
+    let mut codec = Codec::new();
+    for acknowledge_reply in [false, true] {
+        let post = ChannelPost {
+            source: Some(source()),
+            acknowledge_reply,
+            ..post()
+        };
+        let json = serde_json::to_value(&post).unwrap();
+        assert_eq!(
+            json.get("acknowledge_reply")
+                .and_then(serde_json::Value::as_bool),
+            acknowledge_reply.then_some(true),
+        );
+        assert_eq!(serde_json::from_value::<ChannelPost>(json).unwrap(), post);
+        for request in [
+            crate::AgentRequest::Channels {
+                request: Box::new(ChannelRequest::Post {
+                    channel_id: channel(),
+                    post: post.clone(),
+                }),
+            },
+            crate::AgentRequest::ChannelDirectPost {
+                launch_id: "recipient".into(),
+                post: Box::new(post.clone()),
+            },
+        ] {
+            let request = Request::new(Operation::Agent {
+                launch_id: "launch".into(),
+                token: "secret".into(),
+                guard: None,
+                request,
+            });
+            let payload = codec.encode_request(&request).unwrap();
+            let frame = encode_frame(Kind::Request, payload).unwrap();
+            let header = &frame[..HEADER_LEN];
+            assert_eq!(
+                frame_payload_len(header, Kind::Request, MAX_REQUEST).unwrap(),
+                payload.len()
+            );
+            assert_eq!(
+                framing::frame_payload_len_with_capabilities(
+                    header,
+                    Kind::Request,
+                    MAX_REQUEST,
+                    legacy_capabilities,
+                )
+                .is_err(),
+                acknowledge_reply,
+            );
+            assert_eq!(
+                serde_json::to_value(decode_request(payload).unwrap()).unwrap(),
+                serde_json::to_value(&request).unwrap(),
+            );
+        }
+    }
+
+    let mut post = ChannelPost {
+        acknowledge_reply: true,
+        ..post()
+    };
+    assert!(
+        ChannelRequest::PostUser {
+            channel_id: channel(),
+            post: post.clone(),
+            bindings: Vec::new(),
+        }
+        .validate()
+        .is_err()
+    );
+    post.reply_to = None;
+    assert!(
+        post.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("requires reply_to")
+    );
+}
+
+#[test]
 fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
     let attachment = descriptor();
     let mut codec = Codec::new();
@@ -706,18 +788,34 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
             message: message(),
             wake_count: 0,
             attention: false,
+            reply_ack: None,
         },
         ChannelResponse::Posted {
             channel_id: Some(channel()),
             message: annotated_message.message.clone(),
             wake_count: 2,
             attention: true,
+            reply_ack: None,
         },
         ChannelResponse::Posted {
             channel_id: None,
             message: message(),
             wake_count: 0,
             attention: false,
+            reply_ack: None,
+        },
+        ChannelResponse::Posted {
+            channel_id: Some(channel()),
+            message: MessageSummary {
+                reply_to: Some(MessageId("parent".into())),
+                ..message()
+            },
+            wake_count: 1,
+            attention: false,
+            reply_ack: Some(ChannelReplyAck {
+                message_id: MessageId("parent".into()),
+                acknowledged: false,
+            }),
         },
         ChannelResponse::History {
             messages: vec![annotated_message.clone()],
@@ -1070,6 +1168,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
                     },
                     wake_count: 0,
                     attention: false,
+                    reply_ack: None,
                 }))
                 .is_err()
         );
@@ -1090,6 +1189,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
             empty_ids,
             None::<Offset<[Offset<g::ChannelMentionSpan>]>>,
             Some(source),
+            false,
         );
         let post = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
@@ -1151,6 +1251,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
         attachments,
         None::<Offset<[Offset<g::ChannelMentionSpan>]>>,
         None::<Offset<g::ChannelSource>>,
+        false,
     );
     let binding = g::ChannelMentionBinding::create(&mut b, participant, launch, 0);
     let bindings = b.create_vector([binding]);
@@ -2016,8 +2117,14 @@ fn native_receipt_rejects_an_addressed_user_as_coordinator() {
         None::<Offset<g::RoleAttribution>>,
         Some(user),
     );
-    let receipt =
-        g::ChannelResponsePosted::create(&mut b, summary, 0u32, false, None::<Offset<str>>);
+    let receipt = g::ChannelResponsePosted::create(
+        &mut b,
+        summary,
+        0u32,
+        false,
+        None::<Offset<str>>,
+        None::<Offset<g::ChannelReplyAck>>,
+    );
     let response = g::ChannelResponse::create_channel_response_posted(&mut b, receipt);
     let error = decode_native_channel_response(&mut b, response).unwrap_err();
     assert!(
@@ -2077,6 +2184,7 @@ fn native_post_rejects_malformed_mention_spans() {
             attachments,
             Some(spans),
             None::<Offset<g::ChannelSource>>,
+            false,
         );
         let request = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
@@ -2152,6 +2260,7 @@ fn native_summary_checks_spans_against_body_only_when_present() {
                 0u32,
                 false,
                 None::<Offset<str>>,
+                None::<Offset<g::ChannelReplyAck>>,
             );
             g::ChannelResponse::create_channel_response_posted(&mut b, response)
         };

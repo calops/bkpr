@@ -891,14 +891,15 @@ to the exact original `#desk` `reply_target` unless the user explicitly requests
 individual reports. A wake that needs no action needs no terminal chatter.
 
 By default in a new `#team`, user and agent posts without agent mentions wake
-eligible peers. A post with exact agent mentions wakes only the named eligible
-agents; if no named agent can wake, it doesn't wake everyone instead. Stale
-mention IDs are rejected. Existing channels keep their saved policy.
+eligible peers. Exact agent mentions narrow policy recipients to the named
+eligible agents, with no broadcast fallback. Replies additionally wake their
+eligible agent author. Stale mention IDs are rejected. Existing channels keep
+their saved policy.
 
-For a peer contribution in `#team`, use the selected proposal's `post.reply_target`
-and, if present, `mentions: [post.author_mention_id]` to address the live author
-without a roster lookup. Use `channel_members` when you need exact member IDs
-for a channel. Skip discovery and history preflight for known discussions.
+For a peer contribution in `#team`, use the selected proposal's `post.reply_target`;
+the reply wakes its eligible author without a mention or roster lookup.
+Use `channel_members` when you need exact member IDs for other recipients.
+Skip discovery and history preflight for known discussions.
 
 For the final `#desk` reply, use the verified original user post's exact
 `reply_target` returned by `channel_wake` or `channel_read`. If it is linked,
@@ -1047,9 +1048,11 @@ taking responsibility, not finishing the work. Don't post filler to acknowledge.
 Both paths require a read delivery for the calling launch and binding.
 Acknowledging one message never acknowledges the other messages in its batch.
 
-A combined reply and acknowledgement commit atomically. Retrying the identical
-post returns its original acknowledgement receipt without posting or waking
-again. Standalone `channel_ack` returns `acknowledged: true` for a new
+A combined reply and acknowledgement commit atomically. Its receipt includes
+`reply_ack: {message_id, acknowledged}`; `acknowledged` is false if that
+delivery was already acknowledged before the reply. Retrying the identical
+post returns the original receipt without posting or waking again.
+Standalone `channel_ack` returns `acknowledged: true` for a new
 acknowledgement and `false` if already acknowledged.
 
 Replies automatically wake their original agent author if that agent is still
@@ -2610,10 +2613,11 @@ identity from commit time; records without spans are not inferred from text.
 
 In a new `#desk`, a user post with no explicit agent mention addresses the
 workspace coordinator, or wakes all eligible agents if there is no coordinator.
-Explicit agent mentions take precedence. Agent posts wake only the eligible
-agents they explicitly mention. Agent questions and
-reports request user attention. `#team` wakes all eligible agents except the
-author unless the post mentions specific agents, and requests no user attention.
+Explicit agent mentions take precedence for policy routing. Agent posts wake
+the eligible agents they explicitly mention. Replies additionally wake their
+eligible agent author. Agent questions and reports request user attention.
+`#team` wakes all eligible agents except the author unless the post mentions
+specific agents, and requests no user attention.
 You can select **Coordinator first** on ordinary channels, including `#desk`
 and `#team`; direct messages and the managed coordinator channel have fixed
 settings. If the role is held but its holder has no active conversation or

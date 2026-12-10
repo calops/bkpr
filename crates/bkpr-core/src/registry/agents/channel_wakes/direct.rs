@@ -74,7 +74,12 @@ impl Registry {
                         publish: &|targets| self.inner.agents.publish_channel_work(targets),
                         binding_live: &|id, binding| self.channel_binding_live(id, binding),
                         direct_peer: &|_| Ok(None),
-                        fence_user_mentions: &|_, _| unreachable!("agent direct post"),
+                        fence_user_mentions: &|workspace, bindings| {
+                            let guard =
+                                self.fence_channel_bindings(workspace, bindings, Some(launch))?;
+                            ensure!(connected(), "channel request disconnected");
+                            Ok(guard)
+                        },
                     },
                     || self.channel_direct_target(launch, &launch_id, &workspace, connected),
                 )

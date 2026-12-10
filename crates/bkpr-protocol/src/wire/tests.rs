@@ -369,6 +369,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
                         channel_id: ChannelId("source-channel".into()),
                         message_id: MessageId("source-message".into()),
                     })),
+                    acknowledge_reply: true,
                 }),
             },
             17,

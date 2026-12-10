@@ -484,6 +484,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
             reply_to: None,
             attachments: vec![attachment.id.clone()],
             source: None,
+            acknowledge_reply: false,
         },
     };
     lose_receipt(open(post.clone()));

@@ -767,6 +767,15 @@ impl Registry {
         workspace: &str,
         bindings: &[channels::ChannelMentionBinding],
     ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.fence_channel_bindings(workspace, bindings, None)
+    }
+
+    pub(super) fn fence_channel_bindings(
+        &self,
+        workspace: &str,
+        bindings: &[channels::ChannelMentionBinding],
+        ack_caller: Option<&Launch>,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
         const STALE_BINDING: &str = "selected agent binding changed or is no longer live in this workspace; refresh the roster and select it again";
 
         let transaction = self.inner.transaction.lock().unwrap();
@@ -783,6 +792,12 @@ impl Registry {
             );
             let agents = self.inner.agents.state.lock().unwrap();
             let captures = self.inner.captures.lock().unwrap();
+            if let Some(caller) = ack_caller {
+                let pane = channel_pane(&state, &caller.grant.pane_id)
+                    .context(crate::channels::ChannelAccessLost)?;
+                channel_caller(&state, pane, workspace, caller, &agents, &captures)
+                    .context(crate::channels::ChannelAccessLost)?;
+            }
             for binding in bindings {
                 let launch = captures
                     .launches

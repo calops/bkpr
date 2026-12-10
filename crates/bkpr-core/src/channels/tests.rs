@@ -194,7 +194,11 @@ impl Fixture {
     }
 
     fn drop_role_schema(&self) {
-        self.sql("DROP TABLE role_threads; ALTER TABLE catalog_events DROP COLUMN role_archive;");
+        self.sql(
+            "DROP TABLE role_threads;
+             ALTER TABLE catalog_events DROP COLUMN role_archive;
+             ALTER TABLE posts DROP COLUMN reply_acknowledged;",
+        );
     }
 
     fn drop_ordered_wake_schema(&self) {
@@ -332,7 +336,16 @@ impl Fixture {
                 None,
                 ChannelWakeAccess {
                     admit: &|workspace| self.authority(&self.a, workspace),
-                    author_mention: &|_, _| unreachable!("fixture posts are user-authored"),
+                    author_mention: &|workspace, author| {
+                        let authority = self.authority(&self.a, workspace)?;
+                        Ok(authority.participants.iter().find_map(|entry| {
+                            if &entry.actor.id != author {
+                                return None;
+                            }
+                            let launch = entry.launch_id.as_deref()?;
+                            Some(super::agent_mention_id(launch, entry.binding_revision))
+                        }))
+                    },
                     connected: &|| true,
                 },
             )
@@ -365,6 +378,7 @@ fn post(key: &str) -> ChannelPost {
         reply_to: None,
         attachments: Vec::new(),
         source: None,
+        acknowledge_reply: false,
     }
 }
 
@@ -716,6 +730,355 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
                 || false
             )
             .is_ok()
+    );
+}
+
+#[test]
+fn reply_wakes_the_exact_agent_author_once_with_or_without_a_mention() {
+    for (policy, mention_author) in [
+        (WakePolicy::None, false),
+        (WakePolicy::AddressedOnly, false),
+        (WakePolicy::AddressedOnly, true),
+        (WakePolicy::All, false),
+    ] {
+        let f = Fixture::new();
+        let channel = f.wide(quiet());
+        let original = posted(f.as_actor(&f.a, send(&channel, post("original"))).unwrap());
+        f.request(ChannelRequest::SetSettings {
+            channel_id: channel.clone(),
+            settings: ChannelSettings {
+                agent_wake: policy,
+                ..quiet()
+            },
+        })
+        .unwrap();
+        let mut reply = post("reply");
+        reply.reply_to = Some(original.id.clone());
+        if mention_author {
+            reply.mentions.push(f.a.id.clone());
+        }
+        let request = send(&channel, reply);
+        let receipt = f.as_actor(&f.b, request.clone()).unwrap();
+        let ChannelResponse::Posted {
+            message,
+            wake_count: 1,
+            attention: false,
+            reply_ack: None,
+            ..
+        } = &receipt
+        else {
+            panic!("expected exactly one agent wake: {receipt:?}");
+        };
+        assert_eq!(message.reply_to.as_ref(), Some(&original.id));
+        assert_eq!(message.mentions.contains(&f.a.id), mention_author);
+
+        let mut wrong_binding = f.wake_claim("wrong-binding", 1);
+        wrong_binding.recipient.binding += 1;
+        assert!(f.claim(&wrong_binding).is_none());
+        let claim = f.wake_claim("reply-wake", 2);
+        let wake = f.claim(&claim).unwrap();
+        assert_eq!(wake.channel_id, channel);
+        assert_eq!(wake.pending_count, 1);
+        assert_eq!(wake.addressed_message_id.as_ref(), Some(&message.id));
+        assert_eq!(
+            f.wake_lookup(&claim, None).unwrap()["messages"][0]["id"],
+            message.id.as_ref()
+        );
+        assert!(f.settle(&claim, "accepted", None, || Ok(())).unwrap());
+
+        let f = f.reopen();
+        assert_eq!(f.as_actor(&f.b, request).unwrap(), receipt);
+        assert!(f.claim(&f.wake_claim("no-duplicate", 3)).is_none());
+    }
+}
+
+#[test]
+fn reply_wake_is_additive_to_mentions_and_automatic_policy() {
+    for (policy, mention_other) in [
+        (WakePolicy::AddressedOnly, true),
+        (WakePolicy::All, false),
+        (WakePolicy::CoordinatorFirst, false),
+    ] {
+        let f = Fixture::new();
+        let channel = f.wide(ChannelSettings {
+            user_wake: policy,
+            ..quiet()
+        });
+        let original = posted(f.as_actor(&f.a, send(&channel, post("original"))).unwrap());
+        let mut reply = post("reply");
+        reply.reply_to = Some(original.id);
+        let request = if mention_other {
+            reply.mentions.push(f.b.id.clone());
+            send_user(
+                &channel,
+                reply,
+                vec![ChannelMentionBinding {
+                    participant_id: f.b.id.clone(),
+                    launch_id: "launch-b".into(),
+                    binding_generation: 1,
+                }],
+            )
+        } else {
+            send(&channel, reply)
+        };
+        let ChannelResponse::Posted {
+            message,
+            wake_count: 2,
+            ..
+        } = f.request(request).unwrap()
+        else {
+            panic!("expected both the reply author and the ordinary recipient");
+        };
+        assert_eq!(
+            f.work(&message.id),
+            [
+                (f.a.id.0.clone(), Some("launch-a".into()), true, true),
+                (
+                    f.b.id.0.clone(),
+                    Some("launch-b".into()),
+                    mention_other,
+                    true
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn reply_does_not_wake_self_user_or_ineligible_agent_author() {
+    let f = Fixture::new();
+    let channel = f.create(
+        &f.user,
+        WORKSPACE,
+        MembershipMode::Explicit,
+        vec![f.a.id.clone(), f.b.id.clone()],
+        quiet(),
+    );
+    let original = posted(f.as_actor(&f.a, send(&channel, post("original"))).unwrap());
+    let user_original = posted(f.request(send(&channel, post("user-original"))).unwrap());
+    let reply = |key, target: &MessageId| {
+        let mut reply = post(key);
+        reply.reply_to = Some(target.clone());
+        send(&channel, reply)
+    };
+    for (actor, reply) in [
+        (&f.a, reply("self", &original.id)),
+        (&f.b, reply("user", &user_original.id)),
+    ] {
+        let receipt = f.as_actor(actor, reply).unwrap();
+        assert!(matches!(
+            receipt,
+            ChannelResponse::Posted {
+                wake_count: 0,
+                attention: false,
+                ..
+            }
+        ));
+    }
+
+    let live = Cell::new(true);
+    let fence = std::sync::Mutex::new(());
+    let (retired, _) = f
+        .engine
+        .request_routed(
+            reply("retired", &original.id),
+            |workspace, _| f.authority(&f.b, workspace),
+            |_| true,
+            || false,
+            super::ChannelRoutes {
+                workspace: Some(WORKSPACE),
+                exact_mentions: Some(("launch-b", 1)),
+                publish: &|_| panic!("a retired binding must not publish work"),
+                binding_live: &|launch, generation| {
+                    launch == "launch-a" && generation == 1 && live.get()
+                },
+                direct_peer: &|_| Ok(None),
+                fence_user_mentions: &|_, _| {
+                    live.set(false);
+                    Ok(fence.lock().unwrap())
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        retired,
+        ChannelResponse::Posted {
+            wake_count: 0,
+            attention: false,
+            ..
+        }
+    ));
+
+    f.request(ChannelRequest::SetMembership {
+        channel_id: channel.clone(),
+        membership: MembershipMode::Explicit,
+        members: vec![f.b.id.clone()],
+    })
+    .unwrap();
+    let excluded = f.as_actor(&f.b, reply("excluded", &original.id)).unwrap();
+    assert!(matches!(
+        excluded,
+        ChannelResponse::Posted {
+            wake_count: 0,
+            attention: false,
+            ..
+        }
+    ));
+    assert!(f.claim(&f.wake_claim("no-ineligible-work", 1)).is_none());
+}
+
+#[test]
+fn ordinary_reply_leaves_read_delivery_available_for_explicit_ack() {
+    let f = Fixture::new();
+    let channel = f.wide(waking());
+    let original = posted(f.request(send(&channel, post("original"))).unwrap());
+    let claim = f.wake_claim("original-wake", 1);
+    f.claim(&claim).unwrap();
+    assert_eq!(
+        f.wake_lookup(&claim, Some(2048)).unwrap()["post"]["message"]["id"],
+        original.id.as_ref()
+    );
+
+    let mut reply = post("reply");
+    reply.reply_to = Some(original.id.clone());
+    let receipt = f.as_actor(&f.a, send(&channel, reply)).unwrap();
+    assert!(matches!(
+        receipt,
+        ChannelResponse::Posted {
+            reply_ack: None,
+            ..
+        }
+    ));
+    assert!(
+        f.engine
+            .with_store(|store| store.acknowledge_channel_post(
+                &channel,
+                &original.id,
+                claim.recipient,
+                WORKSPACE,
+                &|workspace| f.authority(&f.a, workspace)
+            ))
+            .unwrap()
+    );
+}
+
+#[test]
+fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
+    let f = Fixture::new();
+    let channel = f.wide(ChannelSettings {
+        agent_wake: WakePolicy::All,
+        ..quiet()
+    });
+    let original = posted(f.as_actor(&f.b, send(&channel, post("original"))).unwrap());
+    let reply = ChannelPost {
+        reply_to: Some(original.id.clone()),
+        acknowledge_reply: true,
+        ..post("reply")
+    };
+    let send_reply = |f: &Fixture, actor: &Participant, exact_mentions, reply| {
+        let fence = std::sync::Mutex::new(());
+        f.engine.request_routed(
+            send(&channel, reply),
+            |workspace, _| f.authority(actor, workspace),
+            |_| true,
+            || false,
+            super::ChannelRoutes {
+                workspace: Some(WORKSPACE),
+                exact_mentions,
+                publish: &|_| {},
+                binding_live: &|_, _| true,
+                direct_peer: &|_| Ok(None),
+                fence_user_mentions: &|_, _| Ok(fence.lock().unwrap()),
+            },
+        )
+    };
+    let claim = f.wake_claim("original-wake", 1);
+    let caller = Some(("launch-a", 1));
+    for (actor, binding, error) in [
+        (&f.a, caller, "before acknowledging it"),
+        (&f.user, None, "requires agent authority"),
+        (&f.a, None, "requires a current agent binding"),
+        (
+            &f.b,
+            Some(("launch-b", 1)),
+            "no delivery for this channel post",
+        ),
+    ] {
+        let actual = send_reply(&f, actor, binding, reply.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(actual.contains(error), "{actual}");
+    }
+    f.claim(&claim).unwrap();
+    let delivery = f.wake_lookup(&claim, Some(2048)).unwrap();
+    assert_eq!(delivery["post"]["message"]["id"], original.id.as_ref());
+    assert!(f.settle(&claim, "accepted", None, || Ok(())).unwrap());
+    let actual = send_reply(&f, &f.a, Some(("launch-a", 2)), reply.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        actual.contains("no delivery for this channel post"),
+        "{actual}"
+    );
+
+    f.sql(
+        "CREATE TRIGGER reject_reply_wake BEFORE INSERT ON notification_work
+         WHEN NEW.participant_id='participant-b'
+         BEGIN SELECT RAISE(ABORT,'reply wake blocked'); END;",
+    );
+    let actual = send_reply(&f, &f.a, caller, reply.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(actual.contains("reply wake blocked"), "{actual}");
+    assert!(matches!(
+        f.request(messages(&channel, None, 4)).unwrap(),
+        ChannelResponse::History { messages, .. } if messages.len() == 1
+    ));
+    f.sql("DROP TRIGGER reject_reply_wake;");
+
+    let (receipt, changed) = send_reply(&f, &f.a, caller, reply.clone()).unwrap();
+    assert!(changed);
+    let ack = |acknowledged| ChannelReplyAck {
+        message_id: original.id.clone(),
+        acknowledged,
+    };
+    assert!(matches!(
+        &receipt,
+        ChannelResponse::Posted { message, reply_ack: Some(actual), wake_count: 1, .. }
+            if actual == &ack(true) && message.sequence == 2
+    ));
+    let mut conflicting = reply.clone();
+    conflicting.acknowledge_reply = false;
+    let actual = send_reply(&f, &f.a, caller, conflicting)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        actual.contains("conflicts with an existing retry key"),
+        "{actual}"
+    );
+    let already = ChannelPost {
+        idempotency_key: "already-acked".into(),
+        ..reply.clone()
+    };
+    let (already_receipt, changed) = send_reply(&f, &f.a, caller, already.clone()).unwrap();
+    assert!(changed);
+    assert!(matches!(
+        &already_receipt,
+        ChannelResponse::Posted { message, reply_ack: Some(actual), .. }
+            if actual == &ack(false) && message.sequence == 3
+    ));
+    let f = f.reopen();
+    assert_eq!(
+        send_reply(&f, &f.a, caller, reply).unwrap(),
+        (receipt, false)
+    );
+    assert_eq!(
+        send_reply(&f, &f.a, caller, already).unwrap(),
+        (already_receipt, false)
+    );
+    assert_eq!(
+        f.wake_record("original-wake"),
+        (false, Some("accepted".into()), None)
     );
 }
 
@@ -1335,7 +1698,7 @@ fn retry_conflicts_are_scoped_to_authenticated_sender_and_exact_request() {
 fn unannotated_posts_keep_legacy_fingerprints_and_receipts() {
     use sha2::{Digest, Sha256};
 
-    let mut f = Fixture::new();
+    let f = Fixture::new();
     let id = f.wide(quiet());
     let legacy = concat!(
         r#"{"idempotency_key":"legacy","text":"a post quoting @Coordinator","#,
@@ -1356,7 +1719,11 @@ fn unannotated_posts_keep_legacy_fingerprints_and_receipts() {
     assert_eq!(fingerprint.as_slice(), expected.as_slice());
     assert_eq!(span_type, None);
 
-    f.engine = ChannelEngine::new(f.root.path().to_owned());
+    f.sql(
+        "ALTER TABLE posts DROP COLUMN reply_acknowledged;
+         PRAGMA user_version=19;",
+    );
+    let f = f.reopen();
     let old_post = serde_json::from_str(legacy).unwrap();
     assert_eq!(f.request(send(&id, old_post)).unwrap(), accepted);
 }
@@ -2812,7 +3179,11 @@ fn ordered_version_nine_migration_preserves_revocation_and_native_outcomes() {
     f.sql("UPDATE channel_batches SET revoked=1 WHERE id='revoked-v9';");
     f.request(send(&channel, post("pending"))).unwrap();
     f.drop_delivery_receipt_schema();
-    f.sql("DROP TABLE direct_channels; PRAGMA user_version=9;");
+    f.sql(
+        "DROP TABLE direct_channels;
+         ALTER TABLE posts DROP COLUMN reply_acknowledged;
+         PRAGMA user_version=9;",
+    );
 
     let f = f.reopen();
     assert_eq!(
