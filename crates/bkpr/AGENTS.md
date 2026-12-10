@@ -34,6 +34,8 @@ The Codex caller keeps its relay control socket through the final upload receipt
 
 Role MCP tools use the same managed launch authentication as channel tools. Native adapters accept exactly one channel or role wake pointer per notification. Preserve shared notification generations, launch-local binding validation and the harness's own consent and acknowledgement rules.
 
+Usage capture is launch-scoped and independent of conversation binding or semantic status. `codex_usage.rs` observes existing private native traffic on a bounded off-forwarding worker; `integration/shared/usage.ts` shares native header projection and callback publication across Omp/Pi. Keep sequences monotonic across native reconnects/module reloads, retain the provider's actual observation time on selection-only updates, and never replay uncertain acceptance. Managed and explicitly installed bundles use the same asset lists. Native read-only quota APIs are approved; model requests, credential scraping, PTY parsing and fabricated windows are not.
+
 ## Installation boundaries
 
 `install/` describes native files and owned slots; maintained JSONC CST and `toml_edit` preserve unrelated syntax, while Saphyr only reads native Omp YAML policy. Use `url` for native file-URI resolution, not ad hoc escaping. Profile-scoped records bind executable/version and immutable asset hashes. Persistent commands carry `--installation` explicitly because native MCP clients may filter profile/XDG environment variables.

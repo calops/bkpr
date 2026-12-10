@@ -4,6 +4,22 @@ use anyhow::Result;
 use bkpr_protocol::HarnessKind;
 use std::{ffi::OsString, fs, io::IsTerminal, path::PathBuf, process::Command};
 
+/// Relative modules shared by installed and managed native extension loading.
+pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    (
+        "pi/index.ts",
+        include_bytes!("../../../../integration/pi/index.ts"),
+    ),
+    (
+        "shared/native.ts",
+        include_bytes!("../../../../integration/shared/native.ts"),
+    ),
+    (
+        "shared/usage.ts",
+        include_bytes!("../../../../integration/shared/usage.ts"),
+    ),
+];
+
 fn interactive_arguments(arguments: &[OsString]) -> bool {
     let mut index = 0;
     while let Some(argument) = arguments.get(index) {
@@ -118,14 +134,9 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
         fs::create_dir(directory.join("pi"))?;
         fs::create_dir(directory.join("shared"))?;
         let extension = directory.join("pi/index.ts");
-        assets::write_private(
-            &extension,
-            include_bytes!("../../../../integration/pi/index.ts"),
-        )?;
-        assets::write_private(
-            &directory.join("shared/native.ts"),
-            include_bytes!("../../../../integration/shared/native.ts"),
-        )?;
+        for &(path, bytes) in EXTENSION_FILES {
+            assets::write_private(&directory.join(path), bytes)?;
+        }
         Some(extension)
     };
     assets::write_credentials(&capture, &directory.join("capture.json"))?;
