@@ -673,6 +673,8 @@ table UsageWindow {
   limit:double = null;
   resets_at_ms:ulong = null;
   duration_seconds:ulong = null;
+  notes:[string];
+  limited:bool = null;
 }
 table AccountUsage {
   provider_id:string (required);

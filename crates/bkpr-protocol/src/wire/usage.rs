@@ -60,6 +60,13 @@ pub(super) fn write_report(
                 UsageUnit::Other { label } => (5, Some(label.as_str())),
             };
             let detail = detail.map(|s| write_text(b, s, budget)).transpose()?;
+            budget.vector(w.notes.len(), std::mem::size_of::<planus::Offset<str>>())?;
+            let notes = w
+                .notes
+                .iter()
+                .map(|note| write_text(b, note, budget))
+                .collect::<Result<Vec<_>>>()?;
+            let notes = b.create_vector(&notes);
             offsets.push(g::UsageWindow::create(
                 b,
                 id,
@@ -71,6 +78,8 @@ pub(super) fn write_report(
                 w.limit,
                 w.resets_at_ms,
                 w.duration_seconds,
+                notes,
+                w.limited,
             ));
         }
         let windows = b.create_vector(&offsets);
@@ -157,6 +166,18 @@ pub(super) fn read_report(
                 (5, Some(label)) => UsageUnit::Other { label },
                 _ => bail!("invalid native usage unit"),
             };
+            let mut notes = Vec::new();
+            if let Some(native_notes) = w.notes()? {
+                ensure!(
+                    native_notes.len() <= MAX_WINDOW_NOTES,
+                    "too many usage window qualifiers"
+                );
+                budget.vector(native_notes.len(), std::mem::size_of::<String>())?;
+                notes.reserve_exact(native_notes.len());
+                for note in native_notes {
+                    notes.push(read_text(note?, budget)?);
+                }
+            }
             decoded.push(UsageWindow {
                 id: read_text(w.id()?, budget)?,
                 label: read_text(w.label()?, budget)?,
@@ -166,6 +187,8 @@ pub(super) fn read_report(
                 limit: w.limit()?,
                 resets_at_ms: w.resets_at_ms()?,
                 duration_seconds: w.duration_seconds()?,
+                notes,
+                limited: w.limited()?,
             });
         }
         let observation = match a.unavailable_reason()? {

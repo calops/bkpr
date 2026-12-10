@@ -7,6 +7,8 @@ pub mod time;
 pub const MAX_ACCOUNTS: usize = 32;
 /// Maximum independent allowance windows accepted per account.
 pub const MAX_WINDOWS: usize = 64;
+/// Maximum native scope qualifiers retained on an independent allowance.
+pub const MAX_WINDOW_NOTES: usize = 256;
 /// Maximum wait for a usage revision change.
 pub const MAX_WAIT_MS: u32 = 5000;
 
@@ -47,6 +49,12 @@ pub struct UsageWindow {
     pub resets_at_ms: Option<u64>,
     /// Native window duration, absent for non-temporal buckets.
     pub duration_seconds: Option<u64>,
+    /// Safe native scope/model qualifiers; absence does not imply a universal allowance.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Native reported restriction state, independent of the measured fraction.
+    #[serde(default)]
+    pub limited: Option<bool>,
 }
 
 /// Native usage unit; no variant implies a reset period.
@@ -207,8 +215,9 @@ impl UsageReport {
                             "invalid or duplicate usage window"
                         );
                         ensure!(
-                            w.used.is_some() || w.remaining.is_some(),
-                            "usage window has no measurement"
+                            w.notes.len() <= MAX_WINDOW_NOTES
+                                && w.notes.iter().all(|note| text(note)),
+                            "invalid usage window qualifiers"
                         );
                         for n in [w.used, w.remaining, w.limit].into_iter().flatten() {
                             ensure!(n.is_finite(), "invalid usage amount");
