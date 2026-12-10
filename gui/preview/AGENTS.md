@@ -29,3 +29,5 @@ Replay tests use real engine scene deltas and independent full snapshots. Keep t
 The workspace overview has no focused harness: pass `None` to the shared snapshot selection filter. A publisher's active credentials are not frontend focus. Do not duplicate provider-only or precise credential matching policy in the mobile projector.
 
 Native version requirements have their own source rows, not fabricated accounts. Keep zero-account warnings, explicit unknown installed versions and muted ended-source warnings. Only `UsageReport.version_requirement` creates upgrade advice; unavailable reasons remain opaque text. Source closure never hides supplied observations or changes identity counts; observer failure/reconnect retains observations as cached.
+
+`UsageUnit::Resets` uses the native remaining amount as banked inventory. Project `next_expiry_at_ms` independently from quota refill, with explicit unknown/elapsed labels; neither clock changes amounts. Include both deadlines in the existing visible one-shot timer and preserve resident models.

@@ -15,6 +15,7 @@ export struct UsageWindowRow {
     label: string,
     amounts: string,
     reset: string,
+    expiry: string,
     duration: string,
     show-gauge: bool,
     fraction: float,
@@ -141,8 +142,12 @@ export component UsageCard inherits Panel {
                             color: window.scope == "" ? Theme.muted : Theme.secondary; font-size: 12px;
                             wrap: char-wrap; min-width: 0px;
                         }
-                        Text {
+                        if window.reset != "": Text {
                             text: window.reset; color: Theme.secondary; font-size: 12px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        if window.expiry != "": Text {
+                            text: window.expiry; color: Theme.secondary; font-size: 12px;
                             wrap: word-wrap; min-width: 0px;
                         }
                         if window.duration != "": Text {
