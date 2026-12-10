@@ -118,9 +118,12 @@ impl Channels {
     }
 
     fn visit(&mut self, channel: ChannelEntry) {
-        self.recent.retain(|entry| entry.id != channel.id);
-        self.recent.truncate(2);
-        self.recent.push_front(channel);
+        if self.choices().take(3).any(|entry| entry.id == channel.id) {
+            return;
+        }
+        let mut recent = self.choices().take(2).cloned().collect::<VecDeque<_>>();
+        recent.push_front(channel);
+        self.recent = recent;
     }
 
     fn reconcile_recent(&mut self) {
@@ -1367,6 +1370,60 @@ mod tests {
             .iter()
             .flat_map(|page| page.model.iter().map(body))
             .collect()
+    }
+
+    #[test]
+    fn quick_access_stays_put_until_an_overflow_channel_is_opened() {
+        let entry = |name: &str| ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: name.parse().unwrap(),
+            name: name.into(),
+            direct: false,
+            can_post: true,
+        };
+        let mut channels = Channels {
+            first: ChannelPage {
+                channels: ["desk", "team", "coordinator", "extra", "another"]
+                    .map(entry)
+                    .into(),
+                next_after: None,
+            },
+            page: None,
+            recent: VecDeque::new(),
+        };
+        let names = |channels: &Channels| {
+            channels
+                .choices()
+                .map(|channel| channel.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        for name in ["desk", "team", "coordinator", "desk"] {
+            channels.visit(entry(name));
+            assert_eq!(
+                names(&channels),
+                ["desk", "team", "coordinator", "extra", "another"]
+            );
+        }
+
+        channels.visit(entry("extra"));
+        assert_eq!(
+            names(&channels),
+            ["extra", "desk", "team", "coordinator", "another"]
+        );
+        for name in ["team", "desk", "extra"] {
+            channels.visit(entry(name));
+            assert_eq!(
+                names(&channels),
+                ["extra", "desk", "team", "coordinator", "another"]
+            );
+        }
+
+        channels.visit(entry("coordinator"));
+        assert_eq!(
+            names(&channels),
+            ["coordinator", "extra", "desk", "team", "another"]
+        );
     }
 
     #[test]
