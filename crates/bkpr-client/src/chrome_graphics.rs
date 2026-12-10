@@ -152,7 +152,7 @@ struct SplitGeometry {
 }
 pub(crate) struct ChromeGraphics(
     SvgGraphics,
-    Option<[DecorationStyle; 24]>,
+    Option<[DecorationStyle; 25]>,
     Option<DecorationEvidence>,
     SplitGeometry,
     Option<[bkpr_tui_framework::button::Materials; 2]>,
@@ -274,6 +274,9 @@ impl ChromeGraphics {
                     recessed,
                     recessed_focus,
                     tile.style(),
+                    bkpr_tui_framework::tile::Materials::from_palette(
+                        pane.foreground, pane.background, size.cell_width, size.cell_height,
+                    ).style(),
                 ]
             });
             self.2 = Some(evidence);

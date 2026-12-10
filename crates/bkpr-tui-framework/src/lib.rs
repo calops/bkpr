@@ -21,6 +21,7 @@ pub mod joined;
 mod joined_contour;
 pub mod loading;
 pub mod markdown;
+pub mod metric_card;
 mod navigation;
 mod prepared_png;
 mod raster_cache;

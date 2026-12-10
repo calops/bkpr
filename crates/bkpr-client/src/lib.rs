@@ -31,6 +31,8 @@ mod tiling;
 pub mod transport;
 mod tree;
 mod updates;
+mod usage;
+mod usage_updates;
 use anyhow::{Result, bail};
 pub use app::Options;
 pub use attachments::{PrepareLocal, SessionTarget};

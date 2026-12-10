@@ -22,6 +22,10 @@
 
 ## Unreleased
 
+### Features
+
+- Show passive provider usage limits above the TUI sidebar key hints, with provider icons, conditional account labels, all reported windows and reset times. Keep unrelated providers muted and support keyboard/mouse scrolling through the shared plain/fancy metric card (#210).
+
 ### Bug Fixes
 
 - Include the release tag in downloadable APK and macOS package filenames so different versions can coexist.

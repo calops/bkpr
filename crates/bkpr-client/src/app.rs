@@ -573,6 +573,7 @@ struct App {
     registry: RegistrySnapshot,
     state: Controller,
     chat: chat::Chat,
+    usage: crate::usage::State,
     roles: roles_ui::State,
     views: HashMap<String, Attached>,
     display_runtime: Option<String>,
@@ -1014,6 +1015,7 @@ impl App {
     }
 
     fn finish_sidebar(&mut self, preserve_hover: bool) {
+        self.usage.focused = false;
         {
             let mut tree = self.tree.lock().unwrap();
             tree.active = false;
@@ -1201,6 +1203,9 @@ impl App {
 
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
         use crate::keyguide::Action;
+        if action == Action::FocusUsage {
+            return self.state.sidebar.active;
+        }
         if matches!(action, Action::AttachDisplay | Action::LaunchDisplay) {
             return !self.options.read_only
                 && self.display_runtime.is_some()
@@ -1465,6 +1470,14 @@ impl App {
             && !self.state.prefix
             && !self.resize_capturing()
             && self.state.sidebar.active
+            && self.usage.focused
+        {
+            return Context::Usage;
+        }
+        if modal.is_none()
+            && !self.state.prefix
+            && !self.resize_capturing()
+            && self.state.sidebar.active
             && self
                 .sidebar_target
                 .as_ref()
@@ -1527,7 +1540,7 @@ impl App {
             resize_hint: self.resize_hint(),
         };
         if self.guide.key != Some(key) {
-            let available = size.rows;
+            let available = size.rows.saturating_sub(4);
             let tree_rows = available.div_ceil(2).min(4);
             let max_rows = available.saturating_sub(tree_rows).saturating_sub(2) as usize;
             let notice = self.resize_hint().or_else(|| {
@@ -1569,8 +1582,41 @@ impl App {
         Some(rect)
     }
     fn guide_rows(&self, size: Size) -> u16 {
-        self.guide_geometry(size)
+        self.usage_layout(size)
+            .map(|layout| layout.outer())
+            .or_else(|| self.guide_geometry(size))
             .map_or(0, |rect| size.rows.saturating_sub(rect.y))
+    }
+
+    fn usage_layout(&self, size: Size) -> Option<metric_card::Layout> {
+        let sidebar = self.screen_geometry(size).0;
+        let bottom = self.guide_geometry(size).map_or(size.rows, |rect| rect.y);
+        let area = Rect {
+            x: sidebar.x,
+            y: 2.min(bottom),
+            width: sidebar.width,
+            height: bottom.saturating_sub(2),
+        };
+        metric_card::Layout::bottom(
+            area,
+            area.height.saturating_sub(4).min((size.rows / 2).max(3)),
+            self.usage.len(),
+            self.usage.viewport(),
+        )
+    }
+
+    fn refresh_usage_focus(&mut self) {
+        let launch = self
+            .state
+            .focused
+            .as_ref()
+            .and_then(|id| self.registry.panes.iter().find(|pane| &pane.id == id))
+            .and_then(|pane| {
+                recognized_harness(pane, self.views.get(&pane.id).map(|view| &view.metadata))
+            })
+            .and_then(|harness| harness.managed.as_ref())
+            .map(|managed| managed.launch_id.as_str());
+        self.usage.focus(launch);
     }
 
     fn guide_accent(&self) -> Option<u8> {
@@ -4861,7 +4907,34 @@ impl App {
         self.state.suppressed.insert(event.key.clone());
         self.refresh_guide(size);
         let page = (self.state.sidebar_rows(size, self.guide_rows(size)) / 2).max(1) as isize;
+        if self.usage.focused {
+            match action {
+                Some(Action::LeaveSidebar) => self.usage.focused = false,
+                Some(Action::Navigate(direction)) => {
+                    if let Some(layout) = self.usage_layout(size) {
+                        self.usage.scroll(
+                            match direction {
+                                Navigation::Previous => metric_card::Scroll::Rows(-1),
+                                Navigation::Next => metric_card::Scroll::Rows(1),
+                                Navigation::First => metric_card::Scroll::First,
+                                Navigation::Last => metric_card::Scroll::Last,
+                                Navigation::PagePrevious => metric_card::Scroll::Pages(-1),
+                                Navigation::PageNext => metric_card::Scroll::Pages(1),
+                            },
+                            layout,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return Ok(true);
+        }
         match action {
+            Some(Action::FocusUsage) => {
+                self.usage.focused = self.usage_layout(size).is_some();
+                self.clear_tree_pointer();
+                self.popover.hide();
+            }
             Some(Action::LeaveSidebar) => self.leave_sidebar(),
             Some(Action::EnterSessions) => self.enter_sessions(),
             Some(Action::Navigate(direction)) => {
@@ -5963,6 +6036,30 @@ impl App {
                 self.clear_tree_pointer();
             }
             match route {
+                PointerRoute::Target {
+                    id: crate::usage::SURFACE_ID,
+                    ..
+                } => {
+                    self.clear_tree_pointer();
+                    if let Some(layout) = self.usage_layout(size) {
+                        match event_button {
+                            MouseButton::WheelUp => {
+                                self.usage.scroll(metric_card::Scroll::Rows(-3), layout)
+                            }
+                            MouseButton::WheelDown => {
+                                self.usage.scroll(metric_card::Scroll::Rows(3), layout)
+                            }
+                            MouseButton::Left
+                                if action == MouseAction::Press && captured.is_none() =>
+                            {
+                                self.enter_sidebar();
+                                self.usage.focused = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(());
+                }
                 PointerRoute::Dismiss(SIDEBAR_MENU) => {
                     self.close_sidebar_menu();
                     return Ok(());
@@ -6218,6 +6315,7 @@ impl App {
         }
         let (sidebar, _) = self.screen_geometry(size);
         if origin.is_none() && mouse.x < sidebar.width {
+            self.usage.focused = false;
             let target = workspace_hits
                 .iter()
                 .find(|(_, row)| *row == mouse.y)
@@ -6748,6 +6846,7 @@ impl App {
             registry,
             state,
             chat,
+            usage: crate::usage::State::default(),
             roles: roles_ui::State::default(),
             views: HashMap::new(),
             display_runtime: None,
@@ -6990,6 +7089,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             rows: 1,
             ..initial_size
         });
+        let mut usage_surface = UiSurface::new(initial_size);
+        let mut usage_effects = graphics_frame(initial_size);
         let mut window_size = None;
         let mut window_roles = Vec::new();
         let mut guide_painted = None;
@@ -7148,6 +7249,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.validate_resize(size);
             app.flush_resize()?;
             app.refresh_guide(size);
+            app.refresh_usage_focus();
             let guide_rows = app.guide_rows(size);
             let preset = app.theme.supported_preset(app.colors.truecolor);
             let previewing_inferred = app.colors.truecolor
@@ -7855,6 +7957,57 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.overlays.remove("ui:image-viewer");
                 image_surface.frame.images.clear();
                 image_surface.frame.placements.clear();
+            }
+            if let Some(layout) = app.usage_layout(size) {
+                let outer = layout.outer();
+                let local = outer.size(size);
+                if usage_surface.frame.size != local {
+                    usage_surface = UiSurface::new(local);
+                }
+                usage_effects.size = local;
+                usage_effects.images.clear();
+                usage_effects.placements.clear();
+                let local_layout = metric_card::Layout::bottom(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: local.cols,
+                        height: local.rows,
+                    },
+                    local.rows,
+                    app.usage.len(),
+                    app.usage.viewport(),
+                )
+                .expect("visible metric card has the same local footprint");
+                graphics
+                    .render_context(
+                        &mut usage_surface.frame,
+                        &mut usage_effects,
+                        &theme,
+                        theme.background(Role::Base, false),
+                        1,
+                    )
+                    .paint_metrics(
+                        local_layout,
+                        if app.usage.focused {
+                            "Usage limits ◀"
+                        } else {
+                            "Usage limits"
+                        },
+                        app.usage.rows(),
+                    );
+                app.overlays.present(
+                    crate::usage::SURFACE_ID,
+                    OverlayPlacement {
+                        outer,
+                        content: outer,
+                    },
+                    OverlayPolicy::COMPANION,
+                    None,
+                );
+            } else {
+                app.overlays.remove(crate::usage::SURFACE_ID);
+                app.usage.focused = false;
             }
             let mut guide_draw_rect = None;
             if let Some(rect) = app.guide_geometry(size) {
@@ -8774,6 +8927,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                     }
                                 },
                             ),
+                            crate::usage::SURFACE_ID => (
+                                &usage_surface.frame,
+                                layer.placement.outer,
+                                SurfaceContent::All,
+                            ),
                             "ui:guide" => (
                                 &guide_surface.frame,
                                 guide_draw_rect.expect("presented guide has a cell projection"),
@@ -8839,6 +8997,15 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             focused: focused && app.overlays.keyboard_owner() == Some(layer.id),
                             faint: false,
                         });
+                    }
+                    if layer.id == crate::usage::SURFACE_ID {
+                        surfaces.push(button_graphics(
+                            "ui:usage:graphics",
+                            layer.placement.outer,
+                            &usage_effects,
+                            faint_background,
+                        ));
+                        continue;
                     }
                     let (effects, effects_id) = match layer.id {
                         crate::popover::SURFACE_ID => (&popover_effects, "ui:popover:graphics"),
@@ -9760,6 +9927,7 @@ pub(super) mod tests {
                 registry,
                 state,
                 chat: chat::Chat::default(),
+                usage: crate::usage::State::default(),
                 roles: roles_ui::State::default(),
                 views: HashMap::new(),
                 display_runtime: None,
@@ -10489,6 +10657,11 @@ pub(super) mod tests {
         assert_eq!(normal.x, sidebar.x);
         assert_eq!(normal.y + normal.height, size.rows);
         assert_eq!(app.guide_accent(), None);
+        let usage = app.usage_layout(size).unwrap().outer();
+        assert_eq!(usage.y + usage.height, normal.y);
+        assert_eq!(app.guide_rows(size), size.rows - usage.y);
+        let tree_rows = crate::controller::sidebar_content_rows(sidebar, app.guide_rows(size));
+        assert!(2 + tree_rows as u16 <= usage.y);
         app.options.read_only = true;
         assert_eq!(app.guide_accent(), None);
         app.state.prefix = true;
@@ -10515,6 +10688,28 @@ pub(super) mod tests {
         let guide = app.guide_geometry(narrow).unwrap();
         assert_eq!(guide.x, sidebar.x);
         assert!(guide.x + guide.width <= sidebar.x + sidebar.width);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn sidebar_usage_keys_do_not_reach_the_application_and_escape_returns_to_tree() {
+        let (mut app, received) = fixture();
+        let size = Size {
+            cols: 120,
+            rows: 40,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        app.enter_sidebar();
+        app.refresh_guide(size);
+        let mut event = key("KeyU");
+        event.text = "u".into();
+        assert!(app.sidebar_key(&event, size).unwrap());
+        assert_eq!(app.guide_context(), crate::keyguide::Context::Usage);
+        assert!(app.sidebar_key(&key("End"), size).unwrap());
+        assert!(app.sidebar_key(&key("Escape"), size).unwrap());
+        assert!(app.state.sidebar.active);
+        assert!(!app.usage.focused);
         assert!(received.try_recv().is_err());
     }
 
