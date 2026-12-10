@@ -382,6 +382,117 @@ impl UsageWindow {
     }
 }
 
+/// Borrowed filter that applies only facts known about a native selection.
+#[derive(Clone, Copy, Debug)]
+pub struct UsageSelectionFilter<'a> {
+    launch_id: Option<&'a str>,
+    selections: &'a [UsageSelection],
+}
+
+impl UsageSelectionFilter<'_> {
+    /// Include all accounts without a usable selection, or match its known constraints.
+    pub fn matches(&self, account: UsageAccountKey<'_>) -> bool {
+        let Some(launch_id) = self.launch_id else {
+            return true;
+        };
+        self.selections.is_empty()
+            || self.selections.iter().any(|selection| {
+                selection.provider_id == account.provider_id
+                    && ((selection.account_id.is_none() && selection.local_id.is_none())
+                        || selection.key(launch_id) == account)
+            })
+    }
+}
+
+impl UsageSnapshot {
+    /// Build one borrowed selection filter; unknown or retired launches don't exclude accounts.
+    pub fn selection_filter(&self, launch_id: Option<&str>) -> UsageSelectionFilter<'_> {
+        match launch_id.and_then(|id| {
+            self.sources
+                .iter()
+                .find(|source| source.live && source.launch_id == id)
+        }) {
+            Some(source) => UsageSelectionFilter {
+                launch_id: Some(&source.launch_id),
+                selections: &source.report.active,
+            },
+            None => UsageSelectionFilter {
+                launch_id: None,
+                selections: &[],
+            },
+        }
+    }
+}
+
+impl UsageSource {
+    /// Order observations by actual sample time, then publisher liveness and stable source identity.
+    pub fn freshness_key(&self, observed_at_ms: u64) -> (u64, bool, &str) {
+        (observed_at_ms, self.live, &self.launch_id)
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_uses_only_known_constraints_and_observation_age_precedes_liveness() {
+        let mut snapshot = UsageSnapshot {
+            instance_id: "runtime".into(),
+            revision: 1,
+            sources: vec![UsageSource {
+                launch_id: "launch".into(),
+                pane_id: "pane".into(),
+                harness: crate::HarnessKind::Omp,
+                observed_at_ms: 100,
+                live: true,
+                report: UsageReport {
+                    sequence: 1,
+                    accounts: vec![],
+                    active: vec![],
+                },
+            }],
+        };
+        let a = UsageAccountKey {
+            provider_id: "p",
+            account_id: Some("a"),
+            launch_id: None,
+            local_id: None,
+        };
+        let b = UsageAccountKey {
+            account_id: Some("b"),
+            ..a
+        };
+        let other_provider = UsageAccountKey {
+            provider_id: "q",
+            ..a
+        };
+        assert!(snapshot.selection_filter(None).matches(other_provider));
+        assert!(
+            snapshot
+                .selection_filter(Some("launch"))
+                .matches(other_provider)
+        );
+        snapshot.sources[0].report.active.push(UsageSelection {
+            provider_id: "p".into(),
+            account_id: None,
+            local_id: None,
+        });
+        let filter = snapshot.selection_filter(Some("launch"));
+        assert!(filter.matches(a) && filter.matches(b));
+        assert!(!filter.matches(other_provider));
+        snapshot.sources[0].report.active[0].account_id = Some("a".into());
+        let filter = snapshot.selection_filter(Some("launch"));
+        assert!(filter.matches(a));
+        assert!(!filter.matches(b));
+        let older = snapshot.sources[0].clone();
+        let mut newer = older.clone();
+        newer.launch_id = "retired".into();
+        newer.live = false;
+        assert!(newer.freshness_key(200) > older.freshness_key(100));
+        assert!(older.freshness_key(200) > newer.freshness_key(200));
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
