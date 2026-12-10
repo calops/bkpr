@@ -1,0 +1,155 @@
+import { createUsageCollector } from '../shared/usage.ts';
+
+const checkpointKey = { plugin: 'bkpr-native-usage', key: 'checkpoint' };
+const account = {
+  provider_id: 'anthropic', provider_name: 'Anthropic', account_id: null, account_label: null,
+};
+const helperTimeoutMs = 5_000;
+
+/** Convert the in-process allowance readings without inventing account or limit status. */
+export function usageWindows(rateLimits) {
+  return rateLimits.map(({ kind, percentUsed, resetsAt }) => {
+    const reset = Date.parse(resetsAt ?? '');
+    const [label, duration] = kind === 'five_hour' ? ['Five hours', 5 * 3600]
+      : kind === 'seven_day' ? ['Seven days', 7 * 86400]
+      : kind === 'spend_limit' ? ['Spend limit', null]
+      : [kind, null];
+    return {
+      id: kind, label, unit: { kind: 'fraction' }, used: percentUsed / 100,
+      remaining: null, limit: null,
+      resets_at_ms: Number.isFinite(reset) && reset >= 0 ? reset : null,
+      duration_seconds: duration,
+    };
+  });
+}
+
+function stop(current) {
+  if (!current) return;
+  current.ended = true;
+  current.close?.();
+}
+
+async function debug($) {
+  await $.ui.log('Bkpr usage collection stopped', { to: 'debug' });
+}
+
+async function begin($, current, program) {
+  const path = await $.env.get('BKPR_INTEGRATION_FILE');
+  if (!path || current.ended) {
+    stop(current);
+    return;
+  }
+  const source = ['--harness', 'claude', '--capture-file', path];
+  const context = await $.process.run([program, 'capture', 'usage-context', ...source], {
+    timeoutMs: helperTimeoutMs,
+  });
+  if (context.exitCode !== 0 || context.isStdoutTruncated) throw new Error('usage context unavailable');
+  const { launch_id: launch } = JSON.parse(context.stdout);
+  if (current.ended) return;
+
+  const held = await $.state.get(checkpointKey);
+  if (current.ended) return;
+  let checkpoint = held.value?.launch === launch ? held.value : { launch, sequence: 0 };
+  const claim = await $.state.set(checkpointKey, checkpoint, { ifVersion: held.version });
+  if (!claim.isSet || current.ended) {
+    stop(current);
+    return;
+  }
+  let version = claim.version;
+  let lastFingerprint = checkpoint.fingerprint;
+  let lastObservedAt = checkpoint.observedAt ?? 0;
+  const initial = await $.session.usage();
+  if (current.ended) return;
+
+  const collector = createUsageCollector({
+    environment: { BKPR_CAPTURE_LAUNCH_ID: launch },
+    async usage(report, signal) {
+      signal.throwIfAborted();
+      const row = report.accounts[0];
+      const sequence = checkpoint.sequence + 1;
+      if (!Number.isSafeInteger(sequence)) throw new Error('usage sequence exhausted');
+      const nextCheckpoint = {
+        launch, sequence, fingerprint: JSON.stringify(row.observation.windows ?? []),
+        observedAt: row.observed_at_ms,
+      };
+      if (current.conversationChanged) {
+        current.conversationChanged = false;
+        const held = await $.state.get(checkpointKey);
+        if (held.value === undefined) version = held.version;
+      }
+      // Reload claims a new state version. The old instance can't keep
+      // reserving sequences, even with a callback still in flight.
+      const reserved = await $.state.set(checkpointKey, nextCheckpoint, { ifVersion: version });
+      if (!reserved.isSet) throw new Error('usage mod replaced');
+      checkpoint = nextCheckpoint;
+      version = reserved.version;
+      signal.throwIfAborted();
+      const active = row.observation.state === 'available' ? [{ provider_id: account.provider_id, account_id: null }] : [];
+      const result = await $.process.run([program, 'capture', 'usage', '--stdin', ...source], {
+        stdin: JSON.stringify({ ...report, sequence, active }), timeoutMs: helperTimeoutMs,
+      });
+      if (result.exitCode !== 0) throw new Error('usage report not accepted');
+      return { accepted: true };
+    },
+  }, () => {
+    if (current.ended) return;
+    stop(current);
+    void debug($);
+  });
+
+  current.close = () => collector.close();
+  current.observe = (rateLimits, observedAt) => {
+    const windows = usageWindows(rateLimits);
+    const fingerprint = JSON.stringify(windows);
+    if (fingerprint === lastFingerprint && (lastObservedAt !== 0 || observedAt === 0)) return;
+    lastFingerprint = fingerprint;
+    lastObservedAt = observedAt;
+    const observation = windows.length
+      ? { state: 'available', source_at_ms: null, windows }
+      : { state: 'unavailable', reason: 'Claude has no native allowance reading' };
+    collector.snapshot(new Map([[account.provider_id, [{ account, observed_at_ms: observedAt, observation }]]]));
+  };
+  if (current.pending) {
+    const { rateLimits, observedAt } = current.pending;
+    current.pending = undefined;
+    current.observe(rateLimits, observedAt);
+  } else {
+    current.observe(initial.rateLimits, 0);
+  }
+}
+
+/** Observe native quota changes without taking over Claude's UI or waiting on Bkpr. */
+export function registerUsage(on, program) {
+  let session;
+
+  on('session.start', ($, e, next) => {
+    stop(session);
+    const current = { ended: false };
+    session = current;
+    void begin($, current, program).catch(() => {
+      if (current.ended) return;
+      stop(current);
+      return debug($);
+    });
+    return next(e);
+  });
+  on('session.measure', ($, e, next) => {
+    if (session && !session.ended && e.changed.includes('rateLimits')) {
+      const observedAt = Date.now();
+      if (session.observe) session.observe(e.rateLimits, observedAt);
+      else session.pending = { rateLimits: e.rateLimits, observedAt };
+    }
+    return next(e);
+  });
+  on('session.end', ($, e, next) => {
+    // These are conversation replacements inside the same authenticated
+    // launch. Claude doesn't raise another session.start on /clear.
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      if (session) session.conversationChanged = true;
+    } else {
+      stop(session);
+      session = undefined;
+    }
+    return next(e);
+  });
+}
