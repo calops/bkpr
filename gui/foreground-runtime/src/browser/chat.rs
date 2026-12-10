@@ -119,6 +119,10 @@ impl Channels {
 
     fn visit(&mut self, channel: ChannelEntry) {
         if self.choices().take(3).any(|entry| entry.id == channel.id) {
+            let count = self.choices().take(3).count();
+            if self.recent.len() != count {
+                self.recent = self.choices().take(3).cloned().collect();
+            }
             return;
         }
         let mut recent = self.choices().take(2).cloned().collect::<VecDeque<_>>();
@@ -1376,7 +1380,7 @@ mod tests {
     fn quick_access_stays_put_until_an_overflow_channel_is_opened() {
         let entry = |name: &str| ChannelEntry {
             workspace_id: "workspace".into(),
-            id: name.parse().unwrap(),
+            id: bkpr_protocol::channels::ChannelId(name.into()),
             name: name.into(),
             direct: false,
             can_post: true,
@@ -1405,6 +1409,13 @@ mod tests {
                 ["desk", "team", "coordinator", "extra", "another"]
             );
         }
+
+        channels.page = Some(ChannelPage {
+            channels: vec![entry("later")],
+            next_after: None,
+        });
+        assert_eq!(names(&channels), ["desk", "team", "coordinator", "later"]);
+        channels.page = None;
 
         channels.visit(entry("extra"));
         assert_eq!(
