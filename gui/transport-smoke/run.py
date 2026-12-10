@@ -154,6 +154,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import signal
 import termios
 
 if not all(os.isatty(fd) for fd in (0, 1, 2)):
@@ -191,6 +192,21 @@ if len(sys.argv) > 3:
         print(f'\\x1b[{row + 1};{col + 1}H', end='')
         kitty(f'a=p,{placement},C=1,c={cell_cols},r={cell_rows},z=1')
 
+    stage = 'before'
+    def redraw(*_):
+        global columns
+        columns = os.get_terminal_size(0).columns
+        print('\\x1b[2J', end='')
+        band(anchor, colors['anchor'])
+        band(changing, colors[stage], sys.argv[2] if stage == 'before' else changed_marker)
+        band([0, os.get_terminal_size(0).lines - 1], edge)
+        _, row = graphic['anchors']['before']
+        band(range(row, row + cell_rows), graphic['background'])
+        pixels = base64.b64encode(bytes(graphic['rgb']) * side ** 2).decode('ascii')
+        kitty(f'a=t,f=24,s={side},v={side},i={image_id},q=2;{pixels}')
+        place(stage)
+        sys.stdout.flush()
+    signal.signal(signal.SIGWINCH, redraw)
     with open(fifo, 'r+b', buffering=0) as advance:
         print('\\x1b[?25l', end='')
         band(anchor, colors['anchor'])
@@ -205,6 +221,7 @@ if len(sys.argv) > 3:
         publish_ready()
         if advance.read(1) != b'!':
             raise SystemExit('invalid off-band fixture signal')
+        stage = 'after'
         band(changing, colors['after'], changed_marker)
         # Lowercase i deletes only the placement, not the retained image pixels.
         kitty(f'a=d,d=i,{placement}')
@@ -327,11 +344,14 @@ def request(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: Path, op: 
 
 def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: Path, pane_id: str,
                      identity: dict, marker: str, view_count: int, stage: str, *,
-                     input_enabled: bool = False, commands_sent: bool = False) -> dict | None:
-    scene = request(owned, bkpr, family, endpoint, "pane", pane_id=pane_id, request={"op": "inspect"})
+                     input_enabled: bool = False, commands_sent: bool = False, controlled: bool = False,
+                     query=None) -> dict | None:
+    scene = (query or partial(request, owned, bkpr, family, endpoint))(
+        "pane", pane_id=pane_id, request={"op": "inspect"})
     frame = scene["frame"]
     if frame is None:
         return None
+    size = frame["size"] if controlled else SIZE
     row = frame["rows"][CHANGING_ROWS[0]]["cells"]
     if not "".join(cell["text"] for cell in row).startswith(marker):
         return None
@@ -352,7 +372,7 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
     require((placement["col"], placement["row"]) == GRAPHIC["anchors"][stage]
             and (placement["offset_x"], placement["offset_y"]) == (0, 0)
             and (placement["width"], placement["height"])
-            == (cell_cols * SIZE["cell_width"], cell_rows * SIZE["cell_height"]),
+            == (cell_cols * size["cell_width"], cell_rows * size["cell_height"]),
             "native Kitty placement did not match the fixture rectangle")
     for col, row in GRAPHIC["anchors"].values():
         require(all(cell["style"]["background"] == list(GRAPHIC["background"])
@@ -364,30 +384,33 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
     require(scene["pane_id"] == pane_id and scene["pid"] == pid and scene["lifecycle"] == "running"
             and current and current["birth"] == identity["birth"] and current["state"] not in ("Z", "X"),
             "native scene no longer belongs to the original live PTY process")
-    require(frame["size"] == SIZE and scene["revision"] > 0,
+    require(frame["size"] == size and scene["revision"] > 0,
             "observer altered the canonical pane geometry or received no scene")
     fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     try:
         rows, cols, px, py = struct.unpack("4H", fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))
     finally:
         os.close(fd)
-    require((rows, cols) == (SIZE["rows"], SIZE["cols"]), "observer changed kernel PTY rows or columns")
+    require((rows, cols, px, py) == (size["rows"], size["cols"], size["cols"] * size["cell_width"], size["rows"] * size["cell_height"]), "kernel PTY does not match canonical geometry")
     views = scene["views"]
     require(len(views) == view_count, f"expected {view_count} retained view(s); found {len(views)}")
     for view in views:
         policy = view["spec"]
-        require(policy["visible"] is True and all(policy[name] is False for name in ("interactive", "clipboard")),
-                "foreground view acquired sizing or clipboard authority")
+        require(policy["visible"] is True and not policy["clipboard"]
+                and policy["interactive"] is (controlled and input_enabled), "unexpected foreground view capabilities")
         if input_enabled and not policy["input"]:
             return None
         require(policy["input"] is input_enabled, "foreground view unexpectedly acquired input authority")
-    require(scene["size_owner"] is None and scene["clipboard"] is None and not scene["clipboard_pending"],
-            "foreground observer acquired a size owner or clipboard grant")
+    require((scene["size_owner"] is not None) is (controlled and input_enabled)
+            and scene["clipboard"] is None and not scene["clipboard_pending"], "unexpected pane authority")
+    if controlled and input_enabled:
+        owner = scene["size_owner"]
+        require(owner["size"] == size and any(view["id"] == owner["view_id"] and view["spec"]["size"] == size for view in views), "controlled grid did not converge to its view")
     writer = scene["writer"]
     require(writer and writer["queued_bytes"] == 0 and writer["active"] == 0
             and (commands_sent or not writer["receipts"]), "fixture PTY writer did not reach the expected idle state")
     return {"pane_id": pane_id, "pane_process": {"pid": pid, "birth": identity["birth"]},
-            "size": frame["size"], "pty_geometry": {"rows": rows, "cols": cols, "pixel_width": px, "pixel_height": py},
+            "size": frame["size"], "controlled": controlled, "pty_geometry": {"rows": rows, "cols": cols, "pixel_width": px, "pixel_height": py},
             "scene_revision": scene["revision"], "marker": marker, "views": views, "size_owner": scene["size_owner"],
             "lease_generation": scene["lease_generation"],
             "frame_sha256": hashlib.sha256(json.dumps(frame, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
@@ -396,11 +419,21 @@ def pane_watch_state(owned: OwnedProcesses, bkpr: Path, family: int, endpoint: P
                       "placement": placement}}
 
 
+def same_image_pixels(before, after):
+    return all(before["kitty"]["resource"][key] == after["kitty"]["resource"][key]
+               for key in ("id", "sha256"))
+
+
 def verify_pane_unchanged(before, after, phase):
     require(after is not None, f"canonical terminal content disappeared during {phase}")
     # The pane inspection revision is not a view lease or a frame-content identity.
+    ignored = {"scene_revision"}
+    if before.get("controlled"):
+        ignored.update(("size", "pty_geometry", "size_owner", "lease_generation", "frame_sha256", "kitty", "views"))
+        require([v["id"] for v in before["views"]] == [v["id"] for v in after["views"]], "sizing replaced the native view")
+        require(same_image_pixels(before, after), "sizing replaced immutable image pixels")
     changed = {key: (value, after[key]) for key, value in before.items()
-               if key != "scene_revision" and value != after[key]}
+               if key not in ignored and value != after[key]}
     require(not changed, f"{phase} changed canonical pane fields: {changed}")
 
 
@@ -1412,7 +1445,11 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
     def connect(label, control, stop, observe):
         require_quiet(listener, report, f"before {label}")
         entry.unlink(missing_ok=True)
-        attachment = report[label] = {"tap_monotonic_ns": android.tap(control)}
+        attachment = report[label] = {"tap_monotonic_ns": time.monotonic_ns()}
+        if callable(control):
+            control()
+        else:
+            android.tap(control)
         log_path = owned.evidence / f"{label}.sshd"
         deadline = time.monotonic() + SSH_TIMEOUT
         server = start_sshd(owned, listener, sshd, label, log_path)
@@ -1459,7 +1496,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             frame = android.capture(f"{label}-{tag}", field, time.monotonic() + COMMAND_TIMEOUT,
                                     stage, row=True, bottom=not keyboard,
                                     message=result, absent=absent, ime_composer=keyboard)
-            cell_height = (frame["grid_bottom_y"] - frame["grid_origin_y"]) / SIZE["rows"]
+            cell_height = android.grid["cell_height"]
             edges = (round(frame["grid_origin_y"] + cell_height / 2),
                      round(frame["grid_bottom_y"] - cell_height / 2))
             if field:
@@ -1481,7 +1518,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
         def state(enabled, *, sent=False, views=1):
             current = wait_for(lambda: watch_state(marker, views, stage, input_enabled=enabled, commands_sent=sent),
                                "exact native terminal view policy")
-            for key in ("pane_id", "pane_process", "size", "pty_geometry", "size_owner"):
+            for key in ("pane_id", "pane_process"):
                 require(current[key] == report["before_attach"][key], f"terminal input changed {key}")
             return current
 
@@ -1701,7 +1738,7 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
 
             def verify_drag(frame, attached):
                 width, _ = frame["size"]
-                row_height = width * SIZE["cell_height"] / (SIZE["cols"] * SIZE["cell_width"])
+                row_height = android.grid["cell_height"]
                 origin = frame["grid_origin_y"]
                 high, low = ((width // 2, round(origin + row * row_height)) for row in (6, 19))
                 drags = report["pane_drags"] = {}
@@ -1727,13 +1764,8 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
             discover("catalog", connect_control)
         if chat is not None:
             write_chat()
-        first = connect("android-connect", choose_pane("catalog"), lambda: open_shade("pane_shade_focus"), first_watch)
-        require_quiet(listener, report, "while the pane notification shade is open")
-        close_shade()
-        paused = find("android-shade-paused-pane", "Resume watching")
-        require_quiet(listener, report, "after pane notification shade dismissal")
-        report["after_pane_refocus"] = after_refocus = detached_state()
-        verify_pane_unchanged(first["after_detach"], after_refocus, "pane notification shade dismissal")
+        first = connect("android-connect", choose_pane("catalog"), lambda: background("pane_home_focus"), first_watch)
+        require_quiet(listener, report, "while the pane is backgrounded")
 
         def renewed_watch(label, previous):
             def watch(_helper, deadline):
@@ -1742,22 +1774,18 @@ def exercise_android(owned: OwnedProcesses, android: AndroidLab, apk: Path, ssh_
                     lambda: watch_state(CHANGED_MARKER, 1, "after", input_enabled=True), "fresh pane input authority")
                 require(renewed and renewed["views"][0]["id"] != previous["views"][0]["id"]
                         and renewed["pane_process"] == previous["pane_process"]
-                        and renewed["pty_geometry"] == previous["pty_geometry"]
-                        and renewed["kitty"] == previous["kitty"],
+                        and renewed["size_owner"] is not None
+                        and same_image_pixels(renewed, previous),
                         f"{label} did not obtain a fresh view of the same pane")
             return watch
 
-        resumed_pane = connect("android-resume-watching", paused["control"], lambda: background("home_focus"),
+        resumed_pane = connect("android-resume-watching", android.launch, lambda: background("home_focus"),
                                renewed_watch("resumed_pane", report["connected_changed"]))
         report["background"] = android.save("android-background", android.screenshot()[0])
         require_quiet(listener, report, "while backgrounded")
-        require((focus := android.focused_activity()) and focus != ACTIVITY, "Android returned without an explicit launch")
-        android.launch()
-        find("android-resumed", "Resume watching")
-        require_quiet(listener, report, "after restoring the paused terminal route")
+        auto_return = connect("android-auto-return", android.launch, lambda: android.key("BACK"),
+                              renewed_watch("auto_return", report["resumed_pane_state"]))
         verify_device_identity()
-        report["after_resume"] = after_resume = detached_state()
-        verify_pane_unchanged(resumed_pane["after_detach"], after_resume, "Android resume")
 
         require_quiet(listener, report, "before stopping the app with its remote On")
         android.restart()
@@ -2015,7 +2043,10 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
 
         def watch_state(marker: str, view_count: int, stage: str, **policy) -> dict | None:
             return pane_watch_state(owned, bkpr, family, endpoint, created["pane_id"],
-                                    pane_birth, marker, view_count, stage, **policy)
+                                    pane_birth, marker, view_count, stage, controlled=android is not None, **policy)
+        if android is not None:
+            android.geometry = lambda: request(owned, bkpr, family, endpoint, "pane",
+                pane_id=created["pane_id"], request={"op": "inspect"})["frame"]["size"]
 
         watch_receipt["before_attach"] = initial = wait_for(
             lambda: watch_state(MARKER, 0, "before"), "initial native scene")
@@ -2024,9 +2055,9 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
             watch_receipt["initial_render"] = before_frame = capture("before", deadline)
             watch_receipt["connected_initial"] = attached = wait_for(
                 lambda: watch_state(MARKER, 1, "before", input_enabled=True), "selected pane input authority")
-            require(attached is not None and attached["pty_geometry"] == initial["pty_geometry"],
+            require(attached is not None and (android is not None or attached["pty_geometry"] == initial["pty_geometry"]),
                     "initial observer frame did not map to the original PTY")
-            require(attached["kitty"] == initial["kitty"], "observer changed the initial native Kitty resource")
+            require(same_image_pixels(attached, initial), "observer replaced initial image pixels")
             require(helper.poll() is None, "native helper closed before the off-band PTY change")
             if probe is not None:
                 probe(before_frame, attached)
@@ -2044,7 +2075,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                 CHANGED_MARKER, 1, "after", input_enabled=True)
             require(changed is not None and changed["scene_revision"] > attached["scene_revision"]
                     and changed["views"][0]["id"] == attached["views"][0]["id"]
-                    and changed["pty_geometry"] == initial["pty_geometry"],
+                    and (android is not None or changed["pty_geometry"] == initial["pty_geometry"]),
                     "updated frame did not advance on the original view and PTY")
             require(changed["kitty"]["resource"] == attached["kitty"]["resource"],
                     "the move did not reuse the original Kitty image generation and pixels")
@@ -2053,7 +2084,7 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
 
         def detached_state() -> dict:
             detached = watch_state(CHANGED_MARKER, 0, "after")
-            require(detached is not None and detached["pty_geometry"] == initial["pty_geometry"],
+            require(detached is not None and (android is not None or detached["pty_geometry"] == initial["pty_geometry"]),
                     "detach did not leave the original PTY and its updated frame in place")
             require(detached["kitty"] == watch_receipt["connected_changed"]["kitty"],
                     "detach disturbed the retained Kitty image or its final placement")

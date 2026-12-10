@@ -89,7 +89,7 @@ def label_matches(words, label):
 def anchored_scene(pixels: bytes, width: int, height: int, grid: dict[str, int],
                    stage: str) -> dict | None:
     ch = width * grid["cell_height"] / (grid["cols"] * grid["cell_width"])
-    x = width * 54 // grid["cols"] * 3
+    x = width * min(54, grid["cols"] - 2) // grid["cols"] * 3
     stride = width * 3
     column = (pixels[y + x:y + x + 3] for y in range(0, len(pixels), stride))
     offset = 0
@@ -111,7 +111,7 @@ def scene_pixels(pixels: bytes, width: int, height: int, grid: dict[str, int],
     cw = width / grid["cols"]
     ch = cw * grid["cell_height"] / grid["cell_width"]
     # Stay right of the text and off potentially rounded fractional cell edges.
-    columns = range(44, 72)
+    columns = range(min(44, max(0, grid["cols"] - 4)), min(72, grid["cols"] - 1))
     spans = [(math.ceil(cw * (col + 0.25)), math.floor(cw * (col + 0.75))) for col in columns]
     stride = width * 3
     left, right = spans[0][0], spans[-1][1]

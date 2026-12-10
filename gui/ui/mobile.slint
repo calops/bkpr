@@ -11,6 +11,7 @@ export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatt
 export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/markdown-table.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
+import { TerminalFont } from "components/terminal-font.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { PreviewRemote, PreviewRemotePage } from "components/host-config.slint";
@@ -28,7 +29,16 @@ export { HostDraft } from "components/host-profile.slint";
 import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 
+// Physical terminal geometry, excluding chrome, safe insets and the software composer.
+export struct TerminalViewport {
+    cols: int, rows: int, cell-width: int, cell-height: int,
+}
+
 component TerminalWell inherits Rectangle {
+    in property <bool> active;
+    callback activated();
+    out property <length> content-width: well-content.width;
+    out property <length> content-height: well-content.height;
     background: Theme.backdrop;
     Rectangle {
         x: 6px; y: 3px; width: max(0px, parent.width - 12px); height: max(0px, parent.height - 10px);
@@ -38,7 +48,7 @@ component TerminalWell inherits Rectangle {
             y: 0px; width: parent.width; height: max(0px, parent.height - 1px);
             border-radius: Theme.card-radius; clip: true;
             background: Theme.inset;
-            Rectangle {
+            well-content := Rectangle {
                 x: 5px; y: 5px; width: max(0px, parent.width - 10px); height: max(0px, parent.height - 10px);
                 clip: true;
                 @children
@@ -47,6 +57,12 @@ component TerminalWell inherits Rectangle {
                 y: -7px; height: 7px; width: parent.width; background: Theme.backdrop;
                 drop-shadow-offset-y: 1px; drop-shadow-blur: 5px; drop-shadow-color: black.with-alpha(0.65);
             }
+        }
+    }
+    TouchArea {
+        enabled: root.active;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { root.activated(); }
         }
     }
 }
@@ -825,6 +841,17 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> manual-connection;
     in property <bool> device-key-controls;
     in property <bool> active;
+    private property <int> pane-cell-width: min(256, max(1, ceil(TerminalFont.cell-width / 1phx)));
+    private property <int> pane-cell-height: min(256, max(1, ceil(TerminalFont.cell-height / 1phx)));
+    out property <TerminalViewport> terminal-viewport: {
+        cols: min(500, max(0, floor(pane-well.content-width / 1phx / root.pane-cell-width))),
+        rows: min(300, max(0, floor(pane-well.content-height / 1phx / root.pane-cell-height))),
+        cell-width: root.pane-cell-width,
+        cell-height: root.pane-cell-height,
+    };
+    callback terminal-viewport-changed();
+    callback terminal-activated();
+    changed terminal-viewport => { root.terminal-viewport-changed(); }
     in property <bool> backend-prompt-open;
     in property <bool> backend-prompt-busy;
     in property <bool> backend-prompt-notice;
@@ -1171,8 +1198,10 @@ export component ForegroundPane inherits PhoneWindow {
                 enabled: root.hardware-input;
                 text-input(text) => { root.terminal-text(text); }
                 named-key(name, modifiers, repeat) => { root.terminal-key(name, modifiers, repeat); }
-                TerminalWell {
-                    if Recording.columns > 0: TerminalScene {}
+                pane-well := TerminalWell {
+                    active: root.pane-active && !live-pane.paused;
+                    activated => { root.terminal-activated(); root.focus-pane-or-navigation(); }
+                    if Recording.columns > 0: TerminalScene { fit: !root.manual-connection; }
                     if Recording.columns == 0: VerticalLayout {
                         x: 16px; width: max(0px, parent.width - 32px);
                         y: max(0px, (parent.height - self.height) / 2);

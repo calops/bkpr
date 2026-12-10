@@ -516,6 +516,7 @@ pub struct PaneBrowser {
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
+    resume_terminal: Cell<bool>,
     backgrounded: Cell<bool>,
     refreshing: RefCell<Option<Refresh>>,
     page: Cell<Page>,
@@ -538,6 +539,7 @@ impl PaneBrowser {
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
+            resume_terminal: Cell::new(false),
             backgrounded: Cell::new(false),
             refreshing: RefCell::new(None),
             page: Cell::new(Page::Home),
@@ -595,6 +597,23 @@ impl PaneBrowser {
         view.on_resume_pane(move || {
             if let Some(owner) = weak.upgrade() {
                 owner.resume_pane();
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_viewport_changed(move || {
+            if let Some(owner) = weak.upgrade()
+                && let Some(input) = owner.runtime.borrow().pane_input()
+            {
+                input.refresh_viewport();
+            }
+        });
+        let weak = Rc::downgrade(&owner);
+        view.on_terminal_activated(move || {
+            if let Some(owner) = weak.upgrade()
+                && owner.terminal_available()
+                && let Some(input) = owner.runtime.borrow().pane_input()
+            {
+                input.activate_viewport();
             }
         });
         let weak = Rc::downgrade(&owner);
@@ -675,14 +694,20 @@ impl PaneBrowser {
         false
     }
 
-    /// Cancel I/O when the current surface temporarily loses focus. Only a
-    /// previously selected chat is eligible for automatic foreground resync.
+    /// Revoke terminal interaction on focus loss while retaining a visible pane watch.
+    /// Background and surface loss additionally stop its transport.
     pub fn pause_focus(&self) {
         self.view.invoke_back_interrupted();
         self.pause_prompts();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
+        if self.page.get() == Page::Watching && !self.backgrounded.get() {
+            if let Some(input) = self.runtime.borrow().pane_input() {
+                input.set_foreground(false);
+            }
+            return;
+        }
         if self.pause_pane_focus() {
             return;
         }
@@ -703,8 +728,7 @@ impl PaneBrowser {
         }
     }
 
-    /// Activate foreground discovery and resync a retained route without
-    /// resuming a terminal watch or granting input automatically.
+    /// Resume foreground discovery and clean lifecycle-paused views.
     pub fn resume_focus(self: &Rc<Self>) {
         self.resume_discovery();
         self.load_home_summaries();
@@ -719,11 +743,27 @@ impl PaneBrowser {
         {
             self.resume_reader();
         }
+        if self.view.get_can_connect()
+            && self.resume_terminal.replace(false)
+            && self.page.get() == Page::PausedPane
+        {
+            self.resume_pane();
+        }
     }
 
     /// Stop foreground I/O, retaining key-authenticated UI caches in this window.
-    /// Never retain an SSH password or resume a terminal watch automatically.
+    /// Never retain an SSH password or replay input from the retired watch.
     pub fn background(&self) {
+        if self.page.get() == Page::Watching {
+            self.resume_terminal.set(
+                self.pane_retirement_notice().is_empty()
+                    && self
+                        .remotes
+                        .borrow()
+                        .selected()
+                        .is_some_and(|catalog| !catalog.endpoint.identity.uses_visit_password()),
+            );
+        }
         self.backgrounded.set(true);
         self.pause_focus();
         loop {
@@ -1479,6 +1519,7 @@ impl PaneBrowser {
     }
 
     fn watch_pane(self: &Rc<Self>, pane: PaneRequest, breadcrumbs: Breadcrumbs) {
+        self.resume_terminal.set(false);
         let Some(host) = self.remotes.borrow().selected.clone() else {
             return;
         };

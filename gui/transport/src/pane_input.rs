@@ -93,6 +93,7 @@ pub struct PaneInputSender {
     commands: mpsc::Sender<Command>,
     disable: mpsc::Sender<Receipt>,
     gate: watch::Sender<Gate>,
+    viewport: watch::Sender<Viewport>,
     running: watch::Receiver<bool>,
 }
 
@@ -101,6 +102,7 @@ pub struct PaneInputReceiver {
     commands: mpsc::Receiver<Command>,
     disable: mpsc::Receiver<Receipt>,
     gate: watch::Sender<Gate>,
+    viewport: watch::Receiver<Viewport>,
     pub(super) running: watch::Sender<bool>,
     pub(super) clipboard: Option<super::ClipboardReceiver>,
 }
@@ -111,24 +113,59 @@ pub fn pane_input_channel() -> (PaneInputSender, PaneInputReceiver) {
     let (disable, revocations) = mpsc::channel(1);
     let (gate, _) = watch::channel(Gate::default());
     let (running, live) = watch::channel(false);
+    let (viewport, geometry) = watch::channel(Viewport::default());
     (
         PaneInputSender {
             commands,
             disable,
             gate: gate.clone(),
             running: live,
+            viewport,
         },
         PaneInputReceiver {
             commands: incoming,
             disable: revocations,
             gate,
             running,
+            viewport: geometry,
             clipboard: None,
         },
     )
 }
 
 impl PaneInputSender {
+    /// Publish focused terminal geometry, or release sizing eligibility with `None`.
+    /// Geometry changes coalesce; only a new focus claims sizing activity.
+    /// Invalid dimensions are rejected without changing the existing policy.
+    pub fn set_viewport(&self, size: Option<Size>) -> Result<()> {
+        if let Some(size) = size {
+            bkpr_protocol::valid_size(size)?;
+        }
+        self.viewport.send_if_modified(|viewport| {
+            if viewport.size == size {
+                return false;
+            }
+            if viewport.size.is_none() && size.is_some() {
+                viewport.activation = viewport.activation.wrapping_add(1);
+            }
+            viewport.size = size;
+            true
+        });
+        Ok(())
+    }
+
+    /// Reclaim sizing after deliberate interaction with this already-focused pane.
+    /// A view without focused geometry remains ineligible.
+    pub fn activate_viewport(&self) {
+        self.viewport.send_if_modified(|viewport| {
+            if viewport.size.is_none() {
+                return false;
+            }
+            viewport.activation = viewport.activation.wrapping_add(1);
+            true
+        });
+    }
+
     /// Subscribe to acknowledged projection and running lifecycle for this attachment.
     /// The value starts false, is revoked on non-running metadata, and closes on teardown.
     pub fn running(&self) -> watch::Receiver<bool> {
@@ -333,6 +370,21 @@ fn native_key(key: String, modifiers: u16, repeat: bool) -> KeyEvent {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Viewport {
+    size: Option<Size>,
+    activation: u64,
+}
+
+fn viewport_spec(input: bool, clipboard: bool, viewport: Viewport) -> ViewSpec {
+    let mut spec = pane_view_spec(input, clipboard);
+    if let Some(size) = viewport.size {
+        spec.size = size;
+        spec.interactive = true;
+    }
+    spec
+}
+
 pub(super) fn pane_view_spec(input: bool, clipboard: bool) -> ViewSpec {
     ViewSpec {
         // This valid placeholder can never lease the PTY geometry.
@@ -390,6 +442,10 @@ impl WriteGate {
 }
 
 impl PaneInputReceiver {
+    fn view_spec(&self, input: bool, clipboard: bool) -> ViewSpec {
+        viewport_spec(input, clipboard, *self.viewport.borrow())
+    }
+
     /// Add clipboard consent for this view without granting keyboard input or sizing.
     /// The caller must handle and explicitly answer the returned channel's pending requests.
     pub fn with_clipboard(mut self, clipboard: super::ClipboardReceiver) -> Self {
@@ -428,6 +484,7 @@ impl PaneInputReceiver {
             return Ok(());
         }
         let mut armed = false;
+        let mut activated = 0;
         let mut gate = WriteGate {
             updates: self.gate.subscribe(),
             running: running.clone(),
@@ -450,9 +507,30 @@ impl PaneInputReceiver {
             } = tokio::select! {
                 biased;
                 _ = running.wait_for(|running| !*running) => break,
+                changed = self.viewport.changed() => {
+                    if changed.is_err() { break; }
+                    let viewport = *self.viewport.borrow_and_update();
+                    let activate = viewport.size.is_some() && viewport.activation != activated;
+                    let mut dispatched = false;
+                    let result = change_policy(
+                        &mut client, pane_id, view_id,
+                        viewport_spec(armed, clipboard, viewport), activate,
+                        || {
+                            ensure!(*self.viewport.borrow() == viewport, "viewport superseded before dispatch");
+                            dispatched = true;
+                            Ok(())
+                        },
+                    ).await;
+                    if result.is_err() && !dispatched && *self.viewport.borrow() != viewport {
+                        continue;
+                    }
+                    result?;
+                    if activate { activated = viewport.activation; }
+                    continue;
+                }
                 disable = self.disable.recv() => {
                     let Some(receipt) = disable else { break };
-                    revoke(&mut client, pane_id, view_id, clipboard, &mut armed, Some(receipt)).await?;
+                    revoke(&mut client, pane_id, view_id, self.view_spec(false, clipboard), &mut armed, Some(receipt)).await?;
                     continue;
                 }
                 command = self.commands.recv() => match command {
@@ -470,7 +548,7 @@ impl PaneInputReceiver {
                     &mut client,
                     pane_id,
                     view_id,
-                    clipboard,
+                    self.view_spec(false, clipboard),
                     &mut armed,
                     Some(disable),
                 )
@@ -486,13 +564,19 @@ impl PaneInputReceiver {
                         // Finish the policy exchange before any subsequent revocation.
                         // A missing receipt retires the entire attachment rather than
                         // risk a late Enable after an independently processed Disable.
-                        if let Err(error) =
-                            change_policy(&mut client, pane_id, view_id, true, clipboard, || {
+                        if let Err(error) = change_policy(
+                            &mut client,
+                            pane_id,
+                            view_id,
+                            self.view_spec(true, clipboard),
+                            false,
+                            || {
                                 ensure!(current(), "pane input grant fenced before dispatch");
                                 receipt.dispatched = true;
                                 Ok(())
-                            })
-                            .await
+                            },
+                        )
+                        .await
                         {
                             if !receipt.dispatched && !current() {
                                 continue;
@@ -580,12 +664,28 @@ impl PaneInputReceiver {
                     // view safe: the old command could still reach native admission.
                     bail!("native pane input outcome unknown; retiring attachment");
                 }
-                revoke(&mut client, pane_id, view_id, clipboard, &mut armed, None).await?;
+                revoke(
+                    &mut client,
+                    pane_id,
+                    view_id,
+                    self.view_spec(false, clipboard),
+                    &mut armed,
+                    None,
+                )
+                .await?;
             } else {
                 receipt.finish(result);
             }
         }
-        revoke(&mut client, pane_id, view_id, clipboard, &mut armed, None).await
+        revoke(
+            &mut client,
+            pane_id,
+            view_id,
+            viewport_spec(false, clipboard, Viewport::default()),
+            &mut armed,
+            None,
+        )
+        .await
     }
 }
 
@@ -601,12 +701,12 @@ async fn revoke(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     view_id: &str,
-    clipboard: bool,
+    spec: ViewSpec,
     armed: &mut bool,
     mut receipt: Option<Receipt>,
 ) -> Result<()> {
     let result = if *armed {
-        change_policy(client, pane_id, view_id, false, clipboard, || {
+        change_policy(client, pane_id, view_id, spec, false, || {
             if let Some(receipt) = receipt.as_mut() {
                 receipt.dispatched = true;
             }
@@ -632,15 +732,22 @@ async fn change_policy(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     view_id: &str,
-    enabled: bool,
-    clipboard: bool,
+    spec: ViewSpec,
+    activate: bool,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let operation = Operation::Pane {
         pane_id: pane_id.to_owned(),
-        request: PaneRequest::Update {
-            view_id: view_id.to_owned(),
-            spec: pane_view_spec(enabled, clipboard),
+        request: if activate {
+            PaneRequest::Activate {
+                view_id: view_id.to_owned(),
+                spec,
+            }
+        } else {
+            PaneRequest::Update {
+                view_id: view_id.to_owned(),
+                spec,
+            }
         },
     };
     let response = timeout(
@@ -869,6 +976,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn focus_claims_size_but_geometry_and_input_changes_do_not_reclaim_it() {
+        let portrait = Size {
+            cols: 43,
+            rows: 35,
+            cell_width: 27,
+            cell_height: 60,
+        };
+        let landscape = Size {
+            cols: 80,
+            rows: 18,
+            ..portrait
+        };
+        let (sender, receiver) = pane_input_channel();
+        receiver.running.send_replace(true);
+        let (client_io, server_io) = tokio::io::duplex(MAX_ACK);
+        let (opens, requests) = mpsc::channel(1);
+        let client_mux =
+            yamux::Connection::new(client_io.compat(), Default::default(), yamux::Mode::Client);
+        let mut server_mux =
+            yamux::Connection::new(server_io.compat(), Default::default(), yamux::Mode::Server);
+        let authority = ClientAuthority {
+            client_id: "observer".into(),
+            token: "fixture".into(),
+        };
+        let client = NativeClient {
+            opens: &opens,
+            codec: wire::Codec::new(),
+            framed: Vec::new(),
+            authority: &authority,
+        };
+        let (sent, mut acknowledged) = mpsc::channel(1);
+        let server = async {
+            for expected in [
+                Expected::Viewport(Some(portrait), true, false),
+                Expected::Viewport(Some(portrait), false, true),
+                Expected::Viewport(Some(landscape), false, true),
+                Expected::Viewport(None, false, true),
+                Expected::Viewport(Some(landscape), true, true),
+                Expected::Viewport(Some(landscape), false, false),
+                Expected::Viewport(None, false, false),
+            ] {
+                let stream = poll_fn(|cx| server_mux.poll_next_inbound(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut reply = pin!(confirm_request(stream, expected));
+                tokio::select! {
+                    biased;
+                    () = &mut reply => {}
+                    _ = poll_fn(|cx| server_mux.poll_next_inbound(cx)) => panic!("unexpected native stream"),
+                }
+                sent.send(()).await.unwrap();
+            }
+            let _ = poll_fn(|cx| server_mux.poll_next_inbound(cx)).await;
+        };
+        let exercise = async move {
+            sender.set_viewport(Some(portrait)).unwrap();
+            acknowledged.recv().await.unwrap();
+            assert_eq!(
+                sender.try_send(PaneInput::Enable).unwrap().await.unwrap(),
+                PaneInputOutcome::Enabled
+            );
+            acknowledged.recv().await.unwrap();
+            for size in [Some(landscape), None, Some(landscape)] {
+                sender.set_viewport(size).unwrap();
+                acknowledged.recv().await.unwrap();
+            }
+            assert_eq!(
+                sender.try_send(PaneInput::Disable).unwrap().await.unwrap(),
+                PaneInputOutcome::Disabled
+            );
+            acknowledged.recv().await.unwrap();
+            sender.set_viewport(None).unwrap();
+            acknowledged.recv().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = async {
+                    let (result, ()) = tokio::join!(receiver.run(client, "pane", "view"), exercise);
+                    result.unwrap();
+                } => {}
+                result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                () = server => panic!("server transport ended"),
+            }
+        }).await.expect("viewport policy stalled");
+    }
+
+    #[tokio::test]
     async fn revoked_grant_cannot_dispatch_after_waiting_for_a_stream() {
         let (sender, receiver) = pane_input_channel();
         receiver.running.send_replace(true);
@@ -987,6 +1182,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Expected {
         Policy(bool),
+        Viewport(Option<Size>, bool, bool),
         Key(&'static str, u16, KeyAction, u32),
         Text(&'static str),
         RejectedText(&'static str),
@@ -1012,6 +1208,22 @@ mod tests {
         let queued =
             || json!({"accepted": true, "write_id": 1, "semantics": "queued_once_no_replay"});
         let receipt = match (expected, request) {
+            (Expected::Viewport(size, activate, input), request) => {
+                assert_eq!(matches!(request, PaneRequest::Activate { .. }), activate);
+                let (view_id, spec) = match request {
+                    PaneRequest::Update { view_id, spec }
+                    | PaneRequest::Activate { view_id, spec } => (view_id, spec),
+                    other => panic!("expected view policy, got {other:?}"),
+                };
+                assert_eq!(view_id, "view");
+                assert_eq!(spec.interactive, size.is_some());
+                if let Some(size) = size {
+                    assert_eq!(spec.size, size);
+                }
+                assert_eq!(spec.input, input);
+                assert!(!spec.clipboard);
+                json!({"updated": true})
+            }
             (Expected::Policy(enabled), PaneRequest::Update { view_id, spec }) => {
                 assert_eq!(view_id, "view");
                 assert!(spec.visible);

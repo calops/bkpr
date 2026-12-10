@@ -105,6 +105,7 @@ class AndroidLab:
         self.env = env
         self.output = output
         self.grid = grid
+        self.geometry = None
         self.receipt = receipt
 
     def command(self, label: str, *argv, data: bytes | None = None, timeout: float = 10) -> bytes:
@@ -374,7 +375,35 @@ class AndroidLab:
         return normalized_text(words)
 
     def terminal(self, screen: Image, stage: str) -> dict | None:
-        return anchored_scene(screen.tobytes(), *screen.size, self.grid, stage)
+        from PIL import ImageChops
+        from watch import ANCHOR_ROWS, COLORS
+
+        if self.geometry is None:
+            return anchored_scene(screen.tobytes(), *screen.size, self.grid, stage)
+        grid = self.geometry()
+        if grid is None:
+            return None
+        self.grid = grid
+        masks = [channel.point([255 if value == target else 0 for value in range(256)])
+                 for channel, target in zip(screen.split(), COLORS["anchor"])]
+        bounds = ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2]).getbbox()
+        if bounds is None:
+            return None
+        left, top, _, _ = bounds
+        top -= ANCHOR_ROWS.start * grid["cell_height"]
+        width, height = grid["cols"] * grid["cell_width"], grid["rows"] * grid["cell_height"]
+        if left < 0 or top < 0 or left + width > screen.width or top + height > screen.height:
+            return None
+        cropped = screen.crop((left, top, left + width, top + height))
+        result = anchored_scene(cropped.tobytes(), width, height, grid, stage)
+        if result is None:
+            return None
+        result["grid_origin_y"] += top
+        result["grid_bottom_y"] += top
+        for sample in result["crops"] + result["graphics"]:
+            sample["window_crop"][0] += left
+            sample["window_crop"][1] += top
+        return result
 
     def capture(self, label: str, button: str | None, deadline: float, stage: str | None = None,
                 *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
