@@ -66,6 +66,7 @@ pub(super) enum ChannelTestPause {
     EmptyClaim,
     Validate,
     DeferredClaim,
+    PostCallerFence,
 }
 #[derive(Clone)]
 struct DiscoveryProject {
@@ -642,7 +643,10 @@ impl Registry {
         let workspace_open = workspace_exists(&state, workspace);
         let writable = workspace_open && !state.closing_workspaces.contains(workspace);
         if caller.is_none()
-            && (!with_roster || !workspace_open || matches!(roster, RosterScope::WithoutAgents))
+            && (!with_roster
+                || !workspace_open
+                || matches!(roster, RosterScope::WithoutAgents)
+                || (!writable && matches!(roster, RosterScope::Participant(_))))
         {
             return Ok(ChannelAuthority {
                 actor: self.channel_user(),
@@ -654,7 +658,7 @@ impl Registry {
         }
 
         let agents = self.inner.agents.state.lock().unwrap();
-        if caller.is_some() {
+        if caller.is_some() || matches!(roster, RosterScope::Participant(_)) {
             healthy_agents(&agents)?;
         }
         let captures = self.inner.captures.lock().unwrap();
@@ -709,6 +713,21 @@ impl Registry {
                                 .and_then(|launch| channel_pane(&state, &launch.grant.pane_id))
                                 .and_then(selection),
                         );
+                    }
+                    RosterScope::Participant(author) => {
+                        let mut eligible = captures
+                            .launches
+                            .values()
+                            .filter(|launch| launch.channel_participant.as_ref() == Some(author))
+                            .filter_map(|launch| {
+                                let pane = channel_pane(&state, &launch.grant.pane_id)?;
+                                let visible = pane.harness.as_ref()?.managed.as_ref()?;
+                                (visible.launch_id == launch.grant.launch_id).then_some(pane)
+                            })
+                            .filter_map(selection);
+                        if let (Some(entry), None) = (eligible.next(), eligible.next()) {
+                            participants.push(entry);
+                        }
                     }
                 }
             }
@@ -776,20 +795,33 @@ impl Registry {
         bindings: &[channels::ChannelMentionBinding],
         ack_caller: Option<&Launch>,
     ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        #[cfg(test)]
+        if ack_caller.is_some() {
+            self.inner
+                .agents
+                .wait_channel_barrier(ChannelTestPause::PostCallerFence);
+        }
+
         const STALE_BINDING: &str = "selected agent binding changed or is no longer live in this workspace; refresh the roster and select it again";
 
         let transaction = self.inner.transaction.lock().unwrap();
-        let writer = self.inner.agents.callback_guard()?;
         {
             let state = self.inner.state.lock().unwrap();
             healthy(&state)?;
-            ensure!(
-                !state.closing
-                    && !self.session_end_requested()
-                    && workspace_exists(&state, workspace)
-                    && !state.closing_workspaces.contains(workspace),
-                STALE_BINDING
-            );
+            if state.closing
+                || self.session_end_requested()
+                || !workspace_exists(&state, workspace)
+                || state.closing_workspaces.contains(workspace)
+            {
+                if bindings.is_empty() {
+                    bail!(crate::channels::ChannelAccessLost);
+                }
+                bail!(STALE_BINDING);
+            }
+        }
+        let writer = self.inner.agents.callback_guard()?;
+        if ack_caller.is_some() || !bindings.is_empty() {
+            let state = self.inner.state.lock().unwrap();
             let agents = self.inner.agents.state.lock().unwrap();
             let captures = self.inner.captures.lock().unwrap();
             if let Some(caller) = ack_caller {

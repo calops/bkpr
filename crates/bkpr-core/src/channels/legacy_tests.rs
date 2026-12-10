@@ -372,29 +372,15 @@ fn v9(root: &Path, snapshot: &Value) -> ChannelId {
         source: None,
         role: None,
     };
-    tx.execute(
-        "INSERT INTO posts(id,channel_id,sequence,author_id,request_key,fingerprint,summary,body,wake_count,attention)
-         VALUES(?1,?2,1,?3,?4,X'',?5,?6,1,0)",
-        params![
-            message.id.as_ref(),
-            channel.as_ref(),
-            message.author.id.as_ref(),
-            format!("\u{1}{}", message.id.as_ref()),
-            serde_json::to_string(&message).unwrap(),
-            "canonical SQLite body \r\nλ",
-        ],
-    )
-    .unwrap();
-    tx.execute(
-        "UPDATE channels SET last_sequence=1 WHERE id=?1",
-        [channel.as_ref()],
-    )
-    .unwrap();
-    super::super::add_change(
+    let key = format!("\u{1}{}", message.id.as_ref());
+    insert_post(
         &tx,
         &channel,
-        bkpr_protocol::channels::ChannelChangeKind::Post,
-        None,
+        &message,
+        &key,
+        &[],
+        "canonical SQLite body \r\nλ",
+        (1, false, None),
     )
     .unwrap();
     tx.execute(
@@ -433,6 +419,7 @@ fn canonical_v9_post_wins_and_v9_purge_cannot_be_undone_by_old_json() {
     );
     assert!(!source.exists());
     assert_eq!(count(&store, "posts"), 2);
+    assert_eq!(count(&store, "post_reply_acks"), 0);
     let ChannelResponse::History { messages, .. } =
         history(&mut store, &channel, "human", ParticipantKind::User).unwrap()
     else {

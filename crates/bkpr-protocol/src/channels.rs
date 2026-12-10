@@ -103,7 +103,8 @@ pub enum MembershipMode {
     WorkspaceWide,
 }
 
-/// Select eligible agent recipients at commit time. The author is never a target.
+/// Select policy recipients in addition to the eligible agent author of a reply.
+/// The author of the new post is never a wake target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakePolicy {
@@ -115,7 +116,7 @@ pub enum WakePolicy {
     AddressedOrAll,
     /// Request wakes only for explicitly addressed eligible agents.
     AddressedOnly,
-    /// Retain the post without requesting agent wakes.
+    /// Add no policy-selected agent wakes; an eligible reply author can still wake.
     None,
     /// Request wakes for explicitly addressed eligible agents.
     /// Without an agent mention, wake the current eligible Coordinator in the

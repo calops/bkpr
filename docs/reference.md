@@ -1058,7 +1058,8 @@ acknowledgement and `false` if already acknowledged.
 Replies automatically wake their original agent author if that agent is still
 eligible in the channel, including channels whose normal wake policy is None.
 No explicit mention is needed. Self-replies and unavailable or excluded authors
-do not create a wake; replying never grants access or revives an exited launch.
+add no reply-author wake; normal policy recipients can still wake.
+Replying never grants access or revives an exited launch.
 
 This is a breaking MCP change. `send_message`, `read_inbox`, `read_message`,
 `ack_message`, and `inspect_outbox` are removed. Use the channel tools for direct
@@ -1108,7 +1109,7 @@ budget is exhausted, a native user prompt or conversation change can rearm it.
 Reconnecting never repeats an old native aside.
 Pi's void steering API does not establish durable admission: its native wake
 receipt remains `unknown`, even when a later channel read and explicit
-acknowledgement independently demonstrate processing.
+acknowledgement independently demonstrate reading and acceptance of responsibility.
 
 Direct channels have their own ID, separate from either participant's launch or
 native conversation ID. Participants can discover the thread with `channel_list`
@@ -1127,7 +1128,7 @@ Authentication tokens and receiver credentials are never persisted.
 
 A store write failure does not confirm a commit. A later operation can succeed
 after the storage problem clears; never blindly retry an ambiguous mutation.
-Native wake hints carry no bodies. Read and processed acknowledgement remain separate.
+Native wake hints carry no bodies. Reading and accepting responsibility remain separate.
 Ordinary shell and terminal input remain independent of waiting receivers.
 
 The daemon writes a private, body-free mutation/lifecycle diagnostic trail under
@@ -2395,7 +2396,7 @@ fixture repositories, private sockets and loopback services, without host model
 credentials or persistent harness configuration. Native tool approvals are not
 seeded. Scripted loopback provider responses exercise the native harnesses; they
 are not presented as real AI reasoning. Evidence records native versions, layout
-readiness, native wake, post, read and processed acknowledgement evidence, raw
+readiness, native wake, post, read and acknowledgement evidence, raw
 and composed images, and owned process cleanup.
 
 The [showcase workflow](../.github/workflows/showcase.yml) runs after release
@@ -2717,7 +2718,7 @@ An accepted post reports the frozen target count, not a successful native
 dispatch. Pending work is tied to the original launch and binding. Replacing
 a receiver fences its old claims; revoking membership cancels pending delivery.
 Recovery and ambiguous dispatch never replay a claimed wake. A channel body
-read can record receipt of that post without acknowledging processing.
+read can record receipt of that post without accepting responsibility for it.
 
 ### Workspace roles
 

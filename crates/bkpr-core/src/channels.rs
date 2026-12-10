@@ -122,8 +122,10 @@ pub(crate) enum RosterScope<'a> {
     Workspace,
     /// Include the session user but do not collect agent recipients.
     WithoutAgents,
-    /// Include the session user and only this tenure's live, bound holder, if any.
+    /// Include the session user and only this live, bound launch, if any.
     Tenure(&'a str),
+    /// Include the session user and only this live, bound participant, if any.
+    Participant(&'a ParticipantId),
 }
 
 /// Channel storage and bounded subscription admission for one exclusively leased session.

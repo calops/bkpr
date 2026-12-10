@@ -963,7 +963,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
              ALTER TABLE notification_work DROP COLUMN channel_sequence;
              ALTER TABLE notification_work DROP COLUMN read_at;
              ALTER TABLE notification_work DROP COLUMN acknowledged_at;
-             ALTER TABLE posts DROP COLUMN reply_acknowledged;
+             DROP TABLE post_reply_acks;
              CREATE TABLE agent_state(singleton INTEGER PRIMARY KEY, snapshot BLOB);
              INSERT INTO agent_state VALUES(1,x'00');
              PRAGMA user_version=9;",

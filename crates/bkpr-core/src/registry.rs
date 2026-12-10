@@ -1117,7 +1117,7 @@ impl Registry {
                 },
                 fence_user_mentions: &|workspace, bindings| {
                     let guard = self.fence_channel_bindings(workspace, bindings, ack_caller)?;
-                    ensure!(connected(), "channel request disconnected");
+                    ensure!(connected(), crate::channels::ChannelAccessLost);
                     Ok(guard)
                 },
             },

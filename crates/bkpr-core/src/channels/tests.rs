@@ -79,6 +79,18 @@ impl Fixture {
         tracked
     }
 
+    fn reply_ack_receipt_count(&self) -> u64 {
+        self.engine
+            .with_store(|store| {
+                Ok(store.connection.query_row(
+                    "SELECT count(*) FROM post_reply_acks",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+
     fn authority(&self, actor: &Participant, workspace: &str) -> Result<ChannelAuthority> {
         ensure!(
             workspace == WORKSPACE || actor.kind == ParticipantKind::User,
@@ -197,7 +209,7 @@ impl Fixture {
         self.sql(
             "DROP TABLE role_threads;
              ALTER TABLE catalog_events DROP COLUMN role_archive;
-             ALTER TABLE posts DROP COLUMN reply_acknowledged;",
+             DROP TABLE post_reply_acks;",
         );
     }
 
@@ -861,11 +873,33 @@ fn reply_does_not_wake_self_user_or_ineligible_agent_author() {
         reply.reply_to = Some(target.clone());
         send(&channel, reply)
     };
+    let without_target = |actor, request| {
+        f.engine
+            .request_routed(
+                request,
+                |workspace, scope| {
+                    assert!(matches!(scope, super::RosterScope::WithoutAgents));
+                    f.authority(actor, workspace)
+                },
+                |_| true,
+                || false,
+                super::ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: None,
+                    publish: &|_| unreachable!(),
+                    binding_live: &|_, _| unreachable!(),
+                    direct_peer: &|_| unreachable!(),
+                    fence_user_mentions: &|_, _| unreachable!(),
+                },
+            )
+            .unwrap()
+            .0
+    };
     for (actor, reply) in [
         (&f.a, reply("self", &original.id)),
         (&f.b, reply("user", &user_original.id)),
     ] {
-        let receipt = f.as_actor(actor, reply).unwrap();
+        let receipt = without_target(actor, reply);
         assert!(matches!(
             receipt,
             ChannelResponse::Posted {
@@ -915,7 +949,7 @@ fn reply_does_not_wake_self_user_or_ineligible_agent_author() {
         members: vec![f.b.id.clone()],
     })
     .unwrap();
-    let excluded = f.as_actor(&f.b, reply("excluded", &original.id)).unwrap();
+    let excluded = without_target(&f.b, reply("excluded", &original.id));
     assert!(matches!(
         excluded,
         ChannelResponse::Posted {
@@ -925,6 +959,279 @@ fn reply_does_not_wake_self_user_or_ineligible_agent_author() {
         }
     ));
     assert!(f.claim(&f.wake_claim("no-ineligible-work", 1)).is_none());
+}
+
+#[test]
+fn reply_projection_starts_after_receipt_miss_and_respects_the_wake_policy() {
+    use super::{ChannelRoutes, RosterScope};
+
+    for policy in [WakePolicy::None, WakePolicy::CoordinatorFirst] {
+        let f = Fixture::new();
+        let channel = f.create(
+            &f.user,
+            WORKSPACE,
+            MembershipMode::Explicit,
+            vec![f.a.id.clone(), f.b.id.clone()],
+            quiet(),
+        );
+        let parent = posted(f.as_actor(&f.a, send(&channel, post("parent"))).unwrap());
+        f.request(ChannelRequest::SetSettings {
+            channel_id: channel.clone(),
+            settings: ChannelSettings {
+                agent_wake: policy,
+                ..quiet()
+            },
+        })
+        .unwrap();
+        let request = send(
+            &channel,
+            ChannelPost {
+                reply_to: Some(parent.id),
+                ..post("projected reply")
+            },
+        );
+        let fence = std::sync::Mutex::new(());
+        let admissions = Cell::new(0);
+        let send_reply = |retry: bool| {
+            admissions.set(0);
+            f.engine.request_routed(
+                request.clone(),
+                |workspace, scope| {
+                    let step = admissions.get();
+                    admissions.set(step + 1);
+                    let mut current = f.authority(&f.b, workspace)?;
+                    match (retry, step, scope) {
+                        (_, 0, RosterScope::WithoutAgents) => current
+                            .participants
+                            .retain(|entry| entry.actor.kind == ParticipantKind::User),
+                        (false, 1, RosterScope::Participant(id)) if id == &f.a.id => {
+                            current.participants.retain(|entry| entry.actor.id == *id)
+                        }
+                        (false, 2, RosterScope::Tenure("launch-a"))
+                            if policy == WakePolicy::None =>
+                        {
+                            current.participants.retain(|entry| entry.actor == f.a);
+                        }
+                        (false, 2, RosterScope::Workspace)
+                            if policy == WakePolicy::CoordinatorFirst => {}
+                        _ => panic!("unsolicited reply routing projection"),
+                    }
+                    Ok(current)
+                },
+                |_| true,
+                || false,
+                ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: Some(("launch-b", 1)),
+                    publish: &|_| assert!(!retry),
+                    binding_live: &|_, _| {
+                        assert!(!retry);
+                        true
+                    },
+                    direct_peer: &|_| unreachable!(),
+                    fence_user_mentions: &|_, _| {
+                        assert!(!retry);
+                        Ok(fence.lock().unwrap())
+                    },
+                },
+            )
+        };
+        let (receipt, changed) = send_reply(false).unwrap();
+        assert!(changed);
+        assert_eq!(admissions.get(), 3);
+        let ChannelResponse::Posted {
+            message,
+            wake_count: 1,
+            ..
+        } = &receipt
+        else {
+            panic!("expected exactly one wake for the explicit member");
+        };
+        assert_eq!(
+            f.work(&message.id),
+            [(f.a.id.0.clone(), Some("launch-a".into()), true, true)]
+        );
+        assert_eq!(send_reply(true).unwrap(), (receipt, false));
+        assert_eq!(admissions.get(), 1);
+    }
+}
+
+#[test]
+fn optional_reply_wake_loss_does_not_discard_admitted_attention() {
+    use super::{ChannelRoutes, RosterScope};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Failure {
+        Projection,
+        Fence,
+        FinalRecheck,
+    }
+
+    for (phase, closed) in [
+        (Failure::Projection, true),
+        (Failure::Fence, true),
+        (Failure::FinalRecheck, true),
+        (Failure::Projection, false),
+        (Failure::Fence, false),
+        (Failure::FinalRecheck, false),
+    ] {
+        let f = Fixture::new();
+        let channel = f.wide(ChannelSettings {
+            attention_reports: true,
+            ..quiet()
+        });
+        let parent = posted(f.as_actor(&f.a, send(&channel, post("parent"))).unwrap());
+        let fence = std::sync::Mutex::new(());
+        let checked = Cell::new(false);
+        let lost = || {
+            if closed {
+                anyhow::Error::new(ChannelAccessLost)
+            } else {
+                anyhow::anyhow!("registry health failure")
+            }
+        };
+        let result = f.engine.request_routed(
+            send(
+                &channel,
+                ChannelPost {
+                    intent: PostIntent::Report,
+                    reply_to: Some(parent.id),
+                    ..post("admitted report")
+                },
+            ),
+            |workspace, scope| {
+                if matches!(
+                    (phase, scope),
+                    (Failure::Projection, RosterScope::Participant(_))
+                        | (Failure::FinalRecheck, RosterScope::Tenure("launch-a"))
+                ) {
+                    checked.set(true);
+                    return Err(lost());
+                }
+                f.authority(&f.b, workspace)
+            },
+            |_| true,
+            || false,
+            ChannelRoutes {
+                workspace: Some(WORKSPACE),
+                exact_mentions: Some(("launch-b", 1)),
+                publish: &|_| panic!("optional wake failed final admission"),
+                binding_live: &|_, _| true,
+                direct_peer: &|_| unreachable!(),
+                fence_user_mentions: &|_, _| {
+                    if phase == Failure::Fence {
+                        checked.set(true);
+                        return Err(lost());
+                    }
+                    Ok(fence.lock().unwrap())
+                },
+            },
+        );
+        assert!(checked.get());
+        if closed {
+            let (
+                ChannelResponse::Posted {
+                    message,
+                    attention: true,
+                    wake_count: 0,
+                    ..
+                },
+                true,
+            ) = result.unwrap()
+            else {
+                panic!("expected the report and its durable attention without an agent wake");
+            };
+            let event = super::store::AttentionStore::open(f.root.path())
+                .unwrap()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.channel_id, channel);
+            assert_eq!(event.message_id, message.id);
+            assert_eq!(event.posted_at_ms, message.posted_at_ms);
+            assert_eq!(f.work(&message.id), [(String::new(), None, false, true)]);
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "registry health failure");
+            assert_eq!(
+                f.list(&f.user)
+                    .into_iter()
+                    .find(|row| row.id == channel)
+                    .unwrap()
+                    .last_sequence,
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn saturated_queue_revalidates_the_reply_author_before_rejecting() {
+    for retire_during_reclaim in [false, true] {
+        let f = Fixture::new();
+        let channel = f.wide(quiet());
+        let parent = posted(f.as_actor(&f.a, send(&channel, post("parent"))).unwrap());
+        f.sql(
+            "WITH RECURSIVE fill(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM fill WHERE x<4096)
+             INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed)
+             SELECT p.channel_id,p.id,'queued-'||x,'full-queue',0 FROM fill CROSS JOIN posts p;",
+        );
+        let live = Cell::new(true);
+        let reclaimed = Cell::new(false);
+        let fenced = Cell::new(0);
+        let fence = std::sync::Mutex::new(());
+        let (receipt, _) = f
+            .engine
+            .request_routed(
+                send(
+                    &channel,
+                    ChannelPost {
+                        reply_to: Some(parent.id.clone()),
+                        ..post("reply with full queue")
+                    },
+                ),
+                |workspace, _| f.authority(&f.b, workspace),
+                |_| true,
+                || false,
+                super::ChannelRoutes {
+                    workspace: Some(WORKSPACE),
+                    exact_mentions: Some(("launch-b", 1)),
+                    publish: &|_| panic!("a retired author must not receive new work"),
+                    binding_live: &|launch, _| match launch {
+                        "launch-a" => live.get(),
+                        "full-queue" => {
+                            assert!(retire_during_reclaim && fence.try_lock().is_ok());
+                            reclaimed.set(true);
+                            live.set(false);
+                            true
+                        }
+                        _ => panic!("unexpected capacity check"),
+                    },
+                    direct_peer: &|_| unreachable!(),
+                    fence_user_mentions: &|_, _| {
+                        fenced.set(fenced.get() + 1);
+                        if !retire_during_reclaim {
+                            live.set(false);
+                        }
+                        Ok(fence.lock().unwrap())
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(fenced.get(), if retire_during_reclaim { 2 } else { 1 });
+        assert_eq!(reclaimed.get(), retire_during_reclaim);
+        let ChannelResponse::Posted {
+            message,
+            wake_count: 0,
+            ..
+        } = receipt
+        else {
+            panic!("the retired author must not consume capacity");
+        };
+        assert_eq!(message.sequence, 2);
+        assert!(f.work(&message.id).is_empty());
+        assert_eq!(f.work(&parent.id).iter().filter(|row| row.3).count(), 4096);
+    }
 }
 
 #[test]
@@ -970,9 +1277,11 @@ fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
         ..quiet()
     });
     let original = posted(f.as_actor(&f.b, send(&channel, post("original"))).unwrap());
+    let attachment = uploaded(f.as_actor(&f.a, upload(&channel, png())).unwrap());
     let reply = ChannelPost {
         reply_to: Some(original.id.clone()),
         acknowledge_reply: true,
+        attachments: vec![attachment.id.clone()],
         ..post("reply")
     };
     let send_reply = |f: &Fixture, actor: &Participant, exact_mentions, reply| {
@@ -1030,6 +1339,8 @@ fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
         .unwrap_err()
         .to_string();
     assert!(actual.contains("reply wake blocked"), "{actual}");
+    assert_eq!(f.reply_ack_receipt_count(), 0);
+    assert_eq!(f.staged_bytes(), u64::from(attachment.byte_len));
     assert!(matches!(
         f.request(messages(&channel, None, 4)).unwrap(),
         ChannelResponse::History { messages, .. } if messages.len() == 1
@@ -1038,6 +1349,7 @@ fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
 
     let (receipt, changed) = send_reply(&f, &f.a, caller, reply.clone()).unwrap();
     assert!(changed);
+    assert_eq!(f.staged_bytes(), 0);
     let ack = |acknowledged| ChannelReplyAck {
         message_id: original.id.clone(),
         acknowledged,
@@ -1045,7 +1357,7 @@ fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
     assert!(matches!(
         &receipt,
         ChannelResponse::Posted { message, reply_ack: Some(actual), wake_count: 1, .. }
-            if actual == &ack(true) && message.sequence == 2
+            if actual == &ack(true) && message.sequence == 2 && message.attachments == [attachment.id]
     ));
     let mut conflicting = reply.clone();
     conflicting.acknowledge_reply = false;
@@ -1067,6 +1379,7 @@ fn reply_ack_rolls_back_with_post_and_replays_its_original_receipt() {
         ChannelResponse::Posted { message, reply_ack: Some(actual), .. }
             if actual == &ack(false) && message.sequence == 3
     ));
+    assert_eq!(f.reply_ack_receipt_count(), 2);
     let f = f.reopen();
     assert_eq!(
         send_reply(&f, &f.a, caller, reply).unwrap(),
@@ -1695,7 +2008,7 @@ fn retry_conflicts_are_scoped_to_authenticated_sender_and_exact_request() {
 }
 
 #[test]
-fn unannotated_posts_keep_legacy_fingerprints_and_receipts() {
+fn version_nineteen_migration_keeps_legacy_fingerprints_and_receipts() {
     use sha2::{Digest, Sha256};
 
     let f = Fixture::new();
@@ -1705,6 +2018,13 @@ fn unannotated_posts_keep_legacy_fingerprints_and_receipts() {
         r#""intent":"note","mentions":[],"reply_to":null,"attachments":[]}"#
     );
     let accepted = f.request(send(&id, post("legacy"))).unwrap();
+    assert!(matches!(
+        &accepted,
+        ChannelResponse::Posted {
+            reply_ack: None,
+            ..
+        }
+    ));
     let (fingerprint, span_type): (Vec<u8>, Option<String>) = f
         .engine
         .with_store(|store| {
@@ -1719,13 +2039,28 @@ fn unannotated_posts_keep_legacy_fingerprints_and_receipts() {
     assert_eq!(fingerprint.as_slice(), expected.as_slice());
     assert_eq!(span_type, None);
 
+    let post_layout = |f: &Fixture| {
+        f.engine
+            .with_store(|store| {
+                Ok(store.connection.query_row(
+                    "SELECT rootpage,(SELECT count(*) FROM pragma_table_info('posts'))
+                     FROM sqlite_schema WHERE name='posts'",
+                    [],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    let original_layout = post_layout(&f);
     f.sql(
-        "ALTER TABLE posts DROP COLUMN reply_acknowledged;
+        "DROP TABLE post_reply_acks;
          PRAGMA user_version=19;",
     );
     let f = f.reopen();
     let old_post = serde_json::from_str(legacy).unwrap();
     assert_eq!(f.request(send(&id, old_post)).unwrap(), accepted);
+    assert_eq!(post_layout(&f), original_layout);
+    assert_eq!(f.reply_ack_receipt_count(), 0);
 }
 
 #[test]
@@ -3181,7 +3516,7 @@ fn ordered_version_nine_migration_preserves_revocation_and_native_outcomes() {
     f.drop_delivery_receipt_schema();
     f.sql(
         "DROP TABLE direct_channels;
-         ALTER TABLE posts DROP COLUMN reply_acknowledged;
+         DROP TABLE post_reply_acks;
          PRAGMA user_version=9;",
     );
 

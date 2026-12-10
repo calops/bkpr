@@ -655,11 +655,29 @@ fn source_post_frames_fail_legacy_header_admission_without_breaking_ordinary_pos
 
 #[test]
 fn reply_ack_is_explicitly_negotiated_on_agent_posts() {
-    let legacy_capabilities = SUPPORTED_CAPABILITIES | framing::CAP_CHANNEL_POST_SOURCE;
+    let legacy_capabilities = SUPPORTED_CAPABILITIES
+        | framing::CAP_CHANNEL_POST_SOURCE
+        | framing::CAP_WORKSPACE_ROLES
+        | framing::CAP_ROLE_DECISION_GENERATION
+        | framing::CAP_DISPLAY_ACCESS
+        | framing::CAP_DISPLAY_WHEEL_NOTCH;
     let mut codec = Codec::new();
-    for acknowledge_reply in [false, true] {
+    for (source, acknowledge_reply) in [
+        (None, true),
+        (Some(source()), true),
+        (Some(source()), false),
+    ] {
+        let expected_capabilities = SUPPORTED_CAPABILITIES
+            | source
+                .as_ref()
+                .map_or(0, |_| framing::CAP_CHANNEL_POST_SOURCE)
+            | if acknowledge_reply {
+                framing::CAP_CHANNEL_REPLY_ACK
+            } else {
+                0
+            };
         let post = ChannelPost {
-            source: Some(source()),
+            source,
             acknowledge_reply,
             ..post()
         };
@@ -691,6 +709,10 @@ fn reply_ack_is_explicitly_negotiated_on_agent_posts() {
             let payload = codec.encode_request(&request).unwrap();
             let frame = encode_frame(Kind::Request, payload).unwrap();
             let header = &frame[..HEADER_LEN];
+            assert_eq!(
+                u64::from_le_bytes(header[16..24].try_into().unwrap()),
+                expected_capabilities,
+            );
             assert_eq!(
                 frame_payload_len(header, Kind::Request, MAX_REQUEST).unwrap(),
                 payload.len()
