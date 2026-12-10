@@ -16,32 +16,82 @@ fn assert_request(operation: Operation) {
 fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
     use crate::usage::*;
     assert_request(Operation::Usage {
-        after: Some(UsageCursor { instance_id: "session-incarnation".into(), revision: 42 }),
+        after: Some(UsageCursor {
+            instance_id: "session-incarnation".into(),
+            revision: 42,
+        }),
         wait_ms: MAX_WAIT_MS,
     });
     let report = UsageReport {
         sequence: 17,
         accounts: vec![AccountUsage {
-            account: UsageAccount { provider_id: "provider".into(), provider_name: "Provider".into(), account_id: None, account_label: None },
+            account: UsageAccount {
+                provider_id: "provider".into(),
+                provider_name: "Provider".into(),
+                account_id: None,
+                account_label: None,
+            },
             observed_at_ms: 123,
             observation: UsageObservation::Available {
                 source_at_ms: None,
                 windows: vec![
-                    UsageWindow { id: "five-hour".into(), label: "Five hours".into(), unit: UsageUnit::Fraction {}, used: Some(0.7), remaining: None, limit: None, resets_at_ms: Some(555), duration_seconds: Some(18000) },
-                    UsageWindow { id: "credits".into(), label: "Credits".into(), unit: UsageUnit::Currency { code: "USD".into() }, used: None, remaining: Some(2.5), limit: Some(10.0), resets_at_ms: None, duration_seconds: None },
-                    UsageWindow { id: "model".into(), label: "Model requests".into(), unit: UsageUnit::Requests {}, used: Some(0.0), remaining: None, limit: Some(5.0), resets_at_ms: None, duration_seconds: None },
+                    UsageWindow {
+                        id: "five-hour".into(),
+                        label: "Five hours".into(),
+                        unit: UsageUnit::Fraction {},
+                        used: Some(0.7),
+                        remaining: None,
+                        limit: None,
+                        resets_at_ms: Some(555),
+                        duration_seconds: Some(18000),
+                    },
+                    UsageWindow {
+                        id: "credits".into(),
+                        label: "Credits".into(),
+                        unit: UsageUnit::Currency { code: "USD".into() },
+                        used: None,
+                        remaining: Some(2.5),
+                        limit: Some(10.0),
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                    },
+                    UsageWindow {
+                        id: "model".into(),
+                        label: "Model requests".into(),
+                        unit: UsageUnit::Requests {},
+                        used: Some(0.0),
+                        remaining: None,
+                        limit: Some(5.0),
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                    },
                 ],
             },
         }],
-        active: vec![UsageSelection { provider_id: "provider".into(), account_id: None }],
+        active: vec![UsageSelection {
+            provider_id: "provider".into(),
+            account_id: None,
+        }],
     };
-    assert_request(Operation::HarnessUsage { launch_id: "launch".into(), token: "secret".into(), report: report.clone() });
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
     let mut invalid = report;
     if let UsageObservation::Available { windows, .. } = &mut invalid.accounts[0].observation {
         windows[0].used = Some(f64::NAN);
     }
     let mut codec = Codec::new();
-    assert!(codec.encode_request(&Request::new(Operation::HarnessUsage { launch_id: "launch".into(), token: "secret".into(), report: invalid })).is_err());
+    assert!(
+        codec
+            .encode_request(&Request::new(Operation::HarnessUsage {
+                launch_id: "launch".into(),
+                token: "secret".into(),
+                report: invalid
+            }))
+            .is_err()
+    );
 }
 
 #[test]

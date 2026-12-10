@@ -21,8 +21,8 @@ mod roles;
 #[cfg(test)]
 mod tests;
 mod types;
-mod value;
 mod usage;
+mod value;
 
 use crate::{
     ClientAuthority, ClientEvent, Operation, PROTOCOL_VERSION, PanePayload, Payload, Request,

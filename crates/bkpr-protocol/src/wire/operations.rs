@@ -17,15 +17,25 @@ pub(super) fn write_operation(
     budget.node(depth)?;
     Ok(match value {
         Operation::Usage { after, wait_ms } => {
-            anyhow::ensure!(*wait_ms <= crate::usage::MAX_WAIT_MS, "usage wait exceeds limit");
-            let after = after.as_ref().map(|cursor| {
-                let id = write_text(builder, &cursor.instance_id, budget)?;
-                Ok::<_, anyhow::Error>(g::UsageCursor::create(builder, id, cursor.revision))
-            }).transpose()?;
+            anyhow::ensure!(
+                *wait_ms <= crate::usage::MAX_WAIT_MS,
+                "usage wait exceeds limit"
+            );
+            let after = after
+                .as_ref()
+                .map(|cursor| {
+                    let id = write_text(builder, &cursor.instance_id, budget)?;
+                    Ok::<_, anyhow::Error>(g::UsageCursor::create(builder, id, cursor.revision))
+                })
+                .transpose()?;
             let offset = g::OperationUsage::create(builder, after, *wait_ms);
             g::Operation::create_operation_usage(builder, offset)
         }
-        Operation::HarnessUsage { launch_id, token, report } => {
+        Operation::HarnessUsage {
+            launch_id,
+            token,
+            report,
+        } => {
             let launch = write_text(builder, launch_id, budget)?;
             let token = write_text(builder, token, budget)?;
             let report = super::usage::write_report(builder, report, budget, depth + 1)?;
@@ -664,13 +674,19 @@ pub(super) fn read_operation(
     Ok(match value {
         g::OperationRef::OperationUsage(value) => {
             let wait_ms = value.wait_ms()?;
-            anyhow::ensure!(wait_ms <= crate::usage::MAX_WAIT_MS, "usage wait exceeds limit");
-            let after = value.after()?.map(|cursor| {
-                Ok::<_, anyhow::Error>(crate::usage::UsageCursor {
-                    instance_id: read_text(cursor.instance_id()?, budget)?,
-                    revision: cursor.revision()?,
+            anyhow::ensure!(
+                wait_ms <= crate::usage::MAX_WAIT_MS,
+                "usage wait exceeds limit"
+            );
+            let after = value
+                .after()?
+                .map(|cursor| {
+                    Ok::<_, anyhow::Error>(crate::usage::UsageCursor {
+                        instance_id: read_text(cursor.instance_id()?, budget)?,
+                        revision: cursor.revision()?,
+                    })
                 })
-            }).transpose()?;
+                .transpose()?;
             Operation::Usage { after, wait_ms }
         }
         g::OperationRef::OperationHarnessUsage(value) => Operation::HarnessUsage {

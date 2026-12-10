@@ -167,22 +167,40 @@ impl UsageReport {
         use std::collections::HashSet;
         let text = |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
         ensure!(self.sequence != 0, "usage sequence must be nonzero");
-        ensure!(self.accounts.len() <= MAX_ACCOUNTS && self.active.len() <= MAX_ACCOUNTS, "too many usage accounts");
+        ensure!(
+            self.accounts.len() <= MAX_ACCOUNTS && self.active.len() <= MAX_ACCOUNTS,
+            "too many usage accounts"
+        );
         let mut accounts = HashSet::new();
         for item in &self.accounts {
             let a = &item.account;
-            ensure!(text(&a.provider_id) && text(&a.provider_name)
-                && a.account_id.as_deref().is_none_or(text)
-                && a.account_label.as_deref().is_none_or(text), "invalid usage account");
-            ensure!(accounts.insert((&a.provider_id, &a.account_id)), "duplicate usage account");
+            ensure!(
+                text(&a.provider_id)
+                    && text(&a.provider_name)
+                    && a.account_id.as_deref().is_none_or(text)
+                    && a.account_label.as_deref().is_none_or(text),
+                "invalid usage account"
+            );
+            ensure!(
+                accounts.insert((&a.provider_id, &a.account_id)),
+                "duplicate usage account"
+            );
             match &item.observation {
-                UsageObservation::Unavailable { reason } => ensure!(text(reason), "invalid usage unavailable reason"),
+                UsageObservation::Unavailable { reason } => {
+                    ensure!(text(reason), "invalid usage unavailable reason")
+                }
                 UsageObservation::Available { windows, .. } => {
                     ensure!(windows.len() <= MAX_WINDOWS, "too many usage windows");
                     let mut ids = HashSet::new();
                     for w in windows {
-                        ensure!(text(&w.id) && text(&w.label) && ids.insert(&w.id), "invalid or duplicate usage window");
-                        ensure!(w.used.is_some() || w.remaining.is_some(), "usage window has no measurement");
+                        ensure!(
+                            text(&w.id) && text(&w.label) && ids.insert(&w.id),
+                            "invalid or duplicate usage window"
+                        );
+                        ensure!(
+                            w.used.is_some() || w.remaining.is_some(),
+                            "usage window has no measurement"
+                        );
                         for n in [w.used, w.remaining, w.limit].into_iter().flatten() {
                             ensure!(n.is_finite(), "invalid usage amount");
                         }
@@ -195,8 +213,12 @@ impl UsageReport {
                             "usage window duration must be positive"
                         );
                         match &w.unit {
-                            UsageUnit::Currency { code } => ensure!(text(code), "invalid usage currency"),
-                            UsageUnit::Other { label } => ensure!(text(label), "invalid usage unit"),
+                            UsageUnit::Currency { code } => {
+                                ensure!(text(code), "invalid usage currency")
+                            }
+                            UsageUnit::Other { label } => {
+                                ensure!(text(label), "invalid usage unit")
+                            }
                             _ => {}
                         }
                     }
@@ -205,8 +227,14 @@ impl UsageReport {
         }
         let mut selected = HashSet::new();
         for a in &self.active {
-            ensure!(text(&a.provider_id) && a.account_id.as_deref().is_none_or(text), "invalid usage selection");
-            ensure!(selected.insert((&a.provider_id, &a.account_id)), "duplicate usage selection");
+            ensure!(
+                text(&a.provider_id) && a.account_id.as_deref().is_none_or(text),
+                "invalid usage selection"
+            );
+            ensure!(
+                selected.insert((&a.provider_id, &a.account_id)),
+                "duplicate usage selection"
+            );
         }
         Ok(())
     }
