@@ -242,11 +242,17 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
             Ok(0)
         }
         Some(command) if command == "event" || command == "usage" => {
-            if arguments.next().as_deref() != Some(OsStr::new("--stdin"))
-                || arguments.next().is_some()
-            {
+            if arguments.next().as_deref() != Some(OsStr::new("--stdin")) {
                 bail!("usage: bkpr capture {} --stdin", command.to_string_lossy());
             }
+            let capture = if command == "usage" {
+                capture_source(arguments)?
+            } else {
+                if arguments.next().is_some() {
+                    bail!("unexpected capture argument");
+                }
+                Capture::from_environment()?
+            };
             let mut bytes = Vec::new();
             std::io::stdin()
                 .lock()
@@ -256,7 +262,6 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                 bail!("capture input exceeds frame limit");
             }
             let input = agy::strict_json(&bytes)?;
-            let capture = Capture::from_environment()?;
             let value = if command == "usage" {
                 let report = serde_json::from_value(input)
                     .map_err(|_| anyhow::anyhow!("invalid passive usage report"))?;
@@ -267,6 +272,18 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                 capture.event(event)?
             };
             agent::write_frame(&mut std::io::stdout().lock(), &value)?;
+            Ok(0)
+        }
+        Some(command) if command == "usage-context" => {
+            let capture = capture_source(arguments)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "launch_id": capture.grant.launch_id,
+                    "pane_id": capture.grant.pane_id,
+                    "harness": capture.grant.kind.as_str(),
+                })
+            );
             Ok(0)
         }
         Some(command) if command == "agent" => agent::cli(arguments.collect()),
@@ -314,6 +331,31 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
         }
         _ => bail!("unknown internal capture command"),
     }
+}
+
+fn capture_source(mut arguments: impl Iterator<Item = OsString>) -> Result<Capture> {
+    let Some(flag) = arguments.next() else {
+        return Capture::from_environment();
+    };
+    if flag != "--harness" {
+        bail!("expected --harness for private capture credentials");
+    }
+    let kind = arguments
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| HarnessKind::from_command(&value))
+        .filter(|kind| kind.is_managed())
+        .context("invalid capture harness")?;
+    if arguments.next().as_deref() != Some(OsStr::new("--capture-file")) {
+        bail!("expected --capture-file after harness");
+    }
+    let path = arguments
+        .next()
+        .context("--capture-file needs a private credential file")?;
+    if arguments.next().is_some() {
+        bail!("unexpected capture argument");
+    }
+    assets::read_credentials(&PathBuf::from(path), kind)
 }
 
 fn bind_arguments(arguments: Vec<OsString>) -> Result<(ConversationSource, String)> {
