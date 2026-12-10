@@ -216,10 +216,11 @@ def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
         write_json(evidence / 'result.json', results)
 
 
-def png_quadrants(path, *, full_height=False):
+def png_quadrants(path, *, rows=None):
     with Image.open(path) as frame, frame.convert('RGB') as rgb:
-        image = rgb.crop((frame.width // 2, 0, frame.width,
-                          frame.height if full_height else 3 * frame.height // 4))
+        top, bottom = (0, 3 * frame.height // 4) if rows is None else (
+            rows[0] * frame.height // rows[2], rows[1] * frame.height // rows[2])
+        image = rgb.crop((frame.width // 2, top, frame.width, bottom))
     masks = []
     for color in (BLUE, GOLD):
         r, g, b = ImageChops.difference(image, Image.new('RGB', image.size, color)).split()
@@ -236,7 +237,7 @@ def png_quadrants(path, *, full_height=False):
     return {'size_px': [width, height], 'color_pixels': [m.histogram()[255] for m in masks]}
 
 
-def pasted_preview(ui, content, *, full_height=False):
+def pasted_preview(ui, content, *, rows=None):
     target = ui.owned.evidence / 'png-preview.png'
     # The physical compositor may finish after the final VT write.
     with tempfile.TemporaryDirectory(dir=target.parent) as samples:
@@ -245,7 +246,7 @@ def pasted_preview(ui, content, *, full_height=False):
         while (remaining := deadline - time.monotonic()) > 0:
             require(ui.terminal.poll() is None, 'Kitty exited before the PNG preview was visible')
             ui.owned.command([ui.tools['import'], '-window', ui.window, candidate], timeout=remaining)
-            if (proof := png_quadrants(candidate, full_height=full_height)) and time.monotonic() < deadline:
+            if (proof := png_quadrants(candidate, rows=rows)) and time.monotonic() < deadline:
                 candidate.rename(target)
                 break
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))

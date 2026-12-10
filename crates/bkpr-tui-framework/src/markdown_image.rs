@@ -1,4 +1,4 @@
-//! Inline image slots share the scene's aspect fitting and attachment controls.
+//! Inline image slots share the scene's aspect fitting without attachment-card policy.
 use crate::image_viewer::{Alignment, fit_placement};
 use bkpr_protocol::{Frame, Image};
 use std::{ops::Range, sync::Arc};
@@ -8,7 +8,7 @@ use std::{ops::Range, sync::Arc};
 pub struct IllustrationBlock {
     /// Index in the document's image references.
     pub image: usize,
-    /// Complete image and caption extent, including rows outside the viewport.
+    /// Complete image extent, including rows outside the viewport.
     pub rows: Range<usize>,
 }
 
@@ -21,8 +21,7 @@ pub struct Illustration {
 }
 
 impl Illustration {
-    /// Reserve a bounded preview and the standard three-row attachment caption.
-    /// Without image support, retain one alt-text row and the caption's actions.
+    /// Reserve a bounded preview, or one alt-text row without image support.
     pub fn new(columns: u16, images_supported: bool) -> Self {
         Self {
             columns,
@@ -35,14 +34,9 @@ impl Illustration {
         }
     }
 
-    /// Total rows, including the shared attachment caption and controls.
+    /// Rows occupied by the inline image, excluding separate attachment cards.
     pub fn height(self) -> usize {
-        usize::from(self.image_rows + crate::tile::Dimensions::HEIGHT)
-    }
-
-    /// Caption origin relative to the image's unclipped top-left corner.
-    pub fn caption_origin(self, (x, y): (u16, i32)) -> (u16, i32) {
-        (x, y + i32::from(self.image_rows))
+        usize::from(self.image_rows)
     }
 
     /// Paint an alt-text fallback without spilling outside the history viewport.

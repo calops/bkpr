@@ -10,6 +10,8 @@ import shutil
 import sys
 import tempfile
 
+from PIL import Image
+
 sys.dont_write_bytecode = True
 
 from capture import Host, Session, spawn_spec
@@ -77,6 +79,18 @@ def presentation(surface: Surface, mode: str) -> None:
     label = "Normal chrome" if mode == "plain" else "Fancy chrome requested"
     surface.screen(lambda text: label in text, f"Applied {mode} presentation")
 
+def code_background(path: Path, text: str, columns: int, rows: int) -> dict[str, tuple[int, int, int]]:
+    lines = text.splitlines()
+    header = next(i for i, line in enumerate(lines) if "Rust" in line)
+    prose = next(i for i, line in enumerate(lines) if "Prose wraps" in line)
+    with Image.open(path) as source:
+        image = source if source.mode == "RGB" else source.convert("RGB")
+        x = int((lines[header].index("Rust") + 6.5) * image.width / columns)
+        code = image.getpixel((x, int((header + .5) * image.height / rows)))
+        ordinary = image.getpixel((x, int((prose - .5) * image.height / rows)))
+    if code == ordinary:
+        raise RuntimeError(f"Code and prose backgrounds both {code}; grid={columns}×{rows}, rows={header}/{prose}")
+    return {"code_background": code, "prose_background": ordinary}
 
 
 def run(pair: Path, evidence: Path, label: str) -> None:
@@ -110,9 +124,16 @@ def run(pair: Path, evidence: Path, label: str) -> None:
                     before = surface.output.stat().st_size
                     surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", str(width), "--height", "48")
                     text = surface.screen(lambda text: posted(text, marker) and len(text.splitlines()) >= 47
-                                          and (width == 140 or surface.output.stat().st_size > before),
+                                          and (width == 140 or surface.output.stat().st_size > before)
+                                          and (name != "code" or
+                                               (("a very long code line" in text) == (width == 140))),
                                           f"Complete {name} at {width} columns")
                     surface.capture(f"{name}-{mode}-{width}", text)
+                    if name == "code":
+                        grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                        result[f"code-grid-{mode}-{width}"] = {key: grid[key] for key in ("columns", "lines")}
+                        result[f"code-{mode}-{width}"] = code_background(
+                            evidence / f"{name}-{mode}-{width}.png", text, grid["columns"], grid["lines"])
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", "140", "--height", "48")
         workspace = session.registry()["workspaces"][0]["id"]
         source = root / "illustration.png"
@@ -127,9 +148,15 @@ def run(pair: Path, evidence: Path, label: str) -> None:
             for width in (140, 96):
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells",
                            "--width", str(width), "--height", "48")
-                content = surface.screen(lambda text: posted(text, "Illustration complete."),
-                                         "Complete inline illustration")
-                proof = pasted_preview(surface, content, full_height=True)
+                content = surface.screen(
+                    lambda text: posted(text, "Illustration complete.") and
+                    (("After illustration, before attachment cards." in text) == (width == 140)),
+                    "Complete inline illustration after resize")
+                lines = content.splitlines()
+                before = next(i for i, line in enumerate(lines) if "Before illustration." in line)
+                after = next(i for i, line in enumerate(lines) if "After illustration" in line)
+                grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                proof = pasted_preview(surface, content, rows=(before + 1, after, grid["lines"]))
                 if proof["size_px"][0] < 100:
                     raise RuntimeError(f"Only a thumbnail appeared, not an inline illustration: {proof}")
                 result[f"inline-{mode}-{width}"] = proof

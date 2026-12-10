@@ -73,7 +73,7 @@ impl Cell {
         let line = self.range.map(|range| LineView {
             document,
             range,
-            prefix: [""; 4],
+            prefix: [""; 3],
         });
         let generated = |text, count| {
             (0..count).map(move |_| Run {

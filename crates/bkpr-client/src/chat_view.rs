@@ -36,12 +36,11 @@ pub(in crate::app) struct Entry {
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
     inline_files: Vec<Option<usize>>,
-    trailing_files: Vec<usize>,
 }
 
 impl Entry {
     pub(super) fn new(copy: CopyAction, message: ChannelMessage) -> Self {
-        let document = markdown::Document::parse(&message.text);
+        let document = markdown::Document::parse_highlighted(&message.text);
         let files = message
             .attachments
             .iter()
@@ -58,16 +57,12 @@ impl Entry {
                     .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
             })
             .collect();
-        let trailing_files = (0..message.attachments.len())
-            .filter(|slot| !inline_files.contains(&Some(*slot)))
-            .collect();
         Self {
             message,
             document,
             width: 0,
             graphics: false,
             inline_files,
-            trailing_files,
             files,
             file_grid: Vec::new(),
             layout: markdown::Layout::default(),
@@ -92,9 +87,7 @@ impl Entry {
         tile::pack(
             &mut self.file_grid,
             width,
-            self.trailing_files
-                .iter()
-                .map(|&slot| self.files[slot].widths()),
+            self.files.iter().map(tile::Content::widths),
         );
     }
 
@@ -685,14 +678,7 @@ impl Paint {
             let frame = &mut self.surface.frame;
             let value = window::fit(value, rect.width);
             text(frame, rect.x, rect.y, &value, selected);
-            style_cells(
-                frame,
-                rect.x,
-                rect.y,
-                text_width(&value) as u16,
-                style,
-                None,
-            );
+            style_cells(frame, rect.x, rect.y, text_width(&value) as u16, style);
         }
     }
 
@@ -714,7 +700,7 @@ impl Paint {
     fn fill_card(&mut self, theme: &Theme, body: Rect, background: ColorSource) {
         let style = card_style(theme, Role::Base, background);
         for y in body.y..body.y + body.height {
-            style_cells(&mut self.surface.frame, body.x, y, body.width, &style, None);
+            style_cells(&mut self.surface.frame, body.x, y, body.width, &style);
         }
     }
 
@@ -2159,7 +2145,6 @@ impl Chat {
                 }
             }
         }
-        let background = card_style(theme, Role::Base, list_background);
         let (_, gutter) = history_columns(history_rect.width);
         let divider = (gutter != 0 && !history.entries.is_empty()).then(|| {
             let mut style = card_style(theme, Role::Border, list_background);
@@ -2169,16 +2154,10 @@ impl Chat {
             }
             (history_rect.x + gutter - 2, style)
         });
-        for y in history_rect.y..status_at {
-            let cells = &mut paint.surface.frame.rows[usize::from(y)].cells;
-            let x = usize::from(history_rect.x);
-            for cell in &mut cells[x..x + usize::from(history_rect.width)] {
-                cell.style.background_source = background.background_source;
-                cell.style.background = background.background;
-            }
-            if let Some((column, style)) = &divider {
+        if let Some((column, style)) = &divider {
+            for y in history_rect.y..status_at {
                 text(&mut paint.surface.frame, *column, y, "│", false);
-                style_cells(&mut paint.surface.frame, *column, y, 1, style, None);
+                style_cells(&mut paint.surface.frame, *column, y, 1, style);
             }
         }
         if composer_rows > 0 {
@@ -2470,7 +2449,7 @@ fn paint_composer(
                         .min(bounds.width);
                 let width = (text_width(&draft.input.value[span]) as u16)
                     .min(bounds.x.saturating_add(bounds.width).saturating_sub(x));
-                style_cells(&mut paint.surface.frame, x, y, width, &mention_style, None);
+                style_cells(&mut paint.surface.frame, x, y, width, &mention_style);
             }
         }
     }
@@ -2509,6 +2488,9 @@ fn paint_history(
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let background = paint.surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x)]
+        .style
+        .background_source;
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
@@ -2599,12 +2581,13 @@ fn paint_history(
         if upper == at {
             let y = area.y + (at - start) as u16;
             let time = format!("{:02}:{:02}", minute / 60, minute % 60);
-            paint.line(
+            paint.card_line(
                 theme,
                 row(area.x, y, area.width.min(5)),
                 &time,
                 Role::Muted,
                 false,
+                background,
             );
             let label = window::fit(
                 &name,
@@ -2619,18 +2602,20 @@ fn paint_history(
             } else {
                 nick - text_width(&label) as u16
             };
-            draw(
+            markdown::paint_run(
                 &mut paint.surface.frame,
                 theme,
                 area.x + 6 + aligned,
                 y,
-                &label,
-                role,
-                false,
-                (meta.author.kind == ParticipantKind::User).then_some(markdown::Style {
-                    bold: true,
-                    ..markdown::Style::default()
-                }),
+                markdown::Run {
+                    text: &label,
+                    style: markdown::Style {
+                        bold: meta.author.kind == ParticipantKind::User,
+                        ..markdown::Style::default()
+                    },
+                    source: None,
+                },
+                Some(role),
             );
         }
         let relative =
@@ -2639,7 +2624,14 @@ fn paint_history(
         if let Some(attribution) = &meta.role {
             if let Some(y) = relative(line) {
                 let label = format!("Posted as {}", roles_ui::label(attribution.role));
-                paint.line(theme, row(x, y, width), &label, Role::BrightAccent, false);
+                paint.card_line(
+                    theme,
+                    row(x, y, width),
+                    &label,
+                    Role::BrightAccent,
+                    false,
+                    background,
+                );
             }
             line += 1;
         }
@@ -2650,7 +2642,7 @@ fn paint_history(
                 ("◆ Report", Role::Success)
             };
             if let Some(y) = relative(line) {
-                paint.line(theme, row(x, y, width), label, role, false);
+                paint.card_line(theme, row(x, y, width), label, role, false, background);
             }
             line += 1;
         }
@@ -2664,7 +2656,14 @@ fn paint_history(
                     Some(author) => format!("↪ Reply to {}", safe_text(author)),
                     None => format!("↪ Reply to {}", safe_text(reply.as_ref())),
                 };
-                paint.line(theme, row(x, y, width), &label, Role::Info, false);
+                paint.card_line(
+                    theme,
+                    row(x, y, width),
+                    &label,
+                    Role::Info,
+                    false,
+                    background,
+                );
             }
             line += 1;
         }
@@ -2694,7 +2693,14 @@ fn paint_history(
                         break;
                     }
                 }
-                paint.line(theme, row(x, y, width), &label, Role::Secondary, false);
+                paint.card_line(
+                    theme,
+                    row(x, y, width),
+                    &label,
+                    Role::Secondary,
+                    false,
+                    background,
+                );
             }
             line += 1;
         }
@@ -2710,6 +2716,8 @@ fn paint_history(
                 .row(&entry.layout, offset)
                 .expect("visible row");
             let prefix = wrapped.continuation_prefix as u16;
+            let copyable = !wrapped.code_header;
+            wrapped.paint_background(&mut paint.surface.frame, theme, row(x, y, width));
             for run in wrapped.runs() {
                 let style = run.style;
                 mention_runs(run, &meta.mention_spans, |value, mention_role| {
@@ -2727,14 +2735,16 @@ fn paint_history(
                     );
                 });
             }
-            paint.rows.push(HistoryRow {
-                sequence,
-                offset,
-                y,
-                x,
-                prefix,
-                end: col,
-            });
+            if copyable {
+                paint.rows.push(HistoryRow {
+                    sequence,
+                    offset,
+                    y,
+                    x,
+                    prefix,
+                    end: col,
+                });
+            }
         }
         paint.target(
             Rect {
@@ -2771,29 +2781,9 @@ fn paint_history(
                     &entry.document.images()[block.image].alt_text,
                 );
             }
-            let (caption_x, caption_y) =
-                illustration.caption_origin((x, i32::from(area.y) + origin));
-            cards::paint_content(
-                paint,
-                images,
-                wanted,
-                channel,
-                file,
-                &entry.files[slot],
-                CardKey { sequence, slot },
-                tile::Dimensions {
-                    width,
-                    height: tile::Dimensions::HEIGHT,
-                },
-                caption_x,
-                caption_y,
-                theme,
-                false,
-            );
         }
         line += entry.text_rows();
         for (slot, bounds) in entry.file_grid.iter().enumerate() {
-            let slot = entry.trailing_files[slot];
             let item_line = line + usize::from(bounds.y);
             if item_line >= end {
                 break;
@@ -2905,47 +2895,13 @@ fn card_style(theme: &Theme, role: Role, background: ColorSource) -> Style {
     style
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw(
-    frame: &mut Frame,
-    theme: &Theme,
-    x: u16,
-    y: u16,
-    value: &str,
-    role: Role,
-    selected: bool,
-    rich: Option<markdown::Style>,
-) -> u16 {
-    if x >= frame.size.cols || y >= frame.size.rows {
-        return 0;
-    }
-    text(frame, x, y, value, selected);
-    let width = text_width(value).min(usize::from(frame.size.cols - x)) as u16;
-    style_cells(frame, x, y, width, role_style(theme, role, selected), rich);
-    width
-}
-
-fn style_cells(
-    frame: &mut Frame,
-    x: u16,
-    y: u16,
-    width: u16,
-    style: &Style,
-    rich: Option<markdown::Style>,
-) {
+fn style_cells(frame: &mut Frame, x: u16, y: u16, width: u16, style: &Style) {
     let Some(row) = frame.rows.get_mut(usize::from(y)) else {
         return;
     };
     let end = x.saturating_add(width).min(frame.size.cols);
     for cell in &mut row.cells[usize::from(x.min(end))..usize::from(end)] {
         cell.style.clone_from(style);
-        if let Some(rich) = rich {
-            cell.style.bold |= rich.bold;
-            cell.style.italic |= rich.italic;
-            if rich.link {
-                cell.style.underline = 1;
-            }
-        }
     }
 }
 
@@ -4669,8 +4625,7 @@ mod tests {
                     graphics,
                 );
                 let entry = &entries[0];
-                assert_eq!(entry.trailing_files, [1]);
-                assert_eq!(entry.file_grid.len(), 1);
+                assert_eq!(entry.file_grid.len(), 2);
                 assert_eq!(entry.layout.illustrations().len(), 1);
                 assert_eq!(
                     wanted,
@@ -4701,6 +4656,7 @@ mod tests {
                     .iter()
                     .find_map(|&(rect, hit)| (hit == Hit::FileAction(target, 0)).then_some(rect))
                     .unwrap();
+                assert!(usize::from(button.y) > after);
                 assert_eq!(
                     paint.hit(button.x, button.y),
                     Some(Hit::FileAction(target, 0))
@@ -4722,5 +4678,57 @@ mod tests {
         assert!(entry.layout.illustrations().is_empty());
         assert_eq!(entry.inline_files, [None]);
         assert!(entry.file_grid.is_empty());
+    }
+
+    #[test]
+    fn copied_code_excludes_language_header_and_preserves_wrapped_indentation() {
+        let body = "fn main() {\n    let label = \"Cafe\u{301} 界 with  two spaces and enough words to wrap across the channel\";\n\n    report(label);\n}";
+        for cols in [56, 96] {
+            let mut message = attachment_post(1, &[]).message;
+            message.text = format!("```rust\n{body}\n```");
+            let mut chat =
+                thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+            let screen = Size {
+                cols,
+                rows: 48,
+                ..size()
+            };
+            let mut host = bkpr_tui_framework::ColorProbe {
+                truecolor: true,
+                ..Default::default()
+            };
+            host.feed(b"10;rgb:ffff/ffff/ffff");
+            host.feed(b"11;rgb:0000/0000/0000");
+            let mut theme = Theme::default();
+            crate::appearance::update_theme(&mut theme, &host);
+            paint_thread(&mut chat, screen, &theme);
+            let first = *chat.paint.rows.first().unwrap();
+            let last = *chat.paint.rows.last().unwrap();
+            assert_eq!(
+                chat.paint.surface.frame.rows[usize::from(first.y)].cells[usize::from(first.x)]
+                    .style
+                    .background_source,
+                theme.panel_style(Role::Base).background_source,
+            );
+            let outer = chat.paint.outer;
+            assert!(chat.begin_history_selection(
+                outer,
+                screen,
+                outer.x + first.x,
+                outer.y + first.y
+            ));
+            assert!(chat.drag_history_selection(
+                outer,
+                screen,
+                outer.x + last.end - 1,
+                outer.y + last.y,
+                true
+            ));
+            chat.request_history_copy();
+            assert_eq!(
+                chat.take_history_copy(4096).unwrap().unwrap(),
+                body.as_bytes()
+            );
+        }
     }
 }

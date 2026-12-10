@@ -1,5 +1,5 @@
 //! Parse CommonMark into inert, styled text for the shared scene compositor.
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{fmt::Write as _, ops::Range};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -10,6 +10,10 @@ mod table;
 #[path = "markdown_image.rs"]
 mod illustration;
 pub use illustration::{Illustration, IllustrationBlock};
+
+#[path = "markdown_code.rs"]
+mod code;
+pub use code::Token as CodeToken;
 
 /// Semantic flags that a caller can project into its own theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,9 +26,11 @@ pub struct Style {
     pub inline_code: bool,
     /// Block code, fenced or indented.
     pub fenced_code: bool,
+    /// Optional worker-parsed code token, independent of the current palette.
+    pub code_token: Option<CodeToken>,
     /// A heading or table column label.
     pub heading: bool,
-    /// A generated table border or code gutter.
+    /// A generated table border or structural list/quote prefix.
     pub marker: bool,
     /// Text within a block quote, including its marker.
     pub quote: bool,
@@ -49,11 +55,13 @@ pub struct Run<'a> {
 pub struct Row<'a> {
     /// Printable text runs, already laid out in order without splitting graphemes.
     pub runs: Vec<Run<'a>>,
-    /// Cell width of the layout-only prefix omitted when copying continuation or code rows.
+    /// Cell width of the layout-only prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap to the next row of this logical line.
     /// `None` marks the end of the logical line.
     pub join_spaces: Option<usize>,
+    /// A generated language header, excluded from copied code.
+    pub code_header: bool,
 }
 
 /// Width-specific row ranges. Build once and borrow runs only for requested rows.
@@ -112,10 +120,12 @@ pub struct RowView<'a, 'layout> {
     line: Option<LineView<'a>>,
     document: &'a Document,
     cells: &'layout [table::Cell],
-    /// Cell width of the layout-only prefix omitted when copying continuation or code rows.
+    /// Cell width of the layout-only prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap; `None` ends the logical line.
     pub join_spaces: Option<usize>,
+    /// A generated language header, excluded from copied code.
+    pub code_header: bool,
 }
 
 impl<'a, 'layout> RowView<'a, 'layout> {
@@ -127,12 +137,46 @@ impl<'a, 'layout> RowView<'a, 'layout> {
                 .flat_map(move |cell| cell.runs(self.document)),
         )
     }
+
+    /// Fill a code row's complete rectangle using the shared recessed panel style.
+    /// Non-code rows are unchanged. This adds no text, padding or copyable markers.
+    pub fn paint_background(
+        &self,
+        frame: &mut bkpr_protocol::Frame,
+        theme: &crate::Theme,
+        bounds: crate::Rect,
+    ) {
+        if self
+            .line
+            .as_ref()
+            .is_none_or(|line| !self.document.lines[line.range.line].verbatim)
+        {
+            return;
+        }
+        let style = theme.panel_style(crate::Role::Base);
+        for row in frame
+            .rows
+            .iter_mut()
+            .skip(usize::from(bounds.y))
+            .take(usize::from(bounds.height))
+        {
+            for cell in row
+                .cells
+                .iter_mut()
+                .skip(usize::from(bounds.x))
+                .take(usize::from(bounds.width))
+            {
+                cell.style.background = style.background;
+                cell.style.background_source = style.background_source;
+            }
+        }
+    }
 }
 
 struct LineView<'a> {
     document: &'a Document,
     range: RowRange,
-    prefix: [&'a str; 4],
+    prefix: [&'a str; 3],
 }
 
 impl<'a> LineView<'a> {
@@ -190,7 +234,20 @@ impl Document {
     /// Raw HTML is omitted, images are alt-text labels, and links are plain text.
     /// Escape terminal controls and directional formatting before reflow.
     pub fn parse(source: &str) -> Self {
-        let mut builder = Builder::default();
+        Self::parse_with_syntax(source, false)
+    }
+
+    /// Parse and highlight code on a worker; grammar initialization and lexing can block.
+    /// Unknown languages retain their literal code and supplied language label.
+    pub fn parse_highlighted(source: &str) -> Self {
+        Self::parse_with_syntax(source, true)
+    }
+
+    fn parse_with_syntax(source: &str, highlight: bool) -> Self {
+        let mut builder = Builder {
+            highlight,
+            ..Builder::default()
+        };
         for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
             match event {
                 Event::Start(tag) => builder.start(tag, range),
@@ -241,6 +298,7 @@ impl Document {
             rows.push(Row {
                 continuation_prefix: row.continuation_prefix,
                 join_spaces: row.join_spaces,
+                code_header: row.code_header,
                 runs: row.runs().collect(),
             });
         }
@@ -326,15 +384,11 @@ impl Document {
                 };
                 let line = &self.lines[range.line];
                 let first = range.start == line.text.start;
-                let code_prefix = usize::from(line.verbatim && layout.columns >= 4) * 2;
-                let mut prefix = self.prefix(&line.prefix, layout.columns - code_prefix);
+                let mut prefix = self.prefix(&line.prefix, layout.columns);
                 if !first || !line.prefix.show_marker {
                     prefix[2] = &SPACES[..prefix[2].len()];
                 }
-                if code_prefix != 0 {
-                    prefix[3] = if first { "│ " } else { "↪ " };
-                }
-                let continuation_prefix = if first && !line.verbatim {
+                let continuation_prefix = if first {
                     0
                 } else {
                     prefix.iter().map(|text| crate::text_width(text)).sum()
@@ -349,6 +403,7 @@ impl Document {
                     cells: &[],
                     continuation_prefix,
                     join_spaces,
+                    code_header: line.code_header,
                 })
             }
             LayoutRow::Table(cells) => Some(RowView {
@@ -357,6 +412,7 @@ impl Document {
                 cells: &layout.cells[cells.clone()],
                 continuation_prefix: 0,
                 join_spaces: None,
+                code_header: false,
             }),
             LayoutRow::Illustration => Some(RowView {
                 line: None,
@@ -364,16 +420,15 @@ impl Document {
                 cells: &[],
                 continuation_prefix: 0,
                 join_spaces: None,
+                code_header: false,
             }),
         }
     }
 
     fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
         let line = &self.lines[line_index];
-        let code_prefix = usize::from(line.verbatim && columns >= 4) * 2;
-        let prefix = self.prefix(&line.prefix, columns - code_prefix);
-        let body_columns =
-            columns - prefix.iter().map(|text| text.len()).sum::<usize>() - code_prefix;
+        let prefix = self.prefix(&line.prefix, columns);
+        let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
         let mut start = line.text.start;
         loop {
             let (range, next) = self.cut_line(line_index, start, body_columns);
@@ -405,7 +460,7 @@ impl Document {
         )
     }
 
-    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 4] {
+    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 3] {
         // Leave room for an ordinary double-width glyph even in nested blocks.
         let budget = columns.saturating_sub(2);
         let marker = prefix.item.as_ref().map_or("", |item| {
@@ -427,7 +482,7 @@ impl Document {
             ""
         };
         let indent = prefix.indent.min(budget - marker.len() - quote.len());
-        [quote, &SPACES[..indent], marker, ""]
+        [quote, &SPACES[..indent], marker]
     }
 
     fn row_runs<'a>(
@@ -500,6 +555,7 @@ struct Line {
     spans: Range<usize>,
     prefix: Prefix,
     verbatim: bool,
+    code_header: bool,
 }
 
 #[derive(Debug)]
@@ -599,6 +655,10 @@ struct Builder<'a> {
     headings: usize,
     quotes: usize,
     code_block: bool,
+    code_header: bool,
+    highlight: bool,
+    highlighter: Option<code::Highlighter>,
+    code_token: Option<CodeToken>,
     images: usize,
     lists: Vec<List>,
     links: Vec<Option<(CowStr<'a>, Range<usize>)>>,
@@ -635,9 +695,19 @@ impl<'a> Builder<'a> {
                 self.finish_line(false);
                 self.quotes += 1;
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.finish_line(false);
                 self.code_block = true;
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or(""),
+                    CodeBlockKind::Indented => "",
+                };
+                let (header, highlighter) = code::prepare(language, self.highlight);
+                self.highlighter = highlighter;
+                self.code_header = true;
+                self.safe(&header, None, false);
+                self.finish_line(true);
+                self.code_header = false;
             }
             Tag::List(number) => {
                 self.finish_item_line();
@@ -712,6 +782,7 @@ impl<'a> Builder<'a> {
             TagEnd::CodeBlock => {
                 self.end_block();
                 self.code_block = false;
+                self.highlighter = None;
             }
             TagEnd::Paragraph => self.end_block(),
             TagEnd::List(_) => {
@@ -791,6 +862,7 @@ impl<'a> Builder<'a> {
                     show_marker: false,
                 },
                 verbatim: false,
+                code_header: false,
             });
         }
         self.open = Some(Line {
@@ -798,6 +870,7 @@ impl<'a> Builder<'a> {
             spans: spans..spans,
             prefix,
             verbatim: self.code_block,
+            code_header: self.code_header,
         });
     }
 
@@ -828,18 +901,41 @@ impl<'a> Builder<'a> {
 
     fn style(&self, inline_code: bool) -> Style {
         Style {
-            bold: self.bold != 0 || self.table.as_ref().is_some_and(table::Builder::header),
+            bold: self.code_header
+                || self.bold != 0
+                || self.table.as_ref().is_some_and(table::Builder::header),
             italic: self.italic != 0,
-            heading: self.headings != 0 || self.table.as_ref().is_some_and(table::Builder::header),
+            heading: self.code_header
+                || self.headings != 0
+                || self.table.as_ref().is_some_and(table::Builder::header),
             marker: false,
             inline_code,
             fenced_code: self.code_block,
+            code_token: self.code_token,
             quote: self.quotes != 0,
             link: !self.links.is_empty(),
         }
     }
 
     fn code_text(&mut self, value: &str, source: Option<usize>) {
+        if let Some(mut highlighter) = self.highlighter.take() {
+            let valid = highlighter.line(value, |range, token| {
+                self.code_token = token;
+                self.code_plain(
+                    &value[range.clone()],
+                    source.map(|start| start + range.start),
+                );
+            });
+            if valid {
+                self.highlighter = Some(highlighter);
+            }
+        } else {
+            self.code_plain(value, source);
+        }
+        self.code_token = None;
+    }
+
+    fn code_plain(&mut self, value: &str, source: Option<usize>) {
         let mut start = 0;
         let mut column = self.open.as_ref().map_or(0, |line| {
             crate::text_width(&self.doc.text[line.text.start..])
@@ -924,6 +1020,7 @@ fn source_offset(source: &str, value: &CowStr<'_>, range: Range<usize>) -> Optio
 
 /// Paint one semantic Markdown run with the shared theme and an optional application ink.
 /// Returns the painted cell width, clipped to the frame. Input must be a parsed run.
+/// Non-code runs inherit the background at their starting cell.
 pub fn paint_run(
     frame: &mut bkpr_protocol::Frame,
     theme: &crate::Theme,
@@ -939,13 +1036,20 @@ pub fn paint_run(
         crate::Role::Accent
     } else if style.link {
         crate::Role::Info
-    } else if style.inline_code || style.fenced_code {
+    } else if let Some(token) = style.code_token {
+        token.role()
+    } else if style.inline_code {
         crate::Role::Secondary
     } else if style.quote {
         crate::Role::Muted
     } else {
         crate::Role::Base
     });
+    let background = frame
+        .rows
+        .get(usize::from(y))
+        .and_then(|row| row.cells.get(usize::from(x)))
+        .map(|cell| (cell.style.background, cell.style.background_source));
     crate::text(frame, x, y, run.text, false);
     let width =
         crate::text_width(run.text).min(usize::from(frame.size.cols.saturating_sub(x))) as u16;
@@ -957,7 +1061,16 @@ pub fn paint_run(
             .take(usize::from(width))
         {
             let inverse = cell.style.inverse;
-            cell.style.clone_from(theme.style(role));
+            cell.style.clone_from(if style.fenced_code {
+                theme.panel_style(role)
+            } else {
+                theme.style(role)
+            });
+            if !style.fenced_code
+                && let Some(background) = background
+            {
+                (cell.style.background, cell.style.background_source) = background;
+            }
             cell.style.inverse |= inverse;
             cell.style.bold |= style.bold;
             cell.style.italic |= style.italic;
@@ -988,7 +1101,11 @@ mod tests {
     fn styled_source_ranges_follow_reflow_and_transformation() {
         let source = "> 3. **ping *équipe*** `@agent` &amp; [run](https://example.test)\n> 4. next\n\n```rs\n  code\n\n  more\n```";
         let doc = Document::parse(source);
-        let rows = doc.wrap(80);
+        let rows: Vec<_> = doc
+            .wrap(80)
+            .into_iter()
+            .filter(|row| !row.code_header)
+            .collect();
         assert_eq!(
             text(&rows[0]),
             "> 3. ping équipe @agent & run (https://example.test)"
@@ -996,7 +1113,7 @@ mod tests {
         assert_eq!(text(&rows[1]), "> 4. next");
         assert_eq!(
             rows[2..].iter().map(text).collect::<Vec<_>>(),
-            ["", "│   code", "│ ", "│   more"]
+            ["", "  code", "", "  more"]
         );
         for (label, style) in [
             (
@@ -1061,7 +1178,11 @@ mod tests {
             "1. loose one\n\n2. loose two\n\nTail\n\n",
         ));
         assert_eq!(
-            doc.wrap(80).iter().map(text).collect::<Vec<_>>(),
+            doc.wrap(80)
+                .iter()
+                .filter(|row| !row.code_header)
+                .map(text)
+                .collect::<Vec<_>>(),
             [
                 "Report",
                 "",
@@ -1077,10 +1198,10 @@ mod tests {
                 "",
                 "> quoted two",
                 "",
-                "│ code one",
-                "│ ",
-                "│ ",
-                "│ code two",
+                "code one",
+                "",
+                "",
+                "code two",
                 "",
                 "1. loose one",
                 "",
@@ -1217,6 +1338,9 @@ mod tests {
             let mut logical = String::new();
             for row in &rows {
                 assert!(text_width(&text(row)) <= width);
+                if row.code_header {
+                    continue;
+                }
                 let code = row.runs.iter().any(|run| run.style.fenced_code);
                 if code {
                     for run in row.runs.iter().filter(|run| !run.style.marker) {
@@ -1232,9 +1356,6 @@ mod tests {
                 logical,
                 format!("    if {wide} {{\n        call(\"a  b Cafe\u{301}\");\n    }}\n")
             );
-            if width == 12 {
-                assert!(rows.iter().any(|row| text(row).starts_with("↪ ")));
-            }
         }
     }
 
@@ -1272,5 +1393,131 @@ mod tests {
         assert!(lines.iter().any(|line| line == "[image: missing]"));
         assert!(lines.iter().any(|line| line == "[image: remote]"));
         assert_eq!(document.images()[0].alt_text, "[image: diagram 界]");
+    }
+
+    #[test]
+    fn highlighted_code_keeps_language_tokens_and_exact_text_through_wraps() {
+        let body =
+            "// comment\nfn main() {\n    let value = 42;\n    println!(\"Cafe\u{301} 界\");\n}\n";
+        let source = format!("```rust\n{body}```");
+        let document = Document::parse_highlighted(&source);
+        for width in [1, 2, 12, 80] {
+            let rows = document.wrap(width);
+            assert!(
+                rows.iter()
+                    .filter(|row| row.code_header)
+                    .map(text)
+                    .collect::<String>()
+                    .contains("Rust")
+            );
+            let mut copied = String::new();
+            for row in rows.iter().filter(|row| !row.code_header) {
+                assert!(text_width(&text(row)) <= width);
+                copied.push_str(&text(row));
+                if row.join_spaces.is_none() {
+                    copied.push('\n');
+                }
+                for run in &row.runs {
+                    if let Some(range) = &run.source {
+                        assert_eq!(&source[range.clone()], run.text);
+                    }
+                }
+            }
+            assert_eq!(
+                copied,
+                if width == 1 {
+                    body.replace('界', "�")
+                } else {
+                    body.into()
+                }
+            );
+        }
+        let rows = document.wrap(80);
+        for (label, token) in [
+            ("fn", CodeToken::Keyword),
+            ("42", CodeToken::Number),
+            ("comment", CodeToken::Comment),
+            ("Cafe\u{301}", CodeToken::String),
+        ] {
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.text.contains(label) && run.style.code_token == Some(token))
+            );
+        }
+        let unknown_document =
+            Document::parse_highlighted("```unknown-language\nliteral  code\n```");
+        let unknown = unknown_document.wrap(80);
+        assert!(text(&unknown[0]).contains("unknown-language"));
+        assert_eq!(text(&unknown[1]), "literal  code");
+    }
+
+    #[test]
+    fn code_background_covers_blank_rows_and_padding_without_changing_prose() {
+        use crate::{ColorProbe, Rect, Role, Theme, ThemeStyles};
+        use bkpr_protocol::{ColorSource, Size};
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| {
+            let base: [bkpr_protocol::Style; Role::COUNT] = std::array::from_fn(|_| {
+                let mut style = crate::default_style();
+                style.background_source = ColorSource::Palette(7);
+                style
+            });
+            let mut panel = base.clone();
+            for style in &mut panel {
+                style.background_source = ColorSource::Palette(0);
+            }
+            ThemeStyles {
+                selected: base.clone(),
+                base,
+                panel,
+            }
+        });
+        let document =
+            Document::parse_highlighted("Before\n\n```rust\nfn main() {}\n\n```\n\nAfter");
+        let mut layout = Layout::default();
+        document.layout(16, &mut layout);
+        let mut frame = crate::blank(Size {
+            cols: 20,
+            rows: 20,
+            cell_width: 9,
+            cell_height: 20,
+        });
+        for row in &mut frame.rows {
+            for cell in &mut row.cells {
+                cell.style.clone_from(theme.style(Role::Base));
+            }
+        }
+        for index in 0..layout.len() {
+            let row = document.row(&layout, index).unwrap();
+            let code = row
+                .line
+                .as_ref()
+                .is_some_and(|line| document.lines[line.range.line].verbatim);
+            row.paint_background(
+                &mut frame,
+                &theme,
+                Rect {
+                    x: 2,
+                    y: index as u16,
+                    width: 16,
+                    height: 1,
+                },
+            );
+            let mut x = 2;
+            for run in row.runs() {
+                x += paint_run(&mut frame, &theme, x, index as u16, run, None);
+            }
+            let expected = ColorSource::Palette(if code { 0 } else { 7 });
+            assert!(
+                frame.rows[index].cells[2..18]
+                    .iter()
+                    .all(|cell| cell.style.background_source == expected)
+            );
+            assert_eq!(
+                frame.rows[index].cells[19].style.background_source,
+                ColorSource::Palette(7)
+            );
+        }
     }
 }

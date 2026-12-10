@@ -300,7 +300,9 @@ pub(super) fn paint_content(
         && file.may_have_thumbnail()
         && let Some(preview) = layout.preview(area)
     {
-        wanted.push(file.id.clone());
+        if !wanted.contains(&file.id) {
+            wanted.push(file.id.clone());
+        }
         images
             .visible(channel, &file.id)
             .is_some_and(|image| preview.mount(&mut paint.images, image))

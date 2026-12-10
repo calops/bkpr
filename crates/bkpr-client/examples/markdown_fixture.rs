@@ -49,7 +49,7 @@ fn seed(endpoint: &Endpoint, workspace: String, png: &Path) -> Result<serde_json
     };
     let id = attachment.id;
     let text = format!(
-        "Before illustration.\n\n![Checkerboard 界](attachment:{id})\n\nIllustration complete.",
+        "Before illustration.\n\n![Checkerboard 界](attachment:{id})\n\nAfter illustration, before attachment cards.\n\nIllustration complete.",
         id = id.as_ref(),
     );
     request(
@@ -69,7 +69,7 @@ fn seed(endpoint: &Endpoint, workspace: String, png: &Path) -> Result<serde_json
             },
         },
     )?;
-    Ok(serde_json::json!({"attachment":id, "body":text}))
+    Ok(serde_json::json!({"attachment":id, "body":text, "syntax_profile":syntax_profile()}))
 }
 
 fn main() -> Result<()> {
@@ -94,4 +94,29 @@ fn main() -> Result<()> {
     detached?;
     println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
+}
+
+fn syntax_profile() -> serde_json::Value {
+    use bkpr_tui_framework::markdown::{Document, Layout};
+    use std::{hint::black_box, time::Instant};
+    let body = "fn value() -> u32 {\n    // representative code\n    let label = \"Café 界\";\n    42\n}\n".repeat(24);
+    let source = format!("```rust\n{body}```");
+    let sample = |highlight| {
+        let start = Instant::now();
+        let document = if highlight {
+            Document::parse_highlighted(black_box(&source))
+        } else {
+            Document::parse(black_box(&source))
+        };
+        let mut layout = Layout::default();
+        document.layout(40, &mut layout);
+        black_box(layout.len());
+        start.elapsed().as_micros()
+    };
+    let cold_us = sample(true);
+    let warm_us: Vec<_> = (0..8).map(|_| sample(true)).collect();
+    serde_json::json!({
+        "endpoint":"worker parse and 40-column layout, not physical presentation",
+        "source_bytes":source.len(), "cold_us":cold_us, "warm_us":warm_us, "inert_us":sample(false),
+    })
 }

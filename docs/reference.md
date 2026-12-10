@@ -948,9 +948,9 @@ under channel access controls and returns `attachment.id`. Include that ID in
 channel; direct channels do not support attachment transfers.
 For an inline PNG illustration, put `![description](attachment:ATTACHMENT_ID)`
 in the Markdown body and include that same ID in `channel_post.attachments`.
-The image appears at that point in the answer, with the usual file actions
-below it rather than another card at the end. References resolve only against
-that post's attachments. Other image sources remain inert alt text.
+The image appears at that point in the answer. All attachment cards and their
+usual file actions stay at the bottom of the message. References resolve only
+against that post's attachments. Other image sources remain inert alt text.
 Supply a unique `transfer_key` before uploading if you need to recover a lost
 receipt. From the **original launch and conversation binding**, call
 `channel_upload` with just `channel_id` and that key. Status does not reread or
@@ -1671,9 +1671,12 @@ PageUp/PageDown or the mouse wheel scroll conversation history. Loading older
 pages keeps the visible message anchored. Ctrl-End returns to the latest posts.
 Timestamps are UTC. Messages render CommonMark with styled headings, emphasis,
 links, quotes and lists. Tables use rounded Unicode borders and wrapped cells;
-very narrow panes show labeled rows instead. Code blocks retain indentation,
-expand tabs at four-column stops and mark wrapped continuations with `↪`.
-Code gutters are omitted from copied text.
+very narrow panes show labeled rows instead, in both normal and fancy modes.
+Code blocks retain indentation, expand tabs at four-column stops and use a
+recessed background with no prefix characters. Fenced code shows its language
+and Nerd Font icon above the body. Recognized languages receive syntax colors
+from the terminal-derived theme. Unknown or unspecified languages stay literal.
+Copying code omits the generated language header and preserves logical lines.
 
 PNG illustrations can reference the same post's attachments with
 `![description](attachment:ATTACHMENT_ID)`. Confirmed Kitty graphics support
