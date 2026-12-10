@@ -1,20 +1,35 @@
 //! Provider/account policy and cached presentation of supplied native usage facts.
 use crate::metadata::clean;
-use bkpr_protocol::usage::{AccountUsage, UsageSnapshot, UsageSource, UsageUnit, UsageWindow};
+use bkpr_protocol::usage::{
+    AccountUsage, UsageSeverity, UsageSnapshot, UsageSource, UsageThresholds, UsageUnit,
+    UsageWindow, time::RelativeTime,
+};
 use bkpr_tui_framework::{
     Role,
     metric_card::{Layout, Row, Scroll, Viewport},
 };
-use std::collections::BTreeMap;
-use time::OffsetDateTime;
+use std::{
+    collections::BTreeMap,
+    fmt::Write,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
+/// Overlay identity for the shared sidebar usage popup.
 pub(crate) const SURFACE_ID: &str = "ui:usage";
+
+#[derive(Clone, Copy)]
+enum Clock {
+    Reset(Option<u64>),
+    Observation(u64),
+}
 
 struct DisplayRow {
     label: String,
     value: String,
     fraction: Option<f64>,
     role: Role,
+    clock: Option<Clock>,
+    deadline: Option<Instant>,
 }
 
 impl DisplayRow {
@@ -24,6 +39,8 @@ impl DisplayRow {
             value: value.into(),
             fraction: None,
             role,
+            clock: None,
+            deadline: None,
         }
     }
     fn row(&self) -> Row<'_> {
@@ -40,29 +57,119 @@ impl DisplayRow {
             },
         }
     }
+    fn refresh_time(&mut self, now_ms: u64, now: Instant) {
+        let relative = match self.clock {
+            Some(Clock::Reset(reset)) => {
+                let relative = RelativeTime::until_reset(reset, now_ms);
+                self.label.clear();
+                if relative.is_unknown() {
+                    self.label.push_str("Reset unknown");
+                } else if relative.is_due() {
+                    self.label.push_str("Reset due");
+                } else {
+                    write!(&mut self.label, "↻ {relative}").expect("write to String");
+                }
+                relative
+            }
+            Some(Clock::Observation(observed)) => {
+                let relative = RelativeTime::observation_age(observed, now_ms);
+                self.value.clear();
+                if relative.is_unknown() {
+                    self.value.push_str("Age unknown");
+                } else {
+                    write!(&mut self.value, "{relative} ago").expect("write to String");
+                }
+                relative
+            }
+            None => return,
+        };
+        self.deadline = relative.next_change_at_ms.and_then(|deadline| {
+            now.checked_add(Duration::from_millis(deadline.saturating_sub(now_ms)))
+        });
+    }
 }
 
+/// Cached caller-policy projection of native usage, with viewport-local clocks.
 pub(crate) struct State {
     snapshot: Option<UsageSnapshot>,
     focused_launch: Option<String>,
     rows: Vec<DisplayRow>,
     viewport: Viewport,
+    thresholds: UsageThresholds,
+    columns: u16,
+    revision: u64,
     pub(crate) focused: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
+        Self::new(UsageThresholds::default())
+    }
+}
+
+impl State {
+    /// Use the application's named used-fraction severity policy.
+    pub(crate) fn new(thresholds: UsageThresholds) -> Self {
         Self {
             snapshot: None,
             focused_launch: None,
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             viewport: Viewport::default(),
+            thresholds,
+            columns: 0,
+            revision: 0,
             focused: false,
         }
     }
-}
-
-impl State {
+    /// Reflow native scope notes through the shared framework only when body width changes.
+    pub(crate) fn columns(&mut self, columns: u16) {
+        if self.columns != columns {
+            self.columns = columns;
+            self.rebuild();
+        }
+    }
+    /// Revision of visible text/ink inputs, independent of idle render turns.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn deadline(&self, layout: Layout) -> Option<Instant> {
+        self.rows[layout.visible()]
+            .iter()
+            .filter_map(|row| row.deadline)
+            .min()
+    }
+    /// Bound the existing poll by the next visible label change; hidden rows never wake it.
+    pub(crate) fn timeout(&self, timeout: i32, layout: Layout, now: Instant) -> i32 {
+        self.deadline(layout).map_or(timeout, |deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(timeout.max(0) as u128) as i32
+        })
+    }
+    /// Refresh only expired visible clocks; unknown or elapsed resets never renew amounts.
+    pub(crate) fn tick(&mut self, layout: Layout, now: Instant) {
+        if self
+            .deadline(layout)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.tick_at(layout, now, unix_ms());
+        }
+    }
+    fn tick_at(&mut self, layout: Layout, now: Instant, now_ms: u64) {
+        let mut changed = false;
+        for row in &mut self.rows[layout.visible()] {
+            if row.deadline.is_some_and(|deadline| now >= deadline) {
+                row.refresh_time(now_ms, now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+    /// Replace the session baseline, resetting scroll only for a new service incarnation.
     pub(crate) fn update(&mut self, snapshot: UsageSnapshot) {
         if self
             .snapshot
@@ -74,6 +181,7 @@ impl State {
         self.snapshot = Some(snapshot);
         self.rebuild();
     }
+    /// Withdraw cached usage when its observer becomes unavailable.
     pub(crate) fn unavailable(&mut self, reason: &str) {
         self.snapshot = None;
         self.rows.clear();
@@ -81,52 +189,56 @@ impl State {
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
         self.rows
             .push(DisplayRow::text(clean(reason), "", Role::Muted));
+        self.revision = self.revision.wrapping_add(1);
     }
+    /// Emphasize only the focused live launch's exact native account selections.
     pub(crate) fn focus(&mut self, launch: Option<&str>) {
         if self.focused_launch.as_deref() != launch {
             self.focused_launch = launch.map(str::to_owned);
             self.rebuild();
         }
     }
+    /// Number of projected display rows, including framework-reflowed scope notes.
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
+    /// Retained display-row offset for the shared metric viewport.
     pub(crate) fn viewport(&self) -> Viewport {
         self.viewport
     }
+    /// Apply keyboard or pointer scrolling against the current popup geometry.
     pub(crate) fn scroll(&mut self, scroll: Scroll, layout: Layout) {
         self.viewport.scroll(scroll, layout);
     }
+    /// Borrow cached semantic content without formatting on the render path.
     pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
         self.rows.iter().map(DisplayRow::row)
     }
 
     fn rebuild(&mut self) {
+        self.rebuild_at(unix_ms(), Instant::now());
+    }
+    fn rebuild_at(&mut self, now_ms: u64, now: Instant) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
         use bkpr_protocol::usage::UsageObservation;
-        type Key<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
-        let mut groups = BTreeMap::<Key<'_>, Vec<(&UsageSource, &AccountUsage)>>::new();
+        let mut groups = BTreeMap::<
+            bkpr_protocol::usage::UsageAccountKey<'_>,
+            Vec<(&UsageSource, &AccountUsage)>,
+        >::new();
         for source in &snapshot.sources {
             for usage in &source.report.accounts {
                 let account = &usage.account;
                 groups
-                    .entry((
-                        &account.provider_id,
-                        account.account_id.as_deref(),
-                        account
-                            .account_id
-                            .is_none()
-                            .then_some(source.launch_id.as_str()),
-                    ))
+                    .entry(account.key(&source.launch_id))
                     .or_default()
                     .push((source, usage));
             }
         }
         let mut provider_counts = BTreeMap::<&str, usize>::new();
         for key in groups.keys() {
-            *provider_counts.entry(key.0).or_default() += 1;
+            *provider_counts.entry(key.provider_id).or_default() += 1;
         }
         let active = snapshot.sources.iter().find(|source| {
             source.live && Some(source.launch_id.as_str()) == self.focused_launch.as_deref()
@@ -137,27 +249,22 @@ impl State {
                 .iter()
                 .max_by_key(|(source, usage)| observation_order(source, usage))
                 .expect("nonempty account group");
-            let multiple = provider_counts[key.0] > 1;
+            let multiple = provider_counts[key.provider_id] > 1;
             let relevant = active.is_some_and(|active| {
-                active.report.active.iter().any(|selection| {
-                    selection.provider_id == key.0
-                        && match key.1 {
-                            Some(account) => selection.account_id.as_deref() == Some(account),
-                            None => {
-                                key.2 == Some(active.launch_id.as_str())
-                                    && selection.account_id.is_none()
-                            }
-                        }
-                })
+                active
+                    .report
+                    .active
+                    .iter()
+                    .any(|selection| selection.key(&active.launch_id) == *key)
             });
             let role = if relevant && source.live {
-                provider_role(key.0)
+                provider_role(key.provider_id)
             } else {
                 Role::Muted
             };
             let name = clean(&usage.account.provider_name);
             self.rows.push(DisplayRow::text(
-                format!("{} {name}", provider_icon(key.0)),
+                format!("{} {name}", provider_icon(key.provider_id)),
                 "",
                 role,
             ));
@@ -173,6 +280,14 @@ impl State {
                         source.launch_id.chars().take(8).collect::<String>()
                     )
                 });
+                let label = if usage.account.account_id.is_none()
+                    && usage.account.account_label.is_none()
+                    && let Some(local) = usage.account.local_id.as_deref()
+                {
+                    format!("{label}/{}", clean(local))
+                } else {
+                    label
+                };
                 self.rows.push(DisplayRow::text(label, "", role));
             }
             let mut windows = BTreeMap::<&str, (&UsageSource, u64, &UsageWindow)>::new();
@@ -196,44 +311,92 @@ impl State {
                     }
                 }
             }
+            let stale = if windows.is_empty() {
+                !source.live
+            } else {
+                windows.values().any(|(source, _, _)| !source.live)
+            };
+            let observed_at = windows
+                .values()
+                .map(|(_, at, _)| *at)
+                .min()
+                .unwrap_or(usage.observed_at_ms);
+            let observed_at = if windows.values().any(|(_, at, _)| *at == 0 || *at > now_ms) {
+                0
+            } else {
+                observed_at
+            };
+            let mut age = DisplayRow::text(
+                if stale {
+                    "Stale"
+                } else if windows.len() > 1 {
+                    "Oldest update"
+                } else if windows.is_empty() {
+                    "Checked"
+                } else {
+                    "Updated"
+                },
+                "",
+                Role::Muted,
+            );
+            age.clock = Some(Clock::Observation(observed_at));
+            self.rows.push(age);
             if windows.is_empty() {
                 let message = match &usage.observation {
                     UsageObservation::Unavailable { reason } => clean(reason),
                     UsageObservation::Available { .. } => "No reported windows".into(),
                 };
                 self.rows.push(DisplayRow::text(message, "", Role::Muted));
-                self.rows.push(observed(source, usage.observed_at_ms));
             }
-            for (_, (source, source_at, window)) in windows {
-                let fraction = used_fraction(window);
+            for (_, (source, _, window)) in windows {
+                let fraction = window.used_fraction();
                 let role = if !relevant || !source.live {
                     Role::Muted
-                } else if fraction.is_some_and(|value| value >= 0.95) {
-                    Role::Error
-                } else if fraction.is_some_and(|value| value >= 0.8) {
-                    Role::Warning
                 } else {
-                    provider_role(key.0)
+                    match self.thresholds.classify(fraction) {
+                        Some(UsageSeverity::Normal) => Role::Success,
+                        Some(UsageSeverity::Warning) => Role::Warning,
+                        Some(UsageSeverity::Critical) => Role::Error,
+                        None => Role::Muted,
+                    }
                 };
                 self.rows
                     .push(DisplayRow::text(clean(&window.label), amount(window), role));
-                let reset = window
-                    .resets_at_ms
-                    .map(|instant| format!("↻ {}", timestamp(instant)))
-                    .unwrap_or_else(|| "Reset unknown".into());
+                if let Some(limited) = window.limited {
+                    self.rows.push(DisplayRow::text(
+                        "Native limit",
+                        if limited { "Limited" } else { "Not limited" },
+                        if limited && relevant && source.live {
+                            Role::Warning
+                        } else {
+                            Role::Muted
+                        },
+                    ));
+                }
+                for note in &window.notes {
+                    self.rows.extend(
+                        bkpr_tui_framework::window::wrap_cells(note, self.columns)
+                            .map(|line| DisplayRow::text(line, "", Role::Muted)),
+                    );
+                }
                 self.rows.push(DisplayRow {
-                    label: reset,
+                    label: String::new(),
                     value: String::new(),
                     fraction,
                     role,
+                    clock: Some(Clock::Reset(window.resets_at_ms)),
+                    deadline: None,
                 });
-                self.rows.push(observed(source, source_at));
             }
         }
         if self.rows.is_empty() {
             self.rows
                 .push(DisplayRow::text("No usage reported", "", Role::Muted));
         }
+        for row in &mut self.rows {
+            row.refresh_time(now_ms, now);
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -241,38 +404,12 @@ fn observation_order<'a>(source: &'a UsageSource, usage: &AccountUsage) -> (bool
     (source.live, usage.observed_at_ms, &source.launch_id)
 }
 
-fn observed(source: &UsageSource, observed_at: u64) -> DisplayRow {
-    DisplayRow::text(
-        if source.live { "Observed" } else { "Stale" },
-        timestamp(observed_at),
-        Role::Muted,
-    )
-}
-
-fn timestamp(ms: u64) -> String {
-    match OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000) {
-        Ok(time) => format!(
-            "{:02}-{:02} {:02}:{:02}Z",
-            u8::from(time.month()),
-            time.day(),
-            time.hour(),
-            time.minute()
-        ),
-        Err(_) => "Unknown time".into(),
-    }
-}
-
-fn used_fraction(window: &UsageWindow) -> Option<f64> {
-    let total = window
-        .limit
-        .or(matches!(window.unit, UsageUnit::Fraction {}).then_some(1.0))?;
-    if !total.is_finite() || total <= 0.0 {
-        return None;
-    }
-    let used = window
-        .used
-        .or_else(|| window.remaining.map(|remaining| total - remaining))?;
-    (used.is_finite() && used >= 0.0).then_some(used / total)
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn amount(window: &UsageWindow) -> String {
@@ -351,6 +488,7 @@ mod tests {
                 active: vec![UsageSelection {
                     provider_id: "anthropic".into(),
                     account_id: account.map(str::to_owned),
+                    local_id: None,
                 }],
                 accounts: vec![AccountUsage {
                     account: UsageAccount {
@@ -358,6 +496,7 @@ mod tests {
                         provider_name: "Anthropic".into(),
                         account_id: account.map(str::to_owned),
                         account_label: Some("Work".into()),
+                        local_id: None,
                     },
                     observed_at_ms: 1000,
                     observation: UsageObservation::Available {
@@ -373,6 +512,8 @@ mod tests {
                                 limit: None,
                                 resets_at_ms: Some(0),
                                 duration_seconds: None,
+                                notes: vec![],
+                                limited: None,
                             })
                             .collect(),
                     },
@@ -443,6 +584,8 @@ mod tests {
         second.observed_at_ms = 1;
         first.report.accounts[0].observed_at_ms = 1_000;
         second.report.accounts[0].observed_at_ms = 2_000;
+        first.report.accounts[0].account.local_id = Some("credential-a".into());
+        second.report.accounts[0].account.local_id = Some("credential-b".into());
         let mut state = State::default();
         state.update(UsageSnapshot {
             instance_id: "one".into(),
@@ -459,15 +602,72 @@ mod tests {
         );
         assert!(state.rows.iter().any(|row| row.label == "5h"));
         assert!(state.rows.iter().any(|row| row.label == "7d"));
-        assert!(
-            state
-                .rows
-                .iter()
-                .filter(|row| row.label == "Observed")
-                .all(|row| row.value == timestamp(1_000) || row.value == timestamp(2_000))
-        );
+        state.rebuild_at(125_000, Instant::now());
+        let ages: Vec<_> = state
+            .rows
+            .iter()
+            .filter(|row| row.label == "Oldest update")
+            .collect();
+        assert_eq!(ages.len(), 1);
+        assert_eq!(ages[0].value, "2m ago");
         state.unavailable("Disconnected");
         assert!(!state.rows.iter().any(|row| row.fraction.is_some()));
+    }
+
+    #[test]
+    fn same_launch_unknown_credentials_keep_separate_windows_and_exact_emphasis() {
+        let mut reported = source("one", None, &["5h"]);
+        reported.report.accounts[0].account.local_id = Some("credential-a".into());
+        reported.report.accounts[0].account.account_label = None;
+        reported.report.active[0].local_id = Some("credential-a".into());
+        let mut second = reported.report.accounts[0].clone();
+        second.account.local_id = Some("credential-b".into());
+        let UsageObservation::Available { windows, .. } = &mut second.observation else {
+            unreachable!()
+        };
+        windows[0].remaining = Some(0.5);
+        reported.report.accounts.push(second);
+        let mut state = State::default();
+        state.focus(Some("one"));
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        });
+        let rows: Vec<_> = state.rows.iter().filter(|row| row.label == "5h").collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.value == "25 % left" && row.role != Role::Muted)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.value == "50 % left" && row.role == Role::Muted)
+        );
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot.sources[0].report.active[0].local_id = None;
+        state.update(snapshot);
+        assert!(state.rows.iter().all(|row| row.role == Role::Muted));
+    }
+
+    #[test]
+    fn source_local_credentials_do_not_merge_across_launches() {
+        let mut first = source("one", None, &["5h"]);
+        first.report.accounts[0].account.local_id = Some("same-local-id".into());
+        first.report.active[0].local_id = Some("same-local-id".into());
+        let mut second = first.clone();
+        second.launch_id = "two".into();
+        second.pane_id = "two".into();
+        let mut state = State::default();
+        state.focus(Some("one"));
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![first, second],
+        });
+        let rows: Vec<_> = state.rows.iter().filter(|row| row.label == "5h").collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().filter(|row| row.role != Role::Muted).count(), 1);
     }
 
     #[test]
@@ -481,11 +681,189 @@ mod tests {
             limit: Some(0.0),
             resets_at_ms: None,
             duration_seconds: None,
+            notes: vec![],
+            limited: None,
         };
         assert_eq!(amount(&window), "-5/0 credits left");
-        assert_eq!(used_fraction(&window), None);
+        assert_eq!(window.used_fraction(), None);
         window.limit = Some(10.0);
         assert_eq!(amount(&window), "-5/10 credits left");
-        assert_eq!(used_fraction(&window), Some(1.5));
+        assert_eq!(window.used_fraction(), Some(1.5));
+    }
+
+    #[test]
+    fn used_fraction_thresholds_select_semantic_ink_and_accept_caller_policy() {
+        let mut reported = source("one", Some("a"), &["low", "warning", "critical", "overage"]);
+        let UsageObservation::Available { windows, .. } =
+            &mut reported.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        for (window, used) in windows.iter_mut().zip([0.499, 0.5, 0.8, 1.5]) {
+            window.used = Some(used);
+            window.remaining = None;
+        }
+        let snapshot = UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        };
+        let mut state = State::default();
+        state.focus(Some("one"));
+        state.update(snapshot.clone());
+        for (label, role) in [
+            ("low", Role::Success),
+            ("warning", Role::Warning),
+            ("critical", Role::Error),
+            ("overage", Role::Error),
+        ] {
+            assert!(
+                state
+                    .rows
+                    .iter()
+                    .any(|row| row.label == label && row.role == role)
+            );
+        }
+        let mut custom = State::new(UsageThresholds::new(0.6, 0.9).unwrap());
+        custom.focus(Some("one"));
+        custom.update(snapshot);
+        assert!(
+            custom
+                .rows
+                .iter()
+                .any(|row| row.label == "warning" && row.role == Role::Success)
+        );
+        assert!(
+            custom
+                .rows
+                .iter()
+                .any(|row| row.label == "critical" && row.role == Role::Warning)
+        );
+    }
+
+    #[test]
+    fn countdowns_refresh_only_due_visible_rows_and_never_renew_allowance() {
+        let now_ms = 1_000_000;
+        let now = Instant::now();
+        let mut reported = source("one", Some("a"), &["first", "second"]);
+        reported.report.accounts[0].observed_at_ms = now_ms;
+        let UsageObservation::Available { windows, .. } =
+            &mut reported.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].resets_at_ms = Some(now_ms + 65_000);
+        windows[1].resets_at_ms = Some(now_ms + 20_000);
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        });
+        state.rebuild_at(now_ms, now);
+        let popup = bkpr_tui_framework::popup::Layout::new(bkpr_tui_framework::Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 4,
+        })
+        .unwrap();
+        let fit = |state: &State| Layout::new(popup, state.len(), state.viewport());
+        let first = state
+            .rows
+            .iter()
+            .position(|row| row.label == "↻ 1m")
+            .unwrap();
+        state.scroll(Scroll::Rows(first as isize), fit(&state));
+        let layout = fit(&state);
+        let revision = state.revision();
+        state.tick(layout, now);
+        assert_eq!(state.revision(), revision);
+        assert!((1..=65_000).contains(&state.timeout(100_000, layout, now)));
+        state.tick_at(layout, now + Duration::from_secs(70), now_ms + 70_000);
+        assert_eq!(state.rows[first].label, "Reset due");
+        assert!(state.rows.iter().any(|row| row.label == "↻ <1m"));
+        assert_eq!(
+            state.timeout(1000, layout, now + Duration::from_secs(70)),
+            1000
+        );
+        assert!(
+            state
+                .rows
+                .iter()
+                .any(|row| row.label == "first" && row.value == "25 % left")
+        );
+        state.scroll(Scroll::Last, layout);
+        state.tick_at(fit(&state), now + Duration::from_secs(70), now_ms + 70_000);
+        assert_eq!(
+            state
+                .rows
+                .iter()
+                .filter(|row| row.label == "Reset due")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn native_scope_notes_reflow_without_losing_meaning_or_inventing_consumption() {
+        let note = "Combined allowance for Model-A Model-B Model-C in organization research project nightly tier business";
+        let mut reported = source("one", Some("a"), &["Scoped", "Capacity only"]);
+        let UsageObservation::Available { windows, .. } =
+            &mut reported.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].used = Some(0.25);
+        windows[0].remaining = None;
+        windows[0].limited = Some(true);
+        windows[0].notes.push(note.into());
+        windows[1].unit = UsageUnit::Requests {};
+        windows[1].used = None;
+        windows[1].remaining = None;
+        windows[1].limit = Some(1000.0);
+        windows[1].limited = Some(false);
+        let mut state = State::default();
+        state.focus(Some("one"));
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        });
+        for width in [18, 8] {
+            state.columns(width);
+            let start = state
+                .rows
+                .iter()
+                .position(|row| row.label == "Scoped")
+                .unwrap();
+            let notes: Vec<_> = state.rows[start..]
+                .iter()
+                .filter(|row| {
+                    row.value.is_empty() && row.clock.is_none() && row.role == Role::Muted
+                })
+                .map(|row| row.label.as_str())
+                .collect();
+            assert_eq!(
+                notes.join(" ").split_whitespace().collect::<String>(),
+                note.split_whitespace().collect::<String>()
+            );
+            assert!(
+                notes
+                    .iter()
+                    .all(|line| bkpr_tui_framework::text_width(line) <= usize::from(width))
+            );
+            assert_eq!(state.rows[start].role, Role::Success);
+            assert!(
+                state
+                    .rows
+                    .iter()
+                    .any(|row| row.value == "Limited" && row.role == Role::Warning)
+            );
+            assert!(state.rows.iter().any(|row| row.label == "Capacity only"
+                && row.value == "1000 requests limit"
+                && row.role == Role::Muted));
+            assert!(state.rows.iter().any(|row| row.value == "Not limited"));
+        }
     }
 }

@@ -425,6 +425,7 @@ struct GuideKey {
 struct GuideCache {
     key: Option<GuideKey>,
     content: crate::keyguide::Guide,
+    revision: u64,
 }
 struct OverlayFocus {
     workspace: Option<String>,
@@ -864,7 +865,8 @@ impl App {
             if layer.policy.pointer && layer.placement.outer.contains(x, y) {
                 let rim = !layer.placement.content.contains(x, y)
                     && ((layer.id == crate::popover::SURFACE_ID && x == layer.placement.outer.x)
-                        || (layer.id == "ui:guide" && self.sidebar_resize_handle(size, x, y)));
+                        || (matches!(layer.id, "ui:guide" | crate::usage::SURFACE_ID)
+                            && self.sidebar_resize_handle(size, x, y)));
                 blocked = !rim;
             }
         }
@@ -1525,11 +1527,7 @@ impl App {
         let availability =
             crate::keyguide::Availability::new(context, |action| self.supports_action(action));
         let sidebar_columns = self.screen_geometry(size).0.width;
-        let max_columns = if self.chrome_graphics_enabled && self.fancy_chrome_available {
-            size.cols
-        } else {
-            sidebar_columns
-        };
+        let max_columns = sidebar_columns;
         let key = GuideKey {
             context,
             max_columns,
@@ -1540,9 +1538,9 @@ impl App {
             resize_hint: self.resize_hint(),
         };
         if self.guide.key != Some(key) {
-            let available = size.rows.saturating_sub(4);
+            let available = size.rows.saturating_sub(6);
             let tree_rows = available.div_ceil(2).min(4);
-            let max_rows = available.saturating_sub(tree_rows).saturating_sub(2) as usize;
+            let max_rows = available.saturating_sub(tree_rows).saturating_sub(3) as usize;
             let notice = self.resize_hint().or_else(|| {
                 (!self.management.is_empty())
                     .then_some("Operation pending; other panes remain interactive")
@@ -1558,28 +1556,23 @@ impl App {
             self.guide = GuideCache {
                 key: Some(key),
                 content,
+                revision: self.guide.revision.wrapping_add(1),
             };
         }
     }
     fn guide_geometry(&self, size: Size) -> Option<Rect> {
-        if self.guide.content.expanded.is_empty() {
-            return None;
-        }
-        let width = self.guide.content.columns;
-        let height = u16::try_from(self.guide.content.expanded.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(2)
-            .min(size.rows);
-        if width < 4 || height < 3 {
-            return None;
-        }
-        let rect = Rect {
-            x: self.screen_geometry(size).0.x,
-            y: size.rows - height,
-            width,
-            height,
-        };
-        Some(rect)
+        let sidebar = self.screen_geometry(size).0;
+        popup::Layout::bottom(
+            Rect {
+                y: 0,
+                height: size.rows,
+                ..sidebar
+            },
+            self.guide.content.columns,
+            size.rows,
+            self.guide.content.expanded.len(),
+        )
+        .map(popup::Layout::outer)
     }
     fn guide_rows(&self, size: Size) -> u16 {
         self.usage_layout(size)
@@ -1597,12 +1590,17 @@ impl App {
             width: sidebar.width,
             height: bottom.saturating_sub(2),
         };
-        metric_card::Layout::bottom(
+        let popup = popup::Layout::bottom(
             area,
-            area.height.saturating_sub(4).min((size.rows / 2).max(3)),
+            area.width,
+            area.height.saturating_sub(4).min((size.rows / 2).max(4)),
+            self.usage.len(),
+        )?;
+        Some(metric_card::Layout::new(
+            popup,
             self.usage.len(),
             self.usage.viewport(),
-        )
+        ))
     }
 
     fn refresh_usage_focus(&mut self) {
@@ -6846,7 +6844,7 @@ impl App {
             registry,
             state,
             chat,
-            usage: crate::usage::State::default(),
+            usage: crate::usage::State::new(bkpr_protocol::usage::UsageThresholds::default()),
             roles: roles_ui::State::default(),
             views: HashMap::new(),
             display_runtime: None,
@@ -7059,9 +7057,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut working_titles = Vec::new();
         let mut title_animation = SidebarTitleAnimation::new(Instant::now());
         let mut guide_theme = Theme::default();
+        let mut usage_theme = Theme::default();
         let mut toast_theme = Theme::default();
         let mut popover_theme = Theme::default();
-        let mut guide_roles = Vec::new();
         let mut chrome_markers = Vec::new();
         let mut marker_sources = Vec::with_capacity(16);
         let mut pane_graphics = Vec::new();
@@ -7084,16 +7082,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             rows: 1,
             ..initial_size
         });
-        let mut guide_surface = UiSurface::new(Size {
-            cols: 1,
-            rows: 1,
-            ..initial_size
-        });
-        let mut usage_surface = UiSurface::new(initial_size);
-        let mut usage_effects = graphics_frame(initial_size);
+        let mut guide_surface = popup::Popup::new(initial_size);
+        let mut usage_surface = popup::Popup::new(initial_size);
         let mut window_size = None;
         let mut window_roles = Vec::new();
-        let mut guide_painted = None;
         let mut form_theme = Theme::default();
         let mut menu_theme = Theme::default();
         let mut role_paint = roles_ui::Paint::default();
@@ -7110,7 +7102,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         });
         let mut channel_choice_effects = graphics_frame(initial_size);
         let mut chat_button_effects = graphics_frame(initial_size);
-        let mut guide_effects = graphics_frame(initial_size);
         let mut artwork_effects = graphics_frame(initial_size);
         let mut tree_artwork =
             bkpr_tui_framework::CellArtwork::new(initial_size, "ui:chrome", "ui:sidebar:artwork");
@@ -7175,7 +7166,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 &mut image_effects,
                 &mut diagnostic_effects,
                 &mut sidebar_menu_effects,
-                &mut guide_effects,
                 &mut artwork_effects,
                 &mut toast_effects,
                 &mut notice_effects,
@@ -7250,6 +7240,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.flush_resize()?;
             app.refresh_guide(size);
             app.refresh_usage_focus();
+            app.usage
+                .columns(popup::Layout::body_width(app.screen_geometry(size).0.width));
             let guide_rows = app.guide_rows(size);
             let preset = app.theme.supported_preset(app.colors.truecolor);
             let previewing_inferred = app.colors.truecolor
@@ -7960,49 +7952,22 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 image_surface.frame.placements.clear();
             }
             if let Some(layout) = app.usage_layout(size) {
-                let outer = layout.outer();
-                let local = outer.size(size);
-                if usage_surface.frame.size != local {
-                    usage_surface = UiSurface::new(local);
-                }
-                usage_effects.size = local;
-                usage_effects.images.clear();
-                usage_effects.placements.clear();
-                let local_layout = metric_card::Layout::bottom(
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: local.cols,
-                        height: local.rows,
+                app.usage.tick(layout, Instant::now());
+                crate::appearance::update_guide_theme(&mut usage_theme, ui_colors, None);
+                usage_surface.metrics(
+                    &graphics.popup_context(&usage_theme, size, None),
+                    layout,
+                    if app.usage.focused {
+                        "Usage limits ◀"
+                    } else {
+                        "Usage limits"
                     },
-                    local.rows,
-                    app.usage.len(),
-                    app.usage.viewport(),
-                )
-                .expect("visible metric card has the same local footprint");
-                graphics
-                    .render_context(
-                        &mut usage_surface.frame,
-                        &mut usage_effects,
-                        &theme,
-                        theme.background(Role::Base, false),
-                        1,
-                    )
-                    .paint_metrics(
-                        local_layout,
-                        if app.usage.focused {
-                            "Usage limits ◀"
-                        } else {
-                            "Usage limits"
-                        },
-                        app.usage.rows(),
-                    );
+                    app.usage.revision(),
+                    app.usage.rows(),
+                );
                 app.overlays.present(
                     crate::usage::SURFACE_ID,
-                    OverlayPlacement {
-                        outer,
-                        content: outer,
-                    },
+                    layout.popup().placement(),
                     OverlayPolicy::COMPANION,
                     None,
                 );
@@ -8010,118 +7975,22 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.overlays.remove(crate::usage::SURFACE_ID);
                 app.usage.focused = false;
             }
-            let mut guide_draw_rect = None;
             if let Some(rect) = app.guide_geometry(size) {
                 let accent = app.guide_accent();
                 crate::appearance::update_guide_theme(&mut guide_theme, ui_colors, accent);
-                graphics.retain_decoration_sources(&mut guide_effects);
-                let body = Rect {
-                    x: rect.x + 2,
-                    y: rect.y + 1,
-                    width: rect.width.saturating_sub(4),
-                    height: rect.height.saturating_sub(2),
-                };
-                let rich = rect.width >= 8
-                    && graphics.decorate_guide(&mut guide_effects, rect, body, 1, accent);
-                let draw_rect = if rich { body } else { rect };
-                guide_draw_rect = Some(draw_rect);
-                let local = draw_rect.size(size);
-                let colors = (!rich).then(|| {
-                    (
-                        guide_theme.background(Role::Panel, false),
-                        theme.background(Role::Base, false),
-                    )
-                });
-                let key = (
-                    app.guide.key,
-                    local,
-                    colors,
-                    app.colors.background,
-                    app.chrome_graphics_enabled && app.fancy_chrome_available,
+                let layout =
+                    popup::Layout::new(rect).expect("guide geometry admitted the complete popup");
+                guide_surface.text(
+                    &graphics.popup_context(&guide_theme, size, accent),
+                    layout,
+                    app.guide_context().title(),
+                    app.guide.revision,
+                    &app.guide.content.expanded,
+                    &app.guide.content.expanded_roles,
                 );
-                if guide_painted != Some(key) {
-                    let rim = colors.map(|(fill, backdrop)| app.popup_rim(fill, backdrop));
-                    let title = app.guide_context().title();
-                    let (mut rows, content) = if let Some(rim) = rim {
-                        (rim.rows(local, title), window::content(local))
-                    } else {
-                        (
-                            Vec::new(),
-                            Rect {
-                                x: 0,
-                                y: 0,
-                                width: local.cols,
-                                height: local.rows,
-                            },
-                        )
-                    };
-                    guide_roles.clear();
-                    if !rich {
-                        guide_roles.extend_from_slice(&window::theme_spans(local));
-                        if local.cols >= 3 && local.rows >= 3 {
-                            guide_roles.push(RoleSpan {
-                                rect: Rect {
-                                    x: 1,
-                                    y: 0,
-                                    width: (text_width(title) as u16).min(local.cols - 2),
-                                    height: 1,
-                                },
-                                role: Role::Title,
-                            });
-                        }
-                    }
-                    guide_roles.push(RoleSpan {
-                        rect: content,
-                        role: Role::Base,
-                    });
-                    guide_roles.extend(app.guide.content.expanded_roles.iter().map(|span| {
-                        RoleSpan {
-                            rect: Rect {
-                                x: if rich {
-                                    span.rect.x.saturating_sub(1)
-                                } else {
-                                    span.rect.x + content.x
-                                },
-                                y: span.rect.y + content.y,
-                                ..span.rect
-                            },
-                            role: span.role,
-                        }
-                    }));
-                    rows.extend(
-                        app.guide
-                            .content
-                            .expanded
-                            .iter()
-                            .take(usize::from(content.height))
-                            .enumerate()
-                            .map(|(y, text)| {
-                                let text = if rich {
-                                    text[1..text.len() - 1].to_owned()
-                                } else {
-                                    text.clone()
-                                };
-                                (
-                                    Rect {
-                                        x: content.x,
-                                        y: content.y + y as u16,
-                                        width: content.width,
-                                        height: 1,
-                                    },
-                                    text,
-                                    false,
-                                )
-                            }),
-                    );
-                    guide_surface.paint(local, rows, None);
-                    guide_painted = Some(key);
-                }
-                guide_surface.apply_theme(&guide_theme, Role::Panel, &guide_roles);
-                guide_surface.frame.images.clear();
-                guide_surface.frame.placements.clear();
                 app.overlays.present(
                     "ui:guide",
-                    OverlayPlacement::framed(rect, size),
+                    layout.placement(),
                     OverlayPolicy::COMPANION,
                     None,
                 );
@@ -8396,6 +8265,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let timeout = app.selection_timeout(timeout);
             let timeout = app.pane_feedback_timeout(timeout, Instant::now());
             let timeout = composer_drop.timeout(timeout, Instant::now());
+            let timeout = if let Some(layout) = app.usage_layout(size) {
+                app.usage.timeout(timeout, layout, Instant::now())
+            } else {
+                timeout
+            };
             let timeout = if incoming.is_empty() {
                 app.toast_timeout(timeout.min(session_timeout), Instant::now())
             } else {
@@ -8929,14 +8803,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 },
                             ),
                             crate::usage::SURFACE_ID => (
-                                &usage_surface.frame,
+                                usage_surface.frame(),
                                 layer.placement.outer,
-                                SurfaceContent::All,
+                                usage_surface.content(),
                             ),
                             "ui:guide" => (
-                                &guide_surface.frame,
-                                guide_draw_rect.expect("presented guide has a cell projection"),
-                                SurfaceContent::All,
+                                guide_surface.frame(),
+                                layer.placement.outer,
+                                guide_surface.content(),
                             ),
                             "ui:modal" => {
                                 if !modal_graphical {
@@ -8999,18 +8873,24 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             faint: false,
                         });
                     }
-                    if layer.id == crate::usage::SURFACE_ID {
+                    let local_popup = match layer.id {
+                        crate::usage::SURFACE_ID => {
+                            Some(("ui:usage:graphics", usage_surface.effects()))
+                        }
+                        "ui:guide" => Some(("ui:guide:graphics", guide_surface.effects())),
+                        _ => None,
+                    };
+                    if let Some((id, effects)) = local_popup {
                         surfaces.push(button_graphics(
-                            "ui:usage:graphics",
+                            id,
                             layer.placement.outer,
-                            &usage_effects,
+                            effects,
                             faint_background,
                         ));
                         continue;
                     }
                     let (effects, effects_id) = match layer.id {
                         crate::popover::SURFACE_ID => (&popover_effects, "ui:popover:graphics"),
-                        "ui:guide" => (&guide_effects, "ui:guide:graphics"),
                         "ui:modal" => (&window_effects, "ui:modal:graphics"),
                         _ => continue,
                     };
@@ -10661,6 +10541,16 @@ pub(super) mod tests {
         let usage = app.usage_layout(size).unwrap().outer();
         assert_eq!(usage.y + usage.height, normal.y);
         assert_eq!(app.guide_rows(size), size.rows - usage.y);
+        let layout = app.usage_layout(size).unwrap().popup();
+        app.overlays.present(
+            crate::usage::SURFACE_ID,
+            layout.placement(),
+            OverlayPolicy::COMPANION,
+            None,
+        );
+        assert!(!app.resize_overlay_blocked(size, sidebar.width - 1, usage.y + 1));
+        assert!(app.resize_overlay_blocked(size, layout.body().x, layout.body().y));
+        app.overlays.remove(crate::usage::SURFACE_ID);
         let tree_rows = crate::controller::sidebar_content_rows(sidebar, app.guide_rows(size));
         assert!(2 + tree_rows as u16 <= usage.y);
         app.options.read_only = true;
@@ -10683,7 +10573,7 @@ pub(super) mod tests {
         let sidebar = app.screen_geometry(narrow).0;
         app.fancy_chrome_available = true;
         app.refresh_guide(narrow);
-        assert!(app.guide_geometry(narrow).unwrap().width > sidebar.width);
+        assert!(app.guide_geometry(narrow).unwrap().width <= sidebar.width);
         app.chrome_graphics_enabled = false;
         app.refresh_guide(narrow);
         let guide = app.guide_geometry(narrow).unwrap();

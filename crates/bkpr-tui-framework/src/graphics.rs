@@ -1146,101 +1146,106 @@ mod tests {
     }
 
     #[test]
-    fn metric_card_keeps_values_gauges_and_viewport_in_both_face_modes() {
-        use crate::{Role, Theme, ThemeStyles, metric_card, tile};
+    fn metric_popup_preserves_content_and_geometry_across_fancy_plain_and_idle() {
+        use crate::{Role, Theme, metric_card, popup};
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let size = Size {
             cols: 32,
-            rows: 6,
+            rows: 8,
             ..size(10)
         };
-        let foreground = [180; 3];
-        let background = [20; 3];
-        let mut theme = Theme::default();
-        theme.update(&ColorProbe::default(), 0, |_| ThemeStyles {
-            base: std::array::from_fn(|_| bkpr_protocol::Style {
-                foreground,
-                foreground_source: ColorSource::Rgb(foreground),
-                ..crate::default_style()
-            }),
-            selected: std::array::from_fn(|_| crate::default_style()),
-            panel: std::array::from_fn(|_| crate::default_style()),
-        });
-        let layout = metric_card::Layout::bottom(
+        let theme = Theme::default();
+        let popup = popup::Layout::bottom(
             crate::Rect {
                 x: 1,
                 y: 1,
                 width: 30,
-                height: 4,
+                height: 7,
             },
-            4,
+            30,
+            7,
             2,
-            metric_card::Viewport::default(),
         )
         .unwrap();
+        let layout = metric_card::Layout::new(popup, 2, metric_card::Viewport::default());
         let rows = [
             metric_card::Row::Text {
                 label: "Provider bucket",
                 value: "25% left",
-                role: Role::Info,
+                role: Role::Success,
             },
             metric_card::Row::Gauge {
                 fraction: 0.75,
-                label: "↻ 15:30Z",
-                role: Role::Info,
+                label: "↻ 15m",
+                role: Role::Warning,
             },
         ];
-        let mut cells = crate::blank(size);
-        let mut effects = crate::graphics_frame(size);
-        let backdrop = ColorSource::Rgb(background);
-        tile::RenderContext::new(
-            &mut cells,
-            &mut effects,
-            &theme,
-            &graphics,
-            backdrop,
-            None,
+        let material = DecorationStyle {
+            kind: decoration::DecorationKind::RaisedSurface,
+            ..material()
+        };
+        let mut card = popup::Popup::new(size);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            "Allowances",
             1,
-        )
-        .paint_metrics(layout, "Allowances", rows);
-        assert!(effects.placements.is_empty());
-        let plain = cells.clone();
-        let material = tile::Materials::from_palette(
-            foreground,
-            background,
-            size.cell_width,
-            size.cell_height,
+            rows,
         );
-        graphics.prepare_with_decorations(&host(), size, &[], &[material.style()]);
+        assert!(card.effects().placements.is_empty());
+        let plain = card.frame().clone();
+        graphics.prepare_with_decorations(&host(), size, &[], &[material]);
         prepared(&mut graphics);
-        tile::RenderContext::new(
-            &mut cells,
-            &mut effects,
-            &theme,
-            &graphics,
-            backdrop,
-            None,
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            "Allowances",
             1,
-        )
-        .paint_metrics(layout, "Allowances", rows);
-        assert!(!effects.placements.is_empty());
-        for (plain, rich) in plain
-            .rows
-            .iter()
-            .flat_map(|row| &row.cells)
-            .zip(cells.rows.iter().flat_map(|row| &row.cells))
-        {
-            assert_eq!(plain.text, rich.text);
-            assert_eq!(plain.width, rich.width);
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        let body = popup.local().interior();
+        for y in body.y..body.y + body.height {
+            for x in body.x..body.x + body.width {
+                let plain = &plain.rows[usize::from(y)].cells[usize::from(x)];
+                let rich = &card.frame().rows[usize::from(y)].cells[usize::from(x)];
+                assert_eq!(plain.text, rich.text);
+                assert_eq!(plain.width, rich.width);
+            }
         }
-        let content: String = cells.rows[2]
+        let content: String = card.frame().rows[2]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
             .collect();
         assert!(content.contains("25% left"));
-        assert!(cells.rows[3].cells.iter().any(|cell| cell.text == "━"));
-        assert_eq!(cells.cursor, plain.cursor);
+        assert!(
+            card.frame().rows[3]
+                .cells
+                .iter()
+                .any(|cell| cell.text == "━")
+        );
+        let rich = card.frame().clone();
+        let image = std::sync::Arc::clone(&card.effects().images[0]);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            "Allowances",
+            1,
+            rows,
+        );
+        assert_eq!(card.frame(), &rich);
+        assert!(std::sync::Arc::ptr_eq(&image, &card.effects().images[0]));
+        graphics.set_enabled(false);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            "Allowances",
+            1,
+            rows,
+        );
+        assert_eq!(card.frame(), &plain);
+        assert!(card.effects().placements.is_empty());
     }
 
     #[test]
