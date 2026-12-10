@@ -1610,7 +1610,9 @@ impl App {
 
     fn usage_layout(&self, size: Size) -> Option<metric_card::Layout> {
         let sidebar = self.screen_geometry(size).0;
-        let bottom = self.guide_geometry(size).map_or(size.rows, |rect| rect.y);
+        let bottom = self
+            .guide_geometry(size)
+            .map_or(size.rows, |rect| rect.y.saturating_sub(1));
         let area = Rect {
             x: sidebar.x,
             y: 2.min(bottom),
@@ -10566,7 +10568,7 @@ pub(super) mod tests {
         assert_eq!(normal.y + normal.height, size.rows);
         assert_eq!(app.guide_accent(), None);
         let usage = app.usage_layout(size).unwrap().outer();
-        assert_eq!(usage.y + usage.height, normal.y);
+        assert_eq!(usage.y + usage.height + 1, normal.y);
         assert_eq!(app.guide_rows(size), size.rows - usage.y);
         let layout = app.usage_layout(size).unwrap().popup();
         app.overlays.present(
