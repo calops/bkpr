@@ -148,6 +148,8 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
   pi.on('session_start', async (_event, ctx) => {
     if (disposed || ctx.mode !== 'tui') return;
     authority.retire?.();
+    usage ??= createUsageCollector(native, () => warn(ctx, 'Bkpr passive usage publication failed; this collector is inactive.'));
+    usage.select(ctx.model?.provider);
     authority.retire = retire;
     retire();
     const session = ctx.sessionManager.getSessionId();
@@ -171,8 +173,6 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
       }
       if (!current(item)) return;
       item.bound = true;
-      usage ??= createUsageCollector(native, () => warn(ctx, 'Bkpr passive usage publication failed; this collector is inactive.'));
-      usage.select(ctx.model?.provider);
       startReceiver(item);
     });
     await authority.binding;
@@ -190,10 +190,12 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
     }
   });
   pi.on('model_select', (_event, ctx) => {
-    if (!disposed && selected?.bound && current(selected)) usage?.select(ctx.model?.provider);
+    if (!disposed && ctx.mode === 'tui') usage?.select(ctx.model?.provider);
   });
-  pi.on('after_provider_response', (event) => {
-    if (!disposed && selected?.bound && current(selected)) usage?.response(event.headers);
+  pi.on('after_provider_response', (event, ctx) => {
+    if (disposed || ctx.mode !== 'tui') return;
+    usage?.select(ctx.model?.provider);
+    usage?.response(event.headers);
   });
   pi.on('session_shutdown', async () => {
     disposed = true;
