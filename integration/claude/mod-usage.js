@@ -61,10 +61,25 @@ async function begin($, current, program) {
   const initial = await $.session.usage();
   if (current.ended) return;
 
+  let recovery;
+  current.restore = () => {
+    if (current.conversationChanged && !current.ended && !recovery) {
+      current.conversationChanged = false;
+      recovery = (async () => {
+        const held = await $.state.get(checkpointKey);
+        if (held.value !== undefined || current.ended) return;
+        const restored = await $.state.set(checkpointKey, checkpoint, { ifVersion: held.version });
+        if (restored.isSet) version = restored.version;
+      })().finally(() => { recovery = undefined; });
+    }
+    return recovery;
+  };
+
   const collector = createUsageCollector({
     environment: { BKPR_CAPTURE_LAUNCH_ID: launch },
     async usage(report, signal) {
       signal.throwIfAborted();
+      if (current.conversationChanged || recovery) await current.restore();
       const row = report.accounts[0];
       const sequence = checkpoint.sequence + 1;
       if (!Number.isSafeInteger(sequence)) throw new Error('usage sequence exhausted');
@@ -72,11 +87,6 @@ async function begin($, current, program) {
         launch, sequence, fingerprint: JSON.stringify(row.observation.windows ?? []),
         observedAt: row.observed_at_ms,
       };
-      if (current.conversationChanged) {
-        current.conversationChanged = false;
-        const held = await $.state.get(checkpointKey);
-        if (held.value === undefined) version = held.version;
-      }
       // Reload claims a new state version. The old instance can't keep
       // reserving sequences, even with a callback still in flight.
       const reserved = await $.state.set(checkpointKey, nextCheckpoint, { ifVersion: version });
@@ -140,6 +150,13 @@ export function registerUsage(on, program) {
       else session.pending = { rateLimits: e.rateLimits, observedAt };
     }
     return next(e);
+  });
+  on('command.run', { command: 'clear' }, async ($, e, next) => {
+    const result = await next(e);
+    // The conversation's host state has cleared. Restore the launch checkpoint
+    // before a reload can replace this worker, even with no new measurement.
+    await session?.restore?.();
+    return result;
   });
   on('session.end', ($, e, next) => {
     // These are conversation replacements inside the same authenticated

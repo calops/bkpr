@@ -44,7 +44,7 @@ function fixture(publish = async () => ({ exitCode: 0 })) {
     reports,
     load() {
       const hooks = new Map();
-      registerUsage((event, hook) => hooks.set(event, hook), '/fixture/bkpr');
+      registerUsage((event, matcher, hook) => hooks.set(event, hook ?? matcher), '/fixture/bkpr');
       return async (event, data = {}) => {
         hooks.get(event)(host, data, () => {});
         if (event === 'session.end' && data.reason === 'clear') {
