@@ -1,5 +1,6 @@
 use super::*;
-use bkpr_protocol::channels::{ChannelId, ChannelPost, MessageId};
+use crate::registry::agents::ChannelTestPause;
+use bkpr_protocol::channels::{ChannelId, ChannelPost, ChannelRequest, MessageId};
 
 fn call(
     registry: &Registry,
@@ -109,19 +110,23 @@ fn other(f: &ControlFixture) -> (CaptureGrant, Peer) {
     bind_native(&f.fixture.registry, &grant, &peer, "binding-peer").unwrap();
     (grant, peer)
 }
+fn draft(key: &str) -> ChannelPost {
+    ChannelPost {
+        text: format!("body-{key}"),
+        idempotency_key: key.into(),
+        intent: Default::default(),
+        mentions: Vec::new(),
+        mention_spans: Vec::new(),
+        reply_to: None,
+        attachments: Vec::new(),
+        source: None,
+        acknowledge_reply: false,
+    }
+}
 fn send(to: &CaptureGrant, key: &str) -> AgentRequest {
     AgentRequest::ChannelDirectPost {
         launch_id: to.launch_id.clone(),
-        post: Box::new(ChannelPost {
-            text: format!("body-{key}"),
-            idempotency_key: key.into(),
-            intent: Default::default(),
-            mentions: Vec::new(),
-            mention_spans: Vec::new(),
-            reply_to: None,
-            attachments: Vec::new(),
-            source: None,
-        }),
+        post: Box::new(draft(key)),
     }
 }
 
@@ -167,13 +172,14 @@ fn change(f: &ControlFixture, transition: &str) {
         _ => unreachable!(),
     }
 }
-fn race(f: &ControlFixture, transition: &str, request: AgentRequest, mutation: bool) {
+fn paused_request(
+    f: &ControlFixture,
+    request: AgentRequest,
+    arm: impl FnOnce(Arc<SpawnBarrier>),
+    while_paused: impl FnOnce(),
+) -> Result<Value> {
     let (pause, entered, resume) = barrier();
-    f.fixture
-        .registry
-        .inner
-        .agents
-        .pause_request(mutation, pause);
+    arm(pause);
     let registry = f.fixture.registry.clone();
     let grant = f.grant.clone();
     let peer = Peer {
@@ -185,11 +191,27 @@ fn race(f: &ControlFixture, transition: &str, request: AgentRequest, mutation: b
     let worker = thread::spawn(move || call(&registry, &grant, &peer, Some(old_guard), request));
     let blocked = entered.recv_timeout(Duration::from_secs(8));
     if blocked.is_ok() {
-        change(f, transition);
+        while_paused();
     }
     let _ = resume.send(());
     let result = worker.join().unwrap();
     blocked.expect("guarded request did not reach its consumer barrier");
+    result
+}
+
+fn race(f: &ControlFixture, transition: &str, request: AgentRequest, mutation: bool) {
+    let result = paused_request(
+        f,
+        request,
+        |pause| {
+            f.fixture
+                .registry
+                .inner
+                .agents
+                .pause_request(mutation, pause)
+        },
+        || change(f, transition),
+    );
     let error = result.unwrap_err();
     assert!(
         format!("{error:#}").contains("binding guard changed")
@@ -240,6 +262,151 @@ fn guarded_channel_reads_posts_and_title_updates_are_fenced_at_the_consumer() {
         );
         let who = own_call(&f, AgentRequest::Whoami { detail: true }).unwrap();
         assert_ne!(who["title"], "must-not-commit");
+    }
+}
+
+#[test]
+fn direct_reply_ack_does_not_adopt_retired_binding_delivery() {
+    let f = ControlFixture::new();
+    bind(&f, "root-A");
+    let (other, peer) = other(&f);
+    let registry = &f.fixture.registry;
+    let receive = |key| {
+        let incoming = call(registry, &other, &peer, None, send(&f.grant, key)).unwrap();
+        let (channel_id, message_id) = delivery(&incoming);
+        own_call(
+            &f,
+            AgentRequest::ChannelRead {
+                channel_id,
+                message_id: message_id.clone(),
+                offset: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap();
+        message_id
+    };
+    let reply = |key, message_id| {
+        let mut request = send(&other, key);
+        let AgentRequest::ChannelDirectPost { post, .. } = &mut request else {
+            unreachable!();
+        };
+        post.reply_to = Some(message_id);
+        post.acknowledge_reply = true;
+        request
+    };
+    let stale = guard(&f);
+    let prior = reply("stale-reply", receive("prior"));
+    conditional_bind(&f, "root-A", snapshot(&f).revision);
+    assert!(call(registry, &f.grant, &f.peer, Some(stale), prior.clone()).is_err());
+    assert!(own_call(&f, prior).is_err());
+
+    let parent = receive("fresh");
+    let fresh = reply("fresh-reply", parent.clone());
+    let receipt = own_call(&f, fresh.clone()).unwrap();
+    assert_eq!(
+        receipt["reply_ack"],
+        json!({"message_id": parent, "acknowledged": true}),
+    );
+    assert_eq!(own_call(&f, fresh).unwrap(), receipt);
+}
+
+#[test]
+fn admitted_reply_ack_rechecks_caller_binding_before_commit() {
+    for direct in [true, false] {
+        let f = ControlFixture::new();
+        bind(&f, "root-A");
+        let (other, peer) = other(&f);
+        let registry = &f.fixture.registry;
+        let shared = |channel_id, post| AgentRequest::Channels {
+            request: Box::new(ChannelRequest::Post { channel_id, post }),
+        };
+        let incoming = if direct {
+            send(&f.grant, "parent")
+        } else {
+            shared(ChannelId("#team".into()), draft("parent"))
+        };
+        let incoming = call(registry, &other, &peer, None, incoming).unwrap();
+        assert_eq!(incoming["wake_count"], 1);
+        let (channel_id, message_id) = delivery(&incoming);
+        let read = own_call(
+            &f,
+            AgentRequest::ChannelRead {
+                channel_id: channel_id.clone(),
+                message_id: message_id.clone(),
+                offset: None,
+                max_bytes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(read["text"], "body-parent");
+
+        let original = binding(&f);
+        let db = rusqlite::Connection::open_with_flags(
+            f.fixture._root.path().join("channels.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let delivery = || {
+            db.query_row(
+                "SELECT read_at IS NOT NULL, acknowledged_at IS NOT NULL
+                 FROM notification_work WHERE channel_id=?1 AND message_id=?2
+                 AND launch_id=?3 AND binding_revision=?4",
+                rusqlite::params![
+                    channel_id.as_ref(),
+                    message_id.as_ref(),
+                    &f.grant.launch_id,
+                    original.generation,
+                ],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(delivery(), (true, false));
+
+        let mut reply = draft("racing-reply");
+        reply.reply_to = Some(message_id.clone());
+        reply.acknowledge_reply = true;
+        let request = if direct {
+            AgentRequest::ChannelDirectPost {
+                launch_id: other.launch_id,
+                post: Box::new(reply),
+            }
+        } else {
+            shared(channel_id.clone(), reply)
+        };
+        let error = paused_request(
+            &f,
+            request,
+            |pause| {
+                registry
+                    .inner
+                    .agents
+                    .pause_channel(ChannelTestPause::PostCallerFence, pause);
+            },
+            || {
+                conditional_bind(&f, &original.id, snapshot(&f).revision);
+                assert!(binding(&f).generation > original.generation);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.is::<crate::channels::ChannelAccessLost>(),
+            "{error:#}"
+        );
+
+        let reply_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM posts WHERE channel_id=?1 AND request_key=?2)",
+                [channel_id.as_ref(), "racing-reply"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !reply_exists,
+            "stale caller committed a reply (direct={direct})"
+        );
+        assert_eq!(delivery(), (true, false), "direct={direct}");
     }
 }
 

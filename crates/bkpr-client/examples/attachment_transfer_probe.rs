@@ -746,6 +746,7 @@ fn post_and_read(
                     reply_to: None,
                     attachments: vec![attachment.id.clone()],
                     source: None,
+                    acknowledge_reply: false,
                 },
                 bindings: Vec::new(),
             },

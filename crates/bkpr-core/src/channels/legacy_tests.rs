@@ -372,14 +372,15 @@ fn v9(root: &Path, snapshot: &Value) -> ChannelId {
         source: None,
         role: None,
     };
+    let key = format!("\u{1}{}", message.id.as_ref());
     insert_post(
         &tx,
         &channel,
         &message,
-        &format!("\u{1}{}", message.id.as_ref()),
+        &key,
         &[],
         "canonical SQLite body \r\nλ",
-        (1, false),
+        (1, false, None),
     )
     .unwrap();
     tx.execute(
@@ -418,6 +419,7 @@ fn canonical_v9_post_wins_and_v9_purge_cannot_be_undone_by_old_json() {
     );
     assert!(!source.exists());
     assert_eq!(count(&store, "posts"), 2);
+    assert_eq!(count(&store, "post_reply_acks"), 0);
     let ChannelResponse::History { messages, .. } =
         history(&mut store, &channel, "human", ParticipantKind::User).unwrap()
     else {

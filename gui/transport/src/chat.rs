@@ -220,6 +220,7 @@ pub async fn post_channel(
                 attachments: Vec::new(),
                 mention_spans: Vec::new(),
                 source: None,
+                acknowledge_reply: false,
             },
             bindings: Vec::new(),
         };
@@ -1228,6 +1229,7 @@ mod tests {
                         message,
                         wake_count: 1,
                         attention: false,
+                        reply_ack: None,
                     })),
                     error: None,
                     failure: None,
@@ -1276,6 +1278,7 @@ mod tests {
                 message: message.clone(),
                 wake_count: 0,
                 attention: false,
+                reply_ack: None,
             })),
             error: None,
             failure: None,

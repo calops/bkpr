@@ -160,7 +160,7 @@ pub enum AgentRequest {
         /// Post content and retry key, subject to ordinary channel post validation.
         post: Box<ChannelPost>,
     },
-    /// Acknowledge processing of a channel post addressed to this launch.
+    /// Accept responsibility for an already-read channel delivery addressed to this binding.
     ChannelAck {
         /// Exact owning channel.
         channel_id: ChannelId,

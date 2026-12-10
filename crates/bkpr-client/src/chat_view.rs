@@ -3634,6 +3634,7 @@ mod tests {
                     },
                     wake_count: 0,
                     attention: false,
+                    reply_ack: None,
                 })),
             )
             .is_none()

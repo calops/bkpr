@@ -31,6 +31,7 @@ pub(super) const CAP_ROLE_DECISION_GENERATION: u64 = 32;
 /// Per-request requirement for typed graphical display access.
 pub const CAP_DISPLAY_ACCESS: u64 = 256;
 pub(super) const CAP_DISPLAY_WHEEL_NOTCH: u64 = 512;
+pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
 
 /// Native payload category used for header admission and size limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +65,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_ROLE_DECISION_GENERATION
             | CAP_DISPLAY_ACCESS
             | CAP_DISPLAY_WHEEL_NOTCH
+            | CAP_CHANNEL_REPLY_ACK
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -140,10 +142,7 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
             g::OperationRef::OperationAgent(agent) => match agent.request()? {
                 g::AgentRequestRef::AgentRequestChannels(channels) => channels.request()?,
                 g::AgentRequestRef::AgentRequestChannelDirectPost(post) => {
-                    return Ok(source_capability(!matches!(
-                        post.post()?.source(),
-                        Ok(None)
-                    )));
+                    return Ok(post_capabilities(post.post()?));
                 }
                 g::AgentRequestRef::AgentRequestControl(control) => {
                     operation = control.request()?;
@@ -170,19 +169,14 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
             g::OperationRef::OperationDisplay(display) => return display_capabilities(display),
             _ => return Ok(0),
         };
-        return Ok(source_capability(match channel {
-            // A legacy reader skips this slot even when the source offset is malformed.
-            g::ChannelRequestRef::ChannelRequestPost(post) => {
-                !matches!(post.post()?.source(), Ok(None))
-            }
-            g::ChannelRequestRef::ChannelRequestPostUser(post) => {
-                !matches!(post.post()?.source(), Ok(None))
-            }
+        return Ok(match channel {
+            g::ChannelRequestRef::ChannelRequestPost(post) => post_capabilities(post.post()?),
+            g::ChannelRequestRef::ChannelRequestPostUser(post) => post_capabilities(post.post()?),
             g::ChannelRequestRef::ChannelRequestPostUserWithCoordinator(post) => {
-                !matches!(post.post()?.source(), Ok(None))
+                post_capabilities(post.post()?)
             }
-            _ => false,
-        }));
+            _ => 0,
+        });
     }
     Ok(0)
 }
@@ -202,8 +196,19 @@ fn display_capabilities(display: g::OperationDisplayRef<'_>) -> planus::Result<u
         })
 }
 
-fn source_capability(required: bool) -> u64 {
-    if required { CAP_CHANNEL_POST_SOURCE } else { 0 }
+fn post_capabilities(post: g::ChannelPostRef<'_>) -> u64 {
+    // Legacy readers skip these slots even when they are malformed.
+    let source = if matches!(post.source(), Ok(None)) {
+        0
+    } else {
+        CAP_CHANNEL_POST_SOURCE
+    };
+    let reply_ack = if matches!(post.acknowledge_reply(), Ok(false)) {
+        0
+    } else {
+        CAP_CHANNEL_REPLY_ACK
+    };
+    source | reply_ack
 }
 
 /// Read one owned payload after admitting its header; reject truncation or allocation failure.
@@ -219,7 +224,7 @@ pub fn read_frame(reader: &mut impl Read, expected: Kind, max: usize) -> Result<
     Ok(payload)
 }
 /// Write a native header and payload without flushing or validating the payload's contents.
-/// Source-bearing channel post requests declare their required capability in the header.
+/// Channel post requests declare required source and reply acknowledgment semantics in the header.
 /// An I/O error may follow a partial write and does not establish safe replay.
 pub fn write_frame(writer: &mut impl Write, kind: Kind, payload: &[u8]) -> Result<()> {
     writer.write_all(&header(kind, payload)?)?;
@@ -227,7 +232,7 @@ pub fn write_frame(writer: &mut impl Write, kind: Kind, payload: &[u8]) -> Resul
     Ok(())
 }
 /// Copy a payload into an owned native frame for queued writes.
-/// Enforces the kind's size limit and declares source-bearing channel post requests in the header.
+/// Enforces the kind's size limit and declares the request's required capabilities in the header.
 pub fn encode_frame(kind: Kind, payload: &[u8]) -> Result<Vec<u8>> {
     let header = header(kind, payload)?;
     let mut frame = Vec::new();

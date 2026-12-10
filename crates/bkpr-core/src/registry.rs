@@ -1097,6 +1097,10 @@ impl Registry {
                 .map(Payload::Control);
         }
 
+        let ack_caller = match &request {
+            ChannelRequest::Post { post, .. } if post.acknowledge_reply => caller,
+            _ => None,
+        };
         let (response, changed) = self.inner.channels.request_routed(
             request,
             admit,
@@ -1112,8 +1116,8 @@ impl Registry {
                     None => Ok(None),
                 },
                 fence_user_mentions: &|workspace, bindings| {
-                    let guard = self.fence_user_mentions(workspace, bindings)?;
-                    ensure!(connected(), "channel request disconnected");
+                    let guard = self.fence_channel_bindings(workspace, bindings, ack_caller)?;
+                    ensure!(connected(), crate::channels::ChannelAccessLost);
                     Ok(guard)
                 },
             },

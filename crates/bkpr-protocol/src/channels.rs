@@ -103,7 +103,8 @@ pub enum MembershipMode {
     WorkspaceWide,
 }
 
-/// Select eligible agent recipients at commit time. The author is never a target.
+/// Select policy recipients in addition to the eligible agent author of a reply.
+/// The author of the new post is never a wake target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakePolicy {
@@ -115,7 +116,7 @@ pub enum WakePolicy {
     AddressedOrAll,
     /// Request wakes only for explicitly addressed eligible agents.
     AddressedOnly,
-    /// Retain the post without requesting agent wakes.
+    /// Add no policy-selected agent wakes; an eligible reply author can still wake.
     None,
     /// Request wakes for explicitly addressed eligible agents.
     /// Without an agent mention, wake the current eligible Coordinator in the
@@ -297,6 +298,9 @@ pub struct ChannelPost {
     /// Optional context link; posting does not resolve or verify the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Box<ChannelSource>>,
+    /// With `reply_to`, atomically accept responsibility for the agent's already-read delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_reply: bool,
 }
 
 impl ChannelPost {
@@ -307,6 +311,10 @@ impl ChannelPost {
         ensure!(
             !self.text.trim().is_empty() || !self.attachments.is_empty(),
             "channel post requires text or an attachment"
+        );
+        ensure!(
+            !self.acknowledge_reply || self.reply_to.is_some(),
+            "acknowledge_reply requires reply_to"
         );
         if let Some(source) = &self.source {
             valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
@@ -1014,6 +1022,16 @@ pub enum ChannelRequest {
     },
 }
 
+/// Durable result of acknowledging the parent delivery as part of a reply post.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelReplyAck {
+    /// The acknowledged parent, not the new post's message ID.
+    pub message_id: MessageId,
+    /// Whether this commit newly acknowledged the delivery; false means already acknowledged.
+    pub acknowledged: bool,
+}
+
 /// Typed channel replies. History and roster projections never carry attachment bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1051,7 +1069,7 @@ pub enum ChannelResponse {
         /// State at the successful mutation.
         channel: ChannelSummary,
     },
-    /// Durable acceptance of a post, not delivery or processing acknowledgement.
+    /// Durable acceptance of a post and, if requested, its parent acknowledgment.
     Posted {
         /// Exact owning channel, absent in receipts from older peers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1062,6 +1080,9 @@ pub enum ChannelResponse {
         wake_count: u32,
         /// Whether the commit created user-attention work.
         attention: bool,
+        /// Explicit acknowledgment receipt, fixed at the original commit on identical retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_ack: Option<ChannelReplyAck>,
     },
     /// Bounded retained history and a change-stream baseline from the same snapshot.
     History {
@@ -1461,6 +1482,10 @@ impl ChannelRequest {
                 }
                 valid_id(channel_id.as_ref())?;
                 post.validate()?;
+                ensure!(
+                    !post.acknowledge_reply,
+                    "acknowledge_reply requires agent authority"
+                );
                 ensure!(
                     bindings.len() <= post.mentions.len(),
                     "channel mention binding count exceeds mention count"

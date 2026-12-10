@@ -409,7 +409,7 @@ fn archive_post(
         source: None,
         role: None,
     };
-    insert_post(tx, &channel, &message, &key, &[], text, (0, false))
+    insert_post(tx, &channel, &message, &key, &[], text, (0, false, None))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(file: &File) -> Result<T> {

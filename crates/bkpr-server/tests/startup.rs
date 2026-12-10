@@ -2150,6 +2150,7 @@ fn channel_history_reopens_on_the_same_session_only() {
             reply_to: None,
             attachments: vec![],
             source: None,
+            acknowledge_reply: false,
         },
     };
     let receipt = send(&endpoint.socket, &authority, post.clone());

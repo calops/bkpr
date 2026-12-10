@@ -3582,6 +3582,7 @@ pub(super) mod tests {
             message: posted(13),
             wake_count: 0,
             attention: false,
+            reply_ack: None,
         };
         assert!(
             chat.complete(&key, Ok(Completion::Response(response)))

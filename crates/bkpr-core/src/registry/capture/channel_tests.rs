@@ -473,6 +473,7 @@ fn post(id: &ChannelId, text: &str, intent: PostIntent) -> ChannelRequest {
             reply_to: None,
             attachments: Vec::new(),
             source: None,
+            acknowledge_reply: false,
         },
     }
 }
@@ -962,6 +963,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
              ALTER TABLE notification_work DROP COLUMN channel_sequence;
              ALTER TABLE notification_work DROP COLUMN read_at;
              ALTER TABLE notification_work DROP COLUMN acknowledged_at;
+             DROP TABLE post_reply_acks;
              CREATE TABLE agent_state(singleton INTEGER PRIMARY KEY, snapshot BLOB);
              INSERT INTO agent_state VALUES(1,x'00');
              PRAGMA user_version=9;",
@@ -2272,12 +2274,17 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
                         .unwrap(),
                 ),
                 source: None,
+                acknowledge_reply: true,
             },
         },
     )
     .unwrap();
     assert_eq!(response["wake_count"], 0);
     assert_eq!(response["message"]["reply_to"], message.id.0);
+    assert_eq!(
+        response["reply_ack"],
+        json!({ "message_id": message.id, "acknowledged": true })
+    );
 
     let body = "東京".repeat(2600);
     for index in 0..11 {
@@ -3569,6 +3576,7 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
             reply_to: None,
             attachments: Vec::new(),
             source: None,
+            acknowledge_reply: false,
         }),
     }
 }
