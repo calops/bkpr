@@ -7285,7 +7285,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     || app.state.prefix
                     || app.picker_open()
                     || app.sidebar_menu.is_some()
-                    || app.search_open(),
+                    || app.search_open()
+                    || app.usage.focused,
             );
             let workspace_hits = crate::controller::tree_chrome(
                 &mut chrome_surface,
