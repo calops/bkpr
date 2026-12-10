@@ -275,7 +275,7 @@ impl ChromeGraphics {
                     recessed_focus,
                     tile.style(),
                     bkpr_tui_framework::tile::Materials::from_palette(
-                        pane.foreground, pane.background, size.cell_width, size.cell_height,
+                        pane.foreground, pane.surface, size.cell_width, size.cell_height,
                     ).style(),
                 ]
             });
@@ -750,6 +750,75 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_metric_card_renders_the_prepared_sidebar_material() {
+        use bkpr_tui_framework::{Role, Theme, metric_card};
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        let size = Size {
+            cols: 32,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 22,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let mut theme = Theme::default();
+        crate::appearance::update_theme(&mut theme, &host);
+        let mut cells = bkpr_tui_framework::blank(size);
+        let mut effects = bkpr_tui_framework::graphics_frame(size);
+        let layout = metric_card::Layout::bottom(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 5,
+            },
+            5,
+            1,
+            metric_card::Viewport::default(),
+        )
+        .unwrap();
+        chrome
+            .render_context(
+                &mut cells,
+                &mut effects,
+                &theme,
+                theme.background(Role::Base, false),
+                1,
+            )
+            .paint_metrics(
+                layout,
+                "Usage limits",
+                [metric_card::Row::Text {
+                    label: "5h",
+                    value: "34% used",
+                    role: Role::Warning,
+                }],
+            );
+        assert!(!effects.placements.is_empty());
+        let text: String = cells
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(text.contains("34% used"));
+    }
     #[test]
     fn hive_retains_full_gutter_extent_in_a_resource_only_layer() {
         for cell_width in [9, 10] {
