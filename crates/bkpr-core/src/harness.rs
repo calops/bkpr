@@ -79,6 +79,7 @@ pub(crate) struct Captures {
     pub version: u64,
     pub native_status: BTreeMap<String, NativeStatusChannel>,
     native_contexts: BTreeMap<String, NativeContexts>,
+    /// Session-local usage observations, retired with their managed launches.
     pub usage: std::sync::Arc<crate::registry::usage::Service>,
 }
 
