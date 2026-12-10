@@ -294,7 +294,7 @@ fn amount(window: &UsageWindow) -> String {
             format!("{value:.2}")
         }
     };
-    let finite = |value: Option<f64>| value.filter(|value| value.is_finite() && *value >= 0.0);
+    let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
     let unit = clean(unit);
     match (
         finite(window.used),
@@ -468,5 +468,24 @@ mod tests {
         );
         state.unavailable("Disconnected");
         assert!(!state.rows.iter().any(|row| row.fraction.is_some()));
+    }
+
+    #[test]
+    fn native_debt_and_zero_capacity_remain_visible_without_a_fabricated_ratio() {
+        let mut window = UsageWindow {
+            id: "credits".into(),
+            label: "Credits".into(),
+            unit: UsageUnit::Credits {},
+            used: None,
+            remaining: Some(-5.0),
+            limit: Some(0.0),
+            resets_at_ms: None,
+            duration_seconds: None,
+        };
+        assert_eq!(amount(&window), "-5/0 credits left");
+        assert_eq!(used_fraction(&window), None);
+        window.limit = Some(10.0);
+        assert_eq!(amount(&window), "-5/10 credits left");
+        assert_eq!(used_fraction(&window), Some(1.5));
     }
 }
