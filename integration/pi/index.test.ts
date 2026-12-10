@@ -246,11 +246,11 @@ test('native Pi responses publish every allowance window without provider reques
   item.setProvider('anthropic');
   await item.emit('model_select');
   await settle();
-  expect((item.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).map(row => row.account.provider_id)).toEqual(['anthropic']);
-  const beforeLateResponse = item.usage.length;
+  expect(new Set((item.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).map(row => row.account.provider_id))).toEqual(new Set(['openai-codex', 'anthropic']));
   await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
   await settle();
-  expect(item.usage).toHaveLength(beforeLateResponse);
+  expect((item.usage.at(-1)!.accounts as { account: { provider_id: string }; observation: Json }[])
+    .find(row => row.account.provider_id === 'openai-codex')!.observation).toMatchObject({ windows: [{ used: 0.8 }] });
   await item.emit('session_shutdown');
   const published = item.usage.length;
   await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });

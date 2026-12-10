@@ -136,32 +136,10 @@ fn definition_at(paths: &Paths, directory: &Path, server: PathBuf) -> Result<Def
     let bundle = Bundle::new(
         paths,
         HarnessKind::Opencode,
-        vec![
-            Asset::borrowed(
-                "package.json",
-                br#"{"name":"bkpr-opencode-native","private":true,"type":"module"}"#,
-            ),
-            Asset::borrowed(
-                "opencode/index.ts",
-                include_bytes!("../../../../../integration/opencode/index.ts"),
-            ),
-            Asset::borrowed(
-                "opencode/tui.ts",
-                include_bytes!("../../../../../integration/opencode/tui.ts"),
-            ),
-            Asset::borrowed(
-                "opencode/rpc.ts",
-                include_bytes!("../../../../../integration/opencode/rpc.ts"),
-            ),
-            Asset::borrowed(
-                "opencode/session.ts",
-                include_bytes!("../../../../../integration/opencode/session.ts"),
-            ),
-            Asset::borrowed(
-                "shared/native.ts",
-                include_bytes!("../../../../../integration/shared/native.ts"),
-            ),
-        ],
+        super::super::opencode::EXTENSION_FILES
+            .iter()
+            .map(|(path, bytes)| Asset::borrowed(path, bytes))
+            .collect(),
     )?;
     let package = url::Url::from_directory_path(bundle.root.join("opencode"))
         .map_err(|()| anyhow::anyhow!("OpenCode native package path must be absolute"))?

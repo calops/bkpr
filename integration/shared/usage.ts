@@ -131,7 +131,7 @@ function account(provider: string): UsageAccount {
 }
 
 /** Launch-wide full snapshots survive native extension reloads without replaying reports. */
-export function createUsageCollector(native: NativeCallbacks, warn: () => void): UsageCollector {
+export function createUsageCollector(native: Pick<NativeCallbacks, 'environment' | 'usage'>, warn: () => void): UsageCollector {
   const launch = native.environment.BKPR_CAPTURE_LAUNCH_ID;
   if (!launch) throw new Error('native usage collector has no launch identity');
   const runtime = globalThis as typeof globalThis & { [STATE]?: State };
@@ -205,7 +205,6 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
         ...(identity?.local_id ? { local_id: identity.local_id } : {}) }] : [];
       if (JSON.stringify(selected) === JSON.stringify(current.active)) return;
       current.active = selected;
-      current.responses.clear();
       try {
         publish();
       } catch { fail(); }
@@ -232,14 +231,9 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
         const reports = responseAllowances(headers);
         if (!reports.size) return;
         const observed_at_ms = Date.now();
-        let changed = false;
-        for (const [provider, windows] of reports) {
-          if (current.active.length && current.active[0].provider_id !== provider) continue;
-          current.responses.set(provider, { account: account(provider), observed_at_ms,
-            observation: { state: 'available', source_at_ms: null, windows } });
-          changed = true;
-        }
-        if (changed) publish();
+        for (const [provider, windows] of reports) current.responses.set(provider, { account: account(provider), observed_at_ms,
+          observation: { state: 'available', source_at_ms: null, windows } });
+        publish();
       } catch { fail(); }
     },
     close,
