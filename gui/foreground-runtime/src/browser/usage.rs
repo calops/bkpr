@@ -306,6 +306,12 @@ impl PaneBrowser {
             .map(|projection| projection.borrow().accounts())
             .unwrap_or_default();
         self.view.set_usage_accounts(accounts);
+        self.view.set_usage_requirements(
+            cached
+                .as_ref()
+                .map(|projection| projection.borrow().requirements())
+                .unwrap_or_default(),
+        );
         self.view.set_usage_cached(!usage.current);
         self.view.set_usage_notice(notice.into());
         drop(usage);
@@ -367,6 +373,7 @@ mod tests {
         HarnessKind,
         usage::{
             AccountUsage, UsageAccount, UsageObservation, UsageReport, UsageSnapshot, UsageSource,
+            UsageVersionRequirement,
         },
     };
 
@@ -383,6 +390,7 @@ mod tests {
                 report: UsageReport {
                     sequence: 1,
                     active: Vec::new(),
+                    version_requirement: None,
                     accounts: vec![AccountUsage {
                         account: UsageAccount {
                             provider_id: "provider".into(),
@@ -489,6 +497,55 @@ mod tests {
         assert_eq!(
             owner.view.get_usage_notice(),
             "No usage reported by native harnesses"
+        );
+    }
+
+    #[test]
+    fn accountless_version_warning_withdrawal_and_pause_remain_visit_scoped() {
+        let owner = browser();
+        let target = admit(&owner);
+        let mut unsupported = snapshot("unused");
+        unsupported.sources[0].report.accounts.clear();
+        unsupported.sources[0].report.version_requirement = Some(UsageVersionRequirement {
+            actual_version: None,
+            minimum_version: "2.0.0".into(),
+        });
+        owner.receive_usage(&target, &unsupported);
+        assert_eq!(owner.view.get_usage_accounts().row_count(), 0);
+        assert!(
+            owner
+                .view
+                .get_usage_requirements()
+                .row_data(0)
+                .unwrap()
+                .message
+                .contains("2.0.0")
+        );
+        let mut withdrawn = unsupported.clone();
+        withdrawn.revision += 1;
+        withdrawn.sources.clear();
+        owner.receive_usage(&target, &withdrawn);
+        assert_eq!(owner.view.get_usage_requirements().row_count(), 0);
+        unsupported.revision += 2;
+        owner.receive_usage(&target, &unsupported);
+        owner.pause_usage();
+        assert!(owner.view.get_usage_cached());
+        unsupported.revision += 1;
+        unsupported.sources[0]
+            .report
+            .version_requirement
+            .as_mut()
+            .unwrap()
+            .minimum_version = "3.0.0".into();
+        owner.receive_usage(&target, &unsupported);
+        assert!(
+            owner
+                .view
+                .get_usage_requirements()
+                .row_data(0)
+                .unwrap()
+                .message
+                .contains("2.0.0")
         );
     }
 }

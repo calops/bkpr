@@ -4,6 +4,11 @@ import { Theme } from "theme.slint";
 export enum UsageLevel { unknown, normal, warning, danger }
 export enum UsageLimitState { unknown, limited, not-limited }
 
+export struct UsageRequirementRow {
+    source: string,
+    message: string,
+}
+
 export struct UsageWindowRow {
     id: string,
     label: string,
@@ -44,6 +49,7 @@ component UsageGauge inherits Rectangle {
 
 export component UsageCard inherits Panel {
     in property <[UsageAccountRow]> accounts;
+    in property <[UsageRequirementRow]> requirements;
     in property <string> notice;
     in property <bool> enabled: true;
     in property <bool> cached;
@@ -78,6 +84,19 @@ export component UsageCard inherits Panel {
             accounts := VerticalLayout {
                 width: parent.width; height: self.preferred-height;
                 spacing: 10px;
+                for requirement in root.requirements: VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: requirement.source; color: Theme.muted; font-size: 12px;
+                        wrap: char-wrap; min-width: 0px;
+                    }
+                    Text {
+                        text: requirement.message;
+                        color: root.cached ? Theme.muted : Theme.amber;
+                        font-size: 13px; wrap: char-wrap; min-width: 0px;
+                    }
+                    CardDivider {}
+                }
                 for account[index] in root.accounts: VerticalLayout {
                     spacing: 6px;
                     if index > 0: CardDivider {}

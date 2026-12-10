@@ -28,8 +28,8 @@ import { HostProfilePage, HostDraft } from "components/host-profile.slint";
 export { HostDraft } from "components/host-profile.slint";
 import { SettingsCard, PushDestination, PushDistributor, PushHost } from "components/settings.slint";
 export { PushDestination, PushDistributor, PushHost } from "components/settings.slint";
-import { UsageCard, UsageAccountRow } from "components/usage-card.slint";
-export { UsageAccountRow, UsageWindowRow, UsageLevel, UsageLimitState } from "components/usage-card.slint";
+import { UsageCard, UsageAccountRow, UsageRequirementRow } from "components/usage-card.slint";
+export { UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState } from "components/usage-card.slint";
 
 // Physical terminal geometry, excluding chrome, safe insets and the software composer.
 export struct TerminalViewport {
@@ -458,6 +458,7 @@ export component AppWindow inherits PhoneWindow {
 
     in property <[[PaneFixture]]> added-panes;
     in property <[[UsageAccountRow]]> usage-accounts;
+    in property <[[UsageRequirementRow]]> usage-requirements;
     in-out property <bool> usage-expanded;
     out property <bool> usage-visible: root.view == -1 && root.usage-expanded;
     callback usage-visibility-changed(bool);
@@ -604,6 +605,7 @@ export component AppWindow inherits PhoneWindow {
                     PageHeader { title: root.session.name; host: root.session.host; back: true; }
                     UsageCard {
                         accounts: root.usage-accounts[root.session-index];
+                        requirements: root.usage-requirements[root.session-index];
                         notice: "Sample observations · No provider requests";
                         enabled: root.view == -1;
                         expanded <=> root.usage-expanded;
@@ -900,6 +902,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <CatalogSessions> catalog-sessions;
     in property <CatalogOverview> catalog-overview;
     in property <[UsageAccountRow]> usage-accounts;
+    in property <[UsageRequirementRow]> usage-requirements;
     in-out property <bool> usage-expanded;
     callback toggle-usage(bool);
     in property <string> usage-notice;
@@ -1123,6 +1126,7 @@ export component ForegroundPane inherits PhoneWindow {
         enabled: root.can-connect && root.navigation-ready && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
         usage-accounts: root.usage-accounts; usage-notice: root.usage-notice;
+        usage-requirements: root.usage-requirements;
         usage-cached: root.usage-cached;
         usage-expanded <=> root.usage-expanded;
         toggle-usage(expanded) => { root.toggle-usage(expanded); }

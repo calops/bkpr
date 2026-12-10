@@ -1,4 +1,6 @@
-use crate::{AppWindow, UsageAccountRow, UsageLevel, UsageLimitState, UsageWindowRow};
+use crate::{
+    AppWindow, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow, UsageWindowRow,
+};
 use bkpr_protocol::usage::{
     UsageAccountKey, UsageObservation, UsageSeverity, UsageSnapshot, UsageThresholds, UsageUnit,
     UsageWindow, time::RelativeTime,
@@ -85,6 +87,7 @@ struct AccountTimes {
 /// Resident mobile usage rows; time-only refresh preserves account and window model identity.
 pub struct UsageProjection {
     accounts: ModelRc<UsageAccountRow>,
+    requirements: ModelRc<UsageRequirementRow>,
     times: Vec<AccountTimes>,
     projected_at_ms: Option<u64>,
     next_change_at_ms: Option<u64>,
@@ -94,6 +97,11 @@ impl UsageProjection {
     /// Shared resident rows for the usage card.
     pub fn accounts(&self) -> ModelRc<UsageAccountRow> {
         self.accounts.clone()
+    }
+
+    /// Source-qualified native API requirements, including sources without account observations.
+    pub fn requirements(&self) -> ModelRc<UsageRequirementRow> {
+        self.requirements.clone()
     }
 
     /// Next Unix-millisecond deadline that can change a visible label.
@@ -182,7 +190,7 @@ pub fn usage_projection(
 ) -> UsageProjection {
     let relevance = snapshot.selection_filter(None);
     let mut identities: HashMap<&str, HashSet<UsageAccountKey<'_>>> = HashMap::new();
-    for source in &snapshot.sources {
+    for source in snapshot.sources.iter().filter(|source| source.live) {
         for entry in &source.report.accounts {
             identities
                 .entry(&entry.account.provider_id)
@@ -192,7 +200,8 @@ pub fn usage_projection(
     }
     let mut rows = Vec::new();
     let mut times = Vec::new();
-    for source in &snapshot.sources {
+    let mut requirements = Vec::new();
+    for source in snapshot.sources.iter().filter(|source| source.live) {
         let provenance: slint::SharedString = format!(
             "{} · Pane {} · Launch {}",
             source.harness.display_name(),
@@ -200,6 +209,18 @@ pub fn usage_projection(
             source.launch_id
         )
         .into();
+        if let Some(requirement) = &source.report.version_requirement {
+            requirements.push(UsageRequirementRow {
+                source: provenance.clone(),
+                message: format!(
+                    "Usage requires {} {} or later\nReported version: {}",
+                    source.harness.display_name(),
+                    requirement.minimum_version,
+                    requirement.actual_version.as_deref().unwrap_or("unknown")
+                )
+                .into(),
+            });
+        }
         for entry in &source.report.accounts {
             let account = &entry.account;
             let multiple = identities[account.provider_id.as_str()].len() > 1;
@@ -231,11 +252,7 @@ pub fn usage_projection(
                     .unwrap_or_default()
                     .to_owned()
             };
-            let origin = if source.live {
-                "Live source"
-            } else {
-                "Stale · source ended"
-            };
+            let origin = "Live source";
             let (prefix, source_at_ms, empty_windows, windows): (String, _, _, &[UsageWindow]) =
                 match &entry.observation {
                     UsageObservation::Available {
@@ -249,7 +266,7 @@ pub fn usage_projection(
                         &[],
                     ),
                 };
-            let muted = !source.live || !relevance.matches(account.key(&source.launch_id));
+            let muted = !relevance.matches(account.key(&source.launch_id));
             rows.push(UsageAccountRow {
                 provider_id: account.provider_id.as_str().into(),
                 provider: if account.provider_name.is_empty() {
@@ -281,6 +298,7 @@ pub fn usage_projection(
     }
     let mut projection = UsageProjection {
         accounts: ModelRc::new(VecModel::from(rows)),
+        requirements: ModelRc::new(VecModel::from(requirements)),
         times,
         projected_at_ms: None,
         next_change_at_ms: None,
@@ -292,7 +310,7 @@ pub fn usage_projection(
 fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
     use bkpr_protocol::{
         HarnessKind,
-        usage::{AccountUsage, UsageAccount, UsageReport, UsageSource},
+        usage::{AccountUsage, UsageAccount, UsageReport, UsageSource, UsageVersionRequirement},
     };
     let observed = now_ms.saturating_sub(600_000);
     let account = |provider: &str,
@@ -336,6 +354,7 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
                 report: UsageReport {
                     sequence: 2,
                     active: Vec::new(),
+                    version_requirement: None,
                     accounts: vec![account(
                         "openai",
                         "OpenAI",
@@ -387,53 +406,80 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
                 launch_id: "sample-claude".into(),
                 pane_id: "sample-review".into(),
                 harness: HarnessKind::Claude,
-                live: false,
+                live: true,
                 observed_at_ms: observed,
                 report: UsageReport {
                     sequence: 1,
                     active: Vec::new(),
-                    accounts: vec![
-                        account(
-                            "anthropic",
-                            "Anthropic",
-                            None,
-                            Some("personal-credential"),
-                            "Personal",
-                            UsageObservation::Available {
-                                source_at_ms: Some(observed - 60_000),
-                                windows: vec![
-                                    window(
-                                        "sonnet",
-                                        "Sonnet weekly",
-                                        UsageUnit::Tokens {},
-                                        Some(120_000.0),
-                                        None,
-                                        Some(500_000.0),
-                                        Some(now_ms + 86_400_000),
-                                    ),
-                                    window(
-                                        "extra",
-                                        "Extra usage",
-                                        UsageUnit::Currency { code: "USD".into() },
-                                        Some(3.5),
-                                        None,
-                                        Some(25.0),
-                                        None,
-                                    ),
-                                ],
-                            },
-                        ),
-                        account(
-                            "anthropic",
-                            "Anthropic",
-                            None,
-                            Some("work-credential"),
-                            "Work",
-                            UsageObservation::Unavailable {
-                                reason: "Native harness has not reported limits".into(),
-                            },
-                        ),
-                    ],
+                    version_requirement: None,
+                    accounts: vec![account(
+                        "anthropic",
+                        "Anthropic",
+                        None,
+                        Some("personal-credential"),
+                        "Personal",
+                        UsageObservation::Available {
+                            source_at_ms: Some(observed - 60_000),
+                            windows: vec![
+                                window(
+                                    "sonnet",
+                                    "Sonnet weekly",
+                                    UsageUnit::Tokens {},
+                                    Some(120_000.0),
+                                    None,
+                                    Some(500_000.0),
+                                    Some(now_ms + 86_400_000),
+                                ),
+                                window(
+                                    "extra",
+                                    "Extra usage",
+                                    UsageUnit::Currency { code: "USD".into() },
+                                    Some(3.5),
+                                    None,
+                                    Some(25.0),
+                                    None,
+                                ),
+                            ],
+                        },
+                    )],
+                },
+            },
+            UsageSource {
+                launch_id: "sample-claude-work".into(),
+                pane_id: "sample-work".into(),
+                harness: HarnessKind::Claude,
+                live: true,
+                observed_at_ms: observed,
+                report: UsageReport {
+                    sequence: 1,
+                    active: Vec::new(),
+                    version_requirement: None,
+                    accounts: vec![account(
+                        "anthropic",
+                        "Anthropic",
+                        None,
+                        Some("work-credential"),
+                        "Work",
+                        UsageObservation::Unavailable {
+                            reason: "Native harness has not reported limits".into(),
+                        },
+                    )],
+                },
+            },
+            UsageSource {
+                launch_id: "sample-omp-old".into(),
+                pane_id: "sample-legacy".into(),
+                harness: HarnessKind::Omp,
+                live: true,
+                observed_at_ms: observed,
+                report: UsageReport {
+                    sequence: 1,
+                    active: Vec::new(),
+                    accounts: Vec::new(),
+                    version_requirement: Some(UsageVersionRequirement {
+                        actual_version: None,
+                        minimum_version: "2.0.0".into(),
+                    }),
                 },
             },
         ],
@@ -485,11 +531,15 @@ fn display_now_ms() -> u64 {
 pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds) {
     let now_ms = display_now_ms();
     let projection = usage_projection(&fixture_snapshot(now_ms), now_ms, thresholds);
-    view.set_usage_accounts(ModelRc::new(VecModel::from(
-        (0..view.get_sessions().row_count())
-            .map(|_| projection.accounts())
-            .collect::<Vec<_>>(),
-    )));
+    let count = view.get_sessions().row_count();
+    view.set_usage_accounts(ModelRc::new(VecModel::from(vec![
+        projection.accounts();
+        count
+    ])));
+    view.set_usage_requirements(ModelRc::new(VecModel::from(vec![
+        projection.requirements();
+        count
+    ])));
     let owner = Rc::new(FixtureUsage {
         view: view.as_weak(),
         projection: RefCell::new(projection),
@@ -503,7 +553,10 @@ mod tests {
     use super::*;
     use bkpr_protocol::{
         HarnessKind,
-        usage::{AccountUsage, UsageAccount, UsageReport, UsageSelection, UsageSource},
+        usage::{
+            AccountUsage, UsageAccount, UsageReport, UsageSelection, UsageSource,
+            UsageVersionRequirement,
+        },
     };
     use slint::Model;
 
@@ -524,6 +577,7 @@ mod tests {
             report: UsageReport {
                 sequence: 1,
                 active: Vec::new(),
+                version_requirement: None,
                 accounts: vec![AccountUsage {
                     account: UsageAccount {
                         provider_id: "provider".into(),
@@ -921,8 +975,8 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_stale_and_unknown_values_never_become_zero() {
-        let mut source = source(
+    fn unavailable_and_unknown_values_never_become_zero() {
+        let source = source(
             "one",
             None,
             "",
@@ -934,7 +988,6 @@ mod tests {
                 ..window("unknown", UsageUnit::Requests {})
             }],
         );
-        source.live = false;
         let mut snapshot = UsageSnapshot {
             instance_id: "instance".into(),
             revision: 1,
@@ -944,7 +997,6 @@ mod tests {
             .accounts()
             .row_data(0)
             .unwrap();
-        assert!(row.status.contains("Stale · source ended"));
         assert_eq!(row.windows.row_data(0).unwrap().amounts, "Usage unknown");
         assert_eq!(row.windows.row_data(0).unwrap().reset, "Reset unknown");
         snapshot.sources[0].report.accounts[0].observation = UsageObservation::Unavailable {
@@ -995,6 +1047,93 @@ mod tests {
         snapshot.sources[0].report.active[0].account_id = Some("first".into());
         assert_eq!(muted(&snapshot), [false, false, false]);
         snapshot.sources[0].live = false;
-        assert_eq!(muted(&snapshot), [true, true, true]);
+        assert!(muted(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn native_version_requirements_survive_without_accounts_and_never_parse_reasons() {
+        let mut origin = source("one", None, "", vec![]);
+        origin.report.accounts.clear();
+        origin.report.version_requirement = Some(UsageVersionRequirement {
+            actual_version: None,
+            minimum_version: "2.0.0".into(),
+        });
+        let mut snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![origin],
+        };
+        let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        assert_eq!(projection.accounts().row_count(), 0);
+        assert!(projection.next_change_at_ms().is_none());
+        let warning = projection.requirements().row_data(0).unwrap();
+        assert!(warning.source.contains("Launch one"));
+        assert!(warning.message.contains("Reported version: unknown"));
+        snapshot.sources[0]
+            .report
+            .version_requirement
+            .as_mut()
+            .unwrap()
+            .actual_version = Some("1.0.0".into());
+        let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        let warning = projection.requirements().row_data(0).unwrap();
+        assert!(warning.message.contains("Reported version: 1.0.0"));
+        snapshot.sources[0].live = false;
+        let closed = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        assert_eq!(closed.requirements().row_count(), 0);
+        snapshot.sources[0].report.version_requirement = None;
+        let mut unrelated = source("two", None, "", vec![]);
+        unrelated.report.accounts[0].observation = UsageObservation::Unavailable {
+            reason: "Usage requires version 3.0.0 or later".into(),
+        };
+        snapshot.sources.push(unrelated);
+        assert_eq!(
+            usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
+                .requirements()
+                .row_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn confirmed_closed_sources_never_reveal_account_labels_or_leave_usage_timers() {
+        let current = source(
+            "current",
+            Some("private"),
+            "private@example.test",
+            vec![window("current", UsageUnit::Fraction {})],
+        );
+        let mut closed = source(
+            "closed",
+            Some("other-private"),
+            "other@example.test",
+            vec![window("closed", UsageUnit::Fraction {})],
+        );
+        closed.live = false;
+        closed.report.version_requirement = Some(UsageVersionRequirement {
+            actual_version: None,
+            minimum_version: "2.0.0".into(),
+        });
+        let mut snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![current, closed],
+        };
+        let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        assert_eq!(projection.accounts().row_count(), 1);
+        assert!(
+            projection
+                .accounts()
+                .row_data(0)
+                .unwrap()
+                .account
+                .is_empty()
+        );
+        assert_eq!(projection.requirements().row_count(), 0);
+        snapshot.sources[0].live = false;
+        let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        assert_eq!(projection.accounts().row_count(), 0);
+        assert_eq!(projection.requirements().row_count(), 0);
+        assert!(projection.next_change_at_ms().is_none());
     }
 }
