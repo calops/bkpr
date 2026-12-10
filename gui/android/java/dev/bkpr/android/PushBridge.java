@@ -451,7 +451,7 @@ final class PushBridge {
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Bkpr notifications",
                 NotificationManager.IMPORTANCE_DEFAULT));
         Notification.Builder builder = new Notification.Builder(context, CHANNEL)
-                .setSmallIcon(dev.bkpr.foreground.R.drawable.notification_bee)
+                .setSmallIcon(dev.bkpr.R.drawable.notification_bee)
                 .setContentTitle(title).setContentText(status).setAutoCancel(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE).setTimeoutAfter(ALERT_LIFETIME);
         if (alert.has("session_id")) {

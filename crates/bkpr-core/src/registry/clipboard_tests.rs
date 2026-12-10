@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn blocked_clipboard_is_pane_scoped_and_wrong_client_cannot_answer() {
+fn non_sizing_clipboard_is_pane_scoped_and_wrong_client_cannot_answer() {
     let fixture = Fixture::new();
     let registry = &fixture.registry;
     let home = fixture.home("clipboard");
@@ -28,7 +28,30 @@ fn blocked_clipboard_is_pane_scoped_and_wrong_client_cannot_answer() {
         .as_str()
         .unwrap()
         .to_owned();
-    let owner = view(registry, &one, 80);
+    let size_owner = view(registry, &one, 80);
+    let owner = send(
+        registry,
+        Operation::Pane {
+            pane_id: one.clone(),
+            request: PaneRequest::Attach {
+                spec: ViewSpec {
+                    size: size(40),
+                    visible: true,
+                    interactive: false,
+                    input: false,
+                    clipboard: true,
+                    kitty_graphics: false,
+                },
+            },
+        },
+    )["view_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        poll(registry, &one, &owner).size_owner.unwrap().view_id,
+        size_owner
+    );
     let two = spawn(registry, &fixture.home("unrelated"), None, None);
     let other = view(registry, &two, 90);
     fs::write(home.join("query"), b"query").unwrap();

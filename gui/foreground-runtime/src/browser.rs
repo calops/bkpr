@@ -1,7 +1,9 @@
 //! Foreground-only navigation of authenticated SSH endpoints.
 
 mod chat;
+mod clipboard;
 mod home;
+mod prompts;
 mod push;
 mod reconnect;
 use super::{
@@ -207,7 +209,9 @@ impl Catalog {
             if let Some(visit) = self.visit_index(id) {
                 self.visits.remove(visit);
             }
-            self.row.summaries.set_row_data(index, SessionSummary::default());
+            self.row
+                .summaries
+                .set_row_data(index, SessionSummary::default());
             if self
                 .panes
                 .as_ref()
@@ -419,16 +423,26 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
             let mut seen = HashSet::new();
             let mut projects = Vec::new();
             let pane_rows = rows(w.panes.iter().map(|p| {
-                let project = p.repository.as_ref().map(|repo| {
-                    let mut hasher = DefaultHasher::new();
-                    repo.common_dir.hash(&mut hasher);
-                    let project = ProjectFixture {
-                        name: repo.name.as_str().into(),
-                        accent: [ProjectAccent::Blue, ProjectAccent::Violet, ProjectAccent::Green][(hasher.finish() % 3) as usize],
-                    };
-                    if seen.insert(&repo.common_dir) { projects.push(project.clone()); }
-                    project
-                }).unwrap_or_default();
+                let project = p
+                    .repository
+                    .as_ref()
+                    .map(|repo| {
+                        let mut hasher = DefaultHasher::new();
+                        repo.common_dir.hash(&mut hasher);
+                        let project = ProjectFixture {
+                            name: repo.name.as_str().into(),
+                            accent: [
+                                ProjectAccent::Blue,
+                                ProjectAccent::Violet,
+                                ProjectAccent::Green,
+                            ][(hasher.finish() % 3) as usize],
+                        };
+                        if seen.insert(&repo.common_dir) {
+                            projects.push(project.clone());
+                        }
+                        project
+                    })
+                    .unwrap_or_default();
                 PaneFixture {
                     title: p.title.as_str().into(),
                     status: match p.program_state.as_deref() {
@@ -453,7 +467,12 @@ fn workspace_cards(panes: &PaneCatalog) -> CatalogOverview {
                         Some(HarnessKind::Pi) => Harness::Pi,
                         None => Harness::Unknown,
                     },
-                    branch: p.repository.as_ref().and_then(|repo| repo.branch.as_deref()).unwrap_or_default().into(),
+                    branch: p
+                        .repository
+                        .as_ref()
+                        .and_then(|repo| repo.branch.as_deref())
+                        .unwrap_or_default()
+                        .into(),
                     project,
                     ..Default::default()
                 }
@@ -489,6 +508,8 @@ pub struct PaneBrowser {
     remotes: RefCell<Remotes>,
     connections: RefCell<Connections>,
     push: RefCell<push::Notifications>,
+    prompts: RefCell<prompts::Prompts>,
+    clipboard: RefCell<clipboard::Clipboard>,
     home_lookup: RefCell<Option<crate::FiniteWork>>,
     home_target: RefCell<Option<SharedString>>,
     attachment_export: RefCell<Option<chat::AttachmentExport>>,
@@ -509,6 +530,8 @@ impl PaneBrowser {
             remotes: RefCell::new(Remotes::default()),
             connections: RefCell::new(Connections::default()),
             push: RefCell::new(push::Notifications::default()),
+            prompts: RefCell::new(prompts::Prompts::default()),
+            clipboard: RefCell::new(clipboard::Clipboard::default()),
             home_lookup: RefCell::new(None),
             home_target: RefCell::new(None),
             attachment_export: RefCell::new(None),
@@ -622,6 +645,7 @@ impl PaneBrowser {
         Self::bind_connections(&owner);
         Self::bind_push_controls(&owner);
         Self::bind_chat(&owner);
+        Self::bind_prompts(&owner);
         Ok(owner)
     }
 
@@ -632,11 +656,13 @@ impl PaneBrowser {
         if let Some(input) = self.runtime.borrow().pane_input() {
             input.set_foreground(foreground && self.page.get() == Page::Watching);
         }
+        self.reconcile_prompts();
     }
 
     fn terminal_available(&self) -> bool {
         self.page.get() == Page::Watching
             && self.view.get_can_connect()
+            && !self.view.get_backend_prompt_open()
             && self.terminal_foreground.get()
     }
 
@@ -653,6 +679,7 @@ impl PaneBrowser {
     /// previously selected chat is eligible for automatic foreground resync.
     pub fn pause_focus(&self) {
         self.view.invoke_back_interrupted();
+        self.pause_prompts();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
@@ -684,6 +711,7 @@ impl PaneBrowser {
         if self.backgrounded.replace(false) && self.page.get() == Page::Workspaces {
             self.refresh_visible_workspaces();
         }
+        self.reconcile_prompts();
         self.push_platform_changed();
         if self.resume_chat.replace(false)
             && self.view.get_can_connect()
@@ -716,6 +744,7 @@ impl PaneBrowser {
     pub fn suspend(&self) {
         self.backgrounded.set(false);
         self.view.invoke_back_interrupted();
+        self.pause_prompts();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
@@ -758,6 +787,7 @@ impl PaneBrowser {
         if let Some(lookup) = self.home_lookup.into_inner() {
             lookup.worker.join()?;
         }
+        self.prompts.into_inner().shutdown()?;
         self.remotes.take();
         self.runtime.into_inner().shutdown()
     }
@@ -772,6 +802,7 @@ impl PaneBrowser {
         );
         self.view.set_connected_hosts(model);
         self.publish_connections();
+        self.reconcile_prompts();
     }
 
     fn retire_remote(&self, host: &str) -> bool {
@@ -1452,6 +1483,25 @@ impl PaneBrowser {
             return;
         };
         self.set_loading(Page::Watching, "Opening pane…");
+        let (clipboard, clipboard_commands) = self
+            .prepare_clipboard()
+            .map(|(sender, receiver)| {
+                (
+                    (
+                        sender,
+                        slint::format!(
+                            "{}@{} › {} › {} › {}",
+                            pane.endpoint.config.username,
+                            pane.endpoint.config.address,
+                            breadcrumbs.session,
+                            breadcrumbs.workspace,
+                            breadcrumbs.pane
+                        ),
+                    ),
+                    receiver,
+                )
+            })
+            .unzip();
         self.view.set_pane_session(breadcrumbs.session);
         self.view.set_pane_workspace(breadcrumbs.workspace);
         self.view.set_pane_name(breadcrumbs.pane);
@@ -1460,6 +1510,7 @@ impl PaneBrowser {
             &self.view,
             pane,
             self.terminal_foreground.get(),
+            clipboard_commands,
             move |result| {
                 let Some(owner) = weak
                     .upgrade()
@@ -1483,6 +1534,20 @@ impl PaneBrowser {
         );
         if let Err(error) = started {
             self.finish_pane(slint::format!("Could not open pane: {error:#}"), "");
+        } else if let Some((sender, context)) = clipboard {
+            let foreground = self
+                .runtime
+                .borrow()
+                .pane_input()
+                .expect("started controlled pane")
+                .foreground();
+            if let Err(error) = self.bind_clipboard(sender, foreground, context) {
+                self.runtime.borrow_mut().pause();
+                self.finish_pane(
+                    slint::format!("Clipboard consent unavailable: {error:#}"),
+                    "",
+                );
+            }
         }
     }
 

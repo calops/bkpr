@@ -73,7 +73,7 @@ tree = ET.parse("AndroidManifest.xml")
 tree.getroot().find("application").set(f"{{{ns}}}debuggable", str(sys.argv[2] == "debug").lower())
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
-java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads}.java)
+java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
 if [[ $flavor == foreground ]]; then
@@ -113,7 +113,7 @@ ET.register_namespace("tools", "http://schemas.android.com/tools")
 android = "{" + ns + "}"
 tree = ET.parse(sys.argv[1])
 root = tree.getroot()
-root.set("package", "dev.bkpr.foreground")
+root.set("package", "dev.bkpr")
 app = root.find("application")
 app.set(android + "label", "bkpr")
 for permission in ("INTERNET", "POST_NOTIFICATIONS"):
@@ -155,7 +155,7 @@ rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \
 "$build_tools/aapt2" link -I "$ANDROID_JAR" --manifest "$manifest" "${extra_link[@]}" \
     -A "$stage/assets" -o "$stage/unaligned.apk" "$stage/resources.zip"
 if [[ $flavor == foreground ]]; then
-    java_sources+=("$stage/generated/"{dev/bkpr/foreground,org/unifiedpush/android/connector}/R.java)
+    java_sources+=("$stage/generated/"{dev/bkpr,org/unifiedpush/android/connector}/R.java)
 fi
 classpath=$(IFS=:; printf '%s' "$ANDROID_JAR${java_deps[*]:+:}${java_deps[*]}")
 javac --release 8 -classpath "$classpath" -d "$stage/classes" "${java_sources[@]}"

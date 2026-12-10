@@ -1,6 +1,7 @@
 import { Theme } from "components/theme.slint";
 import { PageHeader, ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { RouteCard } from "components/route-card.slint";
+import { ConsentDialog } from "components/consent-dialog.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { Composer } from "components/composer.slint";
@@ -74,7 +75,7 @@ component TerminalHeader inherits Rectangle {
     @children
 }
 
-enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, new-workspace, picker, pane, chat, channels }
+enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, backend-prompt, new-workspace, picker, pane, chat, channels }
 enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
@@ -90,6 +91,7 @@ component PhoneWindow inherits Window {
     out property <BackPage> motion-page: root.back-motion == BackMotion.idle ? root.back-page : root.back-origin;
     out property <bool> can-handle-back: root.back-page != BackPage.none;
     private property <bool> back-started-with-keyboard;
+    private property <bool> back-key-pending;
     out property <bool> navigation-ready: root.back-motion != BackMotion.committing;
     // Keep platform ownership separate from the painted transition. If an
     // async route change drops the preview, its late invoke must not pop a new page.
@@ -117,13 +119,14 @@ component PhoneWindow inherits Window {
         || (root.back-motion == BackMotion.committing && root.back-travel >= 1 && root.page-openness <= 0);
     changed back-finished => { if (root.back-finished) { root.abort-back(); } }
     changed back-page => {
+        root.back-key-pending = false;
         if (root.back-motion != BackMotion.idle && root.back-page !=
             (root.back-motion == BackMotion.committing ? root.back-destination : root.back-origin)) {
             root.abort-back();
         }
     }
     changed back-allowed => {
-        if (!root.back-allowed) { root.abort-back(); }
+        if (!root.back-allowed) { root.back-key-pending = false; root.abort-back(); }
     }
 
     protected function abort-back() {
@@ -137,11 +140,13 @@ component PhoneWindow inherits Window {
     }
 
     protected function interrupt-back() {
+        root.back-key-pending = false;
         root.gesture-pending = false;
         root.abort-back();
     }
 
     protected function invalidate-back-preview() {
+        root.back-key-pending = false;
         if (root.back-motion != BackMotion.committing) { root.abort-back(); }
     }
 
@@ -247,14 +252,18 @@ component PhoneWindow inherits Window {
             focus-on-tab-navigation: false;
             capture-key-pressed(event) => {
                 if (event.text != Key.Back || root.native-back-enabled || !root.can-handle-back) { return reject; }
-                if (!event.repeat) { root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px; }
+                if (!event.repeat) {
+                    root.back-key-pending = root.back-allowed;
+                    root.back-started-with-keyboard = root.virtual-keyboard-size.height > 0px;
+                }
                 return accept;
             }
             capture-key-released(event) => {
                 if (event.text == Key.Back && !root.native-back-enabled && root.can-handle-back) {
                     if (root.back-started-with-keyboard || root.virtual-keyboard-size.height > 0px) { root.focus-navigation(); }
-                    else { root.request-back(); }
+                    else if (root.back-key-pending) { root.request-back(); }
                     root.back-started-with-keyboard = false;
+                    root.back-key-pending = false;
                     return accept;
                 }
                 return reject;
@@ -816,6 +825,22 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> manual-connection;
     in property <bool> device-key-controls;
     in property <bool> active;
+    in property <bool> backend-prompt-open;
+    in property <bool> backend-prompt-busy;
+    in property <bool> backend-prompt-notice;
+    in property <string> backend-prompt-key;
+    in property <string> backend-prompt-heading;
+    in property <string> backend-prompt-context;
+    in property <string> backend-prompt-message;
+    in property <string> backend-prompt-affirm;
+    in property <string> backend-prompt-error;
+    callback decide-backend-prompt(bool);
+    changed backend-prompt-open => {
+        root.interrupt-back();
+        if (root.backend-prompt-open) { consent.focus-dialog(); }
+        else { root.focus-pane-or-navigation(); }
+    }
+    changed backend-prompt-key => { root.invalidate-back-preview(); }
     in property <bool> can-connect: true;
     in property <string> message: "Connecting to pane…";
     in property <string> key-fingerprint;
@@ -932,7 +957,7 @@ export component ForegroundPane inherits PhoneWindow {
     callback terminal-submit(string) -> bool;
     callback terminal-key(string, int, bool);
     private property <bool> pane-active: root.manual-connection && root.watching && root.can-connect
-        && !root.reading-chat && !root.profile-open;
+        && !root.reading-chat && !root.profile-open && !root.backend-prompt-open;
     private property <bool> hardware-input: root.pane-active && root.hardware-keyboard
         && !root.pane-paused && Recording.columns > 0;
     private property <bool> software-composer: root.pane-active && !root.hardware-keyboard && !root.pane-paused;
@@ -965,10 +990,11 @@ export component ForegroundPane inherits PhoneWindow {
     pure callback remote-notice([RemoteConnection]) -> string;
     pure callback connected-index([ConnectedRemote], string) -> int;
     pure callback has-shown-sessions([ConnectedRemote]) -> bool;
-    title: "Bkpr · Foreground pane";
+    title: "bkpr";
     preferred-width: 430px;
     preferred-height: 840px;
     back-page: !root.manual-connection ? BackPage.none
+        : root.backend-prompt-open ? BackPage.backend-prompt
         : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
         : root.host-verification-id != "" || root.password-enrollment-id != "" ? BackPage.remote-modal
         : root.workspace-form-open ? BackPage.new-workspace
@@ -984,6 +1010,7 @@ export component ForegroundPane inherits PhoneWindow {
         : root.back-page == BackPage.channels ? BackPage.chat
         : root.back-page == BackPage.pane || root.back-page == BackPage.chat ? BackPage.workspaces : BackPage.none;
     page-openness: root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
+        : root.motion-page == BackPage.backend-prompt ? consent.normal-openness
         : root.motion-page == BackPage.remote-modal ? catalog.remote-modal-openness
         : root.motion-page == BackPage.profile ? live-profile.normal-openness
         : root.motion-page == BackPage.new-workspace ? live-workspace-form.normal-openness
@@ -992,9 +1019,11 @@ export component ForegroundPane inherits PhoneWindow {
         : root.motion-page == BackPage.pane ? live-pane.normal-openness
         : root.motion-page == BackPage.manage ? catalog.manage-openness
         : root.motion-page == BackPage.settings ? live-settings.normal-openness : catalog.workspace-openness;
-    back-allowed: root.can-connect && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy);
+    back-allowed: root.can-connect && !root.backend-prompt-busy && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy);
     commit-back => {
-        if (root.host-verification-id != "") {
+        if (root.backend-prompt-open) {
+            root.decide-backend-prompt(false);
+        } else if (root.host-verification-id != "") {
             root.resolve-host-verification(root.host-verification-id, false);
         } else if (root.password-enrollment-id != "") {
             root.cancel-password-enrollment(root.password-enrollment-id);
@@ -1242,5 +1271,16 @@ export component ForegroundPane inherits PhoneWindow {
             save(value) => { root.save-profile(value); }
             cancel => { root.cancel-profile(); }
         }
+    }
+    consent := ConsentDialog {
+        width: root.usable-width; height: root.usable-height;
+        open: root.backend-prompt-open; busy: root.backend-prompt-busy;
+        notice: root.backend-prompt-notice;
+        request-key: root.backend-prompt-key;
+        heading: root.backend-prompt-heading; context: root.backend-prompt-context;
+        message: root.backend-prompt-message; affirm-label: root.backend-prompt-affirm;
+        error-message: root.backend-prompt-error;
+        back-openness: root.back-openness(BackPage.backend-prompt);
+        decide(allow) => { root.decide-backend-prompt(allow); }
     }
 }

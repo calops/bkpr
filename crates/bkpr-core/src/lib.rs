@@ -839,7 +839,7 @@ impl Pane {
         match &request {
             Request::Detach { view_id } => revoke_paste(&self.shared, Some(view_id)),
             Request::Update { view_id, spec } | Request::Activate { view_id, spec }
-                if !spec.input || !spec.clipboard || !spec.visible || !spec.interactive =>
+                if !spec.input || !spec.clipboard || !spec.visible =>
             {
                 revoke_paste(&self.shared, Some(view_id))
             }
@@ -878,7 +878,7 @@ impl Pane {
             }
             Request::Detach { view_id } => self.cancel_clipboard(Some(view_id)),
             Request::Update { view_id, spec } | Request::Activate { view_id, spec }
-                if !spec.clipboard || !spec.visible || !spec.interactive =>
+                if !spec.clipboard || !spec.visible =>
             {
                 self.cancel_clipboard(Some(view_id))
             }
@@ -906,11 +906,7 @@ impl Pane {
                 bail!("clipboard payload limit");
             }
             let authority = self.shared.authority.lock().unwrap();
-            let view = authority.views.get(&view_id).context("stale view")?;
-            if !view.live() || !view.spec.clipboard || !view.spec.visible || !view.spec.interactive
-            {
-                bail!("clipboard authority denied");
-            }
+            authority.clipboard(&view_id)?;
             let mut pending = self.shared.clipboard.lock().unwrap();
             let wait = pending.as_ref().context("clipboard request expired")?;
             if wait.info.view_id != view_id || wait.info.request_id != request_id {
@@ -928,7 +924,7 @@ impl Pane {
             return Ok(Payload::Control(json!({"accepted":true})));
         }
         let activity = match &request {
-            Request::Attach { spec } if spec.visible && spec.interactive => {
+            Request::Attach { spec } if spec.visible && (spec.interactive || spec.clipboard) => {
                 Some(authority::next_activity())
             }
             Request::AttachDeferred { .. }
@@ -1089,10 +1085,7 @@ impl Pane {
                 {
                     let a = self.shared.authority.lock().unwrap();
                     a.input(&view_id)?;
-                    let view = a.views.get(&view_id).context("stale view")?;
-                    if !view.spec.clipboard || !view.spec.visible || !view.spec.interactive {
-                        bail!("enhanced MIME paste requires an eligible clipboard grant");
-                    }
+                    a.clipboard(&view_id)?;
                 }
                 if contents.len() > 16
                     || contents.iter().map(|c| c.data.len()).sum::<usize>() > MAX_INPUT_BYTES
@@ -1844,13 +1837,8 @@ fn run_pane(
             let grants = clipboard_state.paste.lock().unwrap();
             let allowed = grants.origins.get(&id).is_some_and(|origin| {
                 origin.expires > Instant::now()
-                    && authority.views.get(&origin.view_id).is_some_and(|view| {
-                        view.live()
-                            && view.spec.input
-                            && view.spec.clipboard
-                            && view.spec.visible
-                            && view.spec.interactive
-                    })
+                    && authority.input(&origin.view_id).is_ok()
+                    && authority.clipboard(&origin.view_id).is_ok()
             });
             return if allowed {
                 ClipboardResponse {
@@ -1898,9 +1886,7 @@ fn run_pane(
             return ClipboardResponse::denied();
         }
         let authority = clipboard_state.authority.lock().unwrap();
-        if !authority.views.get(&view_id).is_some_and(|view| {
-            view.live() && view.spec.clipboard && view.spec.visible && view.spec.interactive
-        }) {
+        if authority.clipboard(&view_id).is_err() {
             return ClipboardResponse::denied();
         }
         response

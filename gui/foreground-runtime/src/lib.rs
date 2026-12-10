@@ -1,9 +1,12 @@
 //! Foreground-only ownership of SSH requests, watches, and Slint projection.
 
 mod browser;
+mod clipboard;
 mod input;
 mod settings;
+pub use bkpr_foreground_transport::ConsentAccess;
 pub use browser::{PaneBrowser, PushChallenge, PushDistributor, PushPlatform, PushTap};
+pub use clipboard::ClipboardPlatform;
 pub use settings::SavedHost;
 
 use anyhow::{Context, Result, anyhow};
@@ -113,10 +116,15 @@ impl ForegroundRuntime {
         view: &ForegroundPane,
         request: PaneRequest,
         foreground: bool,
+        clipboard: Option<bkpr_foreground_transport::ClipboardReceiver>,
         on_finished: impl FnOnce(Result<()>) + 'static,
     ) -> Result<()> {
-        let input = Input::new(view, self.input_generation.clone(), foreground)?;
-        self.start_pane(move || Ok(request), on_finished, Some(input))
+        let (input, commands) = Input::new(view, self.input_generation.clone(), foreground)?;
+        let commands = match clipboard {
+            Some(clipboard) => commands.with_clipboard(clipboard),
+            None => commands,
+        };
+        self.start_pane(move || Ok(request), on_finished, Some((input, commands)))
     }
 
     fn start_pane(

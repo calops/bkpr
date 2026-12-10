@@ -251,9 +251,11 @@ def configure_ntfy(lab):
     return lab.save("private-ntfy-server", lab.screenshot()[0])
 
 
-def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=None, beside=None,
+def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=None, beside=None, below=None,
                    text_only=False, form=False):
+    previous = None
     def control():
+        nonlocal previous
         if activity is None or lab.focused_activity() == activity:
             png, screen, _ = lab.screenshot()
             top = screen.height * 3 // 4 if edge == "bottom" else 0
@@ -263,8 +265,12 @@ def screen_control(lab, label, *, save=None, timeout=35, activity=None, edge=Non
                 words = min(label_matches(words, label), key=lambda match: int(match[0]["top"]), default=[])
             if text_only and label_matches(words, label):
                 return {"label": label}, png
-            if result := label_control(words, label, 0, top, beside=beside):
-                return result, png
+            if result := label_control(words, label, 0, top, beside=beside, below=below):
+                if result == previous:
+                    return result, png
+                previous = result
+                return None
+        previous = None
         return None
 
     result, png = wait_for(control, f"Android did not render {label!r}", timeout)

@@ -382,6 +382,7 @@ impl PaneBrowser {
                 catalog.apply_picks(connections.picks(&catalog.row.id));
             }
         }
+        self.reconcile_prompts();
         self.start_pending();
     }
 

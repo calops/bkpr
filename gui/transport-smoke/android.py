@@ -19,7 +19,7 @@ from watch import anchored_scene, label_control, label_matches, ocr_rows
 if TYPE_CHECKING:
     from PIL.Image import Image
 
-PACKAGE = "dev.bkpr.foreground"
+PACKAGE = "dev.bkpr"
 ACTIVITY_CLASS = "dev.bkpr.android.BkprActivity"
 ACTIVITY = f"{PACKAGE}/{ACTIVITY_CLASS}"
 SERIAL = "emulator-5556"
@@ -446,7 +446,7 @@ class AndroidLab:
         for value in (config["address"], config["username"]):
             enter(value)
         if pin is not None or config.get("remote_bkpr_bin"):
-            self.tap(find("advanced", "Advanced options"))
+            key("keyevent", "KEYCODE_ENTER")
             field("binary", "Remote Bkpr binary path")
             enter(config.get("remote_bkpr_bin", ""))
             if pin:

@@ -24,8 +24,9 @@ pub struct ViewRecord {
     pub(crate) client: Option<Arc<crate::registry::sessions::ClientLease>>,
     /// Accepted visibility, sizing eligibility, input and clipboard policy.
     pub spec: ViewSpec,
-    /// Monotonic activity order used for owner selection.
+    /// Monotonic activity order used for sizing owner selection.
     pub activity: u64,
+    clipboard_activity: u64,
     deferred_activation: Option<u64>,
     /// Inspection lifetime changes only when visibility is revoked/restored;
     /// sizing activity and independent capability updates do not retire a drag.
@@ -200,6 +201,11 @@ impl Authority {
             0
         };
         self.latest_activation = self.latest_activation.max(activity);
+        let clipboard_activity = if spec.visible && spec.clipboard {
+            admission
+        } else {
+            0
+        };
         self.views.insert(
             id.clone(),
             ViewRecord {
@@ -207,6 +213,7 @@ impl Authority {
                 client,
                 spec,
                 activity,
+                clipboard_activity,
                 deferred_activation: deferred.then_some(admission),
                 inspection_epoch: 1,
                 scrollback_offset: 0,
@@ -233,6 +240,13 @@ impl Authority {
                 .inspection_epoch
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("view inspection epoch exhausted"))?;
+        }
+        if !spec.visible || !spec.clipboard {
+            view.clipboard_activity = 0;
+        } else if let Some(activity) = activity {
+            view.clipboard_activity = view.clipboard_activity.max(activity);
+        } else if !view.spec.visible || !view.spec.clipboard {
+            view.clipboard_activity = next_activity();
         }
         if !spec.visible || !spec.interactive {
             view.activity = 0;
@@ -268,8 +282,9 @@ impl Authority {
         self.generation += 1;
         Ok(())
     }
+    /// Record accepted interaction; return whether terminal sizing ownership changed.
     pub(crate) fn activate_view(&mut self, id: &str, activity: u64) -> bool {
-        let Some(view) = self.views.get_mut(id).filter(|view| eligible(view)) else {
+        let Some(view) = self.views.get_mut(id).filter(|view| view.live()) else {
             return false;
         };
         Self::activate(
@@ -313,7 +328,10 @@ impl Authority {
         latest: &mut u64,
         generation: &mut u64,
     ) -> bool {
-        if activity <= *latest {
+        if clipboard_eligible(view) {
+            view.clipboard_activity = view.clipboard_activity.max(activity);
+        }
+        if !eligible(view) || activity <= *latest {
             return false;
         }
         let changed = view.activity == 0 || view.activity != *latest;
@@ -408,13 +426,23 @@ impl Authority {
         }
         Ok(())
     }
-    /// Select the latest live, visible, interactive view with clipboard permission.
+    /// Require a live, visible clipboard grant independently of sizing or keyboard input.
+    pub(crate) fn clipboard(&self, id: &str) -> Result<()> {
+        let view = self
+            .views
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("stale view"))?;
+        anyhow::ensure!(clipboard_eligible(view), "clipboard capability denied");
+        Ok(())
+    }
+
+    /// Select the latest live, visible clipboard-authorized view, independently of sizing.
     pub fn clipboard_owner(&self) -> Option<String> {
         self.views
             .values()
-            .filter(|v| eligible(v) && v.spec.clipboard && v.activity != 0)
-            .max_by_key(|v| v.activity)
-            .map(|v| v.id.clone())
+            .filter(|view| clipboard_eligible(view) && view.clipboard_activity != 0)
+            .max_by_key(|view| view.clipboard_activity)
+            .map(|view| view.id.clone())
     }
     pub(crate) fn check_client(
         &self,
@@ -445,6 +473,10 @@ impl Authority {
 fn eligible(view: &ViewRecord) -> bool {
     view.live() && view.spec.visible && view.spec.interactive
 }
+
+fn clipboard_eligible(view: &ViewRecord) -> bool {
+    view.live() && view.spec.visible && view.spec.clipboard
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +495,47 @@ mod tests {
             kitty_graphics: false,
         }
     }
+    #[test]
+    fn clipboard_follows_interaction_without_granting_sizing() {
+        let mut authority = Authority::default();
+        let policy = |cols, interactive| {
+            let mut view = spec(cols);
+            view.input = true;
+            view.clipboard = true;
+            view.interactive = interactive;
+            view
+        };
+        let desktop = authority.attach(policy(80, true)).unwrap();
+        let mobile = authority.attach(policy(40, false)).unwrap();
+        assert_eq!(authority.owner().unwrap().0, desktop);
+        assert_eq!(
+            authority.clipboard_owner().as_deref(),
+            Some(mobile.as_str())
+        );
+
+        authority.activate_view(&desktop, next_activity());
+        assert_eq!(authority.owner().unwrap().0, desktop);
+        assert_eq!(
+            authority.clipboard_owner().as_deref(),
+            Some(desktop.as_str())
+        );
+
+        authority.activate_view(&mobile, next_activity());
+        assert_eq!(authority.owner().unwrap().0, desktop);
+        assert_eq!(
+            authority.clipboard_owner().as_deref(),
+            Some(mobile.as_str())
+        );
+
+        let mut revoked = policy(40, false);
+        revoked.clipboard = false;
+        authority.update(&mobile, revoked, None).unwrap();
+        assert_eq!(
+            authority.clipboard_owner().as_deref(),
+            Some(desktop.as_str())
+        );
+    }
+
     #[test]
     fn latest_eligible_and_pin_release_are_deterministic() {
         let mut a = Authority::default();

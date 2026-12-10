@@ -1,0 +1,96 @@
+import { Theme } from "theme.slint";
+import { Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { Spinner } from "std-widgets.slint";
+
+export component ConsentDialog inherits Rectangle {
+    in property <bool> open;
+    in property <bool> busy;
+    in property <bool> notice;
+    in property <string> request-key;
+    in property <string> heading;
+    in property <string> context;
+    in property <string> message;
+    in property <string> affirm-label: "Allow";
+    in property <string> error-message;
+    callback decide(bool);
+
+    in property <float> back-openness: -1;
+    out property <float> normal-openness: root.open ? 1 : 0;
+    animate normal-openness { duration: Theme.navigation; easing: Theme.curve; }
+    private property <float> openness: root.back-openness < 0 ? root.normal-openness : root.back-openness;
+    public function focus-dialog() { keys.focus(); }
+    changed request-key => {
+        body-scroll.scroll-y = 0px;
+        if root.open { root.focus-dialog(); }
+    }
+    visible: root.open || root.openness > 0;
+    background: black.with-alpha(root.openness * (Theme.dark ? 0.62 : 0.36));
+    TouchArea { enabled: root.open; }
+    keys := FocusScope {
+        enabled: root.open;
+        key-pressed(event) => {
+            if (event.text == Key.Tab) {
+                if (!root.busy) {
+                    if (root.notice || deny.action-has-focus || (keys.has-focus && event.modifiers.shift)) {
+                        affirm.focus-action();
+                    } else { deny.focus-action(); }
+                }
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (!root.busy && !event.repeat) { root.decide(false); }
+                return accept;
+            }
+            return accept;
+        }
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: max(14px, (parent.height - self.height) / 2) + (1 - root.openness) * 24px;
+            width: max(0px, min(420px, parent.width - 28px));
+            height: min(parent.height - 28px, content.preferred-height);
+            animate height { duration: Theme.navigation; easing: Theme.curve; }
+            opacity: root.openness;
+            content := VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                heading := SectionTitle { text: root.heading; }
+                body-scroll := SceneScroll {
+                    body-height: body.preferred-height;
+                    height: max(0px, min(body.preferred-height, root.height - 84px - heading.preferred-height - actions.preferred-height));
+                    body := VerticalLayout {
+                        width: parent.width;
+                        spacing: 12px;
+                        Text { text: root.context; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                        Text { text: root.message; color: Theme.ink; font-size: 14px; wrap: word-wrap; }
+                        if root.error-message != "": Text {
+                            text: root.error-message; color: Theme.error; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                }
+                actions := HorizontalLayout {
+                    spacing: root.notice ? 0px : 8px;
+                    if root.busy: Spinner { width: 20px; height: 20px; indeterminate: true; }
+                    alignment: center;
+                    deny := PillButton {
+                        visible: !root.notice;
+                        width: root.notice ? 0px : self.preferred-width;
+                        height: root.notice ? 0px : 44px;
+                        activation-key: root.request-key;
+                        caption: "Deny"; label: self.caption;
+                        icon: @image-url("../icons/cancel.svg");
+                        enabled: root.open && !root.busy && !root.notice;
+                        activated => { root.decide(false); }
+                    }
+                    affirm := PillButton {
+                        activation-key: root.request-key;
+                        caption: root.affirm-label; label: self.caption;
+                        icon: root.notice ? @image-url("../icons/cancel.svg") : @image-url("../icons/lock.svg");
+                        primary: true;
+                        enabled: root.open && !root.busy;
+                        activated => { root.decide(true); }
+                    }
+                }
+            }
+        }
+    }
+}

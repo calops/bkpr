@@ -145,6 +145,8 @@ export component CardDivider inherits HorizontalLayout {
 export component ActionSurface inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> label;
+    in property <string> activation-key;
+    private property <string> pointer-key;
     out property <bool> action-has-focus: root.enabled && keys.has-focus;
     out property <float> press-progress: root.enabled && hit.pressed ? 1 : 0;
     out property <float> hover-progress: root.enabled && hit.has-hover ? 1 : 0;
@@ -176,7 +178,12 @@ export component ActionSurface inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.activated(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { root.pointer-key = root.activation-key; }
+        }
+        clicked => {
+            if (root.pointer-key == root.activation-key) { root.activated(); }
+        }
     }
 
     keys := FocusScope {
@@ -187,7 +194,7 @@ export component ActionSurface inherits Rectangle {
         focus-gained => { root.focused(); }
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == Key.Space) {
-                root.activated();
+                if (!event.repeat || root.activation-key == "") { root.activated(); }
                 return accept;
             }
             return reject;

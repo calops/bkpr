@@ -8,6 +8,10 @@ use slint::{ComponentHandle, Weak};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -42,7 +46,7 @@ struct State {
     view: Weak<ForegroundPane>,
     generation: Rc<Cell<u64>>,
     current: u64,
-    foreground: Cell<bool>,
+    foreground: Arc<AtomicBool>,
     running: Cell<bool>,
     blocked: Cell<bool>,
     retired: Cell<bool>,
@@ -91,6 +95,11 @@ impl Input {
         self.state.transport.running()
     }
 
+    /// Share this pane's foreground revocation fence; this does not grant input or clipboard access.
+    pub(super) fn foreground(&self) -> Arc<AtomicBool> {
+        self.state.foreground.clone()
+    }
+
     pub(super) fn set_running(&self, running: bool) {
         if self.state.running.replace(running) != running {
             if !running {
@@ -101,7 +110,7 @@ impl Input {
     }
 
     pub(super) fn set_foreground(&self, foreground: bool) {
-        if self.state.foreground.replace(foreground) != foreground {
+        if self.state.foreground.swap(foreground, Ordering::AcqRel) != foreground {
             if !foreground {
                 self.state.disable();
             }
@@ -123,6 +132,7 @@ impl Input {
     }
 
     pub(super) fn retire(&self) {
+        self.state.foreground.store(false, Ordering::Release);
         if self.state.retired.replace(true) {
             return;
         }
@@ -247,7 +257,7 @@ impl State {
             view,
             generation,
             current,
-            foreground: Cell::new(foreground),
+            foreground: Arc::new(AtomicBool::new(foreground)),
             running: Cell::new(false),
             blocked: Cell::new(false),
             retired: Cell::new(false),
@@ -265,7 +275,7 @@ impl State {
             && !self.retired.get()
             && !self.blocked.get()
             && self.running.get()
-            && self.foreground.get()
+            && self.foreground.load(Ordering::Acquire)
     }
 
     fn can_enable(&self) -> bool {
@@ -393,18 +403,18 @@ mod tests {
         let (state, _incoming, _replies) = hidden();
         state.running.set(true);
         assert!(!state.can_enable());
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         assert!(state.can_enable());
         state.mode.set(Mode::Enabling);
 
-        state.foreground.set(false);
+        state.foreground.store(false, Ordering::Release);
         state.mode.set(Mode::Disabling);
         state.completed(Kind::Enable, PaneInputOutcome::Enabled);
         assert_eq!(state.mode.get(), Mode::Disabling);
         assert!(!state.can_write());
 
         state.completed(Kind::Disable, PaneInputOutcome::Disabled);
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         assert_eq!(state.mode.get(), Mode::Off);
         assert!(state.can_enable());
     }
@@ -412,7 +422,7 @@ mod tests {
     #[test]
     fn input_before_grant_is_reported_without_entering_the_queue() {
         let (state, _incoming, mut replies) = hidden();
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         state.running.set(true);
         state.mode.set(Mode::Enabling);
 
@@ -429,7 +439,7 @@ mod tests {
     #[test]
     fn a_key_that_produced_no_bytes_does_not_remove_the_current_grant() {
         let (state, _incoming, _replies) = hidden();
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         state.running.set(true);
         state.mode.set(Mode::On);
         state.pending.set(1);
@@ -445,7 +455,7 @@ mod tests {
     #[test]
     fn accepted_text_with_unconfirmed_enter_retires_input_and_preserves_notice() {
         let (state, _incoming, _replies) = hidden();
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         state.running.set(true);
         state.mode.set(Mode::On);
         state.pending.set(2);
@@ -462,7 +472,7 @@ mod tests {
     #[test]
     fn unknown_write_retires_input_even_after_old_receipts_are_drained() {
         let (state, _incoming, _replies) = hidden();
-        state.foreground.set(true);
+        state.foreground.store(true, Ordering::Release);
         state.running.set(true);
         state.mode.set(Mode::On);
         state.pending.set(2);

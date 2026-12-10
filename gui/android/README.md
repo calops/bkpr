@@ -160,7 +160,9 @@ adb -s "$serial" uninstall dev.bkpr.preview
 
 ## Foreground SSH lab
 
-`bash gui/android/build-apk.sh x86_64 foreground` builds a **different app**, `dev.bkpr.foreground`. It uses `INTERNET` for foreground SSH, `POST_NOTIFICATIONS` for notification presentation and UnifiedPush's `WAKE_LOCK` during reception. It remembers enabled remotes and selected sessions, not open terminal views.
+`bash gui/android/build-apk.sh x86_64 foreground` builds the connected **bkpr** app, `dev.bkpr`, separately from the offline preview. It uses `INTERNET` for foreground SSH, `POST_NOTIFICATIONS` for notification presentation and UnifiedPush's `WAKE_LOCK` during reception. It remembers enabled remotes and selected sessions, not open terminal views.
+
+The production application ID changed from `dev.bkpr.foreground` to `dev.bkpr`. Android treats this as a separate installation: remove the old app, authorize the new device public key and pair notifications again. Settings and AndroidKeyStore credentials do not transfer between these package sandboxes; old host enrollments are not silently migrated or revoked.
 
 1. **Create device key** generates a non-exportable AndroidKeyStore P-256 SSH identity. The private key never leaves AndroidKeyStore. Forgetting it on the device does not revoke the corresponding line on the server.
 2. In **Manage sessions**, add the hostname or IP address and SSH username. SSH defaults to port 22; use `host:port` or `[IPv6]:port` to override it. Saving does not contact the host. **Advanced options** lets you set an absolute path if `bkpr` is not on the remote non-interactive SSH `PATH`, or paste a trusted Ed25519 host public key if you already have it.
@@ -234,3 +236,59 @@ and a Kotlin-compatible D8 compiler, before caching them under
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. Use its local receipts to verify runtime behavior; a successful ARM64 CI build only verifies packaging.
 
 The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal and that restoring an enabled remote does not reopen a backgrounded pane.
+
+### Backend confirmations
+
+Foreground attached sessions subscribe to native role approvals without opening a terminal. The shared consent dialog binds its buttons and dismissal inputs to the exact displayed request and decision generation. Source retirement synchronously revokes queued decisions before asynchronous teardown; transport rechecks that fence at native dispatch. Held Back, legacy Back releases and repeated Escape cannot dismiss a replacement prompt. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
+
+Headless regressions cover queued role decisions retired while awaiting a native stream, synchronous focus revocation, dismissal replacement and cross-kind dialog errors:
+
+```sh
+nix develop .#mobile -c cargo test --manifest-path gui/Cargo.toml --workspace prompts::tests
+```
+
+After building the native pair and Linux foreground client, the private real-SSH role exercise verifies approval, denial and a held press across prompt replacement:
+
+```sh
+nix develop .#mobile -c bash -eu -c '
+  unshare --map-current-user --keep-caps --mount --propagation private \
+    --net --pid --fork --kill-child=TERM --mount-proc -- \
+    python3 -I -B gui/transport-smoke/prompts.py \
+      --pair "$PWD/target/debug" \
+      --client "$PWD/gui/target/debug/bkpr-foreground-pane" \
+      --out "$PWD/target/smoke/consent-native-$(date +%s%N)"
+'
+```
+
+`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, role consent and real OS clipboard decisions. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result.
+
+### Scrolling measurements
+
+The controlled baseline uses the optimized offline preview at `7bedc9682c04c57248c155fcbd4f283b20ebe1c3`, Slint 1.19.1/Skia OpenGL, and a private Android 15/API 35 x86-64 KVM emulator with SwiftShader, two cores, 2 GiB RAM, 1080×2160 pixels and 420 dpi. Inject eight alternating 1100-pixel drags between `(800, 700)` and `(800, 1800)`, each lasting 700 ms. Compare the workspace fixtures, chat fixture and Android Settings without changing the build profile.
+
+| Surface | Median presentation interval (ms) | P95 interval (ms) |
+|---|---:|---:|
+| Workspace fixture, 7 cards | 17.07 | 34.39 |
+| Workspace fixture, 37 cards | 17.11 | 34.37 |
+| Chat fixture | 32.90 | 36.53 |
+| Native Android Settings | 16.68 | 17.23 |
+
+These are the last 127 SurfaceFlinger presentations, not complete-gesture averages or touch-to-photon latency. The extra 30 cards contain no panes, so that comparison does not establish performance with dense expanded cards. The emulator does not reproduce the reported phone ordering of cards being slower than chat. The readiness-fenced, six-second 37-card Perfetto capture is dominated by emulator graphics transport/page pinning, not evidence that phone card layout or shadows are the bottleneck. Raw traces, workload metadata, APK hashes and analysis are retained in `target/smoke/mobile-scrolling.LZ6q0c9o/`.
+
+Slint caches blurred shadow images; moving cards still requires alpha compositing, but not a fresh shadow blur per frame. The pinned Android backend already uses Choreographer and forwards historical touch samples. Flickable's child-press forwarding delay is not a drag delay. No shadow, glass, animation or fidelity reduction was made to improve these numbers. Quantifying the phone's additional input latency needs a trace from that device; this emulator's native Slint surface has no app FrameTimeline tokens.
+
+#### Expanded pane density
+
+A follow-up at `7708ea00616e05e4f202e705bfe030f80dc9dedf` uses the same release profile, renderer, emulator geometry and eight-drag workload. Both workload APKs seed all seven cards expanded; the sparse model has the original 16 panes, while the dense model has 24 panes per card, 168 total. No styling changes are made. A final sparse run checks ordering effects.
+
+| Expanded workload | Median interval (ms) | P95 interval (ms) | Maximum interval (ms) |
+|---|---:|---:|---:|
+| 16 panes | 16.75 | 33.72 | 50.45 |
+| 168 panes | 16.73 | 33.36 | 36.77 |
+| 16 panes, repeated | 16.70 | 33.36 | 51.15 |
+
+SurfaceFlinger history is sampled after each gesture and deduplicated without a ring overrun. Each interval's two presentations must fall inside the same Perfetto-marked drag, excluding only inter-gesture idle time; 305, 311 and 314 intervals remain respectively. This is presentation cadence, not touch-to-photon latency.
+
+The Android main thread consumes approximately 92% of one CPU during every run. CPU leaf samples are dominated by `goldfish_pipe_read_write` and page pinning in both workloads. The dense test does not expose a density-related regression on this emulator; it does not rule one out on a phone or with live model updates. Expanded panes are eager, but collapsed pane delegates are already removed. There is no measured justification here for a virtualization rewrite or reduced visual fidelity.
+
+The temporary fixture changes were reverted. Matched APKs, fixture sources, controllers, immutable content-ready screenshots, complete traces, per-gesture histories, CPU samples and analysis are retained under `target/smoke/mobile206-dense/`. Both owned emulator/ADB processes exited with no survivors. The phone's reported slowdown and input latency still require a trace from that device.
