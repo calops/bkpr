@@ -4,20 +4,36 @@ const STATE = Symbol.for('bkpr.native.usage');
 const MAX_WINDOWS = 64;
 const MAX_ACCOUNTS = 32;
 
-type Window = {
+/** One native quota measurement; absent quantities remain unknown. */
+export type UsageWindow = {
   id: string; label: string; unit: Json; used: number | null; remaining: number | null;
   limit: number | null; resets_at_ms: number | null; duration_seconds: number | null;
+  notes?: string[]; limited?: boolean | null;
 };
-type Observation = { account: Json; observed_at_ms: number; observation: Json };
+/** Provider-supplied identity, with optional launch-local observation disambiguation. */
+export type UsageAccount = {
+  provider_id: string; provider_name: string; account_id: string | null;
+  account_label: string | null; local_id?: string | null;
+};
+/** A native account observation, retaining the actual quota observation time. */
+export type AccountObservation = {
+  account: UsageAccount; observed_at_ms: number; observation: Json;
+};
 type State = {
-  launch: string; sequence: number; accounts: Map<string, Observation>;
+  launch: string; sequence: number; accounts: Map<string, readonly AccountObservation[]>;
+  responses: Map<string, AccountObservation>;
   active: Json[]; retire?: () => void;
 };
+type Selection = { account_id?: string | null; local_id?: string | null };
 
-/** Passive native selection and response observation for one extension instance. */
+/** Launch-wide native selection, quota snapshots and existing response observation. */
 export interface UsageCollector {
-  /** Publish the native selected provider without guessing an account. */
-  select(provider: unknown): void;
+  /** Aborted on shutdown or replacement by another extension generation. */
+  readonly signal: AbortSignal;
+  /** Publish native selection without deriving account identity from measurements. */
+  select(provider: unknown, identity?: Selection): void;
+  /** Atomically replace native account snapshots; independent responses remain separate. */
+  snapshot(accounts: ReadonlyMap<string, readonly AccountObservation[]>): void;
   /** Observe existing response metadata without making a provider request. */
   response(headers: Record<string, string>): void;
   /** Cancel pending publication and retire this extension instance. */
@@ -36,12 +52,12 @@ function instant(value: number | null, scale: number): number | null {
 }
 
 function window(id: string, label: string, unit: Json, used: number | null, remaining: number | null,
-  limit: number | null, resets_at_ms: number | null, duration_seconds: number | null): Window {
+  limit: number | null, resets_at_ms: number | null, duration_seconds: number | null): UsageWindow {
   return { id, label, unit, used, remaining, limit, resets_at_ms, duration_seconds };
 }
 
 /** Project existing native response headers only; never fetch or inspect credentials. */
-export function responseAllowances(headers: Record<string, string>): Map<string, Window[]> {
+export function responseAllowances(headers: Record<string, string>): Map<string, UsageWindow[]> {
   const normalized: Record<string, string> = Object.create(null);
   for (const [key, value] of Object.entries(headers)) {
     const name = key.toLowerCase();
@@ -49,51 +65,67 @@ export function responseAllowances(headers: Record<string, string>): Map<string,
       normalized[name] = value;
     }
   }
-  const reports = new Map<string, Window[]>();
-  const add = (provider: string, value: Window): void => {
+  const reports = new Map<string, UsageWindow[]>();
+  const add = (provider: string, value: UsageWindow): void => {
     let windows = reports.get(provider);
     if (!windows) reports.set(provider, windows = []);
     if (windows.length >= MAX_WINDOWS) throw new Error('native usage window capacity exceeded');
     windows.push(value);
   };
+  const seen = new Set<string>();
   for (const key of Object.keys(normalized)) {
-    const unified = /^anthropic-ratelimit-unified-([a-z0-9_]+)-utilization$/.exec(key);
+    const unified = /^anthropic-ratelimit-unified-([a-z0-9_]+)-(?:utilization|reset)$/.exec(key);
     if (unified) {
-      const used = number(normalized[key]);
-      if (used !== null) {
-        const id = unified[1];
-        add('anthropic', window(`unified:${id}`, id, { kind: 'fraction' }, used, null, null,
-          instant(number(normalized[`anthropic-ratelimit-unified-${id}-reset`]), 1000), null));
-      }
+      const id = unified[1];
+      if (seen.has(`unified:${id}`)) continue;
+      seen.add(`unified:${id}`);
+      const used = number(normalized[`anthropic-ratelimit-unified-${id}-utilization`]);
+      const reset = instant(number(normalized[`anthropic-ratelimit-unified-${id}-reset`]), 1000);
+      if (used !== null || reset !== null) add('anthropic', window(`unified:${id}`, id, { kind: 'fraction' }, used, null, null, reset, null));
       continue;
     }
-    const count = /^anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens)-remaining$/.exec(key);
+    const count = /^anthropic-ratelimit-(requests|tokens|input-tokens|output-tokens)-(?:limit|remaining|reset)$/.exec(key);
     if (count) {
-      const remaining = number(normalized[key], true);
-      if (remaining !== null) {
-        const id = count[1];
-        const reset = Date.parse(normalized[`anthropic-ratelimit-${id}-reset`] ?? '');
-        add('anthropic', window(`api:${id}`, id, { kind: id === 'requests' ? 'requests' : 'tokens' }, null, remaining,
-          number(normalized[`anthropic-ratelimit-${id}-limit`]), Number.isSafeInteger(reset) && reset >= 0 ? reset : null, null));
+      const id = count[1];
+      if (seen.has(`api:${id}`)) continue;
+      seen.add(`api:${id}`);
+      const remaining = number(normalized[`anthropic-ratelimit-${id}-remaining`], true);
+      const limit = number(normalized[`anthropic-ratelimit-${id}-limit`]);
+      const parsed = Date.parse(normalized[`anthropic-ratelimit-${id}-reset`] ?? '');
+      const reset = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+      if (remaining !== null || limit !== null || reset !== null) {
+        add('anthropic', window(`api:${id}`, id, { kind: id === 'requests' ? 'requests' : 'tokens' }, null, remaining, limit, reset, null));
       }
       continue;
     }
-    const codex = /^x-codex-(primary|secondary)-used-percent$/.exec(key);
+    const codex = /^x-codex-(primary|secondary)-(?:used-percent|window-minutes|reset-at)$/.exec(key);
     if (codex) {
-      const used = number(normalized[key]);
-      if (used !== null) {
-        const id = codex[1];
-        const minutes = number(normalized[`x-codex-${id}-window-minutes`]);
-        const duration = instant(minutes, 60);
-        add('openai-codex', window(id, id, { kind: 'fraction' }, used / 100, null, null,
-          instant(number(normalized[`x-codex-${id}-reset-at`]), 1000), duration && duration > 0 ? duration : null));
+      const id = codex[1];
+      if (seen.has(`codex:${id}`)) continue;
+      seen.add(`codex:${id}`);
+      const used = number(normalized[`x-codex-${id}-used-percent`]);
+      const reset = instant(number(normalized[`x-codex-${id}-reset-at`]), 1000);
+      const value = instant(number(normalized[`x-codex-${id}-window-minutes`]), 60);
+      const duration = value !== null && value > 0 ? value : null;
+      if (used !== null || reset !== null || duration !== null) {
+        add('openai-codex', window(id, id, { kind: 'fraction' }, used === null ? null : used / 100, null, null, reset, duration));
       }
     }
   }
   return reports;
 }
 
-function account(provider: string): Json {
+function providerId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256 || /[\u0000-\u001f\u007f]/u.test(value)) return false;
+  let bytes = 0;
+  for (let index = 0; index < value.length; index++) {
+    const point = value.codePointAt(index)!;
+    bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point <= 0xffff ? 3 : 4;
+    if (point > 0xffff) index++;
+  }
+  return bytes <= 256;
+}
+function account(provider: string): UsageAccount {
   return { provider_id: provider, provider_name: provider === 'anthropic' ? 'Anthropic' : provider === 'openai-codex' ? 'OpenAI Codex' : provider,
     account_id: null, account_label: null };
 }
@@ -106,7 +138,7 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
   let state = runtime[STATE];
   if (!state || state.launch !== launch) {
     state?.retire?.();
-    state = { launch, sequence: 0, accounts: new Map(), active: [] };
+    state = { launch, sequence: 0, accounts: new Map(), responses: new Map(), active: [] };
     runtime[STATE] = state;
   }
   state.retire?.();
@@ -125,6 +157,7 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
     if (failed || lifetime.signal.aborted) return;
     failed = true;
     pending = undefined;
+    close();
     warn();
   };
   const flush = async (): Promise<void> => {
@@ -143,25 +176,53 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
   const publish = (): void => {
     if (failed || lifetime.signal.aborted) return;
     if (!Number.isSafeInteger(current.sequence + 1)) { fail(); return; }
-    pending = { sequence: ++current.sequence, accounts: [...current.accounts.values()], active: current.active };
+    const accounts: AccountObservation[] = [];
+    for (const [provider, observations] of current.accounts) {
+      for (const observation of observations) {
+        if (!current.responses.has(provider) || observation.account.account_id !== null || observation.account.local_id != null) {
+          accounts.push(observation);
+        }
+      }
+    }
+    for (const response of current.responses.values()) accounts.push(response);
+    for (const selection of current.active) {
+      const provider = selection.provider_id as string;
+      if (!accounts.some(row => row.account.provider_id === provider)) accounts.push({
+        account: account(provider), observed_at_ms: Date.now(),
+        observation: { state: 'unavailable', reason: 'No native allowance observation' },
+      });
+    }
+    if (accounts.length > MAX_ACCOUNTS) { fail(); return; }
+    pending = { sequence: ++current.sequence, accounts, active: current.active };
     void flush();
   };
-  const remember = (provider: string, observation: Observation): void => {
-    if (!current.accounts.has(provider) && current.accounts.size >= MAX_ACCOUNTS) throw new Error('native usage account capacity exceeded');
-    current.accounts.set(provider, observation);
-  };
   return {
-    select(provider) {
+    signal: lifetime.signal,
+    select(provider, identity) {
       if (failed || lifetime.signal.aborted) return;
-      if (typeof provider !== 'string' || !provider || Buffer.byteLength(provider) > 256 || /[\u0000-\u001f\u007f]/u.test(provider)) provider = undefined;
-      const selected = typeof provider === 'string' ? [{ provider_id: provider, account_id: null }] : [];
+      if (!providerId(provider)) provider = undefined;
+      const selected = typeof provider === 'string' ? [{ provider_id: provider, account_id: identity?.account_id ?? null,
+        ...(identity?.local_id ? { local_id: identity.local_id } : {}) }] : [];
       if (JSON.stringify(selected) === JSON.stringify(current.active)) return;
       current.active = selected;
+      current.responses.clear();
       try {
-        if (typeof provider === 'string' && !current.accounts.has(provider)) remember(provider, {
-          account: account(provider), observed_at_ms: Date.now(),
-          observation: { state: 'unavailable', reason: 'No passive native allowance observation' },
-        });
+        publish();
+      } catch { fail(); }
+    },
+    snapshot(accounts) {
+      if (failed || lifetime.signal.aborted) return;
+      try {
+        let count = 0;
+        if (accounts.size > MAX_ACCOUNTS) throw new Error('native usage provider capacity exceeded');
+        for (const [provider, rows] of accounts) {
+          count += rows.length;
+          if (count > MAX_ACCOUNTS || rows.some(row => row.account.provider_id !== provider)) {
+            throw new Error('invalid native usage account snapshot');
+          }
+        }
+        if (JSON.stringify([...current.accounts]) === JSON.stringify([...accounts])) return;
+        current.accounts = new Map(accounts);
         publish();
       } catch { fail(); }
     },
@@ -171,9 +232,14 @@ export function createUsageCollector(native: NativeCallbacks, warn: () => void):
         const reports = responseAllowances(headers);
         if (!reports.size) return;
         const observed_at_ms = Date.now();
-        for (const [provider, windows] of reports) remember(provider, { account: account(provider), observed_at_ms,
-          observation: { state: 'available', source_at_ms: null, windows } });
-        publish();
+        let changed = false;
+        for (const [provider, windows] of reports) {
+          if (current.active.length && current.active[0].provider_id !== provider) continue;
+          current.responses.set(provider, { account: account(provider), observed_at_ms,
+            observation: { state: 'available', source_at_ms: null, windows } });
+          changed = true;
+        }
+        if (changed) publish();
       } catch { fail(); }
     },
     close,

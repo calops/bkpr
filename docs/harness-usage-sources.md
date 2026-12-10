@@ -12,10 +12,10 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
 | Harness | Passive source | Reported limits | Missing facts and constraints |
 |---|---|---|---|
 | Codex | Existing private app-server TUI proxy | `account/rateLimits/updated`; responses to the TUI's own `account/rateLimits/read`, including `rateLimitsByLimitId`, primary/secondary windows, spend limits and credits | Notifications are sparse and lack account identity. Correlate native reads per connection and selected thread/provider. The current collector issues no additional native request. |
-| Omp | `after_provider_response`; native `AuthStorage.usage.reports()` | Existing native headers; normalized native account/provider reports from approved read-only quota queries | Headers do not identify the credential/account. Native report credential IDs are source-local identities, not global account IDs. Full-report collection remains pending. |
+| Omp | `after_provider_response`; native `AuthStorage.usage.reports({provider})` | Existing native headers; normalized native reports from approved read-only quota queries | Headers do not identify accounts. Current native quota reads fan out every stored credential of the selected provider; exact-account reads need an upstream API or explicit approval. Full-report collection remains in flight. |
 | Pi | `after_provider_response` extension event | Native response headers, including error/retry responses where supported | No account identity in this event. Coverage depends on provider/transport. Current native API also exposes `provider_stream_event`; session token totals are not allowances. |
-| Claude | Native `statusLine.command` stdin; SDK experimental `get_usage` control request | Statusline has independently optional five-hour, seven-day and gateway spend windows with reset instants; SDK types describe additional native windows | No attachable SDK stream for an existing interactive CLI. Single user-owned statusline slot; preserve command and flags. Native custom statuslines suppress some built-in footer hints, even when collection needs no visible output. Implementation remains pending. |
-| Antigravity | Native `statusLine.command` stdin; newer standalone `agy usage --json` | Arbitrary quota bucket IDs, remaining fraction/count, reset instant, email and optional plan | No stable account subject, explicit duration, capacity or model-to-bucket mapping. Pinned 1.5.6 predates the 1.5.28 fix for fabricated missing counts as zero and the standalone quota command. Implementation remains pending. |
+| Claude | Data-only native plugin mod: `$.session.usage()` and `session.measure` | Native `rateLimits` with kind, percentage used and optional reset instant | Plain usage consumes no model tokens. Ordinary user mods cannot read `$.session.identity()`; keep account identity unknown. Native 2.1.332 empty and fake-provider nonempty windows proven separately by the coordinator. |
+| Antigravity | Standalone `agy usage --json`, minimum 1.5.28 | Native quota buckets, remaining quantities, reset instant and optional account metadata | The minimum avoids fabricated missing counts as zero. Never send `/usage` as a prompt. Native collector implementation remains pending. |
 | OpenCode 2 | Native `experimental.usage.limits` endpoint | Console budgets and Go rolling/weekly/monthly meters | The user approved native read-only polling. Resolve the supported plugin/client access path rather than guessing private URLs or extracting auth. Implementation remains pending. |
 
 ## Source ledger
@@ -45,12 +45,13 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   Pinned Pi 1.5.2 exposes both events. Pinned Omp 18.19.0 exposes response metadata
   but no `model_select` extension event: observe `ctx.model` at supported root
   session/turn/prompt callbacks, without claiming an immediate idle-picker event.
-- Claude first-party [statusline](https://code.claude.com/docs/en/statusline) and
-  [hooks](https://code.claude.com/docs/en/hooks) references; published
-  [`@anthropic-ai/claude-agent-sdk@0.3.337`](https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.337/sdk.d.ts).
-  SDK rate-limit events are not command hooks or an attachable stream for an
-  existing interactive process. Statusline callbacks run locally and consume no
-  model tokens. A new native update can cancel an in-flight command.
+- Claude first-party [mods overview](https://code.claude.com/docs/en/plugins/mods/overview.md),
+  [mods reference](https://code.claude.com/docs/en/plugins/mods/reference.md), and
+  [published native mod declarations](https://github.com/anthropics/claude-code/blob/main/mods/types/claude-code.d.ts).
+  Mods are default-on since 2.1.287. Plain `$.session.usage()` and pushed
+  `session.measure` expose native quota data without a second CLI process.
+  Ignore context/cost-only changes when retaining quota observation timestamps.
+  `$.session.identity()` requires organization-managed permission; do not bypass it.
 - Antigravity first-party
   [statusline](https://antigravity.google/docs/cli/statusline/),
   [settings schema](https://antigravity.google/schemas/v1/settings.json), and
@@ -77,11 +78,15 @@ observation time; retaining an old value is not a fresh observation. Preserve
 all independently reported windows and unknown fields. Neither a reset time
 passing nor a missing window establishes zero use or renewed availability.
 
-Statusline integration needs a preserving native configuration path. It must not
-replace a user's command, enable a disabled callback, hide native output, edit
-profiles during ordinary execution, or parse rendered status text. Any unsupported
-surface remains unavailable with a concrete reason, not a successful empty or
-fabricated observation.
+Only currently open harnesses and their relevant native provider/account scope
+belong in collection. A model/account selection change withdraws obsolete scope;
+focus changes only emphasis across open harnesses. Never guess an unknown active
+account. Failures must not freshen retained native quota timestamps.
+
+The user rejected all statusline/footer modification routes for Claude and
+Antigravity, including preserving wrappers. Do not configure a custom statusline,
+hide native output, edit profiles during ordinary execution, or parse rendered
+status text. Unsupported surfaces remain unavailable with a concrete reason.
 
 ## Implemented collector slice
 
@@ -92,15 +97,21 @@ correlation; provider-specific reads retain their selected-thread provenance.
 Sequence numbers belong to the supervisor, not transient proxy connections.
 
 Omp and Pi share a response-header projector and bounded latest-report publisher.
-Missing account identity remains unknown. Selection-only reports preserve the
-provider observation timestamp. Shutdown/reload cancels helpers; failed or
-ambiguous publication is not replayed. Managed and explicitly installed bundles
-use the same asset lists and publisher.
+Missing account identity remains unknown. Selection changes withdraw old response
+observations; late responses for another selected provider are ignored. Usage is
+launch-scoped, independent of conversation/MCP admission. Shutdown/reload cancels
+helpers; failed or ambiguous publication is not replayed. Managed and explicitly
+installed bundles use the same asset lists and publisher.
 
 `capture usage --stdin` validates a bounded full report and requires positive
 backend acceptance through the existing launch-authenticated capture transport.
 Usage publication does not require conversation binding or confer semantic
 status. Launch retirement, not one-shot helper EOF, determines source liveness.
+The helper also accepts `--harness HARNESS --capture-file PATH` after `--stdin`.
+`capture usage-context` accepts the same private-file arguments and returns only
+launch ID, pane ID and harness as plain JSON. Both reuse the native private-file
+loader; native mods never need to parse or expose capture capabilities.
+
 
 ### Dependency decision
 

@@ -243,8 +243,30 @@ test('native Pi responses publish every allowance window without provider reques
     } }],
   });
   expect(item.requests).toEqual([]);
+  item.setProvider('anthropic');
+  await item.emit('model_select');
+  await settle();
+  expect((item.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).map(row => row.account.provider_id)).toEqual(['anthropic']);
+  const beforeLateResponse = item.usage.length;
+  await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
+  await settle();
+  expect(item.usage).toHaveLength(beforeLateResponse);
   await item.emit('session_shutdown');
   const published = item.usage.length;
   await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
   expect(item.usage).toHaveLength(published);
+});
+
+test('native Pi quota observation is independent of conversation binding admission', async () => {
+  const item = fixture('quota-without-binding');
+  item.setProvider('openai-codex');
+  item.setBind(async () => { throw new Error('native binding unavailable'); });
+  await item.emit('session_start');
+  await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '34' } });
+  await settle();
+  expect(item.usage.at(-1)).toMatchObject({
+    accounts: [{ observation: { state: 'available', windows: [{ used: 0.34 }] } }],
+  });
+  expect(item.requests).toEqual([]);
+  await item.emit('session_shutdown');
 });
