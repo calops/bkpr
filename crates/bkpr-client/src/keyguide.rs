@@ -17,6 +17,8 @@ pub enum Context {
         selected: bool,
     },
     Sessions,
+    /// Read-only sidebar allowance scrolling.
+    Usage,
     Create,
     Edit,
     Confirmation,
@@ -209,6 +211,8 @@ pub enum Action {
     StopSession,
     RefreshCi,
     LeaveSidebar,
+    /// Move keyboard focus into the sidebar usage card.
+    FocusUsage,
     Navigate(Navigation),
     CycleView,
     CycleField,
@@ -286,11 +290,14 @@ impl Action {
             Self::ReconnectSession => "force reconnect session",
             Self::StopSession => "stop session, keep recovery",
             Self::RefreshCi => "refresh checks",
+            Self::LeaveSidebar if context == Context::Usage => "return to sidebar",
             Self::LeaveSidebar => "return to app",
+            Self::FocusUsage => "usage limits",
             Self::Navigate(Navigation::Previous)
                 if matches!(
                     context,
                     Context::Details
+                        | Context::Usage
                         | Context::RecoveryDetails
                         | Context::ChatMembers
                         | Context::RoleConsent
@@ -302,6 +309,7 @@ impl Action {
                 if matches!(
                     context,
                     Context::Details
+                        | Context::Usage
                         | Context::RecoveryDetails
                         | Context::ChatMembers
                         | Context::RoleConsent
@@ -509,6 +517,7 @@ const CHAT_ASSIGNMENT: u32 = 1 << 25;
 const CHAT_INVITE: u32 = 1 << 26;
 const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
+const USAGE: u32 = 1 << 29;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
 const ALT: u16 = 4;
@@ -545,6 +554,7 @@ impl Context {
             Self::CommandPrefix => PREFIX,
             Self::Sidebar { .. } => SIDEBAR,
             Self::Sessions => SESSIONS,
+            Self::Usage => USAGE,
             Self::Create => CREATE,
             Self::Edit => EDIT,
             Self::Confirmation => CONFIRM,
@@ -581,6 +591,7 @@ impl Context {
             Self::CommandPrefix => "Ctrl-b commands",
             Self::Sidebar { .. } => "Sidebar",
             Self::Sessions => "Sessions",
+            Self::Usage => "Usage limits",
             Self::Create => "Create",
             Self::Edit => "Edit",
             Self::Confirmation => "Confirm",
@@ -747,6 +758,30 @@ static BINDINGS: &[Binding] = &[
     text(SESSIONS, "R", A::ReconnectSession, 5),
     text(SESSIONS, "s", A::StopSession, 6),
     selected(text(SIDEBAR, "R", A::RefreshCi, 6)),
+    text(SIDEBAR | SESSIONS, "u", A::FocusUsage, 7),
+    physical(USAGE, "Escape", 0, "Esc", A::LeaveSidebar, 0, false),
+    physical(USAGE, "ArrowUp", 0, "↑", A::Navigate(N::Previous), 1, true),
+    physical(USAGE, "ArrowDown", 0, "↓", A::Navigate(N::Next), 2, true),
+    physical(
+        USAGE,
+        "PageUp",
+        0,
+        "PgUp",
+        A::Navigate(N::PagePrevious),
+        3,
+        true,
+    ),
+    physical(
+        USAGE,
+        "PageDown",
+        0,
+        "PgDn",
+        A::Navigate(N::PageNext),
+        4,
+        true,
+    ),
+    physical(USAGE, "Home", 0, "Home", A::Navigate(N::First), 5, true),
+    physical(USAGE, "End", 0, "End", A::Navigate(N::Last), 6, true),
     physical(
         APPLICATION
             | SIDEBAR
