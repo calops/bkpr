@@ -1,6 +1,8 @@
 //! Passive provider-account allowances, independent of harness status and terminal content.
 use serde::{Deserialize, Serialize};
 
+pub mod time;
+
 /// Maximum account observations accepted from one live harness launch.
 pub const MAX_ACCOUNTS: usize = 32;
 /// Maximum independent allowance windows accepted per account.
@@ -297,5 +299,96 @@ impl UsageSelection {
             self.local_id.as_deref(),
             launch_id,
         )
+    }
+}
+
+/// Caller-owned allowance warning thresholds, expressed as used fractions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsageThresholds {
+    warning: f64,
+    critical: f64,
+}
+
+/// Severity of measured usage, independent of presentation colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageSeverity {
+    /// Below the warning threshold.
+    Normal,
+    /// At or above warning and below critical.
+    Warning,
+    /// At or above critical.
+    Critical,
+}
+
+impl Default for UsageThresholds {
+    fn default() -> Self {
+        Self {
+            warning: 0.5,
+            critical: 0.8,
+        }
+    }
+}
+
+impl UsageThresholds {
+    /// Construct ordered finite thresholds in zero to one; reject invalid policy.
+    pub fn new(warning: f64, critical: f64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            warning.is_finite()
+                && critical.is_finite()
+                && 0.0 <= warning
+                && warning <= critical
+                && critical <= 1.0,
+            "usage thresholds must satisfy 0 <= warning <= critical <= 1"
+        );
+        Ok(Self { warning, critical })
+    }
+
+    /// Classify a measured used fraction; unknown/non-finite values stay unknown.
+    pub fn classify(&self, used_fraction: Option<f64>) -> Option<UsageSeverity> {
+        used_fraction.filter(|n| n.is_finite()).map(|n| {
+            if n >= self.critical {
+                UsageSeverity::Critical
+            } else if n >= self.warning {
+                UsageSeverity::Warning
+            } else {
+                UsageSeverity::Normal
+            }
+        })
+    }
+}
+
+impl UsageWindow {
+    /// Derive the used fraction from native amounts, preserving overages; zero capacity is unknown.
+    pub fn used_fraction(&self) -> Option<f64> {
+        let fraction = if matches!(self.unit, UsageUnit::Fraction {}) {
+            self.used.or_else(|| self.remaining.map(|n| 1.0 - n))
+        } else {
+            self.limit.filter(|n| *n > 0.0).and_then(|limit| {
+                self.used
+                    .map(|n| n / limit)
+                    .or_else(|| self.remaining.map(|n| 1.0 - n / limit))
+            })
+        };
+        fraction.filter(|n| n.is_finite())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_policy_classifies_boundaries_and_accepts_caller_overrides() {
+        let defaults = UsageThresholds::default();
+        assert_eq!(defaults.classify(Some(0.499)), Some(UsageSeverity::Normal));
+        assert_eq!(defaults.classify(Some(0.5)), Some(UsageSeverity::Warning));
+        assert_eq!(defaults.classify(Some(0.8)), Some(UsageSeverity::Critical));
+        assert_eq!(defaults.classify(Some(1.2)), Some(UsageSeverity::Critical));
+        assert_eq!(defaults.classify(None), None);
+        assert_eq!(defaults.classify(Some(f64::NAN)), None);
+        let custom = UsageThresholds::new(0.7, 0.9).unwrap();
+        assert_eq!(custom.classify(Some(0.5)), Some(UsageSeverity::Normal));
+        assert_eq!(custom.classify(Some(0.8)), Some(UsageSeverity::Warning));
+        assert!(UsageThresholds::new(0.9, 0.7).is_err());
     }
 }
