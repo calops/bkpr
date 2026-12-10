@@ -1654,7 +1654,7 @@ impl Coordinator {
                 let session = &mut self.sessions[index];
                 if let Some(app) = &mut session.app {
                     match update {
-                        Ok(snapshot) => app.usage.update(snapshot),
+                        Ok(snapshot) => app.accept_usage(snapshot),
                         Err(error) => {
                             session.usage.take();
                             app.usage.unavailable(&format!("{error:#}"));

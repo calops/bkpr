@@ -744,6 +744,33 @@ impl App {
         id
     }
 
+    fn accept_usage(&mut self, snapshot: bkpr_protocol::usage::UsageSnapshot) {
+        self.usage.update(snapshot);
+        while let Some(source) = self.usage.next_version_warning() {
+            let requirement = source
+                .report
+                .version_requirement
+                .as_ref()
+                .expect("claimed native version requirement");
+            let name = source.harness.display_name();
+            let actual = requirement.actual_version.as_deref().unwrap_or("unknown");
+            let minimum = &requirement.minimum_version;
+            let summary = format!(
+                "{name} usage limits require {minimum} or newer (running version {actual})."
+            );
+            let details = diagnostics::technical(format_args!(
+                "{name} reported an unsupported usage API/version.\nRunning version: {actual}\nRequired minimum: {minimum}\nPane: {}\nLaunch: {}\nUpdate the harness manually. Bkpr did not change installed programs or settings.",
+                source.pane_id, source.launch_id,
+            ));
+            self.report_details(
+                &summary,
+                &details,
+                diagnostics::Outcome::NotApplicable,
+                None,
+            );
+        }
+    }
+
     fn fail_view(&mut self, pane: String, summary: &str, error: &anyhow::Error) {
         let diagnostic = self.report_failure(summary, error);
         self.retire_pane_feedback(&pane);
