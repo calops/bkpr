@@ -20,7 +20,15 @@ pub(crate) const SURFACE_ID: &str = "ui:usage";
 #[derive(Clone, Copy)]
 enum Clock {
     Reset(Option<u64>),
+    Expiry(Option<u64>),
     Observation(u64),
+}
+
+struct Compact {
+    icon: &'static str,
+    state: &'static str,
+    state_role: Role,
+    trailing: String,
 }
 
 struct DisplayRow {
@@ -30,6 +38,7 @@ struct DisplayRow {
     role: Role,
     clock: Option<Clock>,
     deadline: Option<Instant>,
+    compact: Option<Compact>,
 }
 
 impl DisplayRow {
@@ -41,9 +50,22 @@ impl DisplayRow {
             role,
             clock: None,
             deadline: None,
+            compact: None,
         }
     }
     fn row(&self) -> Row<'_> {
+        if let Some(compact) = &self.compact {
+            return Row::Metric {
+                icon: compact.icon,
+                label: &self.label,
+                value: &self.value,
+                state: compact.state,
+                state_role: compact.state_role,
+                fraction: self.fraction,
+                trailing: &compact.trailing,
+                role: self.role,
+            };
+        }
         match self.fraction {
             Some(fraction) => Row::Gauge {
                 fraction,
@@ -59,15 +81,39 @@ impl DisplayRow {
     }
     fn refresh_time(&mut self, now_ms: u64, now: Instant) {
         let relative = match self.clock {
-            Some(Clock::Reset(reset)) => {
-                let relative = RelativeTime::until_reset(reset, now_ms);
-                self.label.clear();
-                if relative.is_unknown() {
-                    self.label.push_str("Reset unknown");
-                } else if relative.is_due() {
-                    self.label.push_str("Reset due");
+            Some(Clock::Reset(at) | Clock::Expiry(at)) => {
+                let expiry = matches!(self.clock, Some(Clock::Expiry(_)));
+                let relative = RelativeTime::until_reset(at, now_ms);
+                if let Some(compact) = &mut self.compact {
+                    compact.trailing.clear();
+                    if relative.is_unknown() {
+                        compact.trailing.push('?');
+                    } else if relative.is_due() {
+                        compact
+                            .trailing
+                            .push_str(if expiry { "past" } else { "due" });
+                    } else {
+                        write!(&mut compact.trailing, "{relative}").expect("write to String");
+                        compact.trailing.retain(|character| character != ' ');
+                    }
+                } else if expiry {
+                    self.value.clear();
+                    if relative.is_unknown() {
+                        self.value.push_str("Unknown");
+                    } else if relative.is_due() {
+                        self.value.push_str("Elapsed");
+                    } else {
+                        write!(&mut self.value, "{relative}").expect("write to String");
+                    }
                 } else {
-                    write!(&mut self.label, "↻ {relative}").expect("write to String");
+                    self.label.clear();
+                    if relative.is_unknown() {
+                        self.label.push_str("Reset unknown");
+                    } else if relative.is_due() {
+                        self.label.push_str("Reset due");
+                    } else {
+                        write!(&mut self.label, "↻ {relative}").expect("write to String");
+                    }
                 }
                 relative
             }
@@ -98,6 +144,7 @@ pub(crate) struct State {
     snapshot: Option<UsageSnapshot>,
     focused_launch: Option<String>,
     rows: Vec<DisplayRow>,
+    summary: Vec<DisplayRow>,
     viewport: Viewport,
     thresholds: UsageThresholds,
     columns: u16,
@@ -122,6 +169,7 @@ impl State {
             snapshot: None,
             focused_launch: None,
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
+            summary: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             viewport: Viewport::default(),
             thresholds,
             columns: 0,
@@ -141,7 +189,7 @@ impl State {
         self.revision
     }
     fn deadline(&self, layout: Layout) -> Option<Instant> {
-        self.rows[layout.visible()]
+        self.active_rows()[layout.visible()]
             .iter()
             .filter_map(|row| row.deadline)
             .min()
@@ -167,7 +215,9 @@ impl State {
     }
     fn tick_at(&mut self, layout: Layout, now: Instant, now_ms: u64) {
         let mut changed = false;
-        for row in &mut self.rows[layout.visible()] {
+        for row in
+            &mut self.viewport.select_mut(&mut self.summary, &mut self.rows)[layout.visible()]
+        {
             if row.deadline.is_some_and(|deadline| now >= deadline) {
                 row.refresh_time(now_ms, now);
                 changed = true;
@@ -223,6 +273,9 @@ impl State {
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
         self.rows
             .push(DisplayRow::text(clean(reason), "", Role::Muted));
+        self.summary.clear();
+        self.summary
+            .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
         self.revision = self.revision.wrapping_add(1);
     }
     /// Apply native provider/credential relevance when known; otherwise retain fresh severity colors.
@@ -234,19 +287,39 @@ impl State {
     }
     /// Number of projected display rows, including framework-reflowed scope notes.
     pub(crate) fn len(&self) -> usize {
-        self.rows.len()
+        self.active_rows().len()
     }
     /// Retained display-row offset for the shared metric viewport.
     pub(crate) fn viewport(&self) -> Viewport {
         self.viewport
     }
+    fn active_rows(&self) -> &[DisplayRow] {
+        self.viewport.select(&self.summary, &self.rows)
+    }
+
+    /// Switch the shared card's summary/details presentation without dropping native facts.
+    pub(crate) fn toggle_details(&mut self) {
+        self.viewport.toggle_details();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Semantic disclosure title; skin and geometry remain framework-owned.
+    pub(crate) fn title(&self) -> &'static str {
+        match (self.viewport.details(), self.focused) {
+            (false, false) => "Usage limits ▸",
+            (false, true) => "Usage limits ▸ ◀",
+            (true, false) => "Usage details ▾",
+            (true, true) => "Usage details ▾ ◀",
+        }
+    }
+
     /// Apply keyboard or pointer scrolling against the current popup geometry.
     pub(crate) fn scroll(&mut self, scroll: Scroll, layout: Layout) {
         self.viewport.scroll(scroll, layout);
     }
     /// Borrow cached semantic content without formatting on the render path.
     pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        self.rows.iter().map(DisplayRow::row)
+        self.active_rows().iter().map(DisplayRow::row)
     }
 
     fn rebuild(&mut self) {
@@ -276,6 +349,7 @@ impl State {
         }
         let filter = snapshot.selection_filter(self.focused_launch.as_deref());
         self.rows.clear();
+        self.summary.clear();
         for (key, observations) in &groups {
             let &(source, usage) = observations
                 .iter()
@@ -314,6 +388,7 @@ impl State {
                 } else {
                     label
                 };
+                self.summary.push(DisplayRow::text(label.clone(), "", role));
                 self.rows.push(DisplayRow::text(label, "", role));
             }
             let mut windows = BTreeMap::<&str, (&UsageSource, u64, &UsageWindow)>::new();
@@ -371,11 +446,18 @@ impl State {
                     UsageObservation::Available { .. } => "No reported windows".into(),
                 };
                 self.rows.push(DisplayRow::text(message, "", Role::Muted));
+                self.summary.push(DisplayRow::text(
+                    format!("{} Unavailable", provider_icon(key.provider_id)),
+                    "",
+                    Role::Muted,
+                ));
             }
             for (_, (source, _, window)) in windows {
                 let fraction = window.used_fraction();
                 let role = if !relevant || !source.live {
                     Role::Muted
+                } else if matches!(window.unit, UsageUnit::Resets {}) {
+                    Role::Info
                 } else {
                     match self.thresholds.classify(fraction) {
                         Some(UsageSeverity::Normal) => Role::Success,
@@ -384,8 +466,57 @@ impl State {
                         None => Role::Muted,
                     }
                 };
-                self.rows
-                    .push(DisplayRow::text(clean(&window.label), amount(window), role));
+                let label = clean(&window.label);
+                let value = amount(window, false);
+                let full_width = bkpr_tui_framework::text_width(&label)
+                    + bkpr_tui_framework::text_width(&value)
+                    + 1;
+                self.rows.push(DisplayRow::text(&label, &value, role));
+                if self.columns > 0 && full_width > usize::from(self.columns) {
+                    self.rows.extend(
+                        bkpr_tui_framework::window::wrap_cells(
+                            &format!("{label}: {value}"),
+                            self.columns,
+                        )
+                        .map(|line| DisplayRow::text(line, "", Role::Muted)),
+                    );
+                }
+                if window.id != window.label {
+                    let identity = format!("Window: {}", clean(&window.id));
+                    self.rows.extend(
+                        bkpr_tui_framework::window::wrap_cells(&identity, self.columns)
+                            .map(|line| DisplayRow::text(line, "", Role::Muted)),
+                    );
+                }
+                let mut summary =
+                    DisplayRow::text(window_caption(window), amount(window, true), role);
+                summary.fraction = fraction;
+                let banked = matches!(window.unit, UsageUnit::Resets {});
+                summary.clock = Some(if banked {
+                    Clock::Expiry(window.next_expiry_at_ms)
+                } else {
+                    Clock::Reset(window.resets_at_ms)
+                });
+                summary.compact = Some(Compact {
+                    icon: if banked {
+                        "\u{f19c}"
+                    } else {
+                        provider_icon(key.provider_id)
+                    },
+                    state: match (!source.live, window.limited == Some(true)) {
+                        (true, true) => "\u{f02da}\u{f033e}",
+                        (true, false) => "\u{f02da}",
+                        (false, true) => "\u{f033e}",
+                        (false, false) => "",
+                    },
+                    state_role: if relevant && source.live && window.limited == Some(true) {
+                        Role::Warning
+                    } else {
+                        Role::Muted
+                    },
+                    trailing: String::new(),
+                });
+                self.summary.push(summary);
                 if let Some(limited) = window.limited {
                     self.rows.push(DisplayRow::text(
                         "Native limit",
@@ -403,21 +534,30 @@ impl State {
                             .map(|line| DisplayRow::text(line, "", Role::Muted)),
                     );
                 }
-                self.rows.push(DisplayRow {
-                    label: String::new(),
-                    value: String::new(),
-                    fraction,
-                    role,
-                    clock: Some(Clock::Reset(window.resets_at_ms)),
-                    deadline: None,
-                });
+                if banked {
+                    let mut expiry = DisplayRow::text("Next expiry", "", Role::Muted);
+                    expiry.clock = Some(Clock::Expiry(window.next_expiry_at_ms));
+                    self.rows.push(expiry);
+                } else {
+                    self.rows.push(DisplayRow {
+                        label: String::new(),
+                        value: String::new(),
+                        fraction,
+                        role,
+                        clock: Some(Clock::Reset(window.resets_at_ms)),
+                        deadline: None,
+                        compact: None,
+                    });
+                }
             }
         }
         if self.rows.is_empty() {
             self.rows
                 .push(DisplayRow::text("No usage reported", "", Role::Muted));
+            self.summary
+                .push(DisplayRow::text("No usage reported", "", Role::Muted));
         }
-        for row in &mut self.rows {
+        for row in self.rows.iter_mut().chain(&mut self.summary) {
             row.refresh_time(now_ms, now);
         }
         self.revision = self.revision.wrapping_add(1);
@@ -442,13 +582,80 @@ fn unix_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-fn amount(window: &UsageWindow) -> String {
+fn window_caption(window: &UsageWindow) -> String {
+    if matches!(window.unit, UsageUnit::Resets {}) {
+        return "Banked".into();
+    }
+    if let Some(seconds) = window.duration_seconds.filter(|seconds| *seconds > 0) {
+        let mut label = String::new();
+        let mut remaining = seconds;
+        for (size, unit) in [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")] {
+            let count = remaining / size;
+            if count > 0 {
+                write!(&mut label, "{count}{unit}").expect("write to String");
+                remaining %= size;
+            }
+        }
+        return label;
+    }
+    match &window.unit {
+        UsageUnit::Fraction {} => "Quota".into(),
+        UsageUnit::Tokens {} => "Tokens".into(),
+        UsageUnit::Requests {} => "Requests".into(),
+        UsageUnit::Credits {} => "Credits".into(),
+        UsageUnit::Resets {} => "Banked".into(),
+        UsageUnit::Currency { code } => clean(code),
+        UsageUnit::Other { label } => clean(label),
+    }
+}
+
+fn amount(window: &UsageWindow, compact: bool) -> String {
     let fraction = matches!(window.unit, UsageUnit::Fraction {});
+    if compact && matches!(window.unit, UsageUnit::Resets {}) {
+        return window
+            .remaining
+            .filter(|value| value.is_finite())
+            .map_or_else(
+                || "?".into(),
+                |value| {
+                    if value.fract() == 0.0 {
+                        format!("{value:.0}")
+                    } else {
+                        format!("{value:.2}")
+                    }
+                },
+            );
+    }
+    if compact
+        && fraction
+        && let Some(used) = window.used_fraction()
+    {
+        return format!("{:.0}%", used * 100.0);
+    }
     let unit = match &window.unit {
         UsageUnit::Fraction {} => "%",
-        UsageUnit::Tokens {} => "tokens",
-        UsageUnit::Requests {} => "requests",
-        UsageUnit::Credits {} => "credits",
+        UsageUnit::Tokens {} => {
+            if compact {
+                "t"
+            } else {
+                "tokens"
+            }
+        }
+        UsageUnit::Requests {} => {
+            if compact {
+                "r"
+            } else {
+                "requests"
+            }
+        }
+        UsageUnit::Credits {} => {
+            if compact {
+                "cr"
+            } else {
+                "credits"
+            }
+        }
+        UsageUnit::Resets {} => "resets",
         UsageUnit::Currency { code } => code,
         UsageUnit::Other { label } => label,
     };
@@ -463,6 +670,22 @@ fn amount(window: &UsageWindow) -> String {
     };
     let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
     let unit = clean(unit);
+    if compact {
+        return match (
+            finite(window.used),
+            finite(window.remaining),
+            finite(window.limit),
+        ) {
+            (Some(used), _, Some(limit)) => format!("{}/{}{unit}", number(used), number(limit)),
+            (Some(used), _, None) => format!("{}{unit}", number(used)),
+            (None, Some(left), Some(limit)) => {
+                format!("{}/{}{unit} left", number(left), number(limit))
+            }
+            (None, Some(left), None) => format!("{}{unit} left", number(left)),
+            (None, None, Some(limit)) => format!("{}{unit} max", number(limit)),
+            _ => "?".into(),
+        };
+    }
     match (
         finite(window.used),
         finite(window.remaining),
@@ -545,11 +768,137 @@ mod tests {
                                 duration_seconds: None,
                                 notes: vec![],
                                 limited: None,
+                                next_expiry_at_ms: None,
                             })
                             .collect(),
                     },
                 }],
             },
+        }
+    }
+    #[test]
+    fn compact_windows_normalize_native_vocabulary_and_keep_complete_facts_in_details() {
+        let mut reported = source(
+            "one",
+            Some("a"),
+            &[
+                "verbose five-hour provider label",
+                "a different weekly model scope",
+            ],
+        );
+        let UsageObservation::Available { windows, .. } =
+            &mut reported.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].duration_seconds = Some(18_000);
+        windows[1].duration_seconds = Some(604_800);
+        windows[1].limited = Some(true);
+        windows[1].notes =
+            vec!["Model-A and Model-B in organization research project nightly".into()];
+        reported.live = false;
+        let mut state = State::default();
+        state.columns(20);
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        });
+        assert_eq!(state.len(), 2);
+        let mut captions = state
+            .summary
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>();
+        captions.sort_unstable();
+        assert_eq!(captions, ["5h", "7d"]);
+        assert!(
+            state
+                .summary
+                .iter()
+                .all(|row| row.value == "75%" && row.role == Role::Muted)
+        );
+        assert_eq!(
+            state
+                .summary
+                .iter()
+                .find(|row| row.label == "7d")
+                .unwrap()
+                .compact
+                .as_ref()
+                .unwrap()
+                .state,
+            "\u{f02da}\u{f033e}"
+        );
+        state.toggle_details();
+        assert!(state.len() > 2);
+        assert!(state.rows.iter().any(|row| row.label == "Stale"));
+        assert!(state.rows.iter().any(|row| row.value == "Limited"));
+        let text = state
+            .rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("organization research"));
+        assert!(text.contains("project nightly"));
+        state.toggle_details();
+        assert_eq!(state.len(), 2);
+    }
+
+    #[test]
+    fn banked_inventory_preserves_positive_zero_unknown_and_elapsed_expiry_without_refill() {
+        for (count, expiry) in [
+            (Some(3.0), Some(1_120_000)),
+            (Some(3.0), Some(900_000)),
+            (Some(3.0), None),
+            (Some(0.0), None),
+            (None, None),
+        ] {
+            let mut reported = source("one", Some("a"), &["bank"]);
+            let UsageObservation::Available { windows, .. } =
+                &mut reported.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].unit = UsageUnit::Resets {};
+            windows[0].remaining = count;
+            windows[0].resets_at_ms = None;
+            windows[0].next_expiry_at_ms = expiry;
+            reported.report.validate().unwrap();
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![reported],
+            });
+            let now = Instant::now();
+            state.rebuild_at(1_000_000, now);
+            assert_eq!(state.len(), 1);
+            assert_eq!(state.summary[0].label, "Banked");
+            assert_eq!(
+                state.summary[0].value,
+                count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
+            );
+            assert_eq!(
+                state.summary[0].compact.as_ref().unwrap().trailing,
+                match expiry {
+                    Some(at) if at > 1_000_000 => "2m",
+                    Some(_) => "past",
+                    None => "?",
+                }
+            );
+            assert!(
+                !state
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.clock, Some(Clock::Reset(_))))
+            );
+            state.summary[0].refresh_time(2_000_000, now + Duration::from_secs(1000));
+            assert_eq!(
+                state.summary[0].value,
+                count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
+            );
         }
     }
 
@@ -743,11 +1092,12 @@ mod tests {
             duration_seconds: None,
             notes: vec![],
             limited: None,
+            next_expiry_at_ms: None,
         };
-        assert_eq!(amount(&window), "-5/0 credits left");
+        assert_eq!(amount(&window, false), "-5/0 credits left");
         assert_eq!(window.used_fraction(), None);
         window.limit = Some(10.0);
-        assert_eq!(amount(&window), "-5/10 credits left");
+        assert_eq!(amount(&window, false), "-5/10 credits left");
         assert_eq!(window.used_fraction(), Some(1.5));
     }
 
@@ -825,43 +1175,30 @@ mod tests {
             x: 0,
             y: 0,
             width: 32,
-            height: 4,
+            height: 3,
         })
         .unwrap();
         let fit = |state: &State| Layout::new(popup, state.len(), state.viewport());
-        let first = state
-            .rows
-            .iter()
-            .position(|row| row.label == "↻ 1m")
-            .unwrap();
-        state.scroll(Scroll::Rows(first as isize), fit(&state));
         let layout = fit(&state);
         let revision = state.revision();
         state.tick(layout, now);
         assert_eq!(state.revision(), revision);
         assert!((1..=65_000).contains(&state.timeout(100_000, layout, now)));
         state.tick_at(layout, now + Duration::from_secs(70), now_ms + 70_000);
-        assert_eq!(state.rows[first].label, "Reset due");
-        assert!(state.rows.iter().any(|row| row.label == "↻ <1m"));
+        assert_eq!(state.summary[0].compact.as_ref().unwrap().trailing, "due");
+        assert_eq!(state.summary[1].compact.as_ref().unwrap().trailing, "<1m");
+        assert_eq!(state.summary[0].value, "75%");
         assert_eq!(
             state.timeout(1000, layout, now + Duration::from_secs(70)),
             1000
         );
-        assert!(
-            state
-                .rows
-                .iter()
-                .any(|row| row.label == "first" && row.value == "25 % left")
-        );
         state.scroll(Scroll::Last, layout);
         state.tick_at(fit(&state), now + Duration::from_secs(70), now_ms + 70_000);
-        assert_eq!(
+        assert!(
             state
-                .rows
+                .summary
                 .iter()
-                .filter(|row| row.label == "Reset due")
-                .count(),
-            2
+                .all(|row| row.compact.as_ref().unwrap().trailing == "due")
         );
     }
 
@@ -904,9 +1241,12 @@ mod tests {
                 })
                 .map(|row| row.label.as_str())
                 .collect();
-            assert_eq!(
-                notes.join(" ").split_whitespace().collect::<String>(),
-                note.split_whitespace().collect::<String>()
+            assert!(
+                notes
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains(&note.split_whitespace().collect::<String>())
             );
             assert!(
                 notes

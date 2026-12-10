@@ -31,6 +31,7 @@
 
 - Prefer newer native quota observations over older live publishers; keep selected retired data stale and muted.
 - Keep fresh quota severity colors without a native relevance filter; provider-only selections mute other providers without inventing account association.
+- Compact sidebar quotas to one normalized icon/amount/time row per native window, with complete facts behind shared summary/details disclosure. Keep banked-reset inventory and next expiry distinct from quota refill, and center first-row titles on full-width fancy or borderless tinted plain cards (#210).
 
 - Include the release tag in downloadable APK and macOS package filenames so different versions can coexist.
 - Publish optimized, non-debuggable Android APKs with the existing signing identity and lowercase `bkpr` launcher label.
