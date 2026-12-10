@@ -1,6 +1,7 @@
 //! Launch-local native conversation hooks; Claude alone produces semantic status.
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,6 +14,61 @@ use super::{
 };
 
 const MAX_CALLBACK_BYTES: u64 = 1024 * 1024;
+
+/// Relative native usage plugin root shared by immutable and private bundles.
+pub(super) const USAGE_PLUGIN: &str = "usage-plugin";
+
+/// Data-only native mod assets; no footer, permissions or user settings.
+pub(super) const USAGE_FILES: &[(&str, &[u8])] = &[
+    (
+        ".claude-plugin/plugin.json",
+        concat!(
+            r#"{"name":"bkpr-native-usage","version":""#,
+            env!("CARGO_PKG_VERSION"),
+            r#"","description":"Native Bkpr usage observations","license":"MIT"}"#
+        )
+        .as_bytes(),
+    ),
+    (
+        "claude/mod-usage.js",
+        include_bytes!("../../../../integration/claude/mod-usage.js"),
+    ),
+    (
+        "types/index.d.ts",
+        include_bytes!("../../../../integration/claude/usage-state.d.ts"),
+    ),
+    (
+        "shared/usage.ts",
+        include_bytes!("../../../../integration/shared/usage.ts"),
+    ),
+];
+
+/// Bind the data-only native mod to this bundle's exact callback executable.
+pub(super) fn usage_entry(program: &Path) -> Result<String> {
+    let program = serde_json::to_string(
+        program
+            .to_str()
+            .context("Claude callback path is not UTF-8")?,
+    )?;
+    Ok(format!(
+        "import {{ registerUsage }} from '../claude/mod-usage.js';\nexport default (on) => registerUsage(on, {program});\n"
+    ))
+}
+
+fn write_usage_plugin(root: &Path, program: &Path) -> Result<()> {
+    let write = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = root.join(name);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().context("native mod asset has no parent")?)?;
+        assets::write_private(&path, bytes)
+    };
+    for (name, bytes) in USAGE_FILES {
+        write(name, bytes)?;
+    }
+    write("hooks/register.js", usage_entry(program)?.as_bytes())
+}
 
 struct ArgumentPlan {
     settings: Option<(usize, bool)>,
@@ -286,6 +342,7 @@ fn compose_launch(
     mut settings: Value,
     program: &Path,
     installation: Option<&Path>,
+    usage_plugin: &Path,
     resolve_mcp: impl FnOnce(&Value, &Value) -> install::ClaudeMcp,
 ) -> Result<()> {
     let registration = (!plan.external_mcp_config
@@ -313,6 +370,13 @@ fn compose_launch(
     } else {
         plan.insert_at
     };
+    arguments.splice(
+        insertion..insertion,
+        [
+            OsString::from("--plugin-dir"),
+            usage_plugin.as_os_str().to_owned(),
+        ],
+    );
     if let Some(registration) = registration
         && (defaults || installation.is_none() && mcp != install::ClaudeMcp::Native)
     {
@@ -348,26 +412,29 @@ pub(super) fn launch(executable: PathBuf, mut arguments: Vec<OsString>) -> Resul
     let runtime = install::claude_runtime()?;
     let installed = runtime.installation.as_ref();
     let capture = Capture::begin(HarnessKind::Claude)?;
+    let inbox = assets::private_directory("bkpr-claude-")?;
+    let credentials = inbox.path().join("capture.json");
+    assets::write_credentials(&capture, &credentials)?;
+    let usage_plugin = installed
+        .map(|install| install.root.join(USAGE_PLUGIN))
+        .unwrap_or_else(|| inbox.path().join(USAGE_PLUGIN));
+    if installed.is_none() {
+        write_usage_plugin(&usage_plugin, &capture.program)?;
+    }
     compose_launch(
         &mut arguments,
         plan,
         settings,
         &capture.program,
         installed.map(|install| install.manifest.as_path()),
+        &usage_plugin,
         |settings, registration| runtime.mcp_policy(settings, registration),
     )?;
-    let inbox = assets::private_directory("bkpr-claude-")?;
-    let credentials = inbox.path().join("capture.json");
-    if installed.is_some() {
-        assets::write_credentials(&capture, &credentials)?;
-    }
     let mut command = Command::new(executable);
     scrub(&mut command);
     capture.apply(&mut command);
     command.env("BKPR_CLAUDE_INBOX_DIR", inbox.path());
-    if installed.is_some() {
-        command.env("BKPR_INTEGRATION_FILE", credentials);
-    }
+    command.env("BKPR_INTEGRATION_FILE", credentials);
     command.args(arguments);
     let result = run_managed(&mut command, &capture);
     drop(inbox);
@@ -544,6 +611,7 @@ mod tests {
     fn grants_require_a_launch_pinned_registration_and_preserve_native_arguments() -> Result<()> {
         let program = Path::new("/absolute/bkpr");
         let manifest = Path::new("/owned/manifest.json");
+        let usage_plugin = Path::new("/owned/usage-plugin");
         let literal = args(&[
             "--settings={\"permissions\":{\"ask\":[\"mcp__bkpr__channel_create\"]}}",
             "--",
@@ -560,6 +628,7 @@ mod tests {
                 native_settings,
                 program,
                 installation,
+                usage_plugin,
                 |_, mcp| {
                     assert_eq!(*mcp, registration);
                     install::ClaudeMcp::Approve
@@ -584,7 +653,8 @@ mod tests {
             assert_eq!(argv[1], "--mcp-config");
             let mcp: Value = serde_json::from_str(argv[2].to_str().unwrap())?;
             assert_eq!(mcp["mcpServers"]["bkpr"], registration);
-            assert_eq!(&argv[3..], &literal[1..]);
+            let delimiter = argv.iter().position(|value| value == "--").unwrap();
+            assert_eq!(&argv[delimiter..], &literal[1..]);
         }
         for native in [
             args(&["--mcp-config=/user/mcp.json"]),
@@ -601,9 +671,10 @@ mod tests {
                 json!({}),
                 program,
                 Some(manifest),
+                usage_plugin,
                 |_, _| unreachable!(),
             )?;
-            assert_eq!(argv, native);
+            assert_eq!(&argv[..native.len()], &native);
         }
         let mut argv = args(&["--mcp-config", "/user/mcp.json"]);
         let plan = argument_plan(&argv).unwrap();
@@ -613,6 +684,7 @@ mod tests {
             json!({}),
             program,
             None,
+            usage_plugin,
             |_, _| unreachable!(),
         )?;
         assert_eq!(&argv[..2], &args(&["--mcp-config", "/user/mcp.json"]));
@@ -629,9 +701,12 @@ mod tests {
             native_settings,
             program,
             Some(manifest),
+            usage_plugin,
             |_, _| install::ClaudeMcp::Native,
         )?;
-        assert_eq!(argv, literal);
+        assert_eq!(argv[0], literal[0]);
+        let delimiter = argv.iter().position(|value| value == "--").unwrap();
+        assert_eq!(&argv[delimiter..], &literal[1..]);
         Ok(())
     }
 
