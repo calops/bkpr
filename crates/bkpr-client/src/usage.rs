@@ -43,6 +43,7 @@ struct DisplayRow {
     deadline: Option<Instant>,
     compact: Option<Compact>,
     leading_icon: Option<Icon<'static>>,
+    deemphasized: bool,
 }
 
 impl DisplayRow {
@@ -57,6 +58,7 @@ impl DisplayRow {
             deadline: None,
             compact: None,
             leading_icon: None,
+            deemphasized: false,
         }
     }
     fn identified(
@@ -73,6 +75,7 @@ impl DisplayRow {
     fn row(&self) -> Row<'_> {
         if let Some(compact) = &self.compact {
             return Row::Metric {
+                deemphasized: self.deemphasized,
                 icon: compact.icon,
                 label: &self.label,
                 value: &self.value,
@@ -88,12 +91,14 @@ impl DisplayRow {
         }
         match self.fraction {
             Some(fraction) => Row::Gauge {
+                deemphasized: self.deemphasized,
                 fraction,
                 label: &self.label,
                 role: self.gauge_role,
                 label_role: self.role,
             },
             None => Row::Text {
+                deemphasized: self.deemphasized,
                 icon: self.leading_icon,
                 label: &self.label,
                 value: &self.value,
@@ -472,9 +477,11 @@ impl State {
                 ));
             }
             for (_, (source, _, window)) in windows {
+                let full_start = self.rows.len();
+                let deemphasized = source.live && !relevant;
                 let fraction = window.used_fraction();
                 let role = if source.live { Role::Base } else { Role::Muted };
-                let severity = if !relevant || !source.live {
+                let severity = if !source.live {
                     Role::Muted
                 } else {
                     match self.thresholds.classify(fraction) {
@@ -510,6 +517,7 @@ impl State {
                     DisplayRow::text(window_caption(window), amount(window, true), role);
                 summary.fraction = fraction;
                 summary.gauge_role = severity;
+                summary.deemphasized = deemphasized;
                 let banked = matches!(window.unit, UsageUnit::Resets {});
                 summary.clock = Some(if banked {
                     Clock::Expiry(window.next_expiry_at_ms)
@@ -564,7 +572,11 @@ impl State {
                         leading_icon: None,
                         deadline: None,
                         compact: None,
+                        deemphasized,
                     });
+                }
+                for row in &mut self.rows[full_start..] {
+                    row.deemphasized = deemphasized;
                 }
             }
         }
@@ -1192,12 +1204,14 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 2);
         assert!(
-            rows.iter()
-                .any(|row| row.value == "75%" && row.gauge_role == Role::Warning)
+            rows.iter().any(|row| row.value == "75%"
+                && row.gauge_role == Role::Warning
+                && !row.deemphasized)
         );
         assert!(
-            rows.iter()
-                .any(|row| row.value == "50%" && row.gauge_role == Role::Muted)
+            rows.iter().any(|row| row.value == "50%"
+                && row.gauge_role == Role::Warning
+                && row.deemphasized)
         );
         assert!(rows.iter().all(|row| row.role == Role::Base));
         let mut snapshot = state.snapshot.take().unwrap();
@@ -1208,7 +1222,7 @@ mod tests {
                 .summary
                 .iter()
                 .filter(|row| row.fraction.is_some())
-                .all(|row| row.gauge_role == Role::Warning)
+                .all(|row| row.gauge_role == Role::Warning && !row.deemphasized)
         );
     }
 
@@ -1235,7 +1249,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
-                .filter(|row| row.gauge_role == Role::Warning)
+                .filter(|row| row.gauge_role == Role::Warning && !row.deemphasized)
                 .count(),
             1
         );
@@ -1521,24 +1535,45 @@ mod tests {
                 .summary
                 .iter()
                 .filter(|row| row.compact.is_some())
-                .map(|row| row.gauge_role)
+                .map(|row| (row.gauge_role, row.deemphasized))
                 .collect::<Vec<_>>()
         };
         for focus in [None, Some("shell")] {
             state.focus(focus);
-            assert_eq!(roles(&state), [Role::Warning; 3]);
+            assert_eq!(roles(&state), [(Role::Warning, false); 3]);
         }
         state.focus(Some("one"));
-        assert_eq!(roles(&state), [Role::Warning, Role::Muted, Role::Muted]);
+        assert_eq!(
+            roles(&state),
+            [
+                (Role::Warning, false),
+                (Role::Warning, true),
+                (Role::Warning, true)
+            ]
+        );
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active[0].account_id = None;
         state.update(snapshot);
-        assert_eq!(roles(&state), [Role::Warning, Role::Warning, Role::Muted]);
+        assert_eq!(
+            roles(&state),
+            [
+                (Role::Warning, false),
+                (Role::Warning, false),
+                (Role::Warning, true)
+            ]
+        );
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active.clear();
         snapshot.sources[1].live = false;
         state.update(snapshot);
-        assert_eq!(roles(&state), [Role::Warning, Role::Muted, Role::Warning]);
+        assert_eq!(
+            roles(&state),
+            [
+                (Role::Warning, false),
+                (Role::Muted, false),
+                (Role::Warning, false)
+            ]
+        );
     }
 
     #[test]
