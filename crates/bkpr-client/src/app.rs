@@ -419,6 +419,7 @@ struct GuideKey {
     sidebar_columns: u16,
     availability: crate::keyguide::Availability,
     management_pending: bool,
+    usage_present: bool,
     resize_hint: Option<&'static str>,
 }
 #[derive(Default)]
@@ -1554,20 +1555,27 @@ impl App {
         let availability =
             crate::keyguide::Availability::new(context, |action| self.supports_action(action));
         let sidebar_columns = self.screen_geometry(size).0.width;
-        let max_columns = sidebar_columns;
+        let max_columns = if self.chrome_graphics_enabled && self.fancy_chrome_available {
+            size.cols
+        } else {
+            sidebar_columns
+        };
         let key = GuideKey {
             context,
             max_columns,
             rows: size.rows,
             sidebar_columns,
             availability,
+            usage_present: self.usage.len() != 0,
             management_pending: !self.management.is_empty(),
             resize_hint: self.resize_hint(),
         };
         if self.guide.key != Some(key) {
-            let available = size.rows.saturating_sub(6);
+            let available = size.rows.saturating_sub(6 * u16::from(key.usage_present));
             let tree_rows = available.div_ceil(2).min(4);
-            let max_rows = available.saturating_sub(tree_rows).saturating_sub(3) as usize;
+            let max_rows = available
+                .saturating_sub(tree_rows)
+                .saturating_sub(popup::Layout::height(0)) as usize;
             let notice = self.resize_hint().or_else(|| {
                 (!self.management.is_empty())
                     .then_some("Operation pending; other panes remain interactive")
@@ -1592,10 +1600,11 @@ impl App {
         popup::Layout::bottom(
             Rect {
                 y: 0,
+                width: size.cols.saturating_sub(sidebar.x),
                 height: size.rows,
                 ..sidebar
             },
-            sidebar.width,
+            self.guide.content.columns,
             size.rows,
             self.guide.content.expanded.len(),
         )
@@ -7271,10 +7280,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             )?;
             app.validate_resize(size);
             app.flush_resize()?;
-            app.refresh_guide(size);
             app.refresh_usage_focus();
             app.usage
                 .columns(popup::Layout::body_width(app.screen_geometry(size).0.width));
+            app.refresh_guide(size);
             let guide_rows = app.guide_rows(size);
             let preset = app.theme.supported_preset(app.colors.truecolor);
             let previewing_inferred = app.colors.truecolor
@@ -10600,7 +10609,7 @@ pub(super) mod tests {
         let sidebar = app.screen_geometry(narrow).0;
         app.fancy_chrome_available = true;
         app.refresh_guide(narrow);
-        assert!(app.guide_geometry(narrow).unwrap().width <= sidebar.width);
+        assert!(app.guide_geometry(narrow).unwrap().width > sidebar.width);
         app.chrome_graphics_enabled = false;
         app.refresh_guide(narrow);
         let guide = app.guide_geometry(narrow).unwrap();

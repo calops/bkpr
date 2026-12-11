@@ -1,11 +1,12 @@
 //! Bounded retained popup surfaces with one layout and automatic plain/graphical chrome.
 use crate::decoration::{DecorationGeometry, DecorationStyle};
 use crate::graphics::SvgGraphics;
+use crate::window::{self, Border, PopupRim};
 use crate::{
     Rect, Role, RoleSpan, SurfaceContent, Theme, blank, caption_prefix, graphics_frame,
     metric_card, text,
 };
-use bkpr_protocol::{Frame, ImageKey, Size};
+use bkpr_protocol::{ColorSource, Frame, ImageKey, Size};
 
 /// Shared untitled body geometry, including the complete graphical ownership clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,17 +22,17 @@ impl Layout {
         width.saturating_sub(2 * Self::inset(width))
     }
 
-    /// Natural height for body rows and the bottom lip.
+    /// Natural height for body rows and the two framing rows.
     pub fn height(rows: usize) -> u16 {
-        rows.saturating_add(1).min(usize::from(u16::MAX)) as u16
+        rows.saturating_add(2).min(usize::from(u16::MAX)) as u16
     }
 
     fn inset(width: u16) -> u16 {
-        u16::from(width > 2)
+        if width >= 8 { 2 } else { 1 }
     }
 
     /// Place against the bottom of `area`; no text, hit region or shadow may escape it.
-    /// Returns `None` when a complete content row and bottom lip cannot fit.
+    /// Returns `None` when a complete body row and frame cannot fit.
     pub fn bottom(area: Rect, width: u16, max_height: u16, rows: usize) -> Option<Self> {
         if rows == 0 {
             return None;
@@ -47,17 +48,17 @@ impl Layout {
     }
 
     /// Derive the same content and hit geometry from an already bounded footprint.
-    /// Returns `None` when fewer than three columns or two rows are available.
+    /// Returns `None` when fewer than four columns or three rows are available.
     pub fn new(outer: Rect) -> Option<Self> {
-        if outer.width < 3 || outer.height < 2 {
+        if outer.width < 4 || outer.height < 3 {
             return None;
         }
         let inset = Self::inset(outer.width);
         let interior = Rect {
             x: outer.x.saturating_add(inset),
-            y: outer.y,
+            y: outer.y.saturating_add(1),
             width: Self::body_width(outer.width),
-            height: outer.height - 1,
+            height: outer.height - 2,
         };
         let body = interior;
         Some(Self {
@@ -75,7 +76,7 @@ impl Layout {
     pub fn body(self) -> Rect {
         self.body
     }
-    /// Content rectangle excluding the chrome and bottom lip.
+    /// Content rectangle excluding the surrounding frame.
     pub fn interior(self) -> Rect {
         self.interior
     }
@@ -134,18 +135,22 @@ impl<'a> RenderContext<'a> {
             return false;
         }
         let outer = layout.outer;
+        let body = layout.body;
+        // The text box owns whole cells; the rounded face extends only a
+        // half cell's width beyond it, even above and below tall cells.
+        let padding = i64::from(cw.div_ceil(2).min(ch));
         let placed = self.graphics.decorate_window_with_geometry(
             frame,
             outer,
             style,
             1,
-            &[],
+            &[body],
             DecorationGeometry {
                 bounds_px: [
-                    i64::from(outer.x) * i64::from(cw),
-                    i64::from(outer.y) * i64::from(ch),
-                    (i64::from(outer.x) + i64::from(outer.width)) * i64::from(cw),
-                    (i64::from(outer.y) + i64::from(outer.height)) * i64::from(ch),
+                    i64::from(body.x) * i64::from(cw) - padding,
+                    i64::from(body.y) * i64::from(ch) - padding,
+                    (i64::from(body.x) + i64::from(body.width)) * i64::from(cw) + padding,
+                    (i64::from(body.y) + i64::from(body.height)) * i64::from(ch) + padding,
                 ],
                 clip_px: [
                     u32::from(outer.x) * cw,
@@ -307,6 +312,17 @@ impl Popup {
             cell.hyperlink = None;
             cell.style.clone_from(theme.style(Role::Panel));
         }
+        if !self.graphical
+            && PopupRim::between(
+                theme.background(Role::Panel, false),
+                ColorSource::Rgb(background),
+            ) == PopupRim::Outline
+        {
+            for (area, row, _) in window::border_rows(size, "", Border::Rounded) {
+                text(&mut self.frame, area.x, area.y, &row, false);
+                style(&mut self.frame, area, theme, Role::Border);
+            }
+        }
         if !trailing.is_empty() {
             label(
                 &mut self.frame,
@@ -339,7 +355,7 @@ impl Popup {
     pub fn effects(&self) -> &Frame {
         &self.effects
     }
-    /// Project the rounded face's text or the complete borderless tinted fallback.
+    /// Project the rounded face's text or the complete plain fallback.
     pub fn content(&self) -> SurfaceContent<'_> {
         if self.graphical {
             SurfaceContent::CellsClipped(
@@ -397,6 +413,28 @@ fn style(frame: &mut Frame, area: Rect, theme: &Theme, role: Role) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_reserves_the_original_gutters_around_its_text() {
+        let area = Rect {
+            x: 4,
+            y: 3,
+            width: 38,
+            height: 20,
+        };
+        let layout = Layout::bottom(area, area.width, area.height, 3).unwrap();
+        assert_eq!(
+            layout.body(),
+            Rect {
+                x: 6,
+                y: 19,
+                width: 34,
+                height: 3,
+            }
+        );
+        assert_eq!(layout.outer().y + layout.outer().height, 23);
+        assert_eq!(layout.placement().content, layout.body());
+    }
 
     #[test]
     fn complete_popup_footprints_stay_inside_narrow_sidebar_bounds() {
