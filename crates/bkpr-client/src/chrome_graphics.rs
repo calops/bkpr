@@ -762,6 +762,7 @@ mod tests {
             layout,
             1,
             [metric_card::Row::Text {
+                icon: None,
                 label: "5h",
                 value: "34% used",
                 role: Role::Success,

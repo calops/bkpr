@@ -1,12 +1,25 @@
 //! Scrollable, variable-height metric cards with caller-owned labels and semantic ink.
 use crate::{Rect, Role, Theme, caption_prefix, popup, text, text_width};
-use bkpr_protocol::Frame;
+use bkpr_protocol::{ColorSource, Frame};
+
+/// An identifying glyph with caller-owned palette fallback and optional catalog color.
+#[derive(Clone, Copy, Debug)]
+pub struct Icon<'a> {
+    /// Trusted identifying glyph.
+    pub glyph: &'a str,
+    /// Semantic fallback when truecolor or the actual face is unknown.
+    pub role: Role,
+    /// Optional source color, contrast-normalized against the actual face.
+    pub color: Option<[u8; 3]>,
+}
 
 /// One sanitized display row; no provider, account or measurement policy lives here.
 #[derive(Clone, Copy, Debug)]
 pub enum Row<'a> {
     /// A left caption and a right-aligned value. Values take priority when space is narrow.
     Text {
+        /// Optional leading identity, painted independently from ordinary text.
+        icon: Option<Icon<'a>>,
         /// Trusted single-line caption.
         label: &'a str,
         /// Trusted single-line value.
@@ -20,17 +33,23 @@ pub enum Row<'a> {
         fraction: f64,
         /// Trusted single-line caption, such as a reset time.
         label: &'a str,
-        /// Caller-selected semantic ink for the filled portion and caption.
+        /// Caller-selected semantic ink for the filled portion.
         role: Role,
+        /// Caller-selected caption ink, independent of the filled portion.
+        label_role: Role,
     },
     /// One compact metric: identifying icon, caption/status, amount, optional gauge and trailing time.
     Metric {
-        /// Trusted identifying glyph at the left edge.
-        icon: &'a str,
+        /// Leading identity, painted independently from the metric severity.
+        icon: Icon<'a>,
         /// Short normalized caption.
         label: &'a str,
         /// Compact native amount or normalized used percentage.
         value: &'a str,
+        /// Amount/percentage ink selected independently from surrounding text.
+        value_role: Role,
+        /// Filled track ink selected independently from its caption and amount.
+        gauge_role: Role,
         /// Caller-supplied state badges, retained when the caption must clip.
         state: &'a str,
         /// Semantic ink for state badges, independent of amount severity.
@@ -39,7 +58,9 @@ pub enum Row<'a> {
         fraction: Option<f64>,
         /// Bare right-aligned relative time or unknown marker.
         trailing: &'a str,
-        /// Caller-selected semantic ink.
+        /// Relative-time ink; unknown/stale time may be muted without changing the amount.
+        trailing_role: Role,
+        /// Caption ink, independent of every other metric column.
         role: Role,
     },
 }
@@ -165,7 +186,6 @@ impl Layout {
 struct Columns {
     icon: Rect,
     caption: Rect,
-    state: Rect,
     value: Rect,
     track: Rect,
     trailing: Rect,
@@ -174,7 +194,7 @@ struct Columns {
 
 impl Columns {
     fn new<'a>(bounds: Rect, rows: impl Iterator<Item = Row<'a>>) -> Self {
-        let (mut icon, mut caption, mut state, mut value) = (0, 0, 0, 0);
+        let (mut icon, mut caption, mut value) = (0, 0, 0);
         let mut gauge_caption = 0;
         for row in rows {
             if let Row::Metric {
@@ -185,9 +205,8 @@ impl Columns {
                 ..
             } = row
             {
-                icon = icon.max(text_width(i));
-                caption = caption.max(text_width(l));
-                state = state.max(text_width(s));
+                icon = icon.max(text_width(i.glyph));
+                caption = caption.max(text_width(l) + text_width(s));
                 value = value.max(text_width(v));
             }
             if let Row::Gauge { label, .. } = row {
@@ -196,13 +215,10 @@ impl Columns {
         }
         let width = bounds.width;
         let icon = (icon.min(usize::from(width))) as u16;
-        let trailing = (width / 4).clamp(3, 6).min(width.saturating_sub(icon + 1));
+        let trailing = (width / 4).clamp(5, 6).min(width.saturating_sub(icon + 1));
         let caption = caption.min(usize::from((width / 3).max(2))) as u16;
-        let state = state.min(usize::from(
-            width.saturating_sub(icon + trailing + caption + 3),
-        )) as u16;
         let value = value.min(usize::from(
-            width.saturating_sub(icon + caption + state + trailing + 3),
+            width.saturating_sub(icon + caption + trailing + 3),
         )) as u16;
         let column = |x, width| Rect {
             x: bounds.x + x,
@@ -211,15 +227,13 @@ impl Columns {
             height: 1,
         };
         let caption_x = icon + u16::from(icon > 0);
-        let state_x = caption_x + caption;
-        let value_x = state_x + state + 1;
+        let value_x = caption_x + caption + 1;
         let track_x = value_x + value + 1;
         let trailing_x = width - trailing;
         let track = trailing_x.saturating_sub(track_x + 1);
         Self {
             icon: column(0, icon),
             caption: column(caption_x, caption),
-            state: column(state_x, state),
             value: column(value_x, value),
             track: column(track_x, if track >= 4 { track } else { 0 }),
             trailing: column(trailing_x, trailing),
@@ -247,6 +261,7 @@ where
         };
         match row {
             Row::Text {
+                icon,
                 label: caption,
                 value,
                 role,
@@ -258,19 +273,35 @@ where
                     ..bounds
                 };
                 label(cells, theme, value_bounds, value, role, 0);
-                label(
-                    cells,
-                    theme,
-                    bounds,
-                    caption,
-                    role,
-                    width.saturating_add(u16::from(width > 0)),
-                );
+                let mut caption_bounds = Rect {
+                    width: bounds
+                        .width
+                        .saturating_sub(width.saturating_add(u16::from(width > 0))),
+                    ..bounds
+                };
+                if let Some(icon) = icon {
+                    let icon_width =
+                        text_width(icon.glyph).min(usize::from(caption_bounds.width)) as u16;
+                    paint_icon(
+                        cells,
+                        theme,
+                        Rect {
+                            width: icon_width,
+                            ..caption_bounds
+                        },
+                        icon,
+                    );
+                    let used = icon_width.saturating_add(1).min(caption_bounds.width);
+                    caption_bounds.x += used;
+                    caption_bounds.width -= used;
+                }
+                label(cells, theme, caption_bounds, caption, role, 0);
             }
             Row::Gauge {
                 fraction,
                 label: caption,
                 role,
+                label_role,
             } => {
                 let caption_width = columns.gauge_caption;
                 let gauge_width = bounds
@@ -295,7 +326,7 @@ where
                         ..bounds
                     },
                     caption,
-                    role,
+                    label_role,
                     0,
                 );
             }
@@ -303,19 +334,43 @@ where
                 icon,
                 label: caption,
                 value,
+                value_role,
+                gauge_role,
                 state,
                 state_role,
                 fraction,
                 trailing,
+                trailing_role,
                 role,
             } => {
                 let at = |column: Rect| Rect {
                     y: bounds.y,
                     ..column
                 };
-                label(cells, theme, at(columns.icon), icon, role, 0);
-                clipped_label(cells, theme, at(columns.caption), caption, role);
-                label(cells, theme, at(columns.state), state, state_role, 0);
+                paint_icon(cells, theme, at(columns.icon), icon);
+                let state_width = text_width(state).min(usize::from(columns.caption.width)) as u16;
+                clipped_label(
+                    cells,
+                    theme,
+                    Rect {
+                        width: columns.caption.width - state_width,
+                        ..at(columns.caption)
+                    },
+                    caption,
+                    role,
+                );
+                label(
+                    cells,
+                    theme,
+                    Rect {
+                        x: columns.caption.x + columns.caption.width - state_width,
+                        width: state_width,
+                        ..at(columns.caption)
+                    },
+                    state,
+                    state_role,
+                    0,
+                );
                 let value_width = text_width(value).min(usize::from(columns.value.width)) as u16;
                 clipped_label(
                     cells,
@@ -326,7 +381,7 @@ where
                         ..at(columns.value)
                     },
                     value,
-                    role,
+                    value_role,
                 );
                 let time_width =
                     text_width(trailing).min(usize::from(columns.trailing.width)) as u16;
@@ -339,12 +394,32 @@ where
                         ..at(columns.trailing)
                     },
                     trailing,
-                    role,
+                    trailing_role,
                 );
                 if let Some(fraction) = fraction {
-                    gauge(cells, theme, at(columns.track), fraction, role);
+                    gauge(cells, theme, at(columns.track), fraction, gauge_role);
                 }
             }
+        }
+    }
+}
+
+fn paint_icon(cells: &mut Frame, theme: &Theme, bounds: Rect, icon: Icon<'_>) {
+    label(cells, theme, bounds, icon.glyph, icon.role, 0);
+    if let Some(source) = icon.color
+        && let Some(row) = cells.rows.get_mut(usize::from(bounds.y))
+        && let Some(span) = row
+            .cells
+            .get_mut(usize::from(bounds.x)..usize::from(bounds.x + bounds.width))
+        && let Some(rgb) = span
+            .first()
+            .and_then(|cell| theme.icon_ink(source, cell.style.background_source))
+    {
+        for cell in span {
+            cell.style.foreground = rgb;
+            cell.style.foreground_source = ColorSource::Rgb(rgb);
+            cell.style.faint = false;
+            cell.style.inverse = false;
         }
     }
 }
@@ -422,7 +497,98 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 mod tests {
     use super::*;
     #[test]
+    fn eighteen_body_cells_keep_resets_count_and_complete_numeric_countdowns() {
+        let width = 18 + 22 - popup::Layout::body_width(22);
+        let height = popup::Layout::height(2);
+        let mut frame = crate::blank(bkpr_protocol::Size {
+            cols: width,
+            rows: height,
+            cell_width: 10,
+            cell_height: 20,
+        });
+        let popup = popup::Layout::new(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+        .unwrap();
+        assert_eq!(popup.body().width, 18);
+        let layout = Layout::new(popup, 2, Viewport::default());
+        let rows = [
+            Row::Metric {
+                icon: Icon {
+                    glyph: "\u{ec81}",
+                    role: Role::Success,
+                    color: None,
+                },
+                label: "Resets",
+                value: "3",
+                state: "",
+                state_role: Role::Muted,
+                fraction: None,
+                trailing: "1h59m",
+                role: Role::Base,
+                value_role: Role::Base,
+                gauge_role: Role::Muted,
+                trailing_role: Role::Base,
+            },
+            Row::Metric {
+                icon: Icon {
+                    glyph: "\u{ec82}",
+                    role: Role::Warning,
+                    color: None,
+                },
+                label: "5h",
+                value: "25%",
+                state: "!",
+                state_role: Role::Warning,
+                fraction: Some(0.25),
+                trailing: "1h59m",
+                role: Role::Base,
+                value_role: Role::Success,
+                gauge_role: Role::Success,
+                trailing_role: Role::Base,
+            },
+        ];
+        paint(&mut frame, &Theme::default(), layout, rows);
+        let line = |y: usize| {
+            frame.rows[y]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        let y = usize::from(popup.body().y);
+        assert!(line(y).contains("Resets"));
+        assert!(line(y).contains('3'));
+        assert!(line(y).trim_end().ends_with("1h59m"));
+        assert!(line(y + 1).contains("25%"));
+        assert!(line(y + 1).contains('!'));
+        assert!(line(y + 1).trim_end().ends_with("1h59m"));
+    }
+
+    #[test]
     fn mixed_amounts_and_times_share_track_ends_and_only_the_unfilled_track_is_faint() {
+        let mut theme = Theme::default();
+        theme.update(&crate::ColorProbe::default(), 0, |_| {
+            let mut base = std::array::from_fn(|_| crate::default_style());
+            for (role, foreground) in [
+                (Role::Base, [240, 240, 240]),
+                (Role::Muted, [100, 100, 100]),
+                (Role::Success, [0, 220, 0]),
+                (Role::Warning, [240, 180, 0]),
+                (Role::Error, [240, 0, 0]),
+            ] {
+                base[role as usize].foreground = foreground;
+                base[role as usize].foreground_source = ColorSource::Rgb(foreground);
+            }
+            crate::theme::ThemeStyles {
+                selected: base.clone(),
+                panel: base.clone(),
+                base,
+            }
+        });
         let mut frame = crate::blank(bkpr_protocol::Size {
             cols: 40,
             rows: 4,
@@ -438,29 +604,43 @@ mod tests {
         .unwrap();
         let rows = [
             Row::Metric {
-                icon: "\u{ec82}",
+                icon: Icon {
+                    glyph: "\u{ec82}",
+                    role: Role::Warning,
+                    color: None,
+                },
                 label: "5h",
                 value: "0%",
                 state: "",
                 state_role: Role::Muted,
                 fraction: Some(0.0),
                 trailing: "<1m",
-                role: Role::Success,
+                role: Role::Base,
+                value_role: Role::Error,
+                gauge_role: Role::Success,
+                trailing_role: Role::Base,
             },
             Row::Metric {
-                icon: "\u{ec82}",
+                icon: Icon {
+                    glyph: "\u{ec82}",
+                    role: Role::Warning,
+                    color: None,
+                },
                 label: "7d",
                 value: "25%",
                 state: "",
                 state_role: Role::Muted,
                 fraction: Some(0.25),
                 trailing: "2d3h",
-                role: Role::Success,
+                role: Role::Base,
+                value_role: Role::Error,
+                gauge_role: Role::Success,
+                trailing_role: Role::Base,
             },
         ];
         paint(
             &mut frame,
-            &Theme::default(),
+            &theme,
             Layout::new(popup, 2, Viewport::default()),
             rows,
         );
@@ -496,6 +676,23 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(percent(1), percent(2));
+        for (glyph, role) in [
+            ("\u{ec82}", Role::Warning),
+            ("%", Role::Error),
+            ("h", Role::Base),
+            ("m", Role::Base),
+        ] {
+            let cell = frame.rows[1]
+                .cells
+                .iter()
+                .find(|cell| cell.text == glyph)
+                .unwrap();
+            assert_eq!(
+                cell.style.foreground,
+                theme.style(role).foreground,
+                "{glyph}"
+            );
+        }
     }
 
     #[test]
@@ -519,13 +716,20 @@ mod tests {
             &Theme::default(),
             layout,
             [Row::Metric {
-                icon: "\u{ec82}",
+                icon: Icon {
+                    glyph: "\u{ec82}",
+                    role: Role::Info,
+                    color: None,
+                },
                 label: "7d",
                 value: "65%",
                 state: "\u{f045a}\u{f033e}",
                 fraction: Some(0.65),
                 trailing: "2d3h",
                 role: Role::Warning,
+                value_role: Role::Warning,
+                gauge_role: Role::Warning,
+                trailing_role: Role::Base,
                 state_role: Role::Muted,
             }],
         );
@@ -595,6 +799,7 @@ mod tests {
             layout,
             [
                 Row::Text {
+                    icon: None,
                     label: "👩‍💻 model",
                     value: "25% left",
                     role: Role::Base,
@@ -603,6 +808,7 @@ mod tests {
                     fraction: f64::NAN,
                     label: "Unknown",
                     role: Role::Muted,
+                    label_role: Role::Muted,
                 },
             ],
         );
