@@ -657,8 +657,8 @@ mod tests {
                     .unwrap(),
             )
         };
-        assert_eq!(span(0), span(1));
-        for row in &frame.rows[..2] {
+        assert_eq!(span(1), span(2));
+        for row in &frame.rows[1..3] {
             for cell in &row.cells {
                 if cell.text == "─" {
                     assert!(cell.style.faint);
@@ -675,14 +675,14 @@ mod tests {
                 .position(|cell| cell.text == "%")
                 .unwrap()
         };
-        assert_eq!(percent(0), percent(1));
+        assert_eq!(percent(1), percent(2));
         for (glyph, role) in [
             ("\u{ec82}", Role::Warning),
             ("%", Role::Error),
             ("h", Role::Base),
             ("m", Role::Base),
         ] {
-            let cell = frame.rows[0]
+            let cell = frame.rows[1]
                 .cells
                 .iter()
                 .find(|cell| cell.text == glyph)
@@ -733,7 +733,7 @@ mod tests {
                 state_role: Role::Muted,
             }],
         );
-        let row: String = frame.rows[0]
+        let row: String = frame.rows[1]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
@@ -742,8 +742,8 @@ mod tests {
             assert!(row.contains(value), "{row:?} lost {value:?}");
         }
         assert!(row.trim_end().ends_with("2d3h"));
-        assert!(layout.content_contains(3, 0));
-        assert!(!layout.content_contains(0, 0));
+        assert!(layout.content_contains(3, 1));
+        assert!(!layout.content_contains(0, 1));
     }
 
     #[test]
@@ -763,12 +763,12 @@ mod tests {
             )
         };
         let layout = fit(40, viewport);
-        assert_eq!(layout.visible(), 0..7);
+        assert_eq!(layout.visible(), 0..6);
         viewport.scroll(Scroll::Last, layout);
         let layout = fit(40, viewport);
-        assert_eq!(layout.visible(), 33..40);
+        assert_eq!(layout.visible(), 34..40);
         viewport.scroll(Scroll::Pages(-1), layout);
-        assert_eq!(fit(40, viewport).visible(), 26..33);
+        assert_eq!(fit(40, viewport).visible(), 28..34);
         assert_eq!(fit(2, viewport).visible(), 0..2);
     }
 
@@ -812,7 +812,7 @@ mod tests {
                 },
             ],
         );
-        let row: String = frame.rows[0]
+        let row: String = frame.rows[1]
             .cells
             .iter()
             .map(|cell| cell.text.as_str())
@@ -820,7 +820,7 @@ mod tests {
         assert!(row.contains("25% left"));
         assert!(!row.contains('👩'));
         assert!(
-            !frame.rows[1]
+            !frame.rows[2]
                 .cells
                 .iter()
                 .any(|cell| matches!(cell.text.as_str(), "━" | "─"))
