@@ -6,7 +6,7 @@ use bkpr_protocol::usage::{
 };
 use bkpr_tui_framework::{
     Role,
-    metric_card::{Layout, Row, Scroll, Viewport},
+    metric_card::{Icon, Layout, Row, Scroll, Viewport},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -25,7 +25,9 @@ enum Clock {
 }
 
 struct Compact {
-    icon: &'static str,
+    icon: Icon<'static>,
+    value_role: Role,
+    trailing_role: Role,
     state: &'static str,
     state_role: Role,
     trailing: String,
@@ -36,9 +38,11 @@ struct DisplayRow {
     value: String,
     fraction: Option<f64>,
     role: Role,
+    gauge_role: Role,
     clock: Option<Clock>,
     deadline: Option<Instant>,
     compact: Option<Compact>,
+    leading_icon: Option<Icon<'static>>,
 }
 
 impl DisplayRow {
@@ -48,9 +52,22 @@ impl DisplayRow {
             value: value.into(),
             fraction: None,
             role,
+            gauge_role: role,
             clock: None,
             deadline: None,
             compact: None,
+            leading_icon: None,
+        }
+    }
+    fn identified(
+        icon: Icon<'static>,
+        label: impl Into<String>,
+        value: impl Into<String>,
+        role: Role,
+    ) -> Self {
+        Self {
+            leading_icon: Some(icon),
+            ..Self::text(label, value, role)
         }
     }
     fn row(&self) -> Row<'_> {
@@ -59,10 +76,13 @@ impl DisplayRow {
                 icon: compact.icon,
                 label: &self.label,
                 value: &self.value,
+                value_role: compact.value_role,
+                gauge_role: self.gauge_role,
                 state: compact.state,
                 state_role: compact.state_role,
                 fraction: self.fraction,
                 trailing: &compact.trailing,
+                trailing_role: compact.trailing_role,
                 role: self.role,
             };
         }
@@ -70,9 +90,11 @@ impl DisplayRow {
             Some(fraction) => Row::Gauge {
                 fraction,
                 label: &self.label,
-                role: self.role,
+                role: self.gauge_role,
+                label_role: self.role,
             },
             None => Row::Text {
+                icon: self.leading_icon,
                 label: &self.label,
                 value: &self.value,
                 role: self.role,
@@ -86,6 +108,11 @@ impl DisplayRow {
                 let relative = RelativeTime::until_reset(at, now_ms);
                 if let Some(compact) = &mut self.compact {
                     compact.trailing.clear();
+                    compact.trailing_role = if relative.is_unknown() {
+                        Role::Muted
+                    } else {
+                        self.role
+                    };
                     if relative.is_unknown() {
                         compact.trailing.push('?');
                     } else if relative.is_due() {
@@ -348,13 +375,14 @@ impl State {
             let multiple = provider_counts[key.provider_id] > 1;
             let relevant = filter.matches(*key);
             let role = if relevant && source.live {
-                provider_role(key.provider_id)
+                Role::Base
             } else {
                 Role::Muted
             };
             let name = clean(&usage.account.provider_name);
-            self.rows.push(DisplayRow::text(
-                format!("{} {name}", provider_icon(key.provider_id)),
+            self.rows.push(DisplayRow::identified(
+                provider_icon(key.provider_id),
+                name,
                 "",
                 role,
             ));
@@ -436,18 +464,22 @@ impl State {
                     UsageObservation::Available { .. } => "No reported windows".into(),
                 };
                 self.rows.push(DisplayRow::text(message, "", Role::Muted));
-                self.summary.push(DisplayRow::text(
-                    format!("{} Unavailable", provider_icon(key.provider_id)),
+                self.summary.push(DisplayRow::identified(
+                    provider_icon(key.provider_id),
+                    "Unavailable",
                     "",
                     Role::Muted,
                 ));
             }
             for (_, (source, _, window)) in windows {
                 let fraction = window.used_fraction();
-                let role = if !relevant || !source.live {
+                let role = if relevant && source.live {
+                    Role::Base
+                } else {
                     Role::Muted
-                } else if matches!(window.unit, UsageUnit::Resets {}) {
-                    Role::Info
+                };
+                let severity = if !relevant || !source.live {
+                    Role::Muted
                 } else {
                     match self.thresholds.classify(fraction) {
                         Some(UsageSeverity::Normal) => Role::Success,
@@ -481,6 +513,7 @@ impl State {
                 let mut summary =
                     DisplayRow::text(window_caption(window), amount(window, true), role);
                 summary.fraction = fraction;
+                summary.gauge_role = severity;
                 let banked = matches!(window.unit, UsageUnit::Resets {});
                 summary.clock = Some(if banked {
                     Clock::Expiry(window.next_expiry_at_ms)
@@ -489,17 +522,21 @@ impl State {
                 });
                 summary.compact = Some(Compact {
                     icon: provider_icon(key.provider_id),
+                    value_role: if !relevant || !source.live || summary.value == "?" {
+                        Role::Muted
+                    } else if matches!(window.unit, UsageUnit::Fraction {}) && fraction.is_some() {
+                        severity
+                    } else {
+                        Role::Base
+                    },
+                    trailing_role: role,
                     state: match (!source.live, window.limited == Some(true)) {
                         (true, true) => "\u{f02da}\u{f033e}",
                         (true, false) => "\u{f02da}",
                         (false, true) => "\u{f033e}",
                         (false, false) => "",
                     },
-                    state_role: if relevant && source.live && window.limited == Some(true) {
-                        Role::Warning
-                    } else {
-                        Role::Muted
-                    },
+                    state_role: role,
                     trailing: String::new(),
                 });
                 self.summary.push(summary);
@@ -507,11 +544,7 @@ impl State {
                     self.rows.push(DisplayRow::text(
                         "Native limit",
                         if limited { "Limited" } else { "Not limited" },
-                        if limited && relevant && source.live {
-                            Role::Warning
-                        } else {
-                            Role::Muted
-                        },
+                        role,
                     ));
                 }
                 for note in &window.notes {
@@ -521,7 +554,7 @@ impl State {
                     );
                 }
                 if banked {
-                    let mut expiry = DisplayRow::text("Next expiry", "", Role::Muted);
+                    let mut expiry = DisplayRow::text("Next expiry", "", role);
                     expiry.clock = Some(Clock::Expiry(window.next_expiry_at_ms));
                     self.rows.push(expiry);
                 } else {
@@ -530,7 +563,9 @@ impl State {
                         value: String::new(),
                         fraction,
                         role,
+                        gauge_role: severity,
                         clock: Some(Clock::Reset(window.resets_at_ms)),
+                        leading_icon: None,
                         deadline: None,
                         compact: None,
                     });
@@ -688,26 +723,17 @@ fn amount(window: &UsageWindow, compact: bool) -> String {
     }
 }
 
-fn provider_icon(provider: &str) -> &'static str {
-    match provider {
-        "anthropic" => "\u{ec82}",
-        "openai" | "openai-codex" => "\u{ec81}",
-        "google" | "google-gemini-cli" | "google-antigravity" => "\u{f1a0}",
-        "github-copilot" | "github" => "\u{ec1e}",
-        "amazon-bedrock" | "amazon" => "\u{f270}",
-        "azure" | "azure-openai" => "\u{ebd8}",
-        _ => "◇",
-    }
-}
-
-fn provider_role(provider: &str) -> Role {
-    match provider {
-        "anthropic" => Role::Warning,
-        "openai" | "openai-codex" => Role::Success,
-        "google" | "google-gemini-cli" | "google-antigravity" => Role::Info,
-        "github-copilot" | "github" => Role::BrightAccent,
-        _ => Role::Accent,
-    }
+fn provider_icon(provider: &str) -> Icon<'static> {
+    let (glyph, role, color) = match provider {
+        "anthropic" => ("\u{ec82}", Role::Warning, Some([217, 119, 87])),
+        "openai" | "openai-codex" => ("\u{ec81}", Role::Success, None),
+        "google" | "google-gemini-cli" | "google-antigravity" => ("\u{f1a0}", Role::Info, None),
+        "github-copilot" | "github" => ("\u{ec1e}", Role::BrightAccent, None),
+        "amazon-bedrock" | "amazon" => ("\u{f270}", Role::Accent, None),
+        "azure" | "azure-openai" => ("\u{ebd8}", Role::Accent, None),
+        _ => ("◇", Role::Accent, None),
+    };
+    Icon { glyph, role, color }
 }
 
 #[cfg(test)]
@@ -762,6 +788,124 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn metric_ink_keeps_brand_and_normal_quantities_separate_from_percentage_severity() {
+        let mut reported = source("one", Some("a"), &["percent", "requests", "bank"]);
+        let UsageObservation::Available { windows, .. } =
+            &mut reported.report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].used = Some(0.84);
+        windows[0].remaining = None;
+        windows[1].unit = UsageUnit::Requests {};
+        windows[1].used = Some(84.0);
+        windows[1].remaining = None;
+        windows[1].limit = Some(100.0);
+        windows[2].unit = UsageUnit::Resets {};
+        windows[2].used = None;
+        windows[2].remaining = Some(3.0);
+        windows[2].limit = None;
+        windows[2].next_expiry_at_ms = Some(1_100_000);
+        for window in windows.iter_mut() {
+            window.duration_seconds = None;
+        }
+        for window in &mut windows[..2] {
+            window.resets_at_ms = Some(1_100_000);
+        }
+        let mut state = State::default();
+        state.focus(Some("one"));
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![reported],
+        });
+        state.rebuild_at(1_000_000, Instant::now());
+        let rows: Vec<_> = state.rows().collect();
+        for (caption, expected_value, expected_gauge) in [
+            ("Quota", Role::Error, Role::Error),
+            ("Requests", Role::Base, Role::Error),
+            ("Resets", Role::Base, Role::Muted),
+        ] {
+            let Row::Metric {
+                icon,
+                role,
+                value_role,
+                gauge_role,
+                trailing_role,
+                ..
+            } = rows
+                .iter()
+                .find(|row| matches!(row, Row::Metric { label, .. } if *label == caption))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(icon.role, Role::Warning);
+            assert_eq!(icon.color, Some([217, 119, 87]));
+            assert_eq!(*role, Role::Base);
+            assert_eq!(*trailing_role, Role::Base);
+            assert_eq!(*value_role, expected_value);
+            assert_eq!(*gauge_role, expected_gauge);
+        }
+        let mut snapshot = state.snapshot.take().unwrap();
+        let UsageObservation::Available { windows, .. } =
+            &mut snapshot.sources[0].report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].used = None;
+        windows[0].resets_at_ms = None;
+        state.update(snapshot);
+        assert!(state.rows().any(|row| matches!(
+            row,
+            Row::Metric {
+                value: "?",
+                trailing: "?",
+                value_role: Role::Muted,
+                trailing_role: Role::Muted,
+                ..
+            }
+        )));
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot.sources[0].live = false;
+        state.update(snapshot);
+        for row in state.rows() {
+            if let Row::Metric {
+                role,
+                icon,
+                value_role,
+                gauge_role,
+                trailing_role,
+                ..
+            } = row
+            {
+                assert_eq!(icon.role, Role::Warning);
+                assert_eq!(icon.color, Some([217, 119, 87]));
+                assert_eq!(
+                    (role, value_role, gauge_role, trailing_role),
+                    (Role::Muted, Role::Muted, Role::Muted, Role::Muted)
+                );
+            }
+        }
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot.sources[0].report.accounts[0].account.provider_id = "openai-codex".into();
+        snapshot.sources[0].report.active[0].provider_id = "openai-codex".into();
+        state.update(snapshot);
+        assert!(state.rows().any(|row| matches!(
+            row,
+            Row::Metric {
+                label: "Resets",
+                icon: Icon {
+                    glyph: "\u{ec81}",
+                    role: Role::Success,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+
     #[test]
     fn compact_windows_normalize_native_vocabulary_and_keep_complete_facts_in_details() {
         let mut reported = source(
@@ -864,7 +1008,10 @@ mod tests {
             state.rebuild_at(1_000_000, now);
             assert_eq!(state.len(), 1);
             assert_eq!(state.summary[0].label, "Resets");
-            assert_eq!(state.summary[0].compact.as_ref().unwrap().icon, "\u{ec81}");
+            assert_eq!(
+                state.summary[0].compact.as_ref().unwrap().icon.glyph,
+                "\u{ec81}"
+            );
             assert_eq!(
                 state.summary[0].value,
                 count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
@@ -917,7 +1064,7 @@ mod tests {
                 .rows
                 .iter()
                 .filter(|row| row.fraction.is_some())
-                .map(|row| row.role)
+                .map(|row| row.gauge_role)
                 .collect::<Vec<_>>(),
             vec![Role::Warning; 4]
         );
@@ -1110,17 +1257,19 @@ mod tests {
         let mut state = State::default();
         state.focus(Some("one"));
         state.update(snapshot.clone());
-        for (label, role) in [
-            ("low", Role::Success),
-            ("warning", Role::Warning),
-            ("critical", Role::Error),
-            ("overage", Role::Error),
+        for (fraction, role) in [
+            (0.499, Role::Success),
+            (0.5, Role::Warning),
+            (0.8, Role::Error),
+            (1.5, Role::Error),
         ] {
             assert!(
                 state
-                    .rows
+                    .summary
                     .iter()
-                    .any(|row| row.label == label && row.role == role)
+                    .any(|row| row.fraction == Some(fraction)
+                        && row.gauge_role == role
+                        && row.compact.as_ref().unwrap().value_role == role)
             );
         }
         let mut custom = State::new(UsageThresholds::new(0.6, 0.9).unwrap());
@@ -1128,15 +1277,15 @@ mod tests {
         custom.update(snapshot);
         assert!(
             custom
-                .rows
+                .summary
                 .iter()
-                .any(|row| row.label == "warning" && row.role == Role::Success)
+                .any(|row| row.fraction == Some(0.5) && row.gauge_role == Role::Success)
         );
         assert!(
             custom
-                .rows
+                .summary
                 .iter()
-                .any(|row| row.label == "critical" && row.role == Role::Warning)
+                .any(|row| row.fraction == Some(0.8) && row.gauge_role == Role::Warning)
         );
     }
 
@@ -1242,16 +1391,16 @@ mod tests {
                     .iter()
                     .all(|line| bkpr_tui_framework::text_width(line) <= usize::from(width))
             );
-            assert_eq!(state.rows[start].role, Role::Success);
+            assert_eq!(state.rows[start].role, Role::Base);
             assert!(
                 state
                     .rows
                     .iter()
-                    .any(|row| row.value == "Limited" && row.role == Role::Warning)
+                    .any(|row| row.value == "Limited" && row.role == Role::Base)
             );
             assert!(state.rows.iter().any(|row| row.label == "Capacity only"
                 && row.value == "1000 requests limit"
-                && row.role == Role::Muted));
+                && row.role == Role::Base));
             assert!(state.rows.iter().any(|row| row.value == "Not limited"));
         }
     }
@@ -1319,7 +1468,7 @@ mod tests {
         state.update(snapshot);
         let row = state.rows.iter().find(|row| row.label == "5h").unwrap();
         assert_eq!(row.value, "80 % left");
-        assert_eq!(row.role, Role::Success);
+        assert_eq!(row.role, Role::Base);
         assert!(!state.rows.iter().any(|row| row.label == "Stale"));
         assert!(
             state
@@ -1334,7 +1483,6 @@ mod tests {
         let second = source("two", Some("b"), &["Anthropic B"]);
         let mut openai = source("openai", Some("c"), &["OpenAI bucket"]);
         openai.report.accounts[0].account.provider_id = "openai".into();
-        openai.report.accounts[0].account.provider_name = "OpenAI".into();
         openai.report.active[0].provider_id = "openai".into();
         let mut state = State::default();
         state.update(UsageSnapshot {
@@ -1342,37 +1490,29 @@ mod tests {
             revision: 1,
             sources: vec![first, second, openai],
         });
-        let role = |state: &State, label: &str| {
+        let roles = |state: &State| {
             state
-                .rows
+                .summary
                 .iter()
-                .find(|row| row.label == label)
-                .unwrap()
-                .role
+                .filter(|row| row.compact.is_some())
+                .map(|row| row.gauge_role)
+                .collect::<Vec<_>>()
         };
         for focus in [None, Some("shell")] {
             state.focus(focus);
-            for label in ["Anthropic A", "Anthropic B", "OpenAI bucket"] {
-                assert_eq!(role(&state, label), Role::Warning);
-            }
+            assert_eq!(roles(&state), [Role::Warning; 3]);
         }
         state.focus(Some("one"));
-        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
-        assert_eq!(role(&state, "Anthropic B"), Role::Muted);
-        assert_eq!(role(&state, "OpenAI bucket"), Role::Muted);
+        assert_eq!(roles(&state), [Role::Warning, Role::Muted, Role::Muted]);
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active[0].account_id = None;
         state.update(snapshot);
-        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
-        assert_eq!(role(&state, "Anthropic B"), Role::Warning);
-        assert_eq!(role(&state, "OpenAI bucket"), Role::Muted);
+        assert_eq!(roles(&state), [Role::Warning, Role::Warning, Role::Muted]);
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active.clear();
         snapshot.sources[1].live = false;
         state.update(snapshot);
-        assert_eq!(role(&state, "Anthropic A"), Role::Warning);
-        assert_eq!(role(&state, "Anthropic B"), Role::Muted);
-        assert_eq!(role(&state, "OpenAI bucket"), Role::Warning);
+        assert_eq!(roles(&state), [Role::Warning, Role::Muted, Role::Warning]);
     }
 
     #[test]
