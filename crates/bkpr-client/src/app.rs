@@ -1648,6 +1648,10 @@ impl App {
     }
 
     fn refresh_usage_focus(&mut self) {
+        if self.chat.visible() {
+            self.usage.focus(None);
+            return;
+        }
         let launch = self
             .state
             .focused
