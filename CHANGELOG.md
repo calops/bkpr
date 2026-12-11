@@ -1,3 +1,9 @@
+## [0.15.0](https://github.com/calops/bkpr/compare/v0.14.0...v0.15.0) (2026-12-11)
+
+### Features
+
+* **tui:** render readable Markdown in workspace channels ([#220](https://github.com/calops/bkpr/issues/220)) ([c439c5d](https://github.com/calops/bkpr/commit/c439c5d2b175d5a0cf5ee812dfc5a97aab48e8b3)), closes [#219](https://github.com/calops/bkpr/issues/219)
+
 ## [0.14.0](https://github.com/calops/bkpr/compare/v0.13.1...v0.14.0) (2026-12-10)
 
 ### ⚠ BREAKING CHANGES
