@@ -1170,6 +1170,7 @@ mod tests {
         let layout = metric_card::Layout::new(popup, 2, metric_card::Viewport::default());
         let rows = [
             metric_card::Row::Text {
+                icon: None,
                 label: "Provider bucket",
                 value: "25% left",
                 role: Role::Success,
@@ -1178,6 +1179,7 @@ mod tests {
                 fraction: 0.75,
                 label: "↻ 15m",
                 role: Role::Warning,
+                label_role: Role::Base,
             },
         ];
         let material = DecorationStyle {
