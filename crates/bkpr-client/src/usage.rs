@@ -1313,7 +1313,7 @@ mod tests {
             x: 0,
             y: 0,
             width: 32,
-            height: 2,
+            height: bkpr_tui_framework::popup::Layout::height(1),
         })
         .unwrap();
         let fit = |state: &State| Layout::new(popup, state.len(), state.viewport());

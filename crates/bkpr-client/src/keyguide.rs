@@ -2028,6 +2028,7 @@ fn width(text: &str) -> usize {
 /// Prepared when bindings, capabilities or sidebar size change.
 #[derive(Default)]
 pub struct Guide {
+    pub columns: u16,
     pub expanded: Vec<String>,
     pub expanded_roles: Vec<RoleSpan>,
 }
@@ -2159,10 +2160,8 @@ impl<'a> Body<'a> {
     }
 }
 
-/// A sidebar-bounded popup fitted to its visible alias/description outline.
-/// The whole table, rather than its two-cell gutter, is centered when it fits.
-/// `max_rows` bounds body rows; callers reserve two additional fallback-frame
-/// rows. Each body row includes main's inner padding inside that frame.
+/// Fit the alias and description outline within the available popup width.
+/// `max_rows` bounds text rows, excluding the shared popup frame.
 pub fn render_with(
     context: Context,
     sidebar_columns: u16,
@@ -2189,15 +2188,18 @@ fn render_hints(
         return Guide::default();
     }
     let body = Body::new(hints);
-    let columns = max_columns.min(sidebar_columns);
-    if columns < 3 {
+    let limit = max_columns.min(sidebar_columns.max(72));
+    if limit < 4 {
         return Guide::default();
     }
-    let inner_columns = usize::from(bkpr_tui_framework::popup::Layout::body_width(columns));
+    let natural = (body.key_width + 2 + body.description + 4)
+        .max(usize::from(sidebar_columns))
+        .min(usize::from(limit)) as u16;
+    let inner_columns = usize::from(bkpr_tui_framework::popup::Layout::body_width(natural));
     // Reserve notice rows before laying out whole logical groups. A notice must
     // never force the caller to truncate a chord group or its explanation.
     let notice: Vec<_> = notice
-        .filter(|_| columns >= 8)
+        .filter(|_| natural >= 8)
         .map(|text| {
             textwrap::wrap(text, inner_columns)
                 .into_iter()
@@ -2230,7 +2232,14 @@ fn render_hints(
         .max()
         .unwrap_or(0)
         .saturating_sub(left);
-    let offset = usize::from(bkpr_tui_framework::popup::Layout::body_width(columns))
+    let notice_width = notice.iter().map(|line| width(line)).max().unwrap_or(0);
+    let gutters = usize::from(natural) - inner_columns;
+    let fitted = (outline.max(notice_width) + gutters)
+        .max(usize::from(sidebar_columns))
+        .min(usize::from(limit)) as u16;
+    let columns = fitted.saturating_add(1).min(limit);
+    let body_width = bkpr_tui_framework::popup::Layout::body_width(columns);
+    let offset = usize::from(body_width.min(fitted.saturating_sub(gutters as u16)))
         .saturating_sub(outline)
         / 2;
     let indent = " ".repeat(offset);
@@ -2246,6 +2255,7 @@ fn render_hints(
     }
     expanded.splice(0..0, notice.iter().map(|line| line.to_string()));
     Guide {
+        columns,
         expanded,
         expanded_roles,
     }
@@ -2749,7 +2759,7 @@ mod tests {
     }
 
     #[test]
-    fn keybind_popups_stay_within_the_sidebar_even_on_a_wider_screen() {
+    fn keybind_popups_only_overflow_a_sidebar_when_given_room() {
         let hints = [
             hint(
                 A::ActivateSelected,
@@ -2759,11 +2769,17 @@ mod tests {
             ),
             hint(A::ToggleSidebar, &[plain("b")], "open", 1),
         ];
-        for sidebar_columns in [8, 20, 38, 80] {
+        for sidebar_columns in [8, 20, 38] {
             let constrained = render_hints(&hints, sidebar_columns, sidebar_columns, 8, None);
             let wider_screen = render_hints(&hints, sidebar_columns, sidebar_columns + 40, 8, None);
-            assert_eq!(wider_screen.expanded, constrained.expanded);
-            assert_eq!(wider_screen.expanded_roles, constrained.expanded_roles);
+            assert!(constrained.columns <= sidebar_columns);
+            assert!(wider_screen.columns > sidebar_columns);
+            assert!(
+                wider_screen
+                    .expanded
+                    .iter()
+                    .any(|row| row.ends_with("select"))
+            );
         }
     }
 
@@ -3266,16 +3282,17 @@ mod tests {
                         ),
                     ] {
                         assert!(guide.expanded.len() <= max_rows);
-                        assert!(guide.expanded.iter().all(|row| width(row)
-                            <= usize::from(bkpr_tui_framework::popup::Layout::body_width(
-                                columns
-                            ))));
+                        assert!(guide.columns <= columns);
+                        let body = bkpr_tui_framework::popup::Layout::body_width(guide.columns);
+                        assert!(
+                            guide
+                                .expanded
+                                .iter()
+                                .all(|row| width(row) <= usize::from(body))
+                        );
                         for span in &guide.expanded_roles {
                             assert!(usize::from(span.rect.y) < guide.expanded.len());
-                            assert!(
-                                span.rect.x + span.rect.width
-                                    <= bkpr_tui_framework::popup::Layout::body_width(columns)
-                            );
+                            assert!(span.rect.x + span.rect.width <= body);
                         }
                     }
                 }
