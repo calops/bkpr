@@ -84,6 +84,7 @@ impl Cell {
                     ..Style::default()
                 },
                 source: None,
+                hyperlink: None,
             })
         };
         generated(self.prefix, usize::from(!self.prefix.is_empty()))

@@ -631,3 +631,61 @@ fn cursor_color_changed_while_hidden_is_applied_when_visible() {
         Some([12, 34, 56])
     );
 }
+
+#[test]
+fn hyperlinks_survive_style_changes_retargeting_and_removal_without_leaking() {
+    let value = "pre Cafe\u{301} 界 linked";
+    let viewport = Size {
+        cols: crate::text_width(value) as u16,
+        rows: 3,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let mut scene = blank(viewport);
+    text(&mut scene, 0, 0, value, false);
+    let mut physical = Terminal::new(Size {
+        rows: 4,
+        ..viewport
+    })
+    .unwrap();
+    let mut graphics = GraphicsState::new(1000);
+    for target in [
+        Some("https://example.test/"),
+        Some("mailto:reader@example.test"),
+        None,
+    ] {
+        for (x, cell) in scene.rows[0].cells.iter_mut().enumerate() {
+            if x >= 4 && cell.width != 0 {
+                cell.hyperlink = target.map(str::to_owned);
+                cell.style.bold = x < 8;
+            }
+        }
+        let mut bytes = Vec::new();
+        draw(
+            &mut bytes,
+            &scene,
+            viewport,
+            "",
+            &ColorProbe::default(),
+            &mut graphics,
+        )
+        .unwrap();
+        physical.feed(&bytes).unwrap();
+        physical.feed(b"\x1b[2;1Hsentinel").unwrap();
+        let actual = physical.snapshot().unwrap();
+        for (x, cell) in actual.rows[0].cells.iter().enumerate() {
+            if cell.width != 0 {
+                assert_eq!(
+                    cell.hyperlink.as_deref(),
+                    if x >= 4 { target } else { None }
+                );
+            }
+        }
+        assert!(
+            actual.rows[1]
+                .cells
+                .iter()
+                .all(|cell| cell.hyperlink.is_none())
+        );
+    }
+}

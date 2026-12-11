@@ -50,6 +50,8 @@ pub struct Run<'a> {
     /// UTF-8 byte range in the original input; when present its bytes equal `text`.
     /// Generated text, transformations and discontiguous graphemes have no range.
     pub source: Option<Range<usize>>,
+    /// Validated absolute HTTP(S) or mail URI, when this text is clickable.
+    pub hyperlink: Option<&'a str>,
 }
 
 /// One display row, in left-to-right paint order.
@@ -197,6 +199,7 @@ impl<'a> LineView<'a> {
             text: "�",
             style: spans[0].style,
             source: None,
+            hyperlink: self.document.link_target(spans[0].hyperlink),
         });
         self.prefix
             .into_iter()
@@ -205,6 +208,7 @@ impl<'a> LineView<'a> {
                 text,
                 style: prefix_style,
                 source: None,
+                hyperlink: None,
             })
             .chain(replacement)
             .chain(self.document.row_runs(start..self.range.end, spans))
@@ -220,6 +224,7 @@ pub struct Document {
     spans: Vec<Span>,
     tables: Vec<table::Table>,
     images: Vec<ImageLink>,
+    hyperlinks: Vec<String>,
 }
 
 /// An inert Markdown image destination; clients resolve only authorized resources.
@@ -233,7 +238,7 @@ pub struct ImageLink {
 }
 impl Document {
     /// Parse bounded UTF-8 input, retaining line breaks and spacing between blocks.
-    /// Raw HTML is omitted, images are alt-text labels, and links are plain text.
+    /// Raw HTML is omitted; images and link destinations remain visible as text.
     /// Escape terminal controls and directional formatting before reflow.
     pub fn parse(source: &str) -> Self {
         Self::parse_with_syntax(source, false)
@@ -523,6 +528,7 @@ impl Document {
                     text: &self.text[aligned..boundary],
                     style: span.style,
                     source: None,
+                    hyperlink: self.link_target(span.hyperlink),
                 };
                 offset = boundary;
                 if aligned == start {
@@ -543,7 +549,12 @@ impl Document {
             text: &self.text[text],
             style: span.style,
             source,
+            hyperlink: self.link_target(span.hyperlink),
         }
+    }
+
+    fn link_target(&self, index: Option<usize>) -> Option<&str> {
+        index.map(|index| self.hyperlinks[index].as_str())
     }
 }
 
@@ -573,6 +584,7 @@ struct Span {
     text: Range<usize>,
     style: Style,
     source: Option<usize>,
+    hyperlink: Option<usize>,
 }
 
 fn span_at<'a>(spans: &mut &'a [Span], offset: usize) -> &'a Span {
@@ -665,9 +677,14 @@ struct Builder<'a> {
     tab_start: usize,
     images: usize,
     lists: Vec<List>,
-    links: Vec<Option<(CowStr<'a>, Range<usize>)>>,
+    links: Vec<Link<'a>>,
     table: Option<table::Builder>,
     image_start: Option<(String, usize)>,
+}
+
+struct Link<'a> {
+    suffix: Option<(CowStr<'a>, Range<usize>)>,
+    hyperlink: Option<usize>,
 }
 
 struct List {
@@ -740,7 +757,24 @@ impl<'a> Builder<'a> {
                 let show_target = self.images == 0
                     && !dest_url.is_empty()
                     && !matches!(link_type, LinkType::Autolink | LinkType::Email);
-                self.links.push(show_target.then_some((dest_url, range)));
+                let hyperlink = if self.images == 0 {
+                    let destination = if link_type == LinkType::Email {
+                        std::borrow::Cow::Owned(format!("mailto:{dest_url}"))
+                    } else {
+                        std::borrow::Cow::Borrowed(dest_url.as_ref())
+                    };
+                    safe_hyperlink(&destination).map(|target| {
+                        let index = self.doc.hyperlinks.len();
+                        self.doc.hyperlinks.push(target);
+                        index
+                    })
+                } else {
+                    None
+                };
+                self.links.push(Link {
+                    suffix: show_target.then_some((dest_url, range)),
+                    hyperlink,
+                });
             }
             Tag::Image { dest_url, .. } => {
                 if self.images == 0 && self.table.is_none() && dest_url.starts_with("attachment:") {
@@ -799,7 +833,9 @@ impl<'a> Builder<'a> {
                 self.lists.last_mut().expect("item in a list").item = None;
             }
             TagEnd::Link => {
-                if let Some((dest, range)) = self.links.last_mut().and_then(Option::take) {
+                if let Some((dest, range)) =
+                    self.links.last_mut().and_then(|link| link.suffix.take())
+                {
                     let offset = source_offset(source, &dest, range);
                     self.literal(" (");
                     self.safe(&dest, offset, false);
@@ -988,6 +1024,9 @@ impl<'a> Builder<'a> {
 
     fn record_span(&mut self, start: usize, style: Style, source: Option<usize>) {
         let end = self.doc.text.len();
+        let hyperlink = (self.images == 0)
+            .then(|| self.links.last().and_then(|link| link.hyperlink))
+            .flatten();
         let first = self
             .open
             .as_ref()
@@ -996,6 +1035,7 @@ impl<'a> Builder<'a> {
             .start;
         if let Some(previous) = self.doc.spans[first..].last_mut()
             && previous.style == style
+            && previous.hyperlink == hyperlink
             && previous.source.map(|s| s + previous.text.len()) == source
         {
             previous.text.end = end;
@@ -1004,9 +1044,23 @@ impl<'a> Builder<'a> {
                 text: start..end,
                 style,
                 source,
+                hyperlink,
             });
         }
     }
+}
+
+fn safe_hyperlink(destination: &str) -> Option<String> {
+    if destination.chars().any(unsafe_for_display) {
+        return None;
+    }
+    let url = url::Url::parse(destination).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return None;
+    }
+    let target: String = url.into();
+    crate::render::validate_text(&target).ok()?;
+    Some(target)
 }
 
 fn source_offset(source: &str, value: &CowStr<'_>, range: Range<usize>) -> Option<usize> {
@@ -1067,6 +1121,9 @@ pub fn paint_run(
             .take(usize::from(width))
         {
             let inverse = cell.style.inverse;
+            if cell.width != 0 {
+                cell.hyperlink = run.hyperlink.map(str::to_owned);
+            }
             cell.style.clone_from(if style.fenced_code {
                 theme.panel_style(role)
             } else {
@@ -1477,6 +1534,57 @@ mod tests {
         let unknown = unknown_document.wrap(80);
         assert!(text(&unknown[0]).contains("unknown-language"));
         assert_eq!(text(&unknown[1]), "literal  code");
+    }
+
+    #[test]
+    fn hyperlinks_wrap_with_labels_without_activating_unsafe_destinations() {
+        let cases = [
+            (
+                "[**e**\u{301}界](HTTPS://EXAMPLE.TEST/a) after".to_owned(),
+                Some("https://example.test/a"),
+            ),
+            (
+                "<reader@example.test> after".to_owned(),
+                Some("mailto:reader@example.test"),
+            ),
+            ("[relative](../document) after".to_owned(), None),
+            ("[custom](javascript:alert(1)) after".to_owned(), None),
+            (
+                "[control](<https://example.test/\u{1b}>) after".to_owned(),
+                None,
+            ),
+            (
+                format!("[long](https://example.test/{}) after", "a".repeat(8192)),
+                None,
+            ),
+        ];
+        for (source, target) in cases {
+            let document = Document::parse(&source);
+            for columns in [8, 24] {
+                let mut layout = Layout::default();
+                document.layout(columns, &mut layout);
+                let mut frame = crate::blank(bkpr_protocol::Size {
+                    cols: columns as u16,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                });
+                let theme = crate::Theme::default();
+                for index in 0..layout.len().min(8) {
+                    let mut x = 0;
+                    for run in document.row(&layout, index).unwrap().runs() {
+                        x += paint_run(&mut frame, &theme, x, index as u16, run, None);
+                    }
+                }
+                assert_eq!(frame.rows[0].cells[0].hyperlink.as_deref(), target);
+                for cell in frame.rows.iter().flat_map(|row| &row.cells) {
+                    crate::render::validate_text(&cell.text).unwrap();
+                }
+                let last = document.row(&layout, layout.len() - 1).unwrap();
+                let plain = last.runs().find(|run| run.text.contains("after")).unwrap();
+                assert!(plain.hyperlink.is_none());
+            }
+        }
     }
 
     #[test]

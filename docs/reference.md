@@ -1678,11 +1678,15 @@ and Nerd Font icon above the body. Recognized languages receive syntax colors
 from the terminal-derived theme. Unknown or unspecified languages stay literal.
 Copying code omits the generated language header and preserves logical lines.
 
+HTTP(S) and mail links carry OSC 8 click targets in supporting terminals;
+their destinations stay visible as a fallback. Other URI schemes remain text.
+
 PNG illustrations can reference the same post's attachments with
 `![description](attachment:ATTACHMENT_ID)`. Confirmed Kitty graphics support
 enables inline previews in both normal and fancy modes. Unavailable previews
 and other terminals retain alt text and file actions. Markdown never opens
-local paths, fetches remote images or emits terminal escapes.
+local paths or fetches remote images. Message text cannot inject terminal
+escapes; the shared renderer owns hyperlink and styling control sequences.
 
 `!` marks unread attention on the channel and owning workspace. Only the
 backend sets that flag. Viewing a different channel doesn't clear it. The

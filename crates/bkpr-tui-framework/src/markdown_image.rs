@@ -64,6 +64,7 @@ impl Illustration {
                 text: &label,
                 style: super::Style::default(),
                 source: None,
+                hyperlink: None,
             },
             Some(crate::Role::Muted),
         );

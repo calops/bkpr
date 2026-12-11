@@ -358,6 +358,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 UsePAM no
+PermitUserRC no
 PermitRootLogin no
 AllowUsers {user}
 AllowAgentForwarding no

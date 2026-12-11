@@ -498,6 +498,7 @@ dependencies = [
  "termwiz",
  "unicode-segmentation",
  "unicode-width",
+ "url",
  "uuid",
 ]
 

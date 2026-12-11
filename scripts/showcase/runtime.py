@@ -310,6 +310,27 @@ def enter_namespace(root: Path, mounts: list[tuple[Path, bool]], argv: list[str]
     (dev / "fd").symlink_to("/proc/self/fd")
     (dev / "shm").mkdir(mode=0o700)
     (root / "tmp/.X11-unix").mkdir(parents=True, mode=0o700)
+    # SSH must not start a host-configured shell before the private remote wrapper.
+    native("/bin/sh")
+    passwd = root / "tmp/passwd"
+    entries = []
+    found = False
+    for line in Path("/etc/passwd").read_text().splitlines():
+        fields = line.split(":")
+        if len(fields) == 7 and fields[2] == str(uid):
+            fields[-1] = "/bin/sh"
+            found = True
+            line = ":".join(fields)
+        entries.append(line)
+    if not found:
+        raise RuntimeError("The isolated SSH account is absent from passwd")
+    passwd.write_text("\n".join(entries) + "\n")
+    subprocess.run([mount, "--bind", passwd, root / "etc/passwd"], check=True)
+    ssh_rc = root / "etc/ssh/sshrc"
+    if ssh_rc.exists():
+        empty = root / "tmp/empty-sshrc"
+        empty.touch()
+        subprocess.run([mount, "--bind", empty, ssh_rc], check=True)
     python = native(sys.executable)
     os.chroot(root)
     os.chdir("/tmp")

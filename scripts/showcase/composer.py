@@ -36,13 +36,13 @@ MANAGED_MARKER = '.bkpr-managed-artifacts-v1'
 
 
 class Surface:
-    def __init__(self, owned, tools, root, client, *, palette=None):
+    def __init__(self, owned, tools, root, client, *, kitty_overrides=None):
         self.owned, self.tools, self.root = owned, tools, root
         self.listen, self.output, self.input = (root / name for name in ('kitty', 'terminal.out', 'terminal.in'))
         options = dict(allow_remote_control='socket-only', confirm_os_window_close='0', remember_window_size='no',
                        hide_window_decorations='yes', window_padding_width='0', initial_window_width='140c',
                        initial_window_height='44c', font_family=owned.env.get('SHOWCASE_FONT', 'monospace'))
-        options.update(palette or {})
+        options.update(kitty_overrides or {})
         self.terminal = owned.start('kitty', [tools['kitty'], '--config', 'NONE', '--listen-on', f'unix:{self.listen}',
             *(arg for key, value in options.items() for arg in ('-o', f'{key}={value}')), tools['script'], '--quiet',
             '--return', '--flush', '--echo', 'never', '--log-out', self.output, '--log-in', self.input,
@@ -71,7 +71,7 @@ class Surface:
     def key(self, keys):
         self.owned.command([self.tools['xdotool'], 'windowfocus', '--sync', self.window, 'key', '--clearmodifiers', keys])
 
-    def click(self, label):
+    def click(self, label, modifiers=()):
         text = self.screen(lambda s: label in s, label)
         row, line = next((i, line) for i, line in enumerate(text.splitlines()) if label in line)
         grid = json.loads(self.rc('ls'))[0]['tabs'][0]['windows'][0]
@@ -79,7 +79,13 @@ class Surface:
                       '--shell', self.window]).stdout.decode().splitlines() if '=' in line)
         x = int((line.index(label) + 1.5) * int(bounds['WIDTH']) / grid['columns'])
         y = int((row + .5) * int(bounds['HEIGHT']) / grid['lines'])
-        self.owned.command([self.tools['xdotool'], 'mousemove', '--window', self.window, x, y, 'click', '1'])
+        if modifiers:
+            self.owned.command([self.tools['xdotool'], 'keydown', *modifiers])
+        try:
+            self.owned.command([self.tools['xdotool'], 'mousemove', '--window', self.window, x, y, 'click', '1'])
+        finally:
+            if modifiers:
+                self.owned.command([self.tools['xdotool'], 'keyup', *modifiers])
 
     def clipboard(self, mime, data, label):
         source = self.root / f'clipboard-{label}'
@@ -101,14 +107,14 @@ class Surface:
             self.rc('get-text', '--extent', 'screen') if text is None else text, encoding='utf-8')
 
 
-def ssh_file_view(root, pair):
+def file_view(root, pair, *directories):
     allowed = [Path(p) for p in ('/nix', '/etc', '/proc', '/dev', '/bin', '/usr', '/lib', '/lib64',
                                 '/run/current-system')]
     allowed = [p for p in allowed if p.exists()]
-    allowed += [root / 'server', root / 'ssh', root / 'bin', pair]
+    allowed += [*directories, root / 'ssh', root / 'bin', pair]
     return [native('setpriv'), '--no-new-privs', '--landlock-access', 'fs:read-file,refer',
             *(f'--landlock-rule=path-beneath:read-file:{p}' for p in allowed),
-            f'--landlock-rule=path-beneath:refer:{root / "server"}', '--']
+            *(f'--landlock-rule=path-beneath:refer:{p}' for p in directories), '--']
 
 
 def check_source_views(ui, provider, files, items):
@@ -167,7 +173,7 @@ def scenario(root, evidence, pair, route, bootstrap, xclip, png_preview):
                 work = dirs['server'] / 'tmp'
                 work.mkdir(mode=0o700)
                 host_env['TMPDIR'] = str(work)
-                prefix = ssh_file_view(root, pair)
+                prefix = file_view(root, pair, dirs['server'])
                 config, helper, facts = start_ssh(owned, tools, root, host_env, pair, launch_prefix=prefix)
                 results['ssh'] = facts
                 client += ['-s', 'forgebox:composer', '--ssh-config', config, '--remote-bkpr-bin', helper]

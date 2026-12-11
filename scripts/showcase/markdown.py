@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import socket
 from pathlib import Path
 import shutil
 import sys
@@ -14,10 +16,11 @@ from PIL import Image
 
 sys.dont_write_bytecode = True
 
-from capture import PALETTE, Host, Session, spawn_spec
-from composer import Surface, pasted_preview
-from attachments import png
-from runtime import OwnedProcesses, digest, native, private_environment, start_display, write_json
+from capture import PALETTE, Host, Session, spawn_spec, start_ssh
+from composer import Surface, file_view, pasted_preview
+from attachments import drop_namespace_capabilities, png
+from runtime import (Changes, OwnedProcesses, digest, enter_namespace, native, private_environment,
+                     start_display, supervise_namespace, write_json)
 
 
 TABLE = r"""## Status
@@ -62,6 +65,8 @@ A **strong** word, *emphasis*, `inline  code`, and [a link](https://example.test
 
 ![Unavailable illustration](https://example.test/no-fetch.png)
 
+[Open reference](https://example.test/markdown)
+
 Constructs complete.
 """
 
@@ -93,25 +98,67 @@ def code_background(path: Path, text: str, columns: int, rows: int) -> dict[str,
     return {"code_background": code, "prose_background": ordinary}
 
 
-def run(pair: Path, evidence: Path, label: str) -> None:
+def activate_reference(surface: Surface, opened: Path) -> dict:
+    opened.write_text("")
+    with Changes([opened]) as changes:
+        surface.click("Open reference", modifiers=("Control_L", "Shift_L"))
+        actual = changes.until(lambda: opened.read_text().splitlines() or None,
+                               "Real Kitty hyperlink activation", timeout=10)
+    expected = ["https://example.test/markdown"]
+    if actual != expected:
+        raise RuntimeError(f"Hyperlink opener received {actual!r}, expected {expected!r}")
+    return {"target": actual[0], "endpoint": "Kitty click to isolated logging opener; no browser/network"}
+
+
+def run(pair: Path, evidence: Path, label: str, *, remote: bool = False) -> None:
     evidence.mkdir(parents=True, exist_ok=False)
-    root = Path(tempfile.mkdtemp(prefix="bkm-", dir="/tmp"))
-    env = private_environment(root, dict(os.environ))
+    root = Path(tempfile.mkdtemp(prefix="m-", dir="/tmp"))
+    client_root = root / "c" if remote else root
+    server_root = root / "s" if remote else root
+    if remote:
+        client_root.mkdir(mode=0o700)
+        server_root.mkdir(mode=0o700)
+        (root / "bin").mkdir(mode=0o700)
+    env = private_environment(client_root, dict(os.environ))
+    host_env = private_environment(server_root, dict(os.environ)) if remote else env
+    for directory, environment in ((client_root, env), (server_root, host_env)):
+        temp = directory / "tmp"
+        temp.mkdir(mode=0o700, exist_ok=True)
+        environment["TMPDIR"] = str(temp)
     tools = {name: native(name) for name in ("kitty", "Xvfb", "bash", "script", "xdotool", "import")}
-    env["SHELL"] = str(tools["bash"])
+    if remote:
+        tools.update({name: native(name) for name in ("ssh-keygen", "sshd", "env", "setpriv")})
+    env["SHELL"] = host_env["SHELL"] = str(tools["bash"])
     owned = OwnedProcesses(env, evidence)
-    host = Host("markdown", env, pair, owned, root)
-    session = Session("markdown", host, root)
+    server_prefix = file_view(root, pair, server_root) if remote else ()
+    client_prefix = file_view(root, pair, client_root) if remote else ()
+    host = Host("markdown", host_env, pair, owned, server_root, launch_prefix=server_prefix)
+    session = Session("markdown", host, server_root)
     result = {"label": label, "mode": "debug", "pair": {name: digest(pair / name) for name in ("bkpr", "bkprd")}, "passed": False}
     result["theme"] = {"name": "Catppuccin Mocha", "palette": PALETTE}
     result["code_source"] = CODE
+    result["route"] = "ssh" if remote else "local"
     try:
+        if remote:
+            config, helper, facts = start_ssh(owned, tools, root, host_env, pair,
+                                             launch_prefix=server_prefix)
+            result["ssh"] = facts
         session.start()
         session.request("workspace_create", name="Markdown", initial=spawn_spec(
-            [tools["bash"], "--noprofile", "--norc"], root, env, "Private shell"))
+            [tools["bash"], "--noprofile", "--norc"], server_root, host_env, "Private shell"))
+        opened = client_root / "opened-url"
+        opener = client_root / "open-url"
+        opener.write_text(f"#!{tools['bash']}\nprintf '%s\\n' \"$@\" >> {shlex.quote(str(opened))}\n")
+        opener.chmod(0o700)
+        client = [*client_prefix, pair / "bkpr"]
+        if remote:
+            client += ["-s", "forgebox:markdown", "--ssh-config", config, "--remote-bkpr-bin", helper]
+        else:
+            client += ["-s", "markdown", "--bkprd", pair / "bkprd"]
+        client += ["--clipboard", "deny"]
         env["DISPLAY"] = start_display(owned, tools)
-        surface = Surface(owned, tools, root, [pair / "bkpr", "-s", "markdown", "--bkprd", pair / "bkprd", "--clipboard", "deny"],
-                          palette=PALETTE)
+        surface = Surface(owned, tools, root, client,
+                          kitty_overrides=PALETTE | {"open_url_with": str(opener)})
         surface.click("Markdown")
         owned.command([tools["xdotool"], "mousemove", "1", "1"])
         surface.screen(lambda text: "#desk" in text and "Details" not in text, "Opened actual channel")
@@ -137,15 +184,31 @@ def run(pair: Path, evidence: Path, label: str) -> None:
                         result[f"code-grid-{mode}-{width}"] = {key: grid[key] for key in ("columns", "lines")}
                         result[f"code-{mode}-{width}"] = code_background(
                             evidence / f"{name}-{mode}-{width}.png", text, grid["columns"], grid["lines"])
+                    elif name == "constructs":
+                        result[f"link-{mode}-{width}"] = activate_reference(surface, opened)
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", "140", "--height", "48")
         workspace = session.registry()["workspaces"][0]["id"]
-        source = root / "illustration.png"
+        source = server_root / "illustration.png"
         source.write_bytes(png("markdown"))
         probe = native(pair / "markdown_fixture")
-        seeded = owned.command([probe, session.endpoint, workspace, source])
+        seeded = owned.command([*server_prefix, probe, session.endpoint, workspace, source])
         receipt = json.loads(seeded.stdout)
         surface.screen(lambda text: posted(text, "Illustration complete."), "Inline illustration post")
         result["illustration"] = receipt
+        if remote:
+            denial = """import errno
+import sys
+try:
+    open(sys.argv[1], 'rb')
+except PermissionError as error:
+    if error.errno != errno.EACCES:
+        raise
+else:
+    raise SystemExit('Client can read owner-side PNG')
+print('EACCES')
+"""
+            denied = owned.command([*client_prefix, native(sys.executable), "-c", denial, source])
+            result["client_owner_path"] = denied.stdout.decode().strip()
         for mode in ("plain", "fancy"):
             presentation(surface, mode)
             for width in (140, 96):
@@ -185,8 +248,29 @@ def main() -> None:
     parser.add_argument("--pair", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--label", default="markdown")
+    parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--namespace-root", type=Path)
+    parser.add_argument("--inside", action="store_true")
     args = parser.parse_args()
-    run(args.pair.resolve(strict=True), args.out.resolve(), args.label)
+    pair, evidence = args.pair.resolve(strict=True), args.out.resolve()
+    if args.namespace_root:
+        enter_namespace(args.namespace_root, [(evidence, True), (pair, False)], [
+            str(Path(__file__).resolve()), "--inside", "--remote",
+            "--pair", str(pair), "--out", str(evidence / "ssh"), "--label", args.label])
+    if args.inside:
+        if {name for _, name in socket.if_nameindex()} != {"lo"}:
+            raise RuntimeError("Remote fixture is not offline")
+        drop_namespace_capabilities()
+    elif args.remote:
+        evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
+        controller = evidence / "controller"
+        controller.mkdir(mode=0o700)
+        for name in ("markdown.py", "composer.py", "attachments.py", "capture.py", "provider.py", "runtime.py", "frame.py"):
+            shutil.copyfile(Path(__file__).with_name(name), controller / name)
+        supervise_namespace(evidence, controller / "markdown.py", [
+            "--remote", "--pair", str(pair), "--out", str(evidence), "--label", args.label])
+        return
+    run(pair, evidence, args.label, remote=args.remote)
 
 
 if __name__ == "__main__":

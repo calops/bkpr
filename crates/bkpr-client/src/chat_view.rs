@@ -2614,6 +2614,7 @@ fn paint_history(
                         ..markdown::Style::default()
                     },
                     source: None,
+                    hyperlink: None,
                 },
                 Some(role),
             );
@@ -2720,6 +2721,7 @@ fn paint_history(
             wrapped.paint_background(&mut paint.surface.frame, theme, row(x, y, width));
             for run in wrapped.runs() {
                 let style = run.style;
+                let hyperlink = run.hyperlink;
                 mention_runs(run, &meta.mention_spans, |value, mention_role| {
                     col += markdown::paint_run(
                         &mut paint.surface.frame,
@@ -2730,6 +2732,7 @@ fn paint_history(
                             text: value,
                             style,
                             source: None,
+                            hyperlink,
                         },
                         mention_role,
                     );
