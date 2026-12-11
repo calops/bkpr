@@ -1,8 +1,19 @@
 //! Parse CommonMark into inert, styled text for the shared scene compositor.
-use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{fmt::Write as _, ops::Range};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+
+#[path = "markdown_table.rs"]
+mod table;
+
+#[path = "markdown_image.rs"]
+mod illustration;
+pub use illustration::{Illustration, IllustrationBlock};
+
+#[path = "markdown_code.rs"]
+mod code;
+pub use code::Token as CodeToken;
 
 /// Semantic flags that a caller can project into its own theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,6 +26,14 @@ pub struct Style {
     pub inline_code: bool,
     /// Block code, fenced or indented.
     pub fenced_code: bool,
+    /// Optional worker-parsed code token, independent of the current palette.
+    pub code_token: Option<CodeToken>,
+    /// A heading or table column label.
+    pub heading: bool,
+    /// A generated layout marker, including structural list/quote prefixes.
+    pub marker: bool,
+    /// A generated table edge or rule, using the shared border ink.
+    pub border: bool,
     /// Text within a block quote, including its marker.
     pub quote: bool,
     /// A link label or its inert, displayed destination.
@@ -31,6 +50,8 @@ pub struct Run<'a> {
     /// UTF-8 byte range in the original input; when present its bytes equal `text`.
     /// Generated text, transformations and discontiguous graphemes have no range.
     pub source: Option<Range<usize>>,
+    /// Validated absolute HTTP(S) or mail URI, when this text is clickable.
+    pub hyperlink: Option<&'a str>,
 }
 
 /// One display row, in left-to-right paint order.
@@ -38,18 +59,22 @@ pub struct Run<'a> {
 pub struct Row<'a> {
     /// Printable text runs, already laid out in order without splitting graphemes.
     pub runs: Vec<Run<'a>>,
-    /// Cell width of a repeated layout prefix on a continuation row.
+    /// Cell width of the layout-only prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap to the next row of this logical line.
     /// `None` marks the end of the logical line.
     pub join_spaces: Option<usize>,
+    /// A generated language header, excluded from copied code.
+    pub code_header: bool,
 }
 
 /// Width-specific row ranges. Build once and borrow runs only for requested rows.
 #[derive(Debug, Default)]
 pub struct Layout {
     columns: usize,
-    rows: Vec<RowRange>,
+    rows: Vec<LayoutRow>,
+    cells: Vec<table::Cell>,
+    illustrations: Vec<IllustrationBlock>,
 }
 
 impl Layout {
@@ -62,6 +87,18 @@ impl Layout {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    /// Inline illustration slots in this width-specific layout.
+    pub fn illustrations(&self) -> &[IllustrationBlock] {
+        &self.illustrations
+    }
+}
+
+#[derive(Debug)]
+enum LayoutRow {
+    Text(RowRange),
+    Table(Range<usize>),
+    Illustration,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,21 +120,75 @@ impl RowRange {
 }
 
 /// One row borrowing its text and semantic styles from the parsed document.
-pub struct RowView<'a> {
+pub struct RowView<'a, 'layout> {
+    line: Option<LineView<'a>>,
     document: &'a Document,
-    range: RowRange,
-    prefix: [&'a str; 3],
-    /// Cell width of a repeated layout prefix on a continuation row.
+    cells: &'layout [table::Cell],
+    /// Cell width of the layout-only prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap; `None` ends the logical line.
     pub join_spaces: Option<usize>,
+    /// A generated language header, excluded from copied code.
+    pub code_header: bool,
 }
 
-impl<'a> RowView<'a> {
+impl<'a, 'layout> RowView<'a, 'layout> {
     /// Printable runs in display order without copying text or allocating run storage.
     pub fn runs(self) -> impl Iterator<Item = Run<'a>> {
+        self.line.into_iter().flat_map(LineView::runs).chain(
+            self.cells
+                .iter()
+                .flat_map(move |cell| cell.runs(self.document)),
+        )
+    }
+
+    /// Fill a code row's complete rectangle using the shared recessed panel style.
+    /// Non-code rows are unchanged. This adds no text, padding or copyable markers.
+    pub fn paint_background(
+        &self,
+        frame: &mut bkpr_protocol::Frame,
+        theme: &crate::Theme,
+        bounds: crate::Rect,
+    ) {
+        if self
+            .line
+            .as_ref()
+            .is_none_or(|line| !self.document.lines[line.range.line].verbatim)
+        {
+            return;
+        }
+        let style = theme.panel_style(crate::Role::Base);
+        for row in frame
+            .rows
+            .iter_mut()
+            .skip(usize::from(bounds.y))
+            .take(usize::from(bounds.height))
+        {
+            for cell in row
+                .cells
+                .iter_mut()
+                .skip(usize::from(bounds.x))
+                .take(usize::from(bounds.width))
+            {
+                cell.style.background = style.background;
+                cell.style.background_source = style.background_source;
+            }
+        }
+    }
+}
+
+struct LineView<'a> {
+    document: &'a Document,
+    range: RowRange,
+    prefix: [&'a str; 3],
+}
+
+impl<'a> LineView<'a> {
+    fn runs(self) -> impl Iterator<Item = Run<'a>> {
         let line = &self.document.lines[self.range.line];
         let prefix_style = Style {
+            marker: true,
+            fenced_code: line.verbatim,
             quote: line.prefix.quote,
             ..Style::default()
         };
@@ -108,6 +199,7 @@ impl<'a> RowView<'a> {
             text: "�",
             style: spans[0].style,
             source: None,
+            hyperlink: self.document.link_target(spans[0].hyperlink),
         });
         self.prefix
             .into_iter()
@@ -116,6 +208,7 @@ impl<'a> RowView<'a> {
                 text,
                 style: prefix_style,
                 source: None,
+                hyperlink: None,
             })
             .chain(replacement)
             .chain(self.document.row_runs(start..self.range.end, spans))
@@ -129,15 +222,40 @@ pub struct Document {
     markers: String,
     lines: Vec<Line>,
     spans: Vec<Span>,
+    tables: Vec<table::Table>,
+    images: Vec<ImageLink>,
+    hyperlinks: Vec<String>,
 }
 
+/// An inert Markdown image destination; clients resolve only authorized resources.
+#[derive(Debug)]
+pub struct ImageLink {
+    /// Original parser destination, never fetched or opened by the renderer.
+    pub destination: String,
+    /// Sanitized alt-text fallback, including its image label.
+    pub alt_text: String,
+    lines: Range<usize>,
+}
 impl Document {
     /// Parse bounded UTF-8 input, retaining line breaks and spacing between blocks.
-    /// Raw HTML is omitted, images are alt-text labels, and links are plain text.
+    /// Raw HTML is omitted; images and link destinations remain visible as text.
     /// Escape terminal controls and directional formatting before reflow.
     pub fn parse(source: &str) -> Self {
-        let mut builder = Builder::default();
-        for (event, range) in Parser::new(source).into_offset_iter() {
+        Self::parse_with_syntax(source, false)
+    }
+
+    /// Parse and highlight code on a worker; grammar initialization and lexing can block.
+    /// Unknown languages retain their literal code and supplied language label.
+    pub fn parse_highlighted(source: &str) -> Self {
+        Self::parse_with_syntax(source, true)
+    }
+
+    fn parse_with_syntax(source: &str, highlight: bool) -> Self {
+        let mut builder = Builder {
+            highlight,
+            ..Builder::default()
+        };
+        for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
             match event {
                 Event::Start(tag) => builder.start(tag, range),
                 Event::End(tag) => builder.end(tag, source),
@@ -147,14 +265,10 @@ impl Document {
                         let mut offset = offset;
                         for part in text.split_inclusive('\n') {
                             if let Some(line) = part.strip_suffix('\n') {
-                                builder.safe(
-                                    line.strip_suffix('\r').unwrap_or(line),
-                                    offset,
-                                    false,
-                                );
+                                builder.code_text(line.strip_suffix('\r').unwrap_or(line), offset);
                                 builder.finish_line(true);
                             } else {
-                                builder.safe(part, offset, false);
+                                builder.code_text(part, offset);
                             }
                             offset = offset.map(|start| start + part.len());
                         }
@@ -183,91 +297,174 @@ impl Document {
     /// An unpaintable grapheme gets a one-cell replacement; prefixes compact
     /// before they take the columns needed for body text.
     pub fn wrap(&self, columns: usize) -> Vec<Row<'_>> {
-        let mut rows = Vec::with_capacity(if columns == 0 { 0 } else { self.lines.len() });
-        self.reflow(columns, |range, join_spaces| {
-            let row = self.row_view(columns, range, join_spaces);
+        let mut layout = Layout::default();
+        self.layout(columns, &mut layout);
+        let mut rows = Vec::with_capacity(layout.len());
+        for index in 0..layout.len() {
+            let row = self.row(&layout, index).expect("laid out row");
             rows.push(Row {
                 continuation_prefix: row.continuation_prefix,
                 join_spaces: row.join_spaces,
+                code_header: row.code_header,
                 runs: row.runs().collect(),
             });
-        });
+        }
         rows
     }
 
+    /// Inert image references in source order.
+    pub fn images(&self) -> &[ImageLink] {
+        &self.images
+    }
     /// Replace the layout with compact row ranges for this document and width.
     /// At zero columns the layout is empty.
     pub fn layout(&self, columns: usize, layout: &mut Layout) {
+        self.layout_illustrations(columns, layout, |_| None);
+    }
+
+    /// Lay out authorized illustrations at caller-supplied component heights.
+    /// Returning `None` retains the image's alt-text fallback. Heights are rows.
+    pub fn layout_illustrations(
+        &self,
+        columns: usize,
+        layout: &mut Layout,
+        mut height: impl FnMut(usize) -> Option<usize>,
+    ) {
         layout.columns = columns;
         layout.rows.clear();
-        if columns != 0 {
-            layout.rows.reserve(self.lines.len());
-        }
-        self.reflow(columns, |range, _| layout.rows.push(range));
-    }
-
-    /// Borrow a row from a layout built for this document, or `None` out of bounds.
-    pub fn row(&self, layout: &Layout, index: usize) -> Option<RowView<'_>> {
-        let range = *layout.rows.get(index)?;
-        let join_spaces = layout
-            .rows
-            .get(index + 1)
-            .filter(|next| next.line == range.line)
-            .map(|next| range.join_spaces(next.start));
-        Some(self.row_view(layout.columns, range, join_spaces))
-    }
-
-    fn reflow(&self, columns: usize, mut emit: impl FnMut(RowRange, Option<usize>)) {
+        layout.cells.clear();
+        layout.illustrations.clear();
         if columns == 0 {
             return;
         }
-        for (line_index, line) in self.lines.iter().enumerate() {
-            let prefix = self.prefix(&line.prefix, columns);
-            let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
-            let mut spans = &self.spans[line.spans.clone()];
-            let mut start = line.text.start;
-            loop {
-                let rest = &self.text[start..line.text.end];
-                if !rest.is_empty() {
-                    span_at(&mut spans, start);
+        layout.rows.reserve(self.lines.len());
+        let mut table_index = 0;
+        let mut line = 0;
+        let mut image_index = 0;
+        while line < self.lines.len() {
+            if let Some(image) = self.images.get(image_index)
+                && image.lines.start == line
+            {
+                if let Some(height) = height(image_index).filter(|height| *height != 0) {
+                    let start = layout.rows.len();
+                    layout
+                        .rows
+                        .extend((0..height).map(|_| LayoutRow::Illustration));
+                    layout.illustrations.push(IllustrationBlock {
+                        image: image_index,
+                        rows: start..start + height,
+                    });
+                    line = image.lines.end;
+                    image_index += 1;
+                    continue;
                 }
-                let cut = row_cut(rest, body_columns, line.verbatim, start, spans);
-                let next = start + cut.next;
-                let range = RowRange {
-                    line: line_index,
-                    start,
-                    end: if cut.replace { start } else { start + cut.end },
-                };
-                emit(
-                    range,
-                    (next < line.text.end).then(|| range.join_spaces(next)),
-                );
-                start = next;
-                if start == line.text.end {
-                    break;
-                }
+                image_index += 1;
+            }
+            if let Some(table) = self.tables.get(table_index)
+                && table.lines.start == line
+            {
+                table.layout(self, columns, layout);
+                line = table.lines.end;
+                table_index += 1;
+            } else {
+                self.reflow_line(line, columns, |range| {
+                    layout.rows.push(LayoutRow::Text(range))
+                });
+                line += 1;
             }
         }
     }
 
-    fn row_view(&self, columns: usize, range: RowRange, join_spaces: Option<usize>) -> RowView<'_> {
-        let line = &self.lines[range.line];
-        let first = range.start == line.text.start;
-        let mut prefix = self.prefix(&line.prefix, columns);
-        if !first || !line.prefix.show_marker {
-            prefix[2] = &SPACES[..prefix[2].len()];
+    /// Borrow a row from a layout built for this document, or `None` out of bounds.
+    pub fn row<'a, 'layout>(
+        &'a self,
+        layout: &'layout Layout,
+        index: usize,
+    ) -> Option<RowView<'a, 'layout>> {
+        match layout.rows.get(index)? {
+            LayoutRow::Text(range) => {
+                let join_spaces = match layout.rows.get(index + 1) {
+                    Some(LayoutRow::Text(next)) if next.line == range.line => {
+                        Some(range.join_spaces(next.start))
+                    }
+                    _ => None,
+                };
+                let line = &self.lines[range.line];
+                let first = range.start == line.text.start;
+                let mut prefix = self.prefix(&line.prefix, layout.columns);
+                if !first || !line.prefix.show_marker {
+                    prefix[2] = &SPACES[..prefix[2].len()];
+                }
+                let continuation_prefix = if first {
+                    0
+                } else {
+                    prefix.iter().map(|text| crate::text_width(text)).sum()
+                };
+                Some(RowView {
+                    line: Some(LineView {
+                        document: self,
+                        range: *range,
+                        prefix,
+                    }),
+                    document: self,
+                    cells: &[],
+                    continuation_prefix,
+                    join_spaces,
+                    code_header: line.code_header,
+                })
+            }
+            LayoutRow::Table(cells) => Some(RowView {
+                line: None,
+                document: self,
+                cells: &layout.cells[cells.clone()],
+                continuation_prefix: 0,
+                join_spaces: None,
+                code_header: false,
+            }),
+            LayoutRow::Illustration => Some(RowView {
+                line: None,
+                document: self,
+                cells: &[],
+                continuation_prefix: 0,
+                join_spaces: None,
+                code_header: false,
+            }),
         }
-        RowView {
-            document: self,
-            range,
-            prefix,
-            continuation_prefix: if first {
-                0
-            } else {
-                prefix.iter().map(|text| text.len()).sum()
+    }
+
+    fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
+        let line = &self.lines[line_index];
+        let prefix = self.prefix(&line.prefix, columns);
+        let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
+        let mut start = line.text.start;
+        loop {
+            let (range, next) = self.cut_line(line_index, start, body_columns);
+            emit(range);
+            start = next;
+            if start == line.text.end {
+                break;
+            }
+        }
+    }
+
+    fn cut_line(&self, line: usize, start: usize, columns: usize) -> (RowRange, usize) {
+        let logical = &self.lines[line];
+        let spans = &self.spans[logical.spans.clone()];
+        let cut = row_cut(
+            &self.text[start..logical.text.end],
+            columns,
+            logical.verbatim,
+            start,
+            spans,
+        );
+        (
+            RowRange {
+                line,
+                start,
+                end: if cut.replace { start } else { start + cut.end },
             },
-            join_spaces,
-        }
+            start + cut.next,
+        )
     }
 
     fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 3] {
@@ -331,6 +528,7 @@ impl Document {
                     text: &self.text[aligned..boundary],
                     style: span.style,
                     source: None,
+                    hyperlink: self.link_target(span.hyperlink),
                 };
                 offset = boundary;
                 if aligned == start {
@@ -351,7 +549,12 @@ impl Document {
             text: &self.text[text],
             style: span.style,
             source,
+            hyperlink: self.link_target(span.hyperlink),
         }
+    }
+
+    fn link_target(&self, index: Option<usize>) -> Option<&str> {
+        index.map(|index| self.hyperlinks[index].as_str())
     }
 }
 
@@ -365,6 +568,7 @@ struct Line {
     spans: Range<usize>,
     prefix: Prefix,
     verbatim: bool,
+    code_header: bool,
 }
 
 #[derive(Debug)]
@@ -380,6 +584,7 @@ struct Span {
     text: Range<usize>,
     style: Style,
     source: Option<usize>,
+    hyperlink: Option<usize>,
 }
 
 fn span_at<'a>(spans: &mut &'a [Span], offset: usize) -> &'a Span {
@@ -461,11 +666,25 @@ struct Builder<'a> {
     block_gap: bool,
     bold: usize,
     italic: usize,
+    headings: usize,
     quotes: usize,
     code_block: bool,
+    code_header: bool,
+    highlight: bool,
+    highlighter: Option<code::Highlighter>,
+    code_token: Option<CodeToken>,
+    tab_column: usize,
+    tab_start: usize,
     images: usize,
     lists: Vec<List>,
-    links: Vec<Option<(CowStr<'a>, Range<usize>)>>,
+    links: Vec<Link<'a>>,
+    table: Option<table::Builder>,
+    image_start: Option<(String, usize)>,
+}
+
+struct Link<'a> {
+    suffix: Option<(CowStr<'a>, Range<usize>)>,
+    hyperlink: Option<usize>,
 }
 
 struct List {
@@ -487,15 +706,29 @@ enum Marker {
 impl<'a> Builder<'a> {
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
-            Tag::Strong | Tag::Heading { .. } => self.bold += 1,
+            Tag::Strong => self.bold += 1,
+            Tag::Heading { .. } => {
+                self.bold += 1;
+                self.headings += 1;
+            }
             Tag::Emphasis => self.italic += 1,
             Tag::BlockQuote(_) => {
                 self.finish_line(false);
                 self.quotes += 1;
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.finish_line(false);
                 self.code_block = true;
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or(""),
+                    CodeBlockKind::Indented => "",
+                };
+                let (header, highlighter) = code::prepare(language, self.highlight);
+                self.highlighter = highlighter;
+                self.code_header = true;
+                self.safe(&header, None, false);
+                self.finish_line(true);
+                self.code_header = false;
             }
             Tag::List(number) => {
                 self.finish_item_line();
@@ -524,11 +757,48 @@ impl<'a> Builder<'a> {
                 let show_target = self.images == 0
                     && !dest_url.is_empty()
                     && !matches!(link_type, LinkType::Autolink | LinkType::Email);
-                self.links.push(show_target.then_some((dest_url, range)));
+                let hyperlink = if self.images == 0 {
+                    let destination = if link_type == LinkType::Email {
+                        std::borrow::Cow::Owned(format!("mailto:{dest_url}"))
+                    } else {
+                        std::borrow::Cow::Borrowed(dest_url.as_ref())
+                    };
+                    safe_hyperlink(&destination).map(|target| {
+                        let index = self.doc.hyperlinks.len();
+                        self.doc.hyperlinks.push(target);
+                        index
+                    })
+                } else {
+                    None
+                };
+                self.links.push(Link {
+                    suffix: show_target.then_some((dest_url, range)),
+                    hyperlink,
+                });
             }
-            Tag::Image { .. } => {
+            Tag::Image { dest_url, .. } => {
+                if self.images == 0 && self.table.is_none() && dest_url.starts_with("attachment:") {
+                    self.finish_line(false);
+                    self.open_line();
+                    self.image_start = Some((dest_url.into_string(), self.doc.lines.len()));
+                }
                 self.images += 1;
                 self.literal("[image: ");
+            }
+            Tag::Table(alignments) => {
+                self.finish_line(false);
+                // Materialize the block gap outside the table's cell range.
+                self.open_line();
+                self.open = None;
+                self.table = Some(table::Builder::new(self.doc.lines.len(), alignments));
+            }
+            Tag::TableHead | Tag::TableRow => {
+                self.table.as_mut().expect("table row").start_row();
+            }
+            Tag::TableCell => {
+                self.open_line();
+                let line = self.doc.lines.len();
+                self.table.as_mut().expect("table cell").cell(line);
             }
             _ => (),
         }
@@ -538,6 +808,7 @@ impl<'a> Builder<'a> {
         match tag {
             TagEnd::Heading(_) => {
                 self.bold -= 1;
+                self.headings -= 1;
                 self.end_block();
             }
             TagEnd::Strong => self.bold -= 1,
@@ -549,6 +820,7 @@ impl<'a> Builder<'a> {
             TagEnd::CodeBlock => {
                 self.end_block();
                 self.code_block = false;
+                self.highlighter = None;
             }
             TagEnd::Paragraph => self.end_block(),
             TagEnd::List(_) => {
@@ -561,7 +833,9 @@ impl<'a> Builder<'a> {
                 self.lists.last_mut().expect("item in a list").item = None;
             }
             TagEnd::Link => {
-                if let Some((dest, range)) = self.links.last_mut().and_then(Option::take) {
+                if let Some((dest, range)) =
+                    self.links.last_mut().and_then(|link| link.suffix.take())
+                {
                     let offset = source_offset(source, &dest, range);
                     self.literal(" (");
                     self.safe(&dest, offset, false);
@@ -572,6 +846,30 @@ impl<'a> Builder<'a> {
             TagEnd::Image => {
                 self.literal("]");
                 self.images -= 1;
+                if self.images == 0
+                    && let Some((destination, start)) = self.image_start.take()
+                {
+                    self.finish_line(false);
+                    let text_start = self.doc.lines[start].text.start;
+                    let alt_text = self.doc.text[text_start..].to_owned();
+                    self.doc.images.push(ImageLink {
+                        destination,
+                        alt_text,
+                        lines: start..self.doc.lines.len(),
+                    });
+                }
+            }
+            TagEnd::TableCell => self.finish_line(true),
+            TagEnd::TableHead | TagEnd::TableRow => self.finish_line(false),
+            TagEnd::Table => {
+                self.finish_line(false);
+                let table = self
+                    .table
+                    .take()
+                    .expect("open table")
+                    .finish(self.doc.lines.len());
+                self.doc.tables.push(table);
+                self.block_gap = true;
             }
             _ => (),
         }
@@ -592,6 +890,8 @@ impl<'a> Builder<'a> {
             prefix.show_marker = std::mem::take(&mut item.pending);
         }
         let start = self.doc.text.len();
+        self.tab_column = 0;
+        self.tab_start = start;
         let spans = self.doc.spans.len();
         if std::mem::take(&mut self.block_gap) {
             self.doc.lines.push(Line {
@@ -604,6 +904,7 @@ impl<'a> Builder<'a> {
                     show_marker: false,
                 },
                 verbatim: false,
+                code_header: false,
             });
         }
         self.open = Some(Line {
@@ -611,6 +912,7 @@ impl<'a> Builder<'a> {
             spans: spans..spans,
             prefix,
             verbatim: self.code_block,
+            code_header: self.code_header,
         });
     }
 
@@ -641,13 +943,55 @@ impl<'a> Builder<'a> {
 
     fn style(&self, inline_code: bool) -> Style {
         Style {
-            bold: self.bold != 0,
+            bold: self.code_header
+                || self.bold != 0
+                || self.table.as_ref().is_some_and(table::Builder::header),
             italic: self.italic != 0,
+            heading: self.code_header
+                || self.headings != 0
+                || self.table.as_ref().is_some_and(table::Builder::header),
+            marker: false,
+            border: false,
             inline_code,
             fenced_code: self.code_block,
+            code_token: self.code_token,
             quote: self.quotes != 0,
             link: !self.links.is_empty(),
         }
+    }
+
+    fn code_text(&mut self, value: &str, source: Option<usize>) {
+        if let Some(mut highlighter) = self.highlighter.take() {
+            let valid = highlighter.line(value, |range, token| {
+                self.code_token = token;
+                self.code_plain(
+                    &value[range.clone()],
+                    source.map(|start| start + range.start),
+                );
+            });
+            if valid {
+                self.highlighter = Some(highlighter);
+            }
+        } else {
+            self.code_plain(value, source);
+        }
+        self.code_token = None;
+    }
+
+    fn code_plain(&mut self, value: &str, source: Option<usize>) {
+        let mut start = 0;
+        for (at, _) in value.match_indices('\t') {
+            self.safe(&value[start..at], source.map(|s| s + start), false);
+            self.open_line();
+            // Measure complete graphemes across syntax fragments, once between tabs.
+            self.tab_column += crate::text_width(&self.doc.text[self.tab_start..]);
+            let spaces = 4 - self.tab_column % 4;
+            self.literal(&SPACES[..spaces]);
+            self.tab_column += spaces;
+            self.tab_start = self.doc.text.len();
+            start = at + 1;
+        }
+        self.safe(&value[start..], source.map(|s| s + start), false);
     }
 
     fn literal(&mut self, value: &str) {
@@ -680,6 +1024,9 @@ impl<'a> Builder<'a> {
 
     fn record_span(&mut self, start: usize, style: Style, source: Option<usize>) {
         let end = self.doc.text.len();
+        let hyperlink = (self.images == 0)
+            .then(|| self.links.last().and_then(|link| link.hyperlink))
+            .flatten();
         let first = self
             .open
             .as_ref()
@@ -688,6 +1035,7 @@ impl<'a> Builder<'a> {
             .start;
         if let Some(previous) = self.doc.spans[first..].last_mut()
             && previous.style == style
+            && previous.hyperlink == hyperlink
             && previous.source.map(|s| s + previous.text.len()) == source
         {
             previous.text.end = end;
@@ -696,9 +1044,23 @@ impl<'a> Builder<'a> {
                 text: start..end,
                 style,
                 source,
+                hyperlink,
             });
         }
     }
+}
+
+fn safe_hyperlink(destination: &str) -> Option<String> {
+    if destination.chars().any(unsafe_for_display) {
+        return None;
+    }
+    let url = url::Url::parse(destination).ok()?;
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return None;
+    }
+    let target: String = url.into();
+    crate::render::validate_text(&target).ok()?;
+    Some(target)
 }
 
 fn source_offset(source: &str, value: &CowStr<'_>, range: Range<usize>) -> Option<usize> {
@@ -712,6 +1074,73 @@ fn source_offset(source: &str, value: &CowStr<'_>, range: Range<usize>) -> Optio
         return Some(start);
     }
     (source.get(range.clone()) == Some(value.as_ref())).then_some(range.start)
+}
+
+/// Paint one semantic Markdown run with the shared theme and an optional application ink.
+/// Returns the painted cell width, clipped to the frame. Input must be a parsed run.
+/// Non-code runs inherit the background at their starting cell.
+pub fn paint_run(
+    frame: &mut bkpr_protocol::Frame,
+    theme: &crate::Theme,
+    x: u16,
+    y: u16,
+    run: Run<'_>,
+    ink: Option<crate::Role>,
+) -> u16 {
+    let style = run.style;
+    let role = ink.unwrap_or(if style.border {
+        crate::Role::Border
+    } else if style.marker {
+        crate::Role::Muted
+    } else if style.heading {
+        crate::Role::Accent
+    } else if style.link {
+        crate::Role::Info
+    } else if let Some(token) = style.code_token {
+        token.role()
+    } else if style.inline_code {
+        crate::Role::Secondary
+    } else if style.quote {
+        crate::Role::Muted
+    } else {
+        crate::Role::Base
+    });
+    let background = frame
+        .rows
+        .get(usize::from(y))
+        .and_then(|row| row.cells.get(usize::from(x)))
+        .map(|cell| (cell.style.background, cell.style.background_source));
+    crate::text(frame, x, y, run.text, false);
+    let width =
+        crate::text_width(run.text).min(usize::from(frame.size.cols.saturating_sub(x))) as u16;
+    if let Some(row) = frame.rows.get_mut(usize::from(y)) {
+        for cell in row
+            .cells
+            .iter_mut()
+            .skip(usize::from(x))
+            .take(usize::from(width))
+        {
+            let inverse = cell.style.inverse;
+            if cell.width != 0 {
+                cell.hyperlink = run.hyperlink.map(str::to_owned);
+            }
+            cell.style.clone_from(if style.fenced_code {
+                theme.panel_style(role)
+            } else {
+                theme.style(role)
+            });
+            if !style.fenced_code
+                && let Some(background) = background
+            {
+                (cell.style.background, cell.style.background_source) = background;
+            }
+            cell.style.inverse |= inverse;
+            cell.style.bold |= style.bold;
+            cell.style.italic |= style.italic;
+            cell.style.underline = cell.style.underline.max(u8::from(style.link));
+        }
+    }
+    width
 }
 
 fn unsafe_for_display(c: char) -> bool {
@@ -735,7 +1164,11 @@ mod tests {
     fn styled_source_ranges_follow_reflow_and_transformation() {
         let source = "> 3. **ping *équipe*** `@agent` &amp; [run](https://example.test)\n> 4. next\n\n```rs\n  code\n\n  more\n```";
         let doc = Document::parse(source);
-        let rows = doc.wrap(80);
+        let rows: Vec<_> = doc
+            .wrap(80)
+            .into_iter()
+            .filter(|row| !row.code_header)
+            .collect();
         assert_eq!(
             text(&rows[0]),
             "> 3. ping équipe @agent & run (https://example.test)"
@@ -808,7 +1241,11 @@ mod tests {
             "1. loose one\n\n2. loose two\n\nTail\n\n",
         ));
         assert_eq!(
-            doc.wrap(80).iter().map(text).collect::<Vec<_>>(),
+            doc.wrap(80)
+                .iter()
+                .filter(|row| !row.code_header)
+                .map(text)
+                .collect::<Vec<_>>(),
             [
                 "Report",
                 "",
@@ -910,5 +1347,312 @@ mod tests {
             rows.iter().map(text).collect::<Vec<_>>(),
             ["a", " ", " ", "b", "", "x", " \u{301}", "z"]
         );
+    }
+
+    #[test]
+    fn tables_keep_columns_wrapped_cells_alignment_and_source_ranges() {
+        let source = "| Work | Status | Count |\n| :--- | :---: | ---: |\n| 界**e**\u{301} | a long status with words to wrap | 12 |\n| Empty | | 3 |";
+        let document = Document::parse(source);
+        for width in [0, 1, 2, 8, 24, 35, 48, 80] {
+            let rows = document.wrap(width);
+            assert_eq!(rows.is_empty(), width == 0);
+            for row in &rows {
+                assert!(
+                    row.runs
+                        .iter()
+                        .map(|run| text_width(run.text))
+                        .sum::<usize>()
+                        <= width
+                );
+                for run in &row.runs {
+                    if let Some(range) = &run.source {
+                        assert_eq!(&source[range.clone()], run.text);
+                    }
+                }
+            }
+            if width >= 35 {
+                let lines: Vec<_> = rows.iter().map(text).collect();
+                assert!(lines.first().unwrap().starts_with('╭'));
+                assert!(lines.last().unwrap().ends_with('╯'));
+                let table_width = text_width(&lines[0]);
+                assert!(lines.iter().all(|line| text_width(line) == table_width));
+                assert!(lines.iter().any(|line| line.contains("界e\u{301}")));
+                assert!(lines.iter().any(|line| line.ends_with("12 │")));
+                assert!(
+                    rows.iter()
+                        .flat_map(|row| &row.runs)
+                        .any(|run| { run.text == "Count" && run.style.heading && run.style.bold })
+                );
+            } else if width == 24 {
+                let lines: Vec<_> = rows.iter().map(text).collect();
+                assert!(lines.iter().any(|line| line == "Status"));
+                assert!(lines.iter().any(|line| line == "  a long status with"));
+            }
+        }
+    }
+
+    #[test]
+    fn code_wraps_keep_tabs_indentation_and_literal_spaces_distinct_from_prose() {
+        let document = Document::parse(
+            "```rust\n\tif 界 {\n\t\tcall(\"a  b Cafe\u{301}\");\n\t}\n```\n\nordinary words wrap here",
+        );
+        for width in [1, 2, 3, 12, 32] {
+            let rows = document.wrap(width);
+            let mut logical = String::new();
+            for row in &rows {
+                assert!(text_width(&text(row)) <= width);
+                if row.code_header {
+                    continue;
+                }
+                let code = row.runs.iter().any(|run| run.style.fenced_code);
+                if code {
+                    for run in row.runs.iter().filter(|run| !run.style.marker) {
+                        logical.push_str(run.text);
+                    }
+                    if row.join_spaces.is_none() {
+                        logical.push('\n');
+                    }
+                }
+            }
+            let wide = if width == 1 { "�" } else { "界" };
+            assert_eq!(
+                logical,
+                format!("    if {wide} {{\n        call(\"a  b Cafe\u{301}\");\n    }}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn tab_stops_follow_display_columns_across_syntax_fragments_and_lines() {
+        let source = "```rust\nlet Cafe\u{301} = \"\u{1f469}\u{200d}\u{1f4bb}\";\tlet n = 1;\t// hi\n\treturn n;\n```";
+        for parse in [Document::parse, Document::parse_highlighted] {
+            let document = parse(source);
+            let rows: Vec<_> = document
+                .wrap(80)
+                .iter()
+                .filter(|row| !row.code_header)
+                .map(text)
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    "let Cafe\u{301} = \"\u{1f469}\u{200d}\u{1f4bb}\";    let n = 1;  // hi",
+                    "    return n;",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn only_resolved_attachment_images_replace_alt_text_in_source_order() {
+        let document = Document::parse(
+            "Before ![diagram 界](attachment:owned) after.\n\n![missing](attachment:missing)\n\n![remote](https://example.test/no-fetch.png)\n\nAfter",
+        );
+        assert_eq!(document.images().len(), 2);
+        let mut layout = Layout::default();
+        document.layout_illustrations(24, &mut layout, |image| (image == 0).then_some(7));
+        let block = &layout.illustrations()[0];
+        assert_eq!(block.rows.len(), 7);
+        assert_eq!(block.image, 0);
+        assert!(
+            document
+                .row(&layout, block.rows.start)
+                .unwrap()
+                .runs()
+                .next()
+                .is_none()
+        );
+        let lines: Vec<String> = (0..layout.len())
+            .map(|index| {
+                document
+                    .row(&layout, index)
+                    .unwrap()
+                    .runs()
+                    .map(|run| run.text)
+                    .collect()
+            })
+            .collect();
+        assert!(lines.iter().position(|line| line == "Before ").unwrap() < block.rows.start);
+        assert!(lines.iter().position(|line| line == " after.").unwrap() >= block.rows.end);
+        assert!(lines.iter().any(|line| line == "[image: missing]"));
+        assert!(lines.iter().any(|line| line == "[image: remote]"));
+        assert_eq!(document.images()[0].alt_text, "[image: diagram 界]");
+    }
+
+    #[test]
+    fn highlighted_code_keeps_language_tokens_and_exact_text_through_wraps() {
+        let body =
+            "// comment\nfn main() {\n    let value = 42;\n    println!(\"Cafe\u{301} 界\");\n}\n";
+        let source = format!("```rust\n{body}```");
+        let document = Document::parse_highlighted(&source);
+        for width in [1, 2, 12, 80] {
+            let rows = document.wrap(width);
+            assert!(
+                rows.iter()
+                    .filter(|row| row.code_header)
+                    .map(text)
+                    .collect::<String>()
+                    .contains("Rust")
+            );
+            let mut copied = String::new();
+            for row in rows.iter().filter(|row| !row.code_header) {
+                assert!(text_width(&text(row)) <= width);
+                copied.push_str(&text(row));
+                if row.join_spaces.is_none() {
+                    copied.push('\n');
+                }
+                for run in &row.runs {
+                    if let Some(range) = &run.source {
+                        assert_eq!(&source[range.clone()], run.text);
+                    }
+                }
+            }
+            assert_eq!(
+                copied,
+                if width == 1 {
+                    body.replace('界', "�")
+                } else {
+                    body.into()
+                }
+            );
+        }
+        let rows = document.wrap(80);
+        for (label, token) in [
+            ("fn", CodeToken::Keyword),
+            ("42", CodeToken::Number),
+            ("comment", CodeToken::Comment),
+            ("Cafe\u{301}", CodeToken::String),
+        ] {
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.text.contains(label) && run.style.code_token == Some(token))
+            );
+        }
+        let unknown_document =
+            Document::parse_highlighted("```unknown-language\nliteral  code\n```");
+        let unknown = unknown_document.wrap(80);
+        assert!(text(&unknown[0]).contains("unknown-language"));
+        assert_eq!(text(&unknown[1]), "literal  code");
+    }
+
+    #[test]
+    fn hyperlinks_wrap_with_labels_without_activating_unsafe_destinations() {
+        let cases = [
+            (
+                "[**e**\u{301}界](HTTPS://EXAMPLE.TEST/a) after".to_owned(),
+                Some("https://example.test/a"),
+            ),
+            (
+                "<reader@example.test> after".to_owned(),
+                Some("mailto:reader@example.test"),
+            ),
+            ("[relative](../document) after".to_owned(), None),
+            ("[custom](javascript:alert(1)) after".to_owned(), None),
+            (
+                "[control](<https://example.test/\u{1b}>) after".to_owned(),
+                None,
+            ),
+            (
+                format!("[long](https://example.test/{}) after", "a".repeat(8192)),
+                None,
+            ),
+        ];
+        for (source, target) in cases {
+            let document = Document::parse(&source);
+            for columns in [8, 24] {
+                let mut layout = Layout::default();
+                document.layout(columns, &mut layout);
+                let mut frame = crate::blank(bkpr_protocol::Size {
+                    cols: columns as u16,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                });
+                let theme = crate::Theme::default();
+                for index in 0..layout.len().min(8) {
+                    let mut x = 0;
+                    for run in document.row(&layout, index).unwrap().runs() {
+                        x += paint_run(&mut frame, &theme, x, index as u16, run, None);
+                    }
+                }
+                assert_eq!(frame.rows[0].cells[0].hyperlink.as_deref(), target);
+                for cell in frame.rows.iter().flat_map(|row| &row.cells) {
+                    crate::render::validate_text(&cell.text).unwrap();
+                }
+                let last = document.row(&layout, layout.len() - 1).unwrap();
+                let plain = last.runs().find(|run| run.text.contains("after")).unwrap();
+                assert!(plain.hyperlink.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn code_background_covers_blank_rows_and_padding_without_changing_prose() {
+        use crate::{ColorProbe, Rect, Role, Theme, ThemeStyles};
+        use bkpr_protocol::{ColorSource, Size};
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| {
+            let base: [bkpr_protocol::Style; Role::COUNT] = std::array::from_fn(|_| {
+                let mut style = crate::default_style();
+                style.background_source = ColorSource::Palette(7);
+                style
+            });
+            let mut panel = base.clone();
+            for style in &mut panel {
+                style.background_source = ColorSource::Palette(0);
+            }
+            ThemeStyles {
+                selected: base.clone(),
+                base,
+                panel,
+            }
+        });
+        let document =
+            Document::parse_highlighted("Before\n\n```rust\nfn main() {}\n\n```\n\nAfter");
+        let mut layout = Layout::default();
+        document.layout(16, &mut layout);
+        let mut frame = crate::blank(Size {
+            cols: 20,
+            rows: 20,
+            cell_width: 9,
+            cell_height: 20,
+        });
+        for row in &mut frame.rows {
+            for cell in &mut row.cells {
+                cell.style.clone_from(theme.style(Role::Base));
+            }
+        }
+        for index in 0..layout.len() {
+            let row = document.row(&layout, index).unwrap();
+            let code = row
+                .line
+                .as_ref()
+                .is_some_and(|line| document.lines[line.range.line].verbatim);
+            row.paint_background(
+                &mut frame,
+                &theme,
+                Rect {
+                    x: 2,
+                    y: index as u16,
+                    width: 16,
+                    height: 1,
+                },
+            );
+            let mut x = 2;
+            for run in row.runs() {
+                x += paint_run(&mut frame, &theme, x, index as u16, run, None);
+            }
+            let expected = ColorSource::Palette(if code { 0 } else { 7 });
+            assert!(
+                frame.rows[index].cells[2..18]
+                    .iter()
+                    .all(|cell| cell.style.background_source == expected)
+            );
+            assert_eq!(
+                frame.rows[index].cells[19].style.background_source,
+                ColorSource::Palette(7)
+            );
+        }
     }
 }

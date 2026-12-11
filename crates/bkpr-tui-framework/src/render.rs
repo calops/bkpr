@@ -448,7 +448,8 @@ pub fn safe_text(text: &str) -> String {
         .filter(|c| !is_scene_protocol_char(*c))
         .collect()
 }
-fn validate_text(text: &str) -> Result<()> {
+/// Reject strings beyond 8192 UTF-8 bytes or containing renderer protocol characters.
+pub(crate) fn validate_text(text: &str) -> Result<()> {
     if text.len() > 8192 || text.chars().any(is_scene_protocol_char) {
         bail!("untrusted scene contains invalid text");
     }
@@ -906,6 +907,7 @@ fn draw_prepared(
         for (start, end) in scale_damage.spans(y as u16, damage) {
             write!(out, "\x1b[{};{}H", y + 1, start + 1)?;
             let mut x = start;
+            let mut hyperlink = None;
             while let Some(&(left, right, cell)) = glyphs.peek() {
                 if left >= end {
                     break;
@@ -919,8 +921,9 @@ fn draw_prepared(
                     style::transition(out, previous_style, s, frame, host, physical_background)?;
                     previous_style = Some(s);
                 }
-                if let Some(link) = &cell.hyperlink {
-                    write!(out, "\x1b]8;;{link}\x1b\\")?;
+                if hyperlink != cell.hyperlink.as_deref() {
+                    hyperlink = cell.hyperlink.as_deref();
+                    write!(out, "\x1b]8;;{}\x1b\\", hyperlink.unwrap_or(""))?;
                 }
                 write!(
                     out,
@@ -931,10 +934,10 @@ fn draw_prepared(
                         &cell.text
                     }
                 )?;
-                if cell.hyperlink.is_some() {
-                    write!(out, "\x1b]8;;\x1b\\")?;
-                }
                 x = right;
+            }
+            if hyperlink.is_some() {
+                write!(out, "\x1b]8;;\x1b\\")?;
             }
             if x < end {
                 write!(out, "\x1b[0m")?;

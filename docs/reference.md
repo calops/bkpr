@@ -946,6 +946,11 @@ through 1 GiB inclusive, not URLs or symlink sources. It stages a snapshot
 under channel access controls and returns `attachment.id`. Include that ID in
 `channel_post.attachments` for the same channel. Use a shared workspace
 channel; direct channels do not support attachment transfers.
+For an inline PNG illustration, put `![description](attachment:ATTACHMENT_ID)`
+in the Markdown body and include that same ID in `channel_post.attachments`.
+The image appears at that point in the answer. All attachment cards and their
+usual file actions stay at the bottom of the message. References resolve only
+against that post's attachments. Other image sources remain inert alt text.
 Supply a unique `transfer_key` before uploading if you need to recover a lost
 receipt. From the **original launch and conversation binding**, call
 `channel_upload` with just `channel_id` and that key. Status does not reread or
@@ -1664,9 +1669,24 @@ browse but cannot send, edit channels or advance the user's read position.
 
 PageUp/PageDown or the mouse wheel scroll conversation history. Loading older
 pages keeps the visible message anchored. Ctrl-End returns to the latest posts.
-Timestamps are UTC. Messages render lightweight CommonMark with no terminal
-escapes or network previews. Typed images use Kitty graphics when confirmed;
-other terminals show their labels.
+Timestamps are UTC. Messages render CommonMark with styled headings, emphasis,
+links, quotes and lists. Tables use rounded Unicode borders and wrapped cells;
+very narrow panes show labeled rows instead, in both normal and fancy modes.
+Code blocks retain indentation, expand tabs at four-column stops and use a
+recessed background with no prefix characters. Fenced code shows its language
+and Nerd Font icon above the body. Recognized languages receive syntax colors
+from the terminal-derived theme. Unknown or unspecified languages stay literal.
+Copying code omits the generated language header and preserves logical lines.
+
+HTTP(S) and mail links carry OSC 8 click targets in supporting terminals;
+their destinations stay visible as a fallback. Other URI schemes remain text.
+
+PNG illustrations can reference the same post's attachments with
+`![description](attachment:ATTACHMENT_ID)`. Confirmed Kitty graphics support
+enables inline previews in both normal and fancy modes. Unavailable previews
+and other terminals retain alt text and file actions. Markdown never opens
+local paths or fetches remote images. Message text cannot inject terminal
+escapes; the shared renderer owns hyperlink and styling control sequences.
 
 `!` marks unread attention on the channel and owning workspace. Only the
 backend sets that flag. Viewing a different channel doesn't clear it. The
