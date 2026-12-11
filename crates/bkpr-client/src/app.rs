@@ -1617,17 +1617,23 @@ impl App {
             .map_or(0, |rect| size.rows.saturating_sub(rect.y))
     }
 
-    fn usage_layout(&self, size: Size) -> Option<metric_card::Layout> {
+    fn usage_area(&self, size: Size) -> Rect {
         let sidebar = self.screen_geometry(size).0;
-        let bottom = self
-            .guide_geometry(size)
-            .map_or(size.rows, |rect| rect.y.saturating_sub(1));
-        let area = Rect {
+        let guide = self.guide_geometry(size);
+        let bottom = guide.map_or(size.rows, |rect| rect.y);
+        let width = guide.map_or(sidebar.width, |rect| {
+            rect.width.min(sidebar.width.saturating_add(1))
+        });
+        Rect {
             x: sidebar.x,
             y: 2.min(bottom),
-            width: sidebar.width,
+            width,
             height: bottom.saturating_sub(2),
-        };
+        }
+    }
+
+    fn usage_layout(&self, size: Size) -> Option<metric_card::Layout> {
+        let area = self.usage_area(size);
         let popup = popup::Layout::bottom(
             area,
             area.width,
@@ -7281,9 +7287,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.validate_resize(size);
             app.flush_resize()?;
             app.refresh_usage_focus();
-            app.usage
-                .columns(popup::Layout::body_width(app.screen_geometry(size).0.width));
             app.refresh_guide(size);
+            let usage_width = app.usage_area(size).width;
+            app.usage.columns(popup::Layout::body_width(usage_width));
             let guide_rows = app.guide_rows(size);
             let preset = app.theme.supported_preset(app.colors.truecolor);
             let previewing_inferred = app.colors.truecolor
@@ -10568,6 +10574,7 @@ pub(super) mod tests {
             cell_height: 18,
         };
         app.state.sidebar.active = false;
+        app.fancy_chrome_available = true;
         app.refresh_guide(size);
         let sidebar = app.screen_geometry(size).0;
         let normal = app.guide_geometry(size).unwrap();
@@ -10575,7 +10582,9 @@ pub(super) mod tests {
         assert_eq!(normal.y + normal.height, size.rows);
         assert_eq!(app.guide_accent(), None);
         let usage = app.usage_layout(size).unwrap().outer();
-        assert_eq!(usage.y + usage.height + 1, normal.y);
+        assert_eq!(usage.width, sidebar.width + 1);
+        assert_eq!(usage.width, normal.width);
+        assert_eq!(usage.y + usage.height, normal.y);
         assert_eq!(app.guide_rows(size), size.rows - usage.y);
         let layout = app.usage_layout(size).unwrap().popup();
         app.overlays.present(
@@ -10610,11 +10619,13 @@ pub(super) mod tests {
         app.fancy_chrome_available = true;
         app.refresh_guide(narrow);
         assert!(app.guide_geometry(narrow).unwrap().width > sidebar.width);
+        assert_eq!(app.usage_area(narrow).width, sidebar.width + 1);
         app.chrome_graphics_enabled = false;
         app.refresh_guide(narrow);
         let guide = app.guide_geometry(narrow).unwrap();
         assert_eq!(guide.x, sidebar.x);
         assert!(guide.x + guide.width <= sidebar.x + sidebar.width);
+        assert_eq!(app.usage_area(narrow).width, sidebar.width);
         assert!(received.try_recv().is_err());
     }
 
