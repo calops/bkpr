@@ -1170,12 +1170,14 @@ mod tests {
         let layout = metric_card::Layout::new(popup, 2, metric_card::Viewport::default());
         let rows = [
             metric_card::Row::Text {
+                deemphasized: false,
                 icon: None,
                 label: "Provider bucket",
                 value: "25% left",
                 role: Role::Success,
             },
             metric_card::Row::Gauge {
+                deemphasized: false,
                 fraction: 0.75,
                 label: "↻ 15m",
                 role: Role::Warning,

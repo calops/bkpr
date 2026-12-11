@@ -762,6 +762,7 @@ mod tests {
             layout,
             1,
             [metric_card::Row::Text {
+                deemphasized: false,
                 icon: None,
                 label: "5h",
                 value: "34% used",

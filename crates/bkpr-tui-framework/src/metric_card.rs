@@ -18,6 +18,8 @@ pub struct Icon<'a> {
 pub enum Row<'a> {
     /// A left caption and a right-aligned value. Values take priority when space is narrow.
     Text {
+        /// Apply shared hue-preserving deemphasis to this row, independently from its roles.
+        deemphasized: bool,
         /// Optional leading identity, painted independently from ordinary text.
         icon: Option<Icon<'a>>,
         /// Trusted single-line caption.
@@ -29,6 +31,8 @@ pub enum Row<'a> {
     },
     /// A bounded fractional gauge followed by an optional right-aligned caption.
     Gauge {
+        /// Apply shared hue-preserving deemphasis to this row, independently from its roles.
+        deemphasized: bool,
         /// Filled fraction; finite values are clamped to 0..=1, nonfinite values show no bar.
         fraction: f64,
         /// Trusted single-line caption, such as a reset time.
@@ -40,6 +44,8 @@ pub enum Row<'a> {
     },
     /// One compact metric: identifying icon, caption/status, amount, optional gauge and trailing time.
     Metric {
+        /// Apply shared hue-preserving deemphasis to every ink after ordinary row painting.
+        deemphasized: bool,
         /// Leading identity, painted independently from the metric severity.
         icon: Icon<'a>,
         /// Short normalized caption.
@@ -259,12 +265,18 @@ where
             height: 1,
             ..layout.body
         };
+        let deemphasized = match row {
+            Row::Text { deemphasized, .. }
+            | Row::Gauge { deemphasized, .. }
+            | Row::Metric { deemphasized, .. } => deemphasized,
+        };
         match row {
             Row::Text {
                 icon,
                 label: caption,
                 value,
                 role,
+                ..
             } => {
                 let (_, width) = caption_prefix(value, bounds.width);
                 let value_bounds = Rect {
@@ -302,6 +314,7 @@ where
                 label: caption,
                 role,
                 label_role,
+                ..
             } => {
                 let caption_width = columns.gauge_caption;
                 let gauge_width = bounds
@@ -342,6 +355,7 @@ where
                 trailing,
                 trailing_role,
                 role,
+                ..
             } => {
                 let at = |column: Rect| Rect {
                     y: bounds.y,
@@ -403,6 +417,18 @@ where
                 );
                 if let Some(fraction) = fraction {
                     gauge(cells, theme, at(columns.track), fraction, gauge_role);
+                }
+            }
+        }
+        if deemphasized && let Some(row) = cells.rows.get_mut(usize::from(bounds.y)) {
+            for cell in row
+                .cells
+                .iter_mut()
+                .skip(usize::from(bounds.x))
+                .take(usize::from(bounds.width))
+            {
+                if cell.text != " " || cell.style.inverse || cell.style.underline != 0 {
+                    theme.deemphasize(&mut cell.style);
                 }
             }
         }
@@ -500,6 +526,92 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whole_row_deemphasis_composes_all_inks_and_restores_without_geometry_changes() {
+        let mut theme = Theme::default();
+        let probe = crate::ColorProbe {
+            truecolor: true,
+            background: Some([1, 2, 3]),
+            ..Default::default()
+        };
+        theme.update(&probe, 0, |_| {
+            let base = std::array::from_fn(|index| {
+                let mut style = crate::default_style();
+                style.foreground = [40 + index as u8 * 10, 160, 220];
+                style.foreground_source = ColorSource::Rgb(style.foreground);
+                style
+            });
+            crate::theme::ThemeStyles {
+                selected: base.clone(),
+                panel: base.clone(),
+                base,
+            }
+        });
+        let size = bkpr_protocol::Size {
+            cols: 50,
+            rows: popup::Layout::height(2),
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let mut frame = crate::blank(size);
+        for cell in frame.rows.iter_mut().flat_map(|row| &mut row.cells) {
+            cell.style.background = [20, 40, 60];
+            cell.style.background_source = ColorSource::Rgb(cell.style.background);
+        }
+        let popup = popup::Layout::new(Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        })
+        .unwrap();
+        let layout = Layout::new(popup, 2, Viewport::default());
+        let full = Row::Metric {
+            deemphasized: false,
+            icon: Icon {
+                glyph: "X",
+                role: Role::Info,
+                color: Some([230, 130, 80]),
+            },
+            label: "caption",
+            value: "84%",
+            state: "!",
+            state_role: Role::Base,
+            fraction: Some(0.75),
+            trailing: "1h59m",
+            trailing_role: Role::Base,
+            role: Role::Base,
+            value_role: Role::Error,
+            gauge_role: Role::Error,
+        };
+        let mut dim = full;
+        if let Row::Metric { deemphasized, .. } = &mut dim {
+            *deemphasized = true;
+        }
+        paint(&mut frame, &theme, layout, [full, dim]);
+        let y = usize::from(popup.body().y);
+        for (full, dim) in frame.rows[y].cells.iter().zip(&frame.rows[y + 1].cells) {
+            assert_eq!(full.text, dim.text);
+            assert_eq!(full.width, dim.width);
+            assert_eq!(full.style.background_source, dim.style.background_source);
+            assert_eq!(full.style.faint, dim.style.faint);
+            if full.text != " " {
+                for channel in 0..3 {
+                    let expected = ((u16::from(full.style.foreground[channel])
+                        + u16::from(full.style.background[channel]))
+                        / 2) as u8;
+                    assert!(
+                        dim.style.foreground[channel].abs_diff(expected) <= 1,
+                        "{}",
+                        full.text
+                    );
+                }
+            }
+        }
+        paint(&mut frame, &theme, layout, [full, full]);
+        assert_eq!(frame.rows[y].cells, frame.rows[y + 1].cells);
+    }
+
     use super::*;
     #[test]
     fn eighteen_body_cells_keep_resets_count_and_complete_numeric_countdowns() {
@@ -522,6 +634,7 @@ mod tests {
         let layout = Layout::new(popup, 2, Viewport::default());
         let rows = [
             Row::Metric {
+                deemphasized: false,
                 icon: Icon {
                     glyph: "\u{ec81}",
                     role: Role::Success,
@@ -539,6 +652,7 @@ mod tests {
                 trailing_role: Role::Base,
             },
             Row::Metric {
+                deemphasized: false,
                 icon: Icon {
                     glyph: "\u{ec82}",
                     role: Role::Warning,
@@ -609,6 +723,7 @@ mod tests {
         .unwrap();
         let rows = [
             Row::Metric {
+                deemphasized: false,
                 icon: Icon {
                     glyph: "\u{ec82}",
                     role: Role::Warning,
@@ -626,6 +741,7 @@ mod tests {
                 trailing_role: Role::Base,
             },
             Row::Metric {
+                deemphasized: false,
                 icon: Icon {
                     glyph: "\u{ec82}",
                     role: Role::Warning,
@@ -721,6 +837,7 @@ mod tests {
             &Theme::default(),
             layout,
             [Row::Metric {
+                deemphasized: false,
                 icon: Icon {
                     glyph: "\u{ec82}",
                     role: Role::Info,
@@ -804,12 +921,14 @@ mod tests {
             layout,
             [
                 Row::Text {
+                    deemphasized: false,
                     icon: None,
                     label: "👩‍💻 model",
                     value: "25% left",
                     role: Role::Base,
                 },
                 Row::Gauge {
+                    deemphasized: false,
                     fraction: f64::NAN,
                     label: "Unknown",
                     role: Role::Muted,
