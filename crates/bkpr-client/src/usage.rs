@@ -473,11 +473,7 @@ impl State {
             }
             for (_, (source, _, window)) in windows {
                 let fraction = window.used_fraction();
-                let role = if relevant && source.live {
-                    Role::Base
-                } else {
-                    Role::Muted
-                };
+                let role = if source.live { Role::Base } else { Role::Muted };
                 let severity = if !relevant || !source.live {
                     Role::Muted
                 } else {
@@ -522,7 +518,7 @@ impl State {
                 });
                 summary.compact = Some(Compact {
                     icon: provider_icon(key.provider_id),
-                    value_role: if !relevant || !source.live || summary.value == "?" {
+                    value_role: if !source.live || summary.value == "?" {
                         Role::Muted
                     } else if matches!(window.unit, UsageUnit::Fraction {}) && fraction.is_some() {
                         severity
@@ -999,40 +995,56 @@ mod tests {
             windows[0].next_expiry_at_ms = expiry;
             reported.report.validate().unwrap();
             let mut state = State::default();
+            state.focus(Some("attended"));
             state.update(UsageSnapshot {
                 instance_id: "one".into(),
                 revision: 1,
-                sources: vec![reported],
+                sources: vec![source("attended", Some("claude"), &["5h"]), reported],
             });
             let now = Instant::now();
             state.rebuild_at(1_000_000, now);
-            assert_eq!(state.len(), 1);
-            assert_eq!(state.summary[0].label, "Resets");
+            let index = state
+                .summary
+                .iter()
+                .position(|row| row.label == "Resets")
+                .unwrap();
+            let row = &state.summary[index];
+            let compact = row.compact.as_ref().unwrap();
+            assert_eq!(compact.icon.glyph, "\u{ec81}");
+            assert_eq!(row.role, Role::Base);
             assert_eq!(
-                state.summary[0].compact.as_ref().unwrap().icon.glyph,
-                "\u{ec81}"
+                compact.value_role,
+                if count.is_some() {
+                    Role::Base
+                } else {
+                    Role::Muted
+                }
             );
             assert_eq!(
-                state.summary[0].value,
+                compact.trailing_role,
+                if expiry.is_some() {
+                    Role::Base
+                } else {
+                    Role::Muted
+                }
+            );
+            assert_eq!(
+                row.value,
                 count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
             );
             assert_eq!(
-                state.summary[0].compact.as_ref().unwrap().trailing,
+                compact.trailing,
                 match expiry {
                     Some(at) if at > 1_000_000 => "2m",
                     Some(_) => "past",
                     None => "?",
                 }
             );
-            assert!(
-                !state
-                    .rows
-                    .iter()
-                    .any(|row| matches!(row.clock, Some(Clock::Reset(_))))
-            );
-            state.summary[0].refresh_time(2_000_000, now + Duration::from_secs(1000));
+            assert!(state.rows.iter().any(|row| row.label == "Next expiry"
+                && matches!(row.clock, Some(Clock::Expiry(at)) if at == expiry)));
+            state.summary[index].refresh_time(2_000_000, now + Duration::from_secs(1000));
             assert_eq!(
-                state.summary[0].value,
+                state.summary[index].value,
                 count.map_or_else(|| "?".into(), |count| format!("{count:.0}"))
             );
         }
@@ -1173,25 +1185,30 @@ mod tests {
             revision: 1,
             sources: vec![reported],
         });
-        let rows: Vec<_> = state.rows.iter().filter(|row| row.label == "5h").collect();
+        let rows: Vec<_> = state
+            .summary
+            .iter()
+            .filter(|row| row.fraction.is_some())
+            .collect();
         assert_eq!(rows.len(), 2);
         assert!(
             rows.iter()
-                .any(|row| row.value == "25 % left" && row.role != Role::Muted)
+                .any(|row| row.value == "75%" && row.gauge_role == Role::Warning)
         );
         assert!(
             rows.iter()
-                .any(|row| row.value == "50 % left" && row.role == Role::Muted)
+                .any(|row| row.value == "50%" && row.gauge_role == Role::Muted)
         );
+        assert!(rows.iter().all(|row| row.role == Role::Base));
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active[0].local_id = None;
         state.update(snapshot);
         assert!(
             state
-                .rows
+                .summary
                 .iter()
-                .filter(|row| row.label == "5h")
-                .all(|row| row.role != Role::Muted)
+                .filter(|row| row.fraction.is_some())
+                .all(|row| row.gauge_role == Role::Warning)
         );
     }
 
@@ -1210,9 +1227,18 @@ mod tests {
             revision: 1,
             sources: vec![first, second],
         });
-        let rows: Vec<_> = state.rows.iter().filter(|row| row.label == "5h").collect();
+        let rows: Vec<_> = state
+            .summary
+            .iter()
+            .filter(|row| row.fraction.is_some())
+            .collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows.iter().filter(|row| row.role != Role::Muted).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.gauge_role == Role::Warning)
+                .count(),
+            1
+        );
     }
 
     #[test]
