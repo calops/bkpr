@@ -430,20 +430,26 @@ impl UsageWindow {
 pub struct UsageSelectionFilter<'a> {
     launch_id: Option<&'a str>,
     selections: &'a [UsageSelection],
+    unambiguous_provider: [bool; MAX_ACCOUNTS],
 }
 
 impl UsageSelectionFilter<'_> {
-    /// Include all accounts without a usable selection, or match its known constraints.
+    /// Match an account in this snapshot against an exact selection or an unambiguous provider.
+    /// Without a native selection, every account remains relevant.
     pub fn matches(&self, account: UsageAccountKey<'_>) -> bool {
         let Some(launch_id) = self.launch_id else {
             return true;
         };
         self.selections.is_empty()
-            || self.selections.iter().any(|selection| {
-                selection.provider_id == account.provider_id
-                    && ((selection.account_id.is_none() && selection.local_id.is_none())
-                        || selection.key(launch_id) == account)
-            })
+            || self.selections.iter().zip(&self.unambiguous_provider).any(
+                |(selection, &unambiguous_provider)| {
+                    if selection.account_id.is_none() && selection.local_id.is_none() {
+                        unambiguous_provider && selection.provider_id == account.provider_id
+                    } else {
+                        selection.key(launch_id) == account
+                    }
+                },
+            )
     }
 }
 
@@ -458,10 +464,29 @@ impl UsageSnapshot {
             Some(source) => UsageSelectionFilter {
                 launch_id: Some(&source.launch_id),
                 selections: &source.report.active,
+                unambiguous_provider: std::array::from_fn(|index| {
+                    let Some(selection) = source.report.active.get(index) else {
+                        return false;
+                    };
+                    if selection.account_id.is_some() || selection.local_id.is_some() {
+                        return false;
+                    }
+                    let mut keys = self.sources.iter().flat_map(|source| {
+                        source
+                            .report
+                            .accounts
+                            .iter()
+                            .filter(|usage| usage.account.provider_id == selection.provider_id)
+                            .map(|usage| usage.account.key(&source.launch_id))
+                    });
+                    keys.next()
+                        .is_some_and(|first| keys.all(|account| account == first))
+                }),
             },
             None => UsageSelectionFilter {
                 launch_id: None,
                 selections: &[],
+                unambiguous_provider: [false; MAX_ACCOUNTS],
             },
         }
     }
@@ -507,6 +532,23 @@ mod selection_tests {
             account_id: Some("b"),
             ..a
         };
+        let reported = |account_id: Option<&str>, local_id: Option<&str>| AccountUsage {
+            account: UsageAccount {
+                provider_id: "p".into(),
+                provider_name: "Provider".into(),
+                account_id: account_id.map(str::to_owned),
+                account_label: None,
+                local_id: local_id.map(str::to_owned),
+            },
+            observed_at_ms: 100,
+            observation: UsageObservation::Unavailable {
+                reason: "Allowance unavailable".into(),
+            },
+        };
+        snapshot.sources[0].report.accounts = vec![reported(Some("a"), None)];
+        let mut duplicate = snapshot.sources[0].clone();
+        duplicate.launch_id = "second-launch".into();
+        snapshot.sources.push(duplicate);
         let other_provider = UsageAccountKey {
             provider_id: "q",
             ..a
@@ -523,12 +565,27 @@ mod selection_tests {
             local_id: None,
         });
         let filter = snapshot.selection_filter(Some("launch"));
-        assert!(filter.matches(a) && filter.matches(b));
+        assert!(filter.matches(a));
         assert!(!filter.matches(other_provider));
+        snapshot.sources[1].report.accounts[0] = reported(Some("b"), None);
+        let filter = snapshot.selection_filter(Some("launch"));
+        assert!(!filter.matches(a) && !filter.matches(b));
         snapshot.sources[0].report.active[0].account_id = Some("a".into());
         let filter = snapshot.selection_filter(Some("launch"));
         assert!(filter.matches(a));
         assert!(!filter.matches(b));
+        snapshot.sources[0].report.accounts[0] = reported(None, Some("credential"));
+        snapshot.sources[1].report.accounts[0] = reported(None, Some("credential"));
+        let selected = &mut snapshot.sources[0].report.active[0];
+        selected.account_id = None;
+        selected.local_id = Some("credential".into());
+        let filter = snapshot.selection_filter(Some("launch"));
+        let local = |index: usize| {
+            let source = &snapshot.sources[index];
+            source.report.accounts[0].account.key(&source.launch_id)
+        };
+        assert!(filter.matches(local(0)));
+        assert!(!filter.matches(local(1)));
         let older = snapshot.sources[0].clone();
         let mut newer = older.clone();
         newer.launch_id = "retired".into();
