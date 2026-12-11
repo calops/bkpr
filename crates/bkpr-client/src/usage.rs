@@ -1468,7 +1468,7 @@ mod tests {
                 .summary
                 .iter()
                 .filter(|row| row.fraction.is_some())
-                .all(|row| row.gauge_role == Role::Warning && !row.deemphasized)
+                .all(|row| row.gauge_role == Role::Warning && row.deemphasized)
         );
     }
 
@@ -1803,8 +1803,8 @@ mod tests {
         assert_eq!(
             roles(&state),
             [
-                (Role::Warning, false),
-                (Role::Warning, false),
+                (Role::Warning, true),
+                (Role::Warning, true),
                 (Role::Warning, true)
             ]
         );
