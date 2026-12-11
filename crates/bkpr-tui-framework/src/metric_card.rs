@@ -348,12 +348,18 @@ where
                     ..column
                 };
                 paint_icon(cells, theme, at(columns.icon), icon);
+                let value_width = text_width(value).min(usize::from(columns.value.width)) as u16;
                 let state_width = text_width(state).min(usize::from(columns.caption.width)) as u16;
+                let caption_width = columns.caption.width.max(
+                    (text_width(caption) + usize::from(state_width)).min(usize::from(
+                        columns.caption.width + columns.value.width - value_width,
+                    )) as u16,
+                );
                 clipped_label(
                     cells,
                     theme,
                     Rect {
-                        width: columns.caption.width - state_width,
+                        width: caption_width - state_width,
                         ..at(columns.caption)
                     },
                     caption,
@@ -363,7 +369,7 @@ where
                     cells,
                     theme,
                     Rect {
-                        x: columns.caption.x + columns.caption.width - state_width,
+                        x: columns.caption.x + caption_width - state_width,
                         width: state_width,
                         ..at(columns.caption)
                     },
@@ -371,7 +377,6 @@ where
                     state_role,
                     0,
                 );
-                let value_width = text_width(value).min(usize::from(columns.value.width)) as u16;
                 clipped_label(
                     cells,
                     theme,
@@ -524,7 +529,7 @@ mod tests {
                 },
                 label: "Resets",
                 value: "3",
-                state: "",
+                state: "~",
                 state_role: Role::Muted,
                 fraction: None,
                 trailing: "1h59m",
