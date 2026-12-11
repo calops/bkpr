@@ -116,7 +116,7 @@ fn syntax_profile() -> serde_json::Value {
     let cold_us = sample(true);
     let warm_us: Vec<_> = (0..8).map(|_| sample(true)).collect();
     serde_json::json!({
-        "endpoint":"worker parse and 40-column layout, not physical presentation",
+        "endpoint":"parse and 40-column layout, not physical presentation",
         "source_bytes":source.len(), "cold_us":cold_us, "warm_us":warm_us, "inert_us":sample(false),
     })
 }

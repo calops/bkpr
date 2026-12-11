@@ -661,6 +661,8 @@ struct Builder<'a> {
     highlight: bool,
     highlighter: Option<code::Highlighter>,
     code_token: Option<CodeToken>,
+    tab_column: usize,
+    tab_start: usize,
     images: usize,
     lists: Vec<List>,
     links: Vec<Option<(CowStr<'a>, Range<usize>)>>,
@@ -852,6 +854,8 @@ impl<'a> Builder<'a> {
             prefix.show_marker = std::mem::take(&mut item.pending);
         }
         let start = self.doc.text.len();
+        self.tab_column = 0;
+        self.tab_start = start;
         let spans = self.doc.spans.len();
         if std::mem::take(&mut self.block_gap) {
             self.doc.lines.push(Line {
@@ -940,19 +944,16 @@ impl<'a> Builder<'a> {
 
     fn code_plain(&mut self, value: &str, source: Option<usize>) {
         let mut start = 0;
-        let mut column = self.open.as_ref().map_or(0, |line| {
-            crate::text_width(&self.doc.text[line.text.start..])
-        });
-        for (at, glyph) in value.grapheme_indices(true) {
-            if glyph == "\t" {
-                self.safe(&value[start..at], source.map(|s| s + start), false);
-                let spaces = 4 - column % 4;
-                self.literal(&SPACES[..spaces]);
-                column += spaces;
-                start = at + 1;
-            } else {
-                column += crate::text_width(glyph);
-            }
+        for (at, _) in value.match_indices('\t') {
+            self.safe(&value[start..at], source.map(|s| s + start), false);
+            self.open_line();
+            // Measure complete graphemes across syntax fragments, once between tabs.
+            self.tab_column += crate::text_width(&self.doc.text[self.tab_start..]);
+            let spaces = 4 - self.tab_column % 4;
+            self.literal(&SPACES[..spaces]);
+            self.tab_column += spaces;
+            self.tab_start = self.doc.text.len();
+            start = at + 1;
         }
         self.safe(&value[start..], source.map(|s| s + start), false);
     }
@@ -1360,6 +1361,27 @@ mod tests {
             assert_eq!(
                 logical,
                 format!("    if {wide} {{\n        call(\"a  b Cafe\u{301}\");\n    }}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn tab_stops_follow_display_columns_across_syntax_fragments_and_lines() {
+        let source = "```rust\nlet Cafe\u{301} = \"\u{1f469}\u{200d}\u{1f4bb}\";\tlet n = 1;\t// hi\n\treturn n;\n```";
+        for parse in [Document::parse, Document::parse_highlighted] {
+            let document = parse(source);
+            let rows: Vec<_> = document
+                .wrap(80)
+                .iter()
+                .filter(|row| !row.code_header)
+                .map(text)
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    "let Cafe\u{301} = \"\u{1f469}\u{200d}\u{1f4bb}\";    let n = 1;  // hi",
+                    "    return n;",
+                ]
             );
         }
     }

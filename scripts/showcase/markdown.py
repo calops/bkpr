@@ -104,6 +104,7 @@ def run(pair: Path, evidence: Path, label: str) -> None:
     session = Session("markdown", host, root)
     result = {"label": label, "mode": "debug", "pair": {name: digest(pair / name) for name in ("bkpr", "bkprd")}, "passed": False}
     result["theme"] = {"name": "Catppuccin Mocha", "palette": PALETTE}
+    result["code_source"] = CODE
     try:
         session.start()
         session.request("workspace_create", name="Markdown", initial=spawn_spec(
