@@ -1237,6 +1237,27 @@ mod tests {
         );
         assert_eq!(card.frame(), &rich);
         assert!(std::sync::Arc::ptr_eq(&image, &card.effects().images[0]));
+        let effects = card.effects().clone();
+        let mut changed = rows;
+        if let metric_card::Row::Text { value, .. } = &mut changed[0] {
+            *value = "40% left";
+        }
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            2,
+            changed,
+        );
+        assert_eq!(card.effects(), &effects);
+        assert!(
+            card.frame()
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+                .contains("40% left")
+        );
         graphics.set_enabled(false);
         card.metrics(
             &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
@@ -1246,6 +1267,63 @@ mod tests {
         );
         assert_eq!(card.frame(), &plain);
         assert!(card.effects().placements.is_empty());
+        graphics.set_enabled(true);
+        let recolored = DecorationStyle {
+            surface: [70, 90, 110],
+            ..material
+        };
+        graphics.prepare_with_decorations(&host(), size, &[], &[recolored]);
+        prepared(&mut graphics);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        assert_ne!(card.effects().images[0].key(), image.key());
+        let resized = Size {
+            cell_width: 12,
+            cell_height: 24,
+            ..size
+        };
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(card.effects().placements.is_empty());
+        graphics.prepare_with_decorations(&host(), resized, &[], &[recolored]);
+        prepared(&mut graphics);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        assert_eq!(card.effects().size.cell_width, 12);
+        let narrower = popup::Layout::new(crate::Rect {
+            x: 0,
+            y: 0,
+            width: 24,
+            height: 4,
+        })
+        .unwrap();
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            metric_card::Layout::new(narrower, 2, metric_card::Viewport::default()),
+            1,
+            rows,
+        );
+        assert_eq!(card.effects().size.cols, 24);
+        for placement in &card.effects().placements {
+            assert!(
+                u32::try_from(placement.col).unwrap() * 12 + placement.offset_x + placement.width
+                    <= 24 * 12
+            );
+        }
     }
 
     #[test]

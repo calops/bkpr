@@ -169,6 +169,15 @@ impl<'a> RenderContext<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EffectsKey {
+    layout: Layout,
+    size: Size,
+    style: Option<DecorationStyle>,
+    material: Option<ImageKey>,
+    enabled: bool,
+}
+
 struct Painted {
     layout: Layout,
     revision: (u64, usize),
@@ -183,6 +192,7 @@ pub struct Popup {
     frame: Frame,
     effects: Frame,
     painted: Option<Painted>,
+    effects_key: Option<EffectsKey>,
     graphical: bool,
 }
 
@@ -193,6 +203,7 @@ impl Popup {
             frame: blank(size),
             effects: graphics_frame(size),
             painted: None,
+            effects_key: None,
             graphical: false,
         }
     }
@@ -278,17 +289,24 @@ impl Popup {
             self.frame = blank(size);
             self.painted = None;
         }
-        self.effects.size = size;
-        self.effects.images.clear();
-        self.effects.placements.clear();
-        self.graphical = context.place(&mut self.effects, layout);
-        let material = if self.graphical {
-            context
-                .material
-                .and_then(|style| context.graphics.decoration_key(style))
-        } else {
-            None
+        let ready_material = context
+            .material
+            .and_then(|style| context.graphics.decoration_key(style));
+        let effects_key = EffectsKey {
+            layout,
+            size,
+            style: context.material,
+            material: ready_material,
+            enabled: context.graphics.is_enabled(),
         };
+        if self.effects_key != Some(effects_key) {
+            self.effects.size = size;
+            self.effects.images.clear();
+            self.effects.placements.clear();
+            self.graphical = context.place(&mut self.effects, layout);
+            self.effects_key = Some(effects_key);
+        }
+        let material = self.graphical.then_some(ready_material).flatten();
         let unchanged = self.painted.as_ref().is_some_and(|old| {
             old.layout == layout
                 && old.revision == revision

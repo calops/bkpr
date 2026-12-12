@@ -427,6 +427,7 @@ struct GuideCache {
     key: Option<GuideKey>,
     content: crate::keyguide::Guide,
     revision: u64,
+    usage_available: bool,
 }
 struct OverlayFocus {
     workspace: Option<String>,
@@ -1234,7 +1235,7 @@ impl App {
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
         use crate::keyguide::Action;
         if action == Action::FocusUsage {
-            return self.state.sidebar.active;
+            return self.state.sidebar.active && self.guide.usage_available;
         }
         if matches!(action, Action::AttachDisplay | Action::LaunchDisplay) {
             return !self.options.read_only
@@ -1550,7 +1551,36 @@ impl App {
             context
         }
     }
+    fn guide_body_limit(&self, size: Size) -> usize {
+        let available = size
+            .rows
+            .saturating_sub(6 * u16::from(self.usage.len() != 0));
+        let tree_rows = available.div_ceil(2).min(4);
+        available
+            .saturating_sub(tree_rows)
+            .saturating_sub(popup::Layout::height(0)) as usize
+    }
+
+    fn usage_capacity(&self, size: Size) -> bool {
+        let sidebar = self.screen_geometry(size).0;
+        let guide_rows = self.guide_body_limit(size);
+        let guide = (guide_rows > 0).then(|| {
+            let height = popup::Layout::height(guide_rows).min(size.rows);
+            Rect {
+                y: size.rows - height,
+                height,
+                ..sidebar
+            }
+        });
+        self.usage_layout_in(size, self.usage_area_with_guide(size, guide))
+            .is_some()
+    }
+
     fn refresh_guide(&mut self, size: Size) {
+        self.guide.usage_available = self.usage_capacity(size);
+        if !self.guide.usage_available {
+            self.usage.focused = false;
+        }
         let context = self.guide_context();
         let availability =
             crate::keyguide::Availability::new(context, |action| self.supports_action(action));
@@ -1571,11 +1601,7 @@ impl App {
             resize_hint: self.resize_hint(),
         };
         if self.guide.key != Some(key) {
-            let available = size.rows.saturating_sub(6 * u16::from(key.usage_present));
-            let tree_rows = available.div_ceil(2).min(4);
-            let max_rows = available
-                .saturating_sub(tree_rows)
-                .saturating_sub(popup::Layout::height(0)) as usize;
+            let max_rows = self.guide_body_limit(size);
             let notice = self.resize_hint().or_else(|| {
                 (!self.management.is_empty())
                     .then_some("Operation pending; other panes remain interactive")
@@ -1592,6 +1618,7 @@ impl App {
                 key: Some(key),
                 content,
                 revision: self.guide.revision.wrapping_add(1),
+                usage_available: self.guide.usage_available,
             };
         }
     }
@@ -1618,8 +1645,11 @@ impl App {
     }
 
     fn usage_area(&self, size: Size) -> Rect {
+        self.usage_area_with_guide(size, self.guide_geometry(size))
+    }
+
+    fn usage_area_with_guide(&self, size: Size, guide: Option<Rect>) -> Rect {
         let sidebar = self.screen_geometry(size).0;
-        let guide = self.guide_geometry(size);
         let bottom = guide.map_or(size.rows, |rect| rect.y);
         let width = guide.map_or(sidebar.width, |rect| {
             rect.width.min(sidebar.width.saturating_add(1))
@@ -1633,7 +1663,10 @@ impl App {
     }
 
     fn usage_layout(&self, size: Size) -> Option<metric_card::Layout> {
-        let area = self.usage_area(size);
+        self.usage_layout_in(size, self.usage_area(size))
+    }
+
+    fn usage_layout_in(&self, size: Size, area: Rect) -> Option<metric_card::Layout> {
         let popup = popup::Layout::bottom(
             area,
             area.width,
@@ -4930,6 +4963,16 @@ impl App {
         if self.state.prefix {
             return Ok(false);
         }
+        if self.state.sidebar.active {
+            self.refresh_guide(size);
+            if !self.guide.usage_available
+                && crate::keyguide::lookup_with(self.guide_context(), event, |_| true)
+                    == Some(Action::FocusUsage)
+            {
+                self.state.suppressed.insert(event.key.clone());
+                return Ok(true);
+            }
+        }
         let context = if self.state.sidebar.active {
             self.guide_context()
         } else {
@@ -4951,7 +4994,6 @@ impl App {
             return Ok(false);
         }
         self.state.suppressed.insert(event.key.clone());
-        self.refresh_guide(size);
         let page = (self.state.sidebar_rows(size, self.guide_rows(size)) / 2).max(1) as isize;
         if self.usage.focused {
             match action {
@@ -4978,9 +5020,11 @@ impl App {
         }
         match action {
             Some(Action::FocusUsage) => {
-                self.usage.focused = self.usage_layout(size).is_some();
-                self.clear_tree_pointer();
-                self.popover.hide();
+                if self.usage_layout(size).is_some() {
+                    self.usage.focused = true;
+                    self.clear_tree_pointer();
+                    self.popover.hide();
+                }
             }
             Some(Action::LeaveSidebar) => self.leave_sidebar(),
             Some(Action::EnterSessions) => self.enter_sessions(),
@@ -10653,6 +10697,69 @@ pub(super) mod tests {
         assert!(app.sidebar_key(&key("Escape"), size).unwrap());
         assert!(app.state.sidebar.active);
         assert!(!app.usage.focused);
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_shortcut_tracks_fitted_capacity_without_a_guide_feedback_loop() {
+        use crate::keyguide::Action;
+        let (mut app, received) = fixture();
+        app.enter_sidebar();
+        app.fancy_chrome_available = true;
+        for fancy in [false, true] {
+            app.chrome_graphics_enabled = fancy;
+            for rows in 1..=40 {
+                let size = Size {
+                    cols: 120,
+                    rows,
+                    cell_width: 10,
+                    cell_height: 20,
+                };
+                app.refresh_guide(size);
+                let available = app.usage_layout(size).is_some();
+                assert_eq!(
+                    app.supports_action(Action::FocusUsage),
+                    available,
+                    "height {rows}, fancy {fancy}"
+                );
+                let revision = app.guide.revision;
+                app.refresh_guide(size);
+                assert_eq!(app.guide.revision, revision);
+                let mut event = key("KeyU");
+                event.text = "u".into();
+                assert!(app.sidebar_key(&event, size).unwrap());
+                assert_eq!(app.usage.focused, available);
+                app.usage.focused = false;
+            }
+        }
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn unavailable_usage_shortcut_preserves_an_existing_metadata_popup() {
+        let (mut app, received) = fixture();
+        attach_fixture(&mut app);
+        app.enter_sidebar();
+        show_ci_popover(&mut app);
+        let popup = app.popover.body_rect().unwrap();
+        let hover = app.tree.lock().unwrap().hover.clone();
+        for fancy in [false, true] {
+            app.chrome_graphics_enabled = fancy;
+            app.fancy_chrome_available = true;
+            let size = Size {
+                cols: 120,
+                rows: 8,
+                cell_width: 10,
+                cell_height: 20,
+            };
+            app.refresh_guide(size);
+            let mut event = key("KeyU");
+            event.text = "u".into();
+            assert!(app.sidebar_key(&event, size).unwrap());
+            assert!(!app.usage.focused);
+            assert_eq!(app.popover.body_rect(), Some(popup));
+            assert_eq!(app.tree.lock().unwrap().hover, hover);
+        }
         assert!(received.try_recv().is_err());
     }
 
