@@ -161,3 +161,32 @@ test('complete native snapshots and independent unattributed headers do not over
   expect(item.reports.at(-1)!.accounts).toEqual([unknown]);
   collector.close();
 });
+
+test('native quantity ages survive receipts, focus and reload while reset-only headers stay unknown', async () => {
+  const item = fixture();
+  const collector = item.open();
+  collector.snapshot(new Map([['anthropic', [{
+    account: { provider_id: 'anthropic', provider_name: 'Anthropic', account_id: 'native-account', account_label: null },
+    observed_at_ms: 9000,
+    observation: { state: 'available', source_at_ms: 8000, windows: [
+      { id: 'quota', label: 'Quota', unit: { kind: 'fraction' }, used: 0.2, remaining: null, limit: null,
+        resets_at_ms: null, duration_seconds: null, observed_at_ms: 1000 },
+      { id: 'banked', label: 'Banked', unit: { kind: 'resets' }, used: null, remaining: 4, limit: null,
+        resets_at_ms: null, duration_seconds: null, observed_at_ms: 0 },
+    ] },
+  }]]]));
+  await nextTurn();
+  collector.select('anthropic', { account_id: 'native-account' });
+  await nextTurn();
+  const replacement = item.open();
+  replacement.select('anthropic', { account_id: 'native-account' });
+  replacement.response({ 'anthropic-ratelimit-unified-5h-reset': '2000000000' });
+  await nextTurn();
+  const accounts = item.reports.at(-1)!.accounts as Json[];
+  const known = accounts.find(row => (row.account as Json).account_id === 'native-account')!;
+  expect(known).toMatchObject({ observed_at_ms: 9000, observation: { source_at_ms: 8000,
+    windows: [{ used: 0.2, observed_at_ms: 1000 }, { remaining: 4, observed_at_ms: 0 }] } });
+  const headers = accounts.find(row => (row.account as Json).account_id === null)!;
+  expect(headers).toMatchObject({ observation: { windows: [{ used: null, observed_at_ms: 0 }] } });
+  replacement.close();
+});

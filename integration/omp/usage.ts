@@ -185,6 +185,10 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
         const windows: UsageWindow[] = [];
         for (const measurement of current.windows.values()) {
           oldest = Math.min(oldest, measurement.at);
+          measurement.value.observed_at_ms = measurement.value.unit.kind === 'resets'
+            ? 0
+            : measurement.value.used !== null || measurement.value.remaining !== null || measurement.value.limit !== null
+              ? measurement.at : 0;
           windows.push(measurement.value);
         }
         row.observed_at_ms = oldest;
