@@ -81,6 +81,7 @@ fn observational(operation: &Operation) -> bool {
             | Operation::SessionInfo
             | Operation::Wait { .. }
             | Operation::RecoveryList
+            | Operation::Usage { .. }
             | Operation::Notifications {
                 request: bkpr_protocol::NotificationRequest::Health {}
                     | bkpr_protocol::NotificationRequest::Inspect { .. }

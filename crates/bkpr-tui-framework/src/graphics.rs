@@ -1146,6 +1146,187 @@ mod tests {
     }
 
     #[test]
+    fn metric_popup_preserves_content_and_geometry_across_fancy_plain_and_idle() {
+        use crate::{Role, Theme, metric_card, popup};
+        let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
+        let size = Size {
+            cols: 32,
+            rows: 8,
+            ..size(10)
+        };
+        let theme = Theme::default();
+        let popup = popup::Layout::bottom(
+            crate::Rect {
+                x: 1,
+                y: 1,
+                width: 30,
+                height: 7,
+            },
+            30,
+            7,
+            2,
+        )
+        .unwrap();
+        let layout = metric_card::Layout::new(popup, 2, metric_card::Viewport::default());
+        let rows = [
+            metric_card::Row::Text {
+                deemphasized: false,
+                icon: None,
+                label: "Provider bucket",
+                value: "25% left",
+                role: Role::Success,
+            },
+            metric_card::Row::Gauge {
+                deemphasized: false,
+                fraction: 0.75,
+                label: "↻ 15m",
+                role: Role::Warning,
+                label_role: Role::Base,
+            },
+        ];
+        let material = DecorationStyle {
+            kind: decoration::DecorationKind::RaisedSurface,
+            ..material()
+        };
+        let mut card = popup::Popup::new(size);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(card.effects().placements.is_empty());
+        let plain = card.frame().clone();
+        graphics.prepare_with_decorations(&host(), size, &[], &[material]);
+        prepared(&mut graphics);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        let body = popup.local().interior();
+        for y in body.y..body.y + body.height {
+            for x in body.x..body.x + body.width {
+                let plain = &plain.rows[usize::from(y)].cells[usize::from(x)];
+                let rich = &card.frame().rows[usize::from(y)].cells[usize::from(x)];
+                assert_eq!(plain.text, rich.text);
+                assert_eq!(plain.width, rich.width);
+            }
+        }
+        let content: String = card.frame().rows[usize::from(popup.local().body().y)]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(content.contains("25% left"));
+        assert!(
+            card.frame().rows[usize::from(popup.local().body().y + 1)]
+                .cells
+                .iter()
+                .any(|cell| cell.text == "━")
+        );
+        let rich = card.frame().clone();
+        let image = std::sync::Arc::clone(&card.effects().images[0]);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            1,
+            rows,
+        );
+        assert_eq!(card.frame(), &rich);
+        assert!(std::sync::Arc::ptr_eq(&image, &card.effects().images[0]));
+        let effects = card.effects().clone();
+        let mut changed = rows;
+        if let metric_card::Row::Text { value, .. } = &mut changed[0] {
+            *value = "40% left";
+        }
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            2,
+            changed,
+        );
+        assert_eq!(card.effects(), &effects);
+        assert!(
+            card.frame()
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+                .contains("40% left")
+        );
+        graphics.set_enabled(false);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(material)),
+            layout,
+            1,
+            rows,
+        );
+        assert_eq!(card.frame(), &plain);
+        assert!(card.effects().placements.is_empty());
+        graphics.set_enabled(true);
+        let recolored = DecorationStyle {
+            surface: [70, 90, 110],
+            ..material
+        };
+        graphics.prepare_with_decorations(&host(), size, &[], &[recolored]);
+        prepared(&mut graphics);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, size, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        assert_ne!(card.effects().images[0].key(), image.key());
+        let resized = Size {
+            cell_width: 12,
+            cell_height: 24,
+            ..size
+        };
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(card.effects().placements.is_empty());
+        graphics.prepare_with_decorations(&host(), resized, &[], &[recolored]);
+        prepared(&mut graphics);
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            layout,
+            1,
+            rows,
+        );
+        assert!(!card.effects().placements.is_empty());
+        assert_eq!(card.effects().size.cell_width, 12);
+        let narrower = popup::Layout::new(crate::Rect {
+            x: 0,
+            y: 0,
+            width: 24,
+            height: 4,
+        })
+        .unwrap();
+        card.metrics(
+            &popup::RenderContext::new(&theme, &graphics, resized, Some(recolored)),
+            metric_card::Layout::new(narrower, 2, metric_card::Viewport::default()),
+            1,
+            rows,
+        );
+        assert_eq!(card.effects().size.cols, 24);
+        for placement in &card.effects().placements {
+            assert!(
+                u32::try_from(placement.col).unwrap() * 12 + placement.offset_x + placement.width
+                    <= 24 * 12
+            );
+        }
+    }
+
+    #[test]
     fn prepared_card_preserves_seams_and_caption_geometry_or_falls_back_whole() {
         use crate::theme::{Role, Theme, ThemeStyles};
         use crate::tile::{

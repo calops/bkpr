@@ -305,6 +305,25 @@ impl ChromeGraphics {
         )
     }
 
+    pub(crate) fn popup_context<'a>(
+        &'a self,
+        theme: &'a bkpr_tui_framework::Theme,
+        size: Size,
+        accent: Option<u8>,
+    ) -> bkpr_tui_framework::popup::RenderContext<'a> {
+        let index = match accent {
+            Some(4) => 3,
+            Some(3) => 4,
+            _ => 2,
+        };
+        bkpr_tui_framework::popup::RenderContext::new(
+            theme,
+            &self.0,
+            size,
+            self.1.map(|styles| styles[index]),
+        )
+    }
+
     /// Ready sources that can affect the dedicated chat control graphics layer.
     pub(crate) fn chat_control_sources(&self) -> [Option<ImageKey>; 8] {
         let Some([actions, fields]) = self.4.as_ref() else {
@@ -376,12 +395,6 @@ impl ChromeGraphics {
                 }
                 true
             })
-        }
-    }
-
-    pub(crate) fn retain_decoration_sources(&self, frame: &mut Frame) {
-        if let Some(styles) = &self.1 {
-            self.0.retain_decoration_sources(frame, &styles[2..5]);
         }
     }
 
@@ -567,50 +580,6 @@ impl ChromeGraphics {
         })
     }
 
-    /// Paint main's rounded guide surface around its retained text body.
-    /// The logical outer cells remain available for overlay hit testing only.
-    pub(crate) fn decorate_guide(
-        &self,
-        frame: &mut Frame,
-        outer: Rect,
-        body: Rect,
-        base: u32,
-        accent: Option<u8>,
-    ) -> bool {
-        if !self.0.is_enabled() {
-            return false;
-        }
-        let Some(styles) = self.1 else {
-            return false;
-        };
-        let cw = frame.size.cell_width;
-        let ch = frame.size.cell_height;
-        let padding = cw.div_ceil(2).min(ch);
-        let mx = i64::from(2 * cw - padding);
-        let my = i64::from(ch - padding);
-        let geometry = DecorationGeometry {
-            bounds_px: [
-                i64::from(outer.x) * i64::from(cw) + mx,
-                i64::from(outer.y) * i64::from(ch) + my,
-                (i64::from(outer.x) + i64::from(outer.width)) * i64::from(cw) - mx,
-                (i64::from(outer.y) + i64::from(outer.height)) * i64::from(ch) - my,
-            ],
-            clip_px: [
-                0,
-                0,
-                u32::from(frame.size.cols) * cw,
-                u32::from(frame.size.rows) * ch,
-            ],
-        };
-        let index = match accent {
-            Some(4) => 3,
-            Some(3) => 4,
-            _ => 2,
-        };
-        self.0
-            .decorate_window_with_geometry(frame, outer, styles[index], base, &[body], geometry)
-    }
-
     /// Place an independently shaded rounded card with a half-cell-width margin
     /// on both physical axes. The caller projects only `text_body` as opaque
     /// cells; the retained atlas fills the rest without a square cell underlay.
@@ -747,6 +716,69 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_popup_renders_the_prepared_shared_guide_chrome() {
+        use bkpr_tui_framework::{Role, Theme, metric_card, popup};
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        let size = Size {
+            cols: 32,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 22,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let mut theme = Theme::default();
+        crate::appearance::update_guide_theme(&mut theme, &host, None);
+        let mut card = popup::Popup::new(size);
+        let layout = metric_card::Layout::new(
+            popup::Layout::new(Rect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 5,
+            })
+            .unwrap(),
+            1,
+            metric_card::Viewport::default(),
+        );
+        card.metrics(
+            &chrome.popup_context(&theme, size, None),
+            layout,
+            1,
+            [metric_card::Row::Text {
+                deemphasized: false,
+                icon: None,
+                label: "5h",
+                value: "34% used",
+                role: Role::Success,
+            }],
+        );
+        assert!(!card.effects().placements.is_empty());
+        let text: String = card
+            .frame()
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(text.contains("34% used"));
+    }
     #[test]
     fn hive_retains_full_gutter_extent_in_a_resource_only_layer() {
         for cell_width in [9, 10] {
@@ -907,12 +939,6 @@ mod tests {
             width: 40,
             height: 12,
         };
-        let body = Rect {
-            x: 12,
-            y: 5,
-            width: 36,
-            height: 10,
-        };
         let mut chrome = ChromeGraphics::new(None).unwrap();
         let prepared = |chrome: &mut ChromeGraphics| {
             let mut poll = libc::pollfd {
@@ -961,8 +987,19 @@ mod tests {
                 geometry,
             ));
         }
+        let mut guide_popup = bkpr_tui_framework::popup::Popup::new(size);
+        let mut guide_theme = bkpr_tui_framework::Theme::default();
+        let guide_layout = bkpr_tui_framework::popup::Layout::new(guide).unwrap();
         for accent in [None, Some(4), Some(3)] {
-            assert!(chrome.decorate_guide(&mut rich, guide, body, 256, accent));
+            crate::appearance::update_guide_theme(&mut guide_theme, &host, accent);
+            guide_popup.text(
+                &chrome.popup_context(&guide_theme, size, accent),
+                guide_layout,
+                1,
+                &["Retained content".into()],
+                &[],
+            );
+            assert!(!guide_popup.effects().placements.is_empty());
         }
         let origin = Rect {
             height: 20,
@@ -1060,7 +1097,15 @@ mod tests {
             ));
         }
         for accent in [None, Some(4), Some(3)] {
-            assert!(!chrome.decorate_guide(&mut plain, guide, body, 256, accent));
+            crate::appearance::update_guide_theme(&mut guide_theme, &host, accent);
+            guide_popup.text(
+                &chrome.popup_context(&guide_theme, size, accent),
+                guide_layout,
+                1,
+                &["Retained content".into()],
+                &[],
+            );
+            assert!(guide_popup.effects().placements.is_empty());
         }
         assert_eq!(plain, original);
         assert!(host.graphics.supported());

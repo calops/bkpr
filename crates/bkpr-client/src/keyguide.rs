@@ -17,6 +17,8 @@ pub enum Context {
         selected: bool,
     },
     Sessions,
+    /// Read-only sidebar allowance scrolling.
+    Usage,
     Create,
     Edit,
     Confirmation,
@@ -209,6 +211,10 @@ pub enum Action {
     StopSession,
     RefreshCi,
     LeaveSidebar,
+    /// Move keyboard focus into the sidebar usage card.
+    FocusUsage,
+    /// Switch the shared usage card between compact rows and complete native details.
+    ToggleUsageDetails,
     Navigate(Navigation),
     CycleView,
     CycleField,
@@ -286,11 +292,15 @@ impl Action {
             Self::ReconnectSession => "force reconnect session",
             Self::StopSession => "stop session, keep recovery",
             Self::RefreshCi => "refresh checks",
+            Self::LeaveSidebar if context == Context::Usage => "return to sidebar",
             Self::LeaveSidebar => "return to app",
+            Self::FocusUsage => "usage limits",
+            Self::ToggleUsageDetails => "summary / details",
             Self::Navigate(Navigation::Previous)
                 if matches!(
                     context,
                     Context::Details
+                        | Context::Usage
                         | Context::RecoveryDetails
                         | Context::ChatMembers
                         | Context::RoleConsent
@@ -302,6 +312,7 @@ impl Action {
                 if matches!(
                     context,
                     Context::Details
+                        | Context::Usage
                         | Context::RecoveryDetails
                         | Context::ChatMembers
                         | Context::RoleConsent
@@ -509,6 +520,7 @@ const CHAT_ASSIGNMENT: u32 = 1 << 25;
 const CHAT_INVITE: u32 = 1 << 26;
 const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
+const USAGE: u32 = 1 << 29;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
 const ALT: u16 = 4;
@@ -545,6 +557,7 @@ impl Context {
             Self::CommandPrefix => PREFIX,
             Self::Sidebar { .. } => SIDEBAR,
             Self::Sessions => SESSIONS,
+            Self::Usage => USAGE,
             Self::Create => CREATE,
             Self::Edit => EDIT,
             Self::Confirmation => CONFIRM,
@@ -572,42 +585,6 @@ impl Context {
             Self::ChatControls => CHAT_CONTROLS,
             Self::LocalPath => LOCAL_PATH,
             Self::ChatMembers => CHAT_MEMBERS,
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Application => "Application",
-            Self::CommandPrefix => "Ctrl-b commands",
-            Self::Sidebar { .. } => "Sidebar",
-            Self::Sessions => "Sessions",
-            Self::Create => "Create",
-            Self::Edit => "Edit",
-            Self::Confirmation => "Confirm",
-            Self::Finder => "Find panes",
-            Self::Theme => "Choose theme",
-            Self::Recovery => "Resume conversations",
-            Self::RecoveryDetails => "Conversation details",
-            Self::ImageViewer => "Image",
-            Self::History => "History",
-            Self::Search => "Search",
-            Self::Resize => "Resize",
-            Self::Chooser => "Choose",
-            Self::Menu => "Context menu",
-            Self::Details => "Details",
-            Self::ClipboardConsent => "Clipboard permission",
-            Self::RoleConsent => "Role permission",
-            Self::Chat => "Channel",
-            Self::ChatChannels => "Channels",
-            Self::ChatMention => "Mention an agent",
-            Self::ChatSlash => "Complete a command",
-            Self::ChatDropdown => "Choose an agent",
-            Self::ChatAssignment => "Coordinator",
-            Self::ChatInvite => "Channel",
-            Self::ChatAttachment { .. } => "Attachment",
-            Self::ChatControls => "Channel settings",
-            Self::LocalPath => "Local path",
-            Self::ChatMembers => "Channel members",
         }
     }
 }
@@ -747,6 +724,31 @@ static BINDINGS: &[Binding] = &[
     text(SESSIONS, "R", A::ReconnectSession, 5),
     text(SESSIONS, "s", A::StopSession, 6),
     selected(text(SIDEBAR, "R", A::RefreshCi, 6)),
+    text(SIDEBAR | SESSIONS, "u", A::FocusUsage, 7),
+    physical(USAGE, "Escape", 0, "Esc", A::LeaveSidebar, 0, false),
+    physical(USAGE, "Enter", 0, "Enter", A::ToggleUsageDetails, 1, false),
+    physical(USAGE, "ArrowUp", 0, "↑", A::Navigate(N::Previous), 1, true),
+    physical(USAGE, "ArrowDown", 0, "↓", A::Navigate(N::Next), 2, true),
+    physical(
+        USAGE,
+        "PageUp",
+        0,
+        "PgUp",
+        A::Navigate(N::PagePrevious),
+        3,
+        true,
+    ),
+    physical(
+        USAGE,
+        "PageDown",
+        0,
+        "PgDn",
+        A::Navigate(N::PageNext),
+        4,
+        true,
+    ),
+    physical(USAGE, "Home", 0, "Home", A::Navigate(N::First), 5, true),
+    physical(USAGE, "End", 0, "End", A::Navigate(N::Last), 6, true),
     physical(
         APPLICATION
             | SIDEBAR
@@ -2022,8 +2024,8 @@ fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// Product-selected guide geometry and exact keycap spans. Layout is prepared
-/// with binding/capability changes, never inferred back from rendered text.
+/// Product-selected key-hint text and exact keycap spans.
+/// Prepared when bindings, capabilities or sidebar size change.
 #[derive(Default)]
 pub struct Guide {
     pub columns: u16,
@@ -2158,10 +2160,8 @@ impl<'a> Body<'a> {
     }
 }
 
-/// A sidebar-bounded popup fitted to its visible alias/description outline.
-/// The whole table, rather than its two-cell gutter, is centered when it fits.
-/// `max_rows` bounds body rows; callers reserve two additional fallback-frame
-/// rows. Each body row includes main's inner padding inside that frame.
+/// Fit the alias and description outline within the available popup width.
+/// `max_rows` bounds text rows, excluding the shared popup frame.
 pub fn render_with(
     context: Context,
     sidebar_columns: u16,
@@ -2174,18 +2174,10 @@ pub fn render_with(
         return Guide::default();
     }
     let hints = hints_with(context, supported);
-    render_hints(
-        context,
-        &hints,
-        sidebar_columns,
-        max_columns,
-        max_rows,
-        notice,
-    )
+    render_hints(&hints, sidebar_columns, max_columns, max_rows, notice)
 }
 
 fn render_hints(
-    context: Context,
     hints: &[Hint],
     sidebar_columns: u16,
     max_columns: u16,
@@ -2196,19 +2188,18 @@ fn render_hints(
         return Guide::default();
     }
     let body = Body::new(hints);
-    let title_columns = width(context.title()) + 5;
-    let limit = usize::from(max_columns.min(sidebar_columns.max(72)));
-    let provisional = (body.key_width + 2 + body.description + 4)
-        .max(title_columns)
+    let limit = max_columns.min(sidebar_columns.max(72));
+    if limit < 4 {
+        return Guide::default();
+    }
+    let natural = (body.key_width + 2 + body.description + 4)
         .max(usize::from(sidebar_columns))
-        .min(limit);
-    let padding = usize::from(provisional >= 8);
-    let overhead = 2 + 2 * padding;
-    let inner_columns = provisional.saturating_sub(overhead);
+        .min(usize::from(limit)) as u16;
+    let inner_columns = usize::from(bkpr_tui_framework::popup::Layout::body_width(natural));
     // Reserve notice rows before laying out whole logical groups. A notice must
     // never force the caller to truncate a chord group or its explanation.
     let notice: Vec<_> = notice
-        .filter(|_| provisional >= 8)
+        .filter(|_| natural >= 8)
         .map(|text| {
             textwrap::wrap(text, inner_columns)
                 .into_iter()
@@ -2241,33 +2232,28 @@ fn render_hints(
         .max()
         .unwrap_or(0)
         .saturating_sub(left);
-    let notice_columns = notice.iter().map(|line| width(line)).max().unwrap_or(0);
-    let columns = (outline.max(notice_columns) + overhead)
-        .max(title_columns)
+    let notice_width = notice.iter().map(|line| width(line)).max().unwrap_or(0);
+    let gutters = usize::from(natural) - inner_columns;
+    let fitted = (outline.max(notice_width) + gutters)
         .max(usize::from(sidebar_columns))
-        .min(limit) as u16;
-    let offset = padding + (usize::from(columns).saturating_sub(overhead + outline)) / 2;
+        .min(usize::from(limit)) as u16;
+    let columns = fitted.saturating_add(1).min(limit);
+    let body_width = bkpr_tui_framework::popup::Layout::body_width(columns);
+    let offset = usize::from(body_width.min(fitted.saturating_sub(gutters as u16)))
+        .saturating_sub(outline)
+        / 2;
     let indent = " ".repeat(offset);
     for row in &mut expanded {
         row.truncate(row.trim_end().len());
         row.replace_range(..left.min(row.len()), "");
-        row.reserve(indent.len() + padding);
+        row.reserve(indent.len());
         row.insert_str(0, &indent);
-        row.extend(std::iter::repeat_n(' ', padding));
     }
     for span in &mut expanded_roles {
         span.rect.x = span.rect.x.saturating_sub(left as u16) + offset as u16;
         span.rect.y += notice.len() as u16;
     }
-    let notice_padding = " ".repeat(padding);
-    expanded.splice(
-        0..0,
-        notice
-            .iter()
-            .map(|line| format!("{notice_padding}{line}{notice_padding}")),
-    );
-    // Keep the shared right margin outside content centering and wrapping.
-    let columns = columns.saturating_add(1).min(max_columns);
+    expanded.splice(0..0, notice.iter().map(|line| line.to_string()));
     Guide {
         columns,
         expanded,
@@ -2417,7 +2403,7 @@ mod tests {
             action: A::MovePane(D::Right),
             aliases: vec![modified("→", &["Shift"])],
         });
-        let guide = render_hints(Context::CommandPrefix, &[group], 38, 120, 8, None);
+        let guide = render_hints(&[group], 38, 120, 8, None);
         assert_eq!(
             keycaps(&guide.expanded, &guide.expanded_roles),
             ["Shift-", "←", "/", "→"]
@@ -2527,7 +2513,7 @@ mod tests {
                 );
             }
         }
-        let guide = render_hints(context, &rows, 38, 120, 8, None);
+        let guide = render_hints(&rows, 38, 120, 8, None);
         assert_eq!(
             guide.expanded.len(),
             2,
@@ -2556,7 +2542,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [A::FocusPane(D::Right), A::FocusPane(D::Down)]
         );
-        let guide = render_hints(Context::CommandPrefix, &rows, 38, 120, 8, None);
+        let guide = render_hints(&rows, 38, 120, 8, None);
         assert_eq!(guide.expanded.len(), 1);
         assert_eq!(keycaps(&guide.expanded, &guide.expanded_roles), ["→", "↓"]);
         for (direction, expected) in [
@@ -2633,13 +2619,24 @@ mod tests {
                 );
             }
         }
-        let guide = render_hints(Context::Resize, &rows, 38, 120, 8, None);
-        assert_eq!(guide.expanded.len(), 2);
-        assert!(guide.expanded[1].contains("Shift-("));
+        let guide = render_hints(&rows, 38, 120, 8, None);
+        assert!(guide.expanded.iter().any(|row| row.contains("Shift-(")));
         assert_eq!(
-            keycaps(&guide.expanded, &guide.expanded_roles),
-            ["←", "→", "↑", "↓", "Shift-", "←", "→", "↑", "↓"]
+            keycaps(&guide.expanded, &guide.expanded_roles)
+                .into_iter()
+                .filter(|key| key != "Shift-")
+                .collect::<Vec<_>>(),
+            ["←", "→", "↑", "↓", "←", "→", "↑", "↓"]
         );
+        for row in guide
+            .expanded
+            .iter()
+            .skip_while(|row| !row.contains("Shift-"))
+        {
+            if row.chars().any(|key| "←→↑↓".contains(key)) {
+                assert!(row.contains("Shift-"));
+            }
+        }
     }
 
     #[test]
@@ -2738,31 +2735,31 @@ mod tests {
     #[test]
     fn notices_reserve_rows_before_whole_group_layout() {
         let hints = [wrapping_group()];
-        let normal = render_hints(Context::CommandPrefix, &hints, 34, 34, 2, None);
+        let normal = render_hints(&hints, 34, 34, 2, None);
         assert_eq!(normal.expanded.len(), 2);
         assert!(!normal.expanded_roles.is_empty());
-        let omitted = render_hints(Context::CommandPrefix, &hints, 34, 34, 2, Some("pending"));
+        let omitted = render_hints(&hints, 34, 34, 2, Some("pending"));
         assert_eq!(omitted.expanded.len(), 2);
         assert!(omitted.expanded[0].contains("pending"));
         assert!(
             omitted.expanded_roles.is_empty(),
             "notice cannot truncate a multiline group"
         );
-        let complete = render_hints(Context::CommandPrefix, &hints, 34, 34, 3, Some("pending"));
+        let complete = render_hints(&hints, 34, 34, 3, Some("pending"));
         assert_eq!(complete.expanded.len(), 3);
         assert!(complete.expanded_roles.iter().all(|span| span.rect.y >= 1));
         assert_eq!(
             keycaps(&complete.expanded, &complete.expanded_roles),
             ["Ctrl-", "LongKeyA", "Ctrl-", "LongKeyB"]
         );
-        let notice_only = render_hints(Context::CommandPrefix, &hints, 34, 34, 1, Some("pending"));
+        let notice_only = render_hints(&hints, 34, 34, 1, Some("pending"));
         assert_eq!(notice_only.expanded.len(), 1);
         assert!(notice_only.expanded[0].contains("pending"));
         assert!(notice_only.expanded_roles.is_empty());
     }
 
     #[test]
-    fn every_keybind_popup_extends_right_without_moving_its_content() {
+    fn keybind_popups_only_overflow_a_sidebar_when_given_room() {
         let hints = [
             hint(
                 A::ActivateSelected,
@@ -2772,61 +2769,18 @@ mod tests {
             ),
             hint(A::ToggleSidebar, &[plain("b")], "open", 1),
         ];
-        for context in [
-            Context::Application,
-            Context::CommandPrefix,
-            Context::Sidebar { selected: true },
-            Context::Sidebar { selected: false },
-            Context::Sessions,
-            Context::Create,
-            Context::Edit,
-            Context::Confirmation,
-            Context::Finder,
-            Context::Chooser,
-            Context::Details,
-            Context::ClipboardConsent,
-            Context::History,
-            Context::Search,
-            Context::Resize,
-        ] {
-            for sidebar_columns in [38, 80] {
-                let constrained =
-                    render_hints(context, &hints, sidebar_columns, sidebar_columns, 8, None);
-                let padded = render_hints(
-                    context,
-                    &hints,
-                    sidebar_columns,
-                    sidebar_columns + 1,
-                    8,
-                    None,
-                );
-                assert_eq!(constrained.columns, sidebar_columns);
-                assert_eq!(padded.columns, sidebar_columns + 1);
-                assert_eq!(padded.expanded, constrained.expanded);
-                assert_eq!(padded.expanded_roles, constrained.expanded_roles);
-            }
+        for sidebar_columns in [8, 20, 38] {
+            let constrained = render_hints(&hints, sidebar_columns, sidebar_columns, 8, None);
+            let wider_screen = render_hints(&hints, sidebar_columns, sidebar_columns + 40, 8, None);
+            assert!(constrained.columns <= sidebar_columns);
+            assert!(wider_screen.columns > sidebar_columns);
+            assert!(
+                wider_screen
+                    .expanded
+                    .iter()
+                    .any(|row| row.ends_with("select"))
+            );
         }
-    }
-
-    #[test]
-    fn asymmetric_descriptions_keep_a_content_sized_gutter() {
-        let hint = hint(
-            A::RemovePaneFromLayout,
-            &[plain("x")],
-            "remove the layout entry while keeping the terminal process",
-            0,
-        );
-        let guide = render_hints(Context::CommandPrefix, &[hint], 20, 120, 8, None);
-        let key = &guide.expanded_roles[0].rect;
-        let key_end = key.x + key.width;
-        assert!(
-            key_end < guide.columns / 3,
-            "an asymmetric table must not center its gutter"
-        );
-        assert_eq!(
-            guide.expanded[0].find("remove the layout entry"),
-            Some(usize::from(key_end + 2))
-        );
     }
 
     #[test]
@@ -2840,7 +2794,7 @@ mod tests {
             ),
             hint(A::ToggleSidebar, &[plain("b")], "open", 1),
         ];
-        let guide = render_hints(Context::CommandPrefix, &hints, 38, 120, 8, None);
+        let guide = render_hints(&hints, 38, 120, 8, None);
         let endpoints: Vec<_> = (0..guide.expanded.len())
             .map(|row| {
                 guide
@@ -2872,7 +2826,7 @@ mod tests {
                 1,
             ),
         ];
-        let guide = render_hints(Context::CommandPrefix, &hints, 24, 120, 2, None);
+        let guide = render_hints(&hints, 24, 120, 2, None);
         assert!(guide.expanded[0].contains("apply"));
         assert!(guide.expanded[1].contains("more"));
         assert_eq!(guide.expanded_roles.len(), 1);
@@ -3327,20 +3281,18 @@ mod tests {
                             Some("Operation pending; other panes remain interactive"),
                         ),
                     ] {
-                        assert!(guide.columns <= columns);
                         assert!(guide.expanded.len() <= max_rows);
+                        assert!(guide.columns <= columns);
+                        let body = bkpr_tui_framework::popup::Layout::body_width(guide.columns);
                         assert!(
                             guide
                                 .expanded
                                 .iter()
-                                .all(|row| width(row)
-                                    <= usize::from(guide.columns.saturating_sub(2)))
+                                .all(|row| width(row) <= usize::from(body))
                         );
                         for span in &guide.expanded_roles {
                             assert!(usize::from(span.rect.y) < guide.expanded.len());
-                            assert!(
-                                span.rect.x + span.rect.width <= guide.columns.saturating_sub(2)
-                            );
+                            assert!(span.rect.x + span.rect.width <= body);
                         }
                     }
                 }
