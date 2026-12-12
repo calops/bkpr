@@ -660,7 +660,9 @@ impl<'a> RenderContext<'a> {
         let ink = self.theme.style(Role::Info);
         // The graphical face uses the same fill below the glyph; the cell
         // backgrounds in that mode show the underlay through the rounded seams.
-        let rgb = self.theme.icon_ink(icon.color, self.fill.1);
+        let rgb = self
+            .theme
+            .icon_ink(ColorSource::Rgb(icon.color), self.fill.1);
         for cell in span {
             cell.style.foreground = rgb.unwrap_or(ink.foreground);
             cell.style.foreground_source = rgb.map_or(ink.foreground_source, ColorSource::Rgb);

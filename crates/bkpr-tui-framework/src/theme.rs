@@ -243,11 +243,12 @@ impl Theme {
         }
     }
 
-    /// Resolve a catalog ink only with positive truecolor and a known face.
-    pub(crate) fn icon_ink(&self, source: [u8; 3], face: ColorSource) -> Option<[u8; 3]> {
+    /// Resolve catalog/native palette ink only with positive truecolor and known colors.
+    pub(crate) fn icon_ink(&self, source: ColorSource, face: ColorSource) -> Option<[u8; 3]> {
         if !self.evidence.truecolor {
             return None;
         }
+        let source = self.known_color(source, self.evidence.foreground)?;
         let background = self.known_color(face, self.evidence.background)?;
         let mut inks = self.icon_inks.lock().unwrap();
         let key = (source, background);

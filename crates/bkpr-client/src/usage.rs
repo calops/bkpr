@@ -1,8 +1,11 @@
 //! Provider/account policy and cached presentation of supplied native usage facts.
 use crate::metadata::clean;
-use bkpr_protocol::usage::{
-    AccountUsage, UsageSeverity, UsageSnapshot, UsageSource, UsageThresholds, UsageUnit,
-    UsageWindow, time::RelativeTime,
+use bkpr_protocol::{
+    ColorSource,
+    usage::{
+        AccountUsage, UsageAccountKey, UsageSeverity, UsageSnapshot, UsageSource, UsageThresholds,
+        UsageUnit, UsageWindow, time::RelativeTime,
+    },
 };
 use bkpr_tui_framework::{
     Role,
@@ -167,6 +170,98 @@ impl DisplayRow {
     }
 }
 
+struct AccountIcon {
+    provider_id: String,
+    account_id: Option<String>,
+    launch_id: Option<String>,
+    local_id: Option<String>,
+    slot: u32,
+    seen: u64,
+}
+
+impl AccountIcon {
+    fn key(&self) -> UsageAccountKey<'_> {
+        UsageAccountKey {
+            provider_id: &self.provider_id,
+            account_id: self.account_id.as_deref(),
+            launch_id: self.launch_id.as_deref(),
+            local_id: self.local_id.as_deref(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AccountIcons {
+    entries: Vec<AccountIcon>,
+    epoch: u64,
+    current: usize,
+}
+
+impl AccountIcons {
+    fn reconcile<'a>(&mut self, keys: impl Iterator<Item = UsageAccountKey<'a>> + Clone) {
+        let current = keys.clone().count();
+        if current == self.current
+            && keys.clone().all(|key| {
+                self.entries
+                    .iter()
+                    .any(|entry| entry.seen == self.epoch && entry.key() == key)
+            })
+        {
+            return;
+        }
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .expect("account icon revision exhausted");
+        self.current = current;
+        for key in keys {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key() == key) {
+                entry.seen = self.epoch;
+                continue;
+            }
+            let mut slot = 0;
+            while self
+                .entries
+                .iter()
+                .any(|entry| entry.provider_id == key.provider_id && entry.slot == slot)
+            {
+                slot += 1;
+            }
+            self.entries.push(AccountIcon {
+                provider_id: key.provider_id.into(),
+                account_id: key.account_id.map(str::to_owned),
+                launch_id: key.launch_id.map(str::to_owned),
+                local_id: key.local_id.map(str::to_owned),
+                slot,
+                seen: self.epoch,
+            });
+        }
+        let retain = current.saturating_add(256);
+        if self.entries.len() > retain {
+            self.entries.sort_unstable_by_key(|entry| {
+                (entry.seen != self.epoch, std::cmp::Reverse(entry.seen))
+            });
+            self.entries.truncate(retain);
+        }
+    }
+
+    fn slot(&self, key: UsageAccountKey<'_>) -> u32 {
+        self.entries
+            .iter()
+            .find(|entry| entry.key() == key)
+            .expect("reconciled account icon")
+            .slot
+    }
+
+    fn capacity(&self) -> u32 {
+        self.entries
+            .iter()
+            .map(|entry| entry.slot + 1)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// Cached caller-policy projection of native usage, with viewport-local clocks.
 pub(crate) struct State {
     instance_id: Option<String>,
@@ -181,6 +276,10 @@ pub(crate) struct State {
     thresholds: UsageThresholds,
     columns: u16,
     revision: u64,
+    account_icons: AccountIcons,
+    icon_palette: crate::project_colors::ProjectPalette,
+    icon_palette_initialized: bool,
+    disambiguating_icons: bool,
     pub(crate) focused: bool,
 }
 
@@ -206,9 +305,25 @@ impl State {
             thresholds,
             columns: 0,
             revision: 0,
+            account_icons: AccountIcons::default(),
+            icon_palette: crate::project_colors::ProjectPalette::default(),
+            icon_palette_initialized: false,
+            disambiguating_icons: false,
             focused: false,
         }
     }
+    /// Resolve account icon accents from the current TUI theme only while disambiguating accounts.
+    pub(crate) fn update_icon_palette(&mut self, colors: &bkpr_tui_framework::ColorProbe) {
+        if self.disambiguating_icons
+            && self
+                .icon_palette
+                .update(colors, self.account_icons.capacity())
+        {
+            self.icon_palette_initialized = true;
+            self.rebuild();
+        }
+    }
+
     /// Reflow native scope notes through the shared framework only when body width changes.
     pub(crate) fn columns(&mut self, columns: u16) {
         if self.columns != columns {
@@ -369,6 +484,25 @@ impl State {
         for key in groups.keys() {
             *provider_counts.entry(key.provider_id).or_default() += 1;
         }
+        let was_disambiguating = self.disambiguating_icons;
+        self.disambiguating_icons = provider_counts.values().any(|count| *count > 1);
+        if self.disambiguating_icons {
+            self.account_icons.reconcile(
+                groups
+                    .keys()
+                    .copied()
+                    .filter(|key| provider_counts[key.provider_id] > 1),
+            );
+            if !self.icon_palette_initialized {
+                self.icon_palette.update(
+                    &bkpr_tui_framework::ColorProbe::default(),
+                    self.account_icons.capacity(),
+                );
+                self.icon_palette_initialized = true;
+            }
+        } else if was_disambiguating {
+            self.account_icons.reconcile(std::iter::empty());
+        }
         let filter = snapshot.selection_filter(self.focused_launch.as_deref());
         self.rows.clear();
         self.summary.clear();
@@ -378,6 +512,15 @@ impl State {
                 .max_by_key(|(source, usage)| observation_order(source, usage))
                 .expect("nonempty account group");
             let multiple = provider_counts[key.provider_id] > 1;
+            let mut icon = provider_icon(key.provider_id);
+            if multiple {
+                let (_, color) = self
+                    .icon_palette
+                    .ink(Some(self.account_icons.slot(*key)), ColorSource::Default);
+                if color != ColorSource::Default {
+                    icon.color = Some(color);
+                }
+            }
             let relevant = filter.matches(*key);
             let role = if relevant && source.live {
                 Role::Base
@@ -385,12 +528,7 @@ impl State {
                 Role::Muted
             };
             let name = clean(&usage.account.provider_name);
-            self.rows.push(DisplayRow::identified(
-                provider_icon(key.provider_id),
-                name,
-                "",
-                role,
-            ));
+            self.rows.push(DisplayRow::identified(icon, name, "", role));
             if multiple {
                 let label = usage
                     .account
@@ -469,12 +607,8 @@ impl State {
                     UsageObservation::Available { .. } => "No reported windows".into(),
                 };
                 self.rows.push(DisplayRow::text(message, "", Role::Muted));
-                self.summary.push(DisplayRow::identified(
-                    provider_icon(key.provider_id),
-                    "Unavailable",
-                    "",
-                    Role::Muted,
-                ));
+                self.summary
+                    .push(DisplayRow::identified(icon, "Unavailable", "", Role::Muted));
             }
             for (_, (source, _, window)) in windows {
                 let full_start = self.rows.len();
@@ -525,7 +659,7 @@ impl State {
                     Clock::Reset(window.resets_at_ms)
                 });
                 summary.compact = Some(Compact {
-                    icon: provider_icon(key.provider_id),
+                    icon,
                     value_role: if !source.live || summary.value == "?" {
                         Role::Muted
                     } else if matches!(window.unit, UsageUnit::Fraction {}) && fraction.is_some() {
@@ -733,7 +867,11 @@ fn amount(window: &UsageWindow, compact: bool) -> String {
 
 fn provider_icon(provider: &str) -> Icon<'static> {
     let (glyph, role, color) = match provider {
-        "anthropic" => ("\u{ec82}", Role::Warning, Some([217, 119, 87])),
+        "anthropic" => (
+            "\u{ec82}",
+            Role::Warning,
+            Some(ColorSource::Rgb([217, 119, 87])),
+        ),
         "openai" | "openai-codex" => ("\u{ec81}", Role::Success, None),
         "google" | "google-gemini-cli" | "google-antigravity" => ("\u{f1a0}", Role::Info, None),
         "github-copilot" | "github" => ("\u{ec1e}", Role::BrightAccent, None),
@@ -797,6 +935,114 @@ mod tests {
         }
     }
     #[test]
+    fn canonical_account_icon_hues_survive_focus_labels_reordering_and_single_account_restoration()
+    {
+        fn icon(state: &State, label: &str) -> Icon<'static> {
+            state
+                .summary
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .compact
+                .as_ref()
+                .unwrap()
+                .icon
+        }
+        let mut a = source("launch-a", Some("opaque / A"), &["window-a"]);
+        let mut b = source("launch-b", Some("opaque / B"), &["window-b"]);
+        for (source, duration) in [(&mut a, 18_000), (&mut b, 604_800)] {
+            let UsageObservation::Available { windows, .. } =
+                &mut source.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].duration_seconds = Some(duration);
+        }
+        let snapshot = |sources| UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources,
+        };
+        let mut state = State::default();
+        state.update(snapshot(vec![a.clone()]));
+        let brand = icon(&state, "5h");
+        assert_eq!(brand.color, Some(ColorSource::Rgb([217, 119, 87])));
+        state.update(snapshot(vec![a.clone(), b.clone()]));
+        let native_a = icon(&state, "5h");
+        let native_b = icon(&state, "7d");
+        assert_ne!(native_a.color, native_b.color);
+        assert!(matches!(native_a.color, Some(ColorSource::Palette(_))));
+        assert_eq!(native_a.glyph, native_b.glyph);
+        let mut colors = bkpr_tui_framework::ColorProbe {
+            truecolor: true,
+            foreground: Some([220, 220, 220]),
+            background: Some([16, 16, 26]),
+            ..Default::default()
+        };
+        colors.palette.insert(4, [137, 180, 250]);
+        colors.palette.insert(5, [245, 194, 231]);
+        state.update_icon_palette(&colors);
+        let tinted_a = icon(&state, "5h").color;
+        let tinted_b = icon(&state, "7d").color;
+        assert!(matches!(tinted_a, Some(ColorSource::Rgb(_))));
+        assert_ne!(tinted_a, tinted_b);
+        for focus in [Some("launch-a"), Some("launch-b"), None] {
+            state.focus(focus);
+            assert_eq!(icon(&state, "5h").color, tinted_a);
+            assert_eq!(icon(&state, "7d").color, tinted_b);
+            let details: Vec<_> = state
+                .rows
+                .iter()
+                .filter_map(|row| row.leading_icon.map(|icon| icon.color))
+                .collect();
+            let summary: Vec<_> = state
+                .summary
+                .iter()
+                .filter_map(|row| row.compact.as_ref().map(|compact| compact.icon.color))
+                .collect();
+            assert_eq!(details, summary);
+            assert!(
+                state
+                    .summary
+                    .iter()
+                    .filter(|row| row.compact.is_some())
+                    .all(|row| row.gauge_role == Role::Warning && row.value == "75%")
+            );
+        }
+        let before = state.revision();
+        state.update_icon_palette(&colors);
+        assert_eq!(
+            state.revision(),
+            before,
+            "unchanged palette must not repaint"
+        );
+        let mut reordered = snapshot(vec![b, a.clone()]);
+        reordered.sources[0].report.accounts[0]
+            .account
+            .account_label = Some("Different label".into());
+        state.update(reordered);
+        assert_eq!(icon(&state, "5h").color, tinted_a);
+        assert_eq!(icon(&state, "7d").color, tinted_b);
+        let mut duplicate = a.clone();
+        duplicate.launch_id = "other-launch".into();
+        state.update(snapshot(vec![a, duplicate]));
+        assert_eq!(
+            icon(&state, "5h").color,
+            brand.color,
+            "duplicate canonical rows are one account"
+        );
+        let before = state.revision();
+        colors.palette.insert(4, [255, 0, 0]);
+        state.update_icon_palette(&colors);
+        assert_eq!(
+            state.revision(),
+            before,
+            "single-account palette stays dormant"
+        );
+        assert_eq!(icon(&state, "5h").color, brand.color);
+    }
+
+    #[test]
     fn metric_ink_keeps_brand_and_normal_quantities_separate_from_percentage_severity() {
         let mut reported = source("one", Some("a"), &["percent", "requests", "bank"]);
         let UsageObservation::Available { windows, .. } =
@@ -850,7 +1096,7 @@ mod tests {
                 unreachable!()
             };
             assert_eq!(icon.role, Role::Warning);
-            assert_eq!(icon.color, Some([217, 119, 87]));
+            assert_eq!(icon.color, Some(ColorSource::Rgb([217, 119, 87])));
             assert_eq!(*role, Role::Base);
             assert_eq!(*trailing_role, Role::Base);
             assert_eq!(*value_role, expected_value);
@@ -889,7 +1135,7 @@ mod tests {
             } = row
             {
                 assert_eq!(icon.role, Role::Warning);
-                assert_eq!(icon.color, Some([217, 119, 87]));
+                assert_eq!(icon.color, Some(ColorSource::Rgb([217, 119, 87])));
                 assert_eq!(
                     (role, value_role, gauge_role, trailing_role),
                     (Role::Muted, Role::Muted, Role::Muted, Role::Muted)

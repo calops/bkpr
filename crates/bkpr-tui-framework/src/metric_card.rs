@@ -9,8 +9,8 @@ pub struct Icon<'a> {
     pub glyph: &'a str,
     /// Semantic fallback when truecolor or the actual face is unknown.
     pub role: Role,
-    /// Optional source color, contrast-normalized against the actual face.
-    pub color: Option<[u8; 3]>,
+    /// Optional catalog RGB or native palette ink, contrast-normalized against the actual face.
+    pub color: Option<ColorSource>,
 }
 
 /// One sanitized display row; no provider, account or measurement policy lives here.
@@ -442,13 +442,16 @@ fn paint_icon(cells: &mut Frame, theme: &Theme, bounds: Rect, icon: Icon<'_>) {
         && let Some(span) = row
             .cells
             .get_mut(usize::from(bounds.x)..usize::from(bounds.x + bounds.width))
-        && let Some(rgb) = span
-            .first()
-            .and_then(|cell| theme.icon_ink(source, cell.style.background_source))
+        && let Some(foreground) = span.first().and_then(|cell| {
+            theme
+                .icon_ink(source, cell.style.background_source)
+                .map(ColorSource::Rgb)
+                .or_else(|| matches!(source, ColorSource::Palette(_)).then_some(source))
+        })
     {
         for cell in span {
-            cell.style.foreground = rgb;
-            cell.style.foreground_source = ColorSource::Rgb(rgb);
+            cell.style.foreground = theme.resolve_foreground(foreground);
+            cell.style.foreground_source = foreground;
             cell.style.faint = false;
             cell.style.inverse = false;
         }
@@ -527,6 +530,95 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 #[cfg(test)]
 mod tests {
     #[test]
+    fn palette_icon_hints_keep_native_fallback_and_resolve_only_the_identifying_glyph() {
+        let size = bkpr_protocol::Size {
+            cols: 24,
+            rows: popup::Layout::height(2),
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let mut frame = crate::blank(size);
+        let popup = popup::Layout::new(Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        })
+        .unwrap();
+        let layout = Layout::new(popup, 2, Viewport::default());
+        let rows = [4, 5].map(|index| Row::Text {
+            deemphasized: false,
+            icon: Some(Icon {
+                glyph: "X",
+                role: Role::Info,
+                color: Some(ColorSource::Palette(index)),
+            }),
+            label: "caption",
+            value: "84%",
+            role: Role::Base,
+        });
+        let mut theme = Theme::default();
+        paint(&mut frame, &theme, layout, rows);
+        let x = usize::from(popup.body().x);
+        let y = usize::from(popup.body().y);
+        for (offset, index) in [4, 5].into_iter().enumerate() {
+            assert_eq!(
+                frame.rows[y + offset].cells[x].style.foreground_source,
+                ColorSource::Palette(index)
+            );
+            assert_eq!(
+                frame.rows[y + offset].cells[x + 2].style.foreground_source,
+                theme.style(Role::Base).foreground_source
+            );
+        }
+        let text: Vec<_> = frame
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| cell.text.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut colors = crate::ColorProbe {
+            truecolor: true,
+            background: Some([0; 3]),
+            foreground: Some([240; 3]),
+            ..Default::default()
+        };
+        colors.palette.insert(4, [60, 130, 220]);
+        colors.palette.insert(5, [220, 70, 200]);
+        theme.update(&colors, 0, |_| {
+            let base = std::array::from_fn(|_| crate::default_style());
+            crate::theme::ThemeStyles {
+                selected: base.clone(),
+                panel: base.clone(),
+                base,
+            }
+        });
+        paint(&mut frame, &theme, layout, rows);
+        let first = &frame.rows[y].cells[x].style;
+        let second = &frame.rows[y + 1].cells[x].style;
+        assert!(matches!(first.foreground_source, ColorSource::Rgb(_)));
+        assert!(first.foreground[2] > first.foreground[0]);
+        assert!(second.foreground[0] > second.foreground[1]);
+        assert_ne!(first.foreground, second.foreground);
+        assert_eq!(
+            text,
+            frame
+                .rows
+                .iter()
+                .map(|row| row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.text.clone())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn whole_row_deemphasis_composes_all_inks_and_restores_without_geometry_changes() {
         let mut theme = Theme::default();
         let probe = crate::ColorProbe {
@@ -571,7 +663,7 @@ mod tests {
             icon: Icon {
                 glyph: "X",
                 role: Role::Info,
-                color: Some([230, 130, 80]),
+                color: Some(ColorSource::Rgb([230, 130, 80])),
             },
             label: "caption",
             value: "84%",
