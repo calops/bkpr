@@ -27,8 +27,20 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   `backend-client/src/client/rate_limit_resets.rs`, and
   `tui/src/app/{background_requests,account_status,app_server_events}.rs`.
   Preserve native bucket identity and duration; primary does not imply five hours.
-  `account/updated` invalidates account association but does not identify the new
-  account. Observe the TUI's subsequent `account/read`; never inspect login data.
+  Quota identity uses the exact native `accountId`, or a correlated read's
+  already observed `workspaceRouting.chatgptAccountId` in the same auth
+  generation. A proven subscription without either gets an opaque launch- and
+  generation-local observation key, never an email-derived account identity.
+  Routing ownership was checked at
+  [`eddf6d54f2ba8a7599ceab8b80fbfef077a5dcb6`](https://github.com/openai/codex/blob/eddf6d54f2ba8a7599ceab8b80fbfef077a5dcb6/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs#L587-L602).
+  `account/updated` with unknown/missing reason retires the association and pending
+  reads; same-owner `workspaceRoutingReady` is metadata, not an auth change.
+  Rate-limit notifications have no auth-owner fence and may originate from older
+  threads. After an auth change they cannot replace or refresh the new account,
+  even after its first correlated quota read. Subsequent attributable native
+  reads still work; no extra polling is added. Reconnect retires old correlations
+  and local keys. An identity read never relabels an older anonymous measurement.
+  Never inspect login data.
 - Omp inspected revision
   [`0a7b644cc724bbedf7273f5e36fa2a56642b037b`](https://github.com/can1357/oh-my-pi/tree/0a7b644cc724bbedf7273f5e36fa2a56642b037b):
   `packages/coding-agent/src/extensibility/extensions/types.ts`,
@@ -38,6 +50,10 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   normalize existing headers without fetching. `AuthStorage.usage.reports()`
   fetches normalized provider reports using native authentication and cache
   policy; it is not a passive cache read.
+  Native `sessions.sticky(provider, sessionId)` supplies the actual credential row;
+  configured aliases use native `usage.providerFor`. Merged rows retain the exact
+  known account binding, while conflicting bindings remain provider-only rather
+  than choosing the first row. Missing sticky identity never means first account.
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
   ordinary quota refill are separate facts. One typed reset inventory retains

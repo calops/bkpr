@@ -76,7 +76,7 @@ type Fixture = {
   provider?: string;
   authStorage?: {
     usage: { reports(options: { provider?: string; signal?: AbortSignal }): Promise<UsageReport[] | null>; providerFor(provider: string): { id: string } };
-    sessions: { sticky(): { credentialId: number } | undefined };
+    sessions: { sticky(provider: string, sessionId?: string): { credentialId: number } | undefined };
   };
   callbacks: FixtureChild[];
   facts: { command: string; child: FixtureChild; event?: Record<string, unknown> }[];
@@ -1030,4 +1030,78 @@ test('launch-scoped quota facts do not depend on MCP tool or native conversation
   expect(fixture.facts).toEqual([]);
   expect(fixture.usage.at(-1)).toMatchObject({ accounts: [{ account: { account_id: 'native-account' },
     observation: { state: 'available', windows: [{ used: null, limit: 100 }] } }] });
+}));
+
+test('native Omp Codex aliases and merged credential rows retain exact sticky A/B selection without refreshing measurements', async () => withFixture(async fixture => {
+  const sample = (credentialId: number, accountId: string): UsageReport => ({
+    provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId, accountId, email: 'same-login@example.invalid' },
+    limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+  });
+  let credentialId = 18;
+  let reads = 0;
+  const stickyLookups: [string, string | undefined][] = [];
+  fixture.provider = 'native-codex-alias';
+  fixture.authStorage = { usage: {
+    async reports() {
+      reads++;
+      return [sample(17, 'opaque-account-A'), sample(18, 'opaque-account-A'), sample(20, 'opaque-account-B')];
+    },
+    providerFor: () => ({ id: 'openai-codex' }),
+  }, sessions: { sticky(provider, sessionId) {
+    stickyLookups.push([provider, sessionId]);
+    return { credentialId };
+  } } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toMatchObject([{ provider_id: 'openai-codex', account_id: 'opaque-account-A' }]);
+  const original = fixture.usage.at(-1)!.accounts;
+  credentialId = 20;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toMatchObject([{ provider_id: 'openai-codex', account_id: 'opaque-account-B' }]);
+  expect(fixture.usage.at(-1)!.accounts).toEqual(original);
+  expect(reads).toBe(1);
+  expect(stickyLookups.every(([provider, sessionId]) => provider === 'native-codex-alias' && sessionId === fixture.session)).toBe(true);
+}));
+
+test('native Omp sticky selection uses local observation keys only when native account identity is unknown', async () => withFixture(async fixture => {
+  let credentialId: number | undefined = 17;
+  fixture.provider = 'openai-codex';
+  fixture.authStorage = { usage: {
+    async reports() { return [17, 18].map(id => ({
+      provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId: id, email: 'same-login@example.invalid' },
+      limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+    })); },
+    providerFor: provider => ({ id: provider }),
+  }, sessions: { sticky: () => credentialId === undefined ? undefined : ({ credentialId }) } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null, local_id: '17' }]);
+  credentialId = 18;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null, local_id: '18' }]);
+  credentialId = undefined;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+  expect(fixture.usage.at(-1)!.accounts).toMatchObject([
+    { account: { account_id: null, local_id: '17' }, observed_at_ms: 1234000 },
+    { account: { account_id: null, local_id: '18' }, observed_at_ms: 1234000 },
+  ]);
+}));
+
+test('one native sticky credential cannot pick the first of conflicting known account bindings', async () => withFixture(async fixture => {
+  fixture.provider = 'openai-codex';
+  fixture.authStorage = { usage: {
+    async reports() { return ['opaque-A', 'opaque-B'].map(accountId => ({
+      provider: 'openai-codex', fetchedAt: 1234000, metadata: { accountId, credentialId: 17 },
+      limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+    })); },
+    providerFor: provider => ({ id: provider }),
+  }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+  expect((fixture.usage.at(-1)!.accounts as { account: { account_id: string } }[]).map(row => row.account.account_id)).toEqual(['opaque-A', 'opaque-B']);
 }));
