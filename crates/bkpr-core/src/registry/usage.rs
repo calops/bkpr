@@ -2,15 +2,32 @@ use super::*;
 use bkpr_protocol::usage::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const MAX_SOURCES: usize = 128;
 const MAX_STORED_BYTES: usize = 512 * 1024;
+const MAX_WAITERS: usize = 32;
 
 /// Bounded, volatile session observations with revision-based subscriptions.
 pub(crate) struct Service {
     state: Mutex<State>,
     changed: Condvar,
+    waiters: Semaphore,
 }
+
+/// Retryable refusal to wait for this usage service's next revision.
+#[derive(Debug)]
+pub(crate) struct WaitBusy(
+    /// Usage service incarnation whose waiting capacity is full.
+    pub(crate) String,
+);
+impl std::fmt::Display for WaitBusy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("usage observation waiting capacity reached")
+    }
+}
+impl std::error::Error for WaitBusy {}
+
 /// Validated report with its serialized storage charge.
 pub(crate) struct Prepared {
     source: UsageSource,
@@ -32,6 +49,7 @@ impl Default for Service {
                 bytes: 0,
             }),
             changed: Condvar::new(),
+            waiters: Semaphore::new(MAX_WAITERS),
         }
     }
 }
@@ -129,30 +147,45 @@ impl Service {
     ) -> Result<UsageSnapshot> {
         ensure!(wait_ms <= MAX_WAIT_MS, "usage wait exceeds limit");
         let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
+        let unchanged = |state: &State| {
+            after.as_ref().is_some_and(|cursor| {
+                cursor.instance_id == state.instance_id && cursor.revision == state.revision
+            })
+        };
         let mut state = self.state.lock().unwrap();
-        while after
-            .as_ref()
-            .is_some_and(|c| c.instance_id == state.instance_id && c.revision == state.revision)
-            && Instant::now() < deadline
-        {
+        let mut admission = None;
+        while unchanged(&state) && Instant::now() < deadline {
             drop(state);
             ensure!(connected(), "usage observer disconnected");
             state = self.state.lock().unwrap();
-            if !after
-                .as_ref()
-                .is_some_and(|c| c.instance_id == state.instance_id && c.revision == state.revision)
-            {
+            if !unchanged(&state) || Instant::now() >= deadline {
                 break;
+            }
+            if admission.is_none() {
+                admission = Some(
+                    self.waiters
+                        .try_acquire()
+                        .map_err(|_| WaitBusy(state.instance_id.clone()))?,
+                );
             }
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100));
             state = self.changed.wait_timeout(state, wait).unwrap().0;
         }
+        drop(admission);
         Ok(UsageSnapshot {
             instance_id: state.instance_id.clone(),
             revision: state.revision,
-            sources: state.sources.values().map(|(s, _)| s.clone()).collect(),
+            sources: if unchanged(&state) {
+                Vec::new()
+            } else {
+                state
+                    .sources
+                    .values()
+                    .map(|(source, _)| source.clone())
+                    .collect()
+            },
         })
     }
 }
@@ -264,5 +297,159 @@ mod tests {
         assert!(!after.sources.iter().any(|s| s.launch_id == "0"));
         assert!(after.sources.iter().any(|s| s.launch_id == "new" && s.live));
         assert!(after.sources.iter().any(|s| s.launch_id == "1" && s.live));
+    }
+
+    fn cursor(snapshot: &UsageSnapshot) -> UsageCursor {
+        UsageCursor {
+            instance_id: snapshot.instance_id.clone(),
+            revision: snapshot.revision,
+        }
+    }
+
+    #[test]
+    fn unchanged_usage_replies_are_idle_but_other_baselines_remain_complete() {
+        let service = Service {
+            waiters: Semaphore::new(1),
+            ..Service::default()
+        };
+        service
+            .publish(Service::prepare(observation("a", 1)).unwrap())
+            .unwrap();
+        let full = service.snapshot(None, 0, &|| true).unwrap();
+        for wait_ms in [0, 1, 1] {
+            let idle = service
+                .snapshot(Some(cursor(&full)), wait_ms, &|| true)
+                .unwrap();
+            assert_eq!(cursor(&idle), cursor(&full));
+            assert!(idle.sources.is_empty());
+        }
+        for after in [
+            None,
+            Some(UsageCursor {
+                instance_id: "foreign".into(),
+                revision: full.revision,
+            }),
+            Some(UsageCursor {
+                revision: full.revision - 1,
+                ..cursor(&full)
+            }),
+            Some(UsageCursor {
+                revision: full.revision + 1,
+                ..cursor(&full)
+            }),
+        ] {
+            assert_eq!(
+                service.snapshot(after, MAX_WAIT_MS, &|| true).unwrap(),
+                full
+            );
+        }
+    }
+
+    #[test]
+    fn usage_publication_and_retirement_advance_waits_without_losing_the_race() {
+        for retire in [false, true] {
+            let service = Service {
+                waiters: Semaphore::new(1),
+                ..Service::default()
+            };
+            service
+                .publish(Service::prepare(observation("a", 1)).unwrap())
+                .unwrap();
+            let before = service.snapshot(None, 0, &|| true).unwrap();
+            let checks = std::cell::Cell::new(0);
+            let after = service
+                .snapshot(Some(cursor(&before)), MAX_WAIT_MS, &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        if retire {
+                            service.retire("a");
+                        } else {
+                            service
+                                .publish(Service::prepare(observation("a", 2)).unwrap())
+                                .unwrap();
+                        }
+                    }
+                    true
+                })
+                .unwrap();
+            assert!(after.revision > before.revision);
+            assert_eq!(after.instance_id, before.instance_id);
+            assert_eq!(after.sources[0].live, !retire);
+            assert_eq!(after.sources[0].report.sequence, if retire { 1 } else { 2 });
+            assert_eq!(after.sources[0].report.accounts[0].observed_at_ms, 10);
+            assert!(
+                service
+                    .snapshot(Some(cursor(&after)), 1, &|| true)
+                    .unwrap()
+                    .sources
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn only_actual_usage_waits_consume_capacity_and_cancellation_releases_it() {
+        let service = Service {
+            waiters: Semaphore::new(1),
+            ..Service::default()
+        };
+        service
+            .publish(Service::prepare(observation("a", 1)).unwrap())
+            .unwrap();
+        let before = service.snapshot(None, 0, &|| true).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = service
+            .snapshot(Some(cursor(&before)), MAX_WAIT_MS, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    return true;
+                }
+                let busy = service
+                    .snapshot(Some(cursor(&before)), 1, &|| true)
+                    .unwrap_err();
+                assert_eq!(
+                    busy.downcast_ref::<WaitBusy>().unwrap().0,
+                    before.instance_id
+                );
+                assert_eq!(
+                    service.snapshot(None, MAX_WAIT_MS, &|| true).unwrap(),
+                    before
+                );
+                let foreign = UsageCursor {
+                    instance_id: "foreign".into(),
+                    revision: before.revision,
+                };
+                assert_eq!(
+                    service
+                        .snapshot(Some(foreign), MAX_WAIT_MS, &|| true)
+                        .unwrap(),
+                    before
+                );
+                assert!(
+                    service
+                        .snapshot(Some(cursor(&before)), 0, &|| true)
+                        .unwrap()
+                        .sources
+                        .is_empty()
+                );
+                service
+                    .publish(Service::prepare(observation("a", 2)).unwrap())
+                    .unwrap();
+                let changed = service
+                    .snapshot(Some(cursor(&before)), MAX_WAIT_MS, &|| true)
+                    .unwrap();
+                assert_eq!(changed.sources[0].report.sequence, 2);
+                false
+            })
+            .unwrap_err();
+        assert_eq!(cancelled.to_string(), "usage observer disconnected");
+        let current = service.snapshot(None, 0, &|| true).unwrap();
+        assert!(
+            service
+                .snapshot(Some(cursor(&current)), 1, &|| true)
+                .unwrap()
+                .sources
+                .is_empty()
+        );
     }
 }

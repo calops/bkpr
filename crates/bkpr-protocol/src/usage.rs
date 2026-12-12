@@ -181,6 +181,8 @@ pub struct UsageSnapshot {
     /// Monotonic revision within this incarnation.
     pub revision: u64,
     /// Bounded native observations and their independently qualified sources.
+    /// Empty when the request's exact cursor is unchanged; retain the prior source baseline.
+    /// Initial, changed or foreign-baseline replies contain the complete source snapshot.
     pub sources: Vec<UsageSource>,
 }
 
@@ -225,10 +227,7 @@ impl UsageReport {
                     && a.local_id.as_deref().is_none_or(text),
                 "invalid usage account"
             );
-            ensure!(
-                accounts.insert((&a.provider_id, &a.account_id, &a.local_id)),
-                "duplicate usage account"
-            );
+            ensure!(accounts.insert(a.key("")), "duplicate usage account");
             match &item.observation {
                 UsageObservation::Unavailable { reason } => {
                     ensure!(text(reason), "invalid usage unavailable reason")
@@ -294,10 +293,7 @@ impl UsageReport {
                     && a.local_id.as_deref().is_none_or(text),
                 "invalid usage selection"
             );
-            ensure!(
-                selected.insert((&a.provider_id, &a.account_id, &a.local_id)),
-                "duplicate usage selection"
-            );
+            ensure!(selected.insert(a.key("")), "duplicate usage selection");
         }
         Ok(())
     }
@@ -611,5 +607,80 @@ mod tests {
         assert_eq!(custom.classify(Some(0.5)), Some(UsageSeverity::Normal));
         assert_eq!(custom.classify(Some(0.8)), Some(UsageSeverity::Warning));
         assert!(UsageThresholds::new(0.9, 0.7).is_err());
+    }
+
+    #[test]
+    fn report_uniqueness_uses_canonical_accounts_not_known_credential_aliases() {
+        let account = UsageAccount {
+            provider_id: "provider".into(),
+            provider_name: "Provider".into(),
+            account_id: Some("account-A".into()),
+            account_label: None,
+            local_id: Some("credential-one".into()),
+        };
+        let mut report = UsageReport {
+            sequence: 1,
+            accounts: vec![AccountUsage {
+                account: account.clone(),
+                observed_at_ms: 10,
+                observation: UsageObservation::Unavailable {
+                    reason: "Native quota unavailable".into(),
+                },
+            }],
+            active: vec![UsageSelection {
+                provider_id: account.provider_id.clone(),
+                account_id: account.account_id.clone(),
+                local_id: Some("credential-two".into()),
+            }],
+            version_requirement: None,
+        };
+        report.validate().unwrap();
+        let mut duplicate = report.accounts[0].clone();
+        duplicate.account.local_id = Some("credential-two".into());
+        report.accounts.push(duplicate);
+        assert_eq!(
+            report.validate().unwrap_err().to_string(),
+            "duplicate usage account"
+        );
+        report.accounts.pop();
+        let mut duplicate = report.active[0].clone();
+        duplicate.local_id = Some("credential-three".into());
+        report.active.push(duplicate);
+        assert_eq!(
+            report.validate().unwrap_err().to_string(),
+            "duplicate usage selection"
+        );
+        report.active.pop();
+
+        report.accounts[0].account.account_id = None;
+        report.active[0].account_id = None;
+        let mut distinct = report.accounts[0].clone();
+        distinct.account.local_id = Some("credential-two".into());
+        report.accounts.push(distinct);
+        report.active.push(UsageSelection {
+            provider_id: "provider".into(),
+            account_id: None,
+            local_id: Some("credential-one".into()),
+        });
+        report.validate().unwrap();
+        assert_ne!(
+            report.accounts[0].account.key("one-launch"),
+            report.accounts[1].account.key("one-launch")
+        );
+        assert_ne!(
+            report.accounts[0].account.key("one-launch"),
+            report.accounts[0].account.key("another-launch")
+        );
+        report.accounts.push(report.accounts[0].clone());
+        assert_eq!(
+            report.validate().unwrap_err().to_string(),
+            "duplicate usage account"
+        );
+        report.accounts.pop();
+        report.active.push(report.active[0].clone());
+        assert_eq!(
+            report.validate().unwrap_err().to_string(),
+            "duplicate usage selection"
+        );
     }
 }
