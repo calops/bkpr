@@ -17,6 +17,7 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+use uuid::Uuid;
 
 const MAX_PENDING: usize = 32;
 const MAX_NATIVE_BYTES: usize = 256 * 1024;
@@ -55,7 +56,10 @@ pub(super) fn observe<T>(
         let failed = Arc::new(AtomicBool::new(false));
         let failure = Arc::clone(&failed);
         let worker = scope.spawn(move || {
-            let mut state = State::default();
+            let mut state = State {
+                namespace: Uuid::new_v4(),
+                ..State::default()
+            };
             let mut sequence = 0;
             while let Ok(event) = receiver.recv() {
                 let mut changed = state.apply(event).unwrap_or_else(|_| {
@@ -248,11 +252,19 @@ fn request_id(id: &Value) -> Option<String> {
 #[derive(Default)]
 struct State {
     connection: u64,
+    connected: bool,
+    namespace: Uuid,
+    auth_generation: u64,
+    notifications_retired: bool,
     pending: BTreeMap<String, (ReadKind, Option<String>)>,
     snapshots: BTreeMap<String, Value>,
     other_accounts: BTreeMap<String, AccountUsage>,
     account_id: Option<String>,
     account_label: Option<String>,
+    routing_account_id: Option<String>,
+    routing_label: Option<String>,
+    local_id: Option<String>,
+    subscription_observed: bool,
     observed_at_ms: u64,
     unavailable: Option<&'static str>,
     selected_thread: Option<String>,
@@ -267,6 +279,10 @@ impl State {
         self.other_accounts.clear();
         self.account_id = None;
         self.account_label = None;
+        self.routing_account_id = None;
+        self.routing_label = None;
+        self.local_id = None;
+        self.subscription_observed = false;
         self.chatgpt = None;
         self.unavailable = None;
     }
@@ -277,15 +293,30 @@ impl State {
         self.unavailable = Some(reason);
     }
 
+    fn observe_subscription(&mut self) {
+        self.subscription_observed = true;
+        if self.account_id.is_some() {
+            self.local_id = None;
+        } else if self.local_id.is_none() {
+            self.local_id = Some(format!(
+                "codex:{}:{}:{}",
+                self.namespace, self.connection, self.auth_generation
+            ));
+        }
+    }
+
     fn apply(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::Selected(connection, thread, provider) if connection == self.connection => {
+            Event::Selected(connection, thread, provider)
+                if self.connected && connection == self.connection =>
+            {
                 self.selected_thread = Some(thread);
                 self.model_provider = provider;
                 Ok(true)
             }
             Event::Provider(connection, thread, provider)
-                if connection == self.connection
+                if self.connected
+                    && connection == self.connection
                     && self.selected_thread.as_deref() == Some(thread.as_str()) =>
             {
                 self.model_provider = Some(provider);
@@ -294,18 +325,25 @@ impl State {
             Event::Failed => Ok(false),
             Event::Connected(connection) if connection > self.connection => {
                 self.connection = connection;
+                self.connected = true;
+                self.auth_generation = 0;
+                self.notifications_retired = false;
                 self.selected_thread = None;
                 self.model_provider = None;
                 self.unavailable("Waiting for passive native allowance observation");
                 Ok(true)
             }
-            Event::Disconnected(connection) if connection == self.connection => {
+            Event::Disconnected(connection) if self.connected && connection == self.connection => {
+                self.connected = false;
+                self.notifications_retired = true;
                 self.unavailable("Native usage connection closed");
                 self.selected_thread = None;
                 self.model_provider = None;
                 Ok(true)
             }
-            Event::Request(connection, id, kind, thread) if connection == self.connection => {
+            Event::Request(connection, id, kind, thread)
+                if self.connected && connection == self.connection =>
+            {
                 ensure!(
                     self.pending.len() < MAX_PENDING,
                     "too many native usage reads"
@@ -323,12 +361,24 @@ impl State {
                 self.pending.insert(id, (kind, provider));
                 Ok(false)
             }
-            Event::Message(connection, message) if connection == self.connection => {
+            Event::Message(connection, message)
+                if self.connected && connection == self.connection =>
+            {
                 if message["method"] == "account/updated" {
+                    if message.pointer("/params/reason").and_then(Value::as_str)
+                        == Some("workspaceRoutingReady")
+                    {
+                        return Ok(false);
+                    }
+                    self.auth_generation += 1;
+                    self.notifications_retired = true;
                     self.unavailable("Native account changed; waiting for account observation");
                     return Ok(true);
                 }
                 if message["method"] == "account/rateLimits/updated" {
+                    if self.notifications_retired {
+                        return Ok(false);
+                    }
                     let snapshot = retained_snapshot(
                         message
                             .pointer("/params/rateLimits")
@@ -345,6 +395,9 @@ impl State {
                             .or_insert_with(|| Value::Object(Default::default())),
                         &snapshot,
                     );
+                    if self.chatgpt == Some(true) || self.subscription_observed {
+                        self.observe_subscription();
+                    }
                     self.observed_at_ms = now_ms();
                     self.unavailable = None;
                     return Ok(true);
@@ -364,13 +417,22 @@ impl State {
                         if result.pointer("/account/type").and_then(Value::as_str)
                             != Some("chatgpt")
                         {
+                            if self.chatgpt == Some(true) || self.subscription_observed {
+                                self.auth_generation += 1;
+                            }
                             self.unavailable(
                                 "Native account does not expose passive subscription limits",
                             );
                             self.chatgpt = Some(false);
+                            self.notifications_retired = true;
                             return Ok(true);
                         }
-                        self.account_label = result
+                        self.routing_account_id = result
+                            .pointer("/workspaceRouting/chatgptAccountId")
+                            .and_then(Value::as_str)
+                            .filter(|value| valid_text(value))
+                            .map(str::to_owned);
+                        self.routing_label = result
                             .pointer("/account/email")
                             .and_then(Value::as_str)
                             .filter(|value| valid_text(value))
@@ -432,10 +494,18 @@ impl State {
                             return Ok(true);
                         }
                         self.snapshots = snapshots;
-                        if self.account_id.is_some() && self.account_id != account {
-                            self.account_label = None;
+                        if account.is_some()
+                            && self.routing_account_id.is_some()
+                            && account != self.routing_account_id
+                        {
+                            self.routing_account_id = None;
+                            self.routing_label = None;
                         }
-                        self.account_id = account;
+                        self.account_id = account
+                            .or_else(|| self.account_id.take())
+                            .or_else(|| self.routing_account_id.clone());
+                        self.account_label = self.routing_label.clone();
+                        self.observe_subscription();
                         self.observed_at_ms = now_ms();
                         self.unavailable = None;
                         Ok(true)
@@ -476,7 +546,7 @@ impl State {
                     provider_name: "OpenAI Codex".into(),
                     account_id: self.account_id.clone(),
                     account_label: self.account_label.clone(),
-                    local_id: None,
+                    local_id: self.local_id.clone(),
                 },
                 observed_at_ms: self.observed_at_ms,
                 observation,
@@ -488,7 +558,9 @@ impl State {
                 .model_provider
                 .as_ref()
                 .map(|provider| {
-                    let subscription = provider == "openai" && self.chatgpt == Some(true);
+                    let subscription = provider == PROVIDER
+                        || (provider == "openai"
+                            && (self.chatgpt == Some(true) || self.subscription_observed));
                     UsageSelection {
                         provider_id: if subscription {
                             PROVIDER.into()
@@ -500,7 +572,11 @@ impl State {
                         } else {
                             None
                         },
-                        local_id: None,
+                        local_id: if subscription && self.account_id.is_none() {
+                            self.local_id.clone()
+                        } else {
+                            None
+                        },
                     }
                 })
                 .into_iter()
@@ -785,5 +861,287 @@ mod tests {
         };
         assert_eq!(windows[0].limit, Some(0.0));
         assert_eq!(windows[1].remaining, Some(-3.5));
+    }
+
+    fn focused(provider: &str) -> State {
+        let mut state = State::default();
+        state.apply(Event::Connected(1)).unwrap();
+        state
+            .apply(Event::Selected(1, "thread".into(), Some(provider.into())))
+            .unwrap();
+        state
+    }
+
+    fn identity(state: &mut State, id: u64, account: Option<&str>) {
+        let mut result = json!({"account":{"type":"chatgpt","email":"same-login@example.test"}});
+        if let Some(account) = account {
+            result["workspaceRouting"] = json!({"chatgptAccountId":account});
+        }
+        response(state, id, ReadKind::Account, result);
+    }
+
+    fn subscription(state: &mut State, id: u64, account: Option<&str>, used: f64) {
+        let mut result = json!({"rateLimits":{"primary":{"usedPercent":used}}});
+        if let Some(account) = account {
+            result["accountId"] = json!(account);
+        }
+        response(state, id, ReadKind::Limits, result);
+    }
+
+    #[test]
+    fn explicit_codex_provider_and_openai_alias_select_the_exact_native_account() {
+        for provider in [PROVIDER, "openai"] {
+            let mut state = focused(provider);
+            subscription(&mut state, 1, Some("opaque/Account-A:tenant"), 34.0);
+            let report = state.report(1);
+            report.validate().unwrap();
+            assert_eq!(report.active[0].provider_id, PROVIDER);
+            assert_eq!(
+                report.active[0].account_id.as_deref(),
+                Some("opaque/Account-A:tenant")
+            );
+            assert_eq!(
+                report.accounts[0].account.account_id,
+                report.active[0].account_id
+            );
+            subscription(&mut state, 2, None, 42.0);
+            assert_eq!(
+                state.report(2).active[0].account_id,
+                report.active[0].account_id
+            );
+        }
+    }
+
+    #[test]
+    fn routing_identity_labels_only_a_correlated_current_generation_subscription() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, Some("opaque-routing-A"));
+        subscription(&mut state, 2, None, 34.0);
+        let report = state.report(1);
+        report.validate().unwrap();
+        assert_eq!(
+            report.accounts[0].account.account_id.as_deref(),
+            Some("opaque-routing-A")
+        );
+        assert_eq!(
+            report.active[0].account_id,
+            report.accounts[0].account.account_id
+        );
+        assert!(report.active[0].local_id.is_none());
+        subscription(&mut state, 3, Some("opaque-backend-A"), 42.0);
+        assert_eq!(
+            state.report(2).active[0].account_id.as_deref(),
+            Some("opaque-backend-A")
+        );
+    }
+
+    #[test]
+    fn idless_subscription_selection_uses_a_stable_launch_local_key_not_email() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, None);
+        subscription(&mut state, 2, None, 34.0);
+        state.observed_at_ms = 1234;
+        let before = state.report(1);
+        before.validate().unwrap();
+        assert!(before.accounts[0].account.account_id.is_none());
+        assert_eq!(
+            before.active[0].local_id,
+            before.accounts[0].account.local_id
+        );
+        assert!(before.active[0].local_id.is_some());
+        state
+            .apply(Event::Selected(1, "other".into(), Some(PROVIDER.into())))
+            .unwrap();
+        let selected = state.report(2);
+        assert_eq!(selected.accounts, before.accounts);
+        assert_eq!(selected.active[0].local_id, before.active[0].local_id);
+
+        let mut other_launch = focused(PROVIDER);
+        other_launch.namespace = Uuid::from_u128(1);
+        identity(&mut other_launch, 1, None);
+        subscription(&mut other_launch, 2, None, 65.0);
+        assert_ne!(
+            other_launch.report(1).active[0].local_id,
+            before.active[0].local_id
+        );
+    }
+
+    #[test]
+    fn account_switch_rejects_old_reads_and_untagged_updates_even_after_a_new_read() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, Some("account-A"));
+        subscription(&mut state, 2, None, 34.0);
+        state
+            .apply(Event::Request(
+                1,
+                request_id(&json!("old-account")).unwrap(),
+                ReadKind::Account,
+                None,
+            ))
+            .unwrap();
+        state
+            .apply(Event::Request(
+                1,
+                request_id(&json!("old-limits")).unwrap(),
+                ReadKind::Limits,
+                None,
+            ))
+            .unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                json!({"method":"account/updated","params":{"reason":"unknown"}}),
+            ))
+            .unwrap();
+        identity(&mut state, 3, Some("account-B"));
+        subscription(&mut state, 4, None, 65.0);
+        state.observed_at_ms = 5678;
+        let before = state.report(3);
+        before.validate().unwrap();
+        assert_eq!(before.active[0].account_id.as_deref(), Some("account-B"));
+        for message in [
+            json!({"id":"old-account","result":{"account":{"type":"chatgpt","email":"old@example.test"},"workspaceRouting":{"chatgptAccountId":"account-A"}}}),
+            json!({"id":"old-limits","result":{"accountId":"account-A","rateLimits":{"primary":{"usedPercent":99}}}}),
+            json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}),
+        ] {
+            assert!(!state.apply(Event::Message(1, message)).unwrap());
+            assert_eq!(state.report(4).accounts, before.accounts);
+            assert_eq!(state.report(4).active, before.active);
+        }
+        subscription(&mut state, 5, None, 42.0);
+        let after = state.report(5);
+        let UsageObservation::Available { windows, .. } = &after.accounts[0].observation else {
+            panic!("expected B")
+        };
+        assert_eq!(windows[0].used, Some(0.42));
+        assert_eq!(after.active[0].account_id.as_deref(), Some("account-B"));
+    }
+
+    #[test]
+    fn same_owner_workspace_routing_ready_preserves_pending_reads_and_native_updates() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, Some("account-A"));
+        subscription(&mut state, 2, None, 34.0);
+        let before = state.report(1);
+        state
+            .apply(Event::Request(
+                1,
+                request_id(&json!("pending")).unwrap(),
+                ReadKind::Limits,
+                None,
+            ))
+            .unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                json!({"method":"account/updated","params":{"reason":"workspaceRoutingReady"}}),
+            ))
+            .unwrap();
+        assert_eq!(state.report(2).accounts, before.accounts);
+        assert!(
+            state
+                .apply(Event::Message(
+                    1,
+                    json!({"id":"pending","result":{"rateLimits":{"primary":{"usedPercent":42}}}})
+                ))
+                .unwrap()
+        );
+        state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":65}}}}))).unwrap();
+        let after = state.report(3);
+        let UsageObservation::Available { windows, .. } = &after.accounts[0].observation else {
+            panic!("expected A")
+        };
+        assert_eq!(windows[0].used, Some(0.65));
+        assert_eq!(after.active[0].account_id.as_deref(), Some("account-A"));
+    }
+
+    #[test]
+    fn identity_metadata_does_not_relabel_an_older_anonymous_notification() {
+        let mut state = focused("openai");
+        state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":34}}}}))).unwrap();
+        state.observed_at_ms = 1234;
+        let before = state.report(1).accounts;
+        identity(&mut state, 1, Some("newly-known-account"));
+        assert_eq!(state.report(2).accounts, before);
+        subscription(&mut state, 2, None, 65.0);
+        assert_eq!(
+            state.report(3).active[0].account_id.as_deref(),
+            Some("newly-known-account")
+        );
+    }
+
+    #[test]
+    fn disconnected_and_replaced_connections_cannot_restore_account_or_selection() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, None);
+        subscription(&mut state, 2, None, 34.0);
+        let first = state.report(1).active[0].local_id.clone();
+        state.apply(Event::Disconnected(1)).unwrap();
+        let retired = state.report(2);
+        for event in [
+            Event::Selected(1, "old".into(), Some(PROVIDER.into())),
+            Event::Request(
+                1,
+                request_id(&json!("old")).unwrap(),
+                ReadKind::Limits,
+                None,
+            ),
+            Event::Message(
+                1,
+                json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}),
+            ),
+        ] {
+            assert!(!state.apply(event).unwrap());
+            assert_eq!(state.report(3).accounts, retired.accounts);
+            assert!(state.report(3).active.is_empty());
+        }
+        state.apply(Event::Connected(2)).unwrap();
+        state
+            .apply(Event::Selected(2, "new".into(), Some(PROVIDER.into())))
+            .unwrap();
+        state
+            .apply(Event::Request(
+                2,
+                request_id(&json!("current")).unwrap(),
+                ReadKind::Limits,
+                None,
+            ))
+            .unwrap();
+        state
+            .apply(Event::Message(
+                2,
+                json!({"id":"current","result":{"rateLimits":{"primary":{"usedPercent":65}}}}),
+            ))
+            .unwrap();
+        let current = state.report(4);
+        current.validate().unwrap();
+        assert!(current.active[0].local_id.is_some());
+        assert_ne!(current.active[0].local_id, first);
+        assert!(!state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
+        assert_eq!(state.report(5).accounts, current.accounts);
+    }
+
+    #[test]
+    fn anonymous_subscription_key_rotates_on_auth_change_without_global_identity() {
+        let mut state = focused(PROVIDER);
+        identity(&mut state, 1, None);
+        subscription(&mut state, 2, None, 34.0);
+        let first = state.report(1).active[0].local_id.clone().unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                json!({"method":"account/updated","params":{"reason":"unknown"}}),
+            ))
+            .unwrap();
+        identity(&mut state, 3, None);
+        subscription(&mut state, 4, None, 65.0);
+        let current = state.report(2);
+        current.validate().unwrap();
+        assert!(current.active[0].account_id.is_none());
+        assert_eq!(
+            current.active[0].local_id,
+            current.accounts[0].account.local_id
+        );
+        assert_ne!(current.active[0].local_id.as_ref().unwrap(), &first);
     }
 }

@@ -226,7 +226,13 @@ export function createOmpUsageCollector(native: NativeCallbacks, warn: () => voi
       const metadata = sessions.sticky(provider, ctx.sessionManager.getSessionId()) as { credentialId?: unknown } | undefined;
       credential = credentialId(metadata?.credentialId);
     }
-    let account = canonical && credential ? latest.get(canonical)?.find(row => row.account.local_id === credential)?.account : undefined;
+    let account: AccountObservation['account'] | undefined;
+    const rows = canonical ? latest.get(canonical) : undefined;
+    if (rows && credential) for (const row of rows) {
+      if (row.account.local_id !== credential) continue;
+      if (account) { account = undefined; break; }
+      account = row.account;
+    }
     if (!account && canonical && credential) {
       let id: string | undefined;
       let ambiguous = false;
