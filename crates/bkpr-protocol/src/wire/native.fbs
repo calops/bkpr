@@ -676,6 +676,8 @@ table UsageWindow {
   notes:[string];
   limited:bool = null;
   next_expiry_at_ms:ulong = null;
+  /// Quantity observation time; absent uses the account fallback, zero is unknown.
+  observed_at_ms:ulong = null;
 }
 table AccountUsage {
   provider_id:string (required);

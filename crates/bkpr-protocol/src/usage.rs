@@ -58,6 +58,11 @@ pub struct UsageWindow {
     /// Next banked reset expiry in Unix milliseconds, absent if the inventory does not establish it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_expiry_at_ms: Option<u64>,
+    /// Quantity sample's observation time in Unix milliseconds; zero means unknown.
+    /// Absence uses the enclosing account/source timestamp for older reports.
+    /// Unrelated bucket, reset-only, selection and receipt changes do not renew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<u64>,
 }
 
 /// Native usage unit; no variant implies a reset period.
