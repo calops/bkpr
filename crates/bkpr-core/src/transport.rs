@@ -987,6 +987,10 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
                 Some(RequestFailure::Busy {
                     target_id: busy.0.clone(),
                 })
+            } else if let Some(busy) = error.downcast_ref::<crate::registry::usage::WaitBusy>() {
+                Some(RequestFailure::Busy {
+                    target_id: busy.0.clone(),
+                })
             } else {
                 error
                     .is::<SessionClosing>()
@@ -1390,6 +1394,29 @@ fn wait_for_accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_wait_refusal_is_typed_busy_over_the_native_socket() {
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        send_native(
+            &writer,
+            Err(crate::registry::usage::WaitBusy("usage-instance".into()).into()),
+        )
+        .unwrap();
+        let bytes = wire::read_frame(&mut reader, Kind::Response, MAX_RESPONSE).unwrap();
+        let reply = wire::decode_response(&bytes).unwrap();
+        assert!(!reply.ok);
+        assert!(reply.result.is_none());
+        assert_eq!(
+            reply.failure,
+            Some(RequestFailure::Busy {
+                target_id: "usage-instance".into()
+            })
+        );
+    }
     #[test]
     fn startup_waiters_are_released_on_commit_and_rejected_on_cancellation() {
         for cancelled in [false, true] {
