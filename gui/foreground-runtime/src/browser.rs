@@ -6,16 +6,19 @@ mod home;
 mod prompts;
 mod push;
 mod reconnect;
+mod usage;
 use super::{
     AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneInput, PaneRequest,
     SessionEntry,
 };
 use anyhow::Result;
-use bkpr_foreground_transport::{CreationOutcome, SessionInfo, Size, create_shell};
+use bkpr_foreground_transport::{
+    CreationOutcome, SessionInfo, Size, UsageThresholds, create_shell,
+};
 use bkpr_mobile_preview::{
     CatalogOverview, CatalogRoute, CatalogSessions, ConnectedRemote, ForegroundPane, Harness,
     OutgoingPage, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost,
-    SessionFixture, SessionSummary, WorkspaceFixture,
+    SessionFixture, SessionSummary, UsageProjection, WorkspaceFixture,
 };
 use chat::{Chat, Composer, RetainedChat};
 use reconnect::Connections;
@@ -57,6 +60,8 @@ struct WorkspaceVisit {
     overview: CatalogOverview,
     expanded: ModelRc<bool>,
     scroll: f32,
+    usage: Option<Rc<RefCell<UsageProjection>>>,
+    usage_expanded: bool,
 }
 
 impl WorkspaceVisit {
@@ -65,11 +70,16 @@ impl WorkspaceVisit {
             Some(previous) => previous.expansion_for(&panes),
             None => rows(std::iter::repeat_n(false, panes.workspaces.len())),
         };
+        let previous_usage = previous.filter(|visit| visit.panes.session == panes.session);
+        let usage = previous_usage.and_then(|visit| visit.usage.clone());
+        let usage_expanded = previous_usage.is_some_and(|visit| visit.usage_expanded);
         Self {
             overview: workspace_cards(&panes),
             panes: Arc::new(panes),
             expanded,
             scroll: previous.map_or(0.0, |visit| visit.scroll),
+            usage,
+            usage_expanded,
         }
     }
 
@@ -510,6 +520,8 @@ pub struct PaneBrowser {
     push: RefCell<push::Notifications>,
     prompts: RefCell<prompts::Prompts>,
     clipboard: RefCell<clipboard::Clipboard>,
+    usage: RefCell<usage::Usage>,
+    usage_thresholds: UsageThresholds,
     home_lookup: RefCell<Option<crate::FiniteWork>>,
     home_target: RefCell<Option<SharedString>>,
     attachment_export: RefCell<Option<chat::AttachmentExport>>,
@@ -523,8 +535,8 @@ pub struct PaneBrowser {
 }
 
 impl PaneBrowser {
-    /// Bind navigation and row selection without loading credentials or opening SSH.
-    pub fn bind(view: &ForegroundPane) -> Result<Rc<Self>> {
+    /// Bind navigation, caller-owned usage color policy and row selection without opening SSH.
+    pub fn bind(view: &ForegroundPane, usage_thresholds: UsageThresholds) -> Result<Rc<Self>> {
         let owner = Rc::new(Self {
             view: view.clone_strong(),
             runtime: RefCell::new(ForegroundRuntime::new(view)?),
@@ -533,6 +545,8 @@ impl PaneBrowser {
             push: RefCell::new(push::Notifications::default()),
             prompts: RefCell::new(prompts::Prompts::default()),
             clipboard: RefCell::new(clipboard::Clipboard::default()),
+            usage: RefCell::new(usage::Usage::default()),
+            usage_thresholds,
             home_lookup: RefCell::new(None),
             home_target: RefCell::new(None),
             attachment_export: RefCell::new(None),
@@ -665,6 +679,7 @@ impl PaneBrowser {
         Self::bind_push_controls(&owner);
         Self::bind_chat(&owner);
         Self::bind_prompts(&owner);
+        Self::bind_usage(&owner);
         Ok(owner)
     }
 
@@ -676,6 +691,7 @@ impl PaneBrowser {
             input.set_foreground(foreground && self.page.get() == Page::Watching);
         }
         self.reconcile_prompts();
+        self.reconcile_usage();
     }
 
     fn terminal_available(&self) -> bool {
@@ -699,6 +715,7 @@ impl PaneBrowser {
     pub fn pause_focus(&self) {
         self.view.invoke_back_interrupted();
         self.pause_prompts();
+        self.pause_usage();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
@@ -736,6 +753,7 @@ impl PaneBrowser {
             self.refresh_visible_workspaces();
         }
         self.reconcile_prompts();
+        self.resume_usage();
         self.push_platform_changed();
         if self.resume_chat.replace(false)
             && self.view.get_can_connect()
@@ -785,6 +803,7 @@ impl PaneBrowser {
         self.backgrounded.set(false);
         self.view.invoke_back_interrupted();
         self.pause_prompts();
+        self.pause_usage();
         self.pause_discovery();
         self.cancel_home_lookup();
         self.pause_push();
@@ -828,6 +847,7 @@ impl PaneBrowser {
             lookup.worker.join()?;
         }
         self.prompts.into_inner().shutdown()?;
+        self.usage.into_inner().shutdown()?;
         self.remotes.take();
         self.runtime.into_inner().shutdown()
     }
@@ -843,6 +863,7 @@ impl PaneBrowser {
         self.view.set_connected_hosts(model);
         self.publish_connections();
         self.reconcile_prompts();
+        self.reconcile_usage();
     }
 
     fn retire_remote(&self, host: &str) -> bool {
@@ -931,6 +952,7 @@ impl PaneBrowser {
             Page::Workspaces | Page::LoadingChannels | Page::History => CatalogRoute::Workspaces,
             Page::Watching | Page::PausedPane => CatalogRoute::Pane,
         });
+        self.reconcile_usage();
     }
 
     fn set_loading(&self, page: Page, message: &str) {
@@ -1066,6 +1088,7 @@ impl PaneBrowser {
         let endpoint = c.endpoint.clone();
         self.view.set_catalog_sessions(c.row.sessions.clone());
         let previous = c.visit_index(id).and_then(|index| c.visits.remove(index));
+        let usage_expanded = previous.as_ref().is_some_and(|visit| visit.usage_expanded);
         let warm = previous.as_ref().map(|visit| {
             self.publish_overview(visit);
             self.view.set_workspace_scroll(visit.scroll);
@@ -1078,6 +1101,7 @@ impl PaneBrowser {
         let host = c.row.id.clone();
         borrowed.selected = Some(host.clone());
         drop(borrowed);
+        self.view.set_usage_expanded(usage_expanded);
 
         self.view.set_locate_workspace("".into());
         let requested_cached = if warm.is_some() {
@@ -1314,13 +1338,20 @@ impl PaneBrowser {
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.workspace_id == requested.as_str());
-        if c.cache_workspaces(panes) {
+        let usage_expanded = if c.cache_workspaces(panes) {
             let visit = c.visits.front().expect("new workspace visit");
             let panes = visit.panes.clone();
+            let expanded = visit.usage_expanded;
             c.select_panes(Some(panes));
             self.publish_overview(c.visits.front().expect("new workspace visit"));
-        }
+            Some(expanded)
+        } else {
+            None
+        };
         drop(borrowed);
+        if let Some(expanded) = usage_expanded {
+            self.view.set_usage_expanded(expanded);
+        }
         self.view.set_catalog_status(if requested_exists {
             "".into()
         } else {
@@ -1335,6 +1366,7 @@ impl PaneBrowser {
         } else if !requested_cached {
             self.locate_workspace(&requested);
         }
+        self.reconcile_usage();
     }
 
     fn publish_overview(&self, visit: &WorkspaceVisit) {
@@ -1347,6 +1379,11 @@ impl PaneBrowser {
         self.view.set_expanded_workspaces(Default::default());
         self.view.set_workspace_scroll(0.0);
         self.view.set_locate_workspace("".into());
+        self.view.set_usage_accounts(Default::default());
+        self.view.set_usage_requirements(Default::default());
+        self.view.set_usage_notice("Usage unknown".into());
+        self.view.set_usage_expanded(false);
+        self.view.set_usage_cached(true);
     }
 
     fn locate_workspace(&self, id: &SharedString) -> bool {

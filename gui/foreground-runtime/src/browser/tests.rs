@@ -1,5 +1,5 @@
 use super::*;
-use crate::{HostProfile, UserIdentity, browser::Refresh};
+use crate::{HostProfile, UsageThresholds, UserIdentity, browser::Refresh};
 use bkpr_foreground_transport::{
     CreationOutcome, HostProfiles, PaneCatalog, SessionInfo, WorkspaceEntry,
 };
@@ -37,7 +37,7 @@ pub(in crate::browser) fn browser() -> Rc<PaneBrowser> {
 
 fn window() -> Rc<PaneBrowser> {
     let view = ForegroundPane::new().unwrap();
-    PaneBrowser::bind(&view).unwrap()
+    PaneBrowser::bind(&view, UsageThresholds::default()).unwrap()
 }
 
 fn profile(ip: &str) -> HostProfile {

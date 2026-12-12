@@ -1,3 +1,4 @@
+use bkpr_protocol::usage::UsageThresholds;
 #[cfg(feature = "foreground")]
 use slint::ModelExt;
 use slint::{ComponentHandle as _, Model, ModelRc, SharedString, VecModel};
@@ -8,6 +9,8 @@ use wasm_bindgen::prelude::*;
 slint::include_modules!();
 mod chat_markdown;
 pub use chat_markdown::chat_markdown;
+mod usage;
+pub use usage::{UsageProjection, usage_projection};
 mod recording;
 #[cfg(feature = "foreground")]
 pub use recording::Scene as PaneProjection;
@@ -528,7 +531,7 @@ fn fixture_history(
     rows(posts)
 }
 
-fn install_fixtures(app: &AppWindow) {
+fn install_fixtures(app: &AppWindow, thresholds: &UsageThresholds) {
     let mut sessions: Vec<_> = app.get_sessions().iter().collect();
     let mut workspaces: Vec<_> = app.get_workspaces().iter().collect();
     // Keep the Slint seed rows at their existing indices for comparison navigation.
@@ -593,6 +596,7 @@ fn install_fixtures(app: &AppWindow) {
         );
     }
     app.set_sessions(rows(sessions));
+    usage::bind_fixture_usage(app, thresholds);
     app.set_workspaces(rows(workspaces));
 }
 
@@ -1090,7 +1094,7 @@ fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint:
             }
         }
     });
-    install_fixtures(&app);
+    install_fixtures(&app, &UsageThresholds::default());
     install_session_summary(&app);
     install_local_actions(&app, comparison);
     #[cfg(target_arch = "wasm32")]
@@ -1172,10 +1176,84 @@ mod tests {
     }
 
     #[test]
+    fn usage_visibility_follows_the_real_scroll_viewport() {
+        struct Surface(Rc<MinimalSoftwareWindow>);
+        impl Platform for Surface {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        set_platform(Box::new(Surface(surface.clone()))).unwrap();
+        let view = ForegroundPane::new().unwrap();
+        surface.set_size(slint::PhysicalSize::new(430, 500));
+        view.set_manual_connection(true);
+        view.set_route(CatalogRoute::Workspaces);
+        view.set_usage_expanded(true);
+        view.set_usage_accounts(rows(vec![UsageAccountRow {
+            provider: "Provider".into(),
+            windows: rows(vec![UsageWindowRow {
+                label: "Quota".into(),
+                amounts: "25% used".into(),
+                age: "Quantity observed 1m ago".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }]));
+        view.set_catalog_overview(CatalogOverview {
+            session_name: "Fixture".into(),
+            workspace_ids: rows(
+                (0..8)
+                    .map(|index| format!("workspace-{index}").into())
+                    .collect(),
+            ),
+            workspaces: rows(
+                (0..8)
+                    .map(|index| WorkspaceFixture {
+                        name: format!("Workspace {index}").into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            rows: rows(vec![0; 8]),
+            pane_ids: rows(vec![ModelRc::<SharedString>::default(); 8]),
+            pane_windows: rows(vec![ModelRc::<SharedString>::default(); 8]),
+        });
+        view.show().unwrap();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 430 * 500];
+        let mut render = || {
+            slint::platform::update_timers_and_animations();
+            surface.draw_if_needed(|renderer| {
+                let _ = renderer.render(&mut pixels, 430);
+            });
+        };
+        render();
+        assert!(view.get_usage_visible());
+        view.set_workspace_scroll(-600.0);
+        render();
+        assert!(!view.get_usage_visible());
+        assert_eq!(view.get_workspace_scroll(), -600.0);
+        view.set_workspace_scroll(0.0);
+        render();
+        assert!(view.get_usage_visible());
+        assert!(view.get_usage_expanded());
+        assert_eq!(
+            view.get_usage_accounts()
+                .row_data(0)
+                .unwrap()
+                .windows
+                .row_data(0)
+                .unwrap()
+                .amounts,
+            "25% used"
+        );
+    }
+
+    #[test]
     fn offline_remote_hides_selected_sessions_until_reconnected() {
         set_platform(Box::new(Headless)).unwrap();
         let app = AppWindow::new().unwrap();
-        install_fixtures(&app);
+        install_fixtures(&app, &UsageThresholds::default());
         install_local_actions(&app, false);
 
         let remote = app
