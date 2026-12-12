@@ -17,6 +17,8 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
   let route: { type: 'home' } | { type: 'session'; sessionID: string } = { type: 'session', sessionID: 'A' };
   let bindGate: { promise: Promise<void>; resolve(): void } | undefined;
   const events: Json[] = [];
+  const usage: Json[] = [];
+  const quotaSignals: AbortSignal[] = [];
   const commands: string[][] = [];
   const lifecycle: Array<{ method: string; owner: string }> = [];
   let activeOwner: string | undefined;
@@ -70,6 +72,7 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
       child.stdin.on('end', async () => {
         const request = JSON.parse(input);
         let reply: Json = { conversation: active, binding_revision: generation };
+        if (args[1] === 'usage') { usage.push(request); reply = { accepted: true }; }
         if (args[1] === 'event') {
           events.push(request);
           const accepted = request.expected_revision === generation &&
@@ -94,13 +97,22 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
     ui: { router: {
       current: () => route,
       navigate(destination: { type: 'home' } | { type: 'session'; sessionID: string }) { navigation.push(destination); route = destination; },
-    }, toast: { show() {} } },
+    }, toast: { show() {} }, model: { current: () => ({ providerID: 'opencode-go', modelID: 'native-model' }) } },
     data: {
       listen(handler: (event: { details: Json }) => void) { listener = handler; stopped = false; return () => { stopped = true; }; },
       location: { default: () => ({ directory }) },
       session: { get: (id: string) => ({ id, location: { directory } }), root: (id: string) => id, async sync() {} },
     },
     client: {
+      experimental: { usage: { async limits(_input: unknown, { signal }: { signal: AbortSignal }) {
+        quotaSignals.push(signal);
+        return { location: { directory }, data: { workspace: { id: 'billing-workspace', name: 'Native billing workspace', usageURL: 'https://billing.example.invalid/usage' },
+          go: { rolling: { percent: 34, limited: true, resetsAt: 2000000000000 },
+            weekly: { percent: 82, limited: false, resetsAt: 2000500000000 },
+            monthly: { percent: 12, limited: false, resetsAt: 2005000000000 } },
+          budgets: [{ id: 'zero-cap', limit: 0, spent: 0, scope: 'each', per: 'set', coverage: 'all',
+            models: [], vendors: [], picked: false, shared: false, resetsAt: 2005000000000 }] } };
+      } } },
       event: {
         async *subscribe({ signal }: { signal: AbortSignal }) {
           const stopped = Promise.withResolvers<void>();
@@ -160,6 +172,15 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
     cleanup = await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
     await nextTurn();
     expect(active).toEqual({ id: 'A', source: 'opencode_plugin', generation: 2 });
+    expect(usage.at(-1)!.active).toMatchObject([{ provider_id: 'opencode-go', account_id: 'billing-workspace' }]);
+    const accounts = usage.at(-1)!.accounts as { account: { provider_id: string }; observation: Json }[];
+    expect(accounts.find(row => row.account.provider_id === 'opencode')).toMatchObject({
+      observation: { windows: [{ used: 0, limit: 0, limited: null, unit: { kind: 'currency', code: 'USD' } }] },
+    });
+    expect(accounts.find(row => row.account.provider_id === 'opencode-go')).toMatchObject({
+      observation: { windows: [{ id: 'rolling', used: 0.34, limited: true, resets_at_ms: 2000000000000 },
+        { id: 'weekly', used: 0.82, limited: false }, { id: 'monthly', used: 0.12 }] },
+    });
     route = { type: 'session', sessionID: 'B' };
     const bindCount = events.filter(event => event.kind === 'bind').length;
     listener!({ details: { type: 'rpc.bkpr-native.challenge', data: { id: 'background-prompt', sessionID: 'A', purpose: 'prompt' },
@@ -185,6 +206,7 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
     expect(disposed).toBe(true);
     expect(receivers[0].killed).toBe(true);
     expect(lifecycle).toEqual([{ method: 'activate', owner: lifecycle[0].owner }, { method: 'deactivate', owner: lifecycle[0].owner }]);
+    expect(quotaSignals[0].aborted).toBe(true);
 
     cleanup = await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
     await nextTurn();

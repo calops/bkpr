@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { optionalNativeCallbacks } from '../shared/native.ts';
 import { Contract, NativePluginReadiness } from './rpc.ts';
 import { NativeSession, object, requiredRequest, requiredSession, sessionID, validateRecovery, type RequiredSession } from './session.ts';
+import { createOpenCodeUsageCollector, type OpenCodeUsageCollector } from './usage.ts';
 
 /** Native UI remains in charge of its editor, draft, navigation and OSC output. */
 export default Plugin.define({
@@ -46,12 +47,14 @@ export default Plugin.define({
       (input, signal) => ctx.client.session.prompt(input, { signal }), warn,
       ownsEnrollment);
     let stop: (() => void) | undefined;
+    let usage: OpenCodeUsageCollector | undefined;
     let dispose: (() => void) | undefined;
     let closing: Promise<void> | undefined;
     let ready = false;
     const deactivate = (): Promise<void> => {
       if (closing) return closing;
       closed = true;
+      usage?.close();
       stop?.();
       dispose?.();
       closing = (async () => {
@@ -166,7 +169,9 @@ export default Plugin.define({
       }
     }
     ready = true;
+    usage = createOpenCodeUsageCollector(native, ctx, () => warn('Native usage publication failed; this collector is inactive'));
     dispose = createRoot(cleanup => {
+      createEffect(() => { usage?.observe(); });
     createEffect(() => {
       const root = currentRoot();
       const location = currentLocation();

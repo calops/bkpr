@@ -394,19 +394,26 @@ fn definition_at(
             ));
         }
     }
-    let bundle = Bundle::new(
-        paths,
-        HarnessKind::Claude,
-        vec![Asset::text(
-            "registration.json",
-            serde_json::to_string(&json!({
-                "mcp":mcp,
-                "hooks":entries.iter().skip(1).map(|entry| {
-                    json!({"keys":entry.keys,"value":entry.value})
-                }).collect::<Vec<_>>()
-            }))?,
-        )],
-    )?;
+    let mut files = vec![Asset::text(
+        "registration.json",
+        serde_json::to_string(&json!({
+            "mcp":mcp,
+            "hooks":entries.iter().skip(1).map(|entry| {
+                json!({"keys":entry.keys,"value":entry.value})
+            }).collect::<Vec<_>>()
+        }))?,
+    )];
+    let plugin = super::super::claude::USAGE_PLUGIN;
+    files.extend(
+        super::super::claude::USAGE_FILES
+            .iter()
+            .map(|(name, bytes)| Asset::borrowed(&format!("{plugin}/{name}"), bytes)),
+    );
+    files.push(Asset::text(
+        &format!("{plugin}/hooks/register.js"),
+        super::super::claude::usage_entry(&paths.program)?,
+    ));
+    let bundle = Bundle::new(paths, HarnessKind::Claude, files)?;
     Ok(Definition {
         kind: HarnessKind::Claude,
         bundle,
@@ -415,7 +422,7 @@ fn definition_at(
         removals: Vec::new(),
         blockers,
         notes: vec![
-            "Start a new managed Claude session to load the configured MCP and hooks; existing sessions are unchanged.".into(),
+            "Start a new managed Claude session to load the configured MCP, hooks and data-only usage mod; existing sessions are unchanged.".into(),
             "Installation does not grant tool approval or workspace trust. Update or uninstall removes unchanged allow rules owned by older Bkpr installs.".into(),
         ],
     })

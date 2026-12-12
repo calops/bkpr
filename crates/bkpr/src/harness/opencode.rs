@@ -12,6 +12,46 @@ use super::{
     passthrough, run_managed, scrub,
 };
 
+/// Native modules shared by managed launches and the explicit installer.
+pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
+    (
+        "package.json",
+        br#"{"name":"bkpr-opencode-native","private":true,"type":"module"}"#,
+    ),
+    (
+        "opencode/index.ts",
+        include_bytes!("../../../../integration/opencode/index.ts"),
+    ),
+    (
+        "opencode/tui.ts",
+        include_bytes!("../../../../integration/opencode/tui.ts"),
+    ),
+    (
+        "opencode/rpc.ts",
+        include_bytes!("../../../../integration/opencode/rpc.ts"),
+    ),
+    (
+        "opencode/session.ts",
+        include_bytes!("../../../../integration/opencode/session.ts"),
+    ),
+    (
+        "opencode/usage.ts",
+        include_bytes!("../../../../integration/opencode/usage.ts"),
+    ),
+    (
+        "shared/native.ts",
+        include_bytes!("../../../../integration/shared/native.ts"),
+    ),
+    (
+        "shared/usage.ts",
+        include_bytes!("../../../../integration/shared/usage.ts"),
+    ),
+    (
+        "shared/usage-poll.ts",
+        include_bytes!("../../../../integration/shared/usage-poll.ts"),
+    ),
+];
+
 fn interactive_arguments(arguments: &[OsString]) -> bool {
     let mut index = 0;
     let mut directory = false;
@@ -347,32 +387,7 @@ fn package(capture: &Capture, installed: bool) -> Result<TempDir> {
     }
     fs::create_dir(directory.path().join("opencode"))?;
     fs::create_dir(directory.path().join("shared"))?;
-    write_private(
-        &directory.path().join("package.json"),
-        br#"{"name":"bkpr-opencode-native","private":true,"type":"module"}"#,
-    )?;
-    for (path, bytes) in [
-        (
-            "opencode/index.ts",
-            include_bytes!("../../../../integration/opencode/index.ts").as_slice(),
-        ),
-        (
-            "opencode/tui.ts",
-            include_bytes!("../../../../integration/opencode/tui.ts").as_slice(),
-        ),
-        (
-            "opencode/rpc.ts",
-            include_bytes!("../../../../integration/opencode/rpc.ts").as_slice(),
-        ),
-        (
-            "opencode/session.ts",
-            include_bytes!("../../../../integration/opencode/session.ts").as_slice(),
-        ),
-        (
-            "shared/native.ts",
-            include_bytes!("../../../../integration/shared/native.ts").as_slice(),
-        ),
-    ] {
+    for (path, bytes) in EXTENSION_FILES {
         write_private(&directory.path().join(path), bytes)?;
     }
     Ok(directory)

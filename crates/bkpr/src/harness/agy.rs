@@ -21,6 +21,8 @@ use super::agent::{self, MAX_FRAME, write_frame};
 use super::{Capture, passthrough, run_managed};
 #[path = "agy_receiver.rs"]
 mod native_receiver;
+#[path = "agy_usage.rs"]
+mod native_usage;
 
 const ROOT_METADATA: &str = "antigravity.google/root_conversation_id";
 
@@ -81,9 +83,13 @@ fn interactive_arguments(arguments: &[OsString]) -> bool {
                     argument,
                     "agent"
                         | "agents"
+                        | "acp"
+                        | "conversations"
                         | "agentapi"
                         | "changelog"
                         | "install"
+                        | "login"
+                        | "logout"
                         | "mcp"
                         | "mic-serve"
                         | "models"
@@ -91,6 +97,7 @@ fn interactive_arguments(arguments: &[OsString]) -> bool {
                         | "plugins"
                         | "remote-control"
                         | "update"
+                        | "usage"
                         | "help"
                         | "version"
                 ) {
@@ -123,11 +130,13 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
     let credentials = super::assets::private_directory("bkpr-agy-")?;
     let credential_file = credentials.path().join("capture.json");
     super::assets::write_credentials(&capture, &credential_file)?;
-    let mut command = Command::new(executable);
+    let mut command = Command::new(&executable);
     capture.apply(&mut command);
     command.env("BKPR_INTEGRATION_FILE", credential_file);
     command.args(arguments);
-    run_managed(&mut command, &capture)
+    native_usage::run(&executable, &capture, || {
+        run_managed(&mut command, &capture)
+    })
 }
 
 fn root_metadata(message: &Value) -> Result<&str> {
@@ -923,6 +932,9 @@ mod tests {
         assert!(interactive(&["--model", "--print"]));
         assert!(interactive(&["--", "--print", "mcp"]));
         assert!(!interactive(&["mcp", "add", "x"]));
+        for command in ["usage", "login", "logout", "conversations", "acp"] {
+            assert!(!interactive(&[command]));
+        }
         assert!(!interactive(&["--print", "prompt"]));
         assert!(!interactive(&["--conversation"]));
     }

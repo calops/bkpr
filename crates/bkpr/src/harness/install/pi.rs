@@ -36,11 +36,12 @@ pub(super) fn definition(paths: &Paths) -> Result<Definition> {
 
 /// Plan the native extension at the recorded agent directory.
 pub(super) fn definition_at(paths: &Paths, agent: &std::path::Path) -> Result<Definition> {
-    let bundle = Bundle::new(paths, HarnessKind::Pi, vec![
-        Asset::borrowed("pi/index.ts", include_bytes!("../../../../../integration/pi/index.ts")),
-        Asset::borrowed("shared/native.ts", include_bytes!("../../../../../integration/shared/native.ts")),
-        Asset::borrowed("package.json", br#"{"name":"bkpr-pi-native","private":true,"type":"module","pi":{"extensions":["pi/index.ts"]}}"#),
-    ])?;
+    let mut assets: Vec<_> = crate::harness::pi::EXTENSION_FILES
+        .iter()
+        .map(|&(path, bytes)| Asset::borrowed(path, bytes))
+        .collect();
+    assets.push(Asset::borrowed("package.json", br#"{"name":"bkpr-pi-native","private":true,"type":"module","pi":{"extensions":["pi/index.ts"]}}"#));
+    let bundle = Bundle::new(paths, HarnessKind::Pi, assets)?;
     let source = url::Url::from_file_path(bundle.root.join("pi/index.ts"))
         .map_err(|()| anyhow::anyhow!("Pi native extension path must be absolute"))?;
     let loader = OwnedFile::text(
