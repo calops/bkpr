@@ -460,7 +460,8 @@ export component AppWindow inherits PhoneWindow {
     in property <[[UsageAccountRow]]> usage-accounts;
     in property <[[UsageRequirementRow]]> usage-requirements;
     in-out property <bool> usage-expanded;
-    out property <bool> usage-visible: root.view == -1 && root.usage-expanded;
+    private property <bool> usage-in-viewport;
+    out property <bool> usage-visible: root.view == -1 && root.usage-expanded && root.usage-in-viewport;
     callback usage-visibility-changed(bool);
     changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
     in property <[Harness]> available-agents: [Harness.codex, Harness.claude];
@@ -609,6 +610,8 @@ export component AppWindow inherits PhoneWindow {
                         notice: "Sample observations · No provider requests";
                         enabled: root.view == -1;
                         expanded <=> root.usage-expanded;
+                        in-viewport: overview.intersects(self.absolute-position.y, self.height);
+                        viewport-visibility-changed(visible) => { root.usage-in-viewport = visible; }
                         reveal(y, height) => { overview.reveal(y, height); }
                     }
 
@@ -909,7 +912,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> usage-cached;
     out property <bool> usage-visible: root.manual-connection && root.route == CatalogRoute.workspaces
         && !root.reading-chat && !root.watching && !root.workspace-form-open && !root.profile-open
-        && !root.backend-prompt-open && root.usage-expanded;
+        && !root.backend-prompt-open && root.usage-expanded && catalog.usage-in-viewport;
     callback usage-visibility-changed(bool);
     changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
     in property <[SavedRemote]> saved-hosts;

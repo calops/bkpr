@@ -65,23 +65,24 @@ except Exception as error:
 
 
 def report(sequence, fraction):
+    now_ms = int(time.time() * 1000)
     return {'sequence': sequence, 'accounts': [{
         'account': {'provider_id': 'fixture-provider', 'provider_name': 'Fixture Provider',
                     'account_id': 'private-single-account', 'account_label': 'hidden@example.test'},
-        'observed_at_ms': 1796896800000,
+        'observed_at_ms': now_ms - 60_000,
         'observation': {'state': 'available', 'source_at_ms': None, 'windows': [
             {'id': 'five-hour', 'label': 'Five hour', 'unit': {'kind': 'fraction'},
              'used': fraction, 'remaining': None, 'limit': None,
              'resets_at_ms': 1796904000000, 'duration_seconds': 18000,
              'notes': ['Applies only to coding models', 'Models: code-large and code-small'],
-             'limited': False},
+             'limited': False, 'observed_at_ms': now_ms - 600_000},
             {'id': 'weekly', 'label': 'Weekly', 'unit': {'kind': 'tokens'},
              'used': 12000.0, 'remaining': None, 'limit': 50000.0,
              'resets_at_ms': 1796983200000, 'duration_seconds': 604800,
-             'notes': ['Combined across model families'], 'limited': None},
+             'notes': ['Combined across model families'], 'limited': None, 'observed_at_ms': now_ms - 60_000},
             {'id': 'overage', 'label': 'Overage', 'unit': {'kind': 'credits'},
              'used': 2.0, 'remaining': -2.0, 'limit': 0.0,
-             'resets_at_ms': None, 'duration_seconds': None, 'notes': [], 'limited': True},
+             'resets_at_ms': None, 'duration_seconds': None, 'notes': [], 'limited': True, 'observed_at_ms': 0},
         ]},
     }], 'active': [{'provider_id': 'fixture-provider', 'account_id': 'private-single-account'}]}
 
@@ -138,6 +139,9 @@ def main():
                 expected_revision=workspace['revision'], name='Usage fixture', spec={
                     'argv': [str(host.bkpr), 'run', 'omp'], 'cwd': str(home), 'home': str(home),
                     'isolated_environment': True, 'size': SIZE, 'title': 'Usage fixture'})
+            for index in range(8):
+                host.request(host.session_endpoint, 'workspace_create',
+                             name='Destination' if index == 7 else f'Scroll fixture {index + 1}', initial=None)
 
             def ready():
                 require(not (home / 'failed').exists(), (home / 'failed').read_text() if (home / 'failed').exists() else '')
@@ -168,6 +172,24 @@ def main():
             owned.children.append(('client', ui))
             identifier = window.find(ui, time.monotonic() + 30)
             window.command('xdotool', 'windowfocus', '--sync', identifier, deadline=time.monotonic() + 10)
+
+            def quantity_age(caption, minutes, label, present=()):
+                observed = window.click_label(ui, identifier, 'Quantity observed', label,
+                    time.monotonic() + 10, below=(caption, 100), observe_only=True, present=present)
+                x, y, width, height = observed['text_bounds']
+                geometry = window.geometry(identifier, time.monotonic() + 10)
+                left = x + width
+                crop = window.command('magick', args.out / f'{label}.png', '-crop',
+                    f'{geometry["size"][0] - left - 10}x{height + 8}+{left}+{max(0, y - 4)}',
+                    '-resize', '400%', 'png:-',
+                    deadline=time.monotonic() + 10).stdout
+                data = ['--tessdata-dir', os.environ['TESSDATA_PREFIX']] if os.environ.get('TESSDATA_PREFIX') else []
+                text = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '7',
+                    '-c', 'tessedit_char_whitelist=0123456789mago '],
+                    input=crop, capture_output=True, env=client_env, check=True, timeout=10).stdout.decode()
+                require(''.join(text.split()) == f'{minutes}mago', f'Quantity age changed: {text}')
+                return {**observed, 'age_minutes': minutes}
+
             window.click_label(ui, identifier, 'push-source', 'home-ready', time.monotonic() + 30)
             window.click_label(ui, identifier, 'Provider usage', 'usage-disclosure', time.monotonic() + 30)
             proof['unsupported'] = window.observe_label(ui, identifier, 'Usage requires Omp 99.0.0 or later',
@@ -216,14 +238,14 @@ def main():
                     f'Native amount line changed: {amounts}')
             proof['overage']['amount_line'] = amounts
             inventory = report(5, 0.61)
+            inventory['accounts'][0]['observation']['windows'][0]['observed_at_ms'] = int(time.time() * 1000) - 650_000
             bucket = {'id': 'banked', 'label': 'Banked resets', 'unit': {'kind': 'resets'},
                 'used': None, 'remaining': 5.0, 'limit': None, 'resets_at_ms': None,
                 'duration_seconds': None, 'notes': ['Banked inventory; expiry is not a refill'],
-                'limited': None, 'next_expiry_at_ms': int(time.time() * 1000) + 5000}
+                'limited': None, 'next_expiry_at_ms': int(time.time() * 1000) + 5000,
+                'observed_at_ms': int(time.time() * 1000) - 1_200_000}
             inventory['accounts'][0]['observation']['windows'].append(bucket)
             publish(inventory, 'native banked inventory receipt')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 3, 5,
-                           deadline=time.monotonic() + 10)
             proof['expiry_pending'] = window.observe_label(ui, identifier, 'Next expiry in', 'pending-expiry',
                 time.monotonic() + 10, present=('Banked resets', '5 resets remaining'))
             proof['expiry_elapsed'] = window.observe_label(ui, identifier, 'Next expiry elapsed', 'elapsed-expiry',
@@ -233,12 +255,47 @@ def main():
             require(retained['report']['sequence'] == 5
                     and retained['report']['accounts'][0]['observation']['windows'][-1]['remaining'] == 5.0,
                     'Passing expiry must not decrement banked inventory')
+            old_quantity = inventory['accounts'][0]['observation']['windows'][0]['observed_at_ms']
             inventory['sequence'] = 6
+            inventory['accounts'][0]['observed_at_ms'] = int(time.time() * 1000)
+            inventory['accounts'][0]['observation']['windows'].append({
+                'id': 'daily', 'label': 'Daily', 'unit': {'kind': 'fraction'}, 'used': 0.71,
+                'remaining': None, 'limit': None, 'resets_at_ms': int(time.time() * 1000) + 86_400_000,
+                'duration_seconds': 86_400, 'notes': ['Daily-only update'], 'limited': None,
+                'observed_at_ms': int(time.time() * 1000) - 60_000})
+            publish(inventory, 'daily-only younger sample receipt')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
+                           deadline=time.monotonic() + 10)
+            proof['older_quantity'] = quantity_age('Five hour', 10, 'older-quantity', present=('61% used',))
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 12, 5,
+                           deadline=time.monotonic() + 10)
+            proof['offscreen'] = window.observe_label(ui, identifier, 'Destination',
+                'usage-offscreen', time.monotonic() + 10, absent=('Provider usage', 'Quantity observed',))
+            wait_for(lambda: int(time.time() * 1000) >= old_quantity + 660_000,
+                     'offscreen quantity display deadline')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
+                           deadline=time.monotonic() + 10)
+            proof['onscreen'] = quantity_age('Five hour', 11, 'usage-onscreen')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
+                           deadline=time.monotonic() + 10)
+            proof['older_banked'] = quantity_age('Banked resets', 20, 'older-banked', present=('5 resets remaining',))
+            proof['younger_daily'] = quantity_age('Daily', 1, 'younger-daily')
+            measured = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            measured = next(candidate for candidate in measured['sources'] if candidate['launch_id'] == source['launch_id'])
+            require(measured['report']['accounts'][0]['observation']['windows'][0]['observed_at_ms'] == old_quantity,
+                    'Daily-only publication changed the older quantity sample')
+            window.command('xdotool', 'mousemove', '--window', identifier, 35, 35, 'click', 1,
+                           deadline=time.monotonic() + 10)
+            proof['paused'] = window.observe_label(ui, identifier, 'Manage sessions', 'paused-usage',
+                time.monotonic() + 10, absent=('Provider usage',))
+            inventory['sequence'] = 7
             bucket['remaining'] = 0.0
             bucket['next_expiry_at_ms'] = None
+            bucket['observed_at_ms'] = 0
             publish(inventory, 'zero banked inventory receipt')
+            window.click_label(ui, identifier, 'push-source', 'resume-session', time.monotonic() + 10)
             proof['expiry_unknown'] = window.observe_label(ui, identifier, 'resets remaining', 'zero-banked',
-                time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed',))
+                time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed', 'Provider usage'))
             x, y, width, height = proof['expiry_unknown']['text_bounds']
             geometry = window.geometry(identifier, time.monotonic() + 10)
             left = max(0, x - 24)
@@ -249,8 +306,9 @@ def main():
                 '-c', 'tessedit_char_whitelist=0123456789abcdefghijklmnopqrstuvwxyz '],
                 input=crop, capture_output=True, env=client_env, check=True, timeout=10).stdout.decode()
             require(' '.join(zero.split()) == '0 resets remaining', f'Zero inventory changed: {zero}')
-            inventory['sequence'] = 7
+            inventory['sequence'] = 8
             bucket['remaining'] = None
+            bucket['observed_at_ms'] = int(time.time() * 1000) + 60_000
             publish(inventory, 'unknown banked inventory receipt')
             proof['inventory_unknown'] = window.observe_label(ui, identifier, 'Usage unknown', 'unknown-banked',
                 time.monotonic() + 10, present=('Next expiry unknown',), absent=('resets remaining',))

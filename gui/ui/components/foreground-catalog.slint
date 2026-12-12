@@ -73,6 +73,7 @@ export component ForegroundCatalog inherits Rectangle {
     callback toggle-usage(bool);
     in property <string> usage-notice;
     in property <bool> usage-cached;
+    out property <bool> usage-in-viewport;
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -541,6 +542,8 @@ export component ForegroundCatalog inherits Rectangle {
                     enabled: workspace-list.enabled;
                     expanded <=> root.usage-expanded;
                     toggled(expanded) => { root.toggle-usage(expanded); }
+                    in-viewport: workspace-list.intersects(self.absolute-position.y, self.height);
+                    viewport-visibility-changed(visible) => { root.usage-in-viewport = visible; }
                     reveal(y, height) => { workspace-list.reveal(y, height); }
                 }
                 if !root.showing-opening && root.overview.workspaces.length == 0: Text {

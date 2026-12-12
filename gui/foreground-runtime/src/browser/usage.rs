@@ -98,7 +98,16 @@ impl PaneBrowser {
         owner.view.on_usage_visibility_changed(move |visible| {
             if let Some(owner) = weak.upgrade() {
                 if visible {
-                    owner.refresh_usage_time();
+                    let weak = Rc::downgrade(&owner);
+                    let mut usage = owner.usage.borrow_mut();
+                    usage.scheduled_at_ms = None;
+                    usage
+                        .timer
+                        .start(TimerMode::SingleShot, Duration::ZERO, move || {
+                            if let Some(owner) = weak.upgrade() {
+                                owner.refresh_usage_time();
+                            }
+                        });
                 } else {
                     owner.usage.borrow_mut().stop_clock();
                 }
@@ -285,7 +294,7 @@ impl PaneBrowser {
                 if projection.borrow().accounts().row_count() == 0 {
                     "No usage reported by native harnesses".into()
                 } else {
-                    "Observation ages are shown per account".into()
+                    "Quantity observation ages are shown below".into()
                 }
             }
             (Some(_), None) => if usage.attempted {
@@ -301,6 +310,8 @@ impl PaneBrowser {
             }
             .into(),
         };
+        let is_cached = !usage.current;
+        drop(usage);
         let accounts = cached
             .as_ref()
             .map(|projection| projection.borrow().accounts())
@@ -312,9 +323,8 @@ impl PaneBrowser {
                 .map(|projection| projection.borrow().requirements())
                 .unwrap_or_default(),
         );
-        self.view.set_usage_cached(!usage.current);
+        self.view.set_usage_cached(is_cached);
         self.view.set_usage_notice(notice.into());
-        drop(usage);
         self.refresh_usage_time();
     }
 
@@ -340,6 +350,10 @@ impl PaneBrowser {
             projection.refresh_time(now_ms);
             projection.next_change_at_ms()
         });
+        if !self.view.get_usage_visible() {
+            self.usage.borrow_mut().stop_clock();
+            return;
+        }
         let mut usage = self.usage.borrow_mut();
         if usage.scheduled_at_ms == next && usage.timer.running() {
             return;
