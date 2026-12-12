@@ -82,6 +82,7 @@ pub(super) fn write_report(
                 notes,
                 w.limited,
                 w.next_expiry_at_ms,
+                w.observed_at_ms,
             ));
         }
         let windows = b.create_vector(&offsets);
@@ -226,6 +227,7 @@ pub(super) fn read_report(
                 notes,
                 limited: w.limited()?,
                 next_expiry_at_ms: w.next_expiry_at_ms()?,
+                observed_at_ms: w.observed_at_ms()?,
             });
         }
         let observation = match a.unavailable_reason()? {

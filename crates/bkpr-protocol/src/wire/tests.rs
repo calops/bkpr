@@ -13,6 +13,38 @@ fn assert_request(operation: Operation) {
 }
 
 #[test]
+fn usage_window_timestamp_accepts_the_pre_timestamp_native_representation() {
+    use crate::usage::UsageObservation;
+    let request = decode_request(include_bytes!(
+        "fixtures/usage-window-pre-observation-time.bin"
+    ))
+    .unwrap();
+    let Operation::HarnessUsage { report, .. } = request.operation else {
+        panic!("expected usage report");
+    };
+    let UsageObservation::Available {
+        source_at_ms,
+        windows,
+    } = &report.accounts[0].observation
+    else {
+        panic!("expected allowance");
+    };
+    assert_eq!(*source_at_ms, Some(55));
+    assert_eq!(report.accounts[0].observed_at_ms, 77);
+    assert_eq!(windows[0].used, Some(0.34));
+    assert_eq!(windows[0].observed_at_ms, None);
+    let encoded = serde_json::to_value(&windows[0]).unwrap();
+    assert!(encoded.get("observed_at_ms").is_none());
+    let restored: crate::usage::UsageWindow = serde_json::from_value(encoded).unwrap();
+    assert_eq!(restored.observed_at_ms, None);
+    assert_request(Operation::HarnessUsage {
+        launch_id: "fixture".into(),
+        token: "fixture-capability".into(),
+        report,
+    });
+}
+
+#[test]
 fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
     use crate::usage::*;
     assert_request(Operation::Usage {
@@ -48,6 +80,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
                         notes: vec!["Model: fable".into(), "Shared with organization".into()],
                         limited: Some(true),
                         next_expiry_at_ms: None,
+                        observed_at_ms: Some(110),
                     },
                     UsageWindow {
                         id: "credits".into(),
@@ -61,6 +94,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
                         notes: vec!["Combined budget".into()],
                         limited: None,
                         next_expiry_at_ms: None,
+                        observed_at_ms: Some(0),
                     },
                     UsageWindow {
                         id: "model".into(),
@@ -74,6 +108,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
                         notes: vec![],
                         limited: Some(false),
                         next_expiry_at_ms: None,
+                        observed_at_ms: None,
                     },
                     UsageWindow {
                         id: "banked".into(),
@@ -87,6 +122,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
                         notes: vec!["Redemption cooldown: 30 minutes".into()],
                         limited: None,
                         next_expiry_at_ms: Some(777),
+                        observed_at_ms: None,
                     },
                 ],
             },
