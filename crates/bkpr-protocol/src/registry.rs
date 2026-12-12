@@ -88,6 +88,8 @@ pub enum Operation {
         target: crate::CiRefreshTarget,
     },
     /// Read or wait for the session's passive harness usage observations.
+    /// An unchanged exact cursor returns an idle envelope with no sources.
+    /// Waiting admission may return retryable Busy; retain the baseline and retry.
     Usage {
         /// Previous exact baseline, or `None` for an immediate snapshot.
         after: Option<crate::usage::UsageCursor>,
