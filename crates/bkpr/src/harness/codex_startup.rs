@@ -1009,9 +1009,12 @@ mod tests {
         let mask_flag = if masked { 0x80 } else { 0 };
         if bytes.len() < 126 {
             frame.push(mask_flag | bytes.len() as u8);
-        } else {
+        } else if bytes.len() <= u16::MAX as usize {
             frame.push(mask_flag | 126);
             frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(mask_flag | 127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         }
         let mask = [13, 7, 19, 3];
         if masked {
@@ -1434,6 +1437,132 @@ mod tests {
                 io::Error::last_os_error().raw_os_error(),
                 Some(libc::ECHILD)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_native_frames_keep_exact_bytes_and_distinguish_optional_usage_admission() -> Result<()>
+    {
+        use bkpr_protocol::usage::UsageObservation;
+        let quota = json!({"id":7,"result":{"accountId":"fixture-account","rateLimits":{
+            "limitId":"codex","primary":{"usedPercent":42}
+        }}});
+        for mode in [
+            "unrelated",
+            "oversized-quota",
+            "large-settings",
+            "reordered-small-quota",
+        ] {
+            let large = "x".repeat(1024 * 1024);
+            let payloads = match mode {
+                "unrelated" => vec![
+                    serde_json::to_vec(&json!({"method":"thread/history/updated","params":{"history":large}}))?,
+                    serde_json::to_vec(&quota)?,
+                ],
+                "oversized-quota" => vec![serde_json::to_vec(&quota)?, serde_json::to_vec(&json!({
+                    "id":8,"result":{"accountId":"fixture-account","rateLimits":{
+                        "limitId":"codex","primary":{"usedPercent":99},"unused":large
+                    }}
+                }))?],
+                "large-settings" => vec![
+                    serde_json::to_vec(&quota)?,
+                    serde_json::to_vec(&json!({"emittedAtMs":12345,"method":"thread/settings/updated","params":{
+                        "threadId":"native-thread","threadSettings":{
+                            "collaborationMode":{"mode":"default","settings":{"model":"native-model","developer_instructions":large}},
+                            "modelProvider":"openai"
+                        }
+                    }}))?,
+                ],
+                "reordered-small-quota" => vec![br#"{"result":{"accountId":"fixture-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}},"id":7}"#.to_vec()],
+                _ => unreachable!(),
+            };
+            let mut wire = UPGRADE.to_vec();
+            for payload in payloads {
+                wire.extend(frame(1, true, &payload, false));
+            }
+            let reports = Mutex::new(Vec::new());
+            codex_usage::observe(
+                |report| {
+                    reports.lock().push(report);
+                    Ok(())
+                },
+                |usage| {
+                    usage.connected(1);
+                    usage.selected(
+                        1,
+                        "native-thread",
+                        Some(if mode == "large-settings" {
+                            "custom"
+                        } else {
+                            "openai"
+                        }),
+                    );
+                    usage.request(1, Some("account/rateLimits/read"), Some(&json!(7)), None);
+                    usage.request(1, Some("account/rateLimits/read"), Some(&json!(8)), None);
+                    let (mut producer, mut source) = UnixStream::pair()?;
+                    let (mut destination, mut consumer) = UnixStream::pair()?;
+                    for stream in [&producer, &source, &destination, &consumer] {
+                        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    }
+                    thread::scope(|scope| {
+                        let send = scope.spawn(|| -> Result<()> {
+                            producer.write_all(&wire)?;
+                            producer.shutdown(Shutdown::Write)?;
+                            Ok(())
+                        });
+                        let receive = scope.spawn(|| -> Result<()> {
+                            let mut received = vec![0; wire.len()];
+                            consumer.read_exact(&mut received)?;
+                            assert_eq!(
+                                received, wire,
+                                "{mode}: optional capture cannot change relay bytes"
+                            );
+                            Ok(())
+                        });
+                        forward(
+                            &mut source,
+                            &mut destination,
+                            &AtomicBool::new(false),
+                            false,
+                            |bytes, _| {
+                                usage.response(1, bytes);
+                                Ok(None)
+                            },
+                        )?;
+                        send.join().unwrap()?;
+                        receive.join().unwrap()?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                },
+            )?;
+            let reports = reports.lock();
+            let last = reports.last().context("usage publication")?;
+            if mode == "oversized-quota" {
+                assert!(last.accounts.iter().all(|account| matches!(
+                    account.observation,
+                    UsageObservation::Unavailable { .. }
+                )));
+            } else {
+                let account = last
+                    .accounts
+                    .iter()
+                    .find(|account| {
+                        account.account.account_id.as_deref() == Some("fixture-account")
+                    })
+                    .context("retained native account")?;
+                let UsageObservation::Available { windows, .. } = &account.observation else {
+                    panic!("{mode}: expected allowances")
+                };
+                assert_eq!(windows[0].used, Some(0.42), "{mode}");
+                assert!(windows[0].observed_at_ms.is_some_and(|at| at > 0));
+                assert_eq!(
+                    last.active[0].account_id.as_deref(),
+                    Some("fixture-account"),
+                    "{mode}: native provider selection"
+                );
+            }
         }
         Ok(())
     }

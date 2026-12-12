@@ -24,6 +24,10 @@ const MINIMUM: &str = "1.5.28";
 const MAX_REPLY: usize = 1024 * 1024;
 const REFRESH: Duration = Duration::from_secs(300);
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "agy_usage_process_tests.rs"]
+mod process_tests;
+
 /// Keep native utility work cancellable and independent of the interactive process's exit status.
 pub(super) fn run(
     executable: &Path,
@@ -104,29 +108,100 @@ fn supported(version: &str) -> bool {
     version_parts(version).is_some_and(|version| version >= [1, 5, 28])
 }
 
+struct OwnedUtility(Option<std::process::Child>);
+
+impl OwnedUtility {
+    async fn exited(&self, changed: &mut tokio::signal::unix::Signal) -> Result<()> {
+        let pid = self.0.as_ref().expect("owned native utility").id();
+        loop {
+            let exited = {
+                let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+                let result = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if result == -1 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("observe native utility exit");
+                }
+                info.si_signo != 0
+            };
+            if exited {
+                return Ok(());
+            }
+            changed
+                .recv()
+                .await
+                .context("native utility exit signal closed")?;
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<std::process::ExitStatus> {
+        terminate_utility(self.0.take().expect("owned native utility"))
+    }
+}
+
+fn terminate_utility(mut child: std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    // Keep the exact root unreaped until its fresh group has been signalled.
+    let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let signal = if result == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(())
+    };
+    let status = child.wait();
+    signal?;
+    status
+}
+
+impl Drop for OwnedUtility {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            let _ = terminate_utility(child);
+        }
+    }
+}
+
 async fn invoke(
     mut command: Command,
     input: Option<Vec<u8>>,
     limit: usize,
     cancelled: &CancellationToken,
 ) -> Result<Vec<u8>> {
+    use std::os::unix::process::CommandExt;
     ensure!(!cancelled.is_cancelled(), "native usage cancelled");
     command.stdin(if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     });
-    command.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut command = tokio::process::Command::from(command);
-    let mut child = command
-        .kill_on_drop(true)
-        .spawn()
-        .context("start native usage utility")?;
-    let stdout = child
-        .stdout
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut changed = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+    let mut owned = OwnedUtility(Some(command.spawn().context("start native usage utility")?));
+    let child = owned.0.as_mut().expect("fresh native utility");
+    let stdout = tokio::process::ChildStdout::from_std(
+        child
+            .stdout
+            .take()
+            .context("native utility has no output pipe")?,
+    )?;
+    let stdin = child
+        .stdin
         .take()
-        .context("native utility has no output pipe")?;
-    let stdin = child.stdin.take();
+        .map(tokio::process::ChildStdin::from_std)
+        .transpose()?;
     let result = {
         let operation = async {
             let read = async {
@@ -146,7 +221,7 @@ async fn invoke(
                 Ok::<_, anyhow::Error>(())
             };
             let (bytes, ()) = tokio::try_join!(read, write)?;
-            ensure!(child.wait().await?.success(), "native usage utility failed");
+            owned.exited(&mut changed).await?;
             Ok(bytes)
         };
         tokio::select! {
@@ -154,17 +229,16 @@ async fn invoke(
             _ = cancelled.cancelled() => Err(anyhow!("native usage cancelled")),
         }
     };
-    if result.is_err() {
-        let _ = child.kill().await;
-    }
-    result
+    let status = owned.finish().context("reap native usage utility group")?;
+    let bytes = result?;
+    ensure!(status.success(), "native usage utility failed");
+    Ok(bytes)
 }
 
 fn utility(executable: &Path, arguments: &[&str]) -> Command {
-    use std::os::unix::process::CommandExt;
     let mut command = Command::new(executable);
     scrub(&mut command);
-    command.args(arguments).process_group(0);
+    command.args(arguments);
     command
 }
 
@@ -313,6 +387,7 @@ fn decode(bytes: &[u8]) -> Result<UsageObservation> {
         .as_array()
         .context("native quota groups are missing")?;
     let mut windows = Vec::new();
+    let observed_at_ms = now_ms();
     for group in groups {
         let group_name = text(group.get("name")).context("native quota group has no name")?;
         let mut notes = Vec::new();
@@ -399,6 +474,11 @@ fn decode(bytes: &[u8]) -> Result<UsageObservation> {
                 notes: qualifier,
                 limited: None,
                 next_expiry_at_ms: None,
+                observed_at_ms: Some(if remaining.is_some() {
+                    observed_at_ms
+                } else {
+                    0
+                }),
             });
         }
     }

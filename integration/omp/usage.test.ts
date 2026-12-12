@@ -178,3 +178,38 @@ test('separately scoped inventories stay independent and only normalized native 
   expect(new Set(inventories.map(window => window.id)).size).toBe(2);
   expect(JSON.stringify(accounts)).not.toContain('must-not-leak');
 });
+
+test('known credential aliases retain each quantity timestamp and banked listing age remains unknown', () => {
+  const first = report({ credentialId: 17, accountId: 'native-account' }, 20);
+  first.fetchedAt = 1000;
+  first.limits = first.limits.filter(limit => limit.id === 'five-hour');
+  const second = report({ credentialId: 18, accountId: 'native-account' }, 40);
+  second.fetchedAt = 2000;
+  second.limits = second.limits.filter(limit => limit.id === 'spend');
+  const [account] = ompAllowances([first, second]).get('anthropic')!;
+  const windows = account.observation.windows as UsageWindow[];
+  expect(account.observed_at_ms).toBe(1000);
+  expect(windows.find(window => window.label === 'Five hour')!.observed_at_ms).toBe(1000);
+  expect(windows.find(window => window.id === 'spend')!.observed_at_ms).toBe(2000);
+  expect(banked({ ...saved, availableCount: 2, credits: [
+    { remainingCount: 2, expiresAt: iso(earlyExpiry) },
+  ] }).find(window => window.unit.kind === 'resets')!.observed_at_ms).toBe(0);
+});
+
+test('a quantity-less reset window cannot borrow the newer account receipt time', () => {
+  const measured = report({ credentialId: 17, accountId: 'native-account' }, 20);
+  measured.fetchedAt = 1000;
+  measured.limits = measured.limits.filter(limit => limit.id === 'five-hour');
+  const metadata = report({ credentialId: 19, accountId: 'native-account' }, 0);
+  metadata.fetchedAt = 3000;
+  metadata.limits = [{
+    id: 'metadata-only', label: 'Metadata only', scope: { provider: 'anthropic' },
+    amount: { unit: 'percent' }, window: { id: 'reset', label: 'Reset metadata', resetsAt: 2000000000000 },
+  }];
+  const [account] = ompAllowances([measured, metadata]).get('anthropic')!;
+  const windows = account.observation.windows as UsageWindow[];
+  expect(windows.find(window => window.label === 'Five hour')!.observed_at_ms).toBe(1000);
+  expect(windows.find(window => window.label === 'Metadata only')).toMatchObject({
+    used: null, remaining: null, limit: null, observed_at_ms: 0,
+  });
+});

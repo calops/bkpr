@@ -10,6 +10,7 @@ export type UsageWindow = {
   limit: number | null; resets_at_ms: number | null; duration_seconds: number | null;
   notes?: string[]; limited?: boolean | null;
   next_expiry_at_ms?: number | null;
+  observed_at_ms?: number | null;
 };
 /** Provider-supplied identity, with optional launch-local observation disambiguation. */
 export type UsageAccount = {
@@ -234,8 +235,12 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
         const reports = responseAllowances(headers);
         if (!reports.size) return;
         const observed_at_ms = Date.now();
-        for (const [provider, windows] of reports) current.responses.set(provider, { account: account(provider), observed_at_ms,
-          observation: { state: 'available', source_at_ms: null, windows } });
+        for (const [provider, windows] of reports) {
+          for (const window of windows) window.observed_at_ms =
+            window.used !== null || window.remaining !== null || window.limit !== null ? observed_at_ms : 0;
+          current.responses.set(provider, { account: account(provider), observed_at_ms,
+            observation: { state: 'available', source_at_ms: null, windows } });
+        }
         publish();
       } catch { fail(); }
     },

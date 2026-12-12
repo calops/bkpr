@@ -21,12 +21,15 @@ use uuid::Uuid;
 
 const MAX_PENDING: usize = 32;
 const MAX_NATIVE_BYTES: usize = 256 * 1024;
+const MAX_ROUTING_BYTES: usize = 4096;
 const PROVIDER: &str = "openai-codex";
 
 enum Event {
     Connected(u64),
     Request(u64, String, ReadKind, Option<String>),
-    Message(u64, Value),
+    Message(u64, u64, Value),
+    QuotaBytes(u64, u64, Vec<u8>),
+    SettingsBytes(u64, Vec<u8>),
     Disconnected(u64),
     Selected(u64, String, Option<String>),
     Provider(u64, String, String),
@@ -175,43 +178,21 @@ impl Observer {
         if self.failed.load(Ordering::Acquire) {
             return;
         }
-        #[derive(Deserialize)]
-        struct Metadata<'a> {
-            #[serde(borrow)]
-            method: Option<&'a str>,
-            id: Option<Value>,
-        }
-        let Ok(message) = serde_json::from_slice::<Metadata<'_>>(bytes) else {
+        let Some(message) = native_metadata(bytes) else {
             return;
         };
         if message.method == Some("thread/settings/updated") {
-            #[derive(Deserialize)]
-            struct Envelope {
-                params: Settings,
-            }
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Settings {
-                thread_id: String,
-                thread_settings: Provider,
-            }
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Provider {
-                model_provider: String,
-            }
-            match serde_json::from_slice::<Envelope>(bytes) {
-                Ok(update)
-                    if valid_text(&update.params.thread_settings.model_provider)
-                        && update.params.thread_id.len() <= 1024 =>
-                {
-                    self.send(Event::Provider(
+            if bytes.len() <= MAX_NATIVE_BYTES {
+                self.send(Event::SettingsBytes(connection, bytes.to_vec()));
+            } else {
+                match provider_update(bytes) {
+                    Ok((thread, provider)) => self.send(Event::Provider(
                         connection,
-                        update.params.thread_id,
-                        update.params.thread_settings.model_provider,
-                    ));
+                        thread.into_owned(),
+                        provider.into_owned(),
+                    )),
+                    Err(_) => self.fail(),
                 }
-                _ => self.fail(),
             }
             return;
         }
@@ -219,11 +200,15 @@ impl Observer {
             message.method,
             Some("account/updated" | "account/rateLimits/updated")
         );
-        let response = message
-            .id
-            .as_ref()
-            .and_then(request_id)
-            .is_some_and(|id| self.pending.lock().remove(&(connection, id)));
+        let response = message.method.is_none() && {
+            let mut pending = self.pending.lock();
+            !pending.is_empty()
+                && message
+                    .id
+                    .as_ref()
+                    .and_then(request_id)
+                    .is_some_and(|id| pending.remove(&(connection, id)))
+        };
         if !notification && !response {
             return;
         }
@@ -231,11 +216,101 @@ impl Observer {
             self.fail();
             return;
         }
-        match serde_json::from_slice(bytes) {
-            Ok(message) => self.send(Event::Message(connection, message)),
-            Err(_) => self.fail(),
-        }
+        self.send(Event::QuotaBytes(connection, now_ms(), bytes.to_vec()));
     }
+}
+
+#[derive(Default, Deserialize)]
+struct Metadata<'a> {
+    #[serde(borrow)]
+    method: Option<&'a str>,
+    id: Option<Value>,
+}
+
+fn prefix_value<'a, T: Deserialize<'a>>(bytes: &mut &'a [u8]) -> Option<T> {
+    let mut values = serde_json::Deserializer::from_slice(bytes).into_iter::<T>();
+    let value = values.next()?.ok()?;
+    *bytes = &bytes[values.byte_offset()..];
+    Some(value)
+}
+
+fn prefix_metadata(bytes: &[u8]) -> Option<Metadata<'_>> {
+    let mut bytes = bytes[..bytes.len().min(MAX_ROUTING_BYTES)]
+        .trim_ascii_start()
+        .strip_prefix(b"{")?
+        .trim_ascii_start();
+    let mut metadata = Metadata::default();
+    loop {
+        let key: &str = prefix_value(&mut bytes)?;
+        bytes = bytes
+            .trim_ascii_start()
+            .strip_prefix(b":")?
+            .trim_ascii_start();
+        match key {
+            "method" => {
+                metadata.method = Some(prefix_value(&mut bytes)?);
+                return Some(metadata);
+            }
+            "id" => {
+                if !matches!(bytes.first(), Some(b'"' | b'-' | b'0'..=b'9')) {
+                    return None;
+                }
+                metadata.id = Some(prefix_value(&mut bytes)?);
+            }
+            "params" | "result" | "error" => {
+                return metadata.id.is_some().then_some(metadata);
+            }
+            _ => {
+                prefix_value::<serde::de::IgnoredAny>(&mut bytes)?;
+            }
+        }
+        bytes = bytes.trim_ascii_start();
+        if bytes.starts_with(b"}") {
+            return Some(metadata);
+        }
+        bytes = bytes.strip_prefix(b",")?.trim_ascii_start();
+    }
+}
+
+fn native_metadata(bytes: &[u8]) -> Option<Metadata<'_>> {
+    prefix_metadata(bytes).or_else(|| {
+        (bytes.len() <= MAX_NATIVE_BYTES)
+            .then(|| serde_json::from_slice(bytes).ok())
+            .flatten()
+    })
+}
+
+fn provider_update(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    use std::borrow::Cow;
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        params: Settings<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings<'a> {
+        #[serde(borrow)]
+        thread_id: Cow<'a, str>,
+        #[serde(borrow)]
+        thread_settings: Provider<'a>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Provider<'a> {
+        #[serde(borrow)]
+        model_provider: Cow<'a, str>,
+    }
+    let update: Envelope<'_> = serde_json::from_slice(bytes)?;
+    ensure!(
+        valid_text(&update.params.thread_settings.model_provider)
+            && update.params.thread_id.len() <= 1024,
+        "invalid native provider settings"
+    );
+    Ok((
+        update.params.thread_id,
+        update.params.thread_settings.model_provider,
+    ))
 }
 
 fn request_id(id: &Value) -> Option<String> {
@@ -258,6 +333,7 @@ struct State {
     notifications_retired: bool,
     pending: BTreeMap<String, (ReadKind, Option<String>)>,
     snapshots: BTreeMap<String, Value>,
+    window_times: BTreeMap<String, u64>,
     other_accounts: BTreeMap<String, AccountUsage>,
     account_id: Option<String>,
     account_label: Option<String>,
@@ -276,6 +352,7 @@ impl State {
     fn clear(&mut self) {
         self.pending.clear();
         self.snapshots.clear();
+        self.window_times.clear();
         self.other_accounts.clear();
         self.account_id = None;
         self.account_label = None;
@@ -307,6 +384,25 @@ impl State {
 
     fn apply(&mut self, event: Event) -> Result<bool> {
         match event {
+            Event::QuotaBytes(connection, observed_at_ms, bytes)
+                if self.connected && connection == self.connection =>
+            {
+                self.apply(Event::Message(
+                    connection,
+                    observed_at_ms,
+                    serde_json::from_slice(&bytes)?,
+                ))
+            }
+            Event::SettingsBytes(connection, bytes)
+                if self.connected && connection == self.connection =>
+            {
+                let (thread, provider) = provider_update(&bytes)?;
+                self.apply(Event::Provider(
+                    connection,
+                    thread.into_owned(),
+                    provider.into_owned(),
+                ))
+            }
             Event::Selected(connection, thread, provider)
                 if self.connected && connection == self.connection =>
             {
@@ -361,7 +457,7 @@ impl State {
                 self.pending.insert(id, (kind, provider));
                 Ok(false)
             }
-            Event::Message(connection, message)
+            Event::Message(connection, observed_at_ms, message)
                 if self.connected && connection == self.connection =>
             {
                 if message["method"] == "account/updated" {
@@ -389,6 +485,7 @@ impl State {
                         self.snapshots.contains_key(id) || self.snapshots.len() < 32,
                         "too many native usage buckets"
                     );
+                    record_sample_times(id, &snapshot, observed_at_ms, &mut self.window_times);
                     merge(
                         self.snapshots
                             .entry(id.into())
@@ -398,7 +495,7 @@ impl State {
                     if self.chatgpt == Some(true) || self.subscription_observed {
                         self.observe_subscription();
                     }
-                    self.observed_at_ms = now_ms();
+                    self.observed_at_ms = observed_at_ms;
                     self.unavailable = None;
                     return Ok(true);
                 }
@@ -485,13 +582,34 @@ impl State {
                             for (id, snapshot) in &snapshots {
                                 decode_snapshot(id, snapshot, &mut windows)?;
                             }
+                            for window in &mut windows {
+                                window.observed_at_ms = Some(
+                                    if window.used.is_some()
+                                        || window.remaining.is_some()
+                                        || window.limit.is_some()
+                                    {
+                                        observed_at_ms
+                                    } else {
+                                        0
+                                    },
+                                );
+                            }
                             self.other_accounts.insert(provider.clone(), AccountUsage {
                                 account: UsageAccount { provider_name: provider.clone(), provider_id: provider, account_id: None, account_label: None, local_id: None },
-                                observed_at_ms: now_ms(),
+                                observed_at_ms,
                                 observation: if windows.is_empty() { UsageObservation::Unavailable { reason: "Native provider has not reported allowance measurements".into() } }
                                     else { UsageObservation::Available { source_at_ms: None, windows } },
                             });
                             return Ok(true);
+                        }
+                        self.window_times.clear();
+                        for (id, snapshot) in &snapshots {
+                            record_sample_times(
+                                id,
+                                snapshot,
+                                observed_at_ms,
+                                &mut self.window_times,
+                            );
                         }
                         self.snapshots = snapshots;
                         if account.is_some()
@@ -506,7 +624,7 @@ impl State {
                             .or_else(|| self.routing_account_id.clone());
                         self.account_label = self.routing_label.clone();
                         self.observe_subscription();
-                        self.observed_at_ms = now_ms();
+                        self.observed_at_ms = observed_at_ms;
                         self.unavailable = None;
                         Ok(true)
                     }
@@ -522,6 +640,9 @@ impl State {
             .snapshots
             .iter()
             .try_for_each(|(id, snapshot)| decode_snapshot(id, snapshot, &mut windows));
+        for window in &mut windows {
+            window.observed_at_ms = Some(self.window_times.get(&window.id).copied().unwrap_or(0));
+        }
         let observation = match (self.unavailable, decoded) {
             (Some(reason), _) => UsageObservation::Unavailable {
                 reason: reason.into(),
@@ -665,19 +786,47 @@ fn seconds(value: &Value) -> Option<u64> {
     value.as_u64()?.checked_mul(1000)
 }
 
+fn record_sample_times(id: &str, snapshot: &Value, at: u64, times: &mut BTreeMap<String, u64>) {
+    for (kind, measured) in [
+        (
+            "primary",
+            amount(&snapshot["primary"]["usedPercent"]).is_some(),
+        ),
+        (
+            "secondary",
+            amount(&snapshot["secondary"]["usedPercent"]).is_some(),
+        ),
+        (
+            "spend",
+            amount(&snapshot["individualLimit"]["used"]).is_some(),
+        ),
+        (
+            "credits",
+            signed_amount(&snapshot["credits"]["balance"]).is_some(),
+        ),
+    ] {
+        if measured {
+            times.insert(format!("{id}:{kind}"), at);
+        }
+    }
+}
+
 fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -> Result<()> {
     let label = snapshot["limitName"].as_str().unwrap_or(id);
     for key in ["primary", "secondary"] {
         let Some(window) = snapshot.get(key).filter(|value| !value.is_null()) else {
             continue;
         };
-        let used =
-            amount(&window["usedPercent"]).context("native window missing used percentage")?;
+        let used = window
+            .get("usedPercent")
+            .filter(|value| !value.is_null())
+            .map(|value| amount(value).context("invalid native used percentage"))
+            .transpose()?;
         windows.push(UsageWindow {
             id: format!("{id}:{key}"),
             label: format!("{label} {key}"),
             unit: UsageUnit::Fraction {},
-            used: Some(used / 100.0),
+            used: used.map(|value| value / 100.0),
             remaining: None,
             limit: None,
             resets_at_ms: seconds(&window["resetsAt"]),
@@ -688,6 +837,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
             notes: Vec::new(),
             limited: None,
             next_expiry_at_ms: None,
+            observed_at_ms: None,
         });
     }
     if let Some(cap) = snapshot
@@ -712,6 +862,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
                 notes: Vec::new(),
                 limited: None,
                 next_expiry_at_ms: None,
+                observed_at_ms: None,
             });
         }
     }
@@ -732,6 +883,7 @@ fn decode_snapshot(id: &str, snapshot: &Value, windows: &mut Vec<UsageWindow>) -
             notes: Vec::new(),
             limited: None,
             next_expiry_at_ms: None,
+            observed_at_ms: None,
         });
     }
     ensure!(windows.len() <= 64, "too many native usage windows");
@@ -757,7 +909,11 @@ mod tests {
             .apply(Event::Request(1, id.to_string(), kind, None))
             .unwrap();
         state
-            .apply(Event::Message(1, json!({"id":id,"result":result})))
+            .apply(Event::Message(
+                1,
+                now_ms(),
+                json!({"id":id,"result":result}),
+            ))
             .unwrap();
     }
 
@@ -783,7 +939,7 @@ mod tests {
                 "review":{"primary":{"usedPercent":7},"individualLimit":{"unit":"usd","used":"3.50","limit":"10","resetsAt":4000},"credits":{"unlimited":false,"balance":"12.5"}}
             }}),
         );
-        state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":24,"windowDurationMins":null},"secondary":null}}}))).unwrap();
+        state.apply(Event::Message(1, now_ms(), json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":24,"windowDurationMins":null},"secondary":null}}}))).unwrap();
         let report = state.report(1);
         report.validate().unwrap();
         assert_eq!(report.active[0].account_id.as_deref(), Some("account-a"));
@@ -809,12 +965,13 @@ mod tests {
         state
             .apply(Event::Message(
                 1,
+                now_ms(),
                 json!({"method":"account/updated","params":{}}),
             ))
             .unwrap();
-        assert!(!state.apply(Event::Message(1, json!({"id":1,"result":{"accountId":"old","rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
+        assert!(!state.apply(Event::Message(1, now_ms(), json!({"id":1,"result":{"accountId":"old","rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
         state.apply(Event::Connected(2)).unwrap();
-        assert!(!state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
+        assert!(!state.apply(Event::Message(1, now_ms(), json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
         let report = state.report(2);
         assert_eq!(report.accounts[0].account.account_id, None);
         assert!(report.active.is_empty());
@@ -850,7 +1007,7 @@ mod tests {
                 Some("native-thread".into()),
             ))
             .unwrap();
-        state.apply(Event::Message(1, json!({"id":2,"result":{"rateLimits":{"individualLimit":{"unit":"usd","used":"2","limit":"0","resetsAt":2000},"credits":{"unlimited":false,"balance":"-3.5"}}}}))).unwrap();
+        state.apply(Event::Message(1, now_ms(), json!({"id":2,"result":{"rateLimits":{"individualLimit":{"unit":"usd","used":"2","limit":"0","resetsAt":2000},"credits":{"unlimited":false,"balance":"-3.5"}}}}))).unwrap();
         let report = state.report(2);
         report.validate().unwrap();
         assert_eq!(report.accounts[0], before);
@@ -990,6 +1147,7 @@ mod tests {
         state
             .apply(Event::Message(
                 1,
+                now_ms(),
                 json!({"method":"account/updated","params":{"reason":"unknown"}}),
             ))
             .unwrap();
@@ -1004,7 +1162,7 @@ mod tests {
             json!({"id":"old-limits","result":{"accountId":"account-A","rateLimits":{"primary":{"usedPercent":99}}}}),
             json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}),
         ] {
-            assert!(!state.apply(Event::Message(1, message)).unwrap());
+            assert!(!state.apply(Event::Message(1, now_ms(), message)).unwrap());
             assert_eq!(state.report(4).accounts, before.accounts);
             assert_eq!(state.report(4).active, before.active);
         }
@@ -1034,6 +1192,7 @@ mod tests {
         state
             .apply(Event::Message(
                 1,
+                now_ms(),
                 json!({"method":"account/updated","params":{"reason":"workspaceRoutingReady"}}),
             ))
             .unwrap();
@@ -1042,11 +1201,12 @@ mod tests {
             state
                 .apply(Event::Message(
                     1,
+                    now_ms(),
                     json!({"id":"pending","result":{"rateLimits":{"primary":{"usedPercent":42}}}})
                 ))
                 .unwrap()
         );
-        state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":65}}}}))).unwrap();
+        state.apply(Event::Message(1, now_ms(), json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":65}}}}))).unwrap();
         let after = state.report(3);
         let UsageObservation::Available { windows, .. } = &after.accounts[0].observation else {
             panic!("expected A")
@@ -1058,7 +1218,7 @@ mod tests {
     #[test]
     fn identity_metadata_does_not_relabel_an_older_anonymous_notification() {
         let mut state = focused("openai");
-        state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":34}}}}))).unwrap();
+        state.apply(Event::Message(1, now_ms(), json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":34}}}}))).unwrap();
         state.observed_at_ms = 1234;
         let before = state.report(1).accounts;
         identity(&mut state, 1, Some("newly-known-account"));
@@ -1088,6 +1248,7 @@ mod tests {
             ),
             Event::Message(
                 1,
+                now_ms(),
                 json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}),
             ),
         ] {
@@ -1110,6 +1271,7 @@ mod tests {
         state
             .apply(Event::Message(
                 2,
+                now_ms(),
                 json!({"id":"current","result":{"rateLimits":{"primary":{"usedPercent":65}}}}),
             ))
             .unwrap();
@@ -1117,7 +1279,7 @@ mod tests {
         current.validate().unwrap();
         assert!(current.active[0].local_id.is_some());
         assert_ne!(current.active[0].local_id, first);
-        assert!(!state.apply(Event::Message(1, json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
+        assert!(!state.apply(Event::Message(1, now_ms(), json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":99}}}}))).unwrap());
         assert_eq!(state.report(5).accounts, current.accounts);
     }
 
@@ -1130,6 +1292,7 @@ mod tests {
         state
             .apply(Event::Message(
                 1,
+                now_ms(),
                 json!({"method":"account/updated","params":{"reason":"unknown"}}),
             ))
             .unwrap();
@@ -1143,5 +1306,129 @@ mod tests {
             current.accounts[0].account.local_id
         );
         assert_ne!(current.active[0].local_id.as_ref().unwrap(), &first);
+    }
+
+    #[test]
+    fn sparse_bucket_and_reset_only_updates_preserve_each_quantity_sample_age() {
+        let mut state = State::default();
+        state.apply(Event::Connected(1)).unwrap();
+        state
+            .apply(Event::Selected(1, "thread".into(), Some("openai".into())))
+            .unwrap();
+        state
+            .apply(Event::Request(1, "1".into(), ReadKind::Limits, None))
+            .unwrap();
+        state.apply(Event::QuotaBytes(1, 1000, serde_json::to_vec(&json!({
+            "id":1,"result":{
+                "accountId":"account-A",
+                "rateLimitsByLimitId":{
+                    "weekly":{"limitId":"weekly","primary":{"usedPercent":20},"secondary":{"usedPercent":40},
+                        "individualLimit":{"unit":"usd","used":7,"limit":10},
+                        "credits":{"unlimited":false,"balance":"12"}},
+                    "daily":{"limitId":"daily","primary":{"usedPercent":10}}
+                }
+            }
+        })).unwrap())).unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                now_ms(),
+                json!({
+                    "method":"account/rateLimits/updated","params":{"rateLimits":{
+                        "limitId":"daily","primary":{"usedPercent":35}
+                    }}
+                }),
+            ))
+            .unwrap();
+        let report = state.report(1);
+        let UsageObservation::Available { windows, .. } = &report.accounts[0].observation else {
+            panic!("expected allowances")
+        };
+        let weekly = windows
+            .iter()
+            .find(|window| window.id == "weekly:primary")
+            .unwrap();
+        assert_eq!(weekly.used, Some(0.2));
+        assert_eq!(weekly.observed_at_ms, Some(1000));
+        let daily_at = windows
+            .iter()
+            .find(|window| window.id == "daily:primary")
+            .unwrap()
+            .observed_at_ms;
+        assert!(daily_at.is_some_and(|at| at > 1000));
+        state.apply(Event::Message(1, now_ms(), json!({
+            "method":"account/rateLimits/updated","params":{"rateLimits":{
+                "limitId":"weekly","primary":{"resetsAt":12345},"secondary":{"usedPercent":50},
+                "individualLimit":{"resetsAt":12345},"credits":{"unlimited":false}
+            }}
+        }))).unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                now_ms(),
+                json!({
+                    "method":"account/rateLimits/updated","params":{"rateLimits":{
+                        "limitId":"new","primary":{"resetsAt":12345}
+                    }}
+                }),
+            ))
+            .unwrap();
+        let report = state.report(2);
+        report.validate().unwrap();
+        let UsageObservation::Available { windows, .. } = &report.accounts[0].observation else {
+            panic!("expected allowances")
+        };
+        let primary = windows
+            .iter()
+            .find(|window| window.id == "weekly:primary")
+            .unwrap();
+        assert_eq!(primary.used, Some(0.2));
+        assert_eq!(primary.observed_at_ms, Some(1000));
+        assert_eq!(primary.resets_at_ms, Some(12345000));
+        assert_eq!(
+            windows
+                .iter()
+                .find(|window| window.id == "daily:primary")
+                .unwrap()
+                .observed_at_ms,
+            daily_at
+        );
+        let secondary = windows
+            .iter()
+            .find(|window| window.id == "weekly:secondary")
+            .unwrap();
+        assert_eq!(secondary.used, Some(0.5));
+        assert!(secondary.observed_at_ms.is_some_and(|at| at > 1000));
+        for id in ["weekly:spend", "weekly:credits"] {
+            assert_eq!(
+                windows
+                    .iter()
+                    .find(|window| window.id == id)
+                    .unwrap()
+                    .observed_at_ms,
+                Some(1000)
+            );
+        }
+        let unknown = windows
+            .iter()
+            .find(|window| window.id == "new:primary")
+            .unwrap();
+        assert_eq!(unknown.used, None);
+        assert_eq!(unknown.observed_at_ms, Some(0));
+        let before = report.accounts;
+        state
+            .apply(Event::Selected(1, "other".into(), Some("openai".into())))
+            .unwrap();
+        state
+            .apply(Event::Request(1, "9".into(), ReadKind::Limits, None))
+            .unwrap();
+        state
+            .apply(Event::Message(
+                1,
+                now_ms(),
+                json!({"id":9,"error":{"code":-1,"message":"fixture"}}),
+            ))
+            .unwrap();
+        assert_eq!(state.report(3).accounts, before);
     }
 }
