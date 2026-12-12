@@ -800,11 +800,16 @@ impl BoundSocket {
                                     !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
                                 })?
                             }
+                            Operation::Usage { after, wait_ms } => {
+                                registry.request_usage(after, wait_ms, &|| {
+                                    !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
+                                })?
+                            }
                             Operation::Channels { .. } => {
                                 anyhow::bail!("channel operations require a registered user client")
                             }
                             operation @ (Operation::Context { .. } | Operation::HarnessBegin { .. } | Operation::HarnessEvent { .. }
-                            | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
+                            | Operation::HarnessUsage { .. } | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
                                 let peer = authenticated_peer(&stream)?;
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), supports_graphical)?
                             }
@@ -979,6 +984,10 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
                     target_id: busy.target_id.clone(),
                 })
             } else if let Some(busy) = error.downcast_ref::<display::ObservationBusy>() {
+                Some(RequestFailure::Busy {
+                    target_id: busy.0.clone(),
+                })
+            } else if let Some(busy) = error.downcast_ref::<crate::registry::usage::WaitBusy>() {
                 Some(RequestFailure::Busy {
                     target_id: busy.0.clone(),
                 })
@@ -1385,6 +1394,29 @@ fn wait_for_accept(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_wait_refusal_is_typed_busy_over_the_native_socket() {
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        send_native(
+            &writer,
+            Err(crate::registry::usage::WaitBusy("usage-instance".into()).into()),
+        )
+        .unwrap();
+        let bytes = wire::read_frame(&mut reader, Kind::Response, MAX_RESPONSE).unwrap();
+        let reply = wire::decode_response(&bytes).unwrap();
+        assert!(!reply.ok);
+        assert!(reply.result.is_none());
+        assert_eq!(
+            reply.failure,
+            Some(RequestFailure::Busy {
+                target_id: "usage-instance".into()
+            })
+        );
+    }
     #[test]
     fn startup_waiters_are_released_on_commit_and_rejected_on_cancellation() {
         for cancelled in [false, true] {

@@ -16,6 +16,7 @@ pub(crate) mod notification_capture;
 mod project;
 pub(crate) mod recovery;
 pub(crate) mod sessions;
+pub(crate) mod usage;
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::*;
 use fs2::FileExt;
@@ -1163,6 +1164,10 @@ impl Registry {
             bkpr_protocol::control::validate_native(&request.operation)?;
         }
         match request.operation {
+            Operation::Usage { after, wait_ms } => {
+                ensure!(control.is_none(), "usage observations require user authority");
+                return self.request_usage(after, wait_ms, &|| client.as_ref().is_none_or(|c| c.is_active()));
+            }
             Operation::Notifications { request } => {
                 return self.request_notifications(request, &|| {
                     client.as_ref().is_none_or(|client| client.is_active())
@@ -1220,6 +1225,7 @@ impl Registry {
             Operation::PaneResume { pane_id, expected } => self.resume(&pane_id, expected),
             Operation::HarnessBegin { .. }
             | Operation::HarnessEvent { .. }
+            | Operation::HarnessUsage { .. }
             | Operation::HarnessContext { .. }
             | Operation::Agent { .. } => {
                 bail!("capture operations require OS-authenticated transport")
