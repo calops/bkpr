@@ -16,6 +16,7 @@ export struct UsageWindowRow {
     amounts: string,
     reset: string,
     expiry: string,
+    age: string,
     duration: string,
     show-gauge: bool,
     fraction: float,
@@ -56,6 +57,10 @@ export component UsageCard inherits Panel {
     in property <bool> enabled: true;
     in property <bool> cached;
     in-out property <bool> expanded;
+    in property <bool> in-viewport: true;
+    callback viewport-visibility-changed(bool);
+    init => { root.viewport-visibility-changed(root.in-viewport); }
+    changed in-viewport => { root.viewport-visibility-changed(root.in-viewport); }
     callback reveal(length, length);
     callback toggled(bool);
     preferred-height: contents.preferred-height;
@@ -124,6 +129,10 @@ export component UsageCard inherits Panel {
                         }
                         Text {
                             text: window.amounts; color: parent.quiet ? Theme.muted : Theme.ink; font-size: 14px;
+                            wrap: word-wrap; min-width: 0px;
+                        }
+                        Text {
+                            text: window.age; color: Theme.secondary; font-size: 12px;
                             wrap: word-wrap; min-width: 0px;
                         }
                         if window.show-gauge: UsageGauge {

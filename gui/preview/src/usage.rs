@@ -61,6 +61,7 @@ fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindow
         amounts: amounts.join(" · ").into(),
         reset: Default::default(),
         expiry: Default::default(),
+        age: Default::default(),
         show_gauge: fraction.is_some(),
         fraction: fraction.unwrap_or_default().clamp(0.0, 1.0) as f32,
         level,
@@ -83,12 +84,17 @@ enum WindowTime {
     Expiry(Option<u64>),
 }
 
+struct WindowTimes {
+    clock: WindowTime,
+    observed_at_ms: u64,
+}
+
 struct AccountTimes {
     prefix: String,
     observed_at_ms: u64,
     source_at_ms: Option<u64>,
     empty_windows: bool,
-    windows: Vec<WindowTime>,
+    windows: Vec<WindowTimes>,
 }
 
 /// Resident mobile usage rows; time-only refresh preserves account and window model identity.
@@ -162,7 +168,18 @@ impl UsageProjection {
                     .windows
                     .row_data(window_index)
                     .expect("usage window timing row");
-                let (timestamp, target, unknown, due, prefix) = match timing {
+                let age = RelativeTime::observation_age(timing.observed_at_ms, now_ms);
+                note_deadline(&mut next, age);
+                let age_label = if age.is_unknown() {
+                    "Quantity observation age unknown".into()
+                } else {
+                    format!("Quantity observed {age} ago")
+                };
+                let mut changed = window.age.as_str() != age_label.as_str();
+                if changed {
+                    window.age = age_label.into();
+                }
+                let (timestamp, target, unknown, due, prefix) = match &timing.clock {
                     WindowTime::Reset(timestamp) => (
                         timestamp,
                         &mut window.reset,
@@ -189,6 +206,9 @@ impl UsageProjection {
                 };
                 if target.as_str() != label.as_str() {
                     *target = label.into();
+                    changed = true;
+                }
+                if changed {
                     row.windows.set_row_data(window_index, window);
                 }
             }
@@ -326,9 +346,12 @@ pub fn usage_projection(
                 empty_windows,
                 windows: windows
                     .iter()
-                    .map(|window| match window.unit {
-                        UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
-                        _ => WindowTime::Reset(window.resets_at_ms),
+                    .map(|window| WindowTimes {
+                        clock: match window.unit {
+                            UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
+                            _ => WindowTime::Reset(window.resets_at_ms),
+                        },
+                        observed_at_ms: window.observed_at_ms.unwrap_or(entry.observed_at_ms),
                     })
                     .collect(),
             });
@@ -379,6 +402,7 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
         notes: Vec::new(),
         limited: None,
         next_expiry_at_ms: None,
+        observed_at_ms: None,
     };
     UsageSnapshot {
         instance_id: "offline-fixture".into(),
@@ -418,6 +442,7 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
                                     ],
                                     limited: Some(false),
                                     next_expiry_at_ms: None,
+                                    observed_at_ms: Some(observed.saturating_sub(600_000)),
                                 },
                                 window(
                                     "weekly",
@@ -558,7 +583,16 @@ impl FixtureUsage {
         let now_ms = display_now_ms();
         let mut projection = self.projection.borrow_mut();
         projection.refresh_time(now_ms);
-        if let Some(deadline) = projection.next_change_at_ms() {
+        let next = projection.next_change_at_ms();
+        drop(projection);
+        if !self
+            .view
+            .upgrade()
+            .is_some_and(|view| view.get_usage_visible())
+        {
+            return;
+        }
+        if let Some(deadline) = next {
             let weak = Rc::downgrade(self);
             self.timer.start(
                 TimerMode::SingleShot,
@@ -598,7 +632,19 @@ pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds)
         projection: RefCell::new(projection),
         timer: Timer::default(),
     });
-    view.on_usage_visibility_changed(move |_| owner.refresh());
+    view.on_usage_visibility_changed(move |visible| {
+        owner.timer.stop();
+        if visible {
+            let weak = Rc::downgrade(&owner);
+            owner
+                .timer
+                .start(TimerMode::SingleShot, Duration::ZERO, move || {
+                    if let Some(owner) = weak.upgrade() {
+                        owner.refresh();
+                    }
+                });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -662,6 +708,7 @@ mod tests {
             notes: Vec::new(),
             limited: None,
             next_expiry_at_ms: None,
+            observed_at_ms: None,
         }
     }
 
@@ -1314,5 +1361,104 @@ mod tests {
             windows.row_data(1).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
         );
+    }
+
+    #[test]
+    fn quantity_samples_keep_their_own_age_through_younger_account_and_clock_updates() {
+        let now = 3_600_000;
+        let mut snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![source(
+                "one",
+                None,
+                "Inventory",
+                vec![
+                    UsageWindow {
+                        observed_at_ms: Some(now - 600_000),
+                        resets_at_ms: Some(now + 600_000),
+                        ..window("quantity", UsageUnit::Fraction {})
+                    },
+                    UsageWindow {
+                        observed_at_ms: Some(now - 60_000),
+                        ..window("daily", UsageUnit::Fraction {})
+                    },
+                    UsageWindow {
+                        used: None,
+                        remaining: Some(5.0),
+                        limit: None,
+                        resets_at_ms: None,
+                        observed_at_ms: Some(now - 1_200_000),
+                        next_expiry_at_ms: Some(now + 30_000),
+                        ..window("banked", UsageUnit::Resets {})
+                    },
+                    UsageWindow {
+                        observed_at_ms: Some(0),
+                        ..window("unknown", UsageUnit::Requests {})
+                    },
+                    UsageWindow {
+                        observed_at_ms: Some(now + 60_000),
+                        ..window("future", UsageUnit::Tokens {})
+                    },
+                    window("legacy", UsageUnit::Credits {}),
+                ],
+            )],
+        };
+        snapshot.sources[0].report.accounts[0].observed_at_ms = now - 60_000;
+        snapshot.sources[0].report.validate().unwrap();
+        let mut projection = usage_projection(&snapshot, now, &UsageThresholds::default());
+        let windows = projection.accounts().row_data(0).unwrap().windows;
+        assert_eq!(
+            windows.row_data(0).unwrap().age,
+            "Quantity observed 10m ago"
+        );
+        assert_eq!(windows.row_data(1).unwrap().age, "Quantity observed 1m ago");
+        assert_eq!(
+            windows.row_data(2).unwrap().age,
+            "Quantity observed 20m ago"
+        );
+        assert_eq!(
+            windows.row_data(3).unwrap().age,
+            "Quantity observation age unknown"
+        );
+        assert_eq!(
+            windows.row_data(4).unwrap().age,
+            "Quantity observation age unknown"
+        );
+        assert_eq!(windows.row_data(5).unwrap().age, "Quantity observed 1m ago");
+        projection.refresh_time(now + 30_000);
+        assert_eq!(
+            windows.row_data(0).unwrap().age,
+            "Quantity observed 10m ago"
+        );
+        assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 9m");
+        assert_eq!(
+            windows.row_data(2).unwrap().age,
+            "Quantity observed 20m ago"
+        );
+        assert_eq!(windows.row_data(2).unwrap().amounts, "5 resets remaining");
+        assert_eq!(
+            windows.row_data(2).unwrap().expiry,
+            "Next expiry elapsed · awaiting update"
+        );
+        assert_eq!(
+            windows.row_data(3).unwrap().age,
+            "Quantity observation age unknown"
+        );
+        assert_eq!(
+            windows.row_data(4).unwrap().age,
+            "Quantity observation age unknown"
+        );
+        snapshot.revision += 1;
+        snapshot.sources[0].report.accounts[0].observed_at_ms = now;
+        let newer = usage_projection(&snapshot, now, &UsageThresholds::default());
+        let newer = newer.accounts().row_data(0).unwrap().windows;
+        assert_eq!(newer.row_data(0).unwrap().age, "Quantity observed 10m ago");
+        assert_eq!(newer.row_data(2).unwrap().age, "Quantity observed 20m ago");
+        assert_eq!(
+            newer.row_data(3).unwrap().age,
+            "Quantity observation age unknown"
+        );
+        assert_eq!(newer.row_data(5).unwrap().age, "Quantity observed <1m ago");
     }
 }

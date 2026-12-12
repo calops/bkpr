@@ -344,6 +344,9 @@ account observations; an unidentified installed version stays explicitly unknown
 These warnings do not turn provider/authentication failures into upgrade advice.
 Banked reset counts have a separate next-expiry countdown, never a refill label.
 Unknown expiry stays unknown; elapsed expiry never decrements or redeems inventory.
+Each quantity keeps its own sample age; a younger daily update never re-ages another
+allowance or banked count. Unknown sample times remain explicit. Scrolling the
+expanded card out of view stops display-time updates, not the passive subscription.
 Workspaces start collapsed. Tap a workspace to show or hide its panes, or choose
 **Open chat**. Channels open at the latest message. A floating breadcrumb beside Back shows
 the session and workspace; `#desk`, `#team` and `#coordinator` stay centered below it.

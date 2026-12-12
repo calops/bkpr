@@ -357,6 +357,11 @@ export component SceneScroll inherits Rectangle {
         viewport.content-y = end ? -root.overflow-height : 0px;
     }
 
+    public pure function intersects(window-y: length, item-height: length) -> bool {
+        return item-height > 0px && window-y < root.absolute-position.y + root.height
+            && window-y + item-height > root.absolute-position.y;
+    }
+
     public function reveal(window-y: length, item-height: length) {
         let top = window-y - root.absolute-position.y;
         let bottom = top + item-height;
