@@ -16,19 +16,28 @@ use parking_lot::Mutex;
 use serde_json::Value;
 
 use super::approvals::ThreadDefaults;
+use crate::harness::codex_usage;
+
+/// Native transport observations share the owned supervisor lifetime.
+pub(super) struct Callbacks<'a, F> {
+    /// Passive account observation, with backend work off the forwarding thread.
+    pub usage: &'a codex_usage::Observer,
+    /// Exact native thread-selection and prompt-submission callback.
+    pub selected: F,
+}
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_SELECTIONS: usize = 32;
 const MAX_CONNECTIONS: usize = 8;
 const IO_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Default)]
-struct Control {
+struct Control<'a> {
+    usage: &'a codex_usage::Observer,
     stopped: AtomicBool,
     streams: Mutex<BTreeMap<u64, (UnixStream, UnixStream)>>,
 }
 
-impl Control {
+impl Control<'_> {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         for (client, server) in self.streams.lock().values() {
@@ -53,14 +62,24 @@ pub(super) fn supervise(
     native: &mut Child,
     cancelled: &AtomicUsize,
     defaults: Option<&ThreadDefaults<'_>>,
-    selected: impl FnMut(&str, &str) -> Result<()> + Send,
+    callbacks: Callbacks<'_, impl FnMut(&str, &str) -> Result<()> + Send>,
 ) -> Result<ExitStatus> {
-    let control = Control::default();
+    let control = Control {
+        usage: callbacks.usage,
+        stopped: AtomicBool::new(false),
+        streams: Mutex::new(BTreeMap::new()),
+    };
     thread::scope(|scope| {
         let control = &control;
         let (send, receive) = mpsc::sync_channel(1);
         let worker = scope.spawn(move || {
-            let result = tap(listener, native_socket, control, defaults, selected);
+            let result = tap(
+                listener,
+                native_socket,
+                control,
+                defaults,
+                callbacks.selected,
+            );
             control.stop();
             let _ = send.send(result);
         });
@@ -149,6 +168,7 @@ fn tap(
                                 selected,
                             );
                             control.close(connection);
+                            control.usage.disconnected(connection);
                             selections
                                 .lock()
                                 .pending
@@ -187,6 +207,7 @@ fn tap_connection(
     selected: &Mutex<impl FnMut(&str, &str) -> Result<()> + Send>,
 ) -> Result<()> {
     let server = UnixStream::connect(native_socket).context("connect owned Codex app-server")?;
+    control.usage.connected(connection);
     for stream in [&client, &server] {
         stream.set_read_timeout(Some(IO_INTERVAL))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -212,6 +233,15 @@ fn tap_connection(
                 |bytes, unfragmented| {
                     let message: RequestMetadata<'_> =
                         serde_json::from_slice(bytes).context("parse Codex native request")?;
+                    control.usage.request(
+                        connection,
+                        message.method.as_deref(),
+                        message.id.as_ref(),
+                        message
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.thread_id.as_deref()),
+                    );
                     let rewritten =
                         inspect_request(selections, connection, &message, selected, || {
                             if unfragmented
@@ -240,6 +270,7 @@ fn tap_connection(
             stopped,
             false,
             |bytes, _| {
+                control.usage.response(connection, bytes);
                 // Hold through binding: newer outgoing selections cannot race a stale response.
                 let mut state = selections.lock();
                 if !state.pending.keys().any(|(owner, _)| *owner == connection) {
@@ -249,6 +280,13 @@ fn tap_connection(
                     .context("parse Codex native selection response")?;
                 if let Some((method, thread)) = state.response_on(connection, &message)? {
                     selected.lock()(method, &thread)?;
+                    control.usage.selected(
+                        connection,
+                        &thread,
+                        message
+                            .pointer("/result/modelProvider")
+                            .and_then(Value::as_str),
+                    );
                 }
                 Ok(None)
             },
@@ -695,6 +733,101 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn passive_usage_observes_native_reads_before_conversation_binding_without_extra_requests()
+    -> Result<()> {
+        let runtime = tempfile::tempdir()?;
+        let native_path = runtime.path().join("native.sock");
+        let listener = UnixListener::bind(&native_path)?;
+        let (client, mut tui) = UnixStream::pair()?;
+        tui.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let request = [
+            b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+            &frame(1, true, br#"{"id":1,"method":"account/read"}"#, true),
+            &frame(
+                1,
+                true,
+                br#"{"id":2,"method":"account/rateLimits/read"}"#,
+                true,
+            ),
+        ]
+        .concat();
+        let response = [
+            UPGRADE,
+            &frame(1, true, br#"{"id":1,"result":{"account":{"type":"chatgpt","email":"fixture@example.test"}}}"#, false),
+            &frame(1, true, br#"{"id":2,"result":{"accountId":"fixture-account","rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":34,"resetsAt":2000},"secondary":{"usedPercent":82,"resetsAt":3000}}}}}"#, false),
+        ].concat();
+        let reports = Mutex::new(Vec::new());
+        codex_usage::observe(
+            |report| {
+                reports.lock().push(report);
+                Ok(())
+            },
+            |usage| {
+                thread::scope(|scope| {
+                    let expected_request = &request;
+                    let native_response = &response;
+                    let server = scope.spawn(move || -> Result<()> {
+                        let (mut stream, _) = listener.accept()?;
+                        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                        let mut received = vec![0; expected_request.len()];
+                        stream.read_exact(&mut received)?;
+                        assert_eq!(&received, expected_request);
+                        stream.write_all(native_response)?;
+                        Ok(())
+                    });
+                    let application = scope.spawn(|| -> Result<()> {
+                        tui.write_all(&request)?;
+                        let mut received = vec![0; response.len()];
+                        tui.read_exact(&mut received)?;
+                        assert_eq!(received, response);
+                        Ok(())
+                    });
+                    let control = Control {
+                        usage,
+                        stopped: AtomicBool::new(false),
+                        streams: Mutex::new(BTreeMap::new()),
+                    };
+                    let selections = Mutex::new(Selections::default());
+                    let selected = Mutex::new(|_: &str, _: &str| -> Result<()> {
+                        panic!("no conversation was selected")
+                    });
+                    tap_connection(
+                        client,
+                        &native_path,
+                        &control,
+                        1,
+                        &selections,
+                        None,
+                        &selected,
+                    )?;
+                    server.join().unwrap()?;
+                    application.join().unwrap()?;
+                    Ok(())
+                })
+            },
+        )?;
+        let reports = reports.lock();
+        let report = reports
+            .last()
+            .context("missing passive usage publication")?;
+        assert!(report.active.is_empty());
+        assert_eq!(
+            report.accounts[0].account.account_id.as_deref(),
+            Some("fixture-account")
+        );
+        let bkpr_protocol::usage::UsageObservation::Available { windows, .. } =
+            &report.accounts[0].observation
+        else {
+            panic!("expected native usage windows")
+        };
+        assert_eq!(windows[0].used, Some(0.34));
+        assert_eq!(windows[0].resets_at_ms, Some(2_000_000));
+        assert_eq!(windows[1].used, Some(0.82));
+        assert_eq!(windows[1].resets_at_ms, Some(3_000_000));
+        Ok(())
+    }
+
+    #[test]
     fn only_correlated_user_selection_changes_binding() -> Result<()> {
         let mut state = Selections::default();
         state.request(
@@ -876,9 +1009,12 @@ mod tests {
         let mask_flag = if masked { 0x80 } else { 0 };
         if bytes.len() < 126 {
             frame.push(mask_flag | bytes.len() as u8);
-        } else {
+        } else if bytes.len() <= u16::MAX as usize {
             frame.push(mask_flag | 126);
             frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(mask_flag | 127);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         }
         let mask = [13, 7, 19, 3];
         if masked {
@@ -1082,23 +1218,33 @@ mod tests {
     fn controlled_shutdown_can_interrupt_partial_native_frame() -> Result<()> {
         let (mut producer, mut source) = UnixStream::pair()?;
         let (mut destination, _consumer) = UnixStream::pair()?;
-        let control = Control::default();
-        producer.write_all(UPGRADE)?;
-        producer.write_all(&[0x81, 127])?;
-        source.set_read_timeout(Some(IO_INTERVAL))?;
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(25));
-                control.stop();
-            });
-            forward(
-                &mut source,
-                &mut destination,
-                &control.stopped,
-                false,
-                |_, _| Ok(None),
-            )
-        })?;
+        codex_usage::observe(
+            |_| Ok(()),
+            |usage| {
+                let control = Control {
+                    usage,
+                    stopped: AtomicBool::new(false),
+                    streams: Mutex::new(BTreeMap::new()),
+                };
+                producer.write_all(UPGRADE)?;
+                producer.write_all(&[0x81, 127])?;
+                source.set_read_timeout(Some(IO_INTERVAL))?;
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        thread::sleep(Duration::from_millis(25));
+                        control.stop();
+                    });
+                    forward(
+                        &mut source,
+                        &mut destination,
+                        &control.stopped,
+                        false,
+                        |_, _| Ok(None),
+                    )
+                })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 
@@ -1264,14 +1410,20 @@ mod tests {
             let pid = tui.id();
             let cancellation = AtomicUsize::new(if cancelled { libc::SIGHUP as usize } else { 0 });
             assert!(
-                supervise(
-                    tui,
-                    listener,
-                    &runtime.path().join("unused.sock"),
-                    &mut native,
-                    &cancellation,
-                    None,
-                    |_, _| panic!("no selection")
+                codex_usage::observe(
+                    |_| Ok(()),
+                    |usage| supervise(
+                        tui,
+                        listener,
+                        &runtime.path().join("unused.sock"),
+                        &mut native,
+                        &cancellation,
+                        None,
+                        Callbacks {
+                            usage,
+                            selected: |_: &str, _: &str| panic!("no selection")
+                        },
+                    )
                 )
                 .is_err()
             );
@@ -1285,6 +1437,132 @@ mod tests {
                 io::Error::last_os_error().raw_os_error(),
                 Some(libc::ECHILD)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_native_frames_keep_exact_bytes_and_distinguish_optional_usage_admission() -> Result<()>
+    {
+        use bkpr_protocol::usage::UsageObservation;
+        let quota = json!({"id":7,"result":{"accountId":"fixture-account","rateLimits":{
+            "limitId":"codex","primary":{"usedPercent":42}
+        }}});
+        for mode in [
+            "unrelated",
+            "oversized-quota",
+            "large-settings",
+            "reordered-small-quota",
+        ] {
+            let large = "x".repeat(1024 * 1024);
+            let payloads = match mode {
+                "unrelated" => vec![
+                    serde_json::to_vec(&json!({"method":"thread/history/updated","params":{"history":large}}))?,
+                    serde_json::to_vec(&quota)?,
+                ],
+                "oversized-quota" => vec![serde_json::to_vec(&quota)?, serde_json::to_vec(&json!({
+                    "id":8,"result":{"accountId":"fixture-account","rateLimits":{
+                        "limitId":"codex","primary":{"usedPercent":99},"unused":large
+                    }}
+                }))?],
+                "large-settings" => vec![
+                    serde_json::to_vec(&quota)?,
+                    serde_json::to_vec(&json!({"emittedAtMs":12345,"method":"thread/settings/updated","params":{
+                        "threadId":"native-thread","threadSettings":{
+                            "collaborationMode":{"mode":"default","settings":{"model":"native-model","developer_instructions":large}},
+                            "modelProvider":"openai"
+                        }
+                    }}))?,
+                ],
+                "reordered-small-quota" => vec![br#"{"result":{"accountId":"fixture-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}},"id":7}"#.to_vec()],
+                _ => unreachable!(),
+            };
+            let mut wire = UPGRADE.to_vec();
+            for payload in payloads {
+                wire.extend(frame(1, true, &payload, false));
+            }
+            let reports = Mutex::new(Vec::new());
+            codex_usage::observe(
+                |report| {
+                    reports.lock().push(report);
+                    Ok(())
+                },
+                |usage| {
+                    usage.connected(1);
+                    usage.selected(
+                        1,
+                        "native-thread",
+                        Some(if mode == "large-settings" {
+                            "custom"
+                        } else {
+                            "openai"
+                        }),
+                    );
+                    usage.request(1, Some("account/rateLimits/read"), Some(&json!(7)), None);
+                    usage.request(1, Some("account/rateLimits/read"), Some(&json!(8)), None);
+                    let (mut producer, mut source) = UnixStream::pair()?;
+                    let (mut destination, mut consumer) = UnixStream::pair()?;
+                    for stream in [&producer, &source, &destination, &consumer] {
+                        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    }
+                    thread::scope(|scope| {
+                        let send = scope.spawn(|| -> Result<()> {
+                            producer.write_all(&wire)?;
+                            producer.shutdown(Shutdown::Write)?;
+                            Ok(())
+                        });
+                        let receive = scope.spawn(|| -> Result<()> {
+                            let mut received = vec![0; wire.len()];
+                            consumer.read_exact(&mut received)?;
+                            assert_eq!(
+                                received, wire,
+                                "{mode}: optional capture cannot change relay bytes"
+                            );
+                            Ok(())
+                        });
+                        forward(
+                            &mut source,
+                            &mut destination,
+                            &AtomicBool::new(false),
+                            false,
+                            |bytes, _| {
+                                usage.response(1, bytes);
+                                Ok(None)
+                            },
+                        )?;
+                        send.join().unwrap()?;
+                        receive.join().unwrap()?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                },
+            )?;
+            let reports = reports.lock();
+            let last = reports.last().context("usage publication")?;
+            if mode == "oversized-quota" {
+                assert!(last.accounts.iter().all(|account| matches!(
+                    account.observation,
+                    UsageObservation::Unavailable { .. }
+                )));
+            } else {
+                let account = last
+                    .accounts
+                    .iter()
+                    .find(|account| {
+                        account.account.account_id.as_deref() == Some("fixture-account")
+                    })
+                    .context("retained native account")?;
+                let UsageObservation::Available { windows, .. } = &account.observation else {
+                    panic!("{mode}: expected allowances")
+                };
+                assert_eq!(windows[0].used, Some(0.42), "{mode}");
+                assert!(windows[0].observed_at_ms.is_some_and(|at| at > 0));
+                assert_eq!(
+                    last.active[0].account_id.as_deref(),
+                    Some("fixture-account"),
+                    "{mode}: native provider selection"
+                );
+            }
         }
         Ok(())
     }

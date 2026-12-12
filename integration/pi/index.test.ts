@@ -25,6 +25,7 @@ function fixture(name: string, launchId = name) {
   const facts: { command: string; source: string; session: string }[] = [];
   const requests: Json[] = [];
   const messages: Json[] = [];
+  const usage: Json[] = [];
   const warnings: string[] = [];
   const handlers = new Map<string, (event: Json, ctx: ExtensionContext) => Promise<void> | void>();
   let session = 'native-root-a';
@@ -38,6 +39,7 @@ function fixture(name: string, launchId = name) {
       facts.push({ command, source, session });
       if (command === 'bind') await bind?.();
     },
+    async usage(value) { usage.push(structuredClone(value)); return { accepted: true }; },
     async event(value) { throw new Error(`Pi must not dispatch capture events: ${JSON.stringify(value)}`); },
     async request(value, signal) {
       requests.push(value);
@@ -66,8 +68,9 @@ function fixture(name: string, launchId = name) {
     channel_wake: { batch_id: id, channel_id: 'channel', pending_count: 1 },
     body: 'PRIVATE_PEER_BODY', ...overrides,
   } }) + '\n');
-  return { facts, requests, messages, warnings, emit, receiver, handshake, notify,
+  return { facts, requests, messages, usage, warnings, emit, receiver, handshake, notify,
     setSession(value: string) { session = value; },
+    setProvider(value: string) { Object.assign(ctx, { model: { provider: value } }); },
     setBind(value: () => Promise<void>) { bind = value; },
     setValidate(value: () => Promise<Json>) { validate = value; },
     failOutcome() { failOutcome = true; },
@@ -222,4 +225,48 @@ test('subscription framing and bounded pending capacity fail closed without nati
     expect(item.messages).toHaveLength(0);
     await item.emit('session_shutdown');
   }
+});
+
+test('native Pi responses publish every allowance window without provider requests or late callbacks', async () => {
+  const item = fixture('passive-usage');
+  item.setProvider('openai-codex');
+  await item.emit('session_start');
+  await item.emit('after_provider_response', { status: 200, headers: {
+    'x-codex-primary-used-percent': '34', 'x-codex-primary-reset-at': '2000000000',
+    'x-codex-secondary-used-percent': '82', 'x-codex-secondary-reset-at': '2000500000',
+  } });
+  await settle();
+  expect(item.usage.at(-1)).toMatchObject({
+    active: [{ provider_id: 'openai-codex', account_id: null }],
+    accounts: [{ account: { provider_id: 'openai-codex', account_id: null }, observation: {
+      state: 'available', windows: [{ used: 0.34, resets_at_ms: 2000000000000 }, { used: 0.82, resets_at_ms: 2000500000000 }],
+    } }],
+  });
+  expect(item.requests).toEqual([]);
+  item.setProvider('anthropic');
+  await item.emit('model_select');
+  await settle();
+  expect(new Set((item.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).map(row => row.account.provider_id))).toEqual(new Set(['openai-codex', 'anthropic']));
+  await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
+  await settle();
+  expect((item.usage.at(-1)!.accounts as { account: { provider_id: string }; observation: Json }[])
+    .find(row => row.account.provider_id === 'openai-codex')!.observation).toMatchObject({ windows: [{ used: 0.8 }] });
+  await item.emit('session_shutdown');
+  const published = item.usage.length;
+  await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
+  expect(item.usage).toHaveLength(published);
+});
+
+test('native Pi quota observation is independent of conversation binding admission', async () => {
+  const item = fixture('quota-without-binding');
+  item.setProvider('openai-codex');
+  item.setBind(async () => { throw new Error('native binding unavailable'); });
+  await item.emit('session_start');
+  await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '34' } });
+  await settle();
+  expect(item.usage.at(-1)).toMatchObject({
+    accounts: [{ observation: { state: 'available', windows: [{ used: 0.34 }] } }],
+  });
+  expect(item.requests).toEqual([]);
+  await item.emit('session_shutdown');
 });

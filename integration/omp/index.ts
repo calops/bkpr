@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { setTimeout as delayRetry } from 'node:timers/promises';
 import { formatInboxWake, optionalNativeCallbacks, parseInboxPointer, type InboxPointer, type Json } from '../shared/native.ts';
 import { registerBkprTools, type OmpBinding, type OmpToolAdapter, type OmpToolSelection } from './tools.ts';
+import { createOmpUsageCollector, type OmpUsageCollector } from './usage.ts';
 
 const MAX_FRAME = 1024 * 1024;
 const RECEIVER_RETRY_MS = [250, 500, 1000, 2000, 4000] as const;
@@ -65,6 +66,14 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   let disposed = false;
   let promptObserved = false;
   let preflight: Promise<boolean> | undefined;
+  let usage: OmpUsageCollector | undefined;
+  const observeSelection = (ctx: ExtensionContext): void => {
+    if (disposed || ctx.agent.kind !== 'main') return;
+    usage ??= createOmpUsageCollector(native, () => {
+      ctx.ui.notify('Bkpr native usage publication failed; this collector is inactive.', 'warning');
+    });
+    usage.observe(ctx);
+  };
 
   const admit = (ctx: ExtensionContext): Promise<boolean> => preflight ??= (async () => {
     let problem: string | undefined;
@@ -241,13 +250,25 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
     });
   };
   pi.on('session_start', async (_event, ctx) => {
-    await Promise.all([bind(ctx), ensureTools(ctx)]);
+    observeSelection(ctx);
+    await bind(ctx);
+    await ensureTools(ctx);
   });
   for (const event of ['session_switch', 'session_branch', 'turn_end'] as const) {
-    pi.on(event, async (_event, ctx) => { await bind(ctx); });
+    pi.on(event, async (_event, ctx) => {
+      observeSelection(ctx);
+      await bind(ctx);
+    });
   }
+  pi.on('after_provider_response', (event, ctx) => {
+    if (!disposed && ctx.agent.kind === 'main') {
+      observeSelection(ctx);
+      usage!.response(event.headers, ctx);
+    }
+  });
   pi.on('before_agent_start', async (event, ctx) => {
     if (ctx.agent.kind !== 'main' || disposed) return;
+    observeSelection(ctx);
     await ensureTools(ctx);
     if (disposed) return;
     if (event.reason === 'prompt') {
@@ -276,6 +297,7 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   pi.on('session_shutdown', async (_event, ctx) => {
     if (ctx.agent.kind !== 'main') return;
     disposed = true;
+    usage?.close();
     lifetime.abort();
     stop();
     await Promise.all([binding, receiver?.closed, (async () => {

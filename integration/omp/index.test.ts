@@ -2,11 +2,13 @@ import { expect, mock, spyOn, test } from 'bun:test';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import * as mcpTimers from 'node:timers';
 import * as nodeTimers from 'node:timers/promises';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createNativeCallbacks, parseInboxPointer } from '../shared/native.ts';
 import type { ProtocolHandler } from '@oh-my-pi/pi-coding-agent/internal-urls';
+import type { UsageReport } from '@oh-my-pi/pi-ai/usage';
 
 type Frame = { id?: number; method: string; params: Record<string, unknown> };
 type FixtureTool = {
@@ -50,6 +52,9 @@ type FixtureContext = {
   cwd: string;
   sessionManager: { getSessionId(): string };
   ui: { notify(message: string): void };
+  model?: { provider: string };
+  models?: { current(): { provider: string } | undefined };
+  modelRegistry?: { authStorage: NonNullable<Fixture['authStorage']> };
 };
 type Handler = (event: Record<string, unknown>, context: FixtureContext) => Promise<unknown>;
 
@@ -67,6 +72,12 @@ type Fixture = {
   commands: string[][];
   subscribers: FixtureChild[];
   requests: Record<string, unknown>[];
+  usage: Record<string, unknown>[];
+  provider?: string;
+  authStorage?: {
+    usage: { reports(options: { provider?: string; signal?: AbortSignal }): Promise<UsageReport[] | null>; providerFor(provider: string): { id: string } };
+    sessions: { sticky(provider: string, sessionId?: string): { credentialId: number } | undefined };
+  };
   callbacks: FixtureChild[];
   facts: { command: string; child: FixtureChild; event?: Record<string, unknown> }[];
   mcpChildren: FixtureChild[];
@@ -109,7 +120,7 @@ async function withFixture(
     }),
   }));
   const fixture: Fixture = {
-    commands: [], subscribers: [], requests: [], callbacks: [], facts: [], messages: [], warnings: [],
+    commands: [], subscribers: [], requests: [], usage: [], callbacks: [], facts: [], messages: [], warnings: [],
     mcpChildren: [], frames: [], tools: [], occupiedTools: [], holdTools: false, suspended: false,
     toolMetadataLookups: 0,
     timers: new Map(), callbackKills: 0, session: 'native-one',
@@ -127,7 +138,10 @@ async function withFixture(
       mcpNow = target;
     },
     context(kind = 'main') {
-      return { agent: { kind }, cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
+      return { agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
+        models: { current: () => fixture.provider ? { provider: fixture.provider } : undefined },
+        ...(fixture.authStorage ? { modelRegistry: { authStorage: fixture.authStorage } } : {}),
+        cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
         ui: { notify(message: string) { fixture.warnings.push(message); } } };
     },
     async emit(event, value = {}, kind = 'main') {
@@ -174,6 +188,14 @@ async function withFixture(
         if (fixture.holdCallback === true ||
             (fixture.holdCallback !== undefined && fixture.holdCallback === request.method)) return;
         child.stdout.write(fixture.callbackResponse ?? JSON.stringify(request.method === 'wake_validate' ? { current: true } : {}) + '\n');
+        child.finish();
+      });
+    } else if (command === 'usage') {
+      let input = '';
+      child.stdin.on('data', chunk => { input += chunk.toString(); });
+      child.stdin.on('end', () => {
+        fixture.usage.push(JSON.parse(input));
+        child.stdout.write('{"accepted":true}\n');
         child.finish();
       });
     } else if (command === 'event') {
@@ -264,7 +286,7 @@ async function withFixture(
   if (mcpTimeoutMs !== undefined) process.env.OMP_MCP_TIMEOUT_MS = mcpTimeoutMs;
   if (managed) Object.assign(process.env, {
     BKPR_CAPTURE_HARNESS: 'omp', BKPR_CAPTURE_PROGRAM: '/private/fixture/bkpr',
-    BKPR_CAPTURE_TOKEN: 'private-fixture-capability', BKPR_CAPTURE_LAUNCH_ID: 'private-fixture-launch',
+    BKPR_CAPTURE_TOKEN: 'private-fixture-capability', BKPR_CAPTURE_LAUNCH_ID: randomUUID(),
     BKPR_PANE_ID: 'private-fixture-pane', BKPR_SOCKET: '/private/fixture/socket',
   });
   const api = {
@@ -914,3 +936,172 @@ test('unmanaged Omp installs no live tools, callbacks or resource handlers', asy
   expect(fixture.tools).toEqual([]);
   expect(resourceHandlers.size).toBe(0);
 }, false));
+
+test('main Omp response metadata publishes passive limits and ignores subagent callbacks', async () => {
+  await withFixture(async fixture => {
+    fixture.provider = 'anthropic';
+    await fixture.emit('session_start');
+    const headers = {
+      'anthropic-ratelimit-unified-5h-utilization': '0.34',
+      'anthropic-ratelimit-unified-5h-reset': '2000000000',
+      'anthropic-ratelimit-unified-7d-utilization': '0.82',
+      'anthropic-ratelimit-unified-7d_oi-utilization': '0.12',
+    };
+    await fixture.emit('after_provider_response', { status: 200, headers });
+    await settle();
+    expect(fixture.usage.at(-1)).toMatchObject({
+      active: [{ provider_id: 'anthropic', account_id: null }],
+      accounts: [{ observation: { state: 'available', windows: [
+        { id: 'unified:5h', used: 0.34, resets_at_ms: 2000000000000 },
+        { id: 'unified:7d', used: 0.82 }, { id: 'unified:7d_oi', used: 0.12 },
+      ] } }],
+    });
+    const published = fixture.usage.length;
+    await fixture.emit('after_provider_response', { status: 200, headers }, 'subagent');
+    await settle();
+    expect(fixture.usage).toHaveLength(published);
+    expect(fixture.requests).toEqual([]);
+    const observed = structuredClone((fixture.usage.at(-1)!.accounts as Record<string, unknown>[])[0]);
+    fixture.provider = 'openai-codex';
+    await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+    await settle();
+    expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+    expect((fixture.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).find(row => row.account.provider_id === 'anthropic')).toEqual(observed);
+  });
+});
+
+test('native Omp quota reads include unselected providers, withdraw absent accounts and discard late results after shutdown', async () => {
+  await withFixture(async fixture => {
+    const sample = (provider: string, accountId: string, credentialId: number, used: number, fetchedAt: number): UsageReport => ({
+      provider, fetchedAt, metadata: { accountId, credentialId },
+      limits: [{ id: 'native-window', label: 'Native window', scope: { provider },
+        window: { id: 'native-period', label: 'Native period', durationMs: 18000000, resetsAt: 2000000000000 },
+        amount: { unit: 'percent', used } }],
+    });
+    let reports = [sample('anthropic', 'account-a', 17, 34, 1234000), sample('openai-codex', 'account-b', 20, 61, 1235000)];
+    let gate: { promise: Promise<UsageReport[]>; resolve(value: UsageReport[]): void } | undefined;
+    const signals: AbortSignal[] = [];
+    fixture.provider = 'anthropic';
+    fixture.authStorage = { usage: {
+      async reports(options) {
+        signals.push(options.signal!);
+        if (gate) return gate.promise;
+        return options.provider ? reports.filter(report => report.provider === options.provider) : reports;
+      },
+      providerFor: provider => ({ id: provider }),
+    }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+    await fixture.emit('session_start');
+    await settle();
+    const first = fixture.usage.at(-1)!;
+    expect(first.active).toEqual([{ provider_id: 'anthropic', account_id: 'account-a', local_id: '17' }]);
+    expect((first.accounts as { account: { provider_id: string }; observed_at_ms: number; observation: unknown }[])
+      .find(row => row.account.provider_id === 'openai-codex')).toMatchObject({
+        observed_at_ms: 1235000, observation: { windows: [{ used: 0.61, resets_at_ms: 2000000000000 }] },
+      });
+    reports = [sample('anthropic', 'account-a', 17, 42, 1236000)];
+    await fixture.emit('after_provider_response', { status: 200, headers: {} });
+    await settle();
+    expect((fixture.usage.at(-1)!.accounts as { account: { provider_id: string } }[]).map(row => row.account.provider_id)).toEqual(['anthropic']);
+    expect(fixture.usage.at(-1)!.accounts).toMatchObject([{ observed_at_ms: 1236000, observation: { windows: [{ used: 0.42 }] } }]);
+    gate = Promise.withResolvers<UsageReport[]>();
+    await fixture.emit('after_provider_response', { status: 200, headers: {} });
+    await settle();
+    const published = fixture.usage.length;
+    await fixture.emit('session_shutdown');
+    expect(signals.at(-1)!.aborted).toBe(true);
+    gate.resolve([sample('anthropic', 'account-a', 17, 99, 1237000)]);
+    await settle();
+    expect(fixture.usage).toHaveLength(published);
+  });
+});
+
+test('launch-scoped quota facts do not depend on MCP tool or native conversation admission', async () => withFixture(async fixture => {
+  fixture.provider = 'anthropic';
+  fixture.authStorage = { usage: {
+    async reports() { return [{ provider: 'anthropic', fetchedAt: 1234, metadata: { credentialId: 17, accountId: 'native-account' },
+      limits: [{ id: 'native-cap', label: 'Native cap', scope: { provider: 'anthropic' },
+        amount: { unit: 'requests', limit: 100 } }] }]; },
+    providerFor: provider => ({ id: provider }),
+  }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+  discoverNativeMcp.mockResolvedValueOnce({ configs: { BKPR: { command: '/private/fixture/foreign' } }, sources: {} });
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.tools).toEqual([]);
+  expect(fixture.facts).toEqual([]);
+  expect(fixture.usage.at(-1)).toMatchObject({ accounts: [{ account: { account_id: 'native-account' },
+    observation: { state: 'available', windows: [{ used: null, limit: 100 }] } }] });
+}));
+
+test('native Omp Codex aliases and merged credential rows retain exact sticky A/B selection without refreshing measurements', async () => withFixture(async fixture => {
+  const sample = (credentialId: number, accountId: string): UsageReport => ({
+    provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId, accountId, email: 'same-login@example.invalid' },
+    limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+  });
+  let credentialId = 18;
+  let reads = 0;
+  const stickyLookups: [string, string | undefined][] = [];
+  fixture.provider = 'native-codex-alias';
+  fixture.authStorage = { usage: {
+    async reports() {
+      reads++;
+      return [sample(17, 'opaque-account-A'), sample(18, 'opaque-account-A'), sample(20, 'opaque-account-B')];
+    },
+    providerFor: () => ({ id: 'openai-codex' }),
+  }, sessions: { sticky(provider, sessionId) {
+    stickyLookups.push([provider, sessionId]);
+    return { credentialId };
+  } } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toMatchObject([{ provider_id: 'openai-codex', account_id: 'opaque-account-A' }]);
+  const original = fixture.usage.at(-1)!.accounts;
+  credentialId = 20;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toMatchObject([{ provider_id: 'openai-codex', account_id: 'opaque-account-B' }]);
+  expect(fixture.usage.at(-1)!.accounts).toEqual(original);
+  expect(reads).toBe(1);
+  expect(stickyLookups.every(([provider, sessionId]) => provider === 'native-codex-alias' && sessionId === fixture.session)).toBe(true);
+}));
+
+test('native Omp sticky selection uses local observation keys only when native account identity is unknown', async () => withFixture(async fixture => {
+  let credentialId: number | undefined = 17;
+  fixture.provider = 'openai-codex';
+  fixture.authStorage = { usage: {
+    async reports() { return [17, 18].map(id => ({
+      provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId: id, email: 'same-login@example.invalid' },
+      limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+    })); },
+    providerFor: provider => ({ id: provider }),
+  }, sessions: { sticky: () => credentialId === undefined ? undefined : ({ credentialId }) } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null, local_id: '17' }]);
+  credentialId = 18;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null, local_id: '18' }]);
+  credentialId = undefined;
+  await fixture.emit('before_agent_start', { reason: 'revive', systemPrompt: [] });
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+  expect(fixture.usage.at(-1)!.accounts).toMatchObject([
+    { account: { account_id: null, local_id: '17' }, observed_at_ms: 1234000 },
+    { account: { account_id: null, local_id: '18' }, observed_at_ms: 1234000 },
+  ]);
+}));
+
+test('one native sticky credential cannot pick the first of conflicting known account bindings', async () => withFixture(async fixture => {
+  fixture.provider = 'openai-codex';
+  fixture.authStorage = { usage: {
+    async reports() { return ['opaque-A', 'opaque-B'].map(accountId => ({
+      provider: 'openai-codex', fetchedAt: 1234000, metadata: { accountId, credentialId: 17 },
+      limits: [{ id: 'native', label: 'Native', scope: { provider: 'openai-codex' }, amount: { unit: 'requests', limit: 10 } }],
+    })); },
+    providerFor: provider => ({ id: provider }),
+  }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+  await fixture.emit('session_start');
+  await settle();
+  expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
+  expect((fixture.usage.at(-1)!.accounts as { account: { account_id: string } }[]).map(row => row.account.account_id)).toEqual(['opaque-A', 'opaque-B']);
+}));

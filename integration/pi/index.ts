@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { formatInboxWake, optionalNativeCallbacks, parseInboxPointer, type InboxPointer, type Json, type NativeCallbacks } from '../shared/native.ts';
+import { createUsageCollector, type UsageCollector } from '../shared/usage.ts';
 
 const SOURCE = 'pi_extension';
 const MAX_FRAME = 1024 * 1024;
@@ -46,6 +47,7 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
   const authority = launch;
   let selected: Binding | undefined;
   let disposed = false;
+  let usage: UsageCollector | undefined;
   const warn = (ctx: ExtensionContext, message: string): void => ctx.ui.notify(message, 'warning');
   const current = (item: Binding): boolean => !disposed && selected === item && !item.abort.signal.aborted &&
     item.ctx.sessionManager.getSessionId() === item.session;
@@ -146,6 +148,8 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
   pi.on('session_start', async (_event, ctx) => {
     if (disposed || ctx.mode !== 'tui') return;
     authority.retire?.();
+    usage ??= createUsageCollector(native, () => warn(ctx, 'Bkpr passive usage publication failed; this collector is inactive.'));
+    usage.select(ctx.model?.provider);
     authority.retire = retire;
     retire();
     const session = ctx.sessionManager.getSessionId();
@@ -185,8 +189,17 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
       if (current(item)) warn(ctx, 'Bkpr prompt observation outcome is unknown; it will not be replayed.');
     }
   });
+  pi.on('model_select', (_event, ctx) => {
+    if (!disposed && ctx.mode === 'tui') usage?.select(ctx.model?.provider);
+  });
+  pi.on('after_provider_response', (event, ctx) => {
+    if (disposed || ctx.mode !== 'tui') return;
+    usage?.select(ctx.model?.provider);
+    usage?.response(event.headers);
+  });
   pi.on('session_shutdown', async () => {
     disposed = true;
+    usage?.close();
     retire();
     if (authority.retire === retire) authority.retire = undefined;
     await authority.binding;

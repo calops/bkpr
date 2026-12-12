@@ -23,16 +23,20 @@ serde.workspace = true
 signal-hook = "0.3"
 socket2 = "0.6"
 tempfile = "3"
+time.workspace = true
 toml = "0.9"
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
 url = "2"
 saphyr = { version = "0.3.4", default-features = false }
 serde_json.workspace = true
 jsonc-parser = { version = "0.34", features = ["serde_json", "cst"] }
-tokio = { version = "1", features = ["rt", "sync", "time", "net", "process", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "process", "signal", "macros", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 bkpr-client = { path = "../bkpr-client" }
 bkpr-protocol = { path = "../bkpr-protocol" }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
