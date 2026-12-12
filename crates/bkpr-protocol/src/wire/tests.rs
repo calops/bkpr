@@ -13,6 +13,192 @@ fn assert_request(operation: Operation) {
 }
 
 #[test]
+fn usage_window_timestamp_accepts_the_pre_timestamp_native_representation() {
+    use crate::usage::UsageObservation;
+    let request = decode_request(include_bytes!(
+        "fixtures/usage-window-pre-observation-time.bin"
+    ))
+    .unwrap();
+    let Operation::HarnessUsage { report, .. } = request.operation else {
+        panic!("expected usage report");
+    };
+    let UsageObservation::Available {
+        source_at_ms,
+        windows,
+    } = &report.accounts[0].observation
+    else {
+        panic!("expected allowance");
+    };
+    assert_eq!(*source_at_ms, Some(55));
+    assert_eq!(report.accounts[0].observed_at_ms, 77);
+    assert_eq!(windows[0].used, Some(0.34));
+    assert_eq!(windows[0].observed_at_ms, None);
+    let encoded = serde_json::to_value(&windows[0]).unwrap();
+    assert!(encoded.get("observed_at_ms").is_none());
+    let restored: crate::usage::UsageWindow = serde_json::from_value(encoded).unwrap();
+    assert_eq!(restored.observed_at_ms, None);
+    assert_request(Operation::HarnessUsage {
+        launch_id: "fixture".into(),
+        token: "fixture-capability".into(),
+        report,
+    });
+}
+
+#[test]
+fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
+    use crate::usage::*;
+    assert_request(Operation::Usage {
+        after: Some(UsageCursor {
+            instance_id: "session-incarnation".into(),
+            revision: 42,
+        }),
+        wait_ms: MAX_WAIT_MS,
+    });
+    let mut report = UsageReport {
+        sequence: 17,
+        accounts: vec![AccountUsage {
+            account: UsageAccount {
+                provider_id: "provider".into(),
+                provider_name: "Provider".into(),
+                account_id: None,
+                account_label: None,
+                local_id: Some("credential-one".into()),
+            },
+            observed_at_ms: 123,
+            observation: UsageObservation::Available {
+                source_at_ms: None,
+                windows: vec![
+                    UsageWindow {
+                        id: "five-hour".into(),
+                        label: "Five hours".into(),
+                        unit: UsageUnit::Fraction {},
+                        used: Some(0.7),
+                        remaining: None,
+                        limit: None,
+                        resets_at_ms: Some(555),
+                        duration_seconds: Some(18000),
+                        notes: vec!["Model: fable".into(), "Shared with organization".into()],
+                        limited: Some(true),
+                        next_expiry_at_ms: None,
+                        observed_at_ms: Some(110),
+                    },
+                    UsageWindow {
+                        id: "credits".into(),
+                        label: "Credits".into(),
+                        unit: UsageUnit::Currency { code: "USD".into() },
+                        used: None,
+                        remaining: Some(2.5),
+                        limit: Some(10.0),
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                        notes: vec!["Combined budget".into()],
+                        limited: None,
+                        next_expiry_at_ms: None,
+                        observed_at_ms: Some(0),
+                    },
+                    UsageWindow {
+                        id: "model".into(),
+                        label: "Model requests".into(),
+                        unit: UsageUnit::Requests {},
+                        used: None,
+                        remaining: None,
+                        limit: Some(5.0),
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                        notes: vec![],
+                        limited: Some(false),
+                        next_expiry_at_ms: None,
+                        observed_at_ms: None,
+                    },
+                    UsageWindow {
+                        id: "banked".into(),
+                        label: "Banked resets".into(),
+                        unit: UsageUnit::Resets {},
+                        used: None,
+                        remaining: Some(2.0),
+                        limit: None,
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                        notes: vec!["Redemption cooldown: 30 minutes".into()],
+                        limited: None,
+                        next_expiry_at_ms: Some(777),
+                        observed_at_ms: None,
+                    },
+                ],
+            },
+        }],
+        active: vec![UsageSelection {
+            provider_id: "provider".into(),
+            account_id: None,
+            local_id: Some("credential-one".into()),
+        }],
+        version_requirement: Some(UsageVersionRequirement {
+            actual_version: Some("18.19.0".into()),
+            minimum_version: "19.4.0".into(),
+        }),
+    };
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
+    let mut second = report.accounts[0].clone();
+    second.account.local_id = Some("credential-two".into());
+    assert_ne!(
+        report.accounts[0].account.key("launch"),
+        second.account.key("launch")
+    );
+    assert_ne!(
+        second.account.key("launch"),
+        second.account.key("another-launch")
+    );
+    let mut known = second.account.clone();
+    known.account_id = Some("actual-account".into());
+    let mut same_known = known.clone();
+    same_known.local_id = Some("another-credential".into());
+    assert_eq!(known.key("launch"), same_known.key("another-launch"));
+    assert_eq!(
+        report.active[0].key("launch"),
+        report.accounts[0].account.key("launch")
+    );
+    report.accounts.push(second);
+    report.version_requirement.as_mut().unwrap().actual_version = None;
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
+    let mut invalid_version = report.clone();
+    invalid_version
+        .version_requirement
+        .as_mut()
+        .unwrap()
+        .minimum_version
+        .push('\n');
+    assert!(invalid_version.validate().is_err());
+    report.version_requirement = None;
+    assert_request(Operation::HarnessUsage {
+        launch_id: "launch".into(),
+        token: "secret".into(),
+        report: report.clone(),
+    });
+    let mut invalid = report;
+    if let UsageObservation::Available { windows, .. } = &mut invalid.accounts[0].observation {
+        windows[0].used = Some(f64::NAN);
+    }
+    let mut codec = Codec::new();
+    assert!(
+        codec
+            .encode_request(&Request::new(Operation::HarnessUsage {
+                launch_id: "launch".into(),
+                token: "secret".into(),
+                report: invalid
+            }))
+            .is_err()
+    );
+}
+
+#[test]
 fn outer_request_debug_never_serializes_push_capabilities_or_proofs() {
     for request in [
         PushRequest::Enroll {

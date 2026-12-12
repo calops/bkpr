@@ -389,6 +389,11 @@ impl Registry {
                 self.detach_client(&client, "detached");
                 Ok(Payload::Control(json!({"detached":true})))
             }
+            Operation::Usage { after, wait_ms } => self.request_usage(after, wait_ms, &|| {
+                client.is_active()
+                    && crate::transport::lifetime_connected(stream)
+                    && crate::transport::lifetime_connected(&client.lifetime)
+            }),
             Operation::Notifications { request } => self.request_notifications(request, &|| {
                 client.is_active()
                     && crate::transport::lifetime_connected(stream)

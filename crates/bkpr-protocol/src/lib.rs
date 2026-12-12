@@ -35,6 +35,7 @@ pub use recovery::*;
 mod session;
 pub use session::*;
 mod snapshot;
+pub mod usage;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 pub use snapshot::*;

@@ -64,6 +64,26 @@ impl Registry {
             "unsupported protocol version"
         );
         match request.operation {
+            Operation::HarnessUsage { launch_id, token, report } => {
+                let launch = self.inner.captures.lock().unwrap().lookup(&launch_id, &token)?;
+                harness::validate_callback(peer, &launch)?;
+                let lifetime = crate::control_lease::ProcessLifetime::observe(&launch.root)?;
+                let observed_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?.as_millis().try_into()?;
+                let prepared = super::usage::Service::prepare(bkpr_protocol::usage::UsageSource {
+                    launch_id,
+                    pane_id: launch.grant.pane_id.clone(),
+                    harness: launch.grant.kind,
+                    observed_at_ms,
+                    live: true,
+                    report,
+                })?;
+                let captures = self.inner.captures.lock().unwrap();
+                captures.authorize(&launch)?;
+                ensure!(lifetime.is_alive(), "usage reporting launch exited");
+                captures.usage.publish(prepared)?;
+                Ok(json!({"accepted":true}))
+            }
             Operation::Context {
                 pane_id: Some(pane_id),
             } => self.pane_context(&pane_id),
