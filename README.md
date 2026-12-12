@@ -97,13 +97,14 @@ and weekly windows use `5h` and `7d`; independent model scopes remain independen
 Banked resets show the reported count and next expiry, never a quota refill.
 Unknown (`?`) or elapsed (`past`) expiry does not change that count.
 
-Press `u` from the sidebar, then Enter or click a visible usage row to switch between
+When the card fits, press `u` from the sidebar, then Enter or click a visible usage row to switch between
 the summary and complete native details, including scope notes, account age and
 restriction facts. Arrows, Page Up/Down, Home/End and the wheel scroll; Esc returns
 to the tree. `󰋚` marks stale data and `󰌾` an actual native restriction.
 Account labels appear only when that provider has multiple accounts. Used-fraction
 indicators are green below 50%, yellow from 50% and red from 80%; unrelated or stale
 observations stay muted. Missing usage/reset times stay unknown, never zero or renewed.
+Quantity ages stay independent: updating another bucket, a reset time or the active account never renews an older measurement.
 Both sidebar cards are untitled and keep one row between them. Metric labels,
 amounts and progress tracks share column positions; narrow cards visibly mark
 clipped values rather than inventing amounts. Only the unfilled track is subdued.

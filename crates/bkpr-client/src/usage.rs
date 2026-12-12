@@ -12,8 +12,9 @@ use bkpr_tui_framework::{
     metric_card::{Icon, Layout, Row, Scroll, Viewport},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
     fmt::Write,
+    hash::BuildHasher,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -191,8 +192,35 @@ impl AccountIcon {
 }
 
 #[derive(Default)]
+struct IconSlots {
+    next: u32,
+    free: BTreeSet<u32>,
+}
+
+impl IconSlots {
+    fn allocate(&mut self) -> u32 {
+        self.free.pop_first().unwrap_or_else(|| {
+            let slot = self.next;
+            self.next += 1;
+            slot
+        })
+    }
+
+    fn release(&mut self, slot: u32) {
+        self.free.insert(slot);
+        while self.next > 0 && self.free.remove(&(self.next - 1)) {
+            self.next -= 1;
+        }
+    }
+}
+
+#[derive(Default)]
 struct AccountIcons {
     entries: Vec<AccountIcon>,
+    index: HashMap<u64, Vec<usize>>,
+    hasher: RandomState,
+    slots: HashMap<String, IconSlots>,
+    capacity: u32,
     epoch: u64,
     current: usize,
 }
@@ -202,9 +230,8 @@ impl AccountIcons {
         let current = keys.clone().count();
         if current == self.current
             && keys.clone().all(|key| {
-                self.entries
-                    .iter()
-                    .any(|entry| entry.seen == self.epoch && entry.key() == key)
+                self.position(key)
+                    .is_some_and(|position| self.entries[position].seen == self.epoch)
             })
         {
             return;
@@ -215,18 +242,23 @@ impl AccountIcons {
             .expect("account icon revision exhausted");
         self.current = current;
         for key in keys {
-            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key() == key) {
-                entry.seen = self.epoch;
+            if let Some(position) = self.position(key) {
+                self.entries[position].seen = self.epoch;
                 continue;
             }
-            let mut slot = 0;
-            while self
-                .entries
-                .iter()
-                .any(|entry| entry.provider_id == key.provider_id && entry.slot == slot)
-            {
-                slot += 1;
-            }
+            let slot = match self.slots.get_mut(key.provider_id) {
+                Some(slots) => slots.allocate(),
+                None => {
+                    let mut slots = IconSlots::default();
+                    let slot = slots.allocate();
+                    self.slots.insert(key.provider_id.into(), slots);
+                    slot
+                }
+            };
+            self.index
+                .entry(self.hasher.hash_one(key))
+                .or_default()
+                .push(self.entries.len());
             self.entries.push(AccountIcon {
                 provider_id: key.provider_id.into(),
                 account_id: key.account_id.map(str::to_owned),
@@ -241,24 +273,43 @@ impl AccountIcons {
             self.entries.sort_unstable_by_key(|entry| {
                 (entry.seen != self.epoch, std::cmp::Reverse(entry.seen))
             });
-            self.entries.truncate(retain);
+            for entry in self.entries.drain(retain..) {
+                self.slots
+                    .get_mut(entry.provider_id.as_str())
+                    .expect("retained provider slots")
+                    .release(entry.slot);
+            }
+            self.slots.retain(|_, slots| slots.next != 0);
+            self.index.clear();
+            for (position, entry) in self.entries.iter().enumerate() {
+                self.index
+                    .entry(self.hasher.hash_one(entry.key()))
+                    .or_default()
+                    .push(position);
+            }
         }
+        self.capacity = self
+            .slots
+            .values()
+            .map(|slots| slots.next)
+            .max()
+            .unwrap_or(0);
+    }
+
+    fn position(&self, key: UsageAccountKey<'_>) -> Option<usize> {
+        self.index
+            .get(&self.hasher.hash_one(key))?
+            .iter()
+            .copied()
+            .find(|&position| self.entries[position].key() == key)
     }
 
     fn slot(&self, key: UsageAccountKey<'_>) -> u32 {
-        self.entries
-            .iter()
-            .find(|entry| entry.key() == key)
-            .expect("reconciled account icon")
-            .slot
+        self.entries[self.position(key).expect("reconciled account icon")].slot
     }
 
     fn capacity(&self) -> u32 {
-        self.entries
-            .iter()
-            .map(|entry| entry.slot + 1)
-            .max()
-            .unwrap_or(0)
+        self.capacity
     }
 }
 
@@ -280,6 +331,7 @@ pub(crate) struct State {
     icon_palette: crate::project_colors::ProjectPalette,
     icon_palette_initialized: bool,
     disambiguating_icons: bool,
+    icons_dirty: bool,
     pub(crate) focused: bool,
 }
 
@@ -309,6 +361,7 @@ impl State {
             icon_palette: crate::project_colors::ProjectPalette::default(),
             icon_palette_initialized: false,
             disambiguating_icons: false,
+            icons_dirty: true,
             focused: false,
         }
     }
@@ -393,6 +446,7 @@ impl State {
         }
         self.warning_cursor = 0;
         self.snapshot = Some(snapshot);
+        self.icons_dirty = true;
         self.rebuild();
     }
     /// Claim each typed incompatibility once per current live launch and service incarnation.
@@ -484,24 +538,27 @@ impl State {
         for key in groups.keys() {
             *provider_counts.entry(key.provider_id).or_default() += 1;
         }
-        let was_disambiguating = self.disambiguating_icons;
-        self.disambiguating_icons = provider_counts.values().any(|count| *count > 1);
-        if self.disambiguating_icons {
-            self.account_icons.reconcile(
-                groups
-                    .keys()
-                    .copied()
-                    .filter(|key| provider_counts[key.provider_id] > 1),
-            );
-            if !self.icon_palette_initialized {
-                self.icon_palette.update(
-                    &bkpr_tui_framework::ColorProbe::default(),
-                    self.account_icons.capacity(),
+        if self.icons_dirty {
+            let was_disambiguating = self.disambiguating_icons;
+            self.disambiguating_icons = provider_counts.values().any(|count| *count > 1);
+            if self.disambiguating_icons {
+                self.account_icons.reconcile(
+                    groups
+                        .keys()
+                        .copied()
+                        .filter(|key| provider_counts[key.provider_id] > 1),
                 );
-                self.icon_palette_initialized = true;
+                if !self.icon_palette_initialized {
+                    self.icon_palette.update(
+                        &bkpr_tui_framework::ColorProbe::default(),
+                        self.account_icons.capacity(),
+                    );
+                    self.icon_palette_initialized = true;
+                }
+            } else if was_disambiguating {
+                self.account_icons.reconcile(std::iter::empty());
             }
-        } else if was_disambiguating {
-            self.account_icons.reconcile(std::iter::empty());
+            self.icons_dirty = false;
         }
         let filter = snapshot.selection_filter(self.focused_launch.as_deref());
         self.rows.clear();
@@ -509,7 +566,7 @@ impl State {
         for (key, observations) in &groups {
             let &(source, usage) = observations
                 .iter()
-                .max_by_key(|(source, usage)| observation_order(source, usage))
+                .max_by_key(|(source, usage)| observation_order(source, usage, None, now_ms))
                 .expect("nonempty account group");
             let multiple = provider_counts[key.provider_id] > 1;
             let mut icon = provider_icon(key.provider_id);
@@ -558,9 +615,9 @@ impl State {
                     windows: reported, ..
                 } = &usage.observation
                 {
-                    let order = observation_order(source, usage);
-                    let observed_at = order.0;
                     for window in reported {
+                        let order = observation_order(source, usage, Some(window), now_ms);
+                        let observed_at = order.0;
                         let entry =
                             windows
                                 .entry(&window.id)
@@ -727,14 +784,25 @@ impl State {
     }
 }
 
-fn observation_order<'a>(source: &'a UsageSource, usage: &AccountUsage) -> (u64, bool, &'a str) {
-    let observed_at = match &usage.observation {
-        bkpr_protocol::usage::UsageObservation::Available { source_at_ms, .. } => {
-            source_at_ms.unwrap_or(usage.observed_at_ms)
-        }
-        bkpr_protocol::usage::UsageObservation::Unavailable { .. } => usage.observed_at_ms,
-    };
-    source.freshness_key(observed_at)
+fn observation_order<'a>(
+    source: &'a UsageSource,
+    usage: &AccountUsage,
+    window: Option<&UsageWindow>,
+    now_ms: u64,
+) -> (u64, bool, &'a str) {
+    let observed_at = window
+        .and_then(|window| window.observed_at_ms)
+        .unwrap_or_else(|| match &usage.observation {
+            bkpr_protocol::usage::UsageObservation::Available { source_at_ms, .. } => {
+                source_at_ms.unwrap_or(usage.observed_at_ms)
+            }
+            bkpr_protocol::usage::UsageObservation::Unavailable { .. } => usage.observed_at_ms,
+        });
+    source.freshness_key(if observed_at <= now_ms {
+        observed_at
+    } else {
+        0
+    })
 }
 
 fn unix_ms() -> u64 {
@@ -927,6 +995,7 @@ mod tests {
                                 notes: vec![],
                                 limited: None,
                                 next_expiry_at_ms: None,
+                                observed_at_ms: None,
                             })
                             .collect(),
                     },
@@ -934,6 +1003,193 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn account_icon_slots_survive_reordering_retirement_and_provider_local_reuse() {
+        let identities: Vec<_> = (0..500).map(|id| format!("opaque-{id:04}")).collect();
+        let keys: Vec<_> = identities
+            .iter()
+            .map(|identity| UsageAccountKey {
+                provider_id: "anthropic",
+                account_id: Some(identity),
+                launch_id: None,
+                local_id: None,
+            })
+            .collect();
+        let mut icons = AccountIcons::default();
+        icons.reconcile(keys.iter().copied());
+        let anchor = *keys.last().unwrap();
+        let anchor_slot = icons.slot(anchor);
+        icons.reconcile(keys.iter().rev().copied());
+        assert_eq!(icons.slot(anchor), anchor_slot);
+        icons.reconcile(std::iter::once(anchor));
+        assert_eq!(icons.slot(anchor), anchor_slot);
+        assert!(icons.entries.len() - icons.current <= 256);
+        let newcomer = UsageAccountKey {
+            provider_id: "anthropic",
+            account_id: Some("new-native-account"),
+            launch_id: None,
+            local_id: None,
+        };
+        let other_provider = UsageAccountKey {
+            provider_id: "openai",
+            ..newcomer
+        };
+        icons.reconcile([anchor, newcomer, other_provider].into_iter());
+        assert_eq!(icons.slot(anchor), anchor_slot);
+        assert_ne!(icons.slot(anchor), icons.slot(newcomer));
+        assert!(icons.entries.len() - icons.current <= 256);
+        icons.reconcile(std::iter::empty());
+        assert!(icons.entries.len() <= 256);
+        icons.reconcile(std::iter::once(newcomer));
+        assert!(icons.capacity() > icons.slot(newcomer));
+    }
+
+    #[test]
+    fn legacy_unknown_or_future_source_clocks_do_not_mask_known_window_samples() {
+        for invalid in [0, 125_001] {
+            let mut first = source("first", Some("account"), &["5h"]);
+            let mut second = source("second", Some("account"), &["5h"]);
+            let UsageObservation::Available {
+                source_at_ms,
+                windows,
+            } = &mut first.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            *source_at_ms = Some(invalid);
+            windows[0].used = Some(0.2);
+            windows[0].remaining = None;
+            let UsageObservation::Available { windows, .. } =
+                &mut second.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].used = Some(0.4);
+            windows[0].remaining = None;
+            windows[0].observed_at_ms = Some(2_000);
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![first, second],
+            });
+            state.rebuild_at(125_000, Instant::now());
+            assert!(state.summary.iter().any(|row| row.value == "40%"));
+        }
+    }
+
+    #[test]
+    fn sparse_bucket_updates_keep_each_quantity_winner_age_source_and_deadline() {
+        let now_ms = 125_000;
+        for sample in [Some(1_000), Some(0), Some(now_ms + 1), None] {
+            for reverse in [false, true] {
+                for live in [false, true] {
+                    let mut first = source("first", Some("account"), &["5h", "1d"]);
+                    let mut second = source("second", Some("account"), &["5h"]);
+                    first.report.accounts[0].observed_at_ms = 3_000;
+                    second.report.accounts[0].observed_at_ms = 2_000;
+                    let UsageObservation::Available {
+                        source_at_ms,
+                        windows,
+                    } = &mut first.report.accounts[0].observation
+                    else {
+                        unreachable!()
+                    };
+                    *source_at_ms = Some(3_000);
+                    windows[0].used = Some(0.2);
+                    windows[0].remaining = None;
+                    windows[0].duration_seconds = Some(18_000);
+                    windows[0].observed_at_ms = sample;
+                    windows[0].resets_at_ms = Some(400_000);
+                    windows[1].used = Some(0.7);
+                    windows[1].duration_seconds = Some(86_400);
+                    windows[1].observed_at_ms = Some(3_000);
+                    let UsageObservation::Available { windows, .. } =
+                        &mut second.report.accounts[0].observation
+                    else {
+                        unreachable!()
+                    };
+                    windows[0].used = Some(0.4);
+                    windows[0].remaining = None;
+                    windows[0].duration_seconds = Some(18_000);
+                    windows[0].observed_at_ms = Some(2_000);
+                    windows[0].resets_at_ms = Some(500_000);
+                    second.live = live;
+                    let mut sources = vec![first, second];
+                    if reverse {
+                        sources.reverse();
+                    }
+                    let mut state = State::default();
+                    state.focus(Some("first"));
+                    state.update(UsageSnapshot {
+                        instance_id: "one".into(),
+                        revision: 1,
+                        sources,
+                    });
+                    state.rebuild_at(now_ms, Instant::now());
+                    let legacy = sample.is_none();
+                    let row = state.summary.iter().find(|row| row.label == "5h").unwrap();
+                    assert_eq!(row.value, if legacy { "20%" } else { "40%" });
+                    assert!(
+                        matches!(row.clock, Some(Clock::Reset(Some(at))) if at == if legacy { 400_000 } else { 500_000 })
+                    );
+                    assert_eq!(
+                        row.role,
+                        if legacy || live {
+                            Role::Base
+                        } else {
+                            Role::Muted
+                        }
+                    );
+                    assert!(!row.deemphasized);
+                    let age = state
+                        .rows
+                        .iter()
+                        .find(|row| matches!(row.clock, Some(Clock::Observation(_))))
+                        .unwrap();
+                    assert!(
+                        matches!(age.clock, Some(Clock::Observation(at)) if at == if legacy { 3_000 } else { 2_000 })
+                    );
+                    assert_eq!(age.value, "2m ago");
+                    assert!(state.summary.iter().any(|row| row.label == "1d"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_unknown_and_future_sample_ages_do_not_fall_back_to_account_receipt() {
+        for sample in [Some(0), Some(125_001), None] {
+            let mut reported = source("first", Some("account"), &["5h"]);
+            let UsageObservation::Available { windows, .. } =
+                &mut reported.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].observed_at_ms = sample;
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![reported],
+            });
+            state.rebuild_at(125_000, Instant::now());
+            let age = state
+                .rows
+                .iter()
+                .find(|row| matches!(row.clock, Some(Clock::Observation(_))))
+                .unwrap();
+            assert_eq!(
+                age.value,
+                if sample.is_none() {
+                    "2m ago"
+                } else {
+                    "Age unknown"
+                }
+            );
+        }
+    }
+
     #[test]
     fn canonical_account_icon_hues_survive_focus_labels_reordering_and_single_account_restoration()
     {
@@ -1515,6 +1771,7 @@ mod tests {
             notes: vec![],
             limited: None,
             next_expiry_at_ms: None,
+            observed_at_ms: None,
         };
         assert_eq!(amount(&window, false), "-5/0 credits left");
         assert_eq!(window.used_fraction(), None);

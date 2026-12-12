@@ -223,28 +223,40 @@ impl Columns {
         let icon = (icon.min(usize::from(width))) as u16;
         let trailing = (width / 4).clamp(5, 6).min(width.saturating_sub(icon + 1));
         let caption = caption.min(usize::from((width / 3).max(2))) as u16;
+        let has_value = value > 0;
         let value = value.min(usize::from(
             width.saturating_sub(icon + caption + trailing + 3),
         )) as u16;
-        let column = |x, width| Rect {
-            x: bounds.x + x,
-            y: 0,
-            width,
-            height: 1,
+        let column = |x: u16, width: u16| {
+            let x = x.min(bounds.width);
+            Rect {
+                x: bounds.x + x,
+                y: 0,
+                width: width.min(bounds.width - x),
+                height: 1,
+            }
         };
         let caption_x = icon + u16::from(icon > 0);
         let value_x = caption_x + caption + 1;
         let track_x = value_x + value + 1;
         let trailing_x = width - trailing;
         let track = trailing_x.saturating_sub(track_x + 1);
-        Self {
+        let mut columns = Self {
             icon: column(0, icon),
             caption: column(caption_x, caption),
             value: column(value_x, value),
             track: column(track_x, if track >= 4 { track } else { 0 }),
             trailing: column(trailing_x, trailing),
             gauge_caption: gauge_caption.min(usize::from(width.saturating_sub(4))) as u16,
+        };
+        if has_value && columns.value.width == 0 && width > 0 {
+            columns.icon = column(0, icon.min(width - 1));
+            columns.caption = column(width, 0);
+            columns.value = column(width - 1, 1);
+            columns.track = column(width, 0);
+            columns.trailing = column(width, 0);
         }
+        columns
     }
 }
 
@@ -705,6 +717,73 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn compact_metrics_never_overwrite_the_rim_at_admitted_narrow_widths() {
+        for width in 4..=22 {
+            for glyph in ["X", "界"] {
+                let size = bkpr_protocol::Size {
+                    cols: width,
+                    rows: 3,
+                    cell_width: 10,
+                    cell_height: 20,
+                };
+                let popup = popup::Layout::new(Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: 3,
+                })
+                .unwrap();
+                let body = popup.body();
+                let mut frame = crate::blank(size);
+                for row in &mut frame.rows {
+                    for cell in &mut row.cells {
+                        cell.text = "│".into();
+                    }
+                }
+                paint(
+                    &mut frame,
+                    &Theme::default(),
+                    Layout::new(popup, 1, Viewport::default()),
+                    [Row::Metric {
+                        deemphasized: false,
+                        icon: Icon {
+                            glyph,
+                            role: Role::Info,
+                            color: None,
+                        },
+                        label: "5h",
+                        value: "25%",
+                        value_role: Role::Base,
+                        gauge_role: Role::Success,
+                        state: "",
+                        state_role: Role::Base,
+                        fraction: None,
+                        trailing: "?",
+                        trailing_role: Role::Base,
+                        role: Role::Base,
+                    }],
+                );
+                for (y, row) in frame.rows.iter().enumerate() {
+                    for (x, cell) in row.cells.iter().enumerate() {
+                        if x < usize::from(body.x)
+                            || x >= usize::from(body.x + body.width)
+                            || y != usize::from(body.y)
+                        {
+                            assert_eq!(
+                                cell.text, "│",
+                                "metric escaped {width}-column body at {x},{y}"
+                            );
+                        }
+                    }
+                }
+                if width == 4 {
+                    assert_eq!(frame.rows[1].cells[2].text, "…");
+                }
+            }
+        }
+    }
+
     #[test]
     fn eighteen_body_cells_keep_resets_count_and_complete_numeric_countdowns() {
         let width = 18 + 22 - popup::Layout::body_width(22);
