@@ -205,11 +205,50 @@ impl Theme {
             self.style(role)
         }
     }
-    /// Resolve a catalog ink only with positive truecolor and a known face.
-    pub(crate) fn icon_ink(&self, source: [u8; 3], face: ColorSource) -> Option<[u8; 3]> {
+    /// Blend visible foreground halfway toward its actual face when both colors and truecolor
+    /// are known; otherwise retain native hues and request faint text. Apply once after styling.
+    pub fn deemphasize(&self, style: &mut Style) {
+        let (ink, face) = if style.inverse {
+            (
+                self.known_color(style.background_source, self.evidence.background),
+                self.known_color(style.foreground_source, self.evidence.foreground),
+            )
+        } else {
+            (
+                self.known_color(style.foreground_source, self.evidence.foreground),
+                self.known_color(style.background_source, self.evidence.background),
+            )
+        };
+        let (Some(ink), Some(face)) = (ink, face) else {
+            style.faint = true;
+            return;
+        };
+        if !self.evidence.truecolor {
+            style.faint = true;
+            return;
+        }
+        let rgb = palette::Mix::mix(
+            palette::Srgb::from(ink).into_format::<f64>(),
+            palette::Srgb::from(face).into_format::<f64>(),
+            0.5,
+        )
+        .into_format::<u8>()
+        .into();
+        if style.inverse {
+            style.background = rgb;
+            style.background_source = ColorSource::Rgb(rgb);
+        } else {
+            style.foreground = rgb;
+            style.foreground_source = ColorSource::Rgb(rgb);
+        }
+    }
+
+    /// Resolve catalog/native palette ink only with positive truecolor and known colors.
+    pub(crate) fn icon_ink(&self, source: ColorSource, face: ColorSource) -> Option<[u8; 3]> {
         if !self.evidence.truecolor {
             return None;
         }
+        let source = self.known_color(source, self.evidence.foreground)?;
         let background = self.known_color(face, self.evidence.background)?;
         let mut inks = self.icon_inks.lock().unwrap();
         let key = (source, background);
@@ -260,6 +299,59 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deemphasis_uses_actual_face_and_keeps_native_fallback_hues() {
+        let mut theme = Theme::default();
+        let mut probe = ColorProbe {
+            truecolor: true,
+            background: Some([1, 2, 3]),
+            ..Default::default()
+        };
+        let policy = |_: &ColorProbe| ThemeStyles {
+            base: std::array::from_fn(|_| default_style()),
+            selected: std::array::from_fn(|_| default_style()),
+            panel: std::array::from_fn(|_| default_style()),
+        };
+        theme.update(&probe, 0, policy);
+        let mut original = default_style();
+        original.foreground = [200, 100, 40];
+        original.foreground_source = ColorSource::Rgb(original.foreground);
+        original.background = [20, 40, 60];
+        original.background_source = ColorSource::Rgb(original.background);
+        for inverse in [false, true] {
+            let mut style = original.clone();
+            style.inverse = inverse;
+            theme.deemphasize(&mut style);
+            assert_eq!(style.inverse, inverse);
+            let ink = if inverse {
+                style.background
+            } else {
+                style.foreground
+            };
+            for (actual, expected) in ink.into_iter().zip([110_u8, 70, 50]) {
+                assert!(actual.abs_diff(expected) <= 1);
+            }
+            if inverse {
+                assert_eq!(style.foreground_source, original.foreground_source);
+            } else {
+                assert_eq!(style.background_source, original.background_source);
+            }
+        }
+        for truecolor in [false, true] {
+            probe.truecolor = truecolor;
+            probe.background = None;
+            theme.update(&probe, 0, policy);
+            let mut style = original.clone();
+            if truecolor {
+                style.background_source = ColorSource::Default;
+            }
+            theme.deemphasize(&mut style);
+            assert!(style.faint);
+            assert_eq!(style.foreground_source, original.foreground_source);
+            assert_eq!(style.foreground, original.foreground);
+        }
+    }
+
     #[test]
     fn policy_is_called_once_per_color_evidence_not_graphics_metadata() {
         let mut theme = Theme::default();

@@ -22,7 +22,16 @@
 
 ## Unreleased
 
+### Features
+
+- Show passive provider usage limits above the sidebar key hints through one shared fancy/plain popup, bounded to the sidebar. Preserve provider icons, conditional account labels, every reported window and complete native scope notes/restriction state. Use relative reset countdowns, one honest account age and caller-configurable 50/80%-used semantic bar colors. Keep unrelated/stale rates muted and support keyboard/mouse scrolling (#210).
+- Warn once per live harness launch when native usage reports a version/API requirement, retaining read-only Details and explicit unknown versions without changing installed programs or settings (#210).
+
 ### Bug Fixes
+
+- Prefer newer native quota observations over older live publishers; keep selected retired data stale and muted.
+- Keep fresh quota severity colors without a native relevance filter; provider-only selections mute other providers without inventing account association.
+- Compact sidebar quotas to one normalized icon/amount/time row per native window, with complete facts behind shared summary/details disclosure. Keep banked-reset inventory and next expiry distinct from refill. Use untitled full-width cards with a one-row gap, aligned amount/track columns, subdued unfilled tracks and the source provider icon on Resets rows (#210).
 
 - Include the release tag in downloadable APK and macOS package filenames so different versions can coexist.
 - Publish optimized, non-debuggable Android APKs with the existing signing identity and lowercase `bkpr` launcher label.

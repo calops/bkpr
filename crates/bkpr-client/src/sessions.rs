@@ -182,6 +182,7 @@ struct Session {
     registry: Option<Pump<RegistryUpdate>>,
     notifications: Option<crate::observation::Observer<bkpr_protocol::NotificationPage>>,
     catalog: Option<crate::observation::Observer<crate::catalog_updates::Update>>,
+    usage: Option<crate::observation::Observer<bkpr_protocol::usage::UsageSnapshot>>,
     notifications_attempted: bool,
     phase: Phase,
     status: String,
@@ -213,6 +214,7 @@ impl Session {
             registry: None,
             notifications: None,
             catalog: None,
+            usage: None,
             notifications_attempted: false,
             phase: Phase::Queued,
             status: "queued".into(),
@@ -948,6 +950,7 @@ impl Coordinator {
         session.registry.take();
         session.notifications.take();
         session.catalog.take();
+        session.usage.take();
         self.desktop.cancel_channels(crate::tree::Owner {
             slot: index,
             generation: session.generation,
@@ -1542,6 +1545,10 @@ impl Coordinator {
                         Ok(catalog) => session.catalog = Some(catalog),
                         Err(error) => app.chat.catalog_error(&error),
                     }
+                    match crate::usage_updates::start(app.socket.clone()) {
+                        Ok(observer) => session.usage = Some(observer),
+                        Err(error) => app.usage.unavailable(&format!("{error:#}")),
+                    }
                     session.app = Some(app);
                     session.failures = 0;
                     session.ever_active = true;
@@ -1638,6 +1645,22 @@ impl Coordinator {
                 .and_then(|catalog| catalog.next())
             {
                 self.apply_channel_catalog(index, update);
+            }
+            if let Some(update) = self.sessions[index]
+                .usage
+                .as_mut()
+                .and_then(|usage| usage.next())
+            {
+                let session = &mut self.sessions[index];
+                if let Some(app) = &mut session.app {
+                    match update {
+                        Ok(snapshot) => app.accept_usage(snapshot),
+                        Err(error) => {
+                            session.usage.take();
+                            app.usage.unavailable(&format!("{error:#}"));
+                        }
+                    }
+                }
             }
         }
         self.complete_channel_activation(size)?;
@@ -1778,6 +1801,10 @@ impl Coordinator {
                     .map(|observer| observer.wake.as_raw_fd()),
                 session
                     .notifications
+                    .as_ref()
+                    .map(|observer| observer.wake.as_raw_fd()),
+                session
+                    .usage
                     .as_ref()
                     .map(|observer| observer.wake.as_raw_fd()),
                 session

@@ -444,13 +444,11 @@ impl Materials {
         }
         let (x, y) = layout.origin;
         let [x, y, cw64, ch64] = [i64::from(x), i64::from(y), i64::from(cw), i64::from(ch)];
-        let dimensions = layout.dimensions;
-        let [width, height] = [dimensions.width, dimensions.height].map(i64::from);
+        let [width, height] = [layout.dimensions.width, layout.dimensions.height].map(i64::from);
         let seam = i64::from(vertical_inset(cw, ch));
-        let outer = layout.outer;
         graphics.decorate_window_with_geometry(
             frame,
-            outer,
+            layout.outer,
             self.0,
             base,
             &[],
@@ -462,10 +460,10 @@ impl Materials {
                     (y + height) * ch64 - seam,
                 ],
                 clip_px: [
-                    u32::from(outer.x) * cw,
-                    u32::from(outer.y) * ch,
-                    (u32::from(outer.x) + u32::from(outer.width)) * cw,
-                    (u32::from(outer.y) + u32::from(outer.height)) * ch,
+                    u32::from(layout.outer.x) * cw,
+                    u32::from(layout.outer.y) * ch,
+                    (u32::from(layout.outer.x) + u32::from(layout.outer.width)) * cw,
+                    (u32::from(layout.outer.y) + u32::from(layout.outer.height)) * ch,
                 ],
             },
         )
@@ -662,7 +660,9 @@ impl<'a> RenderContext<'a> {
         let ink = self.theme.style(Role::Info);
         // The graphical face uses the same fill below the glyph; the cell
         // backgrounds in that mode show the underlay through the rounded seams.
-        let rgb = self.theme.icon_ink(icon.color, self.fill.1);
+        let rgb = self
+            .theme
+            .icon_ink(ColorSource::Rgb(icon.color), self.fill.1);
         for cell in span {
             cell.style.foreground = rgb.unwrap_or(ink.foreground);
             cell.style.foreground_source = rgb.map_or(ink.foreground_source, ColorSource::Rgb);
