@@ -8004,6 +8004,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 image_surface.frame.placements.clear();
             }
             if let Some(layout) = app.usage_layout(size) {
+                app.usage.update_icon_palette(ui_colors);
                 app.usage.tick(layout, Instant::now());
                 crate::appearance::update_guide_theme(&mut usage_theme, ui_colors, None);
                 usage_surface.metrics(
