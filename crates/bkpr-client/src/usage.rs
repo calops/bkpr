@@ -677,7 +677,7 @@ impl State {
             let class = *classes.entry(signature).or_insert_with(|| {
                 let class = reports.len();
                 reports.push(SummaryReport {
-                    representative: index,
+                    anchor: index,
                     source,
                     usage,
                     last_launch: &source.launch_id,
@@ -696,13 +696,17 @@ impl State {
             let folded = summary_class[index]
                 .map(|class| &reports[class])
                 .filter(|report| report.agents > 1);
-            if folded.is_some_and(|report| report.representative != index) {
+            if folded.is_some_and(|report| report.anchor != index) {
                 continue;
             }
             let &(source, usage) = observations
                 .iter()
                 .max_by_key(|(source, usage)| observation_order(source, usage, None, now_ms))
                 .expect("nonempty account group");
+            let display_observation = folded.map(|report| (report.source, report.usage));
+            let observations = display_observation
+                .as_ref()
+                .map_or(observations.as_slice(), std::slice::from_ref);
             let multiple = provider_counts[key.provider_id] > 1;
             let (name, brand) = provider_brand(usage);
             let icon = if folded.is_some() {
@@ -914,7 +918,8 @@ impl Relevance<'_> {
 }
 
 struct SummaryReport<'a> {
-    representative: usize,
+    // The first canonical key anchors the section; fresher members can supply its data.
+    anchor: usize,
     source: &'a UsageSource,
     usage: &'a AccountUsage,
     last_launch: &'a str,
@@ -939,7 +944,6 @@ impl<'a> SummaryReport<'a> {
         if observation_order(source, usage, None, now_ms)
             > observation_order(self.source, self.usage, None, now_ms)
         {
-            self.representative = index;
             self.source = source;
             self.usage = usage;
         }
@@ -2106,6 +2110,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn staggered_refresh_keeps_equivalent_group_anchored_and_shows_divergence() {
+        let now_ms = 1_000_000;
+        let mut sources = Vec::new();
+        for (launch, amount, reset, observed) in [
+            ("a", 0.25, 1_900_001, 999_100),
+            ("b", 0.75, 1_900_002, 999_050),
+            ("c", 0.25, 1_900_003, 999_000),
+        ] {
+            let mut source = source(launch, None, &["5h"]);
+            let account = &mut source.report.accounts[0];
+            account.observed_at_ms = observed;
+            let UsageObservation::Available { windows, .. } = &mut account.observation else {
+                unreachable!()
+            };
+            windows[0].remaining = Some(amount);
+            windows[0].resets_at_ms = Some(reset);
+            windows[0].duration_seconds = Some(18_000);
+            sources.push(source);
+        }
+        let mut state = State::default();
+        let mut snapshot = UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources,
+        };
+        let project = |state: &mut State, snapshot: &UsageSnapshot| {
+            state.update(snapshot.clone());
+            state.rebuild_at(now_ms, Instant::now());
+            state
+                .summary
+                .iter()
+                .filter_map(|row| match row.clock {
+                    Some(Clock::Reset(Some(at))) => Some((row.value.clone(), at)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            project(&mut state, &snapshot),
+            [("75%".into(), 1_900_001), ("25%".into(), 1_900_002)]
+        );
+        assert_eq!(state.len(), 4);
+
+        snapshot.revision += 1;
+        snapshot.sources[2].report.accounts[0].observed_at_ms = 999_200;
+        assert_eq!(
+            project(&mut state, &snapshot),
+            [("75%".into(), 1_900_003), ("25%".into(), 1_900_002)]
+        );
+        assert_eq!(state.len(), 4);
+
+        snapshot.revision += 1;
+        let UsageObservation::Available { windows, .. } =
+            &mut snapshot.sources[2].report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].remaining = Some(0.5);
+        assert_eq!(
+            project(&mut state, &snapshot),
+            [
+                ("75%".into(), 1_900_001),
+                ("25%".into(), 1_900_002),
+                ("50%".into(), 1_900_003)
+            ]
+        );
+        assert_eq!(state.len(), 7);
+
+        snapshot.revision += 1;
+        let UsageObservation::Available { windows, .. } =
+            &mut snapshot.sources[0].report.accounts[0].observation
+        else {
+            unreachable!()
+        };
+        windows[0].remaining = Some(0.5);
+        assert_eq!(
+            project(&mut state, &snapshot),
+            [("50%".into(), 1_900_003), ("25%".into(), 1_900_002)]
+        );
+        assert_eq!(state.len(), 4);
     }
 
     #[test]
