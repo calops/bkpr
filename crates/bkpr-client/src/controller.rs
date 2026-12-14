@@ -1163,6 +1163,7 @@ struct NativeRowContext<'a> {
     projects: &'a crate::project_colors::ProjectSlots,
     known: Option<&'a PaneSnapshot>,
     width: u16,
+    status_width: u16,
     workspace_chat: Option<char>,
     row: u16,
     highlighted: bool,
@@ -1212,6 +1213,12 @@ impl<'a> SidebarRows<'a> {
             width,
             scrollbar,
         }
+    }
+
+    fn status_width(&self) -> u16 {
+        // Nerd glyphs occupy one text cell but need a blank cell to draw at full width.
+        self.width
+            .saturating_sub(u16::from(self.scrollbar.is_some()))
     }
 
     fn iter(&self) -> impl Iterator<Item = (usize, &'a crate::tree::TreeRow, Rect, bool)> + '_ {
@@ -1274,6 +1281,7 @@ fn native_row_label(
         projects,
         known,
         width,
+        status_width,
         workspace_chat,
         row,
         highlighted,
@@ -1290,7 +1298,12 @@ fn native_row_label(
                 .filter(|pane| pane.workspace_id.as_ref() == Some(&workspace.id))
                 .filter_map(|pane| pane.project.as_ref())
                 .filter_map(|project| project.ci.as_ref());
-            let available = width.saturating_sub(entry.content_column());
+            let available = if workspace_chat.is_some() {
+                status_width
+            } else {
+                width
+            }
+            .saturating_sub(entry.content_column());
             let caption_width = if workspace_chat.is_some() {
                 // Leave a word gap before the glyph when there is room. The
                 // glyph itself ends the text row, just like a pane status.
@@ -1395,6 +1408,12 @@ fn native_row_label(
                 },
                 slot,
             });
+            let width =
+                if pane.status == PaneStatus::Running && harness_status(pane, known).is_some() {
+                    status_width
+                } else {
+                    width
+                };
             let (text, title) = sidebar_pane_label(
                 pane,
                 known,
@@ -1558,6 +1577,7 @@ fn render_chrome(
         }
     }
     let row_width = rows.width;
+    let status_width = rows.status_width();
     for (index, entry, bounds, highlighted) in rows.iter() {
         let Some(session) = tree.session(entry.owner) else {
             continue;
@@ -1566,7 +1586,7 @@ fn render_chrome(
         let plate = highlighted
             && tree_popup.is_some_and(|(_, background)| matches!(background, ColorSource::Rgb(_)));
         let selected = tree.active && entry.target.is_some() && entry.target == tree.cursor;
-        let chat_column = workspace_chat_column(entry, row_width);
+        let chat_column = workspace_chat_column(entry, status_width);
         let (mut label, marker_x) = match entry.kind {
             crate::tree::Kind::Session => (
                 session_caption(
@@ -1591,6 +1611,7 @@ fn render_chrome(
                         entry,
                         known,
                         width: row_width,
+                        status_width,
                         workspace_chat: chat_column.map(|_| {
                             if tree.channel_attention(entry) {
                                 '\u{f0b7a}'
@@ -1727,6 +1748,7 @@ pub(crate) fn theme_tree_chrome(
         });
     }
     let row_width = rows.width;
+    let status_width = rows.status_width();
     if let Some(thumb) = rows.scrollbar.clone() {
         let track = Rect {
             x: row_width,
@@ -1840,7 +1862,7 @@ pub(crate) fn theme_tree_chrome(
             rect: row_rect,
             role,
         });
-        if let Some(column) = workspace_chat_column(entry, row_width)
+        if let Some(column) = workspace_chat_column(entry, status_width)
             && tree.channel_attention(entry)
         {
             spans.push(RoleSpan {
@@ -2013,10 +2035,13 @@ pub(crate) fn theme_tree_chrome(
                     role: harness_role(harness.kind),
                 });
             }
-            if let Some(status) = harness_status(pane, known) {
+            if let Some(status) = harness_status(pane, known)
+                && pane.status == PaneStatus::Running
+                && entry.content_column() < status_width
+            {
                 spans.push(RoleSpan {
                     rect: Rect {
-                        x: sidebar_status_column(row_width),
+                        x: sidebar_status_column(status_width),
                         y: row,
                         width: 1,
                         height: 1,
@@ -2925,7 +2950,7 @@ mod tests {
                 .find(|(target, _)| target.owner == FIXTURE_OWNER && target.node == workspace)
                 .unwrap()
                 .1;
-            let col = sidebar.width - 1 - u16::from(scrolled);
+            let col = sidebar.width - 1 - 2 * u16::from(scrolled);
             let col = usize::from(col);
             let row = usize::from(row);
             let cells = &surface.frame.rows;
@@ -2940,19 +2965,14 @@ mod tests {
                     .find(|pane| pane.cells[col].text == "\u{f0150}")
                     .expect("visible pane uses the same status column");
                 assert_eq!(pane.cells[col].width, 1);
-                if scrolled {
-                    assert!(matches!(pane.cells[col + 1].text.as_str(), "┃" | "│"));
-                } else {
-                    assert_eq!(pane.cells[col + 1].text, right.text);
-                }
+                assert_eq!(pane.cells[col + 1].text, " ");
             } else {
                 assert_eq!(cells[row].cells[col - 2].text, "●");
                 assert_eq!(cells[row].cells[col - 1].text, " ");
             }
+            assert_eq!(right.text, " ");
             if scrolled {
-                assert!(matches!(right.text.as_str(), "┃" | "│"));
-            } else {
-                assert_eq!(right.text, " ");
+                assert!(matches!(cells[row].cells[col + 2].text.as_str(), "┃" | "│"));
             }
         }
     }
