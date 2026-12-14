@@ -26,8 +26,8 @@ pub enum Row<'a> {
         label: &'a str,
         /// Trusted single-line value.
         value: &'a str,
-        /// Keep one cell clear after a value whose glyphs need space from the rim.
-        inset_value: bool,
+        /// Optional badge glyph and independent emphasis for the trailing value.
+        badge: Option<Badge<'a>>,
         /// Caller-selected semantic ink.
         role: Role,
     },
@@ -71,6 +71,15 @@ pub enum Row<'a> {
         /// Caption ink, independent of every other metric column.
         role: Role,
     },
+}
+
+/// An identifying glyph after a right-aligned value, inset from the rim when it fits.
+#[derive(Clone, Copy, Debug)]
+pub struct Badge<'a> {
+    /// Trusted single-line glyph. Omitted before clipping the associated value.
+    pub glyph: &'a str,
+    /// Deemphasize the badge and its value independently of the caption.
+    pub deemphasized: bool,
 }
 
 /// Navigation intent shared by keyboard and pointer callers.
@@ -289,25 +298,63 @@ where
                 icon,
                 label: caption,
                 value,
-                inset_value,
+                badge,
                 role,
                 ..
             } => {
-                let inset = u16::from(inset_value && !value.is_empty() && bounds.width > 1);
-                let right = bounds.width - inset;
-                let (_, width) = caption_prefix(value, right);
+                let value_width = badge.map_or(0, |_| text_width(value));
+                let glyph_width = badge
+                    .map(|badge| text_width(badge.glyph))
+                    .filter(|&width| {
+                        width > 0 && value_width + width + 2 <= usize::from(bounds.width)
+                    })
+                    .unwrap_or(0) as u16;
+                let suffix = if glyph_width > 0 { glyph_width + 2 } else { 0 };
+                let right = bounds.width - suffix;
+                let width = if badge.is_some() {
+                    value_width.min(usize::from(right)) as u16
+                } else {
+                    caption_prefix(value, right).1
+                };
                 let value_bounds = Rect {
                     x: bounds.x + right - width,
                     width,
                     ..bounds
                 };
-                label(cells, theme, value_bounds, value, role, 0);
-                let mut caption_bounds = Rect {
-                    width: bounds
-                        .width
-                        .saturating_sub(width + inset + u16::from(width > 0)),
+                if let Some(badge) = badge {
+                    clipped_label(cells, theme, value_bounds, value, role);
+                    if glyph_width > 0 {
+                        label(
+                            cells,
+                            theme,
+                            Rect {
+                                x: bounds.x + right + 1,
+                                width: glyph_width,
+                                ..bounds
+                            },
+                            badge.glyph,
+                            role,
+                            0,
+                        );
+                    }
+                    if badge.deemphasized {
+                        dim_ink(
+                            cells,
+                            theme,
+                            Rect {
+                                width: width + suffix,
+                                ..value_bounds
+                            },
+                        );
+                    }
+                } else {
+                    label(cells, theme, value_bounds, value, role, 0);
+                }
+                let caption_area = Rect {
+                    width: (right - width).saturating_sub(u16::from(width + suffix > 0)),
                     ..bounds
                 };
+                let mut caption_bounds = caption_area;
                 if let Some(icon) = icon {
                     let icon_width =
                         text_width(icon.glyph).min(usize::from(caption_bounds.width)) as u16;
@@ -325,6 +372,18 @@ where
                     caption_bounds.width -= used;
                 }
                 label(cells, theme, caption_bounds, caption, role, 0);
+                if deemphasized {
+                    dim_ink(
+                        cells,
+                        theme,
+                        if badge.is_some() {
+                            caption_area
+                        } else {
+                            bounds
+                        },
+                    );
+                }
+                continue;
             }
             Row::Gauge {
                 fraction,
@@ -437,16 +496,22 @@ where
                 }
             }
         }
-        if deemphasized && let Some(row) = cells.rows.get_mut(usize::from(bounds.y)) {
-            for cell in row
-                .cells
-                .iter_mut()
-                .skip(usize::from(bounds.x))
-                .take(usize::from(bounds.width))
-            {
-                if cell.text != " " || cell.style.inverse || cell.style.underline != 0 {
-                    theme.deemphasize(&mut cell.style);
-                }
+        if deemphasized {
+            dim_ink(cells, theme, bounds);
+        }
+    }
+}
+
+fn dim_ink(cells: &mut Frame, theme: &Theme, bounds: Rect) {
+    if let Some(row) = cells.rows.get_mut(usize::from(bounds.y)) {
+        for cell in row
+            .cells
+            .iter_mut()
+            .skip(usize::from(bounds.x))
+            .take(usize::from(bounds.width))
+        {
+            if cell.text != " " || cell.style.inverse || cell.style.underline != 0 {
+                theme.deemphasize(&mut cell.style);
             }
         }
     }
@@ -547,40 +612,51 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 #[cfg(test)]
 mod tests {
     #[test]
-    fn text_badge_leaves_one_clear_cell_at_the_right_edge() {
-        let size = bkpr_protocol::Size {
-            cols: 24,
-            rows: popup::Layout::height(1),
-            cell_width: 10,
-            cell_height: 20,
-        };
-        let popup = popup::Layout::new(Rect {
-            x: 0,
-            y: 0,
-            width: size.cols,
-            height: size.rows,
-        })
-        .unwrap();
-        let layout = Layout::new(popup, 1, Viewport::default());
-        let mut frame = crate::blank(size);
-        paint(
-            &mut frame,
-            &Theme::default(),
-            layout,
-            [Row::Text {
-                deemphasized: false,
-                icon: None,
-                label: "Provider",
-                value: "2 X",
-                inset_value: true,
-                role: Role::Base,
-            }],
-        );
-        let body = popup.body();
-        let cells = &frame.rows[usize::from(body.y)].cells;
-        let edge = usize::from(body.x + body.width - 1);
-        assert_eq!(cells[edge - 1].text, "X");
-        assert_eq!(cells[edge].text, " ");
+    fn text_badge_keeps_its_inset_and_independent_emphasis_or_yields_to_the_count() {
+        for (columns, count, expected) in [(24, "12", "12 X "), (4, "12", "12"), (4, "123", "1…")]
+        {
+            let size = bkpr_protocol::Size {
+                cols: columns,
+                rows: popup::Layout::height(1),
+                cell_width: 10,
+                cell_height: 20,
+            };
+            let popup = popup::Layout::new(Rect {
+                x: 0,
+                y: 0,
+                width: size.cols,
+                height: size.rows,
+            })
+            .unwrap();
+            let layout = Layout::new(popup, 1, Viewport::default());
+            let mut frame = crate::blank(size);
+            paint(
+                &mut frame,
+                &Theme::default(),
+                layout,
+                [Row::Text {
+                    deemphasized: false,
+                    icon: None,
+                    label: "Provider",
+                    value: count,
+                    badge: Some(Badge {
+                        glyph: "X",
+                        deemphasized: true,
+                    }),
+                    role: Role::Base,
+                }],
+            );
+            let body = popup.body();
+            let cells = &frame.rows[usize::from(body.y)].cells
+                [usize::from(body.x)..usize::from(body.x + body.width)];
+            let contents: String = cells.iter().map(|cell| cell.text.as_str()).collect();
+            if columns == 24 {
+                assert!(contents.starts_with("Provider"));
+                assert!(!cells[0].style.faint);
+                assert!(cells[cells.len() - 2].style.faint);
+            }
+            assert!(contents.ends_with(expected), "{contents:?}");
+        }
     }
 
     #[test]
@@ -609,7 +685,7 @@ mod tests {
             }),
             label: "caption",
             value: "84%",
-            inset_value: false,
+            badge: None,
             role: Role::Base,
         });
         let mut theme = Theme::default();
@@ -1139,7 +1215,7 @@ mod tests {
                     icon: None,
                     label: "👩‍💻 model",
                     value: "25% left",
-                    inset_value: false,
+                    badge: None,
                     role: Role::Base,
                 },
                 Row::Gauge {

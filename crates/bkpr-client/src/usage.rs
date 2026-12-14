@@ -12,7 +12,7 @@ use bkpr_protocol::{
 };
 use bkpr_tui_framework::{
     Role,
-    metric_card::{Icon, Layout, Row, Scroll, Viewport},
+    metric_card::{Badge, Icon, Layout, Row, Scroll, Viewport},
 };
 use grouping::{DeadlinePrecision, ReportKey};
 use std::{
@@ -56,7 +56,7 @@ struct DisplayRow {
     deadline: Option<Instant>,
     compact: Option<Compact>,
     leading_icon: Option<Icon<'static>>,
-    inset_value: bool,
+    badge: Option<Badge<'static>>,
     deemphasized: bool,
 }
 
@@ -72,7 +72,7 @@ impl DisplayRow {
             deadline: None,
             compact: None,
             leading_icon: None,
-            inset_value: false,
+            badge: None,
             deemphasized: false,
         }
     }
@@ -117,7 +117,7 @@ impl DisplayRow {
                 icon: self.leading_icon,
                 label: &self.label,
                 value: &self.value,
-                inset_value: self.inset_value,
+                badge: self.badge,
                 role: self.role,
             },
         }
@@ -650,7 +650,9 @@ impl State {
         self.emphasis.clear();
         self.emphasis.extend(groups.keys().copied().map(relevant));
         if !rebuild_rows {
-            self.apply_emphasis();
+            if self.apply_emphasis() {
+                self.revision = self.revision.wrapping_add(1);
+            }
             return;
         }
 
@@ -677,12 +679,11 @@ impl State {
             let class = *classes.entry(signature).or_insert_with(|| {
                 let class = reports.len();
                 reports.push(SummaryReport {
-                    anchor: index,
                     source,
                     usage,
                     last_launch: &source.launch_id,
                     agents: 0,
-                    accounts: Vec::new(),
+                    accounts: Accounts::new(index),
                 });
                 class
             });
@@ -694,16 +695,19 @@ impl State {
         let mut summary_provider = None;
         for (index, (key, observations)) in groups.iter().enumerate() {
             let folded = summary_class[index]
-                .map(|class| &reports[class])
+                .map(|class| &mut reports[class])
                 .filter(|report| report.agents > 1);
-            if folded.is_some_and(|report| report.anchor != index) {
+            if folded
+                .as_ref()
+                .is_some_and(|report| report.accounts.first != index)
+            {
                 continue;
             }
             let &(source, usage) = observations
                 .iter()
                 .max_by_key(|(source, usage)| observation_order(source, usage, None, now_ms))
                 .expect("nonempty account group");
-            let display_observation = folded.map(|report| (report.source, report.usage));
+            let display_observation = folded.as_ref().map(|report| (report.source, report.usage));
             let observations = display_observation
                 .as_ref()
                 .map_or(observations.as_slice(), std::slice::from_ref);
@@ -723,16 +727,19 @@ impl State {
             let role = if source.live { Role::Base } else { Role::Muted };
             let starts_provider = summary_provider != Some(key.provider_id);
             let start = self.summary.len();
-            if let Some(report) = folded {
+            if let Some(report) = folded.as_ref() {
                 if starts_provider {
                     self.summary_emphasis.heading(start);
                 }
                 let mut row = DisplayRow::text(
                     if starts_provider { &name } else { "Unverified" },
-                    format!("{} {AGENT_ICON}", report.agents),
-                    role,
+                    report.agents.to_string(),
+                    if starts_provider { Role::Base } else { role },
                 );
-                row.inset_value = true;
+                row.badge = Some(Badge {
+                    glyph: AGENT_ICON,
+                    deemphasized: false,
+                });
                 self.summary.push(row);
             } else {
                 if starts_provider && (multiple || provider_counts.len() > 1) {
@@ -767,9 +774,9 @@ impl State {
                     }
                 }
             }
-            let mut live = false;
+            let mut live = self.summary.len() > start && source.live;
             if windows.is_empty() {
-                live = source.live;
+                live |= source.live;
                 self.summary
                     .push(DisplayRow::identified(icon, "Unavailable", "", Role::Muted));
             }
@@ -810,7 +817,10 @@ impl State {
             }
             self.summary_emphasis.groups.push(GroupEmphasis {
                 rows: start..self.summary.len(),
-                accounts: folded.map_or_else(|| vec![index], |report| report.accounts.clone()),
+                accounts: folded.map_or_else(
+                    || Accounts::new(index),
+                    |report| std::mem::replace(&mut report.accounts, Accounts::new(index)),
+                ),
                 live,
             });
         }
@@ -832,13 +842,15 @@ impl State {
             row.refresh_time(now_ms, now);
         }
         self.apply_emphasis();
+        self.revision = self.revision.wrapping_add(1);
     }
 
-    fn apply_emphasis(&mut self) {
-        self.summary_emphasis
+    fn apply_emphasis(&mut self) -> bool {
+        let summary = self
+            .summary_emphasis
             .apply(&mut self.summary, &self.emphasis);
-        self.details_emphasis.apply(&mut self.rows, &self.emphasis);
-        self.revision = self.revision.wrapping_add(1);
+        let details = self.details_emphasis.apply(&mut self.rows, &self.emphasis);
+        self.viewport.select(&[summary], &[details])[0]
     }
 }
 
@@ -918,13 +930,12 @@ impl Relevance<'_> {
 }
 
 struct SummaryReport<'a> {
-    // The first canonical key anchors the section; fresher members can supply its data.
-    anchor: usize,
     source: &'a UsageSource,
     usage: &'a AccountUsage,
     last_launch: &'a str,
     agents: usize,
-    accounts: Vec<usize>,
+    // The first canonical key anchors the section independently of report freshness.
+    accounts: Accounts,
 }
 
 impl<'a> SummaryReport<'a> {
@@ -935,7 +946,7 @@ impl<'a> SummaryReport<'a> {
         usage: &'a AccountUsage,
         now_ms: u64,
     ) {
-        self.accounts.push(index);
+        self.accounts.include(index);
         // Anonymous keys are sorted by provider, launch and native local ID.
         if self.agents == 0 || self.last_launch != source.launch_id {
             self.last_launch = &source.launch_id;
@@ -950,9 +961,37 @@ impl<'a> SummaryReport<'a> {
     }
 }
 
+struct Accounts {
+    first: usize,
+    rest: Vec<usize>,
+}
+
+impl Accounts {
+    fn new(first: usize) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    fn include(&mut self, index: usize) {
+        if self.rest.last().copied().unwrap_or(self.first) != index {
+            self.rest.push(index);
+        }
+    }
+
+    fn relevant(&self, emphasis: &[bool]) -> bool {
+        emphasis[self.first] || self.rest.iter().any(|&index| emphasis[index])
+    }
+
+    fn is_multiple(&self) -> bool {
+        !self.rest.is_empty()
+    }
+}
+
 struct GroupEmphasis {
     rows: Range<usize>,
-    accounts: Vec<usize>,
+    accounts: Accounts,
     live: bool,
 }
 
@@ -972,32 +1011,48 @@ impl Emphasis {
         self.headings.push((row, self.groups.len()));
     }
 
-    fn apply(&self, rows: &mut [DisplayRow], accounts: &[bool]) {
+    fn apply(&self, rows: &mut [DisplayRow], accounts: &[bool]) -> bool {
         let mut headings = self.headings.iter().copied().peekable();
         let mut heading: Option<(usize, bool)> = None;
+        let mut changed = false;
+        let set = |flag: &mut bool, value| std::mem::replace(flag, value) != value;
         for (index, group) in self.groups.iter().enumerate() {
             if let Some((row, _)) = headings.next_if(|&(_, start)| start == index)
                 && let Some((previous, relevant)) = heading.replace((row, false))
             {
-                rows[previous].deemphasized = !relevant;
+                changed |= set(&mut rows[previous].deemphasized, !relevant);
             }
-            let relevant = group.live && group.accounts.iter().any(|&i| accounts[i]);
-            for row in &mut rows[group.rows.clone()] {
-                row.deemphasized = group.live && !relevant;
+            let relevant = group.live && group.accounts.relevant(accounts);
+            for row_index in group.rows.clone() {
+                let row = &mut rows[row_index];
+                if let Some(badge) = &mut row.badge {
+                    changed |= set(
+                        &mut badge.deemphasized,
+                        !relevant && row.role != Role::Muted,
+                    );
+                }
+                if heading.is_none_or(|(heading, _)| heading != row_index) {
+                    let is_retired_metric = row.compact.is_some() && row.role == Role::Muted;
+                    changed |= set(
+                        &mut row.deemphasized,
+                        group.live && !relevant && !is_retired_metric,
+                    );
+                }
             }
             if let Some((_, any_relevant)) = &mut heading {
                 *any_relevant |= relevant;
             }
         }
         if let Some((row, relevant)) = heading {
-            rows[row].deemphasized = !relevant;
+            changed |= set(&mut rows[row].deemphasized, !relevant);
         }
+        changed
     }
 }
 
 struct DetailReport<'a> {
     key: UsageAccountKey<'a>,
-    accounts: Vec<usize>,
+    accounts: Accounts,
     observations: Vec<(&'a UsageSource, &'a AccountUsage)>,
 }
 
@@ -1043,15 +1098,13 @@ fn build_details<'a>(
                 let class = reports.len();
                 reports.push(DetailReport {
                     key,
-                    accounts: Vec::new(),
+                    accounts: Accounts::new(index),
                     observations: Vec::new(),
                 });
                 class
             });
             let report = &mut reports[class];
-            if report.accounts.last() != Some(&index) {
-                report.accounts.push(index);
-            }
+            report.accounts.include(index);
             report.observations.push((source, usage));
         }
     }
@@ -1088,7 +1141,7 @@ fn build_details<'a>(
         } else {
             "Unverified".into()
         };
-        let icon = if report.accounts.len() > 1 || unavailable.is_some() {
+        let icon = if report.accounts.is_multiple() || unavailable.is_some() {
             brand
         } else {
             account_ink(
@@ -2065,12 +2118,11 @@ mod tests {
                 sources,
             });
             state.rebuild_at(now_ms, Instant::now());
-            let agent_count = format!("3 {AGENT_ICON}");
             assert!(
                 state
                     .summary
                     .iter()
-                    .any(|row| row.label == name && row.value == agent_count)
+                    .any(|row| row.label == name && row.value == "3" && row.badge.is_some())
             );
             let summary: Vec<_> = state
                 .summary
@@ -2104,7 +2156,12 @@ mod tests {
                     state.summary.iter().filter(|row| row.label == "5h").count(),
                     2
                 );
-                assert!(state.summary.iter().any(|row| row.value == agent_count));
+                assert!(
+                    state
+                        .summary
+                        .iter()
+                        .any(|row| row.value == "3" && row.badge.is_some())
+                );
                 if !different_reset {
                     assert!(state.summary.iter().any(|row| row.value == "10%"));
                 }
@@ -2133,6 +2190,7 @@ mod tests {
             sources.push(source);
         }
         let mut state = State::default();
+        state.focus(Some("c"));
         let mut snapshot = UsageSnapshot {
             instance_id: "one".into(),
             revision: 1,
@@ -2154,7 +2212,17 @@ mod tests {
             project(&mut state, &snapshot),
             [("75%".into(), 1_900_001), ("25%".into(), 1_900_002)]
         );
+        let dimmed = |state: &State, percent: &str| {
+            state
+                .summary
+                .iter()
+                .find(|row| row.value == percent)
+                .unwrap()
+                .deemphasized
+        };
         assert_eq!(state.len(), 4);
+        assert!(!dimmed(&state, "75%"));
+        assert!(dimmed(&state, "25%"));
 
         snapshot.revision += 1;
         snapshot.sources[2].report.accounts[0].observed_at_ms = 999_200;
@@ -2180,6 +2248,8 @@ mod tests {
             ]
         );
         assert_eq!(state.len(), 7);
+        assert!(dimmed(&state, "75%"));
+        assert!(!dimmed(&state, "50%"));
 
         snapshot.revision += 1;
         let UsageObservation::Available { windows, .. } =
@@ -2193,6 +2263,8 @@ mod tests {
             [("50%".into(), 1_900_003), ("25%".into(), 1_900_002)]
         );
         assert_eq!(state.len(), 4);
+        assert!(!dimmed(&state, "50%"));
+        assert!(dimmed(&state, "25%"));
     }
 
     #[test]
@@ -2453,15 +2525,86 @@ mod tests {
         };
         let before = content(&state);
         assert_eq!(state.summary.len(), 2);
-        assert_eq!(state.summary[0].value, format!("2 {AGENT_ICON}"));
-        assert!(state.summary[0].inset_value);
+        assert_eq!(state.summary[0].value, "2");
+        assert_eq!(state.summary[0].badge.unwrap().glyph, AGENT_ICON);
         assert!(!state.summary[1].deemphasized);
         assert!(state.rows.iter().any(|row| row.value == "2 agents"));
+        let revision = state.revision();
+        state.focus(Some("two"));
+        assert_eq!(state.revision(), revision);
         for (focus, dimmed) in [(Some("two"), false), (None, true), (Some("one"), false)] {
             state.focus(focus);
             assert_eq!(content(&state), before);
             assert!(state.summary.iter().all(|row| row.deemphasized == dimmed));
-            assert_eq!(state.rows[0].deemphasized, dimmed);
+            assert_eq!(state.summary[0].badge.unwrap().deemphasized, dimmed);
+            assert!(state.rows.iter().all(|row| row.deemphasized == dimmed));
+        }
+    }
+
+    #[test]
+    fn shared_heading_uses_provider_emphasis_not_the_folded_badges_scope() {
+        for live in [true, false] {
+            let mut a = source("a", None, &["5h"]);
+            let mut b = source("b", None, &["5h"]);
+            a.live = live;
+            b.live = live;
+            let c = source("c", None, &["7d"]);
+            let mut state = State::default();
+            state.focus(Some("c"));
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![a, b, c],
+            });
+            let title = &state.summary[0];
+            assert_eq!(title.label, "Anthropic");
+            assert_eq!(title.role, Role::Base);
+            assert!(!title.deemphasized);
+            assert!(title.badge.unwrap().deemphasized);
+            assert!(state.summary[1].deemphasized || state.summary[1].role == Role::Muted);
+        }
+    }
+
+    #[test]
+    fn unrelated_focus_dims_live_caption_without_dimming_retired_metrics_twice() {
+        for labels in [&["5h"][..], &["5h", "7d"][..]] {
+            let mut live = source("a", Some("account"), labels);
+            live.report.accounts[0].account.account_label = Some("Live caption".into());
+            live.report.accounts[0].observed_at_ms = 3_000;
+            let UsageObservation::Available { windows, .. } =
+                &mut live.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].observed_at_ms = Some(1_000);
+            windows[0].duration_seconds = Some(18_000);
+            if let Some(window) = windows.get_mut(1) {
+                window.duration_seconds = Some(604_800);
+            }
+            let mut retired = source("b", Some("account"), &["5h"]);
+            retired.report.accounts[0].observed_at_ms = 2_000;
+            retired.live = false;
+            let UsageObservation::Available { windows, .. } =
+                &mut retired.report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].duration_seconds = Some(18_000);
+            let mut state = State::default();
+            state.focus(Some("a"));
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![live, retired, source("c", Some("other"), &["Quota"])],
+            });
+            state.focus(Some("c"));
+            let row = |label| state.summary.iter().find(|row| row.label == label).unwrap();
+            assert!(row("Live caption").deemphasized);
+            assert_eq!(row("5h").role, Role::Muted);
+            assert!(!row("5h").deemphasized);
+            if labels.len() == 2 {
+                assert!(row("7d").deemphasized);
+            }
         }
     }
 
