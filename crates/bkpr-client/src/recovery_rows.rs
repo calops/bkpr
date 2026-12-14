@@ -29,11 +29,9 @@ impl Row {
             search.push_str(&text);
             Field { text, source, role }
         };
+        let brand = crate::branding::harness(candidate.harness.kind);
         let fields = [
-            field(
-                candidate.harness.kind.display_name().into(),
-                crate::controller::harness_role(candidate.harness.kind),
-            ),
+            field(candidate.harness.kind.display_name().into(), brand.role),
             field(super::agent_title(candidate).into(), Role::Base),
             field(
                 status_label(candidate.status).into(),
@@ -47,7 +45,7 @@ impl Row {
         Self {
             key: Key::from(candidate),
             search,
-            icon: crate::controller::harness_icon(candidate.harness.kind),
+            icon: brand.glyph,
             fields,
             spans: Vec::with_capacity(5),
         }
@@ -267,7 +265,7 @@ mod tests {
         candidate.title = "π > Repairing notifications".into();
         let mut row = Row::new(&candidate);
         let (text, _) = row.presentation(160, 12);
-        assert!(text.starts_with(crate::controller::harness_icon(HarnessKind::Omp)));
+        assert!(text.starts_with(crate::branding::harness(HarnessKind::Omp).glyph));
         assert!(text.contains("Repairing notifications"));
         assert!(text.contains("Recoverable"));
         assert!(text.contains(&candidate.harness.cwd.display().to_string()));

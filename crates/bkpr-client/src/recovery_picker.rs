@@ -414,14 +414,11 @@ fn agent_title(candidate: &RecoveryCandidate) -> &str {
 }
 
 fn detail_paragraphs(candidate: &RecoveryCandidate, readonly: bool) -> Vec<Paragraph> {
+    let brand = crate::branding::harness(candidate.harness.kind);
     let mut rows = vec![
         Paragraph::new(
-            format!(
-                "{} {}",
-                crate::controller::harness_icon(candidate.harness.kind),
-                agent_title(candidate),
-            ),
-            crate::controller::harness_role(candidate.harness.kind),
+            format!("{} {}", brand.glyph, agent_title(candidate)),
+            brand.role,
         ),
         Paragraph::new(
             format!("Conversation: {}", candidate.harness.conversation_id),
@@ -433,7 +430,7 @@ fn detail_paragraphs(candidate: &RecoveryCandidate, readonly: bool) -> Vec<Parag
         ),
         Paragraph::new(
             format!("Harness: {}", candidate.harness.kind.display_name()),
-            crate::controller::harness_role(candidate.harness.kind),
+            brand.role,
         ),
         Paragraph::new(format!("Source pane: {}", candidate.pane_id), Role::Muted),
         Paragraph::new(

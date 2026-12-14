@@ -600,7 +600,10 @@ impl State {
                 .max_by_key(|(source, usage)| observation_order(source, usage, None, now_ms))
                 .expect("nonempty account group");
             let multiple = provider_counts[key.provider_id] > 1;
-            let mut icon = provider_icon(key.provider_id);
+            let (name, brand) =
+                crate::branding::provider(key.provider_id, &usage.account.provider_name);
+            let name = clean(name);
+            let mut icon = brand;
             if multiple {
                 let (_, color) = self
                     .icon_palette
@@ -615,10 +618,6 @@ impl State {
             } else {
                 Role::Muted
             };
-            let name = clean(match key.provider_id {
-                "opencode-go" => "OpenCode Go",
-                _ => &usage.account.provider_name,
-            });
             let folded = match &usage.observation {
                 UsageObservation::Available { windows, .. }
                     if key.account_id.is_none() && !windows.is_empty() =>
@@ -630,11 +629,7 @@ impl State {
                 _ => None,
             };
             let show_summary = folded.is_none_or(|report| std::ptr::eq(report.usage, usage));
-            let summary_icon = if folded.is_some() {
-                provider_icon(key.provider_id)
-            } else {
-                icon
-            };
+            let summary_icon = if folded.is_some() { brand } else { icon };
             if show_summary {
                 let starts_provider = summary_provider != Some(key.provider_id);
                 if let Some(report) = folded {
@@ -1075,24 +1070,6 @@ fn amount(window: &UsageWindow, compact: bool) -> String {
         (None, None, Some(limit)) => format!("{} {unit} limit", number(limit)),
         _ => "Unknown usage".into(),
     }
-}
-
-fn provider_icon(provider: &str) -> Icon<'static> {
-    let (glyph, role, color) = match provider {
-        "anthropic" => (
-            "\u{ec82}",
-            Role::Warning,
-            Some(ColorSource::Rgb([217, 119, 87])),
-        ),
-        "openai" | "openai-codex" => ("\u{ec81}", Role::Success, None),
-        "google" | "google-gemini-cli" | "google-antigravity" => ("\u{f1a0}", Role::Info, None),
-        "github-copilot" | "github" => ("\u{ec1e}", Role::BrightAccent, None),
-        "opencode" | "opencode-go" => ("\u{f0174}", Role::Accent, None),
-        "amazon-bedrock" | "amazon" => ("\u{f270}", Role::Accent, None),
-        "azure" | "azure-openai" => ("\u{ebd8}", Role::Accent, None),
-        _ => ("◇", Role::Accent, None),
-    };
-    Icon { glyph, role, color }
 }
 
 #[cfg(test)]
@@ -1758,7 +1735,10 @@ mod tests {
     #[test]
     fn equivalent_anonymous_reports_share_summary_not_details() {
         let now_ms = 1_000_000;
-        for (provider, name) in [("opencode-go", "OpenCode Go"), ("anthropic", "Anthropic")] {
+        for (provider, name) in [
+            ("opencode-go", "A native display name"),
+            ("anthropic", "Anthropic"),
+        ] {
             let launches = ["older", "newer", "newest"];
             let sources = launches
                 .into_iter()
@@ -1867,6 +1847,7 @@ mod tests {
         windows[1].remaining = Some(1.0);
         let mut other = source("omp", None, &["rolling"]);
         other.report.accounts[0].account.provider_id = "opencode-go".into();
+        other.report.accounts[0].account.provider_name = "opencode-go".into();
         omp.report.accounts.append(&mut other.report.accounts);
         let mut state = State::default();
         state.update(UsageSnapshot {

@@ -6,6 +6,7 @@ mod appearance;
 mod attachment_desktop;
 /// Attachment destinations and deferred local bootstrap.
 pub mod attachments;
+mod branding;
 mod catalog_updates;
 pub mod channel_files;
 mod chrome_graphics;

@@ -268,10 +268,8 @@ pub(crate) fn content(
         title
     };
     if let Some(harness) = harness {
-        let mut row = Paragraph::new(
-            format!("{} ", crate::controller::harness_icon(harness.kind)),
-            crate::controller::harness_role(harness.kind),
-        );
+        let brand = crate::branding::harness(harness.kind);
+        let mut row = Paragraph::new(format!("{} ", brand.glyph), brand.role);
         row.append(title, Role::Title);
         rows.push(row);
     } else {
@@ -503,14 +501,11 @@ pub(crate) fn pane_summary(
         },
     );
     if let Some(harness) = crate::controller::recognized_harness(pane, known) {
+        let brand = crate::branding::harness(harness.kind);
         row.append(" · ", Role::Muted);
         row.append(
-            format!(
-                "{} {}",
-                crate::controller::harness_icon(harness.kind),
-                harness.kind.display_name()
-            ),
-            crate::controller::harness_role(harness.kind),
+            format!("{} {}", brand.glyph, harness.kind.display_name()),
+            brand.role,
         );
     }
     if let Some(activity) = crate::controller::harness_status(pane, known) {

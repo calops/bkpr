@@ -831,35 +831,6 @@ pub(crate) fn harness_status<'a>(
     })
 }
 
-pub(crate) fn harness_icon(kind: HarnessKind) -> &'static str {
-    match kind {
-        HarnessKind::Omp | HarnessKind::Pi => "\u{f03ff}",
-        HarnessKind::Claude => "\u{ec82}",
-        HarnessKind::Codex => "\u{ec81}",
-        HarnessKind::Opencode => "\u{f0174}",
-        HarnessKind::Agy => "\u{f0463}",
-        HarnessKind::Cursor => "\u{f01bf}",
-        HarnessKind::Copilot => "\u{ec1e}",
-        HarnessKind::Aider => "\u{f03eb}",
-        HarnessKind::Cline => "\u{f06a9}",
-        HarnessKind::Goose => "\u{f01e5}",
-    }
-}
-
-pub(crate) fn harness_role(kind: HarnessKind) -> Role {
-    match kind {
-        HarnessKind::Omp => Role::Secondary,
-        HarnessKind::Pi => Role::Accent,
-        HarnessKind::Codex | HarnessKind::Aider => Role::Success,
-        HarnessKind::Claude | HarnessKind::Goose => Role::Warning,
-        HarnessKind::Agy => Role::Info,
-        HarnessKind::Cline => Role::BrightInfo,
-        HarnessKind::Copilot => Role::BrightAccent,
-        HarnessKind::Opencode => Role::Accent,
-        HarnessKind::Cursor => Role::Base,
-    }
-}
-
 fn pane_activity(pane: &PaneInfo, snapshot: Option<&PaneSnapshot>) -> &'static str {
     match pane.status {
         PaneStatus::Stopped => "■",
@@ -884,7 +855,8 @@ fn sidebar_pane_label(
 ) -> (String, std::ops::Range<u16>) {
     let status = bkpr_tui_framework::window::fit(pane_activity(pane, snapshot), width as u16);
     let suffix_width = unicode_width::UnicodeWidthStr::width(status.as_str());
-    let icon = recognized_harness(pane, snapshot).map(|harness| harness_icon(harness.kind));
+    let icon = recognized_harness(pane, snapshot)
+        .map(|harness| crate::branding::harness(harness.kind).glyph);
     // Main keeps the whole logo and its trailing spacer, or omits both. Never
     // let a narrow row display a clipped logo without its wide-glyph clearance.
     let prefix = icon
@@ -2010,7 +1982,7 @@ pub(crate) fn theme_tree_chrome(
                         width: 2,
                         height: 1,
                     },
-                    role: harness_role(harness.kind),
+                    role: crate::branding::harness(harness.kind).role,
                 });
             }
             if let Some(status) = harness_status(pane, known) {
