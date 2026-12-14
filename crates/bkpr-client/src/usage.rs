@@ -56,6 +56,7 @@ struct DisplayRow {
     deadline: Option<Instant>,
     compact: Option<Compact>,
     leading_icon: Option<Icon<'static>>,
+    inset_value: bool,
     deemphasized: bool,
 }
 
@@ -71,6 +72,7 @@ impl DisplayRow {
             deadline: None,
             compact: None,
             leading_icon: None,
+            inset_value: false,
             deemphasized: false,
         }
     }
@@ -115,6 +117,7 @@ impl DisplayRow {
                 icon: self.leading_icon,
                 label: &self.label,
                 value: &self.value,
+                inset_value: self.inset_value,
                 role: self.role,
             },
         }
@@ -331,7 +334,8 @@ pub(crate) struct State {
     snapshot: Option<UsageSnapshot>,
     focus: Focus,
     emphasis: Vec<bool>,
-    details_scopes: Vec<DetailScope>,
+    summary_emphasis: Emphasis,
+    details_emphasis: Emphasis,
     rows: Vec<DisplayRow>,
     summary: Vec<DisplayRow>,
     viewport: Viewport,
@@ -363,7 +367,8 @@ impl State {
             snapshot: None,
             focus: Focus::Unscoped,
             emphasis: Vec::new(),
-            details_scopes: Vec::new(),
+            summary_emphasis: Emphasis::default(),
+            details_emphasis: Emphasis::default(),
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             summary: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             viewport: Viewport::default(),
@@ -483,7 +488,8 @@ impl State {
     pub(crate) fn unavailable(&mut self, reason: &str) {
         self.snapshot = None;
         self.emphasis.clear();
-        self.details_scopes.clear();
+        self.summary_emphasis.clear();
+        self.details_emphasis.clear();
         self.rows.clear();
         self.rows
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
@@ -590,7 +596,7 @@ impl State {
         self.project(unix_ms(), Instant::now(), false);
     }
 
-    fn project(&mut self, now_ms: u64, now: Instant, rebuild_details: bool) {
+    fn project(&mut self, now_ms: u64, now: Instant, rebuild_rows: bool) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -632,7 +638,7 @@ impl State {
         }
         let relevance = self.focus.relevance(snapshot, &provider_counts);
         let relevant = |key| relevance.as_ref().is_none_or(|scope| scope.matches(key));
-        if !rebuild_details
+        if !rebuild_rows
             && groups
                 .keys()
                 .copied()
@@ -643,6 +649,13 @@ impl State {
         }
         self.emphasis.clear();
         self.emphasis.extend(groups.keys().copied().map(relevant));
+        if !rebuild_rows {
+            self.apply_emphasis();
+            return;
+        }
+
+        self.summary_emphasis.clear();
+        self.details_emphasis.clear();
 
         let mut classes = HashMap::new();
         let mut reports = Vec::<SummaryReport<'_>>::new();
@@ -659,7 +672,6 @@ impl State {
             let signature = (
                 key.provider_id,
                 source.live,
-                self.emphasis[index],
                 ReportKey::new(usage, DeadlinePrecision::Second),
             );
             let class = *classes.entry(signature).or_insert_with(|| {
@@ -670,6 +682,7 @@ impl State {
                     usage,
                     last_launch: &source.launch_id,
                     agents: 0,
+                    accounts: Vec::new(),
                 });
                 class
             });
@@ -703,21 +716,23 @@ impl State {
                     &self.icon_palette,
                 )
             };
-            let relevant = self.emphasis[index];
-            let role = if relevant && source.live {
-                Role::Base
-            } else {
-                Role::Muted
-            };
+            let role = if source.live { Role::Base } else { Role::Muted };
             let starts_provider = summary_provider != Some(key.provider_id);
+            let start = self.summary.len();
             if let Some(report) = folded {
-                self.summary.push(DisplayRow::text(
+                if starts_provider {
+                    self.summary_emphasis.heading(start);
+                }
+                let mut row = DisplayRow::text(
                     if starts_provider { &name } else { "Unverified" },
                     format!("{} {AGENT_ICON}", report.agents),
                     role,
-                ));
+                );
+                row.inset_value = true;
+                self.summary.push(row);
             } else {
                 if starts_provider && (multiple || provider_counts.len() > 1) {
+                    self.summary_emphasis.heading(start);
                     self.summary.push(DisplayRow::text(&name, "", Role::Base));
                 }
                 if multiple {
@@ -748,11 +763,14 @@ impl State {
                     }
                 }
             }
+            let mut live = false;
             if windows.is_empty() {
+                live = source.live;
                 self.summary
                     .push(DisplayRow::identified(icon, "Unavailable", "", Role::Muted));
             }
             for (_, (source, _, window)) in windows {
+                live |= source.live;
                 let fraction = window.used_fraction();
                 let role = if source.live { Role::Base } else { Role::Muted };
                 let severity = severity(self.thresholds, source.live, fraction);
@@ -760,7 +778,6 @@ impl State {
                     DisplayRow::text(window_caption(window), compact_amount(window), role);
                 summary.fraction = fraction;
                 summary.gauge_role = severity;
-                summary.deemphasized = source.live && !relevant;
                 summary.clock = Some(if matches!(window.unit, UsageUnit::Resets {}) {
                     Clock::Expiry(window.next_expiry_at_ms)
                 } else {
@@ -787,36 +804,36 @@ impl State {
                 });
                 self.summary.push(summary);
             }
+            self.summary_emphasis.groups.push(GroupEmphasis {
+                rows: start..self.summary.len(),
+                accounts: folded.map_or_else(|| vec![index], |report| report.accounts.clone()),
+                live,
+            });
         }
         if self.summary.is_empty() {
             self.summary
                 .push(DisplayRow::text("No usage reported", "", Role::Muted));
         }
-        if rebuild_details {
-            self.rows.clear();
-            self.details_scopes.clear();
-            build_details(
-                &mut self.rows,
-                &mut self.details_scopes,
-                groups,
-                &provider_counts,
-                (&self.account_icons, &self.icon_palette),
-                (self.columns, self.thresholds),
-                now_ms,
-            );
-            for row in &mut self.rows {
-                row.refresh_time(now_ms, now);
-            }
-        }
-        for scope in &self.details_scopes {
-            let deemphasized = scope.live && !scope.accounts.iter().any(|&i| self.emphasis[i]);
-            for row in &mut self.rows[scope.rows.clone()] {
-                row.deemphasized = deemphasized;
-            }
-        }
-        for row in &mut self.summary {
+        self.rows.clear();
+        build_details(
+            &mut self.rows,
+            &mut self.details_emphasis,
+            groups,
+            &provider_counts,
+            (&self.account_icons, &self.icon_palette),
+            (self.columns, self.thresholds),
+            now_ms,
+        );
+        for row in self.rows.iter_mut().chain(&mut self.summary) {
             row.refresh_time(now_ms, now);
         }
+        self.apply_emphasis();
+    }
+
+    fn apply_emphasis(&mut self) {
+        self.summary_emphasis
+            .apply(&mut self.summary, &self.emphasis);
+        self.details_emphasis.apply(&mut self.rows, &self.emphasis);
         self.revision = self.revision.wrapping_add(1);
     }
 }
@@ -902,6 +919,7 @@ struct SummaryReport<'a> {
     usage: &'a AccountUsage,
     last_launch: &'a str,
     agents: usize,
+    accounts: Vec<usize>,
 }
 
 impl<'a> SummaryReport<'a> {
@@ -912,6 +930,7 @@ impl<'a> SummaryReport<'a> {
         usage: &'a AccountUsage,
         now_ms: u64,
     ) {
+        self.accounts.push(index);
         // Anonymous keys are sorted by provider, launch and native local ID.
         if self.agents == 0 || self.last_launch != source.launch_id {
             self.last_launch = &source.launch_id;
@@ -927,10 +946,49 @@ impl<'a> SummaryReport<'a> {
     }
 }
 
-struct DetailScope {
+struct GroupEmphasis {
     rows: Range<usize>,
     accounts: Vec<usize>,
     live: bool,
+}
+
+#[derive(Default)]
+struct Emphasis {
+    groups: Vec<GroupEmphasis>,
+    headings: Vec<(usize, usize)>,
+}
+
+impl Emphasis {
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.headings.clear();
+    }
+
+    fn heading(&mut self, row: usize) {
+        self.headings.push((row, self.groups.len()));
+    }
+
+    fn apply(&self, rows: &mut [DisplayRow], accounts: &[bool]) {
+        let mut headings = self.headings.iter().copied().peekable();
+        let mut heading: Option<(usize, bool)> = None;
+        for (index, group) in self.groups.iter().enumerate() {
+            if let Some((row, _)) = headings.next_if(|&(_, start)| start == index)
+                && let Some((previous, relevant)) = heading.replace((row, false))
+            {
+                rows[previous].deemphasized = !relevant;
+            }
+            let relevant = group.live && group.accounts.iter().any(|&i| accounts[i]);
+            for row in &mut rows[group.rows.clone()] {
+                row.deemphasized = group.live && !relevant;
+            }
+            if let Some((_, any_relevant)) = &mut heading {
+                *any_relevant |= relevant;
+            }
+        }
+        if let Some((row, relevant)) = heading {
+            rows[row].deemphasized = !relevant;
+        }
+    }
 }
 
 struct DetailReport<'a> {
@@ -956,7 +1014,7 @@ fn unavailable_reason(observation: &UsageObservation) -> Option<&str> {
 
 fn build_details<'a>(
     rows: &mut Vec<DisplayRow>,
-    scopes: &mut Vec<DetailScope>,
+    emphasis: &mut Emphasis,
     groups: Observations<'a>,
     provider_counts: &BTreeMap<&str, usize>,
     (icons, palette): (&AccountIcons, &crate::project_colors::ProjectPalette),
@@ -999,6 +1057,7 @@ fn build_details<'a>(
         let (source, usage) = report.observations[0];
         let (name, brand) = provider_brand(usage);
         if provider != Some(report.key.provider_id) {
+            emphasis.heading(rows.len());
             rows.push(DisplayRow::identified(brand, name, "", Role::Title));
             provider = Some(report.key.provider_id);
         }
@@ -1112,7 +1171,7 @@ fn build_details<'a>(
                 );
             }
         }
-        scopes.push(DetailScope {
+        emphasis.groups.push(GroupEmphasis {
             rows: start..rows.len(),
             accounts: report.accounts,
             live: source.live,
@@ -2284,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn source_local_credentials_do_not_merge_across_launches() {
+    fn matching_anonymous_reports_keep_one_summary_across_focus_changes() {
         let mut first = source("one", None, &["5h"]);
         first.report.accounts[0].account.local_id = Some("same-local-id".into());
         first.report.active[0].local_id = Some("same-local-id".into());
@@ -2298,18 +2357,25 @@ mod tests {
             revision: 1,
             sources: vec![first, second],
         });
-        let rows: Vec<_> = state
-            .summary
-            .iter()
-            .filter(|row| row.fraction.is_some())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.gauge_role == Role::Warning && !row.deemphasized)
-                .count(),
-            1
-        );
+        let content = |state: &State| {
+            [&state.summary, &state.rows].map(|rows| {
+                rows.iter()
+                    .map(|row| (row.label.clone(), row.value.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before = content(&state);
+        assert_eq!(state.summary.len(), 2);
+        assert_eq!(state.summary[0].value, format!("2 {AGENT_ICON}"));
+        assert!(state.summary[0].inset_value);
+        assert!(!state.summary[1].deemphasized);
+        assert!(state.rows.iter().any(|row| row.value == "2 agents"));
+        for (focus, dimmed) in [(Some("two"), false), (None, true), (Some("one"), false)] {
+            state.focus(focus);
+            assert_eq!(content(&state), before);
+            assert!(state.summary.iter().all(|row| row.deemphasized == dimmed));
+            assert_eq!(state.rows[0].deemphasized, dimmed);
+        }
     }
 
     #[test]
@@ -2593,6 +2659,7 @@ mod tests {
         let second = source("two", Some("b"), &["Anthropic B"]);
         let mut openai = source("openai", Some("c"), &["OpenAI bucket"]);
         openai.report.accounts[0].account.provider_id = "openai".into();
+        openai.report.accounts[0].account.provider_name = "OpenAI".into();
         openai.report.active[0].provider_id = "openai".into();
         let mut state = State::default();
         state.update(UsageSnapshot {
@@ -2622,6 +2689,14 @@ mod tests {
                 (Role::Warning, true)
             ]
         );
+        for rows in [&state.summary, &state.rows] {
+            let headings: Vec<_> = rows
+                .iter()
+                .filter(|row| matches!(row.label.as_str(), "Anthropic" | "OpenAI"))
+                .map(|row| (row.label.as_str(), row.deemphasized))
+                .collect();
+            assert_eq!(headings, [("Anthropic", false), ("OpenAI", true)]);
+        }
         let mut snapshot = state.snapshot.take().unwrap();
         snapshot.sources[0].report.active[0].account_id = None;
         state.update(snapshot);

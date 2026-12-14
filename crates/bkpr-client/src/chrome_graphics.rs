@@ -766,6 +766,7 @@ mod tests {
                 icon: None,
                 label: "5h",
                 value: "34% used",
+                inset_value: false,
                 role: Role::Success,
             }],
         );

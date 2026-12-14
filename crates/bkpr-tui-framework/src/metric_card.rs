@@ -26,6 +26,8 @@ pub enum Row<'a> {
         label: &'a str,
         /// Trusted single-line value.
         value: &'a str,
+        /// Keep one cell clear after a value whose glyphs need space from the rim.
+        inset_value: bool,
         /// Caller-selected semantic ink.
         role: Role,
     },
@@ -287,12 +289,15 @@ where
                 icon,
                 label: caption,
                 value,
+                inset_value,
                 role,
                 ..
             } => {
-                let (_, width) = caption_prefix(value, bounds.width);
+                let inset = u16::from(inset_value && !value.is_empty() && bounds.width > 1);
+                let right = bounds.width - inset;
+                let (_, width) = caption_prefix(value, right);
                 let value_bounds = Rect {
-                    x: bounds.x + bounds.width - width,
+                    x: bounds.x + right - width,
                     width,
                     ..bounds
                 };
@@ -300,7 +305,7 @@ where
                 let mut caption_bounds = Rect {
                     width: bounds
                         .width
-                        .saturating_sub(width.saturating_add(u16::from(width > 0))),
+                        .saturating_sub(width + inset + u16::from(width > 0)),
                     ..bounds
                 };
                 if let Some(icon) = icon {
@@ -542,6 +547,43 @@ fn label(cells: &mut Frame, theme: &Theme, bounds: Rect, value: &str, role: Role
 #[cfg(test)]
 mod tests {
     #[test]
+    fn text_badge_leaves_one_clear_cell_at_the_right_edge() {
+        let size = bkpr_protocol::Size {
+            cols: 24,
+            rows: popup::Layout::height(1),
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let popup = popup::Layout::new(Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        })
+        .unwrap();
+        let layout = Layout::new(popup, 1, Viewport::default());
+        let mut frame = crate::blank(size);
+        paint(
+            &mut frame,
+            &Theme::default(),
+            layout,
+            [Row::Text {
+                deemphasized: false,
+                icon: None,
+                label: "Provider",
+                value: "2 X",
+                inset_value: true,
+                role: Role::Base,
+            }],
+        );
+        let body = popup.body();
+        let cells = &frame.rows[usize::from(body.y)].cells;
+        let edge = usize::from(body.x + body.width - 1);
+        assert_eq!(cells[edge - 1].text, "X");
+        assert_eq!(cells[edge].text, " ");
+    }
+
+    #[test]
     fn palette_icon_hints_keep_native_fallback_and_resolve_only_the_identifying_glyph() {
         let size = bkpr_protocol::Size {
             cols: 24,
@@ -567,6 +609,7 @@ mod tests {
             }),
             label: "caption",
             value: "84%",
+            inset_value: false,
             role: Role::Base,
         });
         let mut theme = Theme::default();
@@ -1096,6 +1139,7 @@ mod tests {
                     icon: None,
                     label: "👩‍💻 model",
                     value: "25% left",
+                    inset_value: false,
                     role: Role::Base,
                 },
                 Row::Gauge {
