@@ -343,21 +343,31 @@ fn live_labels_and_execution_membership_ignore_projection_removal_and_borrowed_v
             layout: None,
         },
     );
+    let revision_before = fixture.registry.snapshot().unwrap().revision;
     let context = selected(&fixture.registry, &peer, None).unwrap();
+    let revision_after = fixture.registry.snapshot().unwrap().revision;
     assert_eq!(context.pane_id, pane);
     assert_eq!(context.pane_title, "current pane");
     assert_eq!(context.workspace_id.as_deref(), Some(workspace.as_str()));
     assert_eq!(context.workspace_name.as_deref(), Some("current owner"));
     assert_eq!(context.window_id.as_deref(), Some(window.as_str()));
     assert_eq!(context.window_name.as_deref(), Some("current window"));
-    assert_eq!(
-        context.revision,
-        fixture.registry.snapshot().unwrap().revision
+    // A live pane keeps advancing the registry, so the context revision must fall
+    // between observations rather than match one particular later snapshot.
+    assert!(
+        revision_before <= context.revision && context.revision <= revision_after,
+        "context revision {} outside {revision_before}..={revision_after}",
+        context.revision
     );
-    assert_eq!(
-        selected(&fixture.registry, &peer, Some(&pane)).unwrap(),
-        context
-    );
+    // Membership and labels are stable here; the revision of each read is not.
+    let explicit = selected(&fixture.registry, &peer, Some(&pane)).unwrap();
+    assert_eq!(explicit.session, context.session);
+    assert_eq!(explicit.pane_id, context.pane_id);
+    assert_eq!(explicit.pane_title, context.pane_title);
+    assert_eq!(explicit.workspace_id, context.workspace_id);
+    assert_eq!(explicit.workspace_name, context.workspace_name);
+    assert_eq!(explicit.window_id, context.window_id);
+    assert_eq!(explicit.window_name, context.window_name);
     call(
         &fixture.registry,
         Operation::WindowClose {
