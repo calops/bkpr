@@ -1,7 +1,7 @@
 //! Provider/account policy and cached presentation of supplied native usage facts.
 use crate::metadata::clean;
 use bkpr_protocol::{
-    ColorSource,
+    ColorSource, PaneStatus, RegistrySnapshot,
     usage::{
         AccountUsage, UsageAccountKey, UsageObservation, UsageSeverity, UsageSnapshot, UsageSource,
         UsageThresholds, UsageUnit, UsageWindow, time::RelativeTime,
@@ -12,7 +12,7 @@ use bkpr_tui_framework::{
     metric_card::{Icon, Layout, Row, Scroll, Viewport},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::RandomState},
     fmt::Write,
     hash::BuildHasher,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -322,7 +322,7 @@ pub(crate) struct State {
     warning_epoch: u64,
     warning_cursor: usize,
     snapshot: Option<UsageSnapshot>,
-    focused_launch: Option<String>,
+    focus: Focus,
     rows: Vec<DisplayRow>,
     summary: Vec<DisplayRow>,
     viewport: Viewport,
@@ -352,7 +352,7 @@ impl State {
             warning_epoch: 0,
             warning_cursor: 0,
             snapshot: None,
-            focused_launch: None,
+            focus: Focus::Unscoped,
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             summary: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             viewport: Viewport::default(),
@@ -481,12 +481,53 @@ impl State {
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
         self.revision = self.revision.wrapping_add(1);
     }
-    /// Apply native provider/credential relevance when known; otherwise retain fresh severity colors.
+    /// Emphasize usage associated with the foreground launch, if any.
     pub(crate) fn focus(&mut self, launch: Option<&str>) {
-        if self.focused_launch.as_deref() != launch {
-            self.focused_launch = launch.map(str::to_owned);
+        if !matches!(&self.focus, Focus::Pane(previous) if previous.as_deref() == launch) {
+            self.focus = Focus::Pane(launch.map(str::to_owned));
             self.rebuild();
         }
+    }
+
+    /// Emphasize usage reported by live launches in the displayed workspace.
+    pub(crate) fn focus_workspace(&mut self, workspace: &str, registry: &RegistrySnapshot) {
+        let pane_ids = || {
+            registry
+                .panes
+                .iter()
+                .filter(|pane| {
+                    pane.status == PaneStatus::Running
+                        && pane.workspace_id.as_deref() == Some(workspace)
+                })
+                .map(|pane| pane.id.as_str())
+        };
+        match &mut self.focus {
+            Focus::Workspace {
+                id,
+                revision,
+                panes,
+            } if id == workspace => {
+                if *revision == registry.revision {
+                    return;
+                }
+                *revision = registry.revision;
+                if pane_ids().try_fold(0, |n, id| panes.contains(id).then_some(n + 1))
+                    == Some(panes.len())
+                {
+                    return;
+                }
+                panes.clear();
+                panes.extend(pane_ids().map(str::to_owned));
+            }
+            _ => {
+                self.focus = Focus::Workspace {
+                    id: workspace.into(),
+                    revision: registry.revision,
+                    panes: pane_ids().map(str::to_owned).collect(),
+                };
+            }
+        }
+        self.rebuild();
     }
     /// Number of projected display rows, including framework-reflowed scope notes.
     pub(crate) fn len(&self) -> usize {
@@ -561,7 +602,8 @@ impl State {
             }
             self.icons_dirty = false;
         }
-        let filter = snapshot.selection_filter(self.focused_launch.as_deref());
+        let relevance = self.focus.relevance(snapshot, &provider_counts);
+        let matches = |key| relevance.as_ref().is_none_or(|scope| scope.matches(key));
         let mut repeated = HashMap::new();
         for source in &snapshot.sources {
             for usage in &source.report.accounts {
@@ -575,7 +617,7 @@ impl State {
                 if windows.is_empty() {
                     continue;
                 }
-                let group = (key.provider_id, source.live, filter.matches(key));
+                let group = (key.provider_id, source.live, matches(key));
                 repeated
                     .entry(group)
                     .and_modify(|report: &mut SummaryReport<'_>| {
@@ -612,7 +654,7 @@ impl State {
                     icon.color = Some(color);
                 }
             }
-            let relevant = filter.matches(*key);
+            let relevant = matches(*key);
             let role = if relevant && source.live {
                 Role::Base
             } else {
@@ -868,6 +910,85 @@ impl State {
             row.refresh_time(now_ms, now);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+enum Focus {
+    Unscoped,
+    Pane(Option<String>),
+    Workspace {
+        id: String,
+        revision: u64,
+        panes: HashSet<String>,
+    },
+}
+
+#[derive(Default)]
+struct Relevance<'a> {
+    credentials: HashSet<UsageAccountKey<'a>>,
+    providers: HashSet<&'a str>,
+}
+
+impl Focus {
+    fn relevance<'a>(
+        &self,
+        snapshot: &'a UsageSnapshot,
+        provider_counts: &BTreeMap<&str, usize>,
+    ) -> Option<Relevance<'a>> {
+        if matches!(self, Self::Unscoped) {
+            return None;
+        }
+        let mut relevance = Relevance::default();
+        for source in snapshot.sources.iter().filter(|source| {
+            source.live
+                && match self {
+                    Self::Unscoped => unreachable!(),
+                    Self::Pane(launch) => launch.as_deref() == Some(&source.launch_id),
+                    Self::Workspace { panes, .. } => panes.contains(&source.pane_id),
+                }
+        }) {
+            if source.report.active.is_empty() {
+                relevance.credentials.extend(
+                    source
+                        .report
+                        .accounts
+                        .iter()
+                        .map(|usage| usage.account.key(&source.launch_id)),
+                );
+            }
+            for selection in &source.report.active {
+                if selection.account_id.is_some() || selection.local_id.is_some() {
+                    relevance
+                        .credentials
+                        .insert(selection.key(&source.launch_id));
+                } else if provider_counts.get(selection.provider_id.as_str()) == Some(&1) {
+                    relevance.providers.insert(&selection.provider_id);
+                } else {
+                    // A provider-only selection can light that agent's sole anonymous report,
+                    // but doesn't identify a credential when the agent reports several.
+                    let mut reported = source
+                        .report
+                        .accounts
+                        .iter()
+                        .filter(|usage| usage.account.provider_id == selection.provider_id);
+                    if let Some(usage) = reported.next()
+                        && usage.account.account_id.is_none()
+                        && reported.next().is_none()
+                    {
+                        relevance
+                            .credentials
+                            .insert(usage.account.key(&source.launch_id));
+                    }
+                }
+            }
+        }
+        Some(relevance)
+    }
+}
+
+impl Relevance<'_> {
+    fn matches(&self, key: UsageAccountKey<'_>) -> bool {
+        self.credentials.contains(&key) || self.providers.contains(key.provider_id)
     }
 }
 
@@ -1886,23 +2007,9 @@ mod tests {
             sources: vec![source("new", None, &["5h"]), retired],
         });
         state.focus(Some("old"));
-        assert_eq!(state.rows.iter().filter(|row| row.label == "5h").count(), 2);
-        assert_eq!(
-            state
-                .rows
-                .iter()
-                .filter(|row| row.label == "5h" && row.role == Role::Muted)
-                .count(),
-            1
-        );
-        assert_eq!(
-            state
-                .rows
-                .iter()
-                .filter(|row| row.label == "5h" && row.role != Role::Muted)
-                .count(),
-            1
-        );
+        let mut rows = state.rows.iter().filter(|row| row.label == "5h");
+        assert_eq!(rows.clone().count(), 2);
+        assert!(rows.all(|row| row.deemphasized || row.role == Role::Muted));
         assert!(state.rows.iter().any(|row| row.label == "Stale"));
     }
 
@@ -2286,7 +2393,7 @@ mod tests {
         );
     }
     #[test]
-    fn no_harness_or_selection_keeps_severity_and_provider_only_never_assigns_an_account() {
+    fn pane_scope_follows_reported_credentials_without_guessing_an_ambiguous_account() {
         let first = source("one", Some("a"), &["Anthropic A"]);
         let second = source("two", Some("b"), &["Anthropic B"]);
         let mut openai = source("openai", Some("c"), &["OpenAI bucket"]);
@@ -2306,9 +2413,10 @@ mod tests {
                 .map(|row| (row.gauge_role, row.deemphasized))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(roles(&state), [(Role::Warning, false); 3]);
         for focus in [None, Some("shell")] {
             state.focus(focus);
-            assert_eq!(roles(&state), [(Role::Warning, false); 3]);
+            assert_eq!(roles(&state), [(Role::Warning, true); 3]);
         }
         state.focus(Some("one"));
         assert_eq!(
@@ -2339,9 +2447,88 @@ mod tests {
             [
                 (Role::Warning, false),
                 (Role::Muted, false),
-                (Role::Warning, false)
+                (Role::Warning, true)
             ]
         );
+    }
+
+    #[test]
+    fn workspace_scope_follows_running_panes_and_preserves_exact_pane_scope() {
+        let mut first = source("first", None, &["first"]);
+        first.report.accounts[0].account.account_label = None;
+        let second = source("second", Some("work"), &["second"]);
+        let third = source("third", Some("other"), &["third"]);
+        let mut unrelated = source("unrelated", None, &["unrelated"]);
+        unrelated.report.accounts[0].account.account_label = None;
+        let retired = UsageSource {
+            launch_id: "retired".into(),
+            live: false,
+            ..source("first", Some("old"), &["retired"])
+        };
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![first, second, third, unrelated, retired],
+        });
+        let mut registry = RegistrySnapshot {
+            revision: 1,
+            workspaces: Vec::new(),
+            panes: [
+                ("first", "work"),
+                ("second", "work"),
+                ("third", "other"),
+                ("unrelated", "other"),
+            ]
+            .map(|(id, workspace)| bkpr_protocol::PaneInfo {
+                id: id.into(),
+                workspace_id: Some(workspace.into()),
+                window_id: Some(format!("window-{id}")),
+                title: id.into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/".into(),
+                foreground_cwd: None,
+                harness: None,
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/".into(),
+                isolated_environment: true,
+            })
+            .into(),
+            graphical_panes: Vec::new(),
+        };
+        let bright = |state: &State| {
+            state
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.value == "25 % left" && row.role == Role::Base && !row.deemphasized
+                })
+                .map(|row| row.label.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        state.focus_workspace("work", &registry);
+        assert_eq!(
+            bright(&state),
+            BTreeSet::from(["first".into(), "second".into()])
+        );
+        let revision = state.revision();
+        registry.revision += 1;
+        state.focus_workspace("work", &registry);
+        assert_eq!(state.revision(), revision);
+        state.focus(Some("first"));
+        assert_eq!(bright(&state), BTreeSet::from(["first".into()]));
+        state.focus_workspace("other", &registry);
+        assert_eq!(
+            bright(&state),
+            BTreeSet::from(["third".into(), "unrelated".into()])
+        );
+        registry.panes[2].status = PaneStatus::Exited;
+        registry.revision += 1;
+        state.focus_workspace("other", &registry);
+        assert_eq!(bright(&state), BTreeSet::from(["unrelated".into()]));
     }
 
     #[test]

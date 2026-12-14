@@ -1681,8 +1681,8 @@ impl App {
     }
 
     fn refresh_usage_focus(&mut self) {
-        if self.chat.visible() {
-            self.usage.focus(None);
+        if let Some(workspace) = self.chat.workspace() {
+            self.usage.focus_workspace(workspace, &self.registry);
             return;
         }
         let launch = self
