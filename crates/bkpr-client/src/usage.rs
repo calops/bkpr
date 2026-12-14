@@ -1,25 +1,34 @@
 //! Provider/account policy and cached presentation of supplied native usage facts.
+mod details;
+mod grouping;
+
 use crate::metadata::clean;
 use bkpr_protocol::{
-    ColorSource,
+    ColorSource, PaneStatus, RegistrySnapshot,
     usage::{
-        AccountUsage, UsageAccountKey, UsageSeverity, UsageSnapshot, UsageSource, UsageThresholds,
-        UsageUnit, UsageWindow, time::RelativeTime,
+        AccountUsage, UsageAccountKey, UsageObservation, UsageSeverity, UsageSnapshot, UsageSource,
+        UsageThresholds, UsageUnit, UsageWindow, time::RelativeTime,
     },
 };
 use bkpr_tui_framework::{
     Role,
     metric_card::{Icon, Layout, Row, Scroll, Viewport},
 };
+use grouping::{DeadlinePrecision, ReportKey};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::RandomState},
     fmt::Write,
     hash::BuildHasher,
+    ops::Range,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Overlay identity for the shared sidebar usage popup.
 pub(crate) const SURFACE_ID: &str = "ui:usage";
+
+type Observations<'a> = BTreeMap<UsageAccountKey<'a>, Vec<(&'a UsageSource, &'a AccountUsage)>>;
+
+const AGENT_ICON: &str = "\u{f06a9}";
 
 #[derive(Clone, Copy)]
 enum Clock {
@@ -320,7 +329,9 @@ pub(crate) struct State {
     warning_epoch: u64,
     warning_cursor: usize,
     snapshot: Option<UsageSnapshot>,
-    focused_launch: Option<String>,
+    focus: Focus,
+    emphasis: Vec<bool>,
+    details_scopes: Vec<DetailScope>,
     rows: Vec<DisplayRow>,
     summary: Vec<DisplayRow>,
     viewport: Viewport,
@@ -350,7 +361,9 @@ impl State {
             warning_epoch: 0,
             warning_cursor: 0,
             snapshot: None,
-            focused_launch: None,
+            focus: Focus::Unscoped,
+            emphasis: Vec::new(),
+            details_scopes: Vec::new(),
             rows: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             summary: vec![DisplayRow::text("No usage reported", "", Role::Muted)],
             viewport: Viewport::default(),
@@ -469,6 +482,8 @@ impl State {
     /// Withdraw cached usage when its observer becomes unavailable.
     pub(crate) fn unavailable(&mut self, reason: &str) {
         self.snapshot = None;
+        self.emphasis.clear();
+        self.details_scopes.clear();
         self.rows.clear();
         self.rows
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
@@ -479,12 +494,63 @@ impl State {
             .push(DisplayRow::text("Usage unavailable", "", Role::Muted));
         self.revision = self.revision.wrapping_add(1);
     }
-    /// Apply native provider/credential relevance when known; otherwise retain fresh severity colors.
+    /// Emphasize usage associated with the foreground launch, if any.
     pub(crate) fn focus(&mut self, launch: Option<&str>) {
-        if self.focused_launch.as_deref() != launch {
-            self.focused_launch = launch.map(str::to_owned);
-            self.rebuild();
+        if !matches!(&self.focus, Focus::Pane(previous) if previous.as_deref() == launch) {
+            self.focus = Focus::Pane(launch.map(str::to_owned));
+            self.rebuild_emphasis();
         }
+    }
+
+    /// Emphasize usage reported by live launches in the displayed workspace.
+    pub(crate) fn focus_workspace(&mut self, workspace: &str, registry: &RegistrySnapshot) {
+        let pane_ids = || {
+            registry
+                .panes
+                .iter()
+                .filter(|pane| {
+                    pane.status == PaneStatus::Running
+                        && pane.workspace_id.as_deref() == Some(workspace)
+                })
+                .map(|pane| pane.id.as_str())
+        };
+        match &mut self.focus {
+            Focus::Workspace {
+                id,
+                revision,
+                panes,
+            } if id == workspace => {
+                if *revision == registry.revision {
+                    return;
+                }
+                *revision = registry.revision;
+                if pane_ids().try_fold(0, |n, id| panes.contains(id).then_some(n + 1))
+                    == Some(panes.len())
+                {
+                    return;
+                }
+                let mut next = HashSet::with_capacity(panes.len());
+                next.extend(pane_ids().map(str::to_owned));
+                let changed = self.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.sources.iter().any(|source| {
+                        source.live
+                            && (panes.contains(&source.pane_id) != next.contains(&source.pane_id))
+                    })
+                });
+                *panes = next;
+                if !changed {
+                    return;
+                }
+            }
+            _ => {
+                self.focus = Focus::Workspace {
+                    id: workspace.into(),
+                    revision: registry.revision,
+                    panes: pane_ids().map(str::to_owned).collect(),
+                };
+            }
+        }
+        self.rebuild_emphasis();
     }
     /// Number of projected display rows, including framework-reflowed scope notes.
     pub(crate) fn len(&self) -> usize {
@@ -517,14 +583,18 @@ impl State {
         self.rebuild_at(unix_ms(), Instant::now());
     }
     fn rebuild_at(&mut self, now_ms: u64, now: Instant) {
+        self.project(now_ms, now, true);
+    }
+
+    fn rebuild_emphasis(&mut self) {
+        self.project(unix_ms(), Instant::now(), false);
+    }
+
+    fn project(&mut self, now_ms: u64, now: Instant, rebuild_details: bool) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        use bkpr_protocol::usage::UsageObservation;
-        let mut groups = BTreeMap::<
-            bkpr_protocol::usage::UsageAccountKey<'_>,
-            Vec<(&UsageSource, &AccountUsage)>,
-        >::new();
+        let mut groups = Observations::new();
         for source in &snapshot.sources {
             for usage in &source.report.accounts {
                 let account = &usage.account;
@@ -560,55 +630,105 @@ impl State {
             }
             self.icons_dirty = false;
         }
-        let filter = snapshot.selection_filter(self.focused_launch.as_deref());
-        self.rows.clear();
+        let relevance = self.focus.relevance(snapshot, &provider_counts);
+        let relevant = |key| relevance.as_ref().is_none_or(|scope| scope.matches(key));
+        if !rebuild_details
+            && groups
+                .keys()
+                .copied()
+                .map(relevant)
+                .eq(self.emphasis.iter().copied())
+        {
+            return;
+        }
+        self.emphasis.clear();
+        self.emphasis.extend(groups.keys().copied().map(relevant));
+
+        let mut classes = HashMap::new();
+        let mut reports = Vec::<SummaryReport<'_>>::new();
+        let mut summary_class = vec![None; groups.len()];
+        for (index, (key, observations)) in groups.iter().enumerate() {
+            if key.account_id.is_some() || provider_counts[key.provider_id] < 2 {
+                continue;
+            }
+            let (source, usage) = observations[0];
+            if !matches!(&usage.observation, UsageObservation::Available { windows, .. } if !windows.is_empty())
+            {
+                continue;
+            }
+            let signature = (
+                key.provider_id,
+                source.live,
+                self.emphasis[index],
+                ReportKey::new(usage, DeadlinePrecision::Second),
+            );
+            let class = *classes.entry(signature).or_insert_with(|| {
+                let class = reports.len();
+                reports.push(SummaryReport {
+                    representative: index,
+                    source,
+                    usage,
+                    last_launch: &source.launch_id,
+                    agents: 0,
+                });
+                class
+            });
+            reports[class].include(index, source, usage, now_ms);
+            summary_class[index] = Some(class);
+        }
+
         self.summary.clear();
-        for (key, observations) in &groups {
+        let mut summary_provider = None;
+        for (index, (key, observations)) in groups.iter().enumerate() {
+            let folded = summary_class[index]
+                .map(|class| &reports[class])
+                .filter(|report| report.agents > 1);
+            if folded.is_some_and(|report| report.representative != index) {
+                continue;
+            }
             let &(source, usage) = observations
                 .iter()
                 .max_by_key(|(source, usage)| observation_order(source, usage, None, now_ms))
                 .expect("nonempty account group");
             let multiple = provider_counts[key.provider_id] > 1;
-            let mut icon = provider_icon(key.provider_id);
-            if multiple {
-                let (_, color) = self
-                    .icon_palette
-                    .ink(Some(self.account_icons.slot(*key)), ColorSource::Default);
-                if color != ColorSource::Default {
-                    icon.color = Some(color);
-                }
-            }
-            let relevant = filter.matches(*key);
+            let (name, brand) = provider_brand(usage);
+            let icon = if folded.is_some() {
+                brand
+            } else {
+                account_ink(
+                    brand,
+                    *key,
+                    multiple,
+                    &self.account_icons,
+                    &self.icon_palette,
+                )
+            };
+            let relevant = self.emphasis[index];
             let role = if relevant && source.live {
                 Role::Base
             } else {
                 Role::Muted
             };
-            let name = clean(&usage.account.provider_name);
-            self.rows.push(DisplayRow::identified(icon, name, "", role));
-            if multiple {
-                let label = usage
-                    .account
-                    .account_label
-                    .as_deref()
-                    .or(usage.account.account_id.as_deref());
-                let label = label.map(clean).unwrap_or_else(|| {
-                    format!(
-                        "Unknown account · {}",
-                        source.launch_id.chars().take(8).collect::<String>()
-                    )
-                });
-                let label = if usage.account.account_id.is_none()
-                    && usage.account.account_label.is_none()
-                    && let Some(local) = usage.account.local_id.as_deref()
-                {
-                    format!("{label}/{}", clean(local))
-                } else {
-                    label
-                };
-                self.summary.push(DisplayRow::text(label.clone(), "", role));
-                self.rows.push(DisplayRow::text(label, "", role));
+            let starts_provider = summary_provider != Some(key.provider_id);
+            if let Some(report) = folded {
+                self.summary.push(DisplayRow::text(
+                    if starts_provider { &name } else { "Unverified" },
+                    format!("{} {AGENT_ICON}", report.agents),
+                    role,
+                ));
+            } else {
+                if starts_provider && (multiple || provider_counts.len() > 1) {
+                    self.summary.push(DisplayRow::text(&name, "", Role::Base));
+                }
+                if multiple {
+                    self.summary.push(DisplayRow::text(
+                        account_label(usage).unwrap_or_else(|| "Unverified report".into()),
+                        "",
+                        role,
+                    ));
+                }
             }
+            summary_provider = Some(key.provider_id);
             let mut windows = BTreeMap::<&str, (&UsageSource, u64, &UsageWindow)>::new();
             for &(source, usage) in observations {
                 if let UsageObservation::Available {
@@ -628,89 +748,20 @@ impl State {
                     }
                 }
             }
-            let stale = if windows.is_empty() {
-                !source.live
-            } else {
-                windows.values().any(|(source, _, _)| !source.live)
-            };
-            let observed_at = windows
-                .values()
-                .map(|(_, at, _)| *at)
-                .min()
-                .unwrap_or(usage.observed_at_ms);
-            let observed_at = if windows.values().any(|(_, at, _)| *at == 0 || *at > now_ms) {
-                0
-            } else {
-                observed_at
-            };
-            let mut age = DisplayRow::text(
-                if stale {
-                    "Stale"
-                } else if windows.len() > 1 {
-                    "Oldest update"
-                } else if windows.is_empty() {
-                    "Checked"
-                } else {
-                    "Updated"
-                },
-                "",
-                Role::Muted,
-            );
-            age.clock = Some(Clock::Observation(observed_at));
-            self.rows.push(age);
             if windows.is_empty() {
-                let message = match &usage.observation {
-                    UsageObservation::Unavailable { reason } => clean(reason),
-                    UsageObservation::Available { .. } => "No reported windows".into(),
-                };
-                self.rows.push(DisplayRow::text(message, "", Role::Muted));
                 self.summary
                     .push(DisplayRow::identified(icon, "Unavailable", "", Role::Muted));
             }
             for (_, (source, _, window)) in windows {
-                let full_start = self.rows.len();
-                let deemphasized = source.live && !relevant;
                 let fraction = window.used_fraction();
                 let role = if source.live { Role::Base } else { Role::Muted };
-                let severity = if !source.live {
-                    Role::Muted
-                } else {
-                    match self.thresholds.classify(fraction) {
-                        Some(UsageSeverity::Normal) => Role::Success,
-                        Some(UsageSeverity::Warning) => Role::Warning,
-                        Some(UsageSeverity::Critical) => Role::Error,
-                        None => Role::Muted,
-                    }
-                };
-                let label = clean(&window.label);
-                let value = amount(window, false);
-                let full_width = bkpr_tui_framework::text_width(&label)
-                    + bkpr_tui_framework::text_width(&value)
-                    + 1;
-                self.rows.push(DisplayRow::text(&label, &value, role));
-                if self.columns > 0 && full_width > usize::from(self.columns) {
-                    self.rows.extend(
-                        bkpr_tui_framework::window::wrap_cells(
-                            &format!("{label}: {value}"),
-                            self.columns,
-                        )
-                        .map(|line| DisplayRow::text(line, "", Role::Muted)),
-                    );
-                }
-                if window.id != window.label {
-                    let identity = format!("Window: {}", clean(&window.id));
-                    self.rows.extend(
-                        bkpr_tui_framework::window::wrap_cells(&identity, self.columns)
-                            .map(|line| DisplayRow::text(line, "", Role::Muted)),
-                    );
-                }
+                let severity = severity(self.thresholds, source.live, fraction);
                 let mut summary =
-                    DisplayRow::text(window_caption(window), amount(window, true), role);
+                    DisplayRow::text(window_caption(window), compact_amount(window), role);
                 summary.fraction = fraction;
                 summary.gauge_role = severity;
-                summary.deemphasized = deemphasized;
-                let banked = matches!(window.unit, UsageUnit::Resets {});
-                summary.clock = Some(if banked {
+                summary.deemphasized = source.live && !relevant;
+                summary.clock = Some(if matches!(window.unit, UsageUnit::Resets {}) {
                     Clock::Expiry(window.next_expiry_at_ms)
                 } else {
                     Clock::Reset(window.resets_at_ms)
@@ -735,52 +786,390 @@ impl State {
                     trailing: String::new(),
                 });
                 self.summary.push(summary);
-                if let Some(limited) = window.limited {
-                    self.rows.push(DisplayRow::text(
-                        "Native limit",
-                        if limited { "Limited" } else { "Not limited" },
-                        role,
-                    ));
-                }
-                for note in &window.notes {
-                    self.rows.extend(
-                        bkpr_tui_framework::window::wrap_cells(note, self.columns)
-                            .map(|line| DisplayRow::text(line, "", Role::Muted)),
-                    );
-                }
-                if banked {
-                    let mut expiry = DisplayRow::text("Next expiry", "", role);
-                    expiry.clock = Some(Clock::Expiry(window.next_expiry_at_ms));
-                    self.rows.push(expiry);
-                } else {
-                    self.rows.push(DisplayRow {
-                        label: String::new(),
-                        value: String::new(),
-                        fraction,
-                        role,
-                        gauge_role: severity,
-                        clock: Some(Clock::Reset(window.resets_at_ms)),
-                        leading_icon: None,
-                        deadline: None,
-                        compact: None,
-                        deemphasized,
-                    });
-                }
-                for row in &mut self.rows[full_start..] {
-                    row.deemphasized = deemphasized;
-                }
             }
         }
-        if self.rows.is_empty() {
-            self.rows
-                .push(DisplayRow::text("No usage reported", "", Role::Muted));
+        if self.summary.is_empty() {
             self.summary
                 .push(DisplayRow::text("No usage reported", "", Role::Muted));
         }
-        for row in self.rows.iter_mut().chain(&mut self.summary) {
+        if rebuild_details {
+            self.rows.clear();
+            self.details_scopes.clear();
+            build_details(
+                &mut self.rows,
+                &mut self.details_scopes,
+                groups,
+                &provider_counts,
+                (&self.account_icons, &self.icon_palette),
+                (self.columns, self.thresholds),
+                now_ms,
+            );
+            for row in &mut self.rows {
+                row.refresh_time(now_ms, now);
+            }
+        }
+        for scope in &self.details_scopes {
+            let deemphasized = scope.live && !scope.accounts.iter().any(|&i| self.emphasis[i]);
+            for row in &mut self.rows[scope.rows.clone()] {
+                row.deemphasized = deemphasized;
+            }
+        }
+        for row in &mut self.summary {
             row.refresh_time(now_ms, now);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+enum Focus {
+    Unscoped,
+    Pane(Option<String>),
+    Workspace {
+        id: String,
+        revision: u64,
+        panes: HashSet<String>,
+    },
+}
+
+#[derive(Default)]
+struct Relevance<'a> {
+    credentials: HashSet<UsageAccountKey<'a>>,
+}
+
+impl Focus {
+    fn relevance<'a>(
+        &self,
+        snapshot: &'a UsageSnapshot,
+        provider_counts: &BTreeMap<&str, usize>,
+    ) -> Option<Relevance<'a>> {
+        if matches!(self, Self::Unscoped) {
+            return None;
+        }
+        let mut relevance = Relevance::default();
+        for source in snapshot.sources.iter().filter(|source| {
+            source.live
+                && match self {
+                    Self::Unscoped => unreachable!(),
+                    Self::Pane(launch) => launch.as_deref() == Some(&source.launch_id),
+                    Self::Workspace { panes, .. } => panes.contains(&source.pane_id),
+                }
+        }) {
+            if source.report.active.is_empty() {
+                relevance.credentials.extend(
+                    source
+                        .report
+                        .accounts
+                        .iter()
+                        .map(|usage| usage.account.key(&source.launch_id)),
+                );
+            }
+            for selection in &source.report.active {
+                if selection.account_id.is_some() || selection.local_id.is_some() {
+                    relevance
+                        .credentials
+                        .insert(selection.key(&source.launch_id));
+                } else {
+                    let mut reported = source
+                        .report
+                        .accounts
+                        .iter()
+                        .filter(|usage| usage.account.provider_id == selection.provider_id);
+                    if let Some(usage) = reported.next()
+                        && reported.next().is_none()
+                        && (usage.account.account_id.is_none()
+                            || provider_counts.get(selection.provider_id.as_str()) == Some(&1))
+                    {
+                        relevance
+                            .credentials
+                            .insert(usage.account.key(&source.launch_id));
+                    }
+                }
+            }
+        }
+        Some(relevance)
+    }
+}
+
+impl Relevance<'_> {
+    fn matches(&self, key: UsageAccountKey<'_>) -> bool {
+        self.credentials.contains(&key)
+    }
+}
+
+struct SummaryReport<'a> {
+    representative: usize,
+    source: &'a UsageSource,
+    usage: &'a AccountUsage,
+    last_launch: &'a str,
+    agents: usize,
+}
+
+impl<'a> SummaryReport<'a> {
+    fn include(
+        &mut self,
+        index: usize,
+        source: &'a UsageSource,
+        usage: &'a AccountUsage,
+        now_ms: u64,
+    ) {
+        // Anonymous keys are sorted by provider, launch and native local ID.
+        if self.agents == 0 || self.last_launch != source.launch_id {
+            self.last_launch = &source.launch_id;
+            self.agents += 1;
+        }
+        if observation_order(source, usage, None, now_ms)
+            > observation_order(self.source, self.usage, None, now_ms)
+        {
+            self.representative = index;
+            self.source = source;
+            self.usage = usage;
+        }
+    }
+}
+
+struct DetailScope {
+    rows: Range<usize>,
+    accounts: Vec<usize>,
+    live: bool,
+}
+
+struct DetailReport<'a> {
+    key: UsageAccountKey<'a>,
+    accounts: Vec<usize>,
+    observations: Vec<(&'a UsageSource, &'a AccountUsage)>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum DetailFacts<'a> {
+    Allowances(Option<&'a str>, ReportKey<'a>),
+    Unavailable(&'a str),
+}
+
+fn unavailable_reason(observation: &UsageObservation) -> Option<&str> {
+    match observation {
+        UsageObservation::Available { windows, .. } => {
+            windows.is_empty().then_some("No reported windows")
+        }
+        UsageObservation::Unavailable { reason } => Some(reason),
+    }
+}
+
+fn build_details<'a>(
+    rows: &mut Vec<DisplayRow>,
+    scopes: &mut Vec<DetailScope>,
+    groups: Observations<'a>,
+    provider_counts: &BTreeMap<&str, usize>,
+    (icons, palette): (&AccountIcons, &crate::project_colors::ProjectPalette),
+    (columns, thresholds): (u16, UsageThresholds),
+    now_ms: u64,
+) {
+    let mut classes = HashMap::new();
+    let mut reports = Vec::<DetailReport<'_>>::new();
+    for (index, (key, observations)) in groups.into_iter().enumerate() {
+        for (source, usage) in observations {
+            let facts = unavailable_reason(&usage.observation).map_or_else(
+                || {
+                    DetailFacts::Allowances(
+                        key.account_id,
+                        ReportKey::new(usage, DeadlinePrecision::Exact),
+                    )
+                },
+                DetailFacts::Unavailable,
+            );
+            let signature = (key.provider_id, source.live, facts);
+            let class = *classes.entry(signature).or_insert_with(|| {
+                let class = reports.len();
+                reports.push(DetailReport {
+                    key,
+                    accounts: Vec::new(),
+                    observations: Vec::new(),
+                });
+                class
+            });
+            let report = &mut reports[class];
+            if report.accounts.last() != Some(&index) {
+                report.accounts.push(index);
+            }
+            report.observations.push((source, usage));
+        }
+    }
+
+    let mut provider = None;
+    for report in reports {
+        let (source, usage) = report.observations[0];
+        let (name, brand) = provider_brand(usage);
+        if provider != Some(report.key.provider_id) {
+            rows.push(DisplayRow::identified(brand, name, "", Role::Title));
+            provider = Some(report.key.provider_id);
+        }
+        let start = rows.len();
+        let launch_count = report
+            .observations
+            .iter()
+            .map(|(source, _)| source.launch_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let count = if launch_count == 1 {
+            "1 agent".into()
+        } else {
+            format!("{launch_count} agents")
+        };
+        let role = if source.live { Role::Base } else { Role::Muted };
+        let unavailable = unavailable_reason(&usage.observation);
+        let label = if unavailable.is_some() {
+            "Unavailable".into()
+        } else if report.key.account_id.is_some() {
+            account_label(usage).unwrap_or_else(|| "Account".into())
+        } else if let Some(label) = account_label(usage) {
+            format!("Unverified · {label}")
+        } else {
+            "Unverified".into()
+        };
+        let icon = if report.accounts.len() > 1 || unavailable.is_some() {
+            brand
+        } else {
+            account_ink(
+                brand,
+                report.key,
+                provider_counts[report.key.provider_id] > 1,
+                icons,
+                palette,
+            )
+        };
+        rows.push(DisplayRow::identified(icon, label, count, role));
+        if launch_count == 1 {
+            let launch: String = source.launch_id.chars().take(8).collect();
+            let local = (report.observations.len() == 1)
+                .then_some(usage.account.local_id.as_deref())
+                .flatten();
+            let local = local.map_or_else(String::new, clean);
+            rows.push(DisplayRow::text(
+                format!("Source {launch}"),
+                local,
+                Role::Muted,
+            ));
+        }
+
+        let oldest = report
+            .observations
+            .iter()
+            .map(|&(source, usage)| match &usage.observation {
+                UsageObservation::Available { windows, .. } if !windows.is_empty() => windows
+                    .iter()
+                    .map(|window| observation_order(source, usage, Some(window), now_ms).0)
+                    .min()
+                    .expect("nonempty usage windows"),
+                _ => observation_order(source, usage, None, now_ms).0,
+            })
+            .min()
+            .expect("nonempty details cohort");
+        let mut age = DisplayRow::text(
+            if !source.live {
+                "Stale"
+            } else if report.observations.len() > 1
+                || matches!(&usage.observation, UsageObservation::Available { windows, .. } if windows.len() > 1)
+            {
+                "Oldest sample"
+            } else {
+                "Updated"
+            },
+            "",
+            Role::Muted,
+        );
+        age.clock = Some(Clock::Observation(oldest));
+        rows.push(age);
+        if let Some(reason) = unavailable {
+            let reason = clean(reason);
+            details::aligned(
+                rows,
+                "",
+                &reason,
+                columns,
+                if source.live {
+                    Role::Warning
+                } else {
+                    Role::Muted
+                },
+            );
+            let accounts: BTreeSet<_> = report
+                .observations
+                .iter()
+                .filter_map(|(_, usage)| account_label(usage))
+                .collect();
+            for label in accounts {
+                details::aligned(rows, "", &label, columns, Role::Muted);
+            }
+        } else if let UsageObservation::Available { windows, .. } = &usage.observation {
+            let mut ordered: Vec<_> = windows.iter().collect();
+            ordered.sort_unstable_by_key(|window| window.id.as_str());
+            for window in ordered {
+                details::quota_rows(
+                    rows,
+                    window,
+                    columns,
+                    role,
+                    severity(thresholds, source.live, window.used_fraction()),
+                );
+            }
+        }
+        scopes.push(DetailScope {
+            rows: start..rows.len(),
+            accounts: report.accounts,
+            live: source.live,
+        });
+    }
+    if rows.is_empty() {
+        rows.push(DisplayRow::text("No usage reported", "", Role::Muted));
+    }
+}
+
+fn provider_brand(usage: &AccountUsage) -> (String, Icon<'static>) {
+    let account = &usage.account;
+    let (name, icon) = crate::branding::provider(&account.provider_id, &account.provider_name);
+    let mut name = clean(name);
+    if bkpr_tui_framework::text_width(name.trim()) == 0 {
+        name = clean(&account.provider_id);
+        if bkpr_tui_framework::text_width(name.trim()) == 0 {
+            name = "Unknown provider".into();
+        }
+    }
+    (name, icon)
+}
+
+fn account_label(usage: &AccountUsage) -> Option<String> {
+    usage
+        .account
+        .account_label
+        .as_deref()
+        .or(usage.account.account_id.as_deref())
+        .map(clean)
+}
+
+fn account_ink(
+    mut icon: Icon<'static>,
+    key: UsageAccountKey<'_>,
+    multiple: bool,
+    icons: &AccountIcons,
+    palette: &crate::project_colors::ProjectPalette,
+) -> Icon<'static> {
+    if multiple {
+        let (_, color) = palette.ink(Some(icons.slot(key)), ColorSource::Default);
+        if color != ColorSource::Default {
+            icon.color = Some(color);
+        }
+    }
+    icon
+}
+
+fn severity(thresholds: UsageThresholds, live: bool, fraction: Option<f64>) -> Role {
+    if !live {
+        return Role::Muted;
+    }
+    match thresholds.classify(fraction) {
+        Some(UsageSeverity::Normal) => Role::Success,
+        Some(UsageSeverity::Warning) => Role::Warning,
+        Some(UsageSeverity::Critical) => Role::Error,
+        None => Role::Muted,
     }
 }
 
@@ -840,9 +1229,9 @@ fn window_caption(window: &UsageWindow) -> String {
     }
 }
 
-fn amount(window: &UsageWindow, compact: bool) -> String {
+fn compact_amount(window: &UsageWindow) -> String {
     let fraction = matches!(window.unit, UsageUnit::Fraction {});
-    if compact && matches!(window.unit, UsageUnit::Resets {}) {
+    if matches!(window.unit, UsageUnit::Resets {}) {
         return window
             .remaining
             .filter(|value| value.is_finite())
@@ -857,35 +1246,14 @@ fn amount(window: &UsageWindow, compact: bool) -> String {
                 },
             );
     }
-    if compact
-        && fraction
-        && let Some(used) = window.used_fraction()
-    {
+    if fraction && let Some(used) = window.used_fraction() {
         return format!("{:.0}%", used * 100.0);
     }
     let unit = match &window.unit {
         UsageUnit::Fraction {} => "%",
-        UsageUnit::Tokens {} => {
-            if compact {
-                "t"
-            } else {
-                "tokens"
-            }
-        }
-        UsageUnit::Requests {} => {
-            if compact {
-                "r"
-            } else {
-                "requests"
-            }
-        }
-        UsageUnit::Credits {} => {
-            if compact {
-                "cr"
-            } else {
-                "credits"
-            }
-        }
+        UsageUnit::Tokens {} => "t",
+        UsageUnit::Requests {} => "r",
+        UsageUnit::Credits {} => "cr",
         UsageUnit::Resets {} => "resets",
         UsageUnit::Currency { code } => code,
         UsageUnit::Other { label } => label,
@@ -901,53 +1269,18 @@ fn amount(window: &UsageWindow, compact: bool) -> String {
     };
     let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
     let unit = clean(unit);
-    if compact {
-        return match (
-            finite(window.used),
-            finite(window.remaining),
-            finite(window.limit),
-        ) {
-            (Some(used), _, Some(limit)) => format!("{}/{}{unit}", number(used), number(limit)),
-            (Some(used), _, None) => format!("{}{unit}", number(used)),
-            (None, Some(left), Some(limit)) => {
-                format!("{}/{}{unit} left", number(left), number(limit))
-            }
-            (None, Some(left), None) => format!("{}{unit} left", number(left)),
-            (None, None, Some(limit)) => format!("{}{unit} max", number(limit)),
-            _ => "?".into(),
-        };
-    }
     match (
         finite(window.used),
         finite(window.remaining),
         finite(window.limit),
     ) {
-        (Some(used), _, Some(limit)) => format!("{}/{} {unit} used", number(used), number(limit)),
-        (Some(used), _, None) => format!("{} {unit} used", number(used)),
-        (None, Some(left), Some(limit)) => {
-            format!("{}/{} {unit} left", number(left), number(limit))
-        }
-        (None, Some(left), None) => format!("{} {unit} left", number(left)),
-        (None, None, Some(limit)) => format!("{} {unit} limit", number(limit)),
-        _ => "Unknown usage".into(),
+        (Some(used), _, Some(limit)) => format!("{}/{}{unit}", number(used), number(limit)),
+        (Some(used), _, None) => format!("{}{unit}", number(used)),
+        (None, Some(left), Some(limit)) => format!("{}/{}{unit} left", number(left), number(limit)),
+        (None, Some(left), None) => format!("{}{unit} left", number(left)),
+        (None, None, Some(limit)) => format!("{}{unit} max", number(limit)),
+        _ => "?".into(),
     }
-}
-
-fn provider_icon(provider: &str) -> Icon<'static> {
-    let (glyph, role, color) = match provider {
-        "anthropic" => (
-            "\u{ec82}",
-            Role::Warning,
-            Some(ColorSource::Rgb([217, 119, 87])),
-        ),
-        "openai" | "openai-codex" => ("\u{ec81}", Role::Success, None),
-        "google" | "google-gemini-cli" | "google-antigravity" => ("\u{f1a0}", Role::Info, None),
-        "github-copilot" | "github" => ("\u{ec1e}", Role::BrightAccent, None),
-        "amazon-bedrock" | "amazon" => ("\u{f270}", Role::Accent, None),
-        "azure" | "azure-openai" => ("\u{ebd8}", Role::Accent, None),
-        _ => ("◇", Role::Accent, None),
-    };
-    Icon { glyph, role, color }
 }
 
 #[cfg(test)]
@@ -1142,15 +1475,26 @@ mod tests {
                         }
                     );
                     assert!(!row.deemphasized);
-                    let age = state
+                    let mut ages: Vec<_> = state
                         .rows
                         .iter()
-                        .find(|row| matches!(row.clock, Some(Clock::Observation(_))))
-                        .unwrap();
-                    assert!(
-                        matches!(age.clock, Some(Clock::Observation(at)) if at == if legacy { 3_000 } else { 2_000 })
+                        .filter_map(|row| match row.clock {
+                            Some(Clock::Observation(at)) => Some(at),
+                            _ => None,
+                        })
+                        .collect();
+                    ages.sort_unstable();
+                    assert_eq!(
+                        ages,
+                        if legacy {
+                            [2_000, 3_000]
+                        } else {
+                            [
+                                sample.filter(|&sample| sample <= now_ms).unwrap_or(0),
+                                2_000,
+                            ]
+                        }
                     );
-                    assert_eq!(age.value, "2m ago");
                     assert!(state.summary.iter().any(|row| row.label == "1d"));
                 }
             }
@@ -1249,6 +1593,7 @@ mod tests {
             let details: Vec<_> = state
                 .rows
                 .iter()
+                .filter(|row| row.role != Role::Title)
                 .filter_map(|row| row.leading_icon.map(|icon| icon.color))
                 .collect();
             let summary: Vec<_> = state
@@ -1565,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_arbitrary_windows_and_disambiguates_only_multiple_accounts() {
+    fn details_preserves_arbitrary_windows_and_names_accounts() {
         let mut state = State::default();
         state.update(UsageSnapshot {
             instance_id: "one".into(),
@@ -1576,7 +1921,7 @@ mod tests {
                 &["5h", "7d", "Opus", "provider bucket"],
             )],
         });
-        assert!(!state.rows.iter().any(|row| row.label == "Work"));
+        assert!(state.rows.iter().any(|row| row.label == "Work"));
         for label in ["5h", "7d", "Opus", "provider bucket"] {
             assert!(
                 state
@@ -1611,6 +1956,228 @@ mod tests {
     }
 
     #[test]
+    fn summary_folds_reordered_anonymous_reports_around_an_outlier() {
+        let now_ms = 1_000_000;
+        for (provider, name) in [
+            ("opencode-go", "A native display name"),
+            ("anthropic", "Anthropic"),
+        ] {
+            let launches = ["older", "newer", "newest"];
+            let sources = launches
+                .into_iter()
+                .enumerate()
+                .map(|(index, launch)| {
+                    let mut report = source(launch, None, &["5h", "7d"]);
+                    report.harness = if provider == "anthropic" {
+                        HarnessKind::Claude
+                    } else {
+                        HarnessKind::Omp
+                    };
+                    report.report.active[0].provider_id = provider.into();
+                    let entry = &mut report.report.accounts[0];
+                    entry.account.provider_id = provider.into();
+                    entry.account.provider_name = name.into();
+                    entry.account.account_label = None;
+                    entry.observed_at_ms = now_ms - 3 + index as u64;
+                    let UsageObservation::Available { windows, .. } = &mut entry.observation else {
+                        unreachable!();
+                    };
+                    windows[0].resets_at_ms = Some(now_ms + 900_000 + index as u64);
+                    windows[0].duration_seconds = Some(18_000);
+                    if index == 1 {
+                        windows.reverse();
+                    }
+                    if index == 0 {
+                        let mut another = entry.clone();
+                        another.account.local_id = Some("second-scope".into());
+                        report.report.accounts.push(another);
+                    }
+                    report
+                })
+                .collect();
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources,
+            });
+            state.rebuild_at(now_ms, Instant::now());
+            let agent_count = format!("3 {AGENT_ICON}");
+            assert!(
+                state
+                    .summary
+                    .iter()
+                    .any(|row| row.label == name && row.value == agent_count)
+            );
+            let summary: Vec<_> = state
+                .summary
+                .iter()
+                .filter(|row| row.label == "5h")
+                .collect();
+            assert_eq!(summary.len(), 1);
+            assert!(
+                matches!(summary[0].clock, Some(Clock::Reset(Some(at))) if at == now_ms + 900_002)
+            );
+            for index in 0..3 {
+                let timestamp = format!("1970-01-01 00:31:40.{index:03}");
+                assert!(state.rows.iter().any(|row| row.value == timestamp));
+            }
+            assert_eq!(state.rows.iter().filter(|row| row.label == "5h").count(), 3);
+            for different_reset in [false, true] {
+                let mut snapshot = state.snapshot.as_ref().unwrap().clone();
+                let UsageObservation::Available { windows, .. } =
+                    &mut snapshot.sources[0].report.accounts[0].observation
+                else {
+                    unreachable!()
+                };
+                if different_reset {
+                    windows[0].remaining = Some(0.25);
+                    windows[0].resets_at_ms = Some(now_ms + 1_800_000);
+                } else {
+                    windows[0].remaining = Some(0.9);
+                }
+                state.update(snapshot);
+                assert_eq!(
+                    state.summary.iter().filter(|row| row.label == "5h").count(),
+                    2
+                );
+                assert!(state.summary.iter().any(|row| row.value == agent_count));
+                if !different_reset {
+                    assert!(state.summary.iter().any(|row| row.value == "10%"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn details_counts_repeated_errors_and_distinguishes_retired_and_different_errors() {
+        let error = |launch, account, reason: &str, live| {
+            let mut source = source(launch, Some(account), &[]);
+            source.live = live;
+            source.report.accounts[0].account.account_label = Some(account.into());
+            source.report.accounts[0].observation = UsageObservation::Unavailable {
+                reason: reason.into(),
+            };
+            source
+        };
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![
+                error("one", "a", "Retry after renewal", true),
+                error("two", "b", "Retry after renewal", true),
+                error("three", "c", "Retry after renewal", false),
+                error("four", "d", "No quota API", true),
+            ],
+        });
+        state.toggle_details();
+        let mut errors = Vec::new();
+        let mut count = "";
+        for row in state.rows() {
+            if let Row::Text {
+                label: "Unavailable",
+                value,
+                ..
+            } = row
+            {
+                count = value;
+            }
+            if let Row::Text {
+                value: reason @ ("Retry after renewal" | "No quota API"),
+                role,
+                ..
+            } = row
+            {
+                errors.push((reason, count, role));
+            }
+        }
+        assert_eq!(
+            errors,
+            [
+                ("Retry after renewal", "2 agents", Role::Warning),
+                ("Retry after renewal", "1 agent", Role::Muted),
+                ("No quota API", "1 agent", Role::Warning),
+            ]
+        );
+    }
+
+    #[test]
+    fn provider_headings_fall_back_to_visible_sanitized_labels() {
+        let mut first = source("one", Some("first"), &["windows"]);
+        first.report.accounts[0].account.provider_name = " \u{200e}".into();
+        let mut second = source("two", Some("second"), &["windows"]);
+        second.report.accounts[0].account.provider_id = "\u{200e}".into();
+        second.report.accounts[0].account.provider_name = " ".into();
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![first, second],
+        });
+        assert!(state.summary.iter().any(|row| row.label == "anthropic"));
+        assert!(
+            state
+                .summary
+                .iter()
+                .any(|row| row.label == "Unknown provider")
+        );
+    }
+
+    #[test]
+    fn mixed_summary_labels_each_provider_before_its_metrics() {
+        let claude = ["claude-one", "claude-two"].map(|launch| {
+            let mut source = source(launch, None, &["five_hour"]);
+            source.harness = HarnessKind::Claude;
+            let UsageObservation::Available { windows, .. } =
+                &mut source.report.accounts[0].observation
+            else {
+                unreachable!();
+            };
+            windows[0].duration_seconds = Some(18_000);
+            source
+        });
+        let mut omp = source("omp", Some("codex-seat"), &["7d", "reset-credits"]);
+        let codex = &mut omp.report.accounts[0];
+        codex.account.provider_id = "openai-codex".into();
+        codex.account.provider_name = "OpenAI Codex".into();
+        let UsageObservation::Available { windows, .. } = &mut codex.observation else {
+            unreachable!();
+        };
+        windows[0].duration_seconds = Some(604_800);
+        windows[1].unit = UsageUnit::Resets {};
+        windows[1].remaining = Some(1.0);
+        let mut other = source("omp", None, &["rolling"]);
+        other.report.accounts[0].account.provider_id = "opencode-go".into();
+        other.report.accounts[0].account.provider_name = "opencode-go".into();
+        omp.report.accounts.append(&mut other.report.accounts);
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: std::iter::once(omp).chain(claude).collect(),
+        });
+        let mut provider = "";
+        let mut metrics = Vec::new();
+        for row in state.rows() {
+            match row {
+                Row::Text { label, .. } => provider = label,
+                Row::Metric { label, .. } => metrics.push((provider, label)),
+                Row::Gauge { .. } => unreachable!(),
+            }
+        }
+        assert_eq!(
+            metrics,
+            [
+                ("Anthropic", "5h"),
+                ("OpenAI Codex", "7d"),
+                ("OpenAI Codex", "Resets"),
+                ("OpenCode Go", "Quota"),
+            ]
+        );
+    }
+
+    #[test]
     fn unknown_accounts_never_merge_and_retired_sources_never_emphasize() {
         let mut state = State::default();
         let mut retired = source("old", None, &["5h"]);
@@ -1621,23 +2188,9 @@ mod tests {
             sources: vec![source("new", None, &["5h"]), retired],
         });
         state.focus(Some("old"));
-        assert_eq!(state.rows.iter().filter(|row| row.label == "5h").count(), 2);
-        assert_eq!(
-            state
-                .rows
-                .iter()
-                .filter(|row| row.label == "5h" && row.role == Role::Muted)
-                .count(),
-            1
-        );
-        assert_eq!(
-            state
-                .rows
-                .iter()
-                .filter(|row| row.label == "5h" && row.role != Role::Muted)
-                .count(),
-            1
-        );
+        let mut rows = state.rows.iter().filter(|row| row.label == "5h");
+        assert_eq!(rows.clone().count(), 2);
+        assert!(rows.all(|row| row.deemphasized || row.role == Role::Muted));
         assert!(state.rows.iter().any(|row| row.label == "Stale"));
     }
 
@@ -1671,10 +2224,12 @@ mod tests {
         let ages: Vec<_> = state
             .rows
             .iter()
-            .filter(|row| row.label == "Oldest update")
+            .filter_map(|row| match row.clock {
+                Some(Clock::Observation(at)) if row.value == "2m ago" => Some(at),
+                _ => None,
+            })
             .collect();
-        assert_eq!(ages.len(), 1);
-        assert_eq!(ages[0].value, "2m ago");
+        assert_eq!(ages, [1_000, 2_000]);
         state.unavailable("Disconnected");
         assert!(!state.rows.iter().any(|row| row.fraction.is_some()));
     }
@@ -1773,10 +2328,14 @@ mod tests {
             next_expiry_at_ms: None,
             observed_at_ms: None,
         };
-        assert_eq!(amount(&window, false), "-5/0 credits left");
+        let mut rows = Vec::new();
+        details::quota_rows(&mut rows, &window, 30, Role::Base, Role::Muted);
+        assert!(rows.iter().any(|row| row.value == "-5/0 credits left"));
         assert_eq!(window.used_fraction(), None);
         window.limit = Some(10.0);
-        assert_eq!(amount(&window, false), "-5/10 credits left");
+        rows.clear();
+        details::quota_rows(&mut rows, &window, 30, Role::Base, Role::Muted);
+        assert!(rows.iter().any(|row| row.value == "-5/10 credits left"));
         assert_eq!(window.used_fraction(), Some(1.5));
     }
 
@@ -1941,10 +2500,20 @@ mod tests {
                     .iter()
                     .any(|row| row.value == "Limited" && row.role == Role::Base)
             );
-            assert!(state.rows.iter().any(|row| row.label == "Capacity only"
-                && row.value == "1000 requests limit"
-                && row.role == Role::Base));
-            assert!(state.rows.iter().any(|row| row.value == "Not limited"));
+            let values = state
+                .rows
+                .iter()
+                .filter(|row| row.role == Role::Base && !row.value.is_empty())
+                .map(|row| row.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                values
+                    .split_whitespace()
+                    .collect::<String>()
+                    .contains("1000requestslimit")
+            );
+            assert!(values.contains("Not limited"));
         }
     }
     #[test]
@@ -1985,8 +2554,7 @@ mod tests {
             revision: 1,
             sources: vec![live, retired, source("other", Some("b"), &["Other bucket"])],
         });
-        let row = state.rows.iter().find(|row| row.label == "5h").unwrap();
-        assert_eq!(row.value, "20 % left");
+        let row = state.summary.iter().find(|row| row.value == "80%").unwrap();
         assert_eq!(row.role, Role::Muted);
         assert!(state.rows.iter().any(|row| row.label == "Stale"));
         assert!(
@@ -1996,10 +2564,10 @@ mod tests {
                 .any(|row| row.label == "Newer native observation" && row.role == Role::Muted)
         );
         assert!(
-            !state
+            state
                 .rows
                 .iter()
-                .any(|row| row.label == "Older native observation")
+                .any(|row| row.label == "Older native observation" && row.role == Role::Base)
         );
         let mut snapshot = state.snapshot.take().unwrap();
         let UsageObservation::Available { source_at_ms, .. } =
@@ -2009,10 +2577,9 @@ mod tests {
         };
         *source_at_ms = Some(1000);
         state.update(snapshot);
-        let row = state.rows.iter().find(|row| row.label == "5h").unwrap();
-        assert_eq!(row.value, "80 % left");
+        let row = state.summary.iter().find(|row| row.value == "20%").unwrap();
         assert_eq!(row.role, Role::Base);
-        assert!(!state.rows.iter().any(|row| row.label == "Stale"));
+        assert!(state.rows.iter().any(|row| row.label == "Stale"));
         assert!(
             state
                 .rows
@@ -2021,7 +2588,7 @@ mod tests {
         );
     }
     #[test]
-    fn no_harness_or_selection_keeps_severity_and_provider_only_never_assigns_an_account() {
+    fn pane_scope_follows_reported_credentials_without_guessing_an_ambiguous_account() {
         let first = source("one", Some("a"), &["Anthropic A"]);
         let second = source("two", Some("b"), &["Anthropic B"]);
         let mut openai = source("openai", Some("c"), &["OpenAI bucket"]);
@@ -2041,9 +2608,10 @@ mod tests {
                 .map(|row| (row.gauge_role, row.deemphasized))
                 .collect::<Vec<_>>()
         };
+        assert_eq!(roles(&state), [(Role::Warning, false); 3]);
         for focus in [None, Some("shell")] {
             state.focus(focus);
-            assert_eq!(roles(&state), [(Role::Warning, false); 3]);
+            assert_eq!(roles(&state), [(Role::Warning, true); 3]);
         }
         state.focus(Some("one"));
         assert_eq!(
@@ -2074,9 +2642,108 @@ mod tests {
             [
                 (Role::Warning, false),
                 (Role::Muted, false),
-                (Role::Warning, false)
+                (Role::Warning, true)
             ]
         );
+    }
+
+    #[test]
+    fn workspace_scope_follows_running_panes_and_preserves_exact_pane_scope() {
+        let mut first = source("first", None, &["first"]);
+        first.report.accounts[0].account.account_label = None;
+        let second = source("second", Some("work"), &["second"]);
+        let mut third = source("third", Some("other"), &["third"]);
+        third.report.accounts[0].account.provider_id = "company".into();
+        third.report.active[0].provider_id = "company".into();
+        let mut selector = source("selector", None, &[]);
+        selector.pane_id = "first".into();
+        selector.report.active[0].provider_id = "company".into();
+        selector.report.accounts.clear();
+        let mut unrelated = source("unrelated", None, &["unrelated"]);
+        unrelated.report.accounts[0].account.account_label = None;
+        let retired = UsageSource {
+            launch_id: "retired".into(),
+            live: false,
+            ..source("first", Some("old"), &["retired"])
+        };
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: vec![first, second, third, unrelated, retired, selector],
+        });
+        let mut registry = RegistrySnapshot {
+            revision: 1,
+            workspaces: Vec::new(),
+            panes: [
+                ("first", "work"),
+                ("second", "work"),
+                ("third", "other"),
+                ("unrelated", "other"),
+            ]
+            .map(|(id, workspace)| bkpr_protocol::PaneInfo {
+                id: id.into(),
+                workspace_id: Some(workspace.into()),
+                window_id: Some(format!("window-{id}")),
+                title: id.into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/".into(),
+                foreground_cwd: None,
+                harness: None,
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/".into(),
+                isolated_environment: true,
+            })
+            .into(),
+            graphical_panes: Vec::new(),
+        };
+        let bright = |state: &State| {
+            state
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.value == "25 % left" && row.role == Role::Base && !row.deemphasized
+                })
+                .map(|row| row.label.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        state.focus_workspace("work", &registry);
+        assert_eq!(
+            bright(&state),
+            BTreeSet::from(["first".into(), "second".into()])
+        );
+        let revision = state.revision();
+        registry.revision += 1;
+        state.focus_workspace("work", &registry);
+        assert_eq!(state.revision(), revision);
+        let mut shell = registry.panes[0].clone();
+        shell.id = "shell".into();
+        registry.panes.push(shell);
+        registry.revision += 1;
+        state.focus_workspace("work", &registry);
+        assert_eq!(state.revision(), revision);
+
+        let mut snapshot = state.snapshot.take().unwrap();
+        snapshot
+            .sources
+            .push(source("shell", Some("shell-account"), &["shell"]));
+        state.update(snapshot);
+        assert!(bright(&state).contains("shell"));
+
+        state.focus(Some("first"));
+        assert_eq!(bright(&state), BTreeSet::from(["first".into()]));
+        state.focus_workspace("other", &registry);
+        assert_eq!(
+            bright(&state),
+            BTreeSet::from(["third".into(), "unrelated".into()])
+        );
+        registry.panes[2].status = PaneStatus::Exited;
+        registry.revision += 1;
+        state.focus_workspace("other", &registry);
+        assert_eq!(bright(&state), BTreeSet::from(["unrelated".into()]));
     }
 
     #[test]
