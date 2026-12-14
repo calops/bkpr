@@ -101,7 +101,8 @@ without a confirmed account ID share a summary, with an agent icon and the
 number of reporting agents. Details groups reports by provider, counts identical
 reports and repeated errors, and shows native reset and expiry times in UTC.
 Focused panes emphasize their own reported usage. Workspace chat emphasizes
-usage associated with live agents across all windows in that workspace.
+usage associated with live agents across all windows in that workspace. Focus
+changes emphasis without changing the displayed reports or their order.
 
 When the card fits, press `u` from the sidebar, then Enter or click a visible usage row to switch between
 the summary and complete native details, including scope notes, account age and

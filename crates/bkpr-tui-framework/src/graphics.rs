@@ -1174,6 +1174,7 @@ mod tests {
                 icon: None,
                 label: "Provider bucket",
                 value: "25% left",
+                badge: None,
                 role: Role::Success,
             },
             metric_card::Row::Gauge {
