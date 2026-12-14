@@ -899,7 +899,7 @@ impl<'a> SummaryReport<'a> {
                     && a.notes == b.notes
                     && a.limited == b.limited
                     && a.next_expiry_at_ms == b.next_expiry_at_ms
-                    && a.resets_at_ms.is_some() == b.resets_at_ms.is_some()
+                    && a.resets_at_ms.map(|ms| ms / 1_000) == b.resets_at_ms.map(|ms| ms / 1_000)
             });
         // Keep one real report, not a combination of windows or deadlines.
         if self.equivalent
@@ -1796,19 +1796,28 @@ mod tests {
                     matches!(row.clock, Some(Clock::Reset(Some(at))) if at == now_ms + 900_000 + index)
                 ));
             }
-            let mut snapshot = state.snapshot.take().unwrap();
-            let UsageObservation::Available { windows, .. } =
-                &mut snapshot.sources[0].report.accounts[0].observation
-            else {
-                unreachable!()
-            };
-            windows[0].remaining = Some(0.9);
-            state.update(snapshot);
-            assert_eq!(
-                state.summary.iter().filter(|row| row.label == "5h").count(),
-                3
-            );
-            assert!(state.summary.iter().any(|row| row.value == "10%"));
+            for different_reset in [false, true] {
+                let mut snapshot = state.snapshot.as_ref().unwrap().clone();
+                let UsageObservation::Available { windows, .. } =
+                    &mut snapshot.sources[0].report.accounts[0].observation
+                else {
+                    unreachable!()
+                };
+                if different_reset {
+                    windows[0].remaining = Some(0.25);
+                    windows[0].resets_at_ms = Some(now_ms + 1_800_000);
+                } else {
+                    windows[0].remaining = Some(0.9);
+                }
+                state.update(snapshot);
+                assert_eq!(
+                    state.summary.iter().filter(|row| row.label == "5h").count(),
+                    3
+                );
+                if !different_reset {
+                    assert!(state.summary.iter().any(|row| row.value == "10%"));
+                }
+            }
         }
     }
 
