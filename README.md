@@ -95,10 +95,10 @@ Each native window gets one compact row: identifying icon, normalized duration o
 bucket type, amount/indicator and bare relative reset time. Equivalent five-hour
 and weekly windows use `5h` and `7d`; independent model scopes remain independent.
 Banked resets show the reported count and next expiry, never a quota refill.
-Matching reports without a confirmed account ID share a summary. The heading
-counts reports, not accounts. The summary uses one report's countdowns; Details
-keeps every source and its own deadlines.
-Unknown (`?`) or elapsed (`past`) expiry does not change that count.
+Unknown (`?`) or elapsed (`past`) expiry does not change the banked reset count.
+The summary labels each provider when several are shown. Matching reports
+without a confirmed account ID share a summary, with an agent icon and the
+number of reporting agents. Details keeps each source and its own deadlines.
 
 When the card fits, press `u` from the sidebar, then Enter or click a visible usage row to switch between
 the summary and complete native details, including scope notes, account age and

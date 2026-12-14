@@ -21,6 +21,8 @@ use std::{
 /// Overlay identity for the shared sidebar usage popup.
 pub(crate) const SURFACE_ID: &str = "ui:usage";
 
+const AGENT_ICON: &str = "\u{f06a9}";
+
 #[derive(Clone, Copy)]
 enum Clock {
     Reset(Option<u64>),
@@ -583,13 +585,15 @@ impl State {
                         source,
                         usage,
                         windows,
-                        count: 1,
+                        last_launch: &source.launch_id,
+                        agents: 1,
                         equivalent: true,
                     });
             }
         }
         self.rows.clear();
         self.summary.clear();
+        let mut summary_provider = None;
         for (key, observations) in &groups {
             let &(source, usage) = observations
                 .iter()
@@ -621,7 +625,7 @@ impl State {
                 {
                     repeated
                         .get(&(key.provider_id, source.live, relevant))
-                        .filter(|report| report.equivalent && report.count > 1)
+                        .filter(|report| report.equivalent && report.agents > 1)
                 }
                 _ => None,
             };
@@ -631,12 +635,18 @@ impl State {
             } else {
                 icon
             };
-            if let Some(report) = folded.filter(|_| show_summary) {
-                self.summary.push(DisplayRow::text(
-                    &name,
-                    format!("{} reports", report.count),
-                    role,
-                ));
+            if show_summary {
+                let starts_provider = summary_provider != Some(key.provider_id);
+                if let Some(report) = folded {
+                    self.summary.push(DisplayRow::text(
+                        if starts_provider { &name } else { "Unverified" },
+                        format!("{} {AGENT_ICON}", report.agents),
+                        role,
+                    ));
+                } else if starts_provider && (multiple || provider_counts.len() > 1) {
+                    self.summary.push(DisplayRow::text(&name, "", Role::Base));
+                }
+                summary_provider = Some(key.provider_id);
             }
             self.rows
                 .push(DisplayRow::identified(icon, &name, "", role));
@@ -662,8 +672,8 @@ impl State {
                 };
                 if folded.is_none() {
                     self.summary.push(DisplayRow::text(
-                        if key.account_id.is_none() {
-                            &name
+                        if key.account_id.is_none() && usage.account.account_label.is_none() {
+                            "Unverified report"
                         } else {
                             &label
                         },
@@ -870,7 +880,8 @@ struct SummaryReport<'a> {
     source: &'a UsageSource,
     usage: &'a AccountUsage,
     windows: &'a [UsageWindow],
-    count: usize,
+    last_launch: &'a str,
+    agents: usize,
     equivalent: bool,
 }
 
@@ -882,9 +893,13 @@ impl<'a> SummaryReport<'a> {
         windows: &'a [UsageWindow],
         now_ms: u64,
     ) {
-        self.count += 1;
         if !self.equivalent {
             return;
+        }
+        // The snapshot has one source per launch, with its accounts visited together.
+        if self.last_launch != source.launch_id {
+            self.last_launch = &source.launch_id;
+            self.agents += 1;
         }
         self.equivalent = self.usage.account.account_label == usage.account.account_label
             && self.windows.len() == windows.len()
@@ -1766,6 +1781,11 @@ mod tests {
                     };
                     windows[0].resets_at_ms = Some(now_ms + 900_000 + index as u64);
                     windows[0].duration_seconds = Some(18_000);
+                    if index == 0 {
+                        let mut another = entry.clone();
+                        another.account.local_id = Some("second-scope".into());
+                        report.report.accounts.push(another);
+                    }
                     report
                 })
                 .collect();
@@ -1776,11 +1796,12 @@ mod tests {
                 sources,
             });
             state.rebuild_at(now_ms, Instant::now());
+            let agent_count = format!("3 {AGENT_ICON}");
             assert!(
                 state
                     .summary
                     .iter()
-                    .any(|row| row.label == name && row.value == "3 reports")
+                    .any(|row| row.label == name && row.value == agent_count)
             );
             let summary: Vec<_> = state
                 .summary
@@ -1812,13 +1833,65 @@ mod tests {
                 state.update(snapshot);
                 assert_eq!(
                     state.summary.iter().filter(|row| row.label == "5h").count(),
-                    3
+                    4
                 );
                 if !different_reset {
                     assert!(state.summary.iter().any(|row| row.value == "10%"));
                 }
             }
         }
+    }
+
+    #[test]
+    fn mixed_summary_labels_each_provider_before_its_metrics() {
+        let claude = ["claude-one", "claude-two"].map(|launch| {
+            let mut source = source(launch, None, &["five_hour"]);
+            source.harness = HarnessKind::Claude;
+            let UsageObservation::Available { windows, .. } =
+                &mut source.report.accounts[0].observation
+            else {
+                unreachable!();
+            };
+            windows[0].duration_seconds = Some(18_000);
+            source
+        });
+        let mut omp = source("omp", Some("codex-seat"), &["7d", "reset-credits"]);
+        let codex = &mut omp.report.accounts[0];
+        codex.account.provider_id = "openai-codex".into();
+        codex.account.provider_name = "OpenAI Codex".into();
+        let UsageObservation::Available { windows, .. } = &mut codex.observation else {
+            unreachable!();
+        };
+        windows[0].duration_seconds = Some(604_800);
+        windows[1].unit = UsageUnit::Resets {};
+        windows[1].remaining = Some(1.0);
+        let mut other = source("omp", None, &["rolling"]);
+        other.report.accounts[0].account.provider_id = "opencode-go".into();
+        omp.report.accounts.append(&mut other.report.accounts);
+        let mut state = State::default();
+        state.update(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources: std::iter::once(omp).chain(claude).collect(),
+        });
+        let mut provider = "";
+        let mut metrics = Vec::new();
+        for row in state.rows() {
+            match row {
+                Row::Text { label, .. } => provider = label,
+                Row::Metric { label, .. } => metrics.push((provider, label)),
+                Row::Gauge { .. } => unreachable!(),
+            }
+        }
+        assert_eq!(
+            metrics,
+            [
+                ("Anthropic", "5h"),
+                ("OpenAI Codex", "7d"),
+                ("OpenAI Codex", "Resets"),
+                ("OpenCode Go", "Quota"),
+            ]
+        );
     }
 
     #[test]
