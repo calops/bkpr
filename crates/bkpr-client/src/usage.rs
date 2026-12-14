@@ -3,8 +3,8 @@ use crate::metadata::clean;
 use bkpr_protocol::{
     ColorSource,
     usage::{
-        AccountUsage, UsageAccountKey, UsageSeverity, UsageSnapshot, UsageSource, UsageThresholds,
-        UsageUnit, UsageWindow, time::RelativeTime,
+        AccountUsage, UsageAccountKey, UsageObservation, UsageSeverity, UsageSnapshot, UsageSource,
+        UsageThresholds, UsageUnit, UsageWindow, time::RelativeTime,
     },
 };
 use bkpr_tui_framework::{
@@ -520,7 +520,6 @@ impl State {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        use bkpr_protocol::usage::UsageObservation;
         let mut groups = BTreeMap::<
             bkpr_protocol::usage::UsageAccountKey<'_>,
             Vec<(&UsageSource, &AccountUsage)>,
@@ -561,6 +560,34 @@ impl State {
             self.icons_dirty = false;
         }
         let filter = snapshot.selection_filter(self.focused_launch.as_deref());
+        let mut repeated = HashMap::new();
+        for source in &snapshot.sources {
+            for usage in &source.report.accounts {
+                let key = usage.account.key(&source.launch_id);
+                if key.account_id.is_some() || provider_counts[key.provider_id] < 2 {
+                    continue;
+                }
+                let UsageObservation::Available { windows, .. } = &usage.observation else {
+                    continue;
+                };
+                if windows.is_empty() {
+                    continue;
+                }
+                let group = (key.provider_id, source.live, filter.matches(key));
+                repeated
+                    .entry(group)
+                    .and_modify(|report: &mut SummaryReport<'_>| {
+                        report.include(source, usage, windows, now_ms)
+                    })
+                    .or_insert(SummaryReport {
+                        source,
+                        usage,
+                        windows,
+                        count: 1,
+                        equivalent: true,
+                    });
+            }
+        }
         self.rows.clear();
         self.summary.clear();
         for (key, observations) in &groups {
@@ -584,8 +611,35 @@ impl State {
             } else {
                 Role::Muted
             };
-            let name = clean(&usage.account.provider_name);
-            self.rows.push(DisplayRow::identified(icon, name, "", role));
+            let name = clean(match key.provider_id {
+                "opencode-go" => "OpenCode Go",
+                _ => &usage.account.provider_name,
+            });
+            let folded = match &usage.observation {
+                UsageObservation::Available { windows, .. }
+                    if key.account_id.is_none() && !windows.is_empty() =>
+                {
+                    repeated
+                        .get(&(key.provider_id, source.live, relevant))
+                        .filter(|report| report.equivalent && report.count > 1)
+                }
+                _ => None,
+            };
+            let show_summary = folded.is_none_or(|report| std::ptr::eq(report.usage, usage));
+            let summary_icon = if folded.is_some() {
+                provider_icon(key.provider_id)
+            } else {
+                icon
+            };
+            if let Some(report) = folded.filter(|_| show_summary) {
+                self.summary.push(DisplayRow::text(
+                    &name,
+                    format!("{} reports", report.count),
+                    role,
+                ));
+            }
+            self.rows
+                .push(DisplayRow::identified(icon, &name, "", role));
             if multiple {
                 let label = usage
                     .account
@@ -606,8 +660,32 @@ impl State {
                 } else {
                     label
                 };
-                self.summary.push(DisplayRow::text(label.clone(), "", role));
+                if folded.is_none() {
+                    self.summary.push(DisplayRow::text(
+                        if key.account_id.is_none() {
+                            &name
+                        } else {
+                            &label
+                        },
+                        "",
+                        role,
+                    ));
+                }
                 self.rows.push(DisplayRow::text(label, "", role));
+                if key.account_id.is_none() && usage.account.account_label.is_some() {
+                    let launch: String = source.launch_id.chars().take(8).collect();
+                    let local = usage
+                        .account
+                        .local_id
+                        .as_deref()
+                        .map(clean)
+                        .unwrap_or_default();
+                    self.rows.push(DisplayRow::text(
+                        format!("Source {launch}"),
+                        local,
+                        Role::Muted,
+                    ));
+                }
             }
             let mut windows = BTreeMap::<&str, (&UsageSource, u64, &UsageWindow)>::new();
             for &(source, usage) in observations {
@@ -704,37 +782,41 @@ impl State {
                             .map(|line| DisplayRow::text(line, "", Role::Muted)),
                     );
                 }
-                let mut summary =
-                    DisplayRow::text(window_caption(window), amount(window, true), role);
-                summary.fraction = fraction;
-                summary.gauge_role = severity;
-                summary.deemphasized = deemphasized;
                 let banked = matches!(window.unit, UsageUnit::Resets {});
-                summary.clock = Some(if banked {
-                    Clock::Expiry(window.next_expiry_at_ms)
-                } else {
-                    Clock::Reset(window.resets_at_ms)
-                });
-                summary.compact = Some(Compact {
-                    icon,
-                    value_role: if !source.live || summary.value == "?" {
-                        Role::Muted
-                    } else if matches!(window.unit, UsageUnit::Fraction {}) && fraction.is_some() {
-                        severity
+                if show_summary {
+                    let mut summary =
+                        DisplayRow::text(window_caption(window), amount(window, true), role);
+                    summary.fraction = fraction;
+                    summary.gauge_role = severity;
+                    summary.deemphasized = deemphasized;
+                    summary.clock = Some(if banked {
+                        Clock::Expiry(window.next_expiry_at_ms)
                     } else {
-                        Role::Base
-                    },
-                    trailing_role: role,
-                    state: match (!source.live, window.limited == Some(true)) {
-                        (true, true) => "\u{f02da}\u{f033e}",
-                        (true, false) => "\u{f02da}",
-                        (false, true) => "\u{f033e}",
-                        (false, false) => "",
-                    },
-                    state_role: role,
-                    trailing: String::new(),
-                });
-                self.summary.push(summary);
+                        Clock::Reset(window.resets_at_ms)
+                    });
+                    summary.compact = Some(Compact {
+                        icon: summary_icon,
+                        value_role: if !source.live || summary.value == "?" {
+                            Role::Muted
+                        } else if matches!(window.unit, UsageUnit::Fraction {})
+                            && fraction.is_some()
+                        {
+                            severity
+                        } else {
+                            Role::Base
+                        },
+                        trailing_role: role,
+                        state: match (!source.live, window.limited == Some(true)) {
+                            (true, true) => "\u{f02da}\u{f033e}",
+                            (true, false) => "\u{f02da}",
+                            (false, true) => "\u{f033e}",
+                            (false, false) => "",
+                        },
+                        state_role: role,
+                        trailing: String::new(),
+                    });
+                    self.summary.push(summary);
+                }
                 if let Some(limited) = window.limited {
                     self.rows.push(DisplayRow::text(
                         "Native limit",
@@ -781,6 +863,53 @@ impl State {
             row.refresh_time(now_ms, now);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+struct SummaryReport<'a> {
+    source: &'a UsageSource,
+    usage: &'a AccountUsage,
+    windows: &'a [UsageWindow],
+    count: usize,
+    equivalent: bool,
+}
+
+impl<'a> SummaryReport<'a> {
+    fn include(
+        &mut self,
+        source: &'a UsageSource,
+        usage: &'a AccountUsage,
+        windows: &'a [UsageWindow],
+        now_ms: u64,
+    ) {
+        self.count += 1;
+        if !self.equivalent {
+            return;
+        }
+        self.equivalent = self.usage.account.account_label == usage.account.account_label
+            && self.windows.len() == windows.len()
+            && self.windows.iter().zip(windows).all(|(a, b)| {
+                a.id == b.id
+                    && a.label == b.label
+                    && a.unit == b.unit
+                    && a.used == b.used
+                    && a.remaining == b.remaining
+                    && a.limit == b.limit
+                    && a.duration_seconds == b.duration_seconds
+                    && a.notes == b.notes
+                    && a.limited == b.limited
+                    && a.next_expiry_at_ms == b.next_expiry_at_ms
+                    && a.resets_at_ms.is_some() == b.resets_at_ms.is_some()
+            });
+        // Keep one real report, not a combination of windows or deadlines.
+        if self.equivalent
+            && observation_order(source, usage, None, now_ms)
+                > observation_order(self.source, self.usage, None, now_ms)
+        {
+            self.source = source;
+            self.usage = usage;
+            self.windows = windows;
+        }
     }
 }
 
@@ -943,6 +1072,7 @@ fn provider_icon(provider: &str) -> Icon<'static> {
         "openai" | "openai-codex" => ("\u{ec81}", Role::Success, None),
         "google" | "google-gemini-cli" | "google-antigravity" => ("\u{f1a0}", Role::Info, None),
         "github-copilot" | "github" => ("\u{ec1e}", Role::BrightAccent, None),
+        "opencode" | "opencode-go" => ("\u{f0174}", Role::Accent, None),
         "amazon-bedrock" | "amazon" => ("\u{f270}", Role::Accent, None),
         "azure" | "azure-openai" => ("\u{ebd8}", Role::Accent, None),
         _ => ("◇", Role::Accent, None),
@@ -1608,6 +1738,78 @@ mod tests {
             state.rows.iter().filter(|row| row.label == "Work").count(),
             2
         );
+    }
+
+    #[test]
+    fn equivalent_anonymous_reports_share_summary_not_details() {
+        let now_ms = 1_000_000;
+        for (provider, name) in [("opencode-go", "OpenCode Go"), ("anthropic", "Anthropic")] {
+            let launches = ["older", "newer", "newest"];
+            let sources = launches
+                .into_iter()
+                .enumerate()
+                .map(|(index, launch)| {
+                    let mut report = source(launch, None, &["5h", "7d"]);
+                    report.harness = if provider == "anthropic" {
+                        HarnessKind::Claude
+                    } else {
+                        HarnessKind::Omp
+                    };
+                    report.report.active[0].provider_id = provider.into();
+                    let entry = &mut report.report.accounts[0];
+                    entry.account.provider_id = provider.into();
+                    entry.account.provider_name = name.into();
+                    entry.account.account_label = None;
+                    entry.observed_at_ms = now_ms - 3 + index as u64;
+                    let UsageObservation::Available { windows, .. } = &mut entry.observation else {
+                        unreachable!();
+                    };
+                    windows[0].resets_at_ms = Some(now_ms + 900_000 + index as u64);
+                    windows[0].duration_seconds = Some(18_000);
+                    report
+                })
+                .collect();
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources,
+            });
+            state.rebuild_at(now_ms, Instant::now());
+            assert!(
+                state
+                    .summary
+                    .iter()
+                    .any(|row| row.label == name && row.value == "3 reports")
+            );
+            let summary: Vec<_> = state
+                .summary
+                .iter()
+                .filter(|row| row.label == "5h")
+                .collect();
+            assert_eq!(summary.len(), 1);
+            assert!(
+                matches!(summary[0].clock, Some(Clock::Reset(Some(at))) if at == now_ms + 900_002)
+            );
+            for index in 0..3 {
+                assert!(state.rows.iter().any(|row|
+                    matches!(row.clock, Some(Clock::Reset(Some(at))) if at == now_ms + 900_000 + index)
+                ));
+            }
+            let mut snapshot = state.snapshot.take().unwrap();
+            let UsageObservation::Available { windows, .. } =
+                &mut snapshot.sources[0].report.accounts[0].observation
+            else {
+                unreachable!()
+            };
+            windows[0].remaining = Some(0.9);
+            state.update(snapshot);
+            assert_eq!(
+                state.summary.iter().filter(|row| row.label == "5h").count(),
+                3
+            );
+            assert!(state.summary.iter().any(|row| row.value == "10%"));
+        }
     }
 
     #[test]
