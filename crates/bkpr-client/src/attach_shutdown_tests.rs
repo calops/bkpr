@@ -87,8 +87,12 @@ fn initial_snapshot_shutdown_and_rollback_failures_keep_separate_provenance() {
     }
 }
 
-#[test]
-fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_endpoint() {
+fn remote_test_client() -> (
+    crate::transport::client_lifetime::RegisteredClient,
+    Endpoint,
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+) {
     use crate::transport::client_lifetime::{ConnectionPurpose, Connector};
     use std::{
         os::unix::net::UnixStream,
@@ -111,9 +115,7 @@ fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_e
             &'a self,
             purpose: ConnectionPurpose,
             cancellation: &'a tokio_util::sync::CancellationToken,
-        ) -> std::pin::Pin<
-            Box<dyn Future<Output = Result<UnixStream>> + Send + 'a>,
-        > {
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<UnixStream>> + Send + 'a>> {
             Box::pin(async move {
                 anyhow::ensure!(!cancellation.is_cancelled(), "native connection cancelled");
                 self.connect(purpose)
@@ -121,7 +123,7 @@ fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_e
         }
     }
     let (lifetime, mut registration) = UnixStream::pair().unwrap();
-    let (control, mut backend) = UnixStream::pair().unwrap();
+    let (control, backend) = UnixStream::pair().unwrap();
     let identity = SessionInfo {
         name: "remote".into(),
         session_id: "remote-session".into(),
@@ -156,8 +158,197 @@ fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_e
         None,
     )
     .unwrap();
-    let _lifetime = registered.join().unwrap();
+    backend
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let lifetime = registered.join().unwrap();
     let endpoint = client.endpoint().clone();
+    (client, endpoint, backend, lifetime)
+}
+
+#[test]
+fn spawn_inherits_focused_foreground_directory_locally_and_remotely() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn spawn_fixture() -> App {
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        let mut focused = app.registry.panes.remove(0);
+        let mut neighbor = focused.clone();
+        neighbor.id = "neighbor".into();
+        neighbor.title = "neighbor shell".into();
+        neighbor.cwd = "/neighbor/cwd".into();
+        neighbor.foreground_cwd = Some("/neighbor/observed/cwd".into());
+        neighbor.home = "/neighbor/home".into();
+        neighbor.isolated_environment = true;
+        neighbor.status = PaneStatus::Running;
+        neighbor.workspace_id = Some("history".into());
+        neighbor.window_id = Some("history-window".into());
+        app.registry.panes.push(neighbor);
+        focused.cwd = "/recorded/cwd".into();
+        focused.foreground_cwd = None;
+        focused.home = "/pane/home".into();
+        focused.isolated_environment = false;
+        focused.status = PaneStatus::Running;
+        focused.workspace_id = Some("history".into());
+        focused.window_id = Some("history-window".into());
+        app.registry.panes.push(focused);
+        app.registry.workspaces[0].windows[0].layout = split_leaf(
+            Some(LayoutNode::Leaf {
+                pane_id: "neighbor".into(),
+            }),
+            "neighbor",
+            "focused-pane",
+            Axis::Horizontal,
+        );
+        let defaults = app.spawn_defaults.as_mut().unwrap();
+        defaults.argv = vec!["/client/shell".into(), "--client-flag".into()];
+        defaults.cwd = "/client/cwd".into();
+        defaults.home = "/client/home".into();
+        defaults.isolated_environment = true;
+        app.state = Controller::new(&app.registry);
+        app.state.focus("focused-pane".into());
+        app
+    }
+
+    fn configure(app: &mut App, focused: bool, foreground: Option<&str>) {
+        let pane = app
+            .registry
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == "focused-pane")
+            .unwrap();
+        pane.foreground_cwd = foreground.map(Into::into);
+        if !focused {
+            app.state.focused = None;
+            app.registry.workspaces[0].windows[0].layout = None;
+        }
+    }
+
+    fn rejection() -> Response {
+        Response {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("fixture rejected spawn".into()),
+            failure: None,
+        }
+    }
+
+    fn local_spawn_spec(configure_app: impl FnOnce(&mut App)) -> PaneSpawnSpec {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("spawn.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (done, finished) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let request = transport::test_wire::read_request(&mut stream).unwrap();
+                        transport::test_wire::write_response(&mut stream, &rejection()).unwrap();
+                        return Some(request.operation);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        match finished.try_recv() {
+                            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return None,
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "spawn request was not dispatched"
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accepting spawn request: {error}"),
+                }
+            }
+        });
+        let mut app = spawn_fixture();
+        configure_app(&mut app);
+        app.socket = Endpoint::unmanaged(&socket);
+        app.spawn(size(), Axis::Horizontal).unwrap();
+        let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        let completions = jobs.finish().unwrap();
+        assert_eq!(completions.len(), 1);
+        assert!(completions[0].result.is_err());
+        let _ = done.send(());
+        let operation = server
+            .join()
+            .unwrap()
+            .expect("spawn request was omitted before dispatch");
+        match operation {
+            Operation::PaneSpawn { panes, .. } => panes.into_iter().next().unwrap().spec,
+            other => panic!("unexpected spawn operation: {other:?}"),
+        }
+    }
+
+    let cases = [
+        (
+            true,
+            Some("/observed/cwd"),
+            "/observed/cwd",
+            "/pane/home",
+            false,
+        ),
+        (true, None, "/recorded/cwd", "/pane/home", false),
+        (false, None, "/client/cwd", "/client/home", true),
+    ];
+    for (focused, foreground, expected_cwd, expected_home, expected_isolated) in cases {
+        let spec = local_spawn_spec(|app| configure(app, focused, foreground));
+        assert_eq!(spec.cwd, PathBuf::from(expected_cwd));
+        assert_eq!(spec.home, PathBuf::from(expected_home));
+        assert_eq!(spec.isolated_environment, expected_isolated);
+        assert_eq!(spec.argv, vec!["/client/shell", "--client-flag"]);
+        assert_eq!(spec.title, None);
+        assert_eq!(spec.size, size());
+    }
+
+    for (focused, foreground, expected_cwd, expected_home, expected_isolated) in cases {
+        let (_client, endpoint, mut backend, _lifetime) = remote_test_client();
+        let mut app = spawn_fixture();
+        configure(&mut app, focused, foreground);
+        app.socket = endpoint;
+        let server = thread::spawn(move || {
+            let Ok(request) = transport::test_wire::read_request(&mut backend) else {
+                return None;
+            };
+            transport::test_wire::write_response(&mut backend, &rejection()).unwrap();
+            Some(request.operation)
+        });
+        app.spawn(size(), Axis::Vertical).unwrap();
+        let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        assert!(jobs.finish().unwrap()[0].result.is_err());
+        let operation = server
+            .join()
+            .unwrap()
+            .expect("spawn request was omitted before dispatch");
+        let Operation::Client { request, .. } = operation else {
+            panic!("spawn lost selected remote client authority");
+        };
+        let Operation::PaneSpawn { panes, .. } = *request else {
+            panic!("remote spawn did not dispatch pane creation");
+        };
+        let spec = panes.into_iter().next().unwrap().spec;
+        assert_eq!(spec.cwd, PathBuf::from(expected_cwd));
+        assert_eq!(spec.home, PathBuf::from(expected_home));
+        assert_eq!(spec.isolated_environment, expected_isolated);
+        assert_eq!(spec.argv, vec!["/client/shell", "--client-flag"]);
+        assert_eq!(spec.title, None);
+        assert_eq!(spec.size, size());
+    }
+}
+
+#[test]
+fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_endpoint() {
+    use std::thread;
+    let (_client, endpoint, mut backend, _lifetime) = remote_test_client();
     let server = thread::spawn(move || {
         let request = transport::test_wire::read_request(&mut backend).unwrap();
         transport::test_wire::write_response(
