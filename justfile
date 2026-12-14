@@ -43,11 +43,15 @@ sandbox name="default" *args:
         echo "Sandbox '$name' uses the previous layout. Use another name to keep its data, or 'just sandbox-stop $name' to remove it." >&2
         exit 2
     fi
-    if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir"; fi
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then
+        mkdir -m 700 "$dir"
+        printf '%s\n' "$name" > "$dir/.sandbox-name"
+    fi
     if [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]]; then
         echo "Sandbox directory must be owned by you and not a symlink: $dir" >&2
         exit 2
     fi
+    just sandbox-verify "$name" "$dir"
     export XDG_RUNTIME_DIR="$dir" XDG_STATE_HOME="$dir/state-home"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
     unset BKPR_SOCKET
@@ -89,6 +93,7 @@ sandbox-stop name="default":
         echo "Sandbox directory must be owned by you and not a symlink: $dir" >&2
         exit 2
     fi
+    just sandbox-verify "$1" "$dir"
     if [[ -x "$dir/bin/bkpr" ]] && "$dir/bin/bkpr" daemon --socket "$socket" info >/dev/null 2>&1; then
         "$dir/bin/bkpr" daemon --socket "$socket" stop
     fi
@@ -98,20 +103,32 @@ sandbox-stop name="default":
 sandbox-clean:
     bash scripts/clean-sandboxes.sh
 
-# Print a sandbox's private directory, rejecting names that are unsafe or too long.
+# Print a sandbox's private directory; see scripts/sandbox-dir.sh for the layout.
 [private]
 sandbox-dir name:
     #!/usr/bin/env bash
+    exec bash scripts/sandbox-dir.sh "$1"
+
+# Refuse to reuse or delete a directory whose stored name marker disagrees.
+[private]
+sandbox-verify name dir:
+    #!/usr/bin/env bash
     set -euo pipefail
-    case "$1" in *[!A-Za-z0-9_-]*|"") echo "sandbox name must be [A-Za-z0-9_-]+" >&2; exit 2 ;; esac
-    if (( ${#1} > 16 )); then echo "sandbox name must be at most 16 characters" >&2; exit 2; fi
-    dir="${XDG_RUNTIME_DIR:-$(cd /tmp && pwd -P)}/b-$1"
-    # Match the native limit, including the named session's .agent companion.
-    if (( ${#dir} + 78 >= 104 )); then
-        echo "sandbox path $dir is too long for session sockets; set a shorter XDG_RUNTIME_DIR" >&2
+    marker="$2/.sandbox-name"
+    if [[ -e "$marker" ]]; then
+        owner=$(<"$marker")
+        if [[ $owner != "$1" ]]; then
+            echo "Sandbox directory $2 belongs to sandbox '$owner', not '$1'; refusing to touch it." >&2
+            exit 2
+        fi
+    elif [[ ${2##*/} != "b-$1" && ${2##*/} != "bks-$1" ]]; then
+        echo "Sandbox directory $2 has no name marker; remove it manually if it is stale." >&2
         exit 2
     fi
-    printf '%s\n' "$dir"
+
+# Exercise sandbox path resolution and bulk-cleanup recognition without a daemon.
+test-sandbox-paths:
+    bash scripts/test-sandbox-paths.sh
 
 # Prepare the same pinned engine and run the native workspace tests.
 test:
