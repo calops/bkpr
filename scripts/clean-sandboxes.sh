@@ -36,7 +36,7 @@ for pass in inactive active; do
             bks-*) name=${name#bks-}; socket=$dir/c.sock ;;
             b-*) name=${name#b-}; socket=$dir/bkpr/d ;;
         esac
-        [[ $name =~ ^[A-Za-z0-9_-]{1,16}$ ]] || continue
+        if [[ ! $name =~ ^[A-Za-z0-9_-]{1,16}$ && ! $name =~ ^\.[0-9a-f]{7}$ ]]; then continue; fi
         # A failed binary copy can leave just one member of the pair.
         [[ -f $dir/bin/bkpr || -f $dir/bin/bkprd ]] || continue
         [[ ! -L $dir/bin/bkpr && ! -L $dir/bin/bkprd ]] || continue
