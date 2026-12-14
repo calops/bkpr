@@ -98,7 +98,8 @@ Banked resets show the reported count and next expiry, never a quota refill.
 Unknown (`?`) or elapsed (`past`) expiry does not change the banked reset count.
 The summary labels each provider when several are shown. Matching reports
 without a confirmed account ID share a summary, with an agent icon and the
-number of reporting agents. Details keeps each source and its own deadlines.
+number of reporting agents. Details groups reports by provider, counts identical
+reports and repeated errors, and shows native reset and expiry times in UTC.
 Focused panes emphasize their own reported usage. Workspace chat emphasizes
 usage associated with live agents across all windows in that workspace.
 
