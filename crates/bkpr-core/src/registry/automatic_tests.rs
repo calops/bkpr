@@ -190,7 +190,9 @@ fn frozen_session_stop_preserves_pending_native_resume_and_owned_layout_for_reco
     assert!(!socket.exists());
     drop(stream);
     drop(old);
+    let released = registry.lease_released();
     drop(registry);
+    released.wait();
 
     let reopened = Registry::open(root.path()).unwrap();
     assert_eq!(
@@ -711,7 +713,9 @@ fn graceful_shutdown_captures_fresh_cwd_without_waiting_for_periodic_observer() 
             .contains_key(&pane)
     );
     registry.shutdown().unwrap();
+    let released = registry.lease_released();
     drop(registry);
+    released.wait();
     let reopened = Registry::open(root.path()).unwrap();
     reopened
         .bootstrap(sentinel_spec(&root.path().join("ignored")))
