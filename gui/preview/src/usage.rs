@@ -274,6 +274,8 @@ pub fn usage_projection(
             let multiple = identities[account.provider_id.as_str()].len() > 1;
             let label = if !multiple {
                 String::new()
+            } else if account.claude_profile_id(source.harness).is_some() {
+                String::from("Local profile")
             } else if account.account_id.is_none() {
                 let mut label = String::from("Unknown account");
                 if let Some(name) = account
@@ -820,6 +822,42 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn claude_profile_labels_exclude_opaque_ids_for_both_live_observations() {
+        let profile_id = format!("claude-profile:{}", "b".repeat(64));
+        let profile = |launch| {
+            let mut profile = source(
+                launch,
+                None,
+                "",
+                vec![window("5 hours", UsageUnit::Fraction {})],
+            );
+            profile.harness = HarnessKind::Claude;
+            let account = &mut profile.report.accounts[0].account;
+            account.provider_id = "anthropic".into();
+            account.provider_name = "Anthropic".into();
+            account.local_id = Some(profile_id.clone());
+            profile
+        };
+        let mut unavailable = profile("unavailable");
+        unavailable.report.accounts[0].observation = UsageObservation::Unavailable {
+            reason: "No native reading".into(),
+        };
+        let snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![profile("measured"), unavailable],
+        };
+        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
+            .accounts()
+            .iter()
+            .collect();
+        assert_eq!(rows[0].account, "Local profile");
+        assert_eq!(rows[1].account, "Local profile");
+        assert_eq!(rows[0].windows.row_data(0).unwrap().label, "5 hours");
+        assert!(rows[1].status.contains("No native reading"));
     }
 
     #[test]

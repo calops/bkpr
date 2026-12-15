@@ -17,7 +17,7 @@ test('Claude keeps each allowance, independent resets and spend overage', () => 
   expect(usageWindows([])).toEqual([]);
 });
 
-function fixture(publish = async () => ({ exitCode: 0 })) {
+function fixture(publish = async () => ({ exitCode: 0 }), profile = null) {
   const launch = crypto.randomUUID();
   const reports = [];
   let version = 0;
@@ -25,7 +25,7 @@ function fixture(publish = async () => ({ exitCode: 0 })) {
   const host = {
     env: { get: async () => '/fixture/capture.json' },
     process: { run: async (argv, options) => {
-      if (argv[2] === 'usage-context') return { exitCode: 0, stdout: JSON.stringify({ launch_id: launch }) };
+      if (argv[2] === 'usage-context') return { exitCode: 0, stdout: JSON.stringify({ launch_id: launch, profile }) };
       reports.push(JSON.parse(options.stdin));
       return publish();
     } },
@@ -77,6 +77,23 @@ test('cached quotas stay unknown-age until measured, and reload fences old write
   expect(reports.map(report => report.sequence)).toEqual([1, 2, 3]);
   expect(reports.at(-1).accounts[0].observation.windows[0].used).toBe(0.65);
   await replacement('session.end');
+});
+
+test('Claude reports the local profile without asserting a provider account', async () => {
+  const profile = `claude-profile:${'a'.repeat(64)}`;
+  const { reports, load } = fixture(undefined, profile);
+  const run = load();
+  await run('session.start');
+  expect(reports[0].accounts[0].account).toMatchObject({ account_id: null, local_id: profile });
+  expect(reports[0].active).toEqual([{ provider_id: 'anthropic', account_id: null, local_id: profile }]);
+  await run('session.measure', { changed: ['rateLimits'], rateLimits: [{ kind: 'spend_limit', percentUsed: 25 }] });
+  expect(reports[1].accounts[0].account.local_id).toBe(profile);
+  expect(reports[1].active[0].local_id).toBe(profile);
+  await run('session.measure', { changed: ['rateLimits'], rateLimits: [] });
+  expect(reports[2].accounts[0].account.local_id).toBe(profile);
+  expect(reports[2].accounts[0].observation.state).toBe('unavailable');
+  expect(reports[2].active).toEqual([]);
+  await run('session.end');
 });
 
 test('a failed publication does not replay or continue dispatching', async () => {

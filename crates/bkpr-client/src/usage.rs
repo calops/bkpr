@@ -1160,7 +1160,8 @@ fn build_details<'a>(
             let launch: String = source.launch_id.chars().take(8).collect();
             let local = (report.observations.len() == 1)
                 .then_some(usage.account.local_id.as_deref())
-                .flatten();
+                .flatten()
+                .filter(|_| usage.account.claude_profile_id(source.harness).is_none());
             let local = local.map_or_else(String::new, clean);
             rows.push(DisplayRow::text(
                 format!("Source {launch}"),
@@ -2169,6 +2170,42 @@ mod tests {
                     assert!(state.summary.iter().any(|row| row.value == "10%"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn claude_details_show_source_without_exposing_profile_id() {
+        for available in [true, false] {
+            let mut profile = source("profile", None, &["five_hour"]);
+            profile.harness = HarnessKind::Claude;
+            let usage = &mut profile.report.accounts[0];
+            usage.account.provider_id = "anthropic".into();
+            usage.account.local_id = Some(format!("claude-profile:{}", "a".repeat(64)));
+            if !available {
+                usage.observation = UsageObservation::Unavailable {
+                    reason: "No native reading".into(),
+                };
+            }
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![profile],
+            });
+            state.rebuild_at(125_000, Instant::now());
+            let source = state
+                .rows
+                .iter()
+                .find(|row| row.label == "Source profile")
+                .unwrap();
+            assert!(source.value.is_empty());
+            assert!(state.rows.iter().any(|row| {
+                if available {
+                    row.label == "five_hour"
+                } else {
+                    row.label == "Unavailable"
+                }
+            }));
         }
     }
 

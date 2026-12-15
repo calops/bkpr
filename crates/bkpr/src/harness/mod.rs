@@ -294,12 +294,16 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
         }
         Some(command) if command == "usage-context" => {
             let capture = capture_source(arguments)?;
+            let profile = (capture.grant.kind == HarnessKind::Claude)
+                .then(claude::usage_profile)
+                .flatten();
             println!(
                 "{}",
                 serde_json::json!({
                     "launch_id": capture.grant.launch_id,
                     "pane_id": capture.grant.pane_id,
                     "harness": capture.grant.kind.as_str(),
+                    "profile": profile,
                 })
             );
             Ok(0)
@@ -899,8 +903,9 @@ mod tests {
         terminate(code);
     }
 
-    fn execute_fixture(root: &Path, invocation: &[&str]) -> std::process::Output {
-        Command::new(env::current_exe().unwrap())
+    fn fixture_command(root: &Path, invocation: &[&str]) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "--ignored",
@@ -915,9 +920,82 @@ mod tests {
                 serde_json::to_string(invocation).unwrap(),
             )
             .current_dir(root)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    fn execute_fixture(root: &Path, invocation: &[&str]) -> std::process::Output {
+        fixture_command(root, invocation).output().unwrap()
+    }
+
+    #[test]
+    fn claude_usage_context_resolves_launch_relative_profiles_and_ignores_disabled_routing() {
+        use bkpr_protocol::usage::CLAUDE_PROFILE_PREFIX;
+        use sha2::{Digest, Sha256};
+
+        let root = assets::private_directory("bkpr-usage-context-").unwrap();
+        let launch = root.path().join("launch");
+        let callback = root.path().join("callback");
+        for cwd in [&launch, &callback] {
+            fs::create_dir_all(cwd.join("profile")).unwrap();
+        }
+        let mut capture = fixture_capture(root.path().join("unused.sock"));
+        capture.grant.kind = HarnessKind::Claude;
+        let file = root.path().join("capture.json");
+        assets::write_credentials(&capture, &file).unwrap();
+        let read_context = |extra: &[(&str, &str)]| {
+            let output = fixture_command(
+                &callback,
+                &[
+                    "bkpr",
+                    "capture",
+                    "usage-context",
+                    "--harness",
+                    "claude",
+                    "--capture-file",
+                    file.to_str().unwrap(),
+                ],
+            )
+            .env("BKPR_CLAUDE_LAUNCH_CWD", &launch)
+            .env("CLAUDE_CONFIG_DIR", "profile")
+            .env("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "0")
+            .env("CLAUDE_CODE_USE_BEDROCK", "OFF")
+            .env("CLAUDE_CODE_USE_VERTEX", "")
+            .env("CLAUDE_CODE_USE_FOUNDRY", "False")
+            .env("CLAUDE_CODE_USE_ANTHROPIC_AWS", "no")
+            .envs(extra.iter().copied())
             .output()
-            .unwrap()
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let json = output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .find(|line| line.starts_with(b"{"))
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(json).unwrap()
+        };
+        let path = launch.join("profile").canonicalize().unwrap();
+        let expected = format!(
+            "{CLAUDE_PROFILE_PREFIX}{:x}",
+            Sha256::digest(path.as_os_str().as_encoded_bytes())
+        );
+        assert_eq!(
+            read_context(&[]),
+            serde_json::json!({
+                "harness": "claude",
+                "launch_id": capture.grant.launch_id,
+                "pane_id": capture.grant.pane_id,
+                "profile": expected,
+            })
+        );
+        for vars in [
+            [("CLAUDE_CODE_USE_BEDROCK", "1")],
+            [("CLAUDE_CODE_USE_VERTEX", "YES")],
+            [("CLAUDE_CONFIG_DIR", "missing")],
+            [("ANTHROPIC_AUTH_TOKEN", "synthetic-override")],
+        ] {
+            assert!(read_context(&vars)["profile"].is_null());
+        }
     }
 
     #[test]

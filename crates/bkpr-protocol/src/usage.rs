@@ -12,6 +12,9 @@ pub const MAX_WINDOW_NOTES: usize = 256;
 /// Maximum wait for a usage revision change.
 pub const MAX_WAIT_MS: u32 = 5000;
 
+/// Local observation ID namespace for opaque Claude config-directory keys.
+pub const CLAUDE_PROFILE_PREFIX: &str = "claude-profile:";
+
 /// Native provider/account identity. Unknown accounts stay source-qualified.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +335,19 @@ fn account_key<'a>(
 }
 
 impl UsageAccount {
+    /// Return the opaque Claude config-directory key, not an account ID or display label.
+    pub fn claude_profile_id(&self, harness: crate::HarnessKind) -> Option<&str> {
+        if harness != crate::HarnessKind::Claude
+            || self.provider_id != "anthropic"
+            || self.account_id.is_some()
+        {
+            return None;
+        }
+        self.local_id
+            .as_deref()
+            .filter(|id| id.starts_with(CLAUDE_PROFILE_PREFIX))
+    }
+
     /// Qualify unknown observations without fabricating a global account identity.
     pub fn key<'a>(&'a self, launch_id: &'a str) -> UsageAccountKey<'a> {
         account_key(
