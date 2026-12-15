@@ -1,3 +1,32 @@
+## [0.16.0](https://github.com/calops/bkpr/compare/v0.15.0...v0.16.0) (2026-12-15)
+
+### Features
+
+* **channels:** expose exact unread attention counts ([414ef8e](https://github.com/calops/bkpr/commit/414ef8ea02e34cc8379d93cecc3556afaca0fe34)), closes [#175](https://github.com/calops/bkpr/issues/175)
+* collect and serve passive harness usage observations ([#216](https://github.com/calops/bkpr/issues/216)) ([dd7dfbe](https://github.com/calops/bkpr/commit/dd7dfbea033a0b1462b6df05b27db2c7cc808b05))
+* **harness:** collect passive provider usage limits ([#214](https://github.com/calops/bkpr/issues/214)) ([7aebced](https://github.com/calops/bkpr/commit/7aebced56861c3d6d7d8f85d3f46f286da8d1b03))
+* **mobile:** display provider usage limits ([#212](https://github.com/calops/bkpr/issues/212)) ([b0ddd9f](https://github.com/calops/bkpr/commit/b0ddd9f69f1dea94143d588bbd8c80703d83d377)), closes [#211](https://github.com/calops/bkpr/issues/211) [#210](https://github.com/calops/bkpr/issues/210) [v0.14.0/#207](https://github.com/v0.14.0/bkpr/issues/207)
+* **tui:** improve workspace channel composer ([#261](https://github.com/calops/bkpr/issues/261)) ([53ecdc6](https://github.com/calops/bkpr/commit/53ecdc6dfc6cb8537a1f8b096d2eff7fc47cc581))
+* **tui:** show passive provider usage in the sidebar ([#217](https://github.com/calops/bkpr/issues/217)) ([6a9eff2](https://github.com/calops/bkpr/commit/6a9eff2f4e5678fa66fbd1d8f0ac1db1d0aedc19))
+* **usage:** curate quota summaries in the daemon ([#263](https://github.com/calops/bkpr/issues/263)) ([d63e20b](https://github.com/calops/bkpr/commit/d63e20b60930e849c9ca2e577c531b6207baa22b))
+
+### Bug Fixes
+
+* bound channel admission waits and share receiver Busy retry ([#259](https://github.com/calops/bkpr/issues/259)) ([3061d7c](https://github.com/calops/bkpr/commit/3061d7ccd40e19ccde58ec6c16c79edacf8c2322)), closes [#224](https://github.com/calops/bkpr/issues/224)
+* **mobile:** show session startup refusals without retiring the remote ([8dba74a](https://github.com/calops/bkpr/commit/8dba74a570b573ccf3d238f0de809b0c6e773315)), closes [#196](https://github.com/calops/bkpr/issues/196)
+* **sandbox:** keep runtime socket paths short for long names ([4b606cc](https://github.com/calops/bkpr/commit/4b606ccee6c406e13c184ef6b770bac7d1a378b2)), closes [#90](https://github.com/calops/bkpr/issues/90)
+* **test:** compare pane context membership without a frozen registry ([33853f3](https://github.com/calops/bkpr/commit/33853f3a877f27c77f9a2f204a0a7f0a5319f3d8)), closes [#138](https://github.com/calops/bkpr/issues/138)
+* **test:** wait for the state-root lease before reopening it ([e2fc81e](https://github.com/calops/bkpr/commit/e2fc81ee37ab6cabc93554f3d874fa96c858aaee)), closes [#127](https://github.com/calops/bkpr/issues/127)
+* **tui:** compact repeated anonymous usage reports ([#237](https://github.com/calops/bkpr/issues/237)) ([c29b906](https://github.com/calops/bkpr/commit/c29b906150e40bc92a6e8dccf1956b50ac02988f))
+* **tui:** keep inferred colours distinct across palettes ([#250](https://github.com/calops/bkpr/issues/250)) ([f1e8781](https://github.com/calops/bkpr/commit/f1e8781c5ca429dde2129f999705d115f91423bd))
+* **tui:** keep usage rows stable across focus changes ([#243](https://github.com/calops/bkpr/issues/243)) ([c2a6631](https://github.com/calops/bkpr/commit/c2a6631e25ce5df492bf854dac18df0df872166d))
+* **tui:** merge paired keybind hints and share paging display ([bf8db11](https://github.com/calops/bkpr/commit/bf8db11b33c6662408d61d6d479417de4aaca724))
+* **tui:** reserve room for status icons beside the scrollbar ([#235](https://github.com/calops/bkpr/issues/235)) ([85df9c7](https://github.com/calops/bkpr/commit/85df9c74ffb9b9bf87b3bcd1d6fd5746a93a8394))
+* **tui:** start new panes in the focused foreground directory ([a3fb8b4](https://github.com/calops/bkpr/commit/a3fb8b46e93295cbe8a165e60db364cf631d9dbc)), closes [#29](https://github.com/calops/bkpr/issues/29)
+* **usage:** attribute Claude allowances to local profiles ([#252](https://github.com/calops/bkpr/issues/252)) ([4c648d5](https://github.com/calops/bkpr/commit/4c648d58f38f8026e75b4e7342d8fcd418e49b4a))
+* **usage:** keep OpenCode member quotas source-local ([#256](https://github.com/calops/bkpr/issues/256)) ([3eb34c9](https://github.com/calops/bkpr/commit/3eb34c969b7efc680493b8eac520231e4f8ebbb5))
+* **usage:** withdraw reports when their launch ends ([#260](https://github.com/calops/bkpr/issues/260)) ([bd7509b](https://github.com/calops/bkpr/commit/bd7509b27e9d586d9356476764e0030f5913971b))
+
 ## [0.15.0](https://github.com/calops/bkpr/compare/v0.14.0...v0.15.0) (2026-12-11)
 
 ### Features
