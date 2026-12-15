@@ -19,7 +19,7 @@ export function opencodeAllowances(info: UsageLimits.Info, observed_at_ms: numbe
       throw new Error('native usage windows exceed capture bounds');
     }
     accounts.set(provider, [{ account: { provider_id: provider, provider_name: names[provider],
-      account_id: info.workspace.id, account_label: info.workspace.name || null }, observed_at_ms,
+      account_id: null, local_id: info.workspace.id, account_label: info.workspace.name || null }, observed_at_ms,
       observation: windows.length ? { state: 'available', source_at_ms: null, windows } :
         { state: 'unavailable', reason: 'Native workspace reported no allowance measurements' } }]);
   };
@@ -27,7 +27,7 @@ export function opencodeAllowances(info: UsageLimits.Info, observed_at_ms: numbe
     const windows: UsageWindow[] = [];
     for (const [id, meter] of Object.entries(info.go)) {
       windows.push({ id, label: id, unit: { kind: 'fraction' }, used: meter.percent / 100, limited: meter.limited,
-        notes: ['Scope: OpenCode Go workspace allowance'], remaining: null, limit: null, resets_at_ms: meter.resetsAt, duration_seconds: null });
+        notes: ['Scope: OpenCode Go member allowance'], remaining: null, limit: null, resets_at_ms: meter.resetsAt, duration_seconds: null });
     }
     add('opencode-go', windows);
   } else add('opencode-go', []);
@@ -87,7 +87,8 @@ export function createOpenCodeUsageCollector(native: Pick<NativeCallbacks, 'envi
   let workspace: string | undefined;
   const select = (): void => {
     const provider = ctx.ui.model?.current()?.providerID;
-    publisher.select(provider, workspace && (provider === 'opencode' || provider === 'opencode-go') ? { account_id: workspace } : undefined);
+    publisher.select(provider, workspace && (provider === 'opencode' || provider === 'opencode-go')
+      ? { account_id: null, local_id: workspace } : undefined);
   };
   const unavailable = (reason: string): void => {
     workspace = undefined;

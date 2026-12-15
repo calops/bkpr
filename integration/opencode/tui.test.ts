@@ -172,7 +172,7 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
     cleanup = await plugin.setup(context as unknown as Parameters<typeof plugin.setup>[0]);
     await nextTurn();
     expect(active).toEqual({ id: 'A', source: 'opencode_plugin', generation: 2 });
-    expect(usage.at(-1)!.active).toMatchObject([{ provider_id: 'opencode-go', account_id: 'billing-workspace' }]);
+    expect(usage.at(-1)!.active).toMatchObject([{ provider_id: 'opencode-go', account_id: null, local_id: 'billing-workspace' }]);
     const accounts = usage.at(-1)!.accounts as { account: { provider_id: string }; observation: Json }[];
     expect(accounts.find(row => row.account.provider_id === 'opencode')).toMatchObject({
       observation: { windows: [{ used: 0, limit: 0, limited: null, unit: { kind: 'currency', code: 'USD' } }] },
