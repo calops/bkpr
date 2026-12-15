@@ -991,6 +991,10 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
                 Some(RequestFailure::Busy {
                     target_id: busy.0.clone(),
                 })
+            } else if let Some(busy) = error.downcast_ref::<crate::channels::ChannelAdmission>() {
+                Some(RequestFailure::Busy {
+                    target_id: busy.target_id().into(),
+                })
             } else {
                 error
                     .is::<SessionClosing>()
@@ -1416,6 +1420,38 @@ mod tests {
                 target_id: "usage-instance".into()
             })
         );
+    }
+    #[test]
+    fn channel_admission_refusals_are_typed_busy_over_the_native_socket() {
+        for (admission, message, target) in [
+            (
+                crate::channels::ChannelAdmission::StoreBusy,
+                "channel store busy",
+                "channel-store",
+            ),
+            (
+                crate::channels::ChannelAdmission::Capacity,
+                "channel request capacity exceeded",
+                "channel-requests",
+            ),
+        ] {
+            let (writer, mut reader) = UnixStream::pair().unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            send_native(&writer, Err(admission.into())).unwrap();
+            let bytes = wire::read_frame(&mut reader, Kind::Response, MAX_RESPONSE).unwrap();
+            let reply = wire::decode_response(&bytes).unwrap();
+            assert!(!reply.ok);
+            assert!(reply.result.is_none());
+            assert_eq!(reply.error.as_deref(), Some(message));
+            assert_eq!(
+                reply.failure,
+                Some(RequestFailure::Busy {
+                    target_id: target.into()
+                })
+            );
+        }
     }
     #[test]
     fn startup_waiters_are_released_on_commit_and_rejected_on_cancellation() {

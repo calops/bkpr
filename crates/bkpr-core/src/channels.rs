@@ -645,7 +645,9 @@ impl ChannelEngine {
             if self.catalog_epoch.load(Ordering::Acquire) != epoch {
                 // A committed closure crossed the read. Never return its old live entries.
                 if Instant::now() >= read_deadline {
-                    return Err(StoreAdmission::Busy.into_error());
+                    // This request already read and may have synced the catalog; it is
+                    // not a pre-dispatch admission refusal.
+                    return Err(anyhow::anyhow!("channel store busy"));
                 }
                 continue;
             }
@@ -833,6 +835,39 @@ pub(crate) fn deliver_channel_attention(
     Ok(Some(store::unix_time_ms()?))
 }
 
+/// Pre-dispatch refusal from bounded session channel admission.
+///
+/// Callers may retry only work whose re-dispatch is safe; the refused request
+/// produced no channel mutation or receipt.
+#[derive(Debug)]
+pub(crate) enum ChannelAdmission {
+    /// The session channel store remained occupied through its admission wait.
+    StoreBusy,
+    /// A bounded session request/subscription or shared thumbnail worker limit was occupied.
+    Capacity,
+}
+
+impl ChannelAdmission {
+    /// Stable occupied-target identity carried in typed `RequestFailure::Busy` replies.
+    pub(crate) fn target_id(&self) -> &'static str {
+        match self {
+            Self::StoreBusy => "channel-store",
+            Self::Capacity => "channel-requests",
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::StoreBusy => "channel store busy",
+            Self::Capacity => "channel request capacity exceeded",
+        })
+    }
+}
+
+impl std::error::Error for ChannelAdmission {}
+
 enum StoreAdmission {
     Busy,
     Cancelled,
@@ -842,7 +877,7 @@ enum StoreAdmission {
 impl StoreAdmission {
     fn into_error(self) -> anyhow::Error {
         match self {
-            Self::Busy => anyhow::anyhow!("channel store busy"),
+            Self::Busy => anyhow::Error::new(ChannelAdmission::StoreBusy),
             Self::Cancelled => anyhow::anyhow!("channel request cancelled"),
             Self::Storage(error) => error,
         }
@@ -878,7 +913,7 @@ struct Permit<'a>(&'a AtomicUsize);
 impl<'a> Permit<'a> {
     fn acquire(active: &'a AtomicUsize, limit: usize) -> Result<Self> {
         Self::try_acquire(active, limit)
-            .ok_or_else(|| anyhow::anyhow!("channel request capacity exceeded"))
+            .ok_or_else(|| anyhow::Error::new(ChannelAdmission::Capacity))
     }
 
     fn try_acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {

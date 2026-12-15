@@ -4948,3 +4948,23 @@ fn blocked_host_rechecks_at_the_oldest_post_expiry() {
     assert_eq!(outbox.next().unwrap().unwrap().message_id, younger);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn admission_refusals_preserve_message_and_typed_fact() {
+    let active = std::sync::atomic::AtomicUsize::new(16);
+    let capacity = match super::Permit::acquire(&active, 16) {
+        Ok(_) => panic!("permit unexpectedly acquired"),
+        Err(error) => error,
+    };
+    assert_eq!(capacity.to_string(), "channel request capacity exceeded");
+    assert!(matches!(
+        capacity.downcast_ref::<super::ChannelAdmission>(),
+        Some(super::ChannelAdmission::Capacity)
+    ));
+    let store = super::StoreAdmission::Busy.into_error();
+    assert_eq!(store.to_string(), "channel store busy");
+    assert!(matches!(
+        store.downcast_ref::<super::ChannelAdmission>(),
+        Some(super::ChannelAdmission::StoreBusy)
+    ));
+}

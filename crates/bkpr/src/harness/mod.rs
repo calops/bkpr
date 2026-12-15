@@ -110,6 +110,7 @@ pub(crate) fn outcome_unknown(error: &anyhow::Error) -> bool {
 struct SafeRequestError {
     message: String,
     outcome_unknown: bool,
+    request_busy: bool,
 }
 
 impl std::fmt::Display for SafeRequestError {
@@ -122,17 +123,34 @@ impl std::fmt::Display for SafeRequestError {
 impl std::error::Error for SafeRequestError {}
 
 pub(super) fn request_error(message: impl Into<String>, outcome_unknown: bool) -> anyhow::Error {
+    safe_request_error(message, outcome_unknown, false)
+}
+
+fn safe_request_error(
+    message: impl Into<String>,
+    outcome_unknown: bool,
+    request_busy: bool,
+) -> anyhow::Error {
     anyhow::Error::new(SafeRequestError {
         message: message.into(),
         outcome_unknown,
+        request_busy,
     })
+}
+
+pub(super) fn request_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<SafeRequestError>()
+        .is_some_and(|error| error.request_busy)
 }
 
 pub(super) fn sanitize_request_error(error: anyhow::Error, credential: &str) -> anyhow::Error {
     let unknown = outcome_unknown(&error);
-    request_error(
+    let busy = error.is::<bkpr_client::transport::RequestBusy>() || request_busy(&error);
+    safe_request_error(
         format!("{error:#}").replace(credential, "[REDACTED]"),
         unknown,
+        busy,
     )
 }
 const MANAGED_NAMES: &[&str] = &[

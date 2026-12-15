@@ -670,12 +670,12 @@ fn paused_upload_survives_request_pressure_but_stops_when_channel_access_is_revo
     let request = spec.home.join("upload-request.tmp");
     fs::write(&request, serde_json::to_vec(&shared.id).unwrap()).unwrap();
     registry.inner.channels.with_request_capacity_exhausted(|| {
-        assert_eq!(
-            channel(&registry, None, history(&shared.id))
-                .unwrap_err()
-                .to_string(),
-            "channel request capacity exceeded"
-        );
+        let error = channel(&registry, None, history(&shared.id)).unwrap_err();
+        assert_eq!(error.to_string(), "channel request capacity exceeded");
+        assert!(matches!(
+            error.downcast_ref::<crate::channels::ChannelAdmission>(),
+            Some(crate::channels::ChannelAdmission::Capacity)
+        ));
         fs::rename(request, spec.home.join("upload-request")).unwrap();
         await_file(&spec.home.join("upload-paused"));
     });
@@ -3562,6 +3562,66 @@ fn concurrent_direct_sends_share_one_private_thread_and_keep_exact_receipts() {
     .unwrap();
     assert_eq!(receipt["channel_id"], id.0);
     assert_eq!(receipt["wake_count"], 1);
+}
+
+#[test]
+fn wake_validation_and_settlement_refusals_are_typed_busy() {
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let spec = launch_spec(root, "wake-pressure", NATIVE_ID);
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let launch = live(&registry, &spec.home);
+    let inbox = agent_channel(&registry, &launch, history(&ChannelId("#desk".into()))).unwrap();
+    let desk = ChannelId(inbox["cursor"]["channel_id"].as_str().unwrap().into());
+    let native_pid: i32 = fs::read_to_string(spec.home.join("native-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let registration = agent(
+        &registry,
+        &launch,
+        AgentRequest::ReceiverRegister {
+            session_id: NATIVE_ID.into(),
+            mode: AgentReceiverMode::ActiveTurn,
+            pid: native_pid.try_into().unwrap(),
+        },
+    );
+    let receiver = registration["receiver_id"].as_str().unwrap();
+    channel(&registry, None, post(&desk, "pressure", PostIntent::Note)).unwrap();
+    let wake = subscribe(&registry, &launch, receiver);
+    let requests = [
+        AgentRequest::WakeValidate {
+            receiver_id: receiver.into(),
+            notification_id: wake["notification_id"].as_str().unwrap().into(),
+            generation: wake["generation"].as_u64().unwrap(),
+        },
+        AgentRequest::WakeOutcome {
+            receiver_id: receiver.into(),
+            notification_id: wake["notification_id"].as_str().unwrap().into(),
+            generation: wake["generation"].as_u64().unwrap(),
+            outcome: AgentWakeOutcome::Unknown {
+                reason: "native dispatch unobservable".into(),
+            },
+        },
+    ];
+    registry.inner.channels.with_request_capacity_exhausted(|| {
+        for request in requests {
+            let error = agent_result(&registry, &launch, request).unwrap_err();
+            assert_eq!(error.to_string(), "channel request capacity exceeded");
+            assert!(matches!(
+                error.downcast_ref::<crate::channels::ChannelAdmission>(),
+                Some(crate::channels::ChannelAdmission::Capacity)
+            ));
+        }
+    });
 }
 
 fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {

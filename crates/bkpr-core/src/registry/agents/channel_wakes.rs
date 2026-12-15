@@ -465,7 +465,7 @@ impl Registry {
         batch: &str,
         generation: u64,
     ) -> Result<()> {
-        self.inner.channels.with_delivery_store(
+        let settled = self.inner.channels.with_delivery_store(
             &|| self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
@@ -479,7 +479,14 @@ impl Registry {
                     || Ok(()),
                 )
             },
-        )?;
+        );
+        if let Err(error) = settled {
+            if error.is::<crate::channels::ChannelAdmission>() {
+                // The claim already committed; cleanup pressure is not a pre-dispatch refusal.
+                return Err(anyhow::anyhow!("{error:#}"));
+            }
+            return Err(error);
+        }
         self.inner
             .agents
             .release_channel_dispatch(launch, batch, generation);

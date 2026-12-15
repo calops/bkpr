@@ -14,6 +14,9 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(15);
+const BUSY_RETRY_INITIAL: Duration = Duration::from_millis(25);
+const BUSY_RETRY_MAX: Duration = Duration::from_millis(250);
 
 struct Lock(File);
 impl Drop for Lock {
@@ -104,6 +107,37 @@ fn save(file: &mut File, value: &Value) -> Result<()> {
     file.set_len(bytes.len() as u64)?;
     file.sync_data().context("persist Claude pointer state")
 }
+/// Retries only typed pre-dispatch `Busy` refusals for idempotent receiver
+/// registration, wake validation and outcome settlement. Other errors and
+/// uncertain outcomes propagate without replay.
+fn call_request_retrying_busy(capture: &Capture, request: Value) -> Result<Value> {
+    retry_busy(BUSY_RETRY_LIMIT, || {
+        agent::call_request(capture, request.clone())
+    })
+}
+
+fn retry_busy<T>(limit: Duration, mut call: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut delay = BUSY_RETRY_INITIAL;
+    loop {
+        match call() {
+            Ok(value) => return Ok(value),
+            Err(error) if super::request_busy(&error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(delay.min(remaining));
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                delay = (delay * 2).min(BUSY_RETRY_MAX);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn pointer_text(pointer: &Value) -> Result<String> {
     let id = pointer["notification_id"]
         .as_str()
@@ -181,6 +215,10 @@ pub(super) fn hook(
 
 pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i32> {
     let directory = directory()?;
+    wait_in(capture, value, session, &directory)
+}
+
+fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) -> Result<i32> {
     let Some(_owner) = lock(&directory.join(format!("wait-{session}")))? else {
         return Ok(0);
     };
@@ -199,7 +237,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
         }
         let _ = sender.try_send(()); // Coalesced wake; error retained separately.
     })?;
-    watcher.watch(&directory, RecursiveMode::NonRecursive)?;
+    watcher.watch(directory, RecursiveMode::NonRecursive)?;
     if value["hook_event_name"] == "UserPromptSubmit" {
         private_file(&directory.join(format!("busy-{session}")))?;
     }
@@ -218,7 +256,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
             return Err(error.into());
         }
     }
-    let registered = agent::call_request(
+    let registered = call_request_retrying_busy(
         capture,
         json!({"method":"receiver_register","session_id":session,"mode":"active_turn","pid":0}),
     )?;
@@ -240,7 +278,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
                 drop(file);
                 // Reading may retire this generation before the local outcome
                 // is reported. Commit its historical receipt, never replay a wake.
-                agent::call_request(
+                call_request_retrying_busy(
                     capture,
                     json!({"method":"wake_outcome","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":pointer["outcome"]}),
                 )?;
@@ -260,7 +298,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
             }
             if !directory.join(format!("busy-{session}")).exists() {
                 drop(file);
-                let valid = agent::call_request(
+                let valid = call_request_retrying_busy(
                     capture,
                     json!({"method":"wake_validate","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
                 )?;
@@ -290,7 +328,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
                 writeln!(output, "{text}")?;
                 output.flush()?;
                 drop(file);
-                agent::call_request(
+                call_request_retrying_busy(
                     capture,
                     json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":outcome}),
                 )?;
@@ -401,5 +439,248 @@ mod tests {
         drop(owner);
         assert!(lock(&path).unwrap().is_some());
         drop(inherited);
+    }
+
+    const SESSION: &str = "claude-session";
+
+    #[derive(Clone, Copy)]
+    enum AdmissionFailure {
+        Busy,
+        Untyped,
+    }
+
+    #[derive(Default)]
+    struct RequestCounts {
+        subscribe: std::sync::atomic::AtomicUsize,
+        validate: std::sync::atomic::AtomicUsize,
+        outcome: std::sync::atomic::AtomicUsize,
+    }
+
+    fn response(
+        result: Option<Value>,
+        error: Option<&str>,
+        failure: Option<bkpr_protocol::RequestFailure>,
+    ) -> bkpr_protocol::Response {
+        bkpr_protocol::Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: result.is_some(),
+            result: result.map(Into::into),
+            error: error.map(str::to_owned),
+            failure,
+        }
+    }
+
+    fn busy(message: &str, target: &str) -> bkpr_protocol::Response {
+        response(
+            None,
+            Some(message),
+            Some(bkpr_protocol::RequestFailure::Busy {
+                target_id: target.into(),
+            }),
+        )
+    }
+
+    fn start_capture_server(
+        socket: &Path,
+        failure: AdmissionFailure,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<RequestCounts>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use bkpr_protocol::{AgentRequest, Operation, Request, wire};
+        use std::{
+            os::unix::net::UnixListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+        };
+        let listener = UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let counts = Arc::new(RequestCounts::default());
+        let server_stop = Arc::clone(&stop);
+        let server_counts = Arc::clone(&counts);
+        let server = thread::spawn(move || {
+            let mut codec = wire::Codec::new();
+            let mut served = 0usize;
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let bytes =
+                    wire::read_frame(&mut stream, wire::Kind::Request, wire::MAX_REQUEST).unwrap();
+                let request: Request = wire::decode_request(&bytes).unwrap();
+                served += 1;
+                let reply = if served > 8 {
+                    response(None, Some("fixture request limit exceeded"), None)
+                } else {
+                    match request.operation {
+                        Operation::Agent {
+                            request: AgentRequest::ReceiverRegister { .. },
+                            ..
+                        } => response(Some(json!({"receiver_id":"receiver-1"})), None, None),
+                        Operation::Agent {
+                            request: AgentRequest::ReceiverSubscribe { .. },
+                            ..
+                        } => {
+                            server_counts.subscribe.fetch_add(1, Ordering::AcqRel);
+                            response(
+                                Some(json!({"notification": {
+                                    "notification_id":"channel-batch-1",
+                                    "generation":1,
+                                    "session_id":SESSION,
+                                    "mode":"active_turn",
+                                    "channel_wake":{
+                                        "batch_id":"channel-batch-1",
+                                        "channel_id":"channel-1",
+                                        "pending_count":1
+                                    }
+                                }})),
+                                None,
+                                None,
+                            )
+                        }
+                        Operation::Agent {
+                            request: AgentRequest::WakeValidate { .. },
+                            ..
+                        } => {
+                            let attempt = server_counts.validate.fetch_add(1, Ordering::AcqRel) + 1;
+                            if attempt == 1 {
+                                match failure {
+                                    AdmissionFailure::Busy => busy(
+                                        "channel request capacity exceeded",
+                                        "channel-requests",
+                                    ),
+                                    AdmissionFailure::Untyped => response(
+                                        None,
+                                        Some("channel request capacity exceeded"),
+                                        None,
+                                    ),
+                                }
+                            } else {
+                                response(Some(json!({"current":true})), None, None)
+                            }
+                        }
+                        Operation::Agent {
+                            request: AgentRequest::WakeOutcome { .. },
+                            ..
+                        } => {
+                            let attempt = server_counts.outcome.fetch_add(1, Ordering::AcqRel) + 1;
+                            if attempt == 1 {
+                                match failure {
+                                    AdmissionFailure::Busy => {
+                                        busy("channel store busy", "channel-store")
+                                    }
+                                    AdmissionFailure::Untyped => {
+                                        response(None, Some("channel store busy"), None)
+                                    }
+                                }
+                            } else {
+                                response(Some(json!({"recorded":true})), None, None)
+                            }
+                        }
+                        _ => panic!("unexpected fixture request"),
+                    }
+                };
+                let bytes = codec.encode_response(&reply).unwrap();
+                wire::write_frame(&mut stream, wire::Kind::Response, bytes).unwrap();
+            }
+        });
+        (stop, counts, server)
+    }
+
+    fn run_wait(failure: AdmissionFailure) -> (Result<i32>, std::sync::Arc<RequestCounts>) {
+        use bkpr_protocol::{CaptureGrant, HarnessKind};
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut state_file = private_file(&inbox.join("state")).unwrap();
+        save(&mut state_file, &json!({"session_id":SESSION})).unwrap();
+        let socket = root.path().join("capture.sock");
+        let (stop, counts, server) = start_capture_server(&socket, failure);
+        let capture = Capture {
+            grant: CaptureGrant {
+                launch_id: "launch-1".into(),
+                token: "token-1".into(),
+                pane_id: "pane-1".into(),
+                kind: HarnessKind::Claude,
+            },
+            program: PathBuf::from("/unused/bkpr"),
+            socket,
+            revoke_on_drop: false,
+            ended: AtomicBool::new(false),
+        };
+        let value = json!({"hook_event_name":"SessionStart", "session_id":SESSION});
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = done.send(wait_in(&capture, &value, SESSION, &inbox));
+        });
+        let result = match result.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                server.join().unwrap();
+                panic!("Claude waiter fixture exceeded its deadline");
+            }
+        };
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        waiter.join().unwrap();
+        (result, counts)
+    }
+
+    #[test]
+    fn transient_admission_busy_does_not_retire_the_claude_waiter() {
+        let (result, counts) = run_wait(AdmissionFailure::Busy);
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(
+            counts.validate.load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        assert_eq!(counts.outcome.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(
+            counts.subscribe.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+    }
+
+    #[test]
+    fn untyped_admission_error_text_is_not_retried() {
+        let (result, counts) = run_wait(AdmissionFailure::Untyped);
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("channel request capacity exceeded"),
+            "{error:#}"
+        );
+        assert_eq!(
+            counts.validate.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(counts.outcome.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            counts.subscribe.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
     }
 }
