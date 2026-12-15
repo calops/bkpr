@@ -199,7 +199,7 @@ impl Registry {
             message_id: message_id.clone(),
         };
         request.validate()?;
-        self.inner.channels.with_delivery_store(
+        self.inner.channels.with_wake_delivery_store(
             &|| !connected() || self.session_end_requested(),
             &|id| self.delivery_workspace_open(id),
             |store| {
@@ -244,7 +244,7 @@ impl Registry {
         );
         let workspace = self.channel_caller_workspace(launch)?;
         let source_workspace = include_source.then_some(workspace.as_str());
-        self.inner.channels.with_delivery_store(
+        self.inner.channels.with_wake_delivery_store(
             &|| !connected() || self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
@@ -280,6 +280,7 @@ impl Registry {
         receiver: &Receiver,
         connected: &dyn Fn() -> bool,
         wait_until: Instant,
+        immediate: bool,
     ) -> Result<WakeClaimPoll> {
         let recipient = recipient(launch)?;
         let workspace = self.channel_caller_workspace(launch)?;
@@ -313,6 +314,7 @@ impl Registry {
         };
         let claimed = self.inner.channels.with_wake_claim_store(
             wait_until,
+            immediate,
             &|| !connected() || self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
@@ -392,11 +394,12 @@ impl Registry {
         receiver_id: &str,
         batch_id: &str,
         generation: u64,
+        connected: &dyn Fn() -> bool,
     ) -> Result<bool> {
         let recipient = recipient(launch)?;
         let workspace = self.channel_caller_workspace(launch)?;
-        let current = self.inner.channels.with_delivery_store(
-            &|| self.session_end_requested(),
+        let current = self.inner.channels.with_wake_delivery_store(
+            &|| !connected() || self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
                 let claim = ChannelClaim {
@@ -434,10 +437,11 @@ impl Registry {
         peer: &Peer,
         (receiver, batch, generation): (&str, &str, u64),
         outcome: AgentWakeOutcome,
+        connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
         let (outcome, reason) = safe_wake_outcome(launch, &outcome)?;
-        let recorded = self.inner.channels.with_delivery_store(
-            &|| self.session_end_requested(),
+        let recorded = self.inner.channels.with_wake_delivery_store(
+            &|| !connected() || self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
                 self.admit_channel_receiver(launch, peer, receiver)?;
@@ -465,7 +469,7 @@ impl Registry {
         batch: &str,
         generation: u64,
     ) -> Result<()> {
-        self.inner.channels.with_delivery_store(
+        let settled = self.inner.channels.with_wake_delivery_store(
             &|| self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {
@@ -479,7 +483,14 @@ impl Registry {
                     || Ok(()),
                 )
             },
-        )?;
+        );
+        if let Err(error) = settled {
+            if error.is::<crate::channels::ChannelAdmission>() {
+                // The claim already committed; cleanup pressure is not a pre-dispatch refusal.
+                return Err(anyhow::anyhow!("{error:#}"));
+            }
+            return Err(error);
+        }
         self.inner
             .agents
             .release_channel_dispatch(launch, batch, generation);

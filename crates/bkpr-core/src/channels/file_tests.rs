@@ -186,16 +186,14 @@ fn posted_snapshots_preserve_exact_bytes_after_recovery_and_check_each_reader() 
 
 #[test]
 fn legacy_upload_can_reclaim_expired_files_in_the_last_request_slot() -> Result<()> {
-    use crate::channels::{MAX_REQUESTS, Permit};
+    use crate::channels::MAX_REQUESTS;
 
     let f = Fixture::new();
     let channel = f.wide(quiet());
     let expired = capture(&f, &f.user, &channel, "old", b"old snapshot")?;
     let path = expired.file.unwrap().host_path;
     f.sql("UPDATE channel_files SET expires_ms=0");
-    let _occupied = (1..MAX_REQUESTS)
-        .map(|_| Permit::acquire(&f.engine.requests, MAX_REQUESTS))
-        .collect::<Result<Vec<_>>>()?;
+    let _occupied = f.engine.requests.hold_for_test(MAX_REQUESTS - 1);
 
     let bytes = png();
     let attachment = uploaded(f.request(upload(&channel, bytes.clone()))?);

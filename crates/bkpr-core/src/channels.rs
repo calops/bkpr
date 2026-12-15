@@ -7,7 +7,7 @@ use bkpr_protocol::channels::{
 };
 use bkpr_protocol::{ChannelNotificationSource, SessionInfo};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
@@ -28,7 +28,12 @@ mod thumbnail;
 const MAX_REQUESTS: usize = 16;
 const MAX_SUBSCRIBERS: usize = 16;
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
+/// Bounded fair permit wait for ordinary requests and subscriptions.
+const PERMIT_WAIT: Duration = Duration::from_secs(5);
+/// Ordinary durable store acquisition bound.
 const STORE_WAIT: Duration = Duration::from_secs(1);
+/// Longer durable store bound for native wake and notification paths.
+const WAKE_STORE_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const STALE_USER_MENTION: &str = "selected channel mention changed or left the channel; refresh the roster and select it again; nothing was posted";
 
 /// Current workspace participant supplied by the authenticated owner, not the request.
@@ -139,8 +144,8 @@ pub struct ChannelEngine {
     retirement_epoch: AtomicU64,
     launch_active: Arc<std::sync::OnceLock<Box<LaunchActive>>>,
     catalog_epoch: AtomicU64,
-    requests: AtomicUsize,
-    subscriptions: AtomicUsize,
+    requests: AdmissionGate,
+    subscriptions: AdmissionGate,
     generation: Mutex<u64>,
     changed: Condvar,
     attention_origin: Option<String>,
@@ -181,11 +186,149 @@ impl Drop for StoreGuard<'_> {
     }
 }
 
+struct AdmissionGate {
+    limit: usize,
+    state: Mutex<AdmissionState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    active: usize,
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+}
+
+struct AdmissionPermit<'a> {
+    gate: &'a AdmissionGate,
+}
+
+impl AdmissionGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(AdmissionState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<AdmissionPermit<'a>> {
+        self.acquire_inner(deadline, false, cancelled)
+    }
+
+    fn acquire_immediate<'a>(
+        &'a self,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<AdmissionPermit<'a>> {
+        self.acquire_inner(Instant::now(), true, cancelled)
+    }
+
+    fn acquire_inner<'a>(
+        &'a self,
+        deadline: Instant,
+        immediate: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<AdmissionPermit<'a>> {
+        if cancelled() {
+            return Err(anyhow::anyhow!("channel request cancelled"));
+        }
+        let mut state = self.state.lock().unwrap();
+        if immediate {
+            if state.queue.is_empty() && state.active < self.limit {
+                state.active += 1;
+                return Ok(AdmissionPermit { gate: self });
+            }
+            return Err(anyhow::Error::new(ChannelAdmission::Capacity));
+        }
+        if deadline <= Instant::now() {
+            return Err(anyhow::Error::new(ChannelAdmission::Capacity));
+        }
+        if state.queue.is_empty() && state.active < self.limit {
+            state.active += 1;
+            return Ok(AdmissionPermit { gate: self });
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        state.queue.push_back(ticket);
+        loop {
+            if cancelled() {
+                let front = Self::remove_waiter(&mut state, ticket);
+                if front && state.active < self.limit && !state.queue.is_empty() {
+                    self.ready.notify_all();
+                }
+                return Err(anyhow::anyhow!("channel request cancelled"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let front = Self::remove_waiter(&mut state, ticket);
+                if front && state.active < self.limit && !state.queue.is_empty() {
+                    self.ready.notify_all();
+                }
+                return Err(anyhow::Error::new(ChannelAdmission::Capacity));
+            }
+            if state.queue.front() == Some(&ticket) && state.active < self.limit {
+                state.queue.pop_front();
+                state.active += 1;
+                if state.active < self.limit && !state.queue.is_empty() {
+                    self.ready.notify_all();
+                }
+                return Ok(AdmissionPermit { gate: self });
+            }
+            state = self
+                .ready
+                .wait_timeout(state, remaining.min(CANCEL_CHECK))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn remove_waiter(state: &mut AdmissionState, ticket: u64) -> bool {
+        if let Some(index) = state.queue.iter().position(|queued| *queued == ticket) {
+            state.queue.remove(index);
+            index == 0
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn hold_for_test(&self, count: usize) -> Vec<AdmissionPermit<'_>> {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.queue.is_empty());
+        assert!(state.active + count <= self.limit);
+        state.active += count;
+        (0..count).map(|_| AdmissionPermit { gate: self }).collect()
+    }
+
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.state.lock().unwrap().queue.len()
+    }
+
+    #[cfg(test)]
+    fn active(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
+}
+
+impl Drop for AdmissionPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        assert!(state.active > 0);
+        state.active -= 1;
+        self.gate.ready.notify_all();
+    }
+}
+
 struct Subscription {
     channel_id: ChannelId,
     after: Option<ChannelCursor>,
     limit: u16,
-    wait_ms: u32,
+    deadline: Instant,
 }
 
 impl ChannelEngine {
@@ -205,8 +348,8 @@ impl ChannelEngine {
             retirement_epoch: AtomicU64::new(0),
             launch_active: Arc::new(std::sync::OnceLock::new()),
             catalog_epoch: AtomicU64::new(0),
-            requests: AtomicUsize::new(0),
-            subscriptions: AtomicUsize::new(0),
+            requests: AdmissionGate::new(MAX_REQUESTS),
+            subscriptions: AdmissionGate::new(MAX_SUBSCRIBERS),
             generation: Mutex::new(0),
             changed: Condvar::new(),
             attention_origin: None,
@@ -302,14 +445,21 @@ impl ChannelEngine {
             wait_ms,
         } = request
         {
-            let _permit = Permit::acquire(&self.subscriptions, MAX_SUBSCRIBERS)?;
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(u64::from(wait_ms));
+            let _permit = if wait_ms == 0 {
+                self.subscriptions.acquire_immediate(&cancelled)?
+            } else {
+                self.subscriptions
+                    .acquire(deadline.min(started + PERMIT_WAIT), &cancelled)?
+            };
             return self
                 .subscribe(
                     Subscription {
                         channel_id,
                         after,
                         limit,
-                        wait_ms,
+                        deadline,
                     },
                     |workspace| admit(workspace, RosterScope::Workspace),
                     workspace_open,
@@ -318,7 +468,9 @@ impl ChannelEngine {
                 )
                 .map(|response| (response, false));
         }
-        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
+        let _permit = self
+            .requests
+            .acquire(Instant::now() + PERMIT_WAIT, &cancelled)?;
         if let ChannelRequest::ResolveAttachment {
             channel_id,
             attachment_id,
@@ -339,7 +491,11 @@ impl ChannelEngine {
             )?;
             return Ok((ChannelResponse::AttachmentResolved { attachment }, false));
         }
-        let with_store = |deadline| {
+        let with_store_admission = |deadline| {
+            self.acquire_store(deadline, &cancelled)
+                .map_err(StoreAdmission::into_admission_error)
+        };
+        let with_store_untyped = |deadline| {
             self.acquire_store(deadline, &cancelled)
                 .map_err(StoreAdmission::into_error)
         };
@@ -350,31 +506,36 @@ impl ChannelEngine {
         {
             let work = thumbnail::Work::admit()?;
             let deadline = work.deadline();
-            let writer = || with_store(deadline.min(Instant::now() + STORE_WAIT));
             let admit = |workspace: &str| admit(workspace, RosterScope::Workspace);
-            let input = writer()?.run(&workspace_open, |store| {
-                store.thumbnail_source(
-                    &channel_id,
-                    &attachment_id,
-                    &admit,
-                    routes.workspace,
-                    routes.exact_mentions,
-                )
-            })?;
-            let bytes = if let Some(input) = input {
-                let legacy = matches!(input, thumbnail::Input::Legacy(_));
-                let bytes = work.render(input)?;
-                // Recheck read and staging authority before publishing either outcome.
-                writer()?.run(&workspace_open, |store| {
-                    store.recheck_thumbnail(
+            let input = with_store_admission(deadline.min(Instant::now() + STORE_WAIT))?.run(
+                &workspace_open,
+                |store| {
+                    store.thumbnail_source(
                         &channel_id,
                         &attachment_id,
                         &admit,
                         routes.workspace,
                         routes.exact_mentions,
-                        legacy,
                     )
-                })?;
+                },
+            )?;
+            let bytes = if let Some(input) = input {
+                let legacy = matches!(input, thumbnail::Input::Legacy(_));
+                let bytes = work.render(input)?;
+                // Recheck read and staging authority before publishing either outcome.
+                with_store_untyped(deadline.min(Instant::now() + STORE_WAIT))?.run(
+                    &workspace_open,
+                    |store| {
+                        store.recheck_thumbnail(
+                            &channel_id,
+                            &attachment_id,
+                            &admit,
+                            routes.workspace,
+                            routes.exact_mentions,
+                            legacy,
+                        )
+                    },
+                )?;
                 ensure!(
                     Instant::now() < deadline,
                     "channel thumbnail deadline expired"
@@ -391,8 +552,9 @@ impl ChannelEngine {
                 false,
             ));
         }
+        let upload = matches!(&request, ChannelRequest::UploadAttachment { .. });
         if let ChannelRequest::UploadAttachment { channel_id, upload } = &request {
-            let mut writer = with_store(Instant::now() + STORE_WAIT)?;
+            let mut writer = with_store_admission(Instant::now() + STORE_WAIT)?;
             writer.run(&workspace_open, |store| {
                 store.authorize_upload(
                     channel_id,
@@ -404,7 +566,11 @@ impl ChannelEngine {
             validate_image(upload)?;
             self.clean_files(&cancelled)?;
         }
-        let mut writer = with_store(Instant::now() + STORE_WAIT)?;
+        let mut writer = if upload {
+            with_store_untyped(Instant::now() + STORE_WAIT)?
+        } else {
+            with_store_admission(Instant::now() + STORE_WAIT)?
+        };
         writer.run(&workspace_open, |store| {
             let (response, changed) = store.request(
                 request,
@@ -441,7 +607,21 @@ impl ChannelEngine {
         workspace_open: &impl Fn(&str) -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
     ) -> Result<T> {
-        self.with_store_request(cancelled, |writer| writer.run(workspace_open, work))
+        self.with_store_request(cancelled, STORE_WAIT, |writer| {
+            writer.run(workspace_open, work)
+        })
+    }
+
+    /// Native wake and notification operations wait longer for the single writer.
+    pub(crate) fn with_wake_delivery_store<T>(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        workspace_open: &impl Fn(&str) -> bool,
+        work: impl FnOnce(&mut store::Store) -> Result<T>,
+    ) -> Result<T> {
+        self.with_store_request(cancelled, WAKE_STORE_WAIT, |writer| {
+            writer.run(workspace_open, work)
+        })
     }
 
     /// Share post/tenure serialization without making volatile revocation
@@ -451,16 +631,21 @@ impl ChannelEngine {
         cancelled: &impl Fn() -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
     ) -> Result<T> {
-        self.with_store_request(cancelled, |writer| work(writer.store.as_mut().unwrap()))
+        self.with_store_request(cancelled, STORE_WAIT, |writer| {
+            work(writer.store.as_mut().unwrap())
+        })
     }
 
     fn with_store_request<T>(
         &self,
         cancelled: &impl Fn() -> bool,
+        store_wait: Duration,
         work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
     ) -> Result<T> {
-        let _permit = Permit::acquire(&self.requests, MAX_REQUESTS)?;
-        self.with_available_store(Instant::now() + STORE_WAIT, cancelled, work)
+        let _permit = self
+            .requests
+            .acquire(Instant::now() + PERMIT_WAIT, cancelled)?;
+        self.with_available_store_admission(Instant::now() + store_wait, cancelled, work)
     }
 
     fn with_available_store<T>(
@@ -475,31 +660,70 @@ impl ChannelEngine {
         work(&mut writer)
     }
 
+    fn with_available_store_admission<T>(
+        &self,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        work: impl FnOnce(&mut StoreGuard<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut writer = self
+            .acquire_store(deadline, &cancelled)
+            .map_err(StoreAdmission::into_admission_error)?;
+        work(&mut writer)
+    }
+
     /// Simulates already admitted ordinary requests without holding the store.
     #[cfg(test)]
     pub(crate) fn with_request_capacity_exhausted<T>(&self, work: impl FnOnce() -> T) -> T {
-        let _permits = std::array::from_fn::<_, MAX_REQUESTS, _>(|_| {
-            Permit::acquire(&self.requests, MAX_REQUESTS).unwrap()
-        });
+        let _permits = self.requests.hold_for_test(MAX_REQUESTS);
         work()
     }
 
-    /// Defer only admission backpressure. Once work starts, its errors retain their meaning.
+    #[cfg(test)]
+    pub(crate) fn request_waiting(&self) -> usize {
+        self.requests.waiting()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_active(&self) -> usize {
+        self.requests.active()
+    }
+
+    /// Bounded FIFO permit admission and bounded unordered store acquisition for wake
+    /// claims; work runs only after both slots are held. Admission expiry defers to the
+    /// subscription waiter instead of ending its stream.
     pub(crate) fn with_wake_claim_store<T>(
         &self,
         deadline: Instant,
+        immediate: bool,
         cancelled: &impl Fn() -> bool,
         workspace_open: &impl Fn(&str) -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Some(_permit) = Permit::try_acquire(&self.requests, MAX_REQUESTS) else {
-            return Ok(None);
+        let started = Instant::now();
+        let _permit = match if immediate {
+            self.requests.acquire_immediate(cancelled)
+        } else {
+            self.requests
+                .acquire(deadline.min(started + PERMIT_WAIT), cancelled)
+        } {
+            Ok(permit) => permit,
+            Err(error) if error.is::<ChannelAdmission>() => return Ok(None),
+            Err(error) => return Err(error),
         };
-        match self.acquire_store(deadline.min(Instant::now() + STORE_WAIT), cancelled) {
-            Ok(mut writer) => writer.run(workspace_open, work).map(Some),
-            Err(StoreAdmission::Busy) => Ok(None),
-            Err(error) => Err(error.into_error()),
+        if !immediate && Instant::now() >= deadline {
+            return Ok(None);
         }
+        let mut writer =
+            match self.acquire_store(deadline.min(Instant::now() + WAKE_STORE_WAIT), cancelled) {
+                Ok(writer) => writer,
+                Err(StoreAdmission::Busy) => return Ok(None),
+                Err(error) => return Err(error.into_error()),
+            };
+        if !immediate && Instant::now() >= deadline {
+            return Ok(None);
+        }
+        writer.run(workspace_open, work).map(Some)
     }
 
     pub(crate) fn set_attention_waker(&self, wake: AttentionWaker) {
@@ -615,24 +839,38 @@ impl ChannelEngine {
         workspaces: impl Fn() -> Result<BTreeSet<String>>,
         cancelled: impl Fn() -> bool,
     ) -> Result<ChannelResponse> {
-        let (admission, capacity) = match read {
-            CatalogRead::Snapshot(_) => (&self.requests, MAX_REQUESTS),
-            CatalogRead::Changes(_) => (&self.subscriptions, MAX_SUBSCRIBERS),
+        let admission = match read {
+            CatalogRead::Snapshot(_) => &self.requests,
+            CatalogRead::Changes(_) => &self.subscriptions,
         };
-        let _permit = Permit::acquire(admission, capacity)?;
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(wait_ms));
+        let _permit = match read {
+            CatalogRead::Snapshot(_) => admission.acquire(started + PERMIT_WAIT, &cancelled)?,
+            CatalogRead::Changes(_) if wait_ms == 0 => admission.acquire_immediate(&cancelled)?,
+            CatalogRead::Changes(_) => {
+                admission.acquire(deadline.min(started + PERMIT_WAIT), &cancelled)?
+            }
+        };
         let read_deadline = if wait_ms == 0 {
-            started + STORE_WAIT
+            Instant::now() + STORE_WAIT
         } else {
             deadline
         };
         let mut waiting = false;
+        let mut acquired = false;
         loop {
             let observed = *self.generation.lock().unwrap();
             let mut writer = self
                 .acquire_store(read_deadline.min(Instant::now() + STORE_WAIT), &cancelled)
-                .map_err(StoreAdmission::into_error)?;
+                .map_err(|error| {
+                    if acquired {
+                        error.into_error()
+                    } else {
+                        error.into_admission_error()
+                    }
+                })?;
+            acquired = true;
             let epoch = self.catalog_epoch.load(Ordering::Acquire);
             let store = writer.store.as_mut().unwrap();
             if store.catalog_epoch != Some(epoch) {
@@ -645,7 +883,9 @@ impl ChannelEngine {
             if self.catalog_epoch.load(Ordering::Acquire) != epoch {
                 // A committed closure crossed the read. Never return its old live entries.
                 if Instant::now() >= read_deadline {
-                    return Err(StoreAdmission::Busy.into_error());
+                    // This request already read and may have synced the catalog; it is
+                    // not a pre-dispatch admission refusal.
+                    return Err(anyhow::anyhow!("channel store busy"));
                 }
                 continue;
             }
@@ -700,22 +940,33 @@ impl ChannelEngine {
             channel_id,
             after,
             limit,
-            wait_ms,
+            deadline,
         } = subscription;
-        let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
         let supplied = after.map(|cursor| cursor.sequence);
         let mut after = supplied;
+        let mut read_once = false;
         loop {
             // Capture before reading; a commit during observation must prevent sleeping.
             let observed = *self.generation.lock().unwrap();
-            let result =
+            let mut writer =
                 match self.acquire_store(deadline.min(Instant::now() + STORE_WAIT), &cancelled) {
-                    Ok(mut writer) => writer.run(&workspace_open, |store| {
-                        store.changes(&channel_id, after, limit, &admit, caller_workspace)
-                    }),
+                    Ok(writer) => {
+                        read_once = true;
+                        writer
+                    }
                     Err(StoreAdmission::Cancelled) => break,
-                    Err(error) => return Err(error.into_error()),
+                    Err(error) => {
+                        return Err(if read_once {
+                            error.into_error()
+                        } else {
+                            error.into_admission_error()
+                        });
+                    }
                 };
+            let result = writer.run(&workspace_open, |store| {
+                store.changes(&channel_id, after, limit, &admit, caller_workspace)
+            });
+            drop(writer);
             let (sequence, changes, more, open) = match result {
                 Ok(page) => page,
                 Err(error) if error.is::<ChannelAccessLost>() => break,
@@ -833,6 +1084,39 @@ pub(crate) fn deliver_channel_attention(
     Ok(Some(store::unix_time_ms()?))
 }
 
+/// Pre-dispatch refusal from bounded session channel admission.
+///
+/// Callers may retry only work whose re-dispatch is safe; the refused request
+/// produced no channel mutation or receipt.
+#[derive(Debug)]
+pub(crate) enum ChannelAdmission {
+    /// The session channel store remained occupied through its admission wait.
+    StoreBusy,
+    /// A bounded session request/subscription or shared thumbnail worker limit was occupied.
+    Capacity,
+}
+
+impl ChannelAdmission {
+    /// Stable occupied-target identity carried in typed `RequestFailure::Busy` replies.
+    pub(crate) fn target_id(&self) -> &'static str {
+        match self {
+            Self::StoreBusy => "channel-store",
+            Self::Capacity => "channel-requests",
+        }
+    }
+}
+
+impl std::fmt::Display for ChannelAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::StoreBusy => "channel store busy",
+            Self::Capacity => "channel request capacity exceeded",
+        })
+    }
+}
+
+impl std::error::Error for ChannelAdmission {}
+
 enum StoreAdmission {
     Busy,
     Cancelled,
@@ -845,6 +1129,13 @@ impl StoreAdmission {
             Self::Busy => anyhow::anyhow!("channel store busy"),
             Self::Cancelled => anyhow::anyhow!("channel request cancelled"),
             Self::Storage(error) => error,
+        }
+    }
+
+    fn into_admission_error(self) -> anyhow::Error {
+        match self {
+            Self::Busy => anyhow::Error::new(ChannelAdmission::StoreBusy),
+            other => other.into_error(),
         }
     }
 }
@@ -878,7 +1169,7 @@ struct Permit<'a>(&'a AtomicUsize);
 impl<'a> Permit<'a> {
     fn acquire(active: &'a AtomicUsize, limit: usize) -> Result<Self> {
         Self::try_acquire(active, limit)
-            .ok_or_else(|| anyhow::anyhow!("channel request capacity exceeded"))
+            .ok_or_else(|| anyhow::Error::new(ChannelAdmission::Capacity))
     }
 
     fn try_acquire(active: &'a AtomicUsize, limit: usize) -> Option<Self> {

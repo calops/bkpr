@@ -611,6 +611,73 @@ pub(super) fn call_request(capture: &Capture, request: Value) -> Result<Value> {
     call_request_guarded(capture, request, None, &CancellationToken::new())
 }
 
+const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(15);
+const BUSY_RETRY_INITIAL: Duration = Duration::from_millis(25);
+const BUSY_RETRY_MAX: Duration = Duration::from_millis(250);
+
+/// Retries only typed pre-dispatch `Busy` refusals whose refusal proves that no
+/// dispatch or claim executed. Other errors and uncertain outcomes propagate without
+/// replay; backoff sleeps happen outside state locks (ownership locks may stay held).
+pub(super) fn retry_busy<T>(mut call: impl FnMut() -> Result<T>) -> Result<T> {
+    retry_busy_within(BUSY_RETRY_LIMIT, &mut call)
+}
+
+fn retry_busy_within<T>(limit: Duration, call: &mut impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut delay = BUSY_RETRY_INITIAL;
+    loop {
+        match call() {
+            Ok(value) => return Ok(value),
+            Err(error) if super::request_busy(&error) && !super::outcome_unknown(&error) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(delay.min(remaining));
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                delay = (delay * 2).min(BUSY_RETRY_MAX);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Retrying capture convenience for receiver calls trusted only with typed Busy.
+pub(super) fn call_request_retrying_busy(capture: &Capture, request: &Value) -> Result<Value> {
+    retry_busy(|| call_request(capture, request.clone()))
+}
+
+/// Sends one native receiver request with an explicit client response timeout.
+/// A timed-out call leaves its outcome uncertain; callers must preserve state and
+/// never replay mutations through this helper.
+pub(super) fn call_request_within(
+    capture: &Capture,
+    request: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let RequestAction::Native(request) = resolve_request(request)? else {
+        bail!("timed native request requires a receiver method");
+    };
+    if matches!(request, AgentRequest::ReceiverSubscribe { .. }) {
+        bail!("timed native request does not support receiver_subscribe");
+    }
+    let mut stream =
+        UnixStream::connect(&capture.socket).context("connect native receiver request")?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let operation = Operation::Agent {
+        launch_id: capture.grant.launch_id.clone(),
+        token: capture.grant.token.clone(),
+        guard: None,
+        request,
+    };
+    bkpr_client::transport::checked_stream_payload(&mut stream, operation)
+        .map_err(|error| super::sanitize_request_error(error, &capture.grant.token))?
+        .into_json()
+}
+
 fn call_request_guarded(
     capture: &Capture,
     request: Value,
@@ -1822,6 +1889,46 @@ mod tests {
         let fenced = guard(&call).unwrap().unwrap();
         assert_eq!(fenced.conversation.generation, 1);
         assert_eq!(fenced.context_id, "root");
+    }
+
+    #[test]
+    fn shared_retry_handles_only_typed_pre_dispatch_busy_within_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let value = super::retry_busy(|| {
+            let attempt = attempts.fetch_add(1, Ordering::AcqRel);
+            if attempt < 2 {
+                Err(super::super::safe_request_error("busy", false, true))
+            } else {
+                Ok(9)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 9);
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+
+        for (unknown, busy) in [(false, false), (true, true)] {
+            let attempts = AtomicUsize::new(0);
+            let error = super::retry_busy(|| {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                Err::<(), _>(super::super::safe_request_error("no replay", unknown, busy))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "no replay");
+            assert_eq!(attempts.load(Ordering::Acquire), 1);
+        }
+
+        let attempts = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let error = super::retry_busy_within(Duration::from_millis(40), &mut || {
+            attempts.fetch_add(1, Ordering::AcqRel);
+            Err::<(), _>(super::super::safe_request_error("still busy", false, true))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "still busy");
+        assert!(started.elapsed() >= Duration::from_millis(35));
+        assert!(attempts.load(Ordering::Acquire) <= 2);
     }
 
     #[test]

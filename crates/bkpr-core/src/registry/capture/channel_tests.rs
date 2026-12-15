@@ -73,6 +73,101 @@ fn channel_peer_fixture() {
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
+#[test]
+#[ignore = "owned PTY fixture; requires its private HOME marker"]
+fn wake_burst_fixture() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let native = fs::read_to_string(home.join("fixture-conversation")).unwrap();
+    let socket = PathBuf::from(std::env::var_os("BKPR_SOCKET").unwrap());
+    let response = wire(
+        &socket,
+        Operation::HarnessBegin {
+            kind: HarnessKind::Omp,
+        },
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    let grant: CaptureGrant = serde_json::from_value(response["result"].clone()).unwrap();
+    let _native = ChildGuard(
+        Command::new(home.join("native/omp"))
+            .args([
+                "-c",
+                "printf ready > \"$HOME/native-ready\"; IFS= read -r hold",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    await_file(&home.join("native-ready"));
+    fs::write(home.join("native-pid"), _native.0.id().to_string()).unwrap();
+    let bind = wire(
+        &socket,
+        Operation::HarnessEvent {
+            launch_id: grant.launch_id.clone(),
+            token: grant.token.clone(),
+            event: CaptureEvent::Bind {
+                conversation_id: native,
+                source: ConversationSource::OmpExtension,
+                expected_revision: None,
+            },
+        },
+    );
+    assert_eq!(bind["ok"], true, "{bind}");
+    fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();
+    fs::rename(home.join("bound.tmp"), home.join("bound")).unwrap();
+    let request_path = home.join("burst-request");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !request_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "wake burst fixture did not receive its request"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    let request: Value = serde_json::from_slice(&fs::read(&request_path).unwrap()).unwrap();
+    let receiver = request["receiver_id"].as_str().unwrap().to_owned();
+    let notification = request["notification_id"].as_str().unwrap().to_owned();
+    let generation = request["generation"].as_u64().unwrap();
+    let count = request["count"].as_u64().unwrap() as usize;
+    let mut workers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let socket = socket.clone();
+        let grant = grant.clone();
+        let receiver = receiver.clone();
+        let notification = notification.clone();
+        workers.push(thread::spawn(move || {
+            let started = Instant::now();
+            let reply = wire(
+                &socket,
+                Operation::Agent {
+                    launch_id: grant.launch_id,
+                    token: grant.token,
+                    guard: None,
+                    request: AgentRequest::WakeValidate {
+                        receiver_id: receiver,
+                        notification_id: notification,
+                        generation,
+                    },
+                },
+            );
+            json!({
+                "elapsed_ms": started.elapsed().as_millis(),
+                "ok": reply["ok"],
+                "result": reply["result"],
+                "error": reply["error"],
+                "failure": reply["failure"],
+            })
+        }));
+    }
+    let mut results = Vec::with_capacity(count);
+    for worker in workers {
+        results.push(worker.join().unwrap());
+    }
+    let tmp = home.join("burst-results.tmp");
+    fs::write(&tmp, serde_json::to_vec(&results).unwrap()).unwrap();
+    fs::rename(&tmp, home.join("burst-results")).unwrap();
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 fn file_request(grant: &CaptureGrant, request: ChannelRequest) -> Operation {
     Operation::Agent {
         launch_id: grant.launch_id.clone(),
@@ -252,13 +347,28 @@ fn open(root: &Path) -> (Registry, ServerGuard) {
 }
 
 fn launch_spec(root: &Path, name: &str, native: &str) -> PaneSpawnSpec {
+    launch_spec_for(
+        root,
+        name,
+        native,
+        "registry::capture::tests::channel_tests::channel_peer_fixture",
+    )
+}
+
+fn launch_spec_for(root: &Path, name: &str, native: &str, fixture: &str) -> PaneSpawnSpec {
     let home = root.join(name);
     crate::prepare_home(&home).unwrap();
     fs::write(home.join("fixture-conversation"), native).unwrap();
-    let _ = fs::remove_file(home.join("bound"));
-    let _ = fs::remove_file(home.join("channel-stage"));
-    let _ = fs::remove_file(home.join("native-ready"));
-    let _ = fs::remove_file(home.join("native-pid"));
+    for file in [
+        "bound",
+        "channel-stage",
+        "native-ready",
+        "native-pid",
+        "burst-request",
+        "burst-results",
+    ] {
+        let _ = fs::remove_file(home.join(file));
+    }
     let executable = home.join("native/omp");
     if !executable.exists() {
         fs::create_dir(home.join("native")).unwrap();
@@ -266,13 +376,12 @@ fn launch_spec(root: &Path, name: &str, native: &str) -> PaneSpawnSpec {
     }
     PaneSpawnSpec {
         argv: [
-            root.join("omp").to_str().unwrap(),
-            "--ignored",
-            "--exact",
-            "registry::capture::tests::channel_tests::channel_peer_fixture",
+            root.join("omp").to_str().unwrap().to_owned(),
+            "--ignored".into(),
+            "--exact".into(),
+            fixture.to_owned(),
         ]
-        .map(str::to_owned)
-        .into(),
+        .to_vec(),
         cwd: home.clone(),
         home,
         isolated_environment: true,
@@ -669,16 +778,36 @@ fn paused_upload_survives_request_pressure_but_stops_when_channel_access_is_revo
     };
     let request = spec.home.join("upload-request.tmp");
     fs::write(&request, serde_json::to_vec(&shared.id).unwrap()).unwrap();
-    registry.inner.channels.with_request_capacity_exhausted(|| {
-        assert_eq!(
-            channel(&registry, None, history(&shared.id))
-                .unwrap_err()
-                .to_string(),
-            "channel request capacity exceeded"
-        );
+    let (history_done, history_result) = std::sync::mpsc::sync_channel(1);
+    let history_worker = registry.inner.channels.with_request_capacity_exhausted(|| {
+        let registry_clone = registry.clone();
+        let history_request = history(&shared.id);
+        let worker = thread::spawn(move || {
+            let result = channel(&registry_clone, None, history_request).map(|_| ());
+            let _ = history_done.send(result);
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while registry.inner.channels.request_waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "history request did not queue for admission"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            history_result.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         fs::rename(request, spec.home.join("upload-request")).unwrap();
         await_file(&spec.home.join("upload-paused"));
+        worker
     });
+    let history = history_result.recv_timeout(Duration::from_secs(5));
+    assert!(
+        matches!(history, Ok(Ok(()))),
+        "history request was not admitted after pressure: {history:?}"
+    );
+    history_worker.join().unwrap();
 
     let set_members = |members| {
         channel(
@@ -3562,6 +3691,276 @@ fn concurrent_direct_sends_share_one_private_thread_and_keep_exact_receipts() {
     .unwrap();
     assert_eq!(receipt["channel_id"], id.0);
     assert_eq!(receipt["wake_count"], 1);
+}
+
+#[test]
+fn wake_burst_admits_thirty_validations_without_capacity_failure() {
+    use crate::registry::{SpawnBarrier, agents::ChannelTestPause};
+    use std::sync::mpsc::sync_channel;
+
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, server) = open(root);
+    let spec = launch_spec_for(
+        root,
+        "wake-burst",
+        NATIVE_ID,
+        "registry::capture::tests::channel_tests::wake_burst_fixture",
+    );
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let launch = live(&registry, &spec.home);
+    let inbox = agent_channel(&registry, &launch, history(&ChannelId("#desk".into()))).unwrap();
+    let desk = ChannelId(inbox["cursor"]["channel_id"].as_str().unwrap().into());
+    let native_pid: i32 = fs::read_to_string(spec.home.join("native-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let registration = agent(
+        &registry,
+        &launch,
+        AgentRequest::ReceiverRegister {
+            session_id: NATIVE_ID.into(),
+            mode: AgentReceiverMode::ActiveTurn,
+            pid: native_pid.try_into().unwrap(),
+        },
+    );
+    let receiver = registration["receiver_id"].as_str().unwrap();
+    channel(&registry, None, post(&desk, "burst wake", PostIntent::Note)).unwrap();
+    let wake = subscribe(&registry, &launch, receiver);
+    let (entered, notice) = sync_channel(0);
+    let (resume, resume_rx) = sync_channel(0);
+    registry.inner.agents.pause_channel(
+        ChannelTestPause::Validate,
+        Arc::new(SpawnBarrier {
+            entered,
+            resume: Mutex::new(resume_rx),
+        }),
+    );
+    let request = json!({
+        "receiver_id": receiver,
+        "notification_id": wake["notification_id"],
+        "generation": wake["generation"],
+        "count": 30,
+    });
+    let tmp = spec.home.join("burst-request.tmp");
+    fs::write(&tmp, serde_json::to_vec(&request).unwrap()).unwrap();
+    fs::rename(&tmp, spec.home.join("burst-request")).unwrap();
+    notice.recv_timeout(Duration::from_secs(5)).unwrap();
+    let saturation = Instant::now() + Duration::from_secs(2);
+    while registry.inner.channels.request_active() < 16
+        || registry.inner.channels.request_waiting() < 14
+    {
+        assert!(
+            Instant::now() < saturation,
+            "wake burst did not saturate admission: active={} waiting={}",
+            registry.inner.channels.request_active(),
+            registry.inner.channels.request_waiting()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(1150));
+    resume.send(()).unwrap();
+    let results_path = spec.home.join("burst-results");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !results_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "wake burst fixture did not finish"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let results: Vec<Value> = serde_json::from_slice(&fs::read(&results_path).unwrap()).unwrap();
+    let mut failure_targets = std::collections::BTreeMap::new();
+    let mut max_wait_ms = 0u64;
+    let mut current_false = 0usize;
+    for result in &results {
+        max_wait_ms = max_wait_ms.max(result["elapsed_ms"].as_u64().unwrap_or(0));
+        if result["ok"] != true {
+            let target = result["failure"]["target_id"]
+                .as_str()
+                .unwrap_or("untyped")
+                .to_owned();
+            *failure_targets.entry(target).or_insert(0usize) += 1;
+        } else if result["result"]["current"] != true {
+            current_false += 1;
+        }
+    }
+    let summary = json!({
+        "socket": server.socket,
+        "calls": results.len(),
+        "ok": results.len() - failure_targets.values().sum::<usize>(),
+        "failures": failure_targets.values().sum::<usize>(),
+        "current_false": current_false,
+        "failure_targets": failure_targets,
+        "max_wait_ms": max_wait_ms,
+    });
+    eprintln!("WAKE_BURST {summary}");
+    assert_eq!(results.len(), 30, "WAKE_BURST {summary}");
+    assert_eq!(
+        failure_targets.values().sum::<usize>(),
+        0,
+        "WAKE_BURST {summary}"
+    );
+    assert_eq!(current_false, 0, "WAKE_BURST {summary}");
+    assert_eq!(
+        settle_wake(&registry, &launch, receiver, &wake)["recorded"],
+        true
+    );
+    channel(
+        &registry,
+        None,
+        post(&desk, "after burst", PostIntent::Note),
+    )
+    .unwrap();
+    let next = subscribe(&registry, &launch, receiver);
+    assert_eq!(next["channel_wake"]["pending_count"], 1);
+    assert_eq!(
+        settle_wake(&registry, &launch, receiver, &next)["recorded"],
+        true
+    );
+}
+
+#[test]
+fn wake_validation_and_settlement_wait_for_request_admission() {
+    use std::sync::mpsc::{TryRecvError, sync_channel};
+
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let spec = launch_spec(root, "wake-pressure", NATIVE_ID);
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let launch = live(&registry, &spec.home);
+    let inbox = agent_channel(&registry, &launch, history(&ChannelId("#desk".into()))).unwrap();
+    let desk = ChannelId(inbox["cursor"]["channel_id"].as_str().unwrap().into());
+    let native_pid: i32 = fs::read_to_string(spec.home.join("native-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let registration = agent(
+        &registry,
+        &launch,
+        AgentRequest::ReceiverRegister {
+            session_id: NATIVE_ID.into(),
+            mode: AgentReceiverMode::ActiveTurn,
+            pid: native_pid.try_into().unwrap(),
+        },
+    );
+    let receiver = registration["receiver_id"].as_str().unwrap();
+    channel(&registry, None, post(&desk, "pressure", PostIntent::Note)).unwrap();
+    let wake = subscribe(&registry, &launch, receiver);
+    let under_pressure = |request: AgentRequest| -> Value {
+        let (done, result) = sync_channel(1);
+        let worker = registry.inner.channels.with_request_capacity_exhausted(|| {
+            let registry_clone = registry.clone();
+            let launch_clone = launch.clone();
+            let worker = thread::spawn(move || {
+                let _ = done.send(agent_result(&registry_clone, &launch_clone, request));
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while registry.inner.channels.request_waiting() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "wake request did not queue for admission"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
+            worker
+        });
+        let outcome = result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        outcome
+    };
+    let validate = || AgentRequest::WakeValidate {
+        receiver_id: receiver.into(),
+        notification_id: wake["notification_id"].as_str().unwrap().into(),
+        generation: wake["generation"].as_u64().unwrap(),
+    };
+    let settle = || AgentRequest::WakeOutcome {
+        receiver_id: receiver.into(),
+        notification_id: wake["notification_id"].as_str().unwrap().into(),
+        generation: wake["generation"].as_u64().unwrap(),
+        outcome: AgentWakeOutcome::Unknown {
+            reason: "native dispatch unobservable".into(),
+        },
+    };
+    assert_eq!(under_pressure(validate())["current"], true);
+    assert_eq!(under_pressure(validate())["current"], true);
+    assert_eq!(under_pressure(settle())["recorded"], true);
+    assert_eq!(
+        settle_wake(&registry, &launch, receiver, &wake)["recorded"],
+        false
+    );
+    assert_eq!(
+        validate_wake(&registry, &launch, receiver, &wake)["current"],
+        false
+    );
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (done, result) = sync_channel(1);
+    let worker = registry.inner.channels.with_request_capacity_exhausted(|| {
+        let registry_clone = registry.clone();
+        let launch_clone = launch.clone();
+        let connected_clone = Arc::clone(&connected);
+        let receiver = receiver.to_owned();
+        let notification = wake["notification_id"].as_str().unwrap().to_owned();
+        let generation = wake["generation"].as_u64().unwrap();
+        let worker = thread::spawn(move || {
+            let peer = Peer {
+                pid: launch_clone.root.pid,
+                uid: unsafe { libc::geteuid() },
+                birth: launch_clone.root.identity.clone(),
+            };
+            let response = registry_clone.request_authenticated_cancellable(
+                Request::new(Operation::Agent {
+                    launch_id: launch_clone.grant.launch_id.clone(),
+                    token: launch_clone.grant.token.clone(),
+                    guard: None,
+                    request: AgentRequest::WakeValidate {
+                        receiver_id: receiver,
+                        notification_id: notification,
+                        generation,
+                    },
+                }),
+                &peer,
+                &|| connected_clone.load(std::sync::atomic::Ordering::Acquire),
+                false,
+            );
+            let _ = done.send(response.map(|_| ()));
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while registry.inner.channels.request_waiting() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "disconnect waiter did not queue for admission"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        connected.store(false, std::sync::atomic::Ordering::Release);
+        worker
+    });
+    let cancelled = result.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        cancelled.unwrap_err().to_string(),
+        "channel request cancelled"
+    );
+    worker.join().unwrap();
 }
 
 fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
