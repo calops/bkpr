@@ -71,16 +71,16 @@ def report(sequence, fraction):
                     'account_id': 'private-single-account', 'account_label': 'hidden@example.test'},
         'observed_at_ms': now_ms - 60_000,
         'observation': {'state': 'available', 'source_at_ms': None, 'windows': [
-            {'id': 'five-hour', 'label': 'Five hour', 'unit': {'kind': 'fraction'},
+            {'id': '01-five-hour', 'label': 'Five hour', 'unit': {'kind': 'fraction'},
              'used': fraction, 'remaining': None, 'limit': None,
              'resets_at_ms': 1796904000000, 'duration_seconds': 18000,
              'notes': ['Applies only to coding models', 'Models: code-large and code-small'],
              'limited': False, 'observed_at_ms': now_ms - 600_000},
-            {'id': 'weekly', 'label': 'Weekly', 'unit': {'kind': 'tokens'},
+            {'id': '02-weekly', 'label': 'Weekly', 'unit': {'kind': 'tokens'},
              'used': 12000.0, 'remaining': None, 'limit': 50000.0,
              'resets_at_ms': 1796983200000, 'duration_seconds': 604800,
              'notes': ['Combined across model families'], 'limited': None, 'observed_at_ms': now_ms - 60_000},
-            {'id': 'overage', 'label': 'Overage', 'unit': {'kind': 'credits'},
+            {'id': '03-overage', 'label': 'Overage', 'unit': {'kind': 'credits'},
              'used': 2.0, 'remaining': -2.0, 'limit': 0.0,
              'resets_at_ms': None, 'duration_seconds': None, 'notes': [], 'limited': True, 'observed_at_ms': 0},
         ]},
@@ -123,21 +123,23 @@ def main():
             profile.chmod(0o600)
             home = host_root / 'omp-home'
             home.mkdir(mode=0o700)
-            fifo = host_root / 'omp-commands'
+            cwd = host_root / 'omp-fixture'
+            cwd.mkdir(mode=0o700)
+            fifo = cwd / 'commands'
             os.mkfifo(fifo, 0o600)
-            seed = host_root / 'usage.json'
+            seed = cwd / 'usage.json'
             seed.write_text(json.dumps(version_report()))
             actor = host_root / 'omp-actor.py'
             actor.write_text(ACTOR)
             runner = freeze(native('sh'), host_root / 'omp')
             wrapper = host_root / 'bin/omp'
-            wrapper.write_text(f'#!{runner}\n"{native(sys.executable)}" -I -S "{actor}" "{fifo}" "{seed}"\n')
+            wrapper.write_text(f'#!{runner}\n"{native(sys.executable)}" -I -S "{actor}" "$PWD/commands" "$PWD/usage.json"\n')
             wrapper.chmod(0o500)
             registry = host.request(host.session_endpoint, 'inspect')['registry']
             workspace, = registry['workspaces']
             opened = host.request(host.session_endpoint, 'window_create', workspace_id=workspace['id'],
                 expected_revision=workspace['revision'], name='Usage fixture', spec={
-                    'argv': [str(host.bkpr), 'run', 'omp'], 'cwd': str(home), 'home': str(home),
+                    'argv': [str(host.bkpr), 'run', 'omp'], 'cwd': str(cwd), 'home': str(home),
                     'isolated_environment': True, 'size': SIZE, 'title': 'Usage fixture'})
             for index in range(8):
                 host.request(host.session_endpoint, 'workspace_create',
@@ -156,7 +158,7 @@ def main():
                 ready()
 
             wait_for(ready, 'launch-authenticated usage observation')
-            original = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            original = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             proof['initial_snapshot'] = original
             source = next(source for source in original['sources'] if source['launch_id'] == (home / 'ready').read_text())
             require(source['live'] and not source['report']['accounts']
@@ -196,7 +198,7 @@ def main():
                 'unsupported-native-version', time.monotonic() + 30,
                 present=('Reported version: unknown',), absent=('hidden@example.test', '0% used'))
             publish(report(2, 0.34), 'supported usage observation receipt')
-            supported = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            supported = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             current = next(candidate for candidate in supported['sources'] if candidate['launch_id'] == source['launch_id'])
             require(len(current['report']['accounts'][0]['observation']['windows']) == 3,
                     'Backend lost an independently reported window')
@@ -204,9 +206,59 @@ def main():
                 present=('Fixture Provider', 'Five hour', 'Weekly', 'Not limited',
                          'Applies only to coding models', 'code-large and code-small'),
                 absent=('hidden@example.test', 'Usage requires'))
-            publish(report(3, 0.61), 'native usage update receipt')
+            update = report(3, 0.61)
+            update['accounts'][0]['observation']['windows'] = update['accounts'][0]['observation']['windows'][:1]
+            publish(update, 'native usage update receipt')
             proof['updated'] = window.observe_label(ui, identifier, '61% used', 'updated-usage', time.monotonic() + 30,
                 absent=('34% used', 'hidden@example.test'))
+            peer_home = host_root / 'omp-peer'
+            peer_home.mkdir(mode=0o700)
+            peer_cwd = host_root / 'omp-peer-fixture'
+            peer_cwd.mkdir(mode=0o700)
+            peer_fifo = peer_cwd / 'commands'
+            os.mkfifo(peer_fifo, 0o600)
+            peer_report = report(1, 0.19)
+            peer_account = peer_report['accounts'][0]
+            peer_windows = peer_account['observation']['windows']
+            peer_account['observation']['windows'] = peer_windows[:1]
+            peer_windows[0]['observed_at_ms'] -= 600_000
+            (peer_cwd / 'usage.json').write_text(json.dumps(peer_report))
+            current_registry = host.request(host.session_endpoint, 'inspect')['registry']
+            current_workspace = next(item for item in current_registry['workspaces'] if item['id'] == workspace['id'])
+            host.request(host.session_endpoint, 'window_create', workspace_id=workspace['id'],
+                expected_revision=current_workspace['revision'], name='Older usage fixture', spec={
+                    'argv': [str(host.bkpr), 'run', 'omp'], 'cwd': str(peer_cwd), 'home': str(peer_home),
+                    'isolated_environment': True, 'size': SIZE, 'title': 'Older usage fixture'})
+            wait_for(lambda: (peer_home / 'ready').is_file(), 'second launch-authenticated quota observation')
+            peer_launch = (peer_home / 'ready').read_text()
+            pair = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
+            section, = pair['providers']
+            summary, = section['summary']
+            require(len(summary['reports']) == 2 and len(section['details']) == 2,
+                    'Two live originals did not contribute to one account Summary')
+            proof['curated_summary'] = window.observe_label(ui, identifier, '2 agents', 'curated-summary',
+                time.monotonic() + 20, present=('61% used',), absent=('19% used',))
+            window.click_label(ui, identifier, 'Details', 'switch-details', time.monotonic() + 20)
+            initial_launch = pair['sources'][section['details'][0]['reports'][0][0]]['launch_id']
+            first_amount = '19% used' if initial_launch == peer_launch else '61% used'
+            second_amount = '61% used' if initial_launch == peer_launch else '19% used'
+            proof['first_original'] = window.observe_label(ui, identifier, first_amount, 'first-original',
+                time.monotonic() + 20)
+            proof['second_original'] = window.observe_label(ui, identifier, second_amount, 'second-original',
+                time.monotonic() + 20, present=('Quantity observed',))
+            with peer_fifo.open('w') as stream:
+                stream.write(json.dumps({'kind': 'exit'}) + '\n')
+            peer_retired = host.request(host.session_endpoint, 'usage', wait_ms=5000, curated=True,
+                                       after={key: pair[key] for key in ('instance_id', 'revision')})
+            require(peer_retired['revision'] > pair['revision']
+                    and [item['launch_id'] for item in peer_retired['sources']] == [source['launch_id']],
+                    'Secondary launch did not withdraw independently')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
+                           deadline=time.monotonic() + 10)
+            proof['details_withdrawal'] = window.observe_label(ui, identifier, '61% used', 'withdrawn-original',
+                time.monotonic() + 20, present=('Summary',), absent=('19% used',))
+            window.click_label(ui, identifier, 'Summary', 'switch-summary', time.monotonic() + 20)
+
             countdown = report(4, 0.61)
             countdown['accounts'][0]['observation']['windows'][0]['resets_at_ms'] = int(time.time() * 1000) + 4000
             publish(countdown, 'countdown observation receipt')
@@ -214,12 +266,12 @@ def main():
                 time.monotonic() + 10, below=('Five hour', 140), observe_only=True)
             proof['countdown_due'] = window.click_label(ui, identifier, 'Reset due', 'due-reset',
                 time.monotonic() + 10, below=('Five hour', 140), observe_only=True, present=('61% used',))
-            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             retained = next(candidate for candidate in unchanged['sources'] if candidate['launch_id'] == source['launch_id'])
             require(retained['report']['sequence'] == 4
                     and retained['report']['accounts'][0]['observation']['windows'][0]['used'] == 0.61,
                     'Passing a reset deadline must not refill the native observation')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 2, 5,
                            deadline=time.monotonic() + 10)
             proof['overage'] = window.observe_label(ui, identifier, 'Overage', 'zero-limit-overage', time.monotonic() + 30,
                 present=('-2 credits remaining',))
@@ -239,7 +291,7 @@ def main():
             proof['overage']['amount_line'] = amounts
             inventory = report(5, 0.61)
             inventory['accounts'][0]['observation']['windows'][0]['observed_at_ms'] = int(time.time() * 1000) - 650_000
-            bucket = {'id': 'banked', 'label': 'Banked resets', 'unit': {'kind': 'resets'},
+            bucket = {'id': '04-banked', 'label': 'Banked resets', 'unit': {'kind': 'resets'},
                 'used': None, 'remaining': 5.0, 'limit': None, 'resets_at_ms': None,
                 'duration_seconds': None, 'notes': ['Banked inventory; expiry is not a refill'],
                 'limited': None, 'next_expiry_at_ms': int(time.time() * 1000) + 5000,
@@ -250,7 +302,7 @@ def main():
                 time.monotonic() + 10, present=('Banked resets', '5 resets remaining'))
             proof['expiry_elapsed'] = window.observe_label(ui, identifier, 'Next expiry elapsed', 'elapsed-expiry',
                 time.monotonic() + 10, present=('5 resets remaining',))
-            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            unchanged = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             retained = next(candidate for candidate in unchanged['sources'] if candidate['launch_id'] == source['launch_id'])
             require(retained['report']['sequence'] == 5
                     and retained['report']['accounts'][0]['observation']['windows'][-1]['remaining'] == 5.0,
@@ -259,7 +311,7 @@ def main():
             inventory['sequence'] = 6
             inventory['accounts'][0]['observed_at_ms'] = int(time.time() * 1000)
             inventory['accounts'][0]['observation']['windows'].append({
-                'id': 'daily', 'label': 'Daily', 'unit': {'kind': 'fraction'}, 'used': 0.71,
+                'id': '05-daily', 'label': 'Daily', 'unit': {'kind': 'fraction'}, 'used': 0.71,
                 'remaining': None, 'limit': None, 'resets_at_ms': int(time.time() * 1000) + 86_400_000,
                 'duration_seconds': 86_400, 'notes': ['Daily-only update'], 'limited': None,
                 'observed_at_ms': int(time.time() * 1000) - 60_000})
@@ -280,7 +332,7 @@ def main():
                            deadline=time.monotonic() + 10)
             proof['older_banked'] = quantity_age('Banked resets', 20, 'older-banked', present=('5 resets remaining',))
             proof['younger_daily'] = quantity_age('Daily', 1, 'younger-daily')
-            measured = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            measured = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             measured = next(candidate for candidate in measured['sources'] if candidate['launch_id'] == source['launch_id'])
             require(measured['report']['accounts'][0]['observation']['windows'][0]['observed_at_ms'] == old_quantity,
                     'Daily-only publication changed the older quantity sample')
@@ -312,24 +364,22 @@ def main():
             publish(inventory, 'unknown banked inventory receipt')
             proof['inventory_unknown'] = window.observe_label(ui, identifier, 'Usage unknown', 'unknown-banked',
                 time.monotonic() + 10, present=('Next expiry unknown',), absent=('resets remaining',))
-            before = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
-            launch_id = source['launch_id']
-            require(any(candidate['launch_id'] == launch_id for candidate in before['sources']),
+            prior = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
+            require(any(item['launch_id'] == source['launch_id'] for item in prior['sources']),
                     'Fixture launch disappeared before exit')
-            cursor = {'instance_id': before['instance_id'], 'revision': before['revision']}
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
-            retired = host.request(host.session_endpoint, 'usage', after=cursor, wait_ms=5000)
-            require(retired['instance_id'] == cursor['instance_id'] and retired['revision'] > cursor['revision']
-                    and all(candidate['launch_id'] != launch_id for candidate in retired['sources']),
-                    'Backend did not withdraw the exact retired launch in a newer snapshot')
-            proof['retired_snapshot'] = retired
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
                            deadline=time.monotonic() + 10)
-            proof['retired'] = window.observe_label(ui, identifier, 'No usage reported by native harnesses',
-                'retired-usage', time.monotonic() + 30, present=('Provider usage',),
-                absent=('Fixture Provider', '61% used', 'Five hour', 'Weekly', 'Overage',
-                        'Banked resets', 'Daily', 'source ended'))
+            retired = host.request(host.session_endpoint, 'usage', wait_ms=5000, curated=True,
+                                   after={key: prior[key] for key in ('instance_id', 'revision')})
+            require(retired['instance_id'] == prior['instance_id']
+                    and retired['revision'] > prior['revision']
+                    and not retired['sources'] and not retired['providers'],
+                    'Closed launch still contributes to usage')
+            proof['retired_snapshot'] = retired
+            proof['retired'] = window.observe_label(ui, identifier, 'No usage reported', 'withdrawn-usage',
+                time.monotonic() + 30, absent=('61% used', 'Five hour', 'Weekly', 'Overage'))
             ui.terminate()
             ui.wait(timeout=10)
             host.stop()

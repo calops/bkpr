@@ -746,7 +746,7 @@ impl App {
         id
     }
 
-    fn accept_usage(&mut self, snapshot: bkpr_protocol::usage::UsageSnapshot) {
+    fn accept_usage(&mut self, snapshot: bkpr_protocol::usage::UsageView) {
         self.usage.update(snapshot);
         while let Some(source) = self.usage.next_version_warning() {
             let requirement = source

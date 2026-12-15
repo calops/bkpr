@@ -182,7 +182,7 @@ struct Session {
     registry: Option<Pump<RegistryUpdate>>,
     notifications: Option<crate::observation::Observer<bkpr_protocol::NotificationPage>>,
     catalog: Option<crate::observation::Observer<crate::catalog_updates::Update>>,
-    usage: Option<crate::observation::Observer<bkpr_protocol::usage::UsageSnapshot>>,
+    usage: Option<crate::observation::Observer<bkpr_protocol::usage::UsageView>>,
     notifications_attempted: bool,
     phase: Phase,
     status: String,

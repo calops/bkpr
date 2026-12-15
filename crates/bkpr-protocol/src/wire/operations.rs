@@ -16,7 +16,11 @@ pub(super) fn write_operation(
 ) -> Result<UnionOffset<g::Operation>> {
     budget.node(depth)?;
     Ok(match value {
-        Operation::Usage { after, wait_ms } => {
+        Operation::Usage {
+            after,
+            wait_ms,
+            curated,
+        } => {
             anyhow::ensure!(
                 *wait_ms <= crate::usage::MAX_WAIT_MS,
                 "usage wait exceeds limit"
@@ -28,7 +32,7 @@ pub(super) fn write_operation(
                     Ok::<_, anyhow::Error>(g::UsageCursor::create(builder, id, cursor.revision))
                 })
                 .transpose()?;
-            let offset = g::OperationUsage::create(builder, after, *wait_ms);
+            let offset = g::OperationUsage::create(builder, after, *wait_ms, *curated);
             g::Operation::create_operation_usage(builder, offset)
         }
         Operation::HarnessUsage {
@@ -687,7 +691,11 @@ pub(super) fn read_operation(
                     })
                 })
                 .transpose()?;
-            Operation::Usage { after, wait_ms }
+            Operation::Usage {
+                after,
+                wait_ms,
+                curated: value.curated()?,
+            }
         }
         g::OperationRef::OperationHarnessUsage(value) => Operation::HarnessUsage {
             launch_id: read_text(value.launch_id()?, budget)?,

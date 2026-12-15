@@ -81,7 +81,9 @@ impl Registry {
                 let captures = self.inner.captures.lock().unwrap();
                 captures.authorize(&launch)?;
                 ensure!(lifetime.is_alive(), "usage reporting launch exited");
-                captures.usage.publish(prepared)?;
+                let replaced = captures.usage.publish(prepared)?;
+                drop(captures);
+                drop(replaced);
                 Ok(json!({"accepted":true}))
             }
             Operation::Context {

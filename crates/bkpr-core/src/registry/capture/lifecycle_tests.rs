@@ -154,11 +154,12 @@ fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status()
             .request(Request::new(Operation::Usage {
                 after: None,
                 wait_ms: 0,
+                curated: true,
             }))
             .unwrap()
             .into_json()
             .unwrap();
-        serde_json::from_value::<UsageSnapshot>(value).unwrap()
+        serde_json::from_value::<UsageView>(value).unwrap()
     };
     let before = snapshot();
     assert_eq!(before.sources[0].launch_id, grant.launch_id);
@@ -173,9 +174,10 @@ fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status()
             &peer,
         )
         .unwrap();
-    let after = snapshot();
-    assert!(after.revision > before.revision);
-    assert!(after.sources.is_empty());
+    let retired = snapshot();
+    assert!(retired.revision > before.revision);
+    assert!(retired.sources.is_empty());
+    assert!(retired.providers.is_empty());
     assert!(
         fixture
             .registry

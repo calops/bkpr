@@ -53,6 +53,7 @@ fn usage_report_preserves_all_windows_unknown_accounts_and_selection() {
             revision: 42,
         }),
         wait_ms: MAX_WAIT_MS,
+        curated: true,
     });
     let mut report = UsageReport {
         sequence: 17,

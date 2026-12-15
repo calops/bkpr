@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result};
 use bkpr_protocol::{
     Operation,
-    usage::{MAX_WAIT_MS, UsageCursor, UsageSnapshot},
+    usage::{MAX_WAIT_MS, UsageCursor, UsageView},
 };
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ async fn wait_busy(
 }
 
 /// Observe one attachment generation, retaining its cursor through typed capacity refusals.
-pub(crate) fn start(endpoint: Endpoint) -> Result<Observer<UsageSnapshot>> {
+pub(crate) fn start(endpoint: Endpoint) -> Result<Observer<UsageView>> {
     Observer::spawn(
         "bkpr-usage",
         endpoint,
@@ -40,13 +40,23 @@ pub(crate) fn start(endpoint: Endpoint) -> Result<Observer<UsageSnapshot>> {
                         Operation::Usage {
                             wait_ms: if after.is_some() { MAX_WAIT_MS } else { 0 },
                             after: after.clone(),
+                            curated: true,
                         },
                         &publisher.cancellation,
                     )
                     .await
                     .and_then(|value| {
-                        serde_json::from_value::<UsageSnapshot>(value)
-                            .context("decoding usage observation")
+                        let view = serde_json::from_value::<UsageView>(value)
+                            .context("decoding curated usage (requires a matching daemon)")?;
+                        view.validate()?;
+                        anyhow::ensure!(
+                            after
+                                .as_ref()
+                                .is_none_or(|cursor| cursor.instance_id != view.instance_id
+                                    || cursor.revision <= view.revision),
+                            "usage revision regressed"
+                        );
+                        Ok(view)
                     });
                 match result {
                     Ok(snapshot) => {
@@ -105,7 +115,7 @@ mod tests {
         stream
     }
 
-    fn next(observer: &mut Observer<UsageSnapshot>) -> Result<UsageSnapshot> {
+    fn next(observer: &mut Observer<UsageView>) -> Result<UsageView> {
         let mut fd = libc::pollfd {
             fd: observer.wake.as_raw_fd(),
             events: libc::POLLIN,
@@ -127,8 +137,11 @@ mod tests {
         let server = thread::spawn(move || {
             for step in 0..7 {
                 let mut stream = accept(&listener);
-                let Operation::Usage { after, wait_ms } =
-                    read_request(&mut stream).unwrap().operation
+                let Operation::Usage {
+                    after,
+                    wait_ms,
+                    curated: true,
+                } = read_request(&mut stream).unwrap().operation
                 else {
                     panic!("expected usage")
                 };
@@ -191,10 +204,12 @@ mod tests {
                             error: None,
                             failure: None,
                             result: Some(
-                                serde_json::to_value(UsageSnapshot {
+                                serde_json::to_value(UsageView {
                                     instance_id: instance.into(),
                                     revision,
-                                    sources,
+                                    focus: vec![Vec::new(); sources.len()],
+                                    sources: sources.into_iter().map(std::sync::Arc::new).collect(),
+                                    ..UsageView::default()
                                 })
                                 .unwrap()
                                 .into(),
@@ -271,6 +286,7 @@ mod tests {
                 let Operation::Usage {
                     after: requested,
                     wait_ms,
+                    curated: true,
                 } = read_request(&mut stream).unwrap().operation
                 else {
                     panic!("expected usage subscription")
@@ -290,10 +306,10 @@ mod tests {
                         error: None,
                         failure: None,
                         result: Some(
-                            serde_json::to_value(UsageSnapshot {
+                            serde_json::to_value(UsageView {
                                 instance_id: instance.into(),
                                 revision,
-                                sources: vec![],
+                                ..UsageView::default()
                             })
                             .unwrap()
                             .into(),

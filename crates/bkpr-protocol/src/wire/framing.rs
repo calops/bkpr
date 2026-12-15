@@ -32,6 +32,44 @@ pub(super) const CAP_ROLE_DECISION_GENERATION: u64 = 32;
 pub const CAP_DISPLAY_ACCESS: u64 = 256;
 pub(super) const CAP_DISPLAY_WHEEL_NOTCH: u64 = 512;
 pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
+pub(super) const CAP_CURATED_USAGE: u64 = 2048;
+
+#[cfg(test)]
+mod curated_usage_tests {
+    use super::*;
+    use crate::{Operation, Request, wire::Codec};
+
+    #[test]
+    fn only_a_curated_request_requires_the_new_daemon_capability() {
+        for curated in [false, true] {
+            let request = Request::new(Operation::Usage {
+                after: None,
+                wait_ms: 0,
+                curated,
+            });
+            let mut codec = Codec::new();
+            let payload = codec.encode_request(&request).unwrap();
+            let header = header(Kind::Request, payload).unwrap();
+            assert!(frame_payload_len(&header, Kind::Request, MAX_REQUEST).is_ok());
+            let legacy = frame_payload_len_with_capabilities(
+                &header,
+                Kind::Request,
+                MAX_REQUEST,
+                SUPPORTED_CAPABILITIES,
+            );
+            if curated {
+                assert!(
+                    legacy
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unsupported required native capabilities")
+                );
+            } else {
+                assert_eq!(legacy.unwrap(), payload.len());
+            }
+        }
+    }
+}
 
 /// Native payload category used for header admission and size limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +104,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_DISPLAY_ACCESS
             | CAP_DISPLAY_WHEEL_NOTCH
             | CAP_CHANNEL_REPLY_ACK
+            | CAP_CURATED_USAGE
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -156,6 +195,13 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                 }
                 _ => return Ok(0),
             },
+            g::OperationRef::OperationUsage(usage) => {
+                return Ok(if usage.curated()? {
+                    CAP_CURATED_USAGE
+                } else {
+                    0
+                });
+            }
             g::OperationRef::OperationChannels(channels) => channels.request()?,
             g::OperationRef::OperationRoles(roles) => {
                 let decision = matches!(roles.request()?, g::RoleRequestRef::RoleRequestDecide(_));

@@ -52,6 +52,8 @@ component UsageGauge inherits Rectangle {
 
 export component UsageCard inherits Panel {
     in property <[UsageAccountRow]> accounts;
+    in property <[UsageAccountRow]> details;
+    in-out property <bool> showing-details;
     in property <[UsageRequirementRow]> requirements;
     in property <string> notice;
     in property <bool> enabled: true;
@@ -104,7 +106,17 @@ export component UsageCard inherits Panel {
                     }
                     CardDivider {}
                 }
-                for account[index] in root.accounts: VerticalLayout {
+                if root.details.length > 0: ActionSurface {
+                    height: 36px;
+                    label: root.showing-details ? "Show quota summary" : "Show original quota observations";
+                    activated => { root.showing-details = !root.showing-details; }
+                    focused => { root.reveal(self.absolute-position.y, self.height); }
+                    Text {
+                        text: root.showing-details ? "Summary" : "Details";
+                        color: Theme.secondary; font-size: 13px; vertical-alignment: center;
+                    }
+                }
+                for account[index] in (root.showing-details ? root.details : root.accounts): VerticalLayout {
                     spacing: 6px;
                     if index > 0: CardDivider {}
                     SectionTitle { text: account.provider; }
