@@ -236,7 +236,7 @@ impl ChromeGraphics {
                 };
                 let muted_face = crate::appearance::blend(pane.foreground, pane.background, 8);
                 let buttons = crate::appearance::button_materials(host, size).with_disabled(muted_face);
-                let fields = crate::appearance::field_materials(pane.foreground, pane.background, size);
+                let fields = crate::appearance::field_materials(pane.background, size);
                 self.4 = Some([buttons, fields]);
                 let tile = bkpr_tui_framework::tile::Materials::from_palette(
                     pane.foreground,
@@ -246,7 +246,7 @@ impl ChromeGraphics {
                 );
                 let [idle, hover, pressed] = *buttons.styles();
                 let [field, field_hover, field_pressed] = *fields.styles();
-                let recesses = crate::appearance::recessed_fields(host, size, pane);
+                let recesses = crate::appearance::recessed_fields(size, pane);
                 let [recessed, recessed_focus] = *recesses.styles();
                 self.5 = Some(recesses);
                 [

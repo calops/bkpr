@@ -7141,6 +7141,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut ui_palette = crate::themes::Palette::default();
         let mut chat_palette = None;
         let mut chat_backgrounds = [ColorSource::Default; 3];
+        let mut chat_surface = None;
+        let mut chat_theme = Theme::default();
         let mut project_palette = crate::project_colors::ProjectPalette::default();
         let mut chrome_projects = Vec::new();
         let mut chrome_foregrounds = Vec::new();
@@ -7681,9 +7683,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             &[inner],
                         );
                 }
+                let finder_region = app
+                    .finder
+                    .as_ref()
+                    .filter(|_| !consent_open)
+                    .map(|_| Region::Finder);
                 let form_palette = if let Some(region) = form_region
                     .filter(|_| region_graphical || !modal_graphical)
-                    .or_else(|| compact_finder.map(|_| Region::Finder))
+                    .or(finder_region)
                 {
                     crate::appearance::update_region_theme(&mut form_theme, ui_colors, region);
                     &form_theme
@@ -8219,13 +8226,16 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 );
                 if chat_palette != Some(palette) {
                     chat_palette = Some(palette);
-                    chat_backgrounds = crate::appearance::chat_backgrounds(ui_colors)
-                        .map_or([ColorSource::Default; 3], |rgb| rgb.map(ColorSource::Rgb));
+                    let rgb = crate::appearance::chat_backgrounds(ui_colors);
+                    chat_backgrounds =
+                        rgb.map_or([ColorSource::Default; 3], |rgb| rgb.map(ColorSource::Rgb));
+                    chat_surface = rgb.map(|rgb| rgb[0]);
                 }
+                crate::appearance::update_chat_theme(&mut chat_theme, ui_colors, chat_surface);
                 app.chat.paint(
                     chat_rect,
                     size,
-                    &theme,
+                    &chat_theme,
                     app.options.read_only,
                     ui_colors.graphics.supported(),
                     chat_focused,
@@ -8239,9 +8249,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     app.chat.history_selection_spans(),
                     app.chat.row_highlights(),
                 );
-                app.chat.set_graphical_inlays(ready, &theme);
+                app.chat.set_graphical_inlays(ready, &chat_theme);
                 app.chat
-                    .paint_buttons(&mut chat_button_effects, &theme, &graphics);
+                    .paint_buttons(&mut chat_button_effects, &chat_theme, &graphics);
                 let transports = app.chat.transports();
                 if !transports.is_empty() {
                     terminal.register_prepared_transports(&transports);

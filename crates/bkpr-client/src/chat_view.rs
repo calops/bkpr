@@ -2149,7 +2149,7 @@ impl Chat {
         let divider = (gutter != 0 && !history.entries.is_empty()).then(|| {
             let mut style = card_style(theme, Role::Border, list_background);
             if let ColorSource::Rgb(fill) = list_background {
-                style.foreground = crate::appearance::blend([0; 3], fill, 14);
+                style.foreground = crate::appearance::chat_divider_ink(fill);
                 style.foreground_source = ColorSource::Rgb(style.foreground);
             }
             (history_rect.x + gutter - 2, style)
@@ -3109,6 +3109,76 @@ mod tests {
         let mut event = key("KeyX");
         event.text = "x".into();
         event
+    }
+
+    #[test]
+    fn painted_chat_divider_stays_a_muted_neighbour_in_light_and_dark() {
+        let size = Size {
+            cols: 100,
+            rows: 30,
+            ..size()
+        };
+        for fill in [[14, 15, 16], [247, 243, 232]] {
+            let mut post = attachment_post(1, &[]);
+            post.message.text = "divider".into();
+            let mut chat = thread_with_posts(VecDeque::from([post]));
+            let theme = Theme::default();
+            let backgrounds = [
+                ColorSource::Rgb(fill),
+                ColorSource::Rgb([1, 2, 3]),
+                ColorSource::Rgb([4, 5, 6]),
+            ];
+            chat.paint(
+                Rect {
+                    width: size.cols,
+                    height: size.rows,
+                    ..Rect::default()
+                },
+                size,
+                &theme,
+                false,
+                false,
+                true,
+                backgrounds,
+            );
+            let frame = &chat.surface().frame;
+            let (y, x) = frame
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    row.cells
+                        .iter()
+                        .position(|cell| cell.text == "│")
+                        .map(|x| (y, x))
+                })
+                .expect("painted divider");
+            let cell = &frame.rows[y].cells[x];
+            assert_eq!(cell.style.background_source, ColorSource::Rgb(fill));
+            let adjacent = &frame.rows[y].cells[if x > 0 { x - 1 } else { x + 1 }];
+            let ColorSource::Rgb(adjacent_fill) = adjacent.style.background_source else {
+                panic!("painted divider has an RGB adjacent fill");
+            };
+            assert_eq!(adjacent_fill, fill);
+            let actual_fill = adjacent_fill;
+            let foreground = cell.style.foreground;
+            assert_eq!(
+                foreground,
+                crate::appearance::chat_divider_ink(fill),
+                "{fill:?}"
+            );
+            let delta = foreground
+                .into_iter()
+                .zip(actual_fill)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!((1..=32).contains(&delta), "{fill:?} -> {foreground:?}");
+            let intent = bkpr_tui_framework::color::Intent::Divider;
+            let ratio = intent.metric().measure(foreground, actual_fill);
+            let (min, max) = intent.bounds();
+            assert!((min..=max).contains(&ratio), "{fill:?}: {ratio}");
+        }
     }
 
     #[test]
@@ -4516,11 +4586,27 @@ mod tests {
         let to = (outer.x + first_x as u16 + 1, outer.y + first_y as u16);
         let from = (outer.x + last_x as u16 + 1, outer.y + last_y as u16);
         let divider = first_x - 2;
+        let ColorSource::Rgb(fill) = BACKGROUNDS[0] else {
+            panic!("chat fixture list fill is RGB");
+        };
+        let expected_divider = crate::appearance::chat_divider_ink(fill);
+        let delta = expected_divider
+            .into_iter()
+            .zip(fill)
+            .map(|(a, b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!((1..=32).contains(&delta));
         assert!(
             frame.rows[app.chat.paint.history.y as usize
                 ..usize::from(app.chat.paint.history.y + app.chat.paint.history.height)]
                 .iter()
-                .all(|row| row.cells[divider].text == "│")
+                .all(|row| {
+                    let cell = &row.cells[divider];
+                    cell.text == "│"
+                        && cell.style.foreground_source == ColorSource::Rgb(expected_divider)
+                        && cell.style.foreground != cell.style.background
+                })
         );
         let blank = &frame.rows[last_y - 1].cells;
         assert!(

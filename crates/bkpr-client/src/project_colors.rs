@@ -2,7 +2,7 @@
 //! Ported from Bkpr main 9ad93bd809f8fb0dbd0c28bcbc267a682a21430b,
 //! crates/bkpr-zellij/src/palette.rs (project palette and terminal-native fallback).
 
-use crate::appearance::{blend, surface};
+use crate::appearance::{blend, muted_ink, surface};
 use bkpr_protocol::{ColorSource, ProjectSnapshot, RegistrySnapshot};
 use bkpr_tui_framework::color::{ColorTones, ColorVariants};
 use bkpr_tui_framework::{ColorProbe, Role};
@@ -221,7 +221,7 @@ impl ProjectPalette {
                 .zip(self.background)
                 .zip(self.tones)
                 .map(|((foreground, background), tones)| {
-                    tones.resolve(blend(foreground, background, 65))
+                    tones.resolve(muted_ink(foreground, background))
                 });
             changed |= self.fallback != fallback;
             self.fallback = fallback;
@@ -493,24 +493,25 @@ mod tests {
         let mut probe = host();
         probe.foreground = Some([0; 3]);
         probe.background = Some([0; 3]);
+        let surface = surface([0; 3], [0; 3]);
         probe.palette.insert(4, [80, 40, 20]);
         probe.palette.insert(5, [80, 40, 20]);
-        probe.palette.insert(6, [0; 3]);
+        probe.palette.insert(6, surface);
         probe.palette.insert(3, [20, 80, 40]);
         let mut palette = ProjectPalette::default();
         palette.update(&probe, 40);
         assert_eq!(
             palette.colour(Some(0), MUTED),
-            ColorSource::Rgb([60, 30, 15])
+            ColorSource::Rgb(blend([80, 40, 20], surface, 75))
         );
         assert_eq!(
             palette.colour(Some(1), MUTED),
-            ColorSource::Rgb([15, 60, 30])
+            ColorSource::Rgb(blend([20, 80, 40], surface, 75))
         );
         let colours = assigned(&palette, 40);
         for (index, colour) in colours.iter().enumerate() {
             assert_ne!(*colour, MUTED);
-            assert_ne!(*colour, ColorSource::Rgb([0; 3]));
+            assert_ne!(*colour, ColorSource::Rgb(surface));
             assert!(!colours[..index].contains(colour));
         }
     }
@@ -542,7 +543,7 @@ mod tests {
         assert!(palette.update(&probe, 0));
         assert_ne!(palette.colour(Some(0), MUTED), before);
         let before = palette.colour(Some(0), MUTED);
-        probe.foreground = Some([20, 25, 30]);
+        probe.foreground = Some([255; 3]);
         assert!(palette.update(&probe, 0));
         assert_ne!(palette.colour(Some(0), MUTED), before);
         let before = palette.colour(Some(0), MUTED);
@@ -573,8 +574,8 @@ mod tests {
         let mut previous = assigned(&palette, 1);
         for expected in [
             [90, 72, 36],
-            [60, 48, 24],
-            [45, 36, 18],
+            [61, 49, 25],
+            [46, 37, 19],
             [100, 80, 40],
             [99, 79, 40],
         ] {
@@ -640,10 +641,11 @@ mod tests {
         let mut probe = host();
         probe.foreground = Some([0; 3]);
         probe.background = Some([0; 3]);
-        probe.palette.values_mut().for_each(|rgb| *rgb = [1; 3]);
+        let initial = surface([0; 3], [0; 3]).map(|channel| channel.saturating_sub(1));
+        probe.palette.values_mut().for_each(|rgb| *rgb = initial);
         let mut palette = ProjectPalette::default();
         palette.update(&probe, u32::MAX);
-        assert_eq!(palette.colour(Some(0), MUTED), ColorSource::Rgb([1; 3]));
+        assert_eq!(palette.colour(Some(0), MUTED), ColorSource::Rgb(initial));
         for slot in [1, 12, 100, MAX_CANDIDATES, u32::MAX] {
             assert_eq!(palette.colour(Some(slot), MUTED), MUTED);
         }
@@ -651,7 +653,8 @@ mod tests {
         assert!(!palette.update(&probe, u32::MAX));
         assert_eq!(palette.colours.as_ptr(), allocation);
         // Recolouring can make even the only remaining shade invisible.
-        probe.palette.values_mut().for_each(|rgb| *rgb = [0; 3]);
+        let surface = palette.background.unwrap();
+        probe.palette.values_mut().for_each(|rgb| *rgb = surface);
         assert!(palette.update(&probe, u32::MAX));
         assert_eq!(palette.colour(Some(0), MUTED), MUTED);
         assert!(!palette.update(&probe, u32::MAX));

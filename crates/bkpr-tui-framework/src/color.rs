@@ -4,7 +4,7 @@
 //! frame rendering should only read the resolved variants.
 
 use palette::{
-    FromColor, LinLuma, Okhsl, Okhsv, Oklch, Srgb, color_difference::Wcag21RelativeContrast,
+    FromColor, LinLuma, Okhsl, Okhsv, Oklab, Oklch, Srgb, color_difference::Wcag21RelativeContrast,
     white_point::D65,
 };
 
@@ -115,8 +115,450 @@ pub(crate) fn readable_ink(source: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     vivid(hue, is_achromatic(source), background, MINIMUM_CONTRAST)
 }
 
+/// Preferred lightness direction for an inferred color shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShiftDirection {
+    /// Increase Okhsl lightness.
+    Lighter,
+    /// Decrease Okhsl lightness.
+    Darker,
+}
+
+impl ShiftDirection {
+    /// Returns the opposite lightness direction.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Lighter => Self::Darker,
+            Self::Darker => Self::Lighter,
+        }
+    }
+}
+
+/// Perceptual source for candidate generation: either the base hue/saturation or
+/// an accent-derived tint, without quantizing the source before shifting lightness.
+#[derive(Clone, Copy)]
+struct FaceSource {
+    source: Okhsl<f64>,
+    saturation: f64,
+    lightness: f64,
+}
+
+impl FaceSource {
+    fn new(base: [u8; 3], tint: Option<[u8; 3]>) -> Self {
+        if let Some(accent) = tint {
+            let base = Okhsl::from_color(Srgb::from(base).into_format::<f64>());
+            let accent = Okhsl::from_color(Srgb::from(accent).into_format::<f64>());
+            return Self {
+                source: accent,
+                saturation: accent.saturation * 0.75,
+                lightness: base.lightness,
+            };
+        }
+        let source = Okhsl::from_color(Srgb::from(base).into_format::<f64>());
+        Self {
+            source,
+            saturation: if is_achromatic(base) {
+                0.0
+            } else {
+                source.saturation
+            },
+            lightness: source.lightness,
+        }
+    }
+
+    fn candidate(self, direction: ShiftDirection, amount: f32) -> [u8; 3] {
+        let lightness = match direction {
+            ShiftDirection::Lighter => (self.lightness + f64::from(amount)).min(1.0),
+            ShiftDirection::Darker => (self.lightness - f64::from(amount)).max(0.0),
+        };
+        rgb_at(self.source, self.saturation, lightness)
+    }
+}
+
 fn is_achromatic([r, g, b]: [u8; 3]) -> bool {
     r == g && g == b
+}
+
+/// Caps an sRGB color's Okhsl saturation before quantizing back to sRGB.
+///
+/// Okhsl hue and lightness are preserved before quantization; the returned
+/// 8-bit channels may round. Use this before deriving a subtle neighbouring face
+/// from a near-white or near-black chromatic fill, where preserving relative
+/// saturation would amplify its tint instead of keeping the face muted.
+///
+/// # Panics
+///
+/// Panics if `maximum_saturation` is non-finite or outside `0.0..=1.0`.
+pub(crate) fn muted(rgb: [u8; 3], maximum_saturation: f32) -> [u8; 3] {
+    assert!(
+        maximum_saturation.is_finite() && (0.0..=1.0).contains(&maximum_saturation),
+        "muted saturation must be finite and in 0.0..=1.0"
+    );
+    if is_achromatic(rgb) {
+        return rgb;
+    }
+    let source = Okhsl::from_color(Srgb::from(rgb).into_format::<f64>());
+    rgb_at(
+        source,
+        source.saturation.min(f64::from(maximum_saturation)),
+        source.lightness,
+    )
+}
+
+/// Named policy for an inferred UI face.
+///
+/// Intents own the preferred direction, visibility floor, strength ceiling and
+/// hue treatment. Callers pass a base colour and the actual adjacent surfaces the
+/// face must stay distinct from; caller/pane colours never use an intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// A chrome surface or fill neighbouring an existing surface and its ink.
+    SurfaceNeighbour,
+    /// A subtle separator between two identical or adjacent fills.
+    Divider,
+    /// The workspace chat list fill next to its parent band.
+    ChatFill,
+    /// The chat composer fill next to the list and parent band.
+    ChatComposer,
+    /// A muted non-text chrome face.
+    MutedFace,
+    /// Deemphasized text ink.
+    MutedInk,
+    /// Border/separator ink.
+    BorderInk,
+    /// Heading/title ink.
+    TitleInk,
+    /// Colored accent ink.
+    AccentInk,
+    /// Focus outline ink.
+    FocusedInk,
+    /// Inactive tree-guide ink.
+    GuideInk,
+    /// Pointer-hover face.
+    HoverFace,
+    /// Selection face.
+    SelectedFace,
+}
+
+#[derive(Clone, Copy)]
+enum DirectionPolicy {
+    TowardLast,
+    AwayFromLast,
+    ContrastIncreasing,
+}
+
+/// Metric used by an intent's visibility floor and strength ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    /// WCAG relative contrast, for text ink legibility.
+    Contrast,
+    /// Euclidean OkLab distance (ΔE), for inferred surface/border separation.
+    OkLab,
+}
+
+impl Metric {
+    /// Measures this metric between two sRGB colours.
+    pub fn measure(self, left: [u8; 3], right: [u8; 3]) -> f64 {
+        match self {
+            Self::Contrast => luminance(left).relative_contrast(luminance(right)),
+            Self::OkLab => {
+                let left = Oklab::from_color(Srgb::from(left).into_format::<f64>());
+                let right = Oklab::from_color(Srgb::from(right).into_format::<f64>());
+                ((left.l - right.l).powi(2)
+                    + (left.a - right.a).powi(2)
+                    + (left.b - right.b).powi(2))
+                .sqrt()
+            }
+        }
+    }
+}
+
+struct Policy {
+    direction: DirectionPolicy,
+    metric: Metric,
+    minimum: f64,
+    maximum: f64,
+    mute: bool,
+    max_delta: Option<u8>,
+}
+
+impl Intent {
+    fn policy(self) -> Policy {
+        let (direction, metric, minimum, maximum, mute, max_delta) = match self {
+            Self::SurfaceNeighbour => (
+                DirectionPolicy::AwayFromLast,
+                Metric::OkLab,
+                0.030,
+                0.100,
+                false,
+                None,
+            ),
+            Self::Divider => (
+                DirectionPolicy::ContrastIncreasing,
+                Metric::OkLab,
+                0.040,
+                0.120,
+                true,
+                Some(32),
+            ),
+            Self::ChatFill => (
+                DirectionPolicy::ContrastIncreasing,
+                Metric::OkLab,
+                0.040,
+                0.100,
+                true,
+                None,
+            ),
+            Self::ChatComposer => (
+                DirectionPolicy::ContrastIncreasing,
+                Metric::OkLab,
+                0.030,
+                0.080,
+                true,
+                None,
+            ),
+            Self::MutedFace => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.035,
+                0.130,
+                true,
+                None,
+            ),
+            Self::MutedInk => (
+                DirectionPolicy::TowardLast,
+                Metric::Contrast,
+                2.0,
+                10.0,
+                false,
+                None,
+            ),
+            Self::BorderInk => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.050,
+                0.180,
+                false,
+                None,
+            ),
+            Self::TitleInk => (
+                DirectionPolicy::TowardLast,
+                Metric::Contrast,
+                3.5,
+                18.0,
+                false,
+                None,
+            ),
+            Self::AccentInk => (
+                DirectionPolicy::TowardLast,
+                Metric::Contrast,
+                1.6,
+                8.0,
+                false,
+                None,
+            ),
+            Self::FocusedInk => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.040,
+                0.400,
+                false,
+                None,
+            ),
+            Self::GuideInk => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.040,
+                0.140,
+                false,
+                None,
+            ),
+            Self::HoverFace => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.040,
+                0.120,
+                true,
+                None,
+            ),
+            Self::SelectedFace => (
+                DirectionPolicy::TowardLast,
+                Metric::OkLab,
+                0.060,
+                0.180,
+                true,
+                None,
+            ),
+        };
+        Policy {
+            direction,
+            metric,
+            minimum,
+            maximum,
+            mute,
+            max_delta,
+        }
+    }
+
+    /// Inclusive visibility floor and strength ceiling in [`Intent::metric`] units.
+    ///
+    /// The floor must be reached against every supplied reference. The ceiling
+    /// applies to `references[0]`, the actual face/surface being separated. The
+    /// units are WCAG contrast for text-ink intents and OkLab ΔE for inferred
+    /// surface/border intents. Reference order also determines direction for
+    /// intents that move toward or away from the last reference.
+    pub fn bounds(self) -> (f64, f64) {
+        let policy = self.policy();
+        (policy.minimum, policy.maximum)
+    }
+
+    /// Metric in which [`Intent::bounds`] are expressed.
+    pub fn metric(self) -> Metric {
+        self.policy().metric
+    }
+
+    /// Resolves this intent from a base and the actual adjacent surfaces it must
+    /// remain distinct from. The first reference is the face being separated; every
+    /// reference contributes to the visibility floor. Resolution returns the closest
+    /// candidate when no quantized result reaches both bounds, and `None` when RGB
+    /// evidence is missing. Explicit caller/pane colours must not use intents.
+    pub fn resolve(self, base: Option<[u8; 3]>, references: Option<&[[u8; 3]]>) -> Option<[u8; 3]> {
+        self.resolve_with_tint(base, references, None)
+    }
+
+    /// Resolves a tint-carrying face with an optional accent hue source.
+    ///
+    /// `ChatComposer` uses `resolve_tinted` to keep the accent hue and a fraction of
+    /// its saturation while still meeting the same perceptual floor and ceiling. The
+    /// tint is an initial target subject to quantization and the closest-candidate
+    /// fallback, so extreme bases or references may still return an untinted result.
+    /// Other intents ignore the tint source.
+    pub fn resolve_tinted(
+        self,
+        base: Option<[u8; 3]>,
+        references: Option<&[[u8; 3]]>,
+        tint: Option<[u8; 3]>,
+    ) -> Option<[u8; 3]> {
+        self.resolve_with_tint(base, references, tint)
+    }
+
+    fn resolve_with_tint(
+        self,
+        base: Option<[u8; 3]>,
+        references: Option<&[[u8; 3]]>,
+        tint: Option<[u8; 3]>,
+    ) -> Option<[u8; 3]> {
+        let (base, references) = (base?, references?);
+        if references.is_empty() {
+            return None;
+        }
+        let policy = self.policy();
+        let tint = tint.filter(|_| self == Self::ChatComposer);
+        let source = FaceSource::new(
+            if tint.is_none() && policy.mute {
+                let muted = muted(base, 0.15);
+                if muted.into_iter().zip(base).all(|(a, b)| a.abs_diff(b) <= 4) {
+                    muted
+                } else {
+                    base
+                }
+            } else {
+                base
+            },
+            tint,
+        );
+        let preferred = match policy.direction {
+            DirectionPolicy::TowardLast => direction_toward(base, *references.last().unwrap()),
+            DirectionPolicy::AwayFromLast => {
+                direction_toward(base, *references.last().unwrap()).opposite()
+            }
+            DirectionPolicy::ContrastIncreasing => {
+                let base_luminance = luminance(base);
+                if base_luminance.relative_contrast(luminance([0; 3]))
+                    >= base_luminance.relative_contrast(luminance([255; 3]))
+                {
+                    ShiftDirection::Darker
+                } else {
+                    ShiftDirection::Lighter
+                }
+            }
+        };
+        let start = source.candidate(ShiftDirection::Darker, 0.0);
+        let mut best = start;
+        let mut best_distance = f64::INFINITY;
+        let consider = |candidate: [u8; 3], best: &mut [u8; 3], best_distance: &mut f64| {
+            if let Some(max_delta) = policy.max_delta {
+                let delta = candidate
+                    .into_iter()
+                    .zip(base)
+                    .map(|(a, b)| a.abs_diff(b))
+                    .max()
+                    .unwrap();
+                if delta > max_delta {
+                    return false;
+                }
+            }
+            let floor = references
+                .iter()
+                .map(|&reference| policy.metric.measure(candidate, reference))
+                .fold(f64::INFINITY, f64::min);
+            let ceiling = policy.metric.measure(candidate, references[0]);
+            let distance = (policy.minimum - floor)
+                .max(ceiling - policy.maximum)
+                .max(0.0);
+            if distance < *best_distance {
+                *best = candidate;
+                *best_distance = distance;
+            }
+            distance == 0.0
+        };
+        let search = |steps: u32, best: &mut [u8; 3], best_distance: &mut f64| {
+            for direction in [preferred, preferred.opposite()] {
+                let mut previous = None;
+                for step in 1..=steps {
+                    let candidate = source.candidate(direction, step as f32 / steps as f32);
+                    if previous == Some(candidate) {
+                        break;
+                    }
+                    previous = Some(candidate);
+                    if consider(candidate, best, best_distance) {
+                        return;
+                    }
+                }
+            }
+        };
+        search(100, &mut best, &mut best_distance);
+        if best_distance > 0.0 {
+            search(400, &mut best, &mut best_distance);
+        }
+        if best_distance > 0.0 {
+            for step in 1..=100 {
+                let weight = f64::from(step) / 100.0;
+                let candidate = mix(start, references[0], weight);
+                if consider(candidate, &mut best, &mut best_distance) {
+                    break;
+                }
+            }
+        }
+        Some(best)
+    }
+}
+
+fn mix(left: [u8; 3], right: [u8; 3], weight: f64) -> [u8; 3] {
+    std::array::from_fn(|index| {
+        (f64::from(left[index]) * (1.0 - weight) + f64::from(right[index]) * weight)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    })
+}
+
+fn direction_toward(base: [u8; 3], anchor: [u8; 3]) -> ShiftDirection {
+    let black = luminance([0; 3]);
+    if luminance(anchor).relative_contrast(black) > luminance(base).relative_contrast(black) {
+        ShiftDirection::Lighter
+    } else {
+        ShiftDirection::Darker
+    }
 }
 
 fn rgb_at(source: Okhsl<f64>, saturation: f64, lightness: f64) -> [u8; 3] {
@@ -432,6 +874,228 @@ mod tests {
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
             assert!(std::panic::catch_unwind(|| Tone::new(invalid, 0.5)).is_err());
             assert!(std::panic::catch_unwind(|| Tone::new(0.5, invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn inferred_derivation_uses_opposite_direction_when_preferred_collapses() {
+        let (minimum, maximum) = Intent::SurfaceNeighbour.bounds();
+        for base in [[0, 0, 0], [255, 255, 255], [2, 2, 2], [253, 253, 253]] {
+            let result = Intent::SurfaceNeighbour
+                .resolve(Some(base), Some(&[base]))
+                .unwrap();
+            assert_ne!(result, base);
+            let distance = Intent::SurfaceNeighbour.metric().measure(result, base);
+            assert!(
+                (minimum..=maximum).contains(&distance),
+                "{base:?} -> {result:?}: {distance}"
+            );
+            assert_eq!(result[0], result[1]);
+            assert_eq!(result[1], result[2]);
+        }
+    }
+
+    #[test]
+    fn metrics_measure_known_black_white_distances() {
+        assert!((Metric::OkLab.measure([0; 3], [255; 3]) - 1.0).abs() < 0.001);
+        assert!((Metric::Contrast.measure([0; 3], [255; 3]) - 21.0).abs() < 0.001);
+        assert_eq!(Metric::OkLab.measure([123, 45, 67], [123, 45, 67]), 0.0);
+    }
+
+    #[test]
+    fn intents_declare_ordered_bounds_and_require_evidence() {
+        for intent in [
+            Intent::SurfaceNeighbour,
+            Intent::Divider,
+            Intent::ChatFill,
+            Intent::ChatComposer,
+            Intent::MutedFace,
+            Intent::MutedInk,
+            Intent::BorderInk,
+            Intent::TitleInk,
+            Intent::AccentInk,
+            Intent::FocusedInk,
+            Intent::GuideInk,
+            Intent::HoverFace,
+            Intent::SelectedFace,
+        ] {
+            let (minimum, maximum) = intent.bounds();
+            assert!(minimum < maximum, "{intent:?}");
+            assert_eq!(intent.resolve(None, Some(&[[20; 3]])), None);
+            assert_eq!(intent.resolve(Some([20; 3]), None), None);
+            assert_eq!(intent.resolve(Some([20; 3]), Some(&[])), None);
+        }
+    }
+
+    #[test]
+    fn muted_caps_saturation_without_moving_hue_or_lightness() {
+        for source in [[200, 80, 40], [40, 170, 90], [70, 110, 220]] {
+            let before = perceptual(source);
+            let result = muted(source, 0.1);
+            let after = perceptual(result);
+            let hue = (after.hue - before.hue).into_degrees().abs();
+            let hue = hue.min(360.0 - hue);
+            assert!(hue < 4.0, "{source:?} -> {result:?}");
+            assert!((after.lightness - before.lightness).abs() < 0.02);
+            assert!(after.saturation <= 0.1 + 0.02);
+        }
+        for source in [[247, 243, 232], [255, 255, 254]] {
+            let before = perceptual(source);
+            let result = muted(source, 0.1);
+            let after = perceptual(result);
+            assert!((after.lightness - before.lightness).abs() < 0.02);
+            let spread = result.into_iter().max().unwrap() - result.into_iter().min().unwrap();
+            assert!(spread <= 4, "{source:?} -> {result:?}");
+        }
+        assert_eq!(muted([128; 3], 0.1), [128; 3]);
+        assert!(std::panic::catch_unwind(|| muted([200, 80, 40], f32::NAN)).is_err());
+        assert!(std::panic::catch_unwind(|| muted([200, 80, 40], 1.01)).is_err());
+    }
+
+    #[test]
+    fn inferred_derivation_stays_distinct_across_light_and_dark_boundaries() {
+        let backgrounds = [
+            [0, 0, 0],
+            [3, 3, 3],
+            [20, 30, 40],
+            [250, 250, 250],
+            [255, 255, 255],
+        ];
+        let (minimum, maximum) = Intent::SurfaceNeighbour.bounds();
+        for background in backgrounds {
+            let result = Intent::SurfaceNeighbour
+                .resolve(Some(background), Some(&[background]))
+                .unwrap();
+            assert_ne!(result, background, "{background:?}");
+            let distance = Intent::SurfaceNeighbour
+                .metric()
+                .measure(result, background);
+            assert!(
+                (minimum..=maximum).contains(&distance),
+                "{background:?} -> {result:?}: {distance}"
+            );
+        }
+        for (foreground, background) in [
+            ([0, 0, 0], [0, 0, 0]),
+            ([255, 255, 255], [255, 255, 255]),
+            ([12, 14, 18], [20, 30, 40]),
+        ] {
+            let result = Intent::SurfaceNeighbour
+                .resolve(Some(foreground), Some(&[background]))
+                .unwrap();
+            assert_ne!(result, background);
+            let distance = Intent::SurfaceNeighbour
+                .metric()
+                .measure(result, background);
+            assert!((minimum..=maximum).contains(&distance));
+        }
+    }
+
+    #[test]
+    fn inferred_derivation_preserves_hue() {
+        for source in [
+            [200, 80, 40],
+            [40, 170, 90],
+            [70, 110, 220],
+            [210, 120, 190],
+        ] {
+            let hue = perceptual(source).hue;
+            let result = Intent::BorderInk
+                .resolve(Some(source), Some(&[source]))
+                .unwrap();
+            assert_ne!(result, source);
+            let delta = (perceptual(result).hue - hue).into_degrees().abs();
+            let delta = delta.min(360.0 - delta);
+            assert!(delta < 4.0, "{source:?}: {result:?} delta {delta}");
+        }
+    }
+
+    #[test]
+    fn inferred_derivation_requires_both_rgb_evidence_inputs() {
+        assert_eq!(
+            Intent::SurfaceNeighbour.resolve(None, Some(&[[20; 3]])),
+            None
+        );
+        assert_eq!(Intent::SurfaceNeighbour.resolve(Some([20; 3]), None), None);
+        assert_eq!(
+            Intent::SurfaceNeighbour.resolve(Some([20; 3]), Some(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn inferred_derivation_flips_against_a_distinct_adjacent_reference() {
+        let base = [128; 3];
+        let lighter = Intent::SurfaceNeighbour
+            .resolve(Some(base), Some(&[[0; 3]]))
+            .unwrap();
+        assert!(luminance(lighter).relative_contrast(luminance(base)) > 1.0);
+        let darker = Intent::SurfaceNeighbour
+            .resolve(Some(base), Some(&[base, lighter]))
+            .unwrap();
+        assert!(luminance(darker).relative_contrast(luminance(lighter)) > 1.0);
+        assert_ne!(darker, lighter);
+    }
+
+    #[test]
+    fn chat_composer_preserves_accent_hue_and_chroma() {
+        let accent = [65, 190, 195];
+        let accent_lab = Oklab::from_color(Srgb::from(accent).into_format::<f64>());
+        for (neutral, parent) in [
+            ([241, 234, 216], [247, 243, 232]),
+            ([37, 37, 55], [30, 30, 46]),
+        ] {
+            let composer = Intent::ChatComposer
+                .resolve_tinted(Some(neutral), Some(&[neutral, parent]), Some(accent))
+                .unwrap();
+            let source = FaceSource::new(neutral, Some(accent));
+            let tinted = source.candidate(ShiftDirection::Darker, 0.0);
+            let composer_lab = Oklab::from_color(Srgb::from(composer).into_format::<f64>());
+            let tinted_lab = Oklab::from_color(Srgb::from(tinted).into_format::<f64>());
+            let angle = ((composer_lab.b.atan2(composer_lab.a) - accent_lab.b.atan2(accent_lab.a))
+                .to_degrees()
+                + 180.0)
+                .rem_euclid(360.0)
+                - 180.0;
+            let chroma = composer_lab.a.hypot(composer_lab.b);
+            let tinted_chroma = tinted_lab.a.hypot(tinted_lab.b);
+            assert!(
+                angle.abs() <= 25.0,
+                "{composer:?} vs accent {accent:?}: hue {angle} deg"
+            );
+            assert!(
+                chroma >= tinted_chroma * 0.75 && chroma > 0.01,
+                "{composer:?} vs {tinted:?}: chroma {chroma} < 0.75 * {tinted_chroma}"
+            );
+            let (minimum, maximum) = Intent::ChatComposer.bounds();
+            for reference in [neutral, parent] {
+                let distance = Intent::ChatComposer.metric().measure(composer, reference);
+                assert!((minimum..=maximum).contains(&distance), "{distance}");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_composer_keeps_accent_hue_at_black_and_white_bases() {
+        let accent = [200, 40, 40];
+        let accent_lab = Oklab::from_color(Srgb::from(accent).into_format::<f64>());
+        for base in [[0; 3], [255; 3]] {
+            let composer = Intent::ChatComposer
+                .resolve_tinted(Some(base), Some(&[base]), Some(accent))
+                .unwrap();
+            assert!(composer.iter().max() != composer.iter().min());
+            let lab = Oklab::from_color(Srgb::from(composer).into_format::<f64>());
+            let angle = ((lab.b.atan2(lab.a) - accent_lab.b.atan2(accent_lab.a)).to_degrees()
+                + 180.0)
+                .rem_euclid(360.0)
+                - 180.0;
+            assert!(angle.abs() <= 30.0, "{base:?} -> {composer:?}: hue {angle}");
+            let (minimum, maximum) = Intent::ChatComposer.bounds();
+            let distance = Intent::ChatComposer.metric().measure(composer, base);
+            assert!(
+                (minimum..=maximum).contains(&distance),
+                "{base:?} -> {composer:?}: {distance}"
+            );
         }
     }
 }

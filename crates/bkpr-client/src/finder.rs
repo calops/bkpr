@@ -1983,4 +1983,40 @@ mod tests {
         assert!(document.preview.iter().any(|p| p.role == Role::Title));
         assert!(preview.contains("not available"));
     }
+    #[test]
+    fn card_finder_paints_selected_row_distinct_from_its_fill() {
+        let mut finder = Finder::new(&registry(), None, &ProjectSlots::default(), |_| None);
+        finder.set_query("build");
+        let size = size();
+        let mut surface = UiSurface::new(size);
+        let mut host = bkpr_tui_framework::ColorProbe {
+            truecolor: true,
+            foreground: Some([255; 3]),
+            background: Some([0x16; 3]),
+            ..bkpr_tui_framework::ColorProbe::default()
+        };
+        let mut theme = Theme::default();
+        assert!(crate::appearance::update_region_theme(
+            &mut theme,
+            &host,
+            crate::appearance::Region::Finder,
+        ));
+        finder.paint(&mut surface, size);
+        finder.apply_theme(&mut surface, &theme, &host, &Default::default());
+        let layout = finder.layout(size);
+        let row = layout.list.y + (finder.selected - finder.scroll) as u16;
+        let cell = &surface.frame.rows[usize::from(row)].cells[usize::from(layout.list.x)];
+        let fill = crate::appearance::Region::Finder.background(&host).unwrap();
+        assert_ne!(cell.style.background, fill);
+        let intent = bkpr_tui_framework::color::Intent::SelectedFace;
+        let (minimum, maximum) = intent.bounds();
+        let distance = intent.metric().measure(cell.style.background, fill);
+        assert!((minimum..=maximum).contains(&distance));
+        host.background = Some([0; 3]);
+        assert!(crate::appearance::update_region_theme(
+            &mut theme,
+            &host,
+            crate::appearance::Region::Finder,
+        ));
+    }
 }
