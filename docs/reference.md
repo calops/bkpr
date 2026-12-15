@@ -541,9 +541,13 @@ Claude, Codex, Omp, OpenCode 2, Pi and Antigravity have managed conversation ada
 | Pi | A launch-local extension awaits the native session-manager ID before input and follows native session replacement. |
 | OpenCode 2 | Native server/TUI plugins bind the selected root before prompt admission and fence MCP calls to that conversation generation. |
 
-In managed Codex, a temporary `/side` chat keeps the main conversation selected
-for pane inspection, channel replies and recovery. An ordinary `/fork` selects
-the new conversation.
+In managed Codex, the main conversation stays selected for pane inspection,
+channel replies and recovery while you open a thread that isn't one of your own
+conversations: a temporary `/side` chat, a subagent's view, or a saved side chat.
+Reopening the selected conversation, as after a reconnect, keeps its binding and
+channel membership. An ordinary `/fork`, a new conversation and a `/resume` of
+another of your conversations select it; when several are pending, the last one
+you asked for wins.
 
 #### Durable native integrations
 

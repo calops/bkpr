@@ -278,11 +278,13 @@ fn tap_connection(
                 }
                 let message = serde_json::from_slice(bytes)
                     .context("parse Codex native selection response")?;
-                if let Some((method, thread)) = state.response_on(connection, &message)? {
-                    selected.lock()(method, &thread)?;
+                if let Some(selection) = state.response_on(connection, &message)? {
+                    if selection.rebind {
+                        selected.lock()(selection.method, &selection.thread)?;
+                    }
                     control.usage.selected(
                         connection,
-                        &thread,
+                        &selection.thread,
                         message
                             .pointer("/result/modelProvider")
                             .and_then(Value::as_str),
@@ -355,16 +357,28 @@ struct SelectionParams<'a> {
 #[derive(Default)]
 struct Selections {
     sequence: u64,
+    tickets: u64,
     connection: u64,
     pending: BTreeMap<(u64, String), Selection>,
     selected_thread: Option<String>,
+    bound_thread: Option<String>,
     prompt_observed: bool,
 }
 
 struct Selection {
     sequence: u64,
+    /// Request order of a resume or fork decided only from Codex's response.
+    tentative: Option<u64>,
     method: &'static str,
     expected_thread: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Selected {
+    method: &'static str,
+    thread: String,
+    /// False when Codex reopened the thread the launch is already bound to.
+    rebind: bool,
 }
 
 impl Selections {
@@ -393,11 +407,20 @@ impl Selections {
         if self.pending.len() >= MAX_PENDING_SELECTIONS {
             bail!("too many outstanding Codex thread selections");
         }
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .context("Codex selection sequence exhausted")?;
-        self.selected_thread = None;
+        let tentative = if method == "thread/start" {
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .context("Codex selection sequence exhausted")?;
+            self.selected_thread = None;
+            None
+        } else {
+            self.tickets = self
+                .tickets
+                .checked_add(1)
+                .context("Codex selection ticket exhausted")?;
+            Some(self.tickets)
+        };
         let expected_thread = if method == "thread/resume" {
             Some(
                 params
@@ -414,6 +437,7 @@ impl Selections {
                 (connection, id),
                 Selection {
                     sequence: self.sequence,
+                    tentative,
                     method,
                     expected_thread,
                 },
@@ -425,11 +449,7 @@ impl Selections {
         Ok((method == "thread/start").then_some(self.sequence))
     }
 
-    fn response_on(
-        &mut self,
-        connection: u64,
-        message: &Value,
-    ) -> Result<Option<(&'static str, String)>> {
+    fn response_on(&mut self, connection: u64, message: &Value) -> Result<Option<Selected>> {
         // JSON-RPC request and response IDs occupy separate namespaces.
         if message.get("method").is_some() {
             return Ok(None);
@@ -440,10 +460,14 @@ impl Selections {
         let Some(selection) = self.pending.remove(&(connection, id)) else {
             return Ok(None);
         };
-        if selection.sequence != self.sequence || message.get("error").is_some() {
+        if connection < self.connection
+            || selection.sequence != self.sequence
+            || message.get("error").is_some()
+        {
             return Ok(None);
         }
-        let thread = message["result"]["thread"]["id"]
+        let described = &message["result"]["thread"];
+        let thread = described["id"]
             .as_str()
             .filter(|id| !id.trim().is_empty())
             .context("Codex thread selection response has no native thread ID")?;
@@ -454,8 +478,28 @@ impl Selections {
         {
             bail!("Codex resumed a different native thread than the TUI requested");
         }
+        if let Some(ticket) = selection.tentative {
+            if self.bound_thread.is_some() && auxiliary(described) {
+                return Ok(None);
+            }
+            self.sequence = self
+                .sequence
+                .checked_add(1)
+                .context("Codex selection sequence exhausted")?;
+            for later in self.pending.values_mut() {
+                if later.tentative.is_some_and(|later| later > ticket) {
+                    later.sequence = self.sequence;
+                }
+            }
+        }
         self.selected_thread = Some(thread.to_owned());
-        Ok(Some((selection.method, thread.to_owned())))
+        let rebind = self.bound_thread.as_deref() != Some(thread);
+        self.bound_thread = Some(thread.to_owned());
+        Ok(Some(Selected {
+            method: selection.method,
+            thread: thread.to_owned(),
+            rebind,
+        }))
     }
 
     fn prompt_on(&mut self, connection: u64, message: &RequestMetadata<'_>) -> Option<String> {
@@ -486,10 +530,36 @@ impl Selections {
         Ok(())
     }
 
+    /// The binding change a response causes, if any.
     #[cfg(test)]
     fn response(&mut self, message: &Value) -> Result<Option<(&'static str, String)>> {
-        self.response_on(0, message)
+        Ok(self
+            .response_on(0, message)?
+            .filter(|selected| selected.rebind)
+            .map(|selected| (selected.method, selected.thread)))
     }
+}
+
+/// Codex's description of a thread the user did not open as their own
+/// conversation: a subagent, an attached or temporary side chat, or any thread
+/// with a non-user source. A thread without these markers is the user's.
+fn auxiliary(thread: &Value) -> bool {
+    let named = |key| {
+        thread
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    };
+    thread.get("ephemeral") == Some(&Value::Bool(true))
+        || named("parentThreadId")
+        || named("attachedToThreadId")
+        || thread
+            .get("threadSource")
+            .and_then(Value::as_str)
+            .is_some_and(|source| source != "user")
+        || thread
+            .get("source")
+            .is_some_and(|source| source.get("subAgent").is_some())
 }
 
 fn request_id(id: Option<&Value>) -> Option<String> {
@@ -1039,7 +1109,174 @@ mod tests {
         );
         assert_eq!(
             state.response_on(2, &json!({"id":1,"result":{"thread":{"id":"new"}}}))?,
-            Some(("thread/resume", "new".to_owned()))
+            Some(Selected {
+                method: "thread/resume",
+                thread: "new".into(),
+                rebind: true
+            })
+        );
+        Ok(())
+    }
+
+    fn subagent(id: &str) -> Value {
+        json!({"thread":{
+            "id":id, "ephemeral":false, "threadSource":"subagent", "parentThreadId":"main",
+            "source":{"subAgent":{"thread_spawn":{"parent_thread_id":"main","depth":1}}}
+        }})
+    }
+
+    fn bound_to_main() -> Result<Selections> {
+        let mut state = Selections::default();
+        state.request(&json!({"id":0,"method":"thread/start","params":{"threadSource":"user"}}))?;
+        state.response(&json!({"id":0,"result":{"thread":{"id":"main"}}}))?;
+        Ok(state)
+    }
+
+    #[test]
+    fn auxiliary_threads_never_replace_the_bound_thread() -> Result<()> {
+        let mut state = bound_to_main()?;
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"agent"}}))?;
+        assert_eq!(
+            state.response(&json!({"id":1,"result":subagent("agent")}))?,
+            None
+        );
+        for (id, thread) in [
+            (
+                2,
+                json!({"id":"saved-side","attachedToThreadId":"main","threadSource":"user"}),
+            ),
+            (
+                3,
+                json!({"id":"temporary","ephemeral":true,"threadSource":"user"}),
+            ),
+            (4, json!({"id":"review","threadSource":"review"})),
+        ] {
+            let target = thread["id"].clone();
+            state
+                .request(&json!({"id":id,"method":"thread/resume","params":{"threadId":target}}))?;
+            assert_eq!(
+                state.response(&json!({"id":id,"result":{"thread":thread}}))?,
+                None
+            );
+        }
+        let main = serde_json::from_slice(
+            br#"{"id":9,"method":"turn/start","params":{"threadId":"main"}}"#,
+        )?;
+        assert_eq!(state.prompt_on(0, &main).as_deref(), Some("main"));
+        Ok(())
+    }
+
+    #[test]
+    fn user_threads_without_markers_still_switch() -> Result<()> {
+        let mut state = bound_to_main()?;
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"older"}}))?;
+        assert_eq!(
+            state.response(&json!({"id":1,"result":{"thread":{
+                "id":"older","ephemeral":false,"threadSource":"user","parentThreadId":null,
+                "attachedToThreadId":null,"source":"cli"
+            }}}))?,
+            Some(("thread/resume", "older".to_owned()))
+        );
+        state.request(&json!({"id":2,"method":"thread/resume","params":{"threadId":"legacy"}}))?;
+        assert_eq!(
+            state.response(&json!({"id":2,"result":{"thread":{"id":"legacy"}}}))?,
+            Some(("thread/resume", "legacy".to_owned()))
+        );
+        state.request(
+            &json!({"id":3,"method":"thread/fork","params":{"threadSource":"user","threadId":"legacy"}}),
+        )?;
+        assert_eq!(
+            state.response(&json!({"id":3,"result":{"thread":{
+                "id":"fork","forkedFromId":"legacy","threadSource":"user","ephemeral":false
+            }}}))?,
+            Some(("thread/fork", "fork".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_selection_is_accepted_whatever_codex_says() -> Result<()> {
+        let mut state = Selections::default();
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"agent"}}))?;
+        assert_eq!(
+            state.response(&json!({"id":1,"result":subagent("agent")}))?,
+            Some(("thread/resume", "agent".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_resume_leaves_the_bound_thread_eligible() -> Result<()> {
+        let mut state = bound_to_main()?;
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"agent"}}))?;
+        let main = serde_json::from_slice(
+            br#"{"id":2,"method":"turn/start","params":{"threadId":"main"}}"#,
+        )?;
+        assert_eq!(state.prompt_on(0, &main).as_deref(), Some("main"));
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_selections_end_on_the_last_deliberate_request() -> Result<()> {
+        for responses in [[1, 2, 3], [3, 2, 1], [2, 3, 1], [2, 1, 3]] {
+            let mut state = bound_to_main()?;
+            let mut last = None;
+            state
+                .request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"first"}}))?;
+            state
+                .request(&json!({"id":2,"method":"thread/resume","params":{"threadId":"agent"}}))?;
+            state.request(
+                &json!({"id":3,"method":"thread/resume","params":{"threadId":"second"}}),
+            )?;
+            for id in responses {
+                let result = match id {
+                    1 => json!({"thread":{"id":"first","threadSource":"user"}}),
+                    2 => subagent("agent"),
+                    _ => json!({"thread":{"id":"second","threadSource":"user"}}),
+                };
+                if let Some((_, thread)) = state.response(&json!({"id":id,"result":result}))? {
+                    last = Some(thread);
+                }
+            }
+            assert_eq!(last.as_deref(), Some("second"), "responses {responses:?}");
+            assert_eq!(state.selected_thread.as_deref(), Some("second"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_start_supersedes_a_pending_resume() -> Result<()> {
+        let mut state = bound_to_main()?;
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"older"}}))?;
+        state.request(&json!({"id":2,"method":"thread/start","params":{"threadSource":"user"}}))?;
+        assert_eq!(
+            state.response(&json!({"id":2,"result":{"thread":{"id":"fresh"}}}))?,
+            Some(("thread/start", "fresh".to_owned()))
+        );
+        assert_eq!(
+            state.response(&json!({"id":1,"result":{"thread":{"id":"older"}}}))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_the_bound_thread_keeps_its_binding() -> Result<()> {
+        let mut state = bound_to_main()?;
+        let resume = serde_json::from_slice(
+            br#"{"id":1,"method":"thread/resume","params":{"threadId":"main"}}"#,
+        )?;
+        state.request_on(1, &resume)?;
+        assert_eq!(
+            state.response_on(
+                1,
+                &json!({"id":1,"result":{"thread":{"id":"main","threadSource":"user"}}})
+            )?,
+            Some(Selected {
+                method: "thread/resume",
+                thread: "main".into(),
+                rebind: false
+            })
         );
         Ok(())
     }
@@ -1334,7 +1571,11 @@ mod tests {
             selections
                 .lock()
                 .response_on(4, &json!({"id":1,"result":{"thread":{"id":"new"}}}))?,
-            Some(("thread/resume", "new".into()))
+            Some(Selected {
+                method: "thread/resume",
+                thread: "new".into(),
+                rebind: true
+            })
         );
         Ok(())
     }
@@ -1357,7 +1598,11 @@ mod tests {
         );
         assert_eq!(
             state.response_on(2, &json!({"id":1,"result":{"thread":{"id":"current"}}}))?,
-            Some(("thread/resume", "current".into()))
+            Some(Selected {
+                method: "thread/resume",
+                thread: "current".into(),
+                rebind: true
+            })
         );
         Ok(())
     }
