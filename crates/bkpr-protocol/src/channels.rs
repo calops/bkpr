@@ -606,6 +606,11 @@ pub struct ChannelSummary {
     /// Identifies an active or archived private role thread, never a membership grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_thread: Option<crate::roles::RoleThread>,
+    /// Exact unread posts that qualified for user attention at commit time; zero for agents.
+    /// Older peers omit this field, so zero can also mean the count is unavailable; use
+    /// `unread_attention` when the count is zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unread_attention_count: u32,
 }
 
 /// A durable position in one session's user channel catalog.
@@ -1604,6 +1609,10 @@ impl ChannelRequest {
             }
         }
     }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn valid_mention_spans<'a>(

@@ -1116,6 +1116,7 @@ table ChannelSummary {
   unread_attention:bool;
   direct:bool;
   role_thread:RoleThread;
+  unread_attention_count:uint;
 }
 table ChannelMessageSummary {
   id:string (required);

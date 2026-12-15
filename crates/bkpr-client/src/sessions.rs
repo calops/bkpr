@@ -2934,6 +2934,7 @@ mod tests {
                             unread_attention: false,
                             direct: false,
                             role_thread: None,
+                            unread_attention_count: 0,
                         },
                     )
                 })
@@ -3269,6 +3270,7 @@ mod tests {
                                 unread_attention: true,
                                 direct: false,
                                 role_thread: None,
+                                unread_attention_count: 1,
                             }],
                             next_after,
                         }),

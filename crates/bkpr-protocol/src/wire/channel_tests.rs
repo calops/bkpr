@@ -47,6 +47,7 @@ fn summary() -> ChannelSummary {
         unread_attention: true,
         direct: false,
         role_thread: None,
+        unread_attention_count: 2,
     }
 }
 
@@ -925,6 +926,82 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
 }
 
 #[test]
+fn native_channel_summary_omitted_unread_count_decodes_as_zero_with_legacy_flag() {
+    let mut channel = summary();
+    channel.unread_attention_count = 0;
+    let response = reply(ChannelResponse::Listed {
+        channels: vec![channel],
+        next_after: None,
+    });
+    let mut codec = Codec::new();
+    let decoded = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+    let Some(Payload::Channels(ChannelResponse::Listed { channels, .. })) = decoded.result else {
+        panic!("expected native channel list");
+    };
+    assert!(channels[0].unread_attention);
+    assert_eq!(channels[0].unread_attention_count, 0);
+}
+
+#[test]
+fn native_channel_summary_rejects_inconsistent_unread_attention_counts() {
+    for (unread_attention, count, expected) in [
+        (true, 6u32, "invalid unread attention count"),
+        (
+            false,
+            1u32,
+            "unread attention count requires unread attention",
+        ),
+    ] {
+        let bad = ChannelSummary {
+            last_sequence: 9,
+            read_through: 4,
+            unread_attention,
+            unread_attention_count: count,
+            ..summary()
+        };
+        let mut codec = Codec::new();
+        let error = codec
+            .encode_response(&reply(ChannelResponse::Listed {
+                channels: vec![bad],
+                next_after: None,
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+
+        let mut b = Builder::new();
+        let id = b.create_string("channel");
+        let workspace = b.create_string("workspace");
+        let name = b.create_string("review");
+        let settings = g::ChannelSettings::create(
+            &mut b,
+            g::WakePolicy::AddressedOrAll,
+            g::WakePolicy::AddressedOnly,
+            true,
+            false,
+        );
+        let summary_offset = g::ChannelSummary::create(
+            &mut b,
+            id,
+            workspace,
+            name,
+            g::MembershipMode::WorkspaceWide,
+            settings,
+            9u64,
+            4u64,
+            unread_attention,
+            false,
+            None::<Offset<g::RoleThread>>,
+            count,
+        );
+        let channels = b.create_vector([summary_offset]);
+        let listed = g::ChannelResponseListed::create(&mut b, channels, None::<Offset<str>>);
+        let response = g::ChannelResponse::create_channel_response_listed(&mut b, listed);
+        let error = decode_native_channel_response(&mut b, response).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn direct_channel_summary_round_trips_and_legacy_json_defaults_to_shared() {
     let mut channel = summary();
     let legacy = serde_json::to_value(&channel).unwrap();
@@ -933,6 +1010,22 @@ fn direct_channel_summary_round_trips_and_legacy_json_defaults_to_shared() {
         serde_json::from_value::<ChannelSummary>(legacy).unwrap(),
         channel
     );
+    let mut missing_count = serde_json::to_value(&channel).unwrap();
+    missing_count
+        .as_object_mut()
+        .unwrap()
+        .remove("unread_attention_count");
+    assert_eq!(
+        serde_json::from_value::<ChannelSummary>(missing_count).unwrap(),
+        ChannelSummary {
+            unread_attention_count: 0,
+            ..channel.clone()
+        }
+    );
+    channel.unread_attention_count = 0;
+    let zero = serde_json::to_value(&channel).unwrap();
+    assert!(zero.get("unread_attention_count").is_none());
+    channel.unread_attention_count = 2;
 
     channel.direct = true;
     channel.membership = MembershipMode::Explicit;

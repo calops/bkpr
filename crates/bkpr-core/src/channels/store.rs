@@ -26,7 +26,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -49,13 +49,45 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 20;
+const STORE_VERSION: i64 = 21;
+const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
 const FIRST_FILE_VERSION: i64 = 19;
 const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
 const READ_POST: &str = "SELECT summary,body FROM posts WHERE channel_id=?1 AND id=?2";
+pub(super) const CURRENT_UNREAD_ATTENTION_COUNT_SQL: &str = "(SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1 AND a.sequence>COALESCE(p.through,0))";
+static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH visible(id) AS (
+             SELECT id FROM channels WHERE ?4 AND workspace_id=?1 AND id>?3
+             UNION ALL
+             SELECT id FROM channels WHERE NOT ?4 AND workspace_id=?1 AND workspace_wide=1 AND id>?3
+             UNION ALL
+             SELECT channel_id FROM members
+               WHERE NOT ?4 AND workspace_id=?1 AND participant_id=?2 AND channel_id>?3
+             UNION ALL
+             SELECT channel_id FROM direct_channels
+               WHERE NOT ?4 AND first_participant=?2 AND channel_id>?3
+             UNION ALL
+             SELECT channel_id FROM direct_channels
+               WHERE NOT ?4 AND second_participant=?2 AND channel_id>?3
+             UNION ALL
+             SELECT ?6 WHERE NOT ?4 AND ?6>?3
+             ORDER BY 1 LIMIT ?5
+         )
+         SELECT c.id,c.workspace_id,COALESCE(d.display_name,c.name),c.workspace_wide,c.settings,
+                c.last_sequence,c.change_sequence,d.channel_id IS NOT NULL,
+                r.channel_id IS NOT NULL,COALESCE(p.through,0),
+                CASE WHEN ?4 THEN {CURRENT_UNREAD_ATTENTION_COUNT_SQL} ELSE 0 END
+         FROM visible v JOIN channels c ON c.id=v.id
+           LEFT JOIN direct_channels d ON d.channel_id=c.id
+           LEFT JOIN role_threads r ON r.channel_id=c.id
+           LEFT JOIN positions p ON p.channel_id=c.id AND p.participant_id=?2
+         ORDER BY v.id",
+    )
+});
 
 pub(super) const MAX_ARCHIVE_CANDIDATES: usize = 128;
 pub(super) const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
@@ -174,7 +206,6 @@ struct StoredChannel {
     settings: ChannelSettings,
     last_sequence: u64,
     change_sequence: u64,
-    last_attention: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -332,13 +363,19 @@ impl Store {
         if version < FIRST_FILE_VERSION {
             tx.execute_batch(include_str!("files.sql"))?;
         }
-        if version < STORE_VERSION {
+        if version < REPLY_ACK_VERSION {
             // A checked column on posts would scan retained history during upgrade.
             tx.execute_batch(
                 "CREATE TABLE post_reply_acks (
                     message_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
                     acknowledged INTEGER NOT NULL CHECK(acknowledged IN (0,1))
                  ) WITHOUT ROWID, STRICT;",
+            )?;
+        }
+        if version < STORE_VERSION {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS attention_posts
+                    ON posts(channel_id,sequence) WHERE attention=1;",
             )?;
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
@@ -925,7 +962,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT c.workspace_id,COALESCE(d.display_name,c.name),c.workspace_wide,
-                    c.settings,c.last_sequence,c.change_sequence,c.last_attention,
+                    c.settings,c.last_sequence,c.change_sequence,
                     d.channel_id IS NOT NULL,r.channel_id IS NOT NULL
              FROM channels c LEFT JOIN direct_channels d ON d.channel_id=c.id
                LEFT JOIN role_threads r ON r.channel_id=c.id WHERE c.id=?1",
@@ -1024,33 +1061,7 @@ impl Store {
         limit: u16,
         authority: &ChannelAuthority,
     ) -> Result<ChannelResponse> {
-        let mut statement = self.connection.prepare(
-            "WITH visible(id) AS (
-                 SELECT id FROM channels WHERE ?4 AND workspace_id=?1 AND id>?3
-                 UNION ALL
-                 SELECT id FROM channels WHERE NOT ?4 AND workspace_id=?1 AND workspace_wide=1 AND id>?3
-                 UNION ALL
-                 SELECT channel_id FROM members
-                   WHERE NOT ?4 AND workspace_id=?1 AND participant_id=?2 AND channel_id>?3
-                 UNION ALL
-                 SELECT channel_id FROM direct_channels
-                   WHERE NOT ?4 AND first_participant=?2 AND channel_id>?3
-                 UNION ALL
-                 SELECT channel_id FROM direct_channels
-                   WHERE NOT ?4 AND second_participant=?2 AND channel_id>?3
-                 UNION ALL
-                 SELECT ?6 WHERE NOT ?4 AND ?6>?3
-                 ORDER BY 1 LIMIT ?5
-             )
-             SELECT c.id,c.workspace_id,COALESCE(d.display_name,c.name),c.workspace_wide,c.settings,
-                    c.last_sequence,c.change_sequence,c.last_attention,d.channel_id IS NOT NULL,
-                    r.channel_id IS NOT NULL,COALESCE(p.through,0)
-             FROM visible v JOIN channels c ON c.id=v.id
-               LEFT JOIN direct_channels d ON d.channel_id=c.id
-               LEFT JOIN role_threads r ON r.channel_id=c.id
-               LEFT JOIN positions p ON p.channel_id=c.id AND p.participant_id=?2
-             ORDER BY v.id",
-        )?;
+        let mut statement = self.connection.prepare(LIST_SQL.as_str())?;
         let user = authority.actor.kind == ParticipantKind::User;
         let live_role = authority
             .workspace_open
@@ -1079,7 +1090,13 @@ impl Store {
                 |r| {
                     let id = ChannelId(r.get(0)?);
                     let archived = live_role_channel != Some(&id);
-                    Ok(StoredChannel::read(r, 1)?.summary(id, r.get(10)?, user, archived))
+                    Ok(StoredChannel::read(r, 1)?.summary(
+                        id,
+                        r.get(9)?,
+                        r.get(10)?,
+                        user,
+                        archived,
+                    ))
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1199,6 +1216,7 @@ impl Store {
                     unread_attention: false,
                     direct: false,
                     role_thread: None,
+                    unread_attention_count: 0,
                 },
             },
             false,
@@ -1213,6 +1231,7 @@ impl Store {
         actor: &Participant,
     ) -> Result<(ChannelResponse, bool)> {
         let through = read_position(&self.connection, &id, &actor.id)?;
+        let unread_attention_count = unread_attention_count(&self.connection, &id, through)?;
         let changed = channel.settings != settings;
         if changed {
             let tx = self.connection.transaction()?;
@@ -1226,7 +1245,7 @@ impl Store {
         }
         Ok((
             ChannelResponse::Channel {
-                channel: channel.summary(id, through, true, false),
+                channel: channel.summary(id, through, unread_attention_count, true, false),
             },
             changed,
         ))
@@ -1244,6 +1263,7 @@ impl Store {
         members.sort_unstable();
         validate_members(&members, &previous, authority)?;
         let through = read_position(&self.connection, &id, &authority.actor.id)?;
+        let unread_attention_count = unread_attention_count(&self.connection, &id, through)?;
         let workspace_wide = membership == MembershipMode::WorkspaceWide;
         let changed = channel.workspace_wide != workspace_wide || previous != members;
         if changed {
@@ -1272,7 +1292,7 @@ impl Store {
         }
         Ok((
             ChannelResponse::Channel {
-                channel: channel.summary(id, through, true, false),
+                channel: channel.summary(id, through, unread_attention_count, true, false),
             },
             changed,
         ))
@@ -1291,6 +1311,7 @@ impl Store {
             "channel does not accept explicit invites"
         );
         let through = read_position(&self.connection, &id, &user.id)?;
+        let unread_attention_count = unread_attention_count(&self.connection, &id, through)?;
         let changed = !self.explicit_member(&id, &target.participant_id)?;
         if changed {
             let count: usize = self.connection.query_row(
@@ -1314,7 +1335,7 @@ impl Store {
         }
         Ok((
             ChannelResponse::Channel {
-                channel: channel.summary(id, through, true, false),
+                channel: channel.summary(id, through, unread_attention_count, true, false),
             },
             changed,
         ))
@@ -2022,7 +2043,7 @@ impl Store {
         pair.sort_unstable();
         let existing = self.connection.query_row(
             "SELECT c.id,c.workspace_id,d.display_name,c.workspace_wide,c.settings,c.last_sequence,
-                    c.change_sequence,c.last_attention,1,0
+                    c.change_sequence,1,0
              FROM direct_channels d JOIN channels c ON c.id=d.channel_id
              WHERE d.first_participant=?1 AND d.second_participant=?2",
             pair, |row| Ok((ChannelId(row.get(0)?), StoredChannel::read(row, 1)?)),
@@ -2040,7 +2061,6 @@ impl Store {
                     settings: DIRECT_SETTINGS,
                     last_sequence: 0,
                     change_sequence: 0,
-                    last_attention: 0,
                 },
             )
         });
@@ -2871,7 +2891,7 @@ pub(super) fn insert_post(
 
 impl StoredChannel {
     fn read(row: &Row<'_>, start: usize) -> rusqlite::Result<Self> {
-        let role_thread = row.get(start + 8)?;
+        let role_thread = row.get(start + 7)?;
         Ok(Self {
             workspace_id: row.get(start)?,
             name: if role_thread {
@@ -2883,8 +2903,7 @@ impl StoredChannel {
             settings: json(row, start + 3)?,
             last_sequence: row.get(start + 4)?,
             change_sequence: row.get(start + 5)?,
-            last_attention: row.get(start + 6)?,
-            direct: row.get(start + 7)?,
+            direct: row.get(start + 6)?,
             role_thread,
         })
     }
@@ -2893,12 +2912,14 @@ impl StoredChannel {
         mut self,
         id: ChannelId,
         read_through: u64,
+        unread_attention_count: u32,
         user: bool,
         archived: bool,
     ) -> ChannelSummary {
         if !self.direct && !self.role_thread && role_threads::reserved_name(&self.name) {
             self.name.push_str(" (legacy)");
         }
+        let unread_attention_count = if user { unread_attention_count } else { 0 };
         ChannelSummary {
             id,
             workspace_id: self.workspace_id,
@@ -2911,12 +2932,13 @@ impl StoredChannel {
             settings: self.settings,
             last_sequence: self.last_sequence,
             read_through,
-            unread_attention: user && self.last_attention > read_through,
+            unread_attention: user && unread_attention_count > 0,
             direct: self.direct,
             role_thread: self.role_thread.then_some(RoleThread {
                 role: WorkspaceRole::Coordinator,
                 archived,
             }),
+            unread_attention_count,
         }
     }
 
@@ -2957,6 +2979,14 @@ impl ChannelAuthority {
                 .filter(|actor| actor.id != self.actor.id),
         )
     }
+}
+
+fn unread_attention_count(connection: &Connection, id: &ChannelId, through: u64) -> Result<u32> {
+    Ok(connection.query_row(
+        "SELECT count(*) FROM posts WHERE channel_id=?1 AND attention=1 AND sequence>?2",
+        params![id.as_ref(), through],
+        |row| row.get(0),
+    )?)
 }
 
 fn optional_wake_access<T>(result: Result<T>) -> Result<Option<T>> {
