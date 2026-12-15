@@ -3813,13 +3813,7 @@ impl App {
         let spec = PaneSpawnSpec {
             argv: defaults.argv.clone(),
             cwd: parent
-                .map(|p| {
-                    if self.socket.is_remote() {
-                        p.foreground_cwd.as_ref().unwrap_or(&p.cwd).clone()
-                    } else {
-                        p.cwd.clone()
-                    }
-                })
+                .map(|p| p.foreground_cwd.as_ref().unwrap_or(&p.cwd).clone())
                 .unwrap_or_else(|| defaults.cwd.clone()),
             home: parent
                 .map(|p| p.home.clone())

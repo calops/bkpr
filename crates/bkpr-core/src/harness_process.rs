@@ -753,7 +753,7 @@ mod platform {
     }
     pub fn cwd(pid: i32) -> Result<Option<PathBuf>> {
         match fs::read_link(format!("/proc/{pid}/cwd")) {
-            Ok(path) => Ok(Some(path)),
+            Ok(path) => Ok(path.is_dir().then_some(path)),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -769,6 +769,8 @@ mod platform {
     mod tests {
         use super::{descendant_snapshot, launch_in_pane, pane_snapshot, process, snapshot};
         use std::{
+            fs,
+            io::Read,
             process::{Command, Stdio},
             sync::mpsc,
             thread,
@@ -831,6 +833,27 @@ mod platform {
                 assert_eq!(snapshot().unwrap()[&child].parent, pane.pid);
                 drop(release);
             });
+        }
+
+        #[test]
+        fn deleted_working_directory_is_unavailable() {
+            let directory = tempfile::tempdir().unwrap();
+            let gone = directory.path().join("gone");
+            fs::create_dir(&gone).unwrap();
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "printf r; read line || :"])
+                .current_dir(&gone)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            assert_eq!(ready, [b'r']);
+            fs::remove_dir(&gone).unwrap();
+            assert_eq!(super::cwd(child.id() as i32).unwrap(), None);
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
         }
 
         #[test]
@@ -1102,7 +1125,9 @@ mod platform {
             .iter()
             .position(|b| *b == 0)
             .unwrap_or(paths.cwd.path.len());
-        Ok((end > 0).then(|| PathBuf::from(OsString::from_vec(paths.cwd.path[..end].to_vec()))))
+        let path =
+            (end > 0).then(|| PathBuf::from(OsString::from_vec(paths.cwd.path[..end].to_vec())));
+        Ok(path.filter(|path| path.is_dir()))
     }
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
