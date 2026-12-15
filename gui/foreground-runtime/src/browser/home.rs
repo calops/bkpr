@@ -1,7 +1,7 @@
 use super::{Catalog, Page, PaneBrowser, matches_session, rows};
-use crate::{EndpointRequest, FiniteWork, PaneCatalog, SessionEntry, read_panes};
+use crate::{EndpointRequest, FiniteWork, PaneCatalog, SessionEntry, SessionRefused, read_panes};
 use bkpr_mobile_preview::{SessionSummary, SessionWorkspace, SummaryStatus};
-use slint::Model;
+use slint::{Model, SharedString};
 use std::{rc::Rc, sync::Arc};
 
 impl Catalog {
@@ -19,9 +19,24 @@ impl Catalog {
                         name: workspace.workspace_name.as_str().into(),
                         pane_count: workspace.panes.len() as i32,
                     })),
+                    ..Default::default()
                 },
             );
         }
+    }
+
+    pub(super) fn unavailable_summary(&self, session_id: &str, notice: SharedString) {
+        let Some(index) = self.session_index(session_id) else {
+            return;
+        };
+        self.row.summaries.set_row_data(
+            index,
+            SessionSummary {
+                status: SummaryStatus::Unavailable,
+                notice,
+                ..SessionSummary::default()
+            },
+        );
     }
 }
 
@@ -76,7 +91,7 @@ impl PaneBrowser {
         }
     }
 
-    fn complete_home_summary(
+    pub(super) fn complete_home_summary(
         &self,
         host: &str,
         endpoint: &Arc<EndpointRequest>,
@@ -101,17 +116,11 @@ impl PaneBrowser {
         }
         match result {
             Ok(panes) => catalog.remember_summary(&panes),
-            Err(_) => {
-                let index = catalog
-                    .session_index(&session.session_id)
-                    .expect("attached session exists");
-                catalog.row.summaries.set_row_data(
-                    index,
-                    SessionSummary {
-                        status: SummaryStatus::Unavailable,
-                        ..SessionSummary::default()
-                    },
-                );
+            Err(error) => {
+                let notice = error
+                    .downcast_ref::<SessionRefused>()
+                    .map_or_else(SharedString::default, |refused| refused.to_string().into());
+                catalog.unavailable_summary(&session.session_id, notice);
             }
         }
     }

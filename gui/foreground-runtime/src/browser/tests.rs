@@ -1,9 +1,9 @@
 use super::*;
 use crate::{HostProfile, UsageThresholds, UserIdentity, browser::Refresh};
 use bkpr_foreground_transport::{
-    CreationOutcome, HostProfiles, PaneCatalog, SessionInfo, WorkspaceEntry,
+    CreationOutcome, HostProfiles, PaneCatalog, SessionInfo, SessionRefused, WorkspaceEntry,
 };
-use bkpr_mobile_preview::{CatalogRoute, ForegroundPane, Recording};
+use bkpr_mobile_preview::{CatalogRoute, ForegroundPane, Recording, SummaryStatus};
 use slint::{
     ComponentHandle, Model, PlatformError,
     platform::{
@@ -488,6 +488,198 @@ fn reconnect_and_disable_are_isolated_from_another_hosts_active_pane() {
     assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
     assert!(!owner.is_selected_remote(b));
     assert_eq!(shown(&owner, b), [0]);
+}
+
+#[test]
+fn refused_session_open_keeps_remote_and_preserves_selection() {
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.replace_saved(store.saved().entries());
+    owner.set_identity(Some(KEY.into()));
+    owner.resume_focus();
+    owner.complete_discovery(
+        id,
+        begin(&owner, id, 0),
+        connected(&remote, vec![session("kept", "local", "daemon")]),
+    );
+    owner.cancel_home_lookup();
+    let panes = PaneCatalog {
+        session: SessionInfo {
+            session_id: "kept".into(),
+            name: "local".into(),
+            daemon_id: "daemon".into(),
+            session_instance_id: "instance".into(),
+        },
+        workspaces: vec![WorkspaceEntry {
+            workspace_id: "workspace".into(),
+            workspace_name: "Workspace".into(),
+            panes: Vec::new(),
+        }],
+    };
+    owner.remotes.borrow_mut().selected = Some(id.into());
+    owner.show(Page::Workspaces);
+    owner.apply_workspaces(panes, "".into(), true);
+    owner.refreshing.replace(Some(Refresh::Workspaces));
+    assert!(owner.remotes.borrow().get(id).unwrap().panes.is_some());
+
+    let refused = SessionRefused {
+        message: "unsupported remote native wire family: client 12, helper 11. Use matching Bkpr builds locally and on the SSH host.".into(),
+        helper_family: Some(std::num::NonZeroU32::new(11).unwrap()),
+    };
+    let expected = refused.to_string();
+    owner.catalog_failed(id, "kept", refused.into());
+
+    assert!(matches!(owner.page.get(), Page::Home));
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
+    assert_eq!(shown(&owner, id), [0]);
+    assert_eq!(status(&owner, id), RemoteConnectionStatus::Connected);
+    assert!(matches!(
+        owner.connections.borrow().enabled[id].phase,
+        Phase::Connected
+    ));
+    assert_eq!(owner.view.get_message().as_str(), "");
+    assert_eq!(owner.view.get_catalog_status().as_str(), "");
+    assert_eq!(
+        owner.view.get_catalog_overview().workspace_ids.row_count(),
+        0
+    );
+    let remotes = owner.remotes.borrow();
+    let catalog = remotes.get(id).expect("remote visit kept");
+    assert!(remotes.selected.is_none());
+    assert!(catalog.panes.is_none());
+    assert!(catalog.workspace.is_none());
+    assert_eq!(owner.connections.borrow().picks(id), ["kept"]);
+    drop(remotes);
+    let summary = owner
+        .view
+        .get_connected_hosts()
+        .row_data(0)
+        .unwrap()
+        .summaries
+        .row_data(0)
+        .unwrap();
+    assert_eq!(summary.status, SummaryStatus::Unavailable);
+    assert_eq!(summary.notice.as_str(), expected);
+}
+
+#[test]
+fn home_summary_refusal_reports_the_refusal_without_retiring_the_remote() {
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.replace_saved(store.saved().entries());
+    owner.set_identity(Some(KEY.into()));
+    owner.resume_focus();
+    let entry = session("kept", "local", "daemon");
+    owner.complete_discovery(
+        id,
+        begin(&owner, id, 0),
+        connected(&remote, vec![entry.clone()]),
+    );
+    owner.cancel_home_lookup();
+    let endpoint = owner.remotes.borrow().get(id).unwrap().endpoint.clone();
+    owner.home_target.replace(Some(id.into()));
+    let refused = SessionRefused {
+        message: "session startup failed".into(),
+        helper_family: None,
+    };
+    let expected = refused.to_string();
+    owner.complete_home_summary(id, &endpoint, &entry, Err(refused.into()));
+
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
+    assert_eq!(shown(&owner, id), [0]);
+    assert_eq!(status(&owner, id), RemoteConnectionStatus::Connected);
+    let summary = owner
+        .view
+        .get_connected_hosts()
+        .row_data(0)
+        .unwrap()
+        .summaries
+        .row_data(0)
+        .unwrap();
+    assert_eq!(summary.status, SummaryStatus::Unavailable);
+    assert_eq!(summary.notice.as_str(), expected);
+}
+
+#[test]
+fn notification_only_session_refusal_is_visible_on_home() {
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.view.set_manual_connection(true);
+    owner.view.set_can_connect(true);
+    let (endpoint, sessions) =
+        connected(&remote, vec![session("kept", "local", "daemon")]).unwrap();
+    let panes = PaneCatalog {
+        session: SessionInfo {
+            session_id: "kept".into(),
+            name: "local".into(),
+            daemon_id: "daemon".into(),
+            session_instance_id: "instance".into(),
+        },
+        workspaces: vec![WorkspaceEntry {
+            workspace_id: "workspace".into(),
+            workspace_name: "Workspace".into(),
+            panes: Vec::new(),
+        }],
+    };
+    {
+        let mut catalog = Catalog::new(id.into(), endpoint, sessions, &[]);
+        catalog.notification_only = true;
+        let mut remotes = owner.remotes.borrow_mut();
+        remotes.connected.push(catalog);
+        remotes.selected = Some(id.into());
+    }
+    owner.show(Page::Workspaces);
+    owner.apply_workspaces(panes, "".into(), false);
+    owner.refreshing.replace(Some(Refresh::Workspaces));
+    let refused = SessionRefused {
+        message: "session startup failed".into(),
+        helper_family: None,
+    };
+    let expected = refused.to_string();
+    owner.catalog_failed(id, "kept", refused.into());
+
+    assert!(matches!(owner.page.get(), Page::Home));
+    assert_eq!(owner.view.get_route(), CatalogRoute::Sessions);
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    assert!(owner.remotes.borrow().get(id).is_none());
+    assert!(owner.remotes.borrow().selected.is_none());
+    assert_eq!(owner.view.get_notification_notice().as_str(), expected);
+}
+
+#[test]
+fn authority_failure_still_retires_the_remote() {
+    let store = Settings::new();
+    let remote = store.add("127.0.0.1");
+    let id = remote.id();
+    let owner = browser();
+    owner.replace_saved(store.saved().entries());
+    owner.set_identity(Some(KEY.into()));
+    owner.resume_focus();
+    owner.complete_discovery(
+        id,
+        begin(&owner, id, 0),
+        connected(&remote, vec![session("kept", "local", "daemon")]),
+    );
+    owner.cancel_home_lookup();
+    owner.remotes.borrow_mut().selected = Some(id.into());
+    owner.show(Page::FindingPanes);
+    owner.catalog_failed(
+        id,
+        "kept",
+        AuthorityChanged("selected session instance changed").into(),
+    );
+
+    assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+    assert_eq!(status(&owner, id), RemoteConnectionStatus::Error);
+    assert!(owner.remotes.borrow().get(id).is_none());
+    assert!(owner.remotes.borrow().selected.is_none());
 }
 
 #[test]

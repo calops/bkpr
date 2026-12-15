@@ -9,7 +9,7 @@ mod reconnect;
 mod usage;
 use super::{
     AuthorityChanged, EndpointRequest, ForegroundRuntime, PaneCatalog, PaneInput, PaneRequest,
-    SessionEntry,
+    SessionEntry, SessionRefused,
 };
 use anyhow::Result;
 use bkpr_foreground_transport::{
@@ -1064,13 +1064,47 @@ impl PaneBrowser {
         self.view.set_catalog_status(status.into());
     }
 
-    fn catalog_failed(self: &Rc<Self>, error: anyhow::Error) {
+    fn catalog_error(self: &Rc<Self>, error: anyhow::Error) {
         let terminal = error.is::<AuthorityChanged>();
         self.selected_host_failed(
             slint::format!("Could not read workspaces: {error:#}"),
             "",
             terminal,
         );
+    }
+
+    fn catalog_failed(self: &Rc<Self>, host: &str, session_id: &str, error: anyhow::Error) {
+        if let Some(refused) = error.downcast_ref::<SessionRefused>() {
+            self.session_refused(host, session_id, refused.to_string().into());
+            return;
+        }
+        self.catalog_error(error);
+    }
+
+    fn session_refused(self: &Rc<Self>, host: &str, session_id: &str, notice: SharedString) {
+        let visible = self
+            .remotes
+            .borrow()
+            .get(host)
+            .is_some_and(|catalog| catalog.attached_session(session_id).is_some());
+        {
+            let mut remotes = self.remotes.borrow_mut();
+            if let Some(catalog) = remotes.get_mut(host) {
+                catalog.select_panes(None);
+                catalog.unavailable_summary(session_id, notice.clone());
+            }
+        }
+        {
+            let mut runtime = self.runtime.borrow_mut();
+            runtime.pause();
+            runtime.cancel_creation();
+        }
+        self.refreshing.take();
+        self.back_to_home(false);
+        if !visible {
+            self.view.set_notification_notice(notice);
+        }
+        self.load_home_summaries();
     }
 
     fn open_session(self: &Rc<Self>, host: &str, id: &str, workspace: SharedString) {
@@ -1150,6 +1184,7 @@ impl PaneBrowser {
         workspace: SharedString,
         requested_cached: bool,
     ) {
+        let session_id = selected.session_id.clone();
         let weak = Rc::downgrade(self);
         let started = self
             .runtime
@@ -1161,13 +1196,13 @@ impl PaneBrowser {
                     owner.refreshing.take();
                     match result {
                         Ok(panes) => owner.apply_workspaces(panes, workspace, requested_cached),
-                        Err(error) => owner.catalog_failed(error),
+                        Err(error) => owner.catalog_failed(&host, &session_id, error),
                     }
                 }
             });
         if let Err(error) = started {
             self.refreshing.take();
-            self.catalog_failed(error);
+            self.catalog_error(error);
         }
     }
 
@@ -1599,6 +1634,9 @@ impl PaneBrowser {
                 let notice = owner.view.get_terminal_input_status();
                 match result {
                     Ok(()) => owner.finish_pane("Pane closed.".into(), &notice),
+                    Err(error) if error.is::<SessionRefused>() => {
+                        owner.finish_pane(slint::format!("{error:#}"), &notice);
+                    }
                     Err(error) => {
                         let terminal = error.is::<AuthorityChanged>();
                         owner.selected_host_failed(
