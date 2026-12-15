@@ -109,7 +109,7 @@ There is no global `allowUnfree` change to Bkpr's package set.
 | Omp | `omp` | 18.19.0 |
 | OpenCode | `opencode` | 2.2.7 |
 | Pi | `pi` | 1.5.2 |
-| Antigravity | `agy` | 1.5.6 |
+| Antigravity | `agy` | 1.5.30 |
 | Cursor Agent | `cursor-agent` | 2026.11.11-b912975 |
 | GitHub Copilot | `copilot` | 1.0.109 |
 | Aider | `aider` | 0.86.1 |
@@ -118,7 +118,9 @@ There is no global `allowUnfree` change to Bkpr's package set.
 
 Aider comes from this flake's pinned nixpkgs. The other CLIs come from
 [`numtide/llm-agents.nix` at `90011236663d4116738fc2d63de6ab64523387b6`](https://github.com/numtide/llm-agents.nix/tree/90011236663d4116738fc2d63de6ab64523387b6),
-with its own locked dependencies preserved rather than following Bkpr's nixpkgs.
+except Antigravity, which uses
+[`92ed3c3ffc6ce4331415c5167b7f84068b9a4d46`](https://github.com/numtide/llm-agents.nix/tree/92ed3c3ffc6ce4331415c5167b7f84068b9a4d46)
+for native quota reporting. Both pins retain their own locked dependencies.
 The flake offers that distribution's signed `https://cache.numtide.com` binary
 cache alongside Bkpr's cache; Nix may ask whether to trust these flake settings.
 This uses maintained CLI packages and their pinned upstream artifacts; it does
