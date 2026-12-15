@@ -667,7 +667,8 @@ impl State {
                 continue;
             }
             let (source, usage) = observations[0];
-            if !matches!(&usage.observation, UsageObservation::Available { windows, .. } if !windows.is_empty())
+            if source.opencode_workspace_id(&usage.account).is_some()
+                || !matches!(&usage.observation, UsageObservation::Available { windows, .. } if !windows.is_empty())
             {
                 continue;
             }
@@ -1058,7 +1059,7 @@ struct DetailReport<'a> {
 
 #[derive(PartialEq, Eq, Hash)]
 enum DetailFacts<'a> {
-    Allowances(Option<&'a str>, ReportKey<'a>),
+    Allowances(Option<UsageAccountKey<'a>>, ReportKey<'a>),
     Unavailable(&'a str),
 }
 
@@ -1086,8 +1087,10 @@ fn build_details<'a>(
         for (source, usage) in observations {
             let facts = unavailable_reason(&usage.observation).map_or_else(
                 || {
+                    let independent = key.account_id.is_some()
+                        || source.opencode_workspace_id(&usage.account).is_some();
                     DetailFacts::Allowances(
-                        key.account_id,
+                        independent.then_some(key),
                         ReportKey::new(usage, DeadlinePrecision::Exact),
                     )
                 },
@@ -2499,6 +2502,46 @@ mod tests {
                 .filter(|row| row.fraction.is_some())
                 .all(|row| row.gauge_role == Role::Warning && row.deemphasized)
         );
+    }
+
+    #[test]
+    fn matching_opencode_member_reports_keep_separate_rows_and_launch_focus() {
+        for provider in ["opencode", "opencode-go"] {
+            let member = |launch| {
+                let mut source = source(launch, None, &["Allowance"]);
+                source.harness = HarnessKind::Opencode;
+                let account = &mut source.report.accounts[0].account;
+                account.provider_id = provider.into();
+                account.local_id = Some("shared-workspace".into());
+                let selection = &mut source.report.active[0];
+                selection.provider_id = provider.into();
+                selection.local_id = account.local_id.clone();
+                source
+            };
+            let mut state = State::default();
+            state.update(UsageSnapshot {
+                instance_id: "one".into(),
+                revision: 1,
+                sources: vec![member("first"), member("second")],
+            });
+            for (launch, expected) in [("first", [false, true]), ("second", [true, false])] {
+                state.focus(Some(launch));
+                let summary: Vec<_> = state
+                    .summary
+                    .iter()
+                    .filter(|row| row.value == "75%")
+                    .map(|row| row.deemphasized)
+                    .collect();
+                let details: Vec<_> = state
+                    .rows
+                    .iter()
+                    .filter(|row| row.label == "Allowance")
+                    .map(|row| row.deemphasized)
+                    .collect();
+                assert_eq!(summary, expected, "{provider} Summary");
+                assert_eq!(details, expected, "{provider} Details");
+            }
+        }
     }
 
     #[test]

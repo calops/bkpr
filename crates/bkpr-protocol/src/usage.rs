@@ -494,6 +494,19 @@ impl UsageSnapshot {
 }
 
 impl UsageSource {
+    /// Native OpenCode workspace identity, when reported for a Console or Go observation.
+    /// This ID qualifies the observation within this launch; it does not identify a member.
+    pub fn opencode_workspace_id<'a>(&self, account: &'a UsageAccount) -> Option<&'a str> {
+        if self.harness == crate::HarnessKind::Opencode
+            && matches!(account.provider_id.as_str(), "opencode" | "opencode-go")
+            && account.account_id.is_none()
+        {
+            account.local_id.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Order observations by actual sample time, then publisher liveness and stable source identity.
     pub fn freshness_key(&self, observed_at_ms: u64) -> (u64, bool, &str) {
         (observed_at_ms, self.live, &self.launch_id)
