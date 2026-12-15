@@ -20,6 +20,8 @@
     };
     # Keep the distribution's own dependency pins for binary-cache reuse.
     llm-agents.url = "github:numtide/llm-agents.nix/90011236663d4116738fc2d63de6ab64523387b6";
+    # AGY quota reporting needs 1.5.28 or later. Leave the other harnesses pinned.
+    llm-agents-agy.url = "github:numtide/llm-agents.nix/92ed3c3ffc6ce4331415c5167b7f84068b9a4d46";
   };
 
   outputs =
@@ -28,6 +30,7 @@
       nixpkgs,
       rust-overlay,
       llm-agents,
+      llm-agents-agy,
       ...
     }:
     let
@@ -108,7 +111,7 @@
             agents.codex
             agents.omp
             agents.pi
-            agents.antigravity-cli
+            llm-agents-agy.packages.${system}.antigravity-cli
             agents.cursor-agent
             agents.copilot-cli
             pkgs.aider-chat
