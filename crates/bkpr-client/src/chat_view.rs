@@ -26,6 +26,10 @@ use cards::{CardKey, Cards};
 const MAX_NICK: u16 = 24;
 const LIST_MIN_WIDTH: u16 = 55;
 const MAX_COMPLETIONS: usize = 5;
+const MAX_COMPOSER_ROWS: u16 = 10;
+const COMPOSER_PROMPT: &str = "\u{3009}";
+const COMPOSER_REPLY_PROMPT: &str = "\u{21aa}";
+const COMPOSER_FALLBACK_PROMPT: &str = ">";
 
 pub(in crate::app) struct Entry {
     pub(super) message: ChannelMessage,
@@ -187,6 +191,7 @@ pub(super) enum Hit {
     FileAction(CardKey, usize),
     Composer,
     Attach,
+    Send,
     RemoveFile(usize),
     CancelUpload,
     RetryPost,
@@ -210,7 +215,7 @@ impl Paint {
     }
 }
 
-const BUTTON_SLOTS: usize = 5 + MAX_ATTACHMENTS;
+const BUTTON_SLOTS: usize = 6 + MAX_ATTACHMENTS;
 const REMOVE_FILE: &str = "Remove";
 
 const MEMBER_BACK: &str = "Back";
@@ -231,10 +236,11 @@ impl Hit {
             Self::Manage => Some((1, "\u{f0493} Settings")),
             Self::Members => Some((2, "Members")),
             Self::MemberBack => Some((3, MEMBER_BACK)),
-            Self::Attach => Some((4, "Attach")),
+            Self::Attach => Some((4, "\u{f0c6} Attach")),
+            Self::Send => Some((5, "\u{f1d8} Send")),
             Self::CancelUpload => Some((4, "Cancel upload")),
             Self::RetryPost => Some((4, "Retry post")),
-            Self::RemoveFile(index) => Some((5 + index, REMOVE_FILE)),
+            Self::RemoveFile(index) => Some((6 + index, REMOVE_FILE)),
             _ => None,
         }
     }
@@ -351,6 +357,8 @@ pub(super) struct Paint {
     composer_width: u16,
     composer: Option<ComposerPaint>,
     composer_dirty: bool,
+    composer_view: bool,
+    composer_text: Option<ComposerText>,
     upload_progress: Option<UploadProgress>,
     upload_status: Option<Rect>,
     ranges: Vec<Range>,
@@ -389,6 +397,16 @@ struct ComposerPaint {
     input: Rect,
     rows: u16,
     max_rows: u16,
+    min_rows: u16,
+    min_wrap: u16,
+    prompt: &'static str,
+    scrollbar: bool,
+    side_wrap: Option<u16>,
+    layout_width: u16,
+    primary_prompt: &'static str,
+    items: [Option<(Hit, u16)>; 2],
+    controls: [Option<ComposerControl>; 2],
+    fallback_layout: bool,
     focused: bool,
     stable_thread: bool,
 }
@@ -422,6 +440,151 @@ impl ComposerText {
     fn rows(&self, max: u16) -> u16 {
         self.lines.len().max(1).min(usize::from(max)) as u16
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComposerControl {
+    hit: Hit,
+    x: u16,
+    row: u16,
+    width: u16,
+}
+
+struct ComposerMetrics {
+    prompt: &'static str,
+    input_width: u16,
+    wrap_width: u16,
+    scrollbar: bool,
+    rows: u16,
+    min_rows: u16,
+    min_wrap: u16,
+    controls: [Option<ComposerControl>; 2],
+    text: ComposerText,
+    side_wrap: Option<u16>,
+}
+
+fn composer_input_width(
+    width: u16,
+    max_rows: u16,
+    prompt: &'static str,
+    items: [Option<(Hit, u16)>; 2],
+    stacked: bool,
+) -> Option<(u16, u16, u16)> {
+    if width == 0 || max_rows == 0 {
+        return None;
+    }
+    let count = items.iter().flatten().count();
+    if stacked && (count != 2 || max_rows < 2) {
+        return None;
+    }
+    let block = match count {
+        2 if stacked => items.iter().flatten().map(|(_, width)| *width).max()?,
+        2 => {
+            let (_, first) = items[0]?;
+            let (_, second) = items[1]?;
+            first.checked_add(1)?.checked_add(second)?
+        }
+        1 => items.iter().flatten().next()?.1,
+        _ => 0,
+    };
+    let reserve = if block == 0 { 0 } else { block + 2 };
+    let input_width = width.checked_sub(reserve)?;
+    let prompt_width = u16::try_from(text_width(prompt)).ok()?;
+    let base_wrap = input_width.checked_sub(prompt_width.checked_add(2)?)?;
+    let minimum = if block > 0 { 2 } else { 1 };
+    (base_wrap >= minimum).then_some((block, input_width, base_wrap))
+}
+
+fn attempt_composer_layout(
+    width: u16,
+    max_rows: u16,
+    draft: Option<&Draft>,
+    prompt: &'static str,
+    items: [Option<(Hit, u16)>; 2],
+    stacked: bool,
+) -> Option<ComposerMetrics> {
+    let (block, input_width, base_wrap) =
+        composer_input_width(width, max_rows, prompt, items, stacked)?;
+    let count = items.iter().flatten().count();
+    let min_rows = if stacked { 2 } else { 1 };
+    let min_wrap = if block > 0 { 2 } else { 1 };
+    let wide = draft.is_some_and(Draft::has_wide_grapheme);
+    let required_wrap = if wide { min_wrap.max(2) } else { min_wrap };
+    let scrollbar = if draft.is_some_and(|draft| !draft.fits_rows(base_wrap, max_rows)) {
+        let narrowed = base_wrap.saturating_sub(1);
+        if narrowed < min_wrap {
+            return None;
+        }
+        narrowed >= required_wrap || base_wrap < required_wrap
+    } else {
+        false
+    };
+    let wrap_width = if scrollbar {
+        base_wrap.saturating_sub(1)
+    } else {
+        base_wrap
+    };
+    if wrap_width < required_wrap {
+        return None;
+    }
+    let text = ComposerText::new(draft, wrap_width);
+    let rows = text.rows(max_rows).max(min_rows);
+    let mut controls = [None; 2];
+    let right = width - 1;
+    if count == 2 {
+        let x = right - block;
+        if stacked {
+            for (slot, item) in items.iter().enumerate() {
+                if let Some((hit, _)) = item {
+                    controls[slot] = Some(ComposerControl {
+                        hit: *hit,
+                        x,
+                        row: slot as u16,
+                        width: block,
+                    });
+                }
+            }
+        } else {
+            let (first_hit, first_width) = items[0]?;
+            controls[0] = Some(ComposerControl {
+                hit: first_hit,
+                x,
+                row: 0,
+                width: first_width,
+            });
+            if let Some((hit, width)) = items[1] {
+                controls[1] = Some(ComposerControl {
+                    hit,
+                    x: x + first_width + 1,
+                    row: 0,
+                    width,
+                });
+            }
+        }
+    } else if count == 1 {
+        let (slot, (hit, button_width)) = items
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| item.map(|value| (index, value)))?;
+        controls[slot] = Some(ComposerControl {
+            hit,
+            x: right - button_width,
+            row: 0,
+            width: button_width,
+        });
+    }
+    Some(ComposerMetrics {
+        prompt,
+        input_width,
+        wrap_width,
+        scrollbar,
+        rows,
+        min_rows,
+        min_wrap,
+        controls,
+        text,
+        side_wrap: None,
+    })
 }
 
 fn draft_affects_thread(draft: Option<&Draft>) -> bool {
@@ -465,6 +628,8 @@ impl Default for Paint {
             composer_width: 1,
             composer: None,
             composer_dirty: false,
+            composer_view: false,
+            composer_text: None,
             upload_progress: None,
             upload_status: None,
             ranges: Vec::new(),
@@ -564,6 +729,11 @@ impl Paint {
         self.composer_width
     }
 
+    /// Whether the composer viewport currently overflows and draws a scrollbar.
+    pub(super) fn composer_scrollable(&self) -> bool {
+        self.composer.is_some_and(|composer| composer.scrollbar)
+    }
+
     /// Whether the painted composer has space to inspect staged file rows.
     pub(super) fn file_rows_visible(&self) -> bool {
         self.composer.is_some_and(|composer| {
@@ -618,6 +788,8 @@ impl Paint {
         self.composer_width = 1;
         self.composer = None;
         self.composer_dirty = false;
+        self.composer_view = false;
+        self.composer_text = None;
         self.upload_status = None;
         self.ranges.clear();
         self.rendered.clear();
@@ -826,6 +998,60 @@ impl HistoryRow {
 }
 
 impl Chat {
+    /// Whether the captured pointer press belongs to the Send button.
+    pub(in crate::app) fn pressed_send(&self) -> bool {
+        self.paint
+            .button_press
+            .is_some_and(|(_, hit)| hit == Hit::Send)
+    }
+
+    /// Build the deferred draft movement for a wheel notch over an overflowing composer.
+    pub(in crate::app) fn composer_scroll_edit(
+        &self,
+        x: u16,
+        y: u16,
+        button: bkpr_protocol::MouseButton,
+        read_only: bool,
+    ) -> Option<super::ComposerEdit<'static>> {
+        use bkpr_protocol::MouseButton as B;
+        if !matches!(button, B::WheelUp | B::WheelDown)
+            || self.paint.hit(x, y) != Some(Hit::Composer)
+            || !self.paint.composer_scrollable()
+            || !self.can_target_draft(read_only)
+        {
+            return None;
+        }
+        let width = usize::from(self.paint.composer_width());
+        let rows = self
+            .paint
+            .composer
+            .map_or(1, |composer| usize::from(composer.rows));
+        let delta = if button == B::WheelUp { -1 } else { 1 };
+        Some(super::ComposerEdit::Wheel(width, rows, delta))
+    }
+
+    /// Apply a wheel notch over an overflowing composer without rebuilding chat history.
+    pub(in crate::app) fn composer_wheel(
+        &mut self,
+        x: u16,
+        y: u16,
+        button: bkpr_protocol::MouseButton,
+        read_only: bool,
+    ) -> bool {
+        let Some(edit) = self.composer_scroll_edit(x, y, button, read_only) else {
+            return false;
+        };
+        let super::ComposerEdit::Wheel(width, rows, delta) = edit else {
+            return false;
+        };
+        if let Some(draft) = self.draft()
+            && draft.scroll_vertical(width, rows, delta)
+        {
+            self.redraw_composer_view();
+        }
+        true
+    }
+
     /// Absolute bounds of the painted composer, with chat overlays excluded.
     pub(in crate::app) fn composer_drop_rect(&self) -> Option<Rect> {
         if !self.can_target_draft(false) {
@@ -909,6 +1135,12 @@ impl Chat {
     /// Repaint the draft without rebuilding the thread when its layout is unchanged.
     pub(super) fn redraw_composer(&mut self) {
         self.paint.composer_dirty = true;
+        self.paint.composer_view = false;
+    }
+
+    fn redraw_composer_view(&mut self) {
+        self.paint.composer_dirty = true;
+        self.paint.composer_view = true;
     }
 
     pub(in crate::app) fn hover_channel(&mut self, pointer: Option<(u16, u16)>) {
@@ -990,6 +1222,10 @@ impl Chat {
             use crate::keyguide::ChatAction;
             match hit {
                 Hit::Attach => self.start_attach(read_only),
+                Hit::Send if self.supports(ChatAction::Send, read_only) => {
+                    self.redraw();
+                    return self.send(false);
+                }
                 Hit::RemoveFile(index) => self.remove_draft_file(index, read_only),
                 Hit::CancelUpload if self.supports(ChatAction::CancelUpload, read_only) => {
                     self.cancel_composer_upload();
@@ -1393,7 +1629,6 @@ impl Chat {
             focused,
             backgrounds,
         };
-        let mut composer_text = None;
         let progress = self.upload_progress();
         if self.paint.key == Some(key)
             && (self.paint.upload_progress == progress
@@ -1416,22 +1651,142 @@ impl Chat {
                 .active
                 .as_ref()
                 .and_then(|active| self.drafts.get(&active.id));
+            if self.paint.composer_view
+                && let Some(composer) = self
+                    .paint
+                    .composer
+                    .filter(|composer| composer.stable_thread)
+                && !draft_affects_thread(draft)
+                && let Some(mut text) = self.paint.composer_text.take()
+            {
+                text.caret = text
+                    .lines
+                    .partition_point(|line| {
+                        line.start <= draft.map_or(0, |draft| draft.input.cursor)
+                    })
+                    .saturating_sub(1);
+                let paint = &mut self.paint;
+                clear(&mut paint.surface.frame, composer.input);
+                paint.fill_card(theme, composer.input, backgrounds[1]);
+                paint_composer(paint, theme, backgrounds[1], composer, draft, &text);
+                paint.composer_dirty = false;
+                paint.composer_view = false;
+                paint.composer_text = Some(text);
+                return;
+            }
             if let Some(composer) = self
                 .paint
                 .composer
                 .filter(|composer| composer.stable_thread)
                 && !draft_affects_thread(draft)
             {
-                let text = ComposerText::new(draft, self.paint.composer_width);
-                if text.rows(composer.max_rows) == composer.rows {
+                let mut wrap_width = self.paint.composer_width;
+                let mut updated = composer;
+                let mut text = None;
+                let mut local = false;
+                if composer.fallback_layout {
+                    let current = resolve_composer_layout(
+                        composer.layout_width,
+                        composer.max_rows,
+                        draft,
+                        composer.primary_prompt,
+                        composer.items,
+                    );
+                    let same = current.prompt == composer.prompt
+                        && current.input_width == composer.input.width
+                        && current.wrap_width == self.paint.composer_width
+                        && current.scrollbar == composer.scrollbar
+                        && current.rows == composer.rows
+                        && current.min_rows == composer.min_rows
+                        && current.min_wrap == composer.min_wrap
+                        && current.side_wrap == composer.side_wrap
+                        && current.controls == composer.controls;
+                    if same {
+                        wrap_width = current.wrap_width;
+                        text = Some(current.text);
+                        local = true;
+                    }
+                } else {
+                    let current = ComposerText::new(draft, wrap_width);
+                    let raw_rows = current.rows(composer.max_rows);
+                    let rows = raw_rows.max(composer.min_rows);
+                    let scrollbar = current.lines.len().max(1) > usize::from(rows);
+                    let side = raw_rows < composer.min_rows
+                        && composer.side_wrap.is_some_and(|width| {
+                            draft.is_none_or(|draft| draft.fits_rows(width, 1))
+                        });
+                    local = rows == composer.rows
+                        && !side
+                        && !(wrap_width < 2 && draft.is_some_and(Draft::has_wide_grapheme));
+                    let mut candidate_text = Some(current);
+                    let mut candidate_scrollbar = scrollbar;
+                    if local && scrollbar == composer.scrollbar {
+                        if composer.scrollbar
+                            && draft.is_none_or(|draft| {
+                                draft.fits_rows(wrap_width.saturating_add(1), composer.rows)
+                            })
+                        {
+                            let next_width = wrap_width.saturating_add(1);
+                            let candidate = ComposerText::new(draft, next_width);
+                            let candidate_rows =
+                                candidate.rows(composer.max_rows).max(composer.min_rows);
+                            let candidate_scroll =
+                                candidate.lines.len().max(1) > usize::from(candidate_rows);
+                            if candidate_rows == composer.rows && !candidate_scroll {
+                                wrap_width = next_width;
+                                candidate_text = Some(candidate);
+                                candidate_scrollbar = false;
+                            } else {
+                                local = false;
+                            }
+                        }
+                    } else if local {
+                        let next_width = if scrollbar {
+                            wrap_width.saturating_sub(1)
+                        } else {
+                            wrap_width.saturating_add(1)
+                        };
+                        if next_width < composer.min_wrap
+                            || (next_width < 2 && draft.is_some_and(Draft::has_wide_grapheme))
+                        {
+                            local = false;
+                        } else {
+                            let candidate = ComposerText::new(draft, next_width);
+                            let candidate_rows =
+                                candidate.rows(composer.max_rows).max(composer.min_rows);
+                            let candidate_scroll =
+                                candidate.lines.len().max(1) > usize::from(candidate_rows);
+                            if candidate_rows == composer.rows
+                                && candidate_scroll != composer.scrollbar
+                            {
+                                wrap_width = next_width;
+                                candidate_text = Some(candidate);
+                                candidate_scrollbar = candidate_scroll;
+                            } else {
+                                local = false;
+                            }
+                        }
+                    }
+                    if local {
+                        updated.scrollbar = candidate_scrollbar;
+                        text = candidate_text;
+                    }
+                }
+                if local {
+                    let text = text.expect("resolved composer text");
                     let paint = &mut self.paint;
+                    if updated.scrollbar != composer.scrollbar {
+                        paint.composer_width = wrap_width;
+                        paint.composer = Some(updated);
+                    }
                     clear(&mut paint.surface.frame, composer.input);
                     paint.fill_card(theme, composer.input, backgrounds[1]);
-                    paint_composer(paint, theme, backgrounds[1], composer, draft, &text);
+                    paint_composer(paint, theme, backgrounds[1], updated, draft, &text);
                     paint.composer_dirty = false;
+                    paint.composer_view = false;
+                    paint.composer_text = Some(text);
                     return;
                 }
-                composer_text = Some(text);
             }
         }
         let geometry_changed = self.paint.outer != outer || self.paint.surface.frame.size != size;
@@ -1442,7 +1797,7 @@ impl Chat {
         let old_history = self.paint.history;
         self.paint.begin(key, theme);
         self.paint.upload_progress = progress;
-        let composer_text = self.paint_contents(screen, key, theme, composer_text);
+        let composer_text = self.paint_contents(screen, key, theme);
         self.paint.cards.discard_hidden_focus();
         if let Some(text) = composer_text {
             let draft = self
@@ -1454,6 +1809,7 @@ impl Chat {
             composer.focused &= paint.cards.focus.is_none();
             paint.composer = Some(composer);
             paint_composer(paint, theme, backgrounds[1], composer, draft, &text);
+            paint.composer_text = Some(text);
         }
         self.mount_picker(theme, backgrounds[0]);
         if geometry_changed
@@ -1529,7 +1885,6 @@ impl Chat {
         screen: Size,
         key: PaintKey,
         theme: &Theme,
-        composer_text: Option<ComposerText>,
     ) -> Option<ComposerText> {
         let PaintKey {
             outer,
@@ -1556,6 +1911,9 @@ impl Chat {
         } else {
             None
         };
+        let send = self
+            .supports(ChatAction::Send, read_only)
+            .then_some(Hit::Send);
         let paint = &mut self.paint;
         if let Some(active) = &mut self.active {
             active.history.visible_through = 0;
@@ -1923,11 +2281,6 @@ impl Chat {
         };
         let history_indent = if has_composer { 0 } else { button_width };
         let available_width = composer_columns.saturating_sub(button_width + composer_padding);
-        let primary = primary.and_then(|hit| {
-            let width = Button::new(hit.button()?.1).width();
-            (available_width >= width + 5).then_some((hit, width))
-        });
-        let control_width = primary.map_or(0, |(_, width)| width + 1);
         let available_rows = if has_composer {
             size.rows - 1 - status_rows - 2 * inset - history_inset
         } else {
@@ -1935,12 +2288,78 @@ impl Chat {
         };
         let file_count = draft.map_or(0, |draft| draft.files.len());
         let file_rows = (file_count as u16).min(available_rows.saturating_sub(1));
-        let max_composer_rows = 4.min(available_rows - file_rows);
-        paint.composer_width = available_width.saturating_sub(control_width + 3).max(1);
-        let composer_text = composer_text.unwrap_or_else(|| {
-            ComposerText::new(draft.filter(|_| has_composer), paint.composer_width)
-        });
-        let composer_rows = composer_text.rows(max_composer_rows);
+        let composer_draft = draft.filter(|_| has_composer);
+        let max_composer_rows = if has_composer {
+            let mut limit = MAX_COMPOSER_ROWS.min(available_rows - file_rows);
+            if composer_draft.is_some_and(|draft| draft.completion.is_some()) {
+                let needed = 2 + status_rows;
+                let mut outer = 0;
+                while outer <= size.rows {
+                    let height = if inset != 0 {
+                        crate::controller::content(Rect {
+                            x: 0,
+                            y: 0,
+                            width: thread_column.width,
+                            height: outer,
+                        })
+                        .height
+                    } else {
+                        outer
+                    };
+                    if height >= needed {
+                        break;
+                    }
+                    outer += 1;
+                }
+                let room = size
+                    .rows
+                    .saturating_add(inset)
+                    .saturating_sub(2 * inset + file_rows + outer);
+                limit = limit.min(room.max(1));
+            }
+            limit
+        } else {
+            0
+        };
+        let mut items = [None; 2];
+        if let Some(hit) = primary {
+            items[0] = hit
+                .button()
+                .map(|(_, label)| (hit, Button::new(label).width()));
+        }
+        if let Some(hit) = send {
+            items[1] = hit
+                .button()
+                .map(|(_, label)| (hit, Button::new(label).width()));
+        }
+        let reply = composer_draft.is_some_and(|draft| draft.reply_to.is_some());
+        let primary_prompt = if reply {
+            COMPOSER_REPLY_PROMPT
+        } else {
+            COMPOSER_PROMPT
+        };
+        let metrics = resolve_composer_layout(
+            available_width,
+            max_composer_rows,
+            composer_draft,
+            primary_prompt,
+            items,
+        );
+        let ComposerMetrics {
+            prompt,
+            input_width,
+            wrap_width,
+            scrollbar,
+            rows: composer_rows,
+            min_rows,
+            min_wrap,
+            controls,
+            text: composer_text,
+            side_wrap,
+        } = metrics;
+        let fallback_layout = controls.iter().flatten().count() < items.iter().flatten().count()
+            || prompt != primary_prompt;
+        paint.composer_width = wrap_width;
         let composer_height = composer_rows + file_rows;
         let composer_at = size.rows - composer_height - 2 * inset;
         let (thread_outer, composer_outer) = if inset != 0 {
@@ -2176,12 +2595,22 @@ impl Chat {
             let composer = ComposerPaint {
                 area,
                 input: Rect {
-                    width: area.width - control_width,
+                    width: input_width,
                     height: composer_rows,
                     ..area
                 },
                 rows: composer_rows,
                 max_rows: max_composer_rows,
+                min_rows,
+                min_wrap,
+                prompt,
+                scrollbar,
+                side_wrap,
+                layout_width: available_width,
+                primary_prompt,
+                items,
+                controls,
+                fallback_layout,
                 focused: focused && !self.sends.contains_key(&active.id),
                 stable_thread: !draft_affects_thread(draft),
             };
@@ -2195,8 +2624,11 @@ impl Chat {
                     Some(composer_background),
                 );
             }
-            if let Some((hit, width)) = primary {
-                paint.target(row(area.x + area.width - width, area.y, width), hit);
+            for control in controls.iter().flatten() {
+                paint.target(
+                    row(area.x + control.x, area.y + control.row, control.width),
+                    control.hit,
+                );
             }
             if let Some(draft) = draft.filter(|_| file_rows > 0) {
                 let rows = usize::from(file_rows);
@@ -2390,6 +2822,130 @@ fn first_file_row(count: usize, rows: usize, selected: Option<usize>) -> usize {
         .min(count.saturating_sub(rows))
 }
 
+fn resolve_composer_layout(
+    available_width: u16,
+    max_composer_rows: u16,
+    composer_draft: Option<&Draft>,
+    primary_prompt: &'static str,
+    items: [Option<(Hit, u16)>; 2],
+) -> ComposerMetrics {
+    let resolve = |prompt: &'static str| -> Option<ComposerMetrics> {
+        if items[0].is_some() && items[1].is_some() {
+            if max_composer_rows >= 2 {
+                let side_wrap =
+                    composer_input_width(available_width, max_composer_rows, prompt, items, false)
+                        .map(|(_, _, wrap)| wrap);
+                if let Some(side_wrap) = side_wrap
+                    && composer_draft.is_none_or(|draft| draft.fits_one_line(side_wrap))
+                    && let Some(side) = attempt_composer_layout(
+                        available_width,
+                        max_composer_rows,
+                        composer_draft,
+                        prompt,
+                        items,
+                        false,
+                    )
+                {
+                    return Some(side);
+                }
+                if let Some(mut stacked) = attempt_composer_layout(
+                    available_width,
+                    max_composer_rows,
+                    composer_draft,
+                    prompt,
+                    items,
+                    true,
+                ) {
+                    stacked.side_wrap = side_wrap;
+                    return Some(stacked);
+                }
+                if let Some(side) = attempt_composer_layout(
+                    available_width,
+                    max_composer_rows,
+                    composer_draft,
+                    prompt,
+                    items,
+                    false,
+                ) {
+                    return Some(side);
+                }
+            } else if let Some(side) = attempt_composer_layout(
+                available_width,
+                max_composer_rows,
+                composer_draft,
+                prompt,
+                items,
+                false,
+            ) {
+                return Some(side);
+            }
+            for single in [[items[0], None], [None, items[1]]] {
+                if let Some(one) = attempt_composer_layout(
+                    available_width,
+                    max_composer_rows,
+                    composer_draft,
+                    prompt,
+                    single,
+                    false,
+                ) {
+                    return Some(one);
+                }
+            }
+        } else if let Some(one) = attempt_composer_layout(
+            available_width,
+            max_composer_rows,
+            composer_draft,
+            prompt,
+            items,
+            false,
+        ) {
+            return Some(one);
+        }
+        None
+    };
+    resolve(primary_prompt)
+        .or_else(|| {
+            (primary_prompt != COMPOSER_FALLBACK_PROMPT)
+                .then(|| resolve(COMPOSER_FALLBACK_PROMPT))
+                .flatten()
+        })
+        .or_else(|| {
+            attempt_composer_layout(
+                available_width,
+                max_composer_rows,
+                composer_draft,
+                primary_prompt,
+                [None, None],
+                false,
+            )
+        })
+        .or_else(|| {
+            attempt_composer_layout(
+                available_width,
+                max_composer_rows,
+                composer_draft,
+                COMPOSER_FALLBACK_PROMPT,
+                [None, None],
+                false,
+            )
+        })
+        .unwrap_or_else(|| {
+            let text = ComposerText::new(composer_draft, 1);
+            ComposerMetrics {
+                prompt: COMPOSER_FALLBACK_PROMPT,
+                input_width: available_width,
+                wrap_width: 1,
+                scrollbar: false,
+                rows: text.rows(max_composer_rows),
+                min_rows: 1,
+                min_wrap: 1,
+                controls: [None; 2],
+                text,
+                side_wrap: None,
+            }
+        })
+}
+
 fn paint_composer(
     paint: &mut Paint,
     theme: &Theme,
@@ -2405,25 +2961,48 @@ fn paint_composer(
         ..
     } = composer.input;
     let caret = draft_text.caret;
-    let visible_from = caret.saturating_sub(usize::from(composer.rows - 1));
-    let prompt = if draft.is_some_and(|draft| draft.reply_to.is_some()) {
-        "↪"
-    } else {
-        "›"
-    };
-    let lead = if columns > 1 && text_width(prompt) == 1 {
-        prompt
-    } else {
-        ">"
-    };
+    let visible_from = draft.map_or(0, |draft| {
+        draft.scroll_offset(
+            draft_text.lines.len().max(1),
+            caret,
+            usize::from(composer.rows).max(1),
+        )
+    });
+    let prompt = composer.prompt;
+    let prompt_width = text_width(prompt).min(usize::from(columns)) as u16;
     paint.card_line(
         theme,
-        row(left, top, 1.min(columns)),
-        lead,
+        row(left, top, prompt_width),
+        prompt,
         Role::Accent,
         false,
         background,
     );
+    let scrollbar = u16::from(composer.scrollbar);
+    let text_left = left.saturating_add(prompt_width).saturating_add(1);
+    let text_columns =
+        columns.saturating_sub(prompt_width.saturating_add(1).saturating_add(scrollbar));
+    if composer.scrollbar && columns > 0 {
+        let total = draft_text.lines.len().max(1);
+        let visible = usize::from(composer.rows);
+        if let Some(thumb) =
+            bkpr_tui_framework::scrollbar_thumb(composer.rows, total, visible, visible_from)
+        {
+            let track = left + columns - 1;
+            let thumb_style = card_style(theme, Role::Base, background);
+            let track_style = card_style(theme, Role::Muted, background);
+            for index in 0..composer.rows {
+                let (glyph, style) = if thumb.contains(&index) {
+                    ("┃", &thumb_style)
+                } else {
+                    ("│", &track_style)
+                };
+                let y = top + index;
+                text(&mut paint.surface.frame, track, y, glyph, false);
+                style_cells(&mut paint.surface.frame, track, y, 1, style);
+            }
+        }
+    }
     if let Some(draft) = draft {
         let mention_style = card_style(theme, Role::Secondary, background);
         for (i, line) in draft_text
@@ -2434,7 +3013,7 @@ fn paint_composer(
             .take(composer.rows.into())
         {
             let y = top + (i - visible_from) as u16;
-            let bounds = row(left.saturating_add(2), y, columns.saturating_sub(2));
+            let bounds = row(text_left, y, text_columns);
             paint.card_line(
                 theme,
                 bounds,
@@ -2453,7 +3032,8 @@ fn paint_composer(
             }
         }
     }
-    if composer.focused && columns > 2 {
+    let caret_row = caret.saturating_sub(visible_from);
+    if composer.focused && text_columns > 0 && caret_row < usize::from(composer.rows) {
         let col = draft
             .and_then(|draft| {
                 draft_text
@@ -2463,8 +3043,8 @@ fn paint_composer(
             })
             .unwrap_or(0);
         paint.surface.frame.cursor = Cursor {
-            x: left + 2 + col.min(usize::from(columns - 3)) as u16,
-            y: top + (caret - visible_from) as u16,
+            x: text_left + col.min(usize::from(text_columns.saturating_sub(1))) as u16,
+            y: top + caret_row as u16,
             visible: true,
             blinking: false,
             shape: CursorShape::Bar,
@@ -2946,6 +3526,28 @@ mod tests {
                 unread_attention_count: 0,
             },
         )]));
+    }
+
+    fn hit_rect(chat: &Chat, hit: Hit) -> Option<Rect> {
+        chat.paint
+            .hits
+            .iter()
+            .find_map(|&(rect, candidate)| (candidate == hit).then_some(rect))
+    }
+
+    fn paint_plain_buttons(chat: &mut Chat, theme: &Theme) {
+        let size = chat.surface().frame.size;
+        let mut effects = graphics_frame(size);
+        let mut graphics = crate::chrome_graphics::ChromeGraphics::new(None).unwrap();
+        graphics.set_enabled(false);
+        chat.paint_buttons(&mut effects, theme, &graphics);
+    }
+
+    fn rect_text(frame: &Frame, rect: Rect) -> String {
+        frame.rows[usize::from(rect.y)].cells[usize::from(rect.x)..usize::from(rect.x + rect.width)]
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect()
     }
 
     fn paint_thread(chat: &mut Chat, size: Size, theme: &Theme) {
@@ -4159,6 +4761,500 @@ mod tests {
     }
 
     #[test]
+    fn composer_buttons_are_side_by_side_on_one_line_and_aligned_when_stacked() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = size();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, 1);
+        let area = composer.area;
+        let attach = hit_rect(&chat, Hit::Attach).expect("attach button");
+        let send = hit_rect(&chat, Hit::Send).expect("send button");
+        assert_eq!(attach.y, area.y);
+        assert_eq!(send.y, area.y);
+        assert!(attach.x < send.x);
+        assert_eq!(send.x, attach.x + attach.width + 1);
+        assert_eq!(send.x + send.width + 1, area.x + area.width);
+        assert_eq!(attach.x, composer.input.x + composer.input.width + 1);
+        paint_plain_buttons(&mut chat, &theme);
+        let frame = &chat.surface().frame;
+        let attach_label = rect_text(frame, attach);
+        let send_label = rect_text(frame, send);
+        assert!(attach_label.contains('\u{f0c6}') && attach_label.contains("Attach"));
+        assert!(send_label.contains('\u{f1d8}') && send_label.contains("Send"));
+
+        chat.paste("first line\nsecond line", false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, 2);
+        let area = composer.area;
+        let attach = hit_rect(&chat, Hit::Attach).expect("attach button");
+        let send = hit_rect(&chat, Hit::Send).expect("send button");
+        assert_eq!(attach.y, area.y);
+        assert_eq!(send.y, attach.y + 1);
+        assert_eq!(attach.x, send.x);
+        assert_eq!(attach.width, send.width);
+        assert_eq!(
+            send.y + send.height,
+            composer.input.y + composer.input.height
+        );
+        assert_eq!(send.x + send.width + 1, area.x + area.width);
+        paint_plain_buttons(&mut chat, &theme);
+        let frame = &chat.surface().frame;
+        assert!(rect_text(frame, attach).contains('\u{f0c6}'));
+        assert!(rect_text(frame, send).contains('\u{f1d8}'));
+
+        {
+            let draft = chat.draft().unwrap();
+            draft.edit(bkpr_tui_framework::EditAction::Clear);
+            draft.insert("short", false);
+        }
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, 1);
+        let attach = hit_rect(&chat, Hit::Attach).expect("attach button");
+        let send = hit_rect(&chat, Hit::Send).expect("send button");
+        assert_eq!(attach.y, send.y);
+        assert!(attach.x < send.x);
+    }
+
+    #[test]
+    fn composer_grows_to_ten_rows_scrolls_with_a_scrollbar_and_keeps_the_caret_visible() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = size();
+        chat.paste("0\n1\n2\n3\n4\n5\n6\n7", false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, 8);
+        assert!(!composer.scrollbar);
+
+        chat.paste("\n8\n9", false);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(!composer.scrollbar);
+
+        chat.paste("\n10\n11", false);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(composer.scrollbar);
+        let input = composer.input;
+        let track = input.x + input.width - 1;
+        let glyphs = |chat: &Chat, input: Rect| -> String {
+            (input.y..input.y + input.height)
+                .map(|y| {
+                    chat.surface().frame.rows[usize::from(y)].cells[usize::from(track)]
+                        .text
+                        .as_str()
+                })
+                .collect()
+        };
+        let initial = glyphs(&chat, input);
+        assert!(initial.contains('┃'));
+        assert!(initial.contains('│'));
+        let cursor = &chat.surface().frame.cursor;
+        assert!(cursor.visible);
+        assert!((input.y..input.y + input.height).contains(&cursor.y));
+        assert!(cursor.x < track);
+
+        for _ in 0..4 {
+            assert!(matches!(chat.key(&key("ArrowUp"), false), Effect::None));
+        }
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        let moved = glyphs(&chat, composer.input);
+        assert_ne!(moved, initial);
+        let cursor = &chat.surface().frame.cursor;
+        assert!(cursor.visible);
+        assert!((composer.input.y..composer.input.y + composer.input.height).contains(&cursor.y));
+    }
+
+    #[test]
+    fn composer_wide_chevron_moves_with_the_first_line_as_the_box_grows() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = size();
+        paint_thread(&mut chat, screen, &theme);
+        let first = chat.paint.composer.unwrap();
+        assert_eq!(text_width(first.prompt), 2);
+        let frame = &chat.surface().frame;
+        let prompt = &frame.rows[usize::from(first.input.y)].cells[usize::from(first.input.x)];
+        assert_eq!(prompt.text, COMPOSER_PROMPT);
+        assert_eq!(prompt.width, 2);
+        assert_eq!(
+            frame.rows[usize::from(first.input.y)].cells[usize::from(first.input.x + 1)].width,
+            0
+        );
+        assert_eq!(frame.cursor.x, first.input.x + 3);
+        assert_eq!(frame.cursor.y, first.input.y);
+
+        chat.paste("one\ntwo\nthree\nfour", false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let grown = chat.paint.composer.unwrap();
+        assert_eq!(grown.rows, 4);
+        assert!(grown.input.y < first.input.y);
+        let frame = &chat.surface().frame;
+        let prompt = &frame.rows[usize::from(grown.input.y)].cells[usize::from(grown.input.x)];
+        assert_eq!(prompt.text, COMPOSER_PROMPT);
+        assert_eq!(prompt.width, 2);
+        assert_eq!(frame.cursor.y, grown.input.y + 3);
+    }
+
+    #[test]
+    fn composer_send_button_submits_and_respects_empty_and_read_only_states() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.paste("hello", false);
+        chat.redraw();
+        let theme = Theme::default();
+        paint_thread(&mut chat, size(), &theme);
+        let send = hit_rect(&chat, Hit::Send).expect("send button");
+        chat.update_button_pointer(Some((send.x, send.y)));
+        assert!(chat.press_button());
+        let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
+            chat.release_button(false)
+        else {
+            panic!("send button must submit the draft");
+        };
+        assert_eq!(post.text, "hello");
+
+        let mut empty = Chat::default();
+        open_channel(&mut empty, 0);
+        paint_thread(&mut empty, size(), &theme);
+        let send = hit_rect(&empty, Hit::Send).expect("send button");
+        empty.update_button_pointer(Some((send.x, send.y)));
+        assert!(empty.press_button());
+        assert!(matches!(empty.release_button(false), Effect::None));
+        assert_eq!(
+            empty.current_draft().unwrap().error.as_deref(),
+            Some("Write a message or attach a file first")
+        );
+
+        let mut read_only = Chat::default();
+        open_channel(&mut read_only, 0);
+        let screen = size();
+        read_only.paint(
+            Rect {
+                width: screen.cols,
+                height: screen.rows,
+                ..Rect::default()
+            },
+            screen,
+            &theme,
+            true,
+            false,
+            true,
+            BACKGROUNDS,
+        );
+        assert!(read_only.paint.composer.is_none());
+        assert!(!read_only.paint.has_hit(Hit::Attach));
+        assert!(!read_only.paint.has_hit(Hit::Send));
+    }
+
+    #[test]
+    fn composer_fast_path_drops_the_scrollbar_when_unreserved_width_fits() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = size();
+        chat.paste("first\nsecond", false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let wrap = usize::from(chat.paint.composer_width());
+        assert!(wrap > 10);
+        {
+            let draft = chat.draft().unwrap();
+            draft.edit(bkpr_tui_framework::EditAction::Clear);
+            draft.insert(&"x".repeat(10 * wrap + 1), false);
+        }
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(composer.scrollbar);
+        assert_eq!(usize::from(chat.paint.composer_width()), wrap - 1);
+
+        chat.draft()
+            .unwrap()
+            .edit(bkpr_tui_framework::EditAction::Backspace);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(!composer.scrollbar);
+        assert_eq!(usize::from(chat.paint.composer_width()), wrap);
+        let input = composer.input;
+        assert!(
+            chat.surface().frame.rows[usize::from(input.y)].cells
+                [usize::from(input.x)..usize::from(input.x + input.width)]
+                .iter()
+                .any(|cell| cell.text == "x")
+        );
+    }
+
+    #[test]
+    fn narrow_overflowing_composer_keeps_wide_glyphs_visible() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 36,
+            rows: 18,
+            ..size()
+        };
+        chat.paste(&"界".repeat(45), false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(composer.scrollbar);
+        let input = composer.input;
+        assert!(
+            (input.y..input.y + input.height).any(|y| {
+                chat.surface().frame.rows[usize::from(y)].cells
+                    [usize::from(input.x)..usize::from(input.x + input.width)]
+                    .iter()
+                    .any(|cell| cell.text == "界")
+            }),
+            "wide glyphs disappeared in the narrow scrollable composer"
+        );
+    }
+
+    #[test]
+    fn composer_completion_reserves_room_and_hides_send_until_resolved() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 80,
+            rows: 14,
+            ..size()
+        };
+        chat.paste("0\n1\n2\n3\n4\n5\n6\n7\n8\n", false);
+        chat.active.as_mut().unwrap().members.ready = true;
+        chat.draft().unwrap().insert("@", true);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        assert!(chat.current_draft().unwrap().completion.is_some());
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, 9);
+        assert!(chat.paint.mention_visible);
+        assert!(!chat.paint.has_hit(Hit::Send));
+        let frame = &chat.surface().frame;
+        assert!(frame.rows.iter().any(|row| {
+            row.cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+                .contains("No matching eligible agents")
+        }));
+
+        chat.key(&key("Escape"), false);
+        paint_thread(&mut chat, screen, &theme);
+        assert_eq!(chat.paint.composer.unwrap().rows, MAX_COMPOSER_ROWS);
+        assert!(chat.paint.has_hit(Hit::Send));
+    }
+
+    #[test]
+    fn composer_prompt_fallback_returns_when_editing_frees_space() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        file_rows(&mut chat, &["0", "1", "2", "3", "4", "5", "6", "7"]);
+        chat.paste(&format!("{}abc", "ab\n".repeat(9)), false);
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 30,
+            rows: 24,
+            ..size()
+        };
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.prompt, COMPOSER_FALLBACK_PROMPT);
+        assert!(composer.fallback_layout);
+        assert_eq!(composer.controls.iter().flatten().count(), 1);
+
+        chat.draft()
+            .unwrap()
+            .edit(bkpr_tui_framework::EditAction::Backspace);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.prompt, COMPOSER_PROMPT);
+        assert!(!composer.fallback_layout);
+    }
+
+    #[test]
+    fn narrow_reply_prompt_survives_when_buttons_do_not_fit() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.paste("reply", false);
+        chat.draft().unwrap().reply_to = Some(MessageId("target".into()));
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 28,
+            rows: 18,
+            ..size()
+        };
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.prompt, COMPOSER_REPLY_PROMPT);
+        assert_eq!(composer.controls.iter().flatten().count(), 0);
+        assert!(composer.fallback_layout);
+    }
+
+    #[test]
+    fn narrow_wide_glyph_composer_keeps_a_real_caret_cell() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 9,
+            rows: 18,
+            ..size()
+        };
+        chat.paste(&"界".repeat(11), false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        let frame = &chat.surface().frame;
+        assert!(frame.cursor.visible);
+        let cell = &frame.rows[usize::from(frame.cursor.y)].cells[usize::from(frame.cursor.x)];
+        assert_ne!(
+            cell.width, 0,
+            "the caret cannot land on a wide glyph continuation cell"
+        );
+        let input = composer.input;
+        assert!(
+            (input.y..input.y + input.height).any(|y| {
+                frame.rows[usize::from(y)].cells
+                    [usize::from(input.x)..usize::from(input.x + input.width)]
+                    .iter()
+                    .any(|cell| cell.text == "界")
+            }),
+            "wide glyphs disappeared in the narrow scrollable composer"
+        );
+    }
+
+    #[test]
+    fn composer_wheel_scrolls_the_viewport_while_the_caret_stays_visible() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.paste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11", false);
+        chat.draft().unwrap().input.cursor = "0\n".len();
+        let theme = Theme::default();
+        let screen = size();
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(composer.scrollbar);
+        let point = (composer.input.x, composer.input.y);
+        assert!(chat.composer_wheel(
+            point.0,
+            point.1,
+            bkpr_protocol::MouseButton::WheelDown,
+            false
+        ));
+        assert_eq!(chat.draft().unwrap().scroll, 1);
+        assert_eq!(chat.draft().unwrap().input.cursor, "0\n".len());
+        paint_thread(&mut chat, screen, &theme);
+        let row = &chat.surface().frame.rows[usize::from(composer.input.y)];
+        let visible: String = row.cells
+            [usize::from(composer.input.x)..usize::from(composer.input.x + composer.input.width)]
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(visible.contains('1') && !visible.contains('0'));
+
+        assert!(chat.composer_wheel(
+            point.0,
+            point.1,
+            bkpr_protocol::MouseButton::WheelDown,
+            false
+        ));
+        assert_eq!(chat.draft().unwrap().scroll, 2);
+        assert_eq!(chat.draft().unwrap().input.cursor, "0\n1\n".len());
+        assert!(chat.composer_wheel(
+            point.0,
+            point.1,
+            bkpr_protocol::MouseButton::WheelDown,
+            false
+        ));
+        assert_eq!(chat.draft().unwrap().scroll, 2);
+        assert_eq!(chat.draft().unwrap().input.cursor, "0\n1\n".len());
+    }
+
+    #[test]
+    fn composer_fallback_controls_return_when_editing_frees_space() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let theme = Theme::default();
+        let screen = Size {
+            cols: 32,
+            rows: 18,
+            ..size()
+        };
+        chat.paste(&format!("{}abc", "ab\n".repeat(9)), false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        assert!(chat.paint.has_hit(Hit::Send));
+        assert!(!chat.paint.has_hit(Hit::Attach));
+
+        chat.draft()
+            .unwrap()
+            .edit(bkpr_tui_framework::EditAction::Backspace);
+        chat.redraw_composer();
+        paint_thread(&mut chat, screen, &theme);
+        assert!(chat.paint.has_hit(Hit::Attach));
+        assert!(chat.paint.has_hit(Hit::Send));
+        let composer = chat.paint.composer.unwrap();
+        assert_eq!(composer.rows, MAX_COMPOSER_ROWS);
+        assert!(!composer.fallback_layout);
+    }
+
+    #[test]
+    fn submitting_cancels_a_held_send_press() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        chat.paste("first", false);
+        chat.redraw();
+        let theme = Theme::default();
+        let screen = size();
+        paint_thread(&mut chat, screen, &theme);
+        let send = hit_rect(&chat, Hit::Send).expect("send button");
+        chat.update_button_pointer(Some((send.x, send.y)));
+        assert!(chat.press_button());
+        let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { .. })) =
+            chat.key(&key("Enter"), false)
+        else {
+            panic!("enter must submit");
+        };
+        chat.sends.clear();
+        chat.drafts.clear();
+        chat.paste("second", false);
+        chat.redraw();
+        paint_thread(&mut chat, screen, &theme);
+        let send = hit_rect(&chat, Hit::Send).expect("replacement send button");
+        chat.update_button_pointer(Some((send.x, send.y)));
+        assert!(matches!(chat.release_button(false), Effect::None));
+    }
+
+    #[test]
     fn three_aligned_channel_cards_keep_controls_reachable() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);
@@ -4203,9 +5299,13 @@ mod tests {
         );
         assert_eq!(
             frame.rows[usize::from(composer_body.y)].cells[usize::from(composer_body.x + 1)].text,
-            "›"
+            COMPOSER_PROMPT
         );
-        assert_eq!(frame.cursor.x, composer_body.x + 3);
+        assert_eq!(
+            frame.rows[usize::from(composer_body.y)].cells[usize::from(composer_body.x + 2)].width,
+            0
+        );
+        assert_eq!(frame.cursor.x, composer_body.x + 4);
         assert!(matches!(
             chat.paint.hit(frame.cursor.x, frame.cursor.y),
             Some(Hit::Composer)

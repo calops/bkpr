@@ -49,6 +49,7 @@ pub(super) struct Draft {
     pub completion: Option<Completion>,
     pub reply_to: Option<MessageId>,
     pub error: Option<String>,
+    pub(super) scroll: usize,
 }
 
 impl Default for Draft {
@@ -62,6 +63,7 @@ impl Default for Draft {
             completion: None,
             reply_to: None,
             error: None,
+            scroll: 0,
         }
     }
 }
@@ -467,6 +469,42 @@ impl Draft {
         })
     }
 
+    /// Whether the draft fits one unwrapped visual row at `columns` cells.
+    pub(super) fn fits_one_line(&self, columns: u16) -> bool {
+        self.fits_rows(columns, 1)
+    }
+
+    /// Whether wrapping at `columns` cells stays within `rows` visual rows.
+    pub(super) fn fits_rows(&self, columns: u16, rows: u16) -> bool {
+        let columns = usize::from(columns.max(1));
+        let maximum = usize::from(rows);
+        if maximum == 0 {
+            return false;
+        }
+        let mut lines = 1usize;
+        let mut width = 0usize;
+        for value in self.input.value.graphemes(true) {
+            if value == "\n" {
+                lines += 1;
+                if lines > maximum {
+                    return false;
+                }
+                width = 0;
+                continue;
+            }
+            let cells = text_width(value);
+            if width > 0 && width + cells > columns {
+                lines += 1;
+                if lines > maximum {
+                    return false;
+                }
+                width = 0;
+            }
+            width += cells;
+        }
+        true
+    }
+
     pub(super) fn lines(&self, columns: usize) -> (Vec<Range<usize>>, usize) {
         let columns = columns.max(1);
         let mut lines = Vec::new();
@@ -494,12 +532,55 @@ impl Draft {
         (lines, line)
     }
 
-    pub(super) fn move_vertical(&mut self, columns: usize, delta: isize) {
-        let (lines, current) = self.lines(columns);
-        let index = current.saturating_add_signed(delta).min(lines.len() - 1);
-        if current == index {
-            return;
+    /// Whether any non-newline grapheme occupies more than one terminal cell.
+    pub(super) fn has_wide_grapheme(&self) -> bool {
+        self.input
+            .value
+            .graphemes(true)
+            .any(|grapheme| grapheme != "\n" && text_width(grapheme) > 1)
+    }
+
+    fn line_metrics(&self, columns: usize, caret: usize) -> (usize, usize) {
+        let columns = columns.max(1);
+        let mut lines = 1usize;
+        let mut caret_line = 0usize;
+        let mut width = 0usize;
+        for (index, value) in self.input.value.grapheme_indices(true) {
+            if value == "\n" {
+                lines += 1;
+                if index < caret {
+                    caret_line = lines - 1;
+                }
+                width = 0;
+                continue;
+            }
+            let cells = text_width(value);
+            if width > 0 && width + cells > columns {
+                lines += 1;
+                if index <= caret {
+                    caret_line = lines - 1;
+                }
+                width = 0;
+            }
+            width += cells;
         }
+        (lines, caret_line)
+    }
+
+    /// First visible visual line, adjusted so the caret remains in view.
+    pub(super) fn scroll_offset(&self, total: usize, caret: usize, rows: usize) -> usize {
+        let rows = rows.max(1);
+        let maximum = total.saturating_sub(rows);
+        let mut visible = self.scroll.min(maximum);
+        if caret < visible {
+            visible = caret;
+        } else if caret >= visible.saturating_add(rows) {
+            visible = caret.saturating_add(1).saturating_sub(rows).min(maximum);
+        }
+        visible
+    }
+
+    fn move_cursor_to_line(&mut self, lines: &[Range<usize>], current: usize, index: usize) {
         let target = &lines[index];
         let mut cells = text_width(&self.input.value[lines[current].start..self.input.cursor]);
         let mut cursor = target.start;
@@ -511,8 +592,52 @@ impl Draft {
             cells -= width;
             cursor += grapheme.len();
         }
+        if cursor >= target.end
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.start == target.end)
+        {
+            cursor = target.start
+                + self.input.value[target.clone()]
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |(offset, _)| offset);
+        }
         self.input.cursor = cursor;
         self.completion = None;
+    }
+
+    pub(super) fn move_vertical(&mut self, columns: usize, delta: isize) {
+        let (lines, current) = self.lines(columns);
+        let index = current.saturating_add_signed(delta).min(lines.len() - 1);
+        if current == index {
+            return;
+        }
+        self.move_cursor_to_line(&lines, current, index);
+    }
+
+    /// Scrolls the viewport by `delta` visual rows, moving the caret only when it would leave view.
+    pub(super) fn scroll_vertical(&mut self, columns: usize, rows: usize, delta: isize) -> bool {
+        let rows = rows.max(1);
+        let (total, caret_line) = self.line_metrics(columns, self.input.cursor);
+        let visible = self.scroll_offset(total, caret_line, rows);
+        let maximum = total.saturating_sub(rows);
+        let next = visible.saturating_add_signed(delta).min(maximum);
+        if next == visible {
+            return false;
+        }
+        if caret_line < next || caret_line >= next.saturating_add(rows) {
+            let (lines, current) = self.lines(columns);
+            let target = if caret_line < next {
+                next
+            } else {
+                next.saturating_add(rows).saturating_sub(1)
+            }
+            .min(lines.len().saturating_sub(1));
+            self.move_cursor_to_line(&lines, current, target);
+        }
+        self.scroll = next;
+        true
     }
 
     pub(super) fn highlighted(
@@ -777,6 +902,53 @@ mod tests {
         draft.edit(EditAction::DeletePreviousWord);
         assert!(draft.input.value.is_empty());
         assert!(draft.completion.is_none());
+    }
+
+    #[test]
+    fn vertical_movement_keeps_a_soft_wrap_end_on_the_target_row() {
+        let mut draft = Draft::default();
+        draft.insert(&"a".repeat(20), false);
+        let (lines, current) = draft.lines(10);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(current, 1);
+        draft.move_vertical(10, -1);
+        let (_, landed) = draft.lines(10);
+        assert_eq!(landed, 0);
+        assert_eq!(draft.input.cursor, 9);
+    }
+
+    #[test]
+    fn wheel_scrolls_the_viewport_and_moves_the_caret_only_at_the_edge() {
+        let mut draft = Draft::default();
+        draft.insert("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11", false);
+        draft.input.cursor = "0\n1".len();
+        assert!(draft.scroll_vertical(80, 10, 1));
+        assert_eq!(draft.scroll, 1);
+        assert_eq!(draft.input.cursor, "0\n1".len());
+        assert!(draft.scroll_vertical(80, 10, 1));
+        assert_eq!(draft.scroll, 2);
+        assert_eq!(draft.input.cursor, "0\n1\n2".len());
+        assert!(!draft.scroll_vertical(80, 10, 1));
+        assert_eq!(draft.scroll, 2);
+        assert_eq!(draft.input.cursor, "0\n1\n2".len());
+        assert!(draft.scroll_vertical(80, 10, -1));
+        assert_eq!(draft.scroll, 1);
+        assert_eq!(draft.input.cursor, "0\n1\n2".len());
+    }
+
+    #[test]
+    fn previous_word_deletion_crosses_a_line_start() {
+        let mut draft = Draft::default();
+        draft.insert("alpha beta\nnext", false);
+        draft.edit(EditAction::Home);
+        assert_eq!(draft.input.cursor, "alpha beta\n".len());
+        draft.edit(EditAction::DeletePreviousWord);
+        assert_eq!(draft.input.value, "alpha next");
+        assert_eq!(draft.input.cursor, "alpha ".len());
+        draft.edit(EditAction::Home);
+        draft.edit(EditAction::DeletePreviousWord);
+        assert_eq!(draft.input.value, "alpha next");
+        assert_eq!(draft.input.cursor, 0);
     }
 
     #[test]

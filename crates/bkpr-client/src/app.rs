@@ -6329,10 +6329,15 @@ impl App {
             if event_button == MouseButton::Left && action == MouseAction::Release {
                 self.chat
                     .update_button_pointer(chat_target.then_some(point));
-                let effect = self.chat.release_button(self.options.read_only);
-                self.chat_effect(effect);
-                if self.chat.editor_open() && self.overlays.layer("ui:modal").is_none() {
-                    self.begin_modal();
+                if self.chat.pressed_send() && self.composer_edits_waiting() {
+                    self.chat.cancel_button_press();
+                    self.notify("Finish or cancel the pending paste before sending".into());
+                } else {
+                    let effect = self.chat.release_button(self.options.read_only);
+                    self.chat_effect(effect);
+                    if self.chat.editor_open() && self.overlays.layer("ui:modal").is_none() {
+                        self.begin_modal();
+                    }
                 }
             } else if action == MouseAction::Motion && chat_target {
                 self.chat.update_button_pointer(Some(point));
@@ -6522,6 +6527,17 @@ impl App {
                 let mut event = mouse;
                 event.x -= rect.x;
                 event.y -= rect.y;
+                if wheel
+                    && (self.composer_paste_wheel(&event, event_button)
+                        || self.chat.composer_wheel(
+                            event.x,
+                            event.y,
+                            event_button,
+                            self.options.read_only,
+                        ))
+                {
+                    return Ok(());
+                }
                 if wheel || action == MouseAction::Press {
                     self.chat.redraw();
                     let effect =

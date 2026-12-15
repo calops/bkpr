@@ -67,6 +67,7 @@ pub(super) enum ComposerEdit<'a> {
     Paste(Cow<'a, str>),
     Edit(EditAction),
     Vertical(usize, isize),
+    Wheel(usize, usize, isize),
 }
 
 impl ComposerEdit<'_> {
@@ -83,6 +84,7 @@ impl ComposerEdit<'_> {
             Self::Paste(text) => ComposerEdit::Paste(text.into_owned().into()),
             Self::Edit(edit) => ComposerEdit::Edit(edit),
             Self::Vertical(width, delta) => ComposerEdit::Vertical(width, delta),
+            Self::Wheel(width, rows, delta) => ComposerEdit::Wheel(width, rows, delta),
         }
     }
 
@@ -94,6 +96,9 @@ impl ComposerEdit<'_> {
             Self::Paste(text) => draft.paste(&text),
             Self::Edit(edit) => draft.edit(edit),
             Self::Vertical(width, delta) => draft.move_vertical(width, delta),
+            Self::Wheel(width, rows, delta) => {
+                draft.scroll_vertical(width, rows, delta);
+            }
         }
     }
 }
@@ -1431,6 +1436,7 @@ impl Chat {
             ChatAction::Send => {
                 self.writable(read_only)
                     && send.is_none()
+                    && !self.completing()
                     && self.current_draft().is_none_or(|draft| !draft.staging)
             }
             ChatAction::Newline | ChatAction::Edit(_) => self.writable(read_only) && send.is_none(),
@@ -1893,6 +1899,7 @@ impl Chat {
     }
 
     fn send(&mut self, retry: bool) -> Effect {
+        self.cancel_button_press();
         let Some(id) = self.active.as_ref().map(|active| active.id.clone()) else {
             return Effect::None;
         };

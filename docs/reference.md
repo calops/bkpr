@@ -1538,7 +1538,10 @@ sidebar or a dialog owns focus. Each channel keeps its unsent draft. Enter sends
 Shift-Enter adds a line only if the terminal reports it separately from Enter.
 Multiline paste never sends by itself. Right-click a message to reply. Pending
 and rejected sends are not shown as committed messages. Ctrl-r after an uncertain send retries
-only the exact original post and key.
+only the exact original post and key. The composer grows up to ten lines, then
+scrolls with a visible scrollbar while keeping the caret visible. The double-width
+chevron stays on the first line. Icon Attach and Send buttons sit side by side at
+the right on one line and stack with aligned widths as the box grows.
 
 Choose **Attach** (Alt-a), enter a literal client-local path and confirm. There
 is no shell expansion. Files stay in that channel's draft; selecting them does
@@ -1665,7 +1668,8 @@ it does not show whether the author is still Coordinator. Older backends
 without role support cannot apply these commands or stream member changes.
 
 In the composer, Ctrl-a/e move to the start/end of the line. Ctrl-w deletes the
-previous word; Ctrl-u/k delete to the start/end of the line.
+previous word, continuing onto the previous line when the caret is at the line
+start; Ctrl-u/k delete to the start/end of the line.
 Drag across history text to copy it using the configured clipboard policy.
 Ctrl-b then y copies the current selection again. Copy preserves logical line
 breaks, paragraph spacing, and blank code lines, but omits the nickname gutter
