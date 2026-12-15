@@ -28,7 +28,7 @@ export struct CatalogOverview {
 }
 
 export enum SummaryStatus { pending, ready, unavailable }
-export struct SessionSummary { workspaces: [SessionWorkspace], status: SummaryStatus }
+export struct SessionSummary { workspaces: [SessionWorkspace], status: SummaryStatus, notice: string }
 
 export struct SavedRemote {
     id: string,
@@ -190,8 +190,10 @@ export component ForegroundCatalog inherits Rectangle {
                     live-workspaces: self.summary.workspaces;
                     show-attention: false;
                     status: self.summary.status == SummaryStatus.pending ? "Loading workspaces…"
-                        : self.summary.status == SummaryStatus.unavailable ? "Workspaces unavailable"
+                        : self.summary.status == SummaryStatus.unavailable
+                            ? (self.summary.notice == "" ? "Workspaces unavailable" : "Session refused")
                         : self.summary.workspaces.length == 0 ? "No workspaces" : "Running";
+                    notice: self.summary.notice;
                     enabled: session-list.enabled;
                     open-session => { root.open-session(remote.id, remote.sessions.ids[index], ""); }
                     open-workspace(workspace) => { root.open-session(remote.id, remote.sessions.ids[index], self.summary.workspaces[workspace].id); }

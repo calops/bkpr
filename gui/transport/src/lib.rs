@@ -23,6 +23,7 @@ use std::{
     fmt,
     future::Future,
     net::{IpAddr, Shutdown, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, LazyLock, Mutex, OnceLock},
@@ -472,6 +473,27 @@ impl std::fmt::Display for AuthorityChanged {
 }
 
 impl std::error::Error for AuthorityChanged {}
+
+/// The remote helper refused to open the requested session before attachment.
+///
+/// Returned from a typed helper `Failure` receipt, including an incompatible native
+/// wire family or a session resolution/startup error. Callers must keep the saved
+/// remote and selected session instead of treating this as changed authority.
+#[derive(Debug)]
+pub struct SessionRefused {
+    /// Bounded helper diagnostic suitable for showing to the user.
+    pub message: String,
+    /// Helper native wire family when the refusal was a family mismatch.
+    pub helper_family: Option<NonZeroU32>,
+}
+
+impl fmt::Display for SessionRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "remote helper rejected session: {}", self.message)
+    }
+}
+
+impl std::error::Error for SessionRefused {}
 
 /// An SSH authentication refusal explicitly advertised SSH password auth.
 #[derive(Debug)]
@@ -1271,12 +1293,11 @@ async fn with_registration<T>(
     {
         Control::Welcome(welcome) => welcome,
         Control::Failure(failure) => {
-            let error = anyhow::anyhow!("remote helper rejected session: {}", failure.message);
-            return Err(if fence.is_some() {
-                error.context(AuthorityChanged("selected session is unavailable"))
-            } else {
-                error
-            });
+            return Err(SessionRefused {
+                message: failure.message,
+                helper_family: failure.incompatible_native_family,
+            }
+            .into());
         }
         _ => bail!("remote helper did not return Welcome"),
     };
@@ -1905,6 +1926,90 @@ mod tests {
             };
             assert!(error.is::<AuthorityChanged>());
             assert_eq!(error.to_string(), diagnostic);
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_failure_is_a_typed_session_refusal_not_authority_loss() {
+        let mismatch = remote_wire::NativeFamilyMismatch {
+            client_family: PROTOCOL_VERSION,
+            helper_family: NonZeroU32::new(11).unwrap(),
+        };
+        for (failure, expected_family) in [
+            (
+                remote_wire::Failure::incompatible(mismatch),
+                Some(mismatch.helper_family),
+            ),
+            (remote_wire::Failure::new("session startup failed"), None),
+        ] {
+            let expected_message = failure.message.clone();
+            let hello = Hello {
+                session_name: "selected".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [2; remote_wire::NONCE_LEN],
+                forward_agent: false,
+            };
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (opens, requests) = mpsc::channel(1);
+            let client_mux = yamux::Connection::new(
+                client_io.compat(),
+                yamux::Config::default(),
+                yamux::Mode::Client,
+            );
+            let result = timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = with_registration(&opens, hello, Some(SessionFence {
+                        session_id: "session",
+                        daemon_id: "daemon",
+                        session_instance_id: None,
+                    }), None, async |_, _| -> Result<()> {
+                        panic!("refused session reached native work")
+                    }) => result,
+                    result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                    () = send_refusal(server_io, failure) => unreachable!(),
+                }
+            })
+            .await
+            .expect("refusal stalled");
+            let Err(error) = result else {
+                panic!("refused session registered");
+            };
+            assert!(error.is::<SessionRefused>());
+            assert!(!error.is::<AuthorityChanged>());
+            let refused = error.downcast_ref::<SessionRefused>().unwrap();
+            assert_eq!(refused.message, expected_message);
+            assert_eq!(refused.helper_family, expected_family);
+            assert_eq!(
+                refused.to_string(),
+                format!("remote helper rejected session: {expected_message}")
+            );
+        }
+    }
+
+    async fn send_refusal(server_io: tokio::io::DuplexStream, failure: remote_wire::Failure) {
+        let mut mux = yamux::Connection::new(
+            server_io.compat(),
+            yamux::Config::default(),
+            yamux::Mode::Server,
+        );
+        let mut control = poll_fn(|cx| mux.poll_next_inbound(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .compat();
+        let reply = async {
+            let Control::Hello(_) = recv_control(&mut control).await.unwrap() else {
+                panic!("expected Hello");
+            };
+            send_control(&mut control, Control::Failure(failure))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = reply => unreachable!(),
+            _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => std::future::pending::<()>().await,
         }
     }
 

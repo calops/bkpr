@@ -3,8 +3,9 @@ mod composer;
 use super::{Catalog, Page, PaneBrowser};
 use bkpr_foreground_transport::{
     AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate,
-    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, download_attachment,
-    list_workspace_channels, read_attachment_preview, read_channel_history, watch_channel,
+    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
+    download_attachment, list_workspace_channels, read_attachment_preview, read_channel_history,
+    watch_channel,
 };
 use bkpr_mobile_preview::{
     ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
@@ -26,6 +27,14 @@ pub(super) struct AttachmentExport {
     publish: Box<Export>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Retry {
+    #[default]
+    Channels,
+    Watch,
+    History(i32),
+}
+
 #[derive(Default)]
 pub(super) struct Chat {
     channels: Option<Channels>,
@@ -33,6 +42,7 @@ pub(super) struct Chat {
     history: History,
     inactive: VecDeque<ChannelHistory>,
     watching: bool,
+    retry: Retry,
 }
 
 #[derive(Clone, Copy)]
@@ -486,7 +496,7 @@ impl PaneBrowser {
                 && owner.page.get() == Page::History
                 && owner.view.get_chat_can_retry()
             {
-                owner.load_channels(true);
+                owner.retry_chat();
             }
         });
         let weak = Rc::downgrade(owner);
@@ -751,13 +761,32 @@ impl PaneBrowser {
 
     pub(super) fn pause_channel_catalog(&self) {
         self.page.set(Page::History);
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat.retry = Retry::Channels;
+        }
         self.view.set_chat_busy(false);
         self.set_chat_error("Channel lookup paused.".into(), true);
     }
 
+    fn retry_chat(self: &Rc<Self>) {
+        let retry = self
+            .remotes
+            .borrow()
+            .selected()
+            .map_or(Retry::Channels, |catalog| catalog.chat.retry);
+        match retry {
+            Retry::Channels => self.load_channels(true),
+            Retry::Watch => self.watch_history(),
+            Retry::History(direction) if self.view.get_chat_live() => {
+                self.load_history(direction);
+            }
+            Retry::History(_) => self.watch_history(),
+        }
+    }
+
     pub(super) fn resume_reader(self: &Rc<Self>) {
         if self.view.get_chat_can_retry() {
-            self.load_channels(true);
+            self.retry_chat();
         } else {
             self.watch_history();
         }
@@ -951,7 +980,7 @@ impl PaneBrowser {
             }
             Err(error) => {
                 self.view.set_chat_busy(false);
-                self.chat_failed(error, "Channels unavailable");
+                self.chat_failed(error, "Channels unavailable", Retry::Channels);
             }
         }
     }
@@ -1126,16 +1155,25 @@ impl PaneBrowser {
             .selected()
             .is_some_and(|c| c.chat.watching)
         {
-            self.chat_failed(error, "Live updates stopped");
+            self.chat_failed(error, "Live updates stopped", Retry::Watch);
         }
     }
 
-    fn chat_failed(self: &Rc<Self>, error: anyhow::Error, context: &str) {
+    fn chat_failed(self: &Rc<Self>, error: anyhow::Error, context: &str, retry: Retry) {
         if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
             self.selected_authority_failed(
                 slint::format!("Connection authority changed: {error:#}"),
                 "",
             );
+        } else if error.is::<SessionRefused>() {
+            if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+                catalog.chat.retry = retry;
+                if matches!(retry, Retry::Watch) {
+                    catalog.chat.watching = false;
+                }
+            }
+            self.view.set_chat_busy(false);
+            self.set_chat_error(slint::format!("{context}: {error:#}"), true);
         } else {
             self.selected_host_failed(slint::format!("{context}: {error:#}"), "", false);
         }
@@ -1303,14 +1341,14 @@ impl PaneBrowser {
                         }
                     }
                     Err(error) => {
-                        owner.chat_failed(error, "History unavailable");
+                        owner.chat_failed(error, "History unavailable", Retry::History(direction));
                     }
                 }
             },
         );
         if let Err(error) = result {
             self.view.set_chat_busy(false);
-            self.chat_failed(error, "History unavailable");
+            self.chat_failed(error, "History unavailable", Retry::History(direction));
         }
     }
 
@@ -1374,6 +1412,71 @@ mod tests {
             .iter()
             .flat_map(|page| page.model.iter().map(body))
             .collect()
+    }
+
+    #[test]
+    fn refused_watch_clears_busy_state_and_retries_the_same_channel() {
+        let owner = crate::browser::reconnect::tests::browser();
+        let (host, _, _) = crate::browser::reconnect::tests::workspace_visit(&owner);
+        owner.publish_remotes();
+        let channel = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: bkpr_protocol::channels::ChannelId("desk".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().expect("selected visit");
+            catalog.chat.channels = Some(Channels {
+                first: ChannelPage {
+                    channels: vec![channel.clone()],
+                    next_after: None,
+                },
+                page: None,
+                recent: VecDeque::new(),
+            });
+            catalog.chat.selected = Some(channel.clone());
+            catalog.chat.watching = true;
+        }
+        owner.page.set(Page::History);
+        owner.view.set_chat_channel_id(channel.id.as_ref().into());
+        owner.view.set_chat_busy(true);
+        owner.view.set_chat_live(false);
+        owner.chat_failed(
+            SessionRefused {
+                message: "session startup failed".into(),
+                helper_family: None,
+            }
+            .into(),
+            "Live updates stopped",
+            Retry::Watch,
+        );
+
+        assert!(!owner.view.get_chat_busy());
+        assert!(owner.view.get_chat_can_retry());
+        assert_eq!(owner.view.get_chat_channel_id().as_str(), "desk");
+        assert!(
+            owner
+                .view
+                .get_chat_error()
+                .as_str()
+                .contains("remote helper rejected session")
+        );
+        assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
+        let remotes = owner.remotes.borrow();
+        let catalog = remotes.get(host.as_str()).expect("remote retained");
+        assert!(!catalog.chat.watching);
+        assert_eq!(catalog.chat.retry, Retry::Watch);
+        assert_eq!(
+            catalog
+                .chat
+                .selected
+                .as_ref()
+                .map(|channel| channel.id.as_ref()),
+            Some("desk")
+        );
     }
 
     #[test]

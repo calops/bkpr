@@ -15,7 +15,7 @@ pub use bkpr_foreground_transport::PushSubscription;
 pub use bkpr_foreground_transport::UsageThresholds;
 pub use bkpr_foreground_transport::{
     AuthorityChanged, Config, HostPin, HostProfile, PaneCatalog, RemotePreferences, SavedProfile,
-    SecureSigner, SessionEntry, UserIdentity, WatchSession, p256_public_key,
+    SecureSigner, SessionEntry, SessionRefused, UserIdentity, WatchSession, p256_public_key,
 };
 use bkpr_foreground_transport::{
     ChannelUpdate, PaneInput, PaneInputReceiver, PaneScene, list_existing_panes,

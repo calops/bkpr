@@ -1,5 +1,5 @@
 use super::{Catalog, Page, PaneBrowser, reconnect::LoadEndpoint, rows};
-use crate::{EndpointRequest, FiniteWork, PaneCatalog, SavedProfile, SessionEntry};
+use crate::{EndpointRequest, FiniteWork, PaneCatalog, SavedProfile, SessionEntry, SessionRefused};
 use anyhow::{Result, ensure};
 use bkpr_foreground_transport::{
     HostPush, PushDestinationInfo, PushEndpointPolicy, PushHostError, PushJobDiagnostic,
@@ -16,6 +16,13 @@ use std::{
 };
 
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
+
+fn tap_notice(error: &anyhow::Error) -> SharedString {
+    error.downcast_ref::<SessionRefused>().map_or_else(
+        || TAP_UNAVAILABLE.into(),
+        |refused| refused.to_string().into(),
+    )
+}
 const PAIR_WAITING: &str = "Waiting for encrypted confirmation…";
 const CHANGE_UNKNOWN: &str = "Host change unconfirmed. View paired devices before trying again.";
 const PAIR_EXPIRED: &str = "Pairing expired without encrypted confirmation. View paired devices and revoke the pending device before retrying.";
@@ -1423,7 +1430,7 @@ impl PaneBrowser {
                             panes,
                             workspace,
                         ),
-                        Err(_) => owner.view.set_notification_notice(TAP_UNAVAILABLE.into()),
+                        Err(error) => owner.view.set_notification_notice(tap_notice(&error)),
                     }
                 }
             },
@@ -1583,6 +1590,19 @@ mod tests {
             }),
             ..HostState::default()
         }
+    }
+
+    #[test]
+    fn tap_refusal_shows_the_helper_diagnostic() {
+        let refused = SessionRefused {
+            message: "session startup failed".into(),
+            helper_family: None,
+        };
+        let expected = refused.to_string();
+        let error: anyhow::Error = refused.into();
+        assert_eq!(tap_notice(&error).as_str(), expected);
+        let unavailable = anyhow::anyhow!("notification session is retired");
+        assert_eq!(tap_notice(&unavailable).as_str(), TAP_UNAVAILABLE);
     }
 
     #[test]
