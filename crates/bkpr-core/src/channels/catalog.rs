@@ -1,11 +1,22 @@
-use super::{Store, StoredChannel, provision_channels, take_extra};
+use super::{
+    CURRENT_UNREAD_ATTENTION_COUNT_SQL, Store, StoredChannel, provision_channels, take_extra,
+};
 use anyhow::{Result, ensure};
 use bkpr_protocol::channels::{
     ChannelCatalogChange, ChannelCatalogCursor, ChannelCatalogPage, ChannelId, ChannelResponse,
     ChannelSummary, ParticipantId,
 };
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
+
+static CHANGES_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {CURRENT_UNREAD_ATTENTION_COUNT_SQL} FROM channels c
+         LEFT JOIN positions p ON p.channel_id=c.id AND p.participant_id=?1
+         WHERE c.id=?2"
+    )
+});
 
 #[derive(Clone, Copy)]
 pub(crate) enum CatalogRead<'a> {
@@ -119,9 +130,11 @@ fn snapshot(
         "SELECT c.id,c.workspace_id,COALESCE(d.display_name,c.name),
                 COALESCE(e.old_workspace_wide,c.workspace_wide), COALESCE(e.old_settings,c.settings),
                 COALESCE(e.old_last_sequence,c.last_sequence),c.change_sequence,
-                COALESCE(e.old_last_attention,c.last_attention),d.channel_id IS NOT NULL,
-                r.channel_id IS NOT NULL,COALESCE(e.old_through,p.through,0),
-                COALESCE(r.archive_reported,0)
+                d.channel_id IS NOT NULL,r.channel_id IS NOT NULL,
+                COALESCE(e.old_through,p.through,0),COALESCE(r.archive_reported,0),
+                (SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1
+                   AND a.sequence>COALESCE(e.old_through,p.through,0)
+                   AND a.sequence<=COALESCE(e.old_last_sequence,c.last_sequence))
          FROM catalog_workspaces w CROSS JOIN channels c ON c.workspace_id=w.id
          LEFT JOIN direct_channels d ON d.channel_id=c.id
          LEFT JOIN role_threads r ON r.channel_id=c.id
@@ -135,7 +148,7 @@ fn snapshot(
     let mut channels = statement
         .query_map(
             params![actor_id, workspace, channel, cursor.sequence, limit + 1],
-            |r| summary(r, 0),
+            |r| summary(r, 0, r.get(11)?),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_after = take_extra(&mut channels, limit).then(|| {
@@ -167,7 +180,7 @@ fn changes(
     if after < newest {
         let mut statement = connection.prepare(
             "SELECT e.sequence,e.workspace_id,c.id,c.workspace_id,COALESCE(d.display_name,c.name),
-                    c.workspace_wide,c.settings,c.last_sequence,c.change_sequence,c.last_attention,
+                    c.workspace_wide,c.settings,c.last_sequence,c.change_sequence,
                     d.channel_id IS NOT NULL,r.channel_id IS NOT NULL,COALESCE(p.through,0),
                     COALESCE(r.archive_reported,0)
              FROM catalog_events e
@@ -179,6 +192,8 @@ fn changes(
              WHERE e.sequence>?2 AND (e.channel_id IS NULL OR w.id IS NOT NULL)
              ORDER BY e.sequence LIMIT ?3",
         )?;
+        let mut count_statement = connection.prepare(CHANGES_COUNT_SQL.as_str())?;
+        let mut counts: HashMap<String, u32> = HashMap::new();
         let mut rows = statement.query(params![actor_id, after, limit + 1])?;
         while let Some(row) = rows.next()? {
             if changes.len() == usize::from(limit) {
@@ -192,8 +207,18 @@ fn changes(
                         workspace_id: row.get(1)?,
                     }
                 } else {
+                    let id = row.get_ref(2)?.as_str()?;
+                    let count = match counts.get(id) {
+                        Some(&count) => count,
+                        None => {
+                            let count = count_statement
+                                .query_row(params![actor_id, id], |row| row.get(0))?;
+                            counts.insert(id.to_owned(), count);
+                            count
+                        }
+                    };
                     ChannelCatalogChange::Upsert {
-                        channel: summary(row, 2)?,
+                        channel: summary(row, 2, count)?,
                     }
                 },
             );
@@ -225,9 +250,19 @@ pub(super) fn record_read_position(
     Ok(())
 }
 
-fn summary(row: &Row<'_>, start: usize) -> rusqlite::Result<ChannelSummary> {
+fn summary(
+    row: &Row<'_>,
+    start: usize,
+    unread_attention_count: u32,
+) -> rusqlite::Result<ChannelSummary> {
     let channel = StoredChannel::read(row, start + 1)?;
     let id = ChannelId(row.get(start)?);
     // Archive state is projected from the same journal snapshot as the cursor.
-    Ok(channel.summary(id, row.get(start + 10)?, true, row.get(start + 11)?))
+    Ok(channel.summary(
+        id,
+        row.get(start + 9)?,
+        unread_attention_count,
+        true,
+        row.get(start + 10)?,
+    ))
 }

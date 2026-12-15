@@ -693,20 +693,21 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
     let attention = posted(f.as_actor(&f.a, send(&id, question)).unwrap());
     assert_eq!(f.work(&attention.id), [(String::new(), None, false, true)]);
     let unread = |actor| {
-        f.list(actor)
+        let channel = f
+            .list(actor)
             .into_iter()
             .find(|channel| channel.id == id)
-            .unwrap()
-            .unread_attention
+            .unwrap();
+        (channel.unread_attention, channel.unread_attention_count)
     };
-    assert!(unread(&f.user));
-    assert!(!unread(&f.a));
+    assert_eq!(unread(&f.user), (true, 1));
+    assert_eq!(unread(&f.a), (false, 0));
     f.as_actor(&f.a, mark(&id, attention.sequence)).unwrap();
-    assert!(unread(&f.user));
+    assert_eq!(unread(&f.user), (true, 1));
     f.request(mark(&id, addressed.sequence)).unwrap();
-    assert!(unread(&f.user));
+    assert_eq!(unread(&f.user), (true, 1));
     f.request(mark(&id, attention.sequence)).unwrap();
-    assert!(!unread(&f.user));
+    assert_eq!(unread(&f.user), (false, 0));
 
     let mut own = post("own-question");
     own.intent = PostIntent::Question;
@@ -727,6 +728,7 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
             ..
         }
     ));
+    assert_eq!(unread(&f.user), (false, 0));
 
     let late = Participant {
         id: ParticipantId("later".into()),
@@ -3935,6 +3937,7 @@ fn catalog_pages_stay_at_their_baseline_and_resume_authoritative_unread() {
     })
     .unwrap();
     let second = report("second report");
+    let third = report("third report");
     while let Some(after) = next_after {
         let ChannelResponse::CatalogSnapshot {
             channels: page,
@@ -3962,9 +3965,10 @@ fn catalog_pages_stay_at_their_baseline_and_resume_authoritative_unread() {
         (
             baseline.last_sequence,
             baseline.read_through,
-            baseline.unread_attention
+            baseline.unread_attention,
+            baseline.unread_attention_count
         ),
-        (1, 0, true)
+        (1, 0, true, 1)
     );
     assert!(channels.iter().all(|c| c.id != channel_created_later));
 
@@ -3990,9 +3994,10 @@ fn catalog_pages_stay_at_their_baseline_and_resume_authoritative_unread() {
                 (
                     channel.last_sequence,
                     channel.read_through,
-                    channel.unread_attention
+                    channel.unread_attention,
+                    channel.unread_attention_count
                 ),
-                (2, 1, true)
+                (third.sequence, 1, true, 2)
             );
         } else {
             assert_eq!(channel.id, channel_created_later);
@@ -4020,17 +4025,389 @@ fn catalog_pages_stay_at_their_baseline_and_resume_authoritative_unread() {
         }
     );
     f.request(ChannelRequest::MarkRead {
-        channel_id: id,
+        channel_id: id.clone(),
         through: second.sequence,
+    })
+    .unwrap();
+    let ChannelResponse::CatalogChanges {
+        changes,
+        cursor: next,
+        ..
+    } = fetch(CatalogRead::Changes(&cursor))
+    else {
+        panic!("expected user read update");
+    };
+    cursor = next;
+    assert!(
+        matches!(changes.as_slice(), [ChannelCatalogChange::Upsert { channel }]
+        if channel.read_through == second.sequence
+            && channel.unread_attention
+            && channel.unread_attention_count == 1)
+    );
+    f.request(ChannelRequest::MarkRead {
+        channel_id: id,
+        through: third.sequence,
     })
     .unwrap();
     let ChannelResponse::CatalogChanges { changes, .. } = fetch(CatalogRead::Changes(&cursor))
     else {
-        panic!("expected user read update");
+        panic!("expected final user read update");
     };
     assert!(
         matches!(changes.as_slice(), [ChannelCatalogChange::Upsert { channel }]
-        if channel.read_through == second.sequence && !channel.unread_attention)
+        if channel.read_through == third.sequence
+            && !channel.unread_attention
+            && channel.unread_attention_count == 0)
+    );
+}
+
+#[test]
+fn catalog_counts_exact_unread_attention_posts_and_mark_through_clears_only_covered() {
+    let f = Fixture::new();
+    let id = f.wide(ChannelSettings {
+        attention_questions: true,
+        ..quiet()
+    });
+    let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
+    let fetch = |read: CatalogRead<'_>| {
+        f.engine
+            .catalog_request(read, f.user.id.as_ref(), 8, 0, workspaces, || false)
+            .unwrap()
+    };
+    let ChannelResponse::CatalogSnapshot {
+        channels,
+        mut cursor,
+        ..
+    } = fetch(CatalogRead::Snapshot(None))
+    else {
+        panic!("expected catalog baseline");
+    };
+    let baseline = channels.iter().find(|channel| channel.id == id).unwrap();
+    assert_eq!(
+        (
+            baseline.last_sequence,
+            baseline.read_through,
+            baseline.unread_attention,
+            baseline.unread_attention_count
+        ),
+        (0, 0, false, 0)
+    );
+
+    let question = |key| {
+        posted(
+            f.as_actor(
+                &f.a,
+                send(
+                    &id,
+                    ChannelPost {
+                        intent: PostIntent::Question,
+                        ..post(key)
+                    },
+                ),
+            )
+            .unwrap(),
+        )
+    };
+    let change = |after: &ChannelCatalogCursor| {
+        let ChannelResponse::CatalogChanges {
+            changes, cursor, ..
+        } = fetch(CatalogRead::Changes(after))
+        else {
+            panic!("expected catalog changes");
+        };
+        let [ChannelCatalogChange::Upsert { channel }] = changes.as_slice() else {
+            panic!("expected one channel upsert");
+        };
+        assert_eq!(channel.id, id);
+        (cursor, channel.clone())
+    };
+
+    let first = question("first question");
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (first.sequence, 0, true, 1)
+    );
+    let ordinary = posted(f.as_actor(&f.a, send(&id, post("ordinary note"))).unwrap());
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (ordinary.sequence, 0, true, 1)
+    );
+    let second = question("second question");
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (second.sequence, 0, true, 2)
+    );
+    let ChannelResponse::Channel { channel } = f
+        .request(ChannelRequest::SetSettings {
+            channel_id: id.clone(),
+            settings: ChannelSettings {
+                attention_questions: false,
+                ..quiet()
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected channel settings reply");
+    };
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count,
+            channel.settings.attention_questions
+        ),
+        (second.sequence, 0, true, 2, false)
+    );
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (second.sequence, 0, true, 2)
+    );
+    let unattended = f
+        .as_actor(
+            &f.a,
+            send(
+                &id,
+                ChannelPost {
+                    intent: PostIntent::Question,
+                    ..post("unattended question")
+                },
+            ),
+        )
+        .unwrap();
+    assert!(matches!(
+        unattended,
+        ChannelResponse::Posted {
+            attention: false,
+            ..
+        }
+    ));
+    let unattended = posted(unattended);
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (unattended.sequence, 0, true, 2)
+    );
+    let own = posted(
+        f.request(send(
+            &id,
+            ChannelPost {
+                intent: PostIntent::Question,
+                ..post("user question")
+            },
+        ))
+        .unwrap(),
+    );
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (own.sequence, 0, true, 2)
+    );
+
+    let ChannelResponse::CatalogSnapshot { channels, .. } = fetch(CatalogRead::Snapshot(None))
+    else {
+        panic!("expected catalog snapshot");
+    };
+    let channel = channels.iter().find(|channel| channel.id == id).unwrap();
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (own.sequence, 0, true, 2)
+    );
+
+    f.request(mark(&id, ordinary.sequence)).unwrap();
+    let (next, channel) = change(&cursor);
+    cursor = next;
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (own.sequence, ordinary.sequence, true, 1)
+    );
+    let ChannelResponse::CatalogSnapshot { channels, .. } = fetch(CatalogRead::Snapshot(None))
+    else {
+        panic!("expected catalog snapshot");
+    };
+    let channel = channels.iter().find(|channel| channel.id == id).unwrap();
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (own.sequence, ordinary.sequence, true, 1)
+    );
+
+    f.request(mark(&id, second.sequence)).unwrap();
+    let (_, channel) = change(&cursor);
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (own.sequence, second.sequence, false, 0)
+    );
+}
+
+#[test]
+fn catalog_change_page_counts_each_channel_once_and_preserves_upsert_state() {
+    let f = Fixture::new();
+    let settings = || ChannelSettings {
+        attention_questions: true,
+        ..quiet()
+    };
+    let first = f.wide(settings());
+    f.sql(&format!(
+        "UPDATE channels SET name='first' WHERE id='{}'",
+        first.as_ref()
+    ));
+    let second = f.create(
+        &f.user,
+        WORKSPACE,
+        MembershipMode::WorkspaceWide,
+        vec![],
+        settings(),
+    );
+    let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
+    let fetch = |read: CatalogRead<'_>| {
+        f.engine
+            .catalog_request(read, f.user.id.as_ref(), 64, 0, workspaces, || false)
+            .unwrap()
+    };
+    let ChannelResponse::CatalogSnapshot { cursor, .. } = fetch(CatalogRead::Snapshot(None)) else {
+        panic!("expected catalog baseline");
+    };
+    let question = |channel: &ChannelId, key: &str| {
+        posted(
+            f.as_actor(
+                &f.a,
+                send(
+                    channel,
+                    ChannelPost {
+                        intent: PostIntent::Question,
+                        ..post(key)
+                    },
+                ),
+            )
+            .unwrap(),
+        )
+    };
+    question(&first, "first-q1");
+    question(&second, "second-q1");
+    let ordinary = posted(
+        f.as_actor(&f.a, send(&first, post("first-ordinary")))
+            .unwrap(),
+    );
+    let second_q2 = question(&second, "second-q2");
+    let first_q2 = question(&first, "first-q2");
+
+    let ChannelResponse::CatalogChanges {
+        changes,
+        cursor: next,
+        more,
+    } = fetch(CatalogRead::Changes(&cursor))
+    else {
+        panic!("expected catalog changes");
+    };
+    assert!(!more);
+    assert_eq!(changes.len(), 5);
+    let mut first_events = 0;
+    let mut second_events = 0;
+    for change in &changes {
+        let ChannelCatalogChange::Upsert { channel } = change else {
+            panic!("expected channel upsert");
+        };
+        if channel.id == first {
+            first_events += 1;
+            assert_eq!(
+                (
+                    channel.last_sequence,
+                    channel.read_through,
+                    channel.unread_attention,
+                    channel.unread_attention_count
+                ),
+                (first_q2.sequence, 0, true, 2)
+            );
+        } else {
+            assert_eq!(channel.id, second);
+            second_events += 1;
+            assert_eq!(
+                (
+                    channel.last_sequence,
+                    channel.read_through,
+                    channel.unread_attention,
+                    channel.unread_attention_count
+                ),
+                (second_q2.sequence, 0, true, 2)
+            );
+        }
+    }
+    assert_eq!((first_events, second_events), (3, 2));
+
+    f.request(mark(&first, ordinary.sequence)).unwrap();
+    let ChannelResponse::CatalogChanges { changes, more, .. } = fetch(CatalogRead::Changes(&next))
+    else {
+        panic!("expected read position change");
+    };
+    assert!(!more);
+    assert!(
+        matches!(changes.as_slice(), [ChannelCatalogChange::Upsert { channel }]
+            if channel.id == first
+                && channel.last_sequence == first_q2.sequence
+                && channel.read_through == ordinary.sequence
+                && channel.unread_attention
+                && channel.unread_attention_count == 1),
+        "{changes:?}"
     );
 }
 
@@ -4270,6 +4647,99 @@ fn pending_channel_attention_survives_migrating_pre_ordered_catalog() {
     let store = read_pending();
     store.finish(&post.id, false).unwrap();
     assert!(store.next().unwrap().is_none());
+}
+
+#[test]
+fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
+    let f = Fixture::new();
+    let id = f.wide(ChannelSettings {
+        attention_questions: true,
+        ..quiet()
+    });
+    let first = posted(
+        f.as_actor(
+            &f.a,
+            send(
+                &id,
+                ChannelPost {
+                    intent: PostIntent::Question,
+                    ..post("first question")
+                },
+            ),
+        )
+        .unwrap(),
+    );
+    let _ordinary = posted(f.as_actor(&f.a, send(&id, post("ordinary note"))).unwrap());
+    let second = posted(
+        f.as_actor(
+            &f.a,
+            send(
+                &id,
+                ChannelPost {
+                    intent: PostIntent::Question,
+                    ..post("second question")
+                },
+            ),
+        )
+        .unwrap(),
+    );
+    f.request(mark(&id, first.sequence)).unwrap();
+    f.engine
+        .with_store(|store| {
+            store.connection.execute(
+                "INSERT INTO post_reply_acks(message_id,acknowledged) VALUES(?1,1)",
+                [second.id.as_ref()],
+            )?;
+            store.connection.execute_batch(
+                "DROP INDEX attention_posts;
+                 PRAGMA user_version=20;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let f = f.reopen();
+    let (version, index) = f
+        .engine
+        .with_store(|store| {
+            let version = store
+                .connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+            let index = store.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                               WHERE type='index' AND name='attention_posts')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok((version, index))
+        })
+        .unwrap();
+    assert_eq!((version, index), (21, true));
+    assert_eq!(f.reply_ack_receipt_count(), 1);
+    let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
+    let ChannelResponse::CatalogSnapshot { channels, .. } = f
+        .engine
+        .catalog_request(
+            CatalogRead::Snapshot(None),
+            f.user.id.as_ref(),
+            8,
+            0,
+            workspaces,
+            || false,
+        )
+        .unwrap()
+    else {
+        panic!("expected catalog snapshot");
+    };
+    let channel = channels.iter().find(|channel| channel.id == id).unwrap();
+    assert_eq!(
+        (
+            channel.last_sequence,
+            channel.read_through,
+            channel.unread_attention,
+            channel.unread_attention_count
+        ),
+        (second.sequence, first.sequence, true, 1)
+    );
 }
 
 #[test]

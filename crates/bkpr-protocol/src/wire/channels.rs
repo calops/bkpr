@@ -1035,10 +1035,12 @@ fn write_summary(
     valid_id(value.id.as_ref())?;
     valid_id(&value.workspace_id)?;
     valid_name(&value.name)?;
-    ensure!(
-        value.read_through <= value.last_sequence,
-        "invalid channel read position"
-    );
+    validate_summary_position(
+        value.last_sequence,
+        value.read_through,
+        value.unread_attention,
+        value.unread_attention_count,
+    )?;
     let id = write_text(b, value.id.as_ref(), budget)?;
     let workspace = write_text(b, &value.workspace_id, budget)?;
     let name = write_text(b, &value.name, budget)?;
@@ -1066,7 +1068,29 @@ fn write_summary(
         value.unread_attention,
         value.direct,
         role_thread,
+        value.unread_attention_count,
     ))
+}
+
+fn validate_summary_position(
+    last_sequence: u64,
+    read_through: u64,
+    unread_attention: bool,
+    unread_attention_count: u32,
+) -> Result<()> {
+    ensure!(
+        read_through <= last_sequence,
+        "invalid channel read position"
+    );
+    ensure!(
+        u64::from(unread_attention_count) <= last_sequence - read_through,
+        "invalid unread attention count"
+    );
+    ensure!(
+        unread_attention_count == 0 || unread_attention,
+        "unread attention count requires unread attention"
+    );
+    Ok(())
 }
 
 fn read_summary(
@@ -1077,10 +1101,14 @@ fn read_summary(
     budget.node(depth)?;
     let last_sequence = v.last_sequence()?;
     let read_through = v.read_through()?;
-    ensure!(
-        read_through <= last_sequence,
-        "invalid channel read position"
-    );
+    let unread_attention = v.unread_attention()?;
+    let unread_attention_count = v.unread_attention_count()?;
+    validate_summary_position(
+        last_sequence,
+        read_through,
+        unread_attention,
+        unread_attention_count,
+    )?;
     Ok(ChannelSummary {
         id: ChannelId(read_id(v.id()?, budget)?),
         workspace_id: read_id(v.workspace_id()?, budget)?,
@@ -1089,7 +1117,7 @@ fn read_summary(
         settings: read_settings(v.settings()?, budget, depth + 1)?,
         last_sequence,
         read_through,
-        unread_attention: v.unread_attention()?,
+        unread_attention,
         direct: v.direct()?,
         role_thread: v
             .role_thread()?
@@ -1101,6 +1129,7 @@ fn read_summary(
                 })
             })
             .transpose()?,
+        unread_attention_count,
     })
 }
 
