@@ -93,34 +93,12 @@ impl Service {
                 "stale usage report sequence"
             );
         }
-        let old_bytes = old.map_or(0, |(_, bytes)| *bytes);
-        let (retired_count, retired_bytes) = state
-            .sources
-            .values()
-            .filter(|(s, _)| !s.live && s.launch_id != source.launch_id)
-            .fold((0, 0), |(n, bytes), (_, size)| (n + 1, bytes + size));
+        let bytes = state.bytes - old.map_or(0, |(_, bytes)| *bytes) + source_bytes;
         ensure!(
-            state.bytes - old_bytes + source_bytes <= MAX_STORED_BYTES + retired_bytes
-                && (old.is_some() || state.sources.len() - retired_count < MAX_SOURCES),
+            bytes <= MAX_STORED_BYTES && (old.is_some() || state.sources.len() < MAX_SOURCES),
             "session usage observation capacity exhausted"
         );
-        while state.bytes - old_bytes + source_bytes > MAX_STORED_BYTES
-            || (!state.sources.contains_key(&source.launch_id)
-                && state.sources.len() >= MAX_SOURCES)
-        {
-            let retired = state
-                .sources
-                .values()
-                .filter(|(s, _)| !s.live && s.launch_id != source.launch_id)
-                .min_by_key(|(s, _)| s.observed_at_ms)
-                .map(|(s, _)| s.launch_id.clone());
-            let Some(retired) = retired else {
-                bail!("session usage observation capacity exhausted");
-            };
-            let (_, bytes) = state.sources.remove(&retired).unwrap();
-            state.bytes -= bytes;
-        }
-        state.bytes = state.bytes - old_bytes + source_bytes;
+        state.bytes = bytes;
         state
             .sources
             .insert(source.launch_id.clone(), (source, source_bytes));
@@ -128,13 +106,11 @@ impl Service {
         self.changed.notify_all();
         Ok(())
     }
-    /// Mark only this launch's observations stale and wake subscribers.
+    /// Withdraw this launch's observations and wake subscribers if it had reported.
     pub(crate) fn retire(&self, launch_id: &str) {
         let mut state = self.state.lock().unwrap();
-        if let Some((source, _)) = state.sources.get_mut(launch_id)
-            && source.live
-        {
-            source.live = false;
+        if let Some((_, bytes)) = state.sources.remove(launch_id) {
+            state.bytes -= bytes;
             state.revision += 1;
             self.changed.notify_all();
         }
@@ -253,29 +229,17 @@ mod tests {
         );
         assert_eq!(service.snapshot(None, 0, &|| true).unwrap(), before);
         service.retire("a");
-        let after = service.snapshot(None, 0, &|| true).unwrap();
+        let after = service
+            .snapshot(Some(cursor(&before)), 0, &|| true)
+            .unwrap();
         assert!(after.revision > before.revision);
-        assert!(
-            !after
-                .sources
-                .iter()
-                .find(|s| s.launch_id == "a")
-                .unwrap()
-                .live
-        );
-        assert!(
-            after
-                .sources
-                .iter()
-                .find(|s| s.launch_id == "b")
-                .unwrap()
-                .live
-        );
-        assert_eq!(after.sources[0].report.accounts[0].observed_at_ms, 10);
+        assert_eq!(after.sources, before.sources[1..]);
+        service.retire("a");
+        assert_eq!(service.snapshot(None, 0, &|| true).unwrap(), after);
     }
 
     #[test]
-    fn capacity_rejects_live_overflow_but_reclaims_retired_sources() {
+    fn capacity_rejects_overflow_and_retirement_releases_a_slot() {
         let service = Service::default();
         for i in 0..MAX_SOURCES {
             service
@@ -297,6 +261,51 @@ mod tests {
         assert!(!after.sources.iter().any(|s| s.launch_id == "0"));
         assert!(after.sources.iter().any(|s| s.launch_id == "new" && s.live));
         assert!(after.sources.iter().any(|s| s.launch_id == "1" && s.live));
+    }
+
+    #[test]
+    fn retirement_refunds_storage_bytes() {
+        let service = Service::default();
+        let large_observation = |id| {
+            let mut source = observation(id, 1);
+            source.report.accounts[0].observation = UsageObservation::Available {
+                source_at_ms: None,
+                windows: (0..5)
+                    .map(|index| UsageWindow {
+                        id: index.to_string(),
+                        label: "Native quota".into(),
+                        unit: UsageUnit::Requests {},
+                        used: Some(1.0),
+                        remaining: None,
+                        limit: None,
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                        notes: vec!["x".repeat(256); MAX_WINDOW_NOTES],
+                        limited: None,
+                        next_expiry_at_ms: None,
+                        observed_at_ms: None,
+                    })
+                    .collect(),
+            };
+            source
+        };
+        service
+            .publish(Service::prepare(large_observation("retiring")).unwrap())
+            .unwrap();
+        let rejected = service
+            .publish(Service::prepare(large_observation("next")).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "session usage observation capacity exhausted"
+        );
+
+        service.retire("retiring");
+        let next = large_observation("next");
+        service
+            .publish(Service::prepare(next.clone()).unwrap())
+            .unwrap();
+        assert_eq!(service.snapshot(None, 0, &|| true).unwrap().sources, [next]);
     }
 
     fn cursor(snapshot: &UsageSnapshot) -> UsageCursor {
@@ -374,9 +383,12 @@ mod tests {
                 .unwrap();
             assert!(after.revision > before.revision);
             assert_eq!(after.instance_id, before.instance_id);
-            assert_eq!(after.sources[0].live, !retire);
-            assert_eq!(after.sources[0].report.sequence, if retire { 1 } else { 2 });
-            assert_eq!(after.sources[0].report.accounts[0].observed_at_ms, 10);
+            if retire {
+                assert!(after.sources.is_empty());
+            } else {
+                assert_eq!(after.sources[0].report.sequence, 2);
+                assert_eq!(after.sources[0].report.accounts[0].observed_at_ms, 10);
+            }
             assert!(
                 service
                     .snapshot(Some(cursor(&after)), 1, &|| true)

@@ -342,9 +342,9 @@ Used-fraction bars are green, yellow from 50%, and red from 80%; applications
 can supply another named threshold policy. Account labels appear only for
 multiple distinct identities per provider, including source-local unknown credentials.
 The overview has no focused harness, so fresh observations keep their severity
-colors regardless of a publisher's credential selection. Every backend observation
-remains visible, including ended sources explicitly marked stale and muted. Observer
-failure/reconnect retains cached observations without presenting them as fresh.
+colors regardless of a publisher's credential selection. When a reporting launch
+ends, its observations and any version warning disappear. Connection failures
+and reconnects keep cached observations without presenting them as fresh.
 Unknown usage never means zero. Relative labels advance
 only at their next displayed-unit deadline while expanded and visible. The connected
 overview subscribes only in the foreground. Synthetic offline observations never contact a provider.
