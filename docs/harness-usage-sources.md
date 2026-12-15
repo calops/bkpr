@@ -79,6 +79,14 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   `session.measure` expose native quota data without a second CLI process.
   Ignore context/cost-only changes when retaining quota observation timestamps.
   `$.session.identity()` requires organization-managed permission; do not bypass it.
+  Claude documents [separate config directories for separate Claude.ai logins](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts).
+  Usage observations can carry an opaque local profile key for the canonical
+  `CLAUDE_CONFIG_DIR` (relative paths use the launch directory), or `~/.claude`
+  when no override is set. This isn't a provider account ID: logging into a
+  different account in the same directory doesn't create a new profile, and the
+  same login in two directories doesn't merge them. Unresolved directories,
+  known alternate authentication and enabled provider overrides don't get a
+  profile key.
 - Antigravity first-party [standalone usage command](https://antigravity.google/docs/cli/commands/usage/),
   [settings schema](https://antigravity.google/schemas/v1/settings.json), and
   [changelog revision `65aa749fb1cb7ac54563d2318a90a5db063c3770`](https://github.com/google-antigravity/antigravity-cli/blob/65aa749fb1cb7ac54563d2318a90a5db063c3770/CHANGELOG.md).
@@ -147,7 +155,9 @@ Usage publication does not require conversation binding or confer semantic
 status. Launch retirement withdraws the report; one-shot helper EOF doesn't.
 The helper also accepts `--harness HARNESS --capture-file PATH` after `--stdin`.
 `capture usage-context` accepts the same private-file arguments and returns only
-launch ID, pane ID and harness as plain JSON. Both reuse the native private-file
+launch ID, pane ID and harness as plain JSON. For Claude it can also return an
+opaque key derived from the canonical config directory, without sending the
+path or reading the profile's contents. Both helpers reuse the native private-file
 loader; native mods never need to parse or expose capture capabilities.
 
 

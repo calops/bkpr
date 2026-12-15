@@ -1,9 +1,7 @@
 import { createUsageCollector } from '../shared/usage.ts';
 
 const checkpointKey = { plugin: 'bkpr-native-usage', key: 'checkpoint' };
-const account = {
-  provider_id: 'anthropic', provider_name: 'Anthropic', account_id: null, account_label: null,
-};
+const provider = 'anthropic';
 const helperTimeoutMs = 5_000;
 
 /** Convert the in-process allowance readings without inventing account or limit status. */
@@ -44,7 +42,11 @@ async function begin($, current, program) {
     timeoutMs: helperTimeoutMs,
   });
   if (context.exitCode !== 0 || context.isStdoutTruncated) throw new Error('usage context unavailable');
-  const { launch_id: launch } = JSON.parse(context.stdout);
+  const { launch_id: launch, profile } = JSON.parse(context.stdout);
+  const account = {
+    provider_id: provider, provider_name: 'Anthropic', account_id: null, account_label: null,
+    local_id: profile ?? null,
+  };
   if (current.ended) return;
 
   const held = await $.state.get(checkpointKey);
@@ -94,7 +96,8 @@ async function begin($, current, program) {
       checkpoint = nextCheckpoint;
       version = reserved.version;
       signal.throwIfAborted();
-      const active = row.observation.state === 'available' ? [{ provider_id: account.provider_id, account_id: null }] : [];
+      const active = row.observation.state === 'available'
+        ? [{ provider_id: provider, account_id: null, local_id: row.account.local_id }] : [];
       const result = await $.process.run([program, 'capture', 'usage', '--stdin', ...source], {
         stdin: JSON.stringify({ ...report, sequence, active }), timeoutMs: helperTimeoutMs,
       });
@@ -117,7 +120,7 @@ async function begin($, current, program) {
     const observation = windows.length
       ? { state: 'available', source_at_ms: null, windows }
       : { state: 'unavailable', reason: 'Claude has no native allowance reading' };
-    collector.snapshot(new Map([[account.provider_id, [{ account, observed_at_ms: observedAt, observation }]]]));
+    collector.snapshot(new Map([[provider, [{ account, observed_at_ms: observedAt, observation }]]]));
   };
   if (current.pending) {
     const { rateLimits, observedAt } = current.pending;

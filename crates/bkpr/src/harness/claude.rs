@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use bkpr_protocol::{ConversationSource, HarnessKind};
+use bkpr_protocol::{ConversationSource, HarnessKind, usage::CLAUDE_PROFILE_PREFIX};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{
     Capture, assets, claude_inbox, collaboration, install, passthrough, run_managed, scrub,
@@ -54,6 +55,64 @@ pub(super) fn usage_entry(program: &Path) -> Result<String> {
     Ok(format!(
         "import {{ registerUsage }} from '../claude/mod-usage.js';\nexport function register(on) {{ registerUsage(on, {program}); }}\n"
     ))
+}
+
+const LAUNCH_CWD: &str = "BKPR_CLAUDE_LAUNCH_CWD";
+
+/// Opaque local config directory key for native subscription quota observations.
+pub(super) fn usage_profile() -> Option<String> {
+    let alternate_auth = [
+        c"CLAUDE_CODE_OAUTH_TOKEN",
+        c"CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        c"ANTHROPIC_AUTH_TOKEN",
+        c"ANTHROPIC_API_KEY",
+        c"ANTHROPIC_BASE_URL",
+    ];
+    let routing_flags = [
+        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    ];
+    // SAFETY: Names are C strings, the returned pointers aren't dereferenced,
+    // and this short-lived callback does not mutate its environment.
+    if alternate_auth
+        .iter()
+        .any(|name| unsafe { !libc::getenv(name.as_ptr()).is_null() })
+        || routing_flags.iter().any(|name| {
+            std::env::var_os(name).is_some_and(|value| {
+                let value = value.as_encoded_bytes().trim_ascii();
+                !value.is_empty()
+                    && ![b"0".as_slice(), b"false", b"no", b"off"]
+                        .iter()
+                        .any(|disabled| value.eq_ignore_ascii_case(disabled))
+            })
+        })
+    {
+        return None;
+    }
+
+    let directory = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    let directory = if directory.is_absolute() {
+        directory
+    } else {
+        let cwd = PathBuf::from(std::env::var_os(LAUNCH_CWD)?);
+        if !cwd.is_absolute() {
+            return None;
+        }
+        cwd.join(directory)
+    };
+    let directory = directory.canonicalize().ok()?;
+    directory.is_dir().then(|| {
+        format!(
+            "{CLAUDE_PROFILE_PREFIX}{:x}",
+            Sha256::digest(directory.as_os_str().as_encoded_bytes())
+        )
+    })
 }
 
 fn write_usage_plugin(root: &Path, program: &Path) -> Result<()> {
@@ -436,6 +495,9 @@ pub(super) fn launch(executable: PathBuf, mut arguments: Vec<OsString>) -> Resul
     capture.apply(&mut command);
     command.env("BKPR_CLAUDE_INBOX_DIR", inbox.path());
     command.env("BKPR_INTEGRATION_FILE", credentials);
+    if let Ok(cwd) = std::env::current_dir() {
+        command.env(LAUNCH_CWD, cwd);
+    }
     command.args(arguments);
     let result = run_managed(&mut command, &capture);
     drop(inbox);
