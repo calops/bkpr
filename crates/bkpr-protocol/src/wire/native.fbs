@@ -703,6 +703,7 @@ table UsageReport {
 table OperationUsage {
   after:UsageCursor;
   wait_ms:uint;
+  curated:bool;
 }
 table OperationHarnessUsage {
   launch_id:string (required);

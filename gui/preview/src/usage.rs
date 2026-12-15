@@ -2,17 +2,12 @@ use crate::{
     AppWindow, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow, UsageWindowRow,
 };
 use bkpr_protocol::usage::{
-    UsageAccountKey, UsageObservation, UsageSeverity, UsageSnapshot, UsageThresholds, UsageUnit,
-    UsageWindow, time::RelativeTime,
+    AccountUsage, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider, UsageReportRef,
+    UsageSeverity, UsageSource, UsageSummary, UsageThresholds, UsageUnit, UsageView, UsageWindow,
+    UsageWindowRef, time::RelativeTime,
 };
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    fmt::Write as _,
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::Arc, time::Duration};
 
 fn amount(value: f64, unit: &UsageUnit) -> String {
     match unit {
@@ -100,8 +95,14 @@ struct AccountTimes {
 /// Resident mobile usage rows; time-only refresh preserves account and window model identity.
 pub struct UsageProjection {
     accounts: ModelRc<UsageAccountRow>,
+    details: ModelRc<UsageAccountRow>,
     requirements: ModelRc<UsageRequirementRow>,
-    times: Vec<AccountTimes>,
+    clocks: [UsageClocks; 2],
+}
+
+#[derive(Default)]
+struct UsageClocks {
+    accounts: Vec<AccountTimes>,
     projected_at_ms: Option<u64>,
     next_change_at_ms: Option<u64>,
 }
@@ -112,33 +113,36 @@ impl UsageProjection {
         self.accounts.clone()
     }
 
+    /// Original observations for the usage card's Details view.
+    pub fn details(&self) -> ModelRc<UsageAccountRow> {
+        self.details.clone()
+    }
+
     /// Source-qualified native API requirements, including sources without account observations.
     pub fn requirements(&self) -> ModelRc<UsageRequirementRow> {
         self.requirements.clone()
     }
 
-    /// Next Unix-millisecond deadline that can change a visible label.
-    pub fn next_change_at_ms(&self) -> Option<u64> {
-        self.next_change_at_ms
-    }
-
-    /// Advance relative labels at their deadline or after a backwards clock correction.
-    pub fn refresh_time(&mut self, now_ms: u64) {
-        if self
+    /// Refresh the displayed mode's relative labels and return its next visible deadline.
+    pub fn refresh_time(&mut self, now_ms: u64, details: bool) -> Option<u64> {
+        let clock = &mut self.clocks[usize::from(details)];
+        if clock
             .projected_at_ms
             .is_some_and(|previous| now_ms >= previous)
-            && self
+            && clock
                 .next_change_at_ms
                 .is_none_or(|deadline| now_ms < deadline)
         {
-            return;
+            return clock.next_change_at_ms;
         }
+        let rows = if details {
+            &self.details
+        } else {
+            &self.accounts
+        };
         let mut next = None;
-        for (index, times) in self.times.iter().enumerate() {
-            let mut row = self
-                .accounts
-                .row_data(index)
-                .expect("usage account timing row");
+        for (index, times) in clock.accounts.iter().enumerate() {
+            let mut row = rows.row_data(index).expect("usage account timing row");
             let age = RelativeTime::observation_age(times.observed_at_ms, now_ms);
             note_deadline(&mut next, age);
             let mut status = times.prefix.clone();
@@ -161,7 +165,7 @@ impl UsageProjection {
             }
             if row.status.as_str() != status.as_str() {
                 row.status = status.into();
-                self.accounts.set_row_data(index, row.clone());
+                rows.set_row_data(index, row.clone());
             }
             for (window_index, timing) in times.windows.iter().enumerate() {
                 let mut window = row
@@ -213,8 +217,9 @@ impl UsageProjection {
                 }
             }
         }
-        self.projected_at_ms = Some(now_ms);
-        self.next_change_at_ms = next;
+        clock.projected_at_ms = Some(now_ms);
+        clock.next_change_at_ms = next;
+        next
     }
 }
 
@@ -224,41 +229,185 @@ fn note_deadline(next: &mut Option<u64>, value: RelativeTime) {
     }
 }
 
-/// Project every native observation with caller-owned severity policy and an explicit display clock.
-/// Unknown credentials remain source-local; single-account labels are omitted.
+fn provenance(source: &UsageSource) -> String {
+    format!(
+        "{} · Pane {} · Launch {}",
+        source.harness.display_name(),
+        source.pane_id,
+        source.launch_id
+    )
+}
+
+fn observation_windows(usage: &AccountUsage) -> &[UsageWindow] {
+    match &usage.observation {
+        UsageObservation::Available { windows, .. } => windows,
+        UsageObservation::Unavailable { .. } => &[],
+    }
+}
+
+fn display_account<'a>(
+    source: &UsageSource,
+    usage: &AccountUsage,
+    (kind, multiple): (UsageGroupKind, bool),
+    provenance: String,
+    windows: impl Iterator<Item = (u64, &'a UsageWindow)>,
+    thresholds: &UsageThresholds,
+) -> (UsageAccountRow, AccountTimes) {
+    let account = &usage.account;
+    let mut label = if multiple {
+        match kind {
+            UsageGroupKind::LocalProfile => "Local profile".into(),
+            UsageGroupKind::Account => account
+                .account_label
+                .as_deref()
+                .or(account.account_id.as_deref())
+                .unwrap_or("Account")
+                .into(),
+            UsageGroupKind::Unverified => account.account_label.as_deref().map_or_else(
+                || "Unknown account".into(),
+                |label| format!("Unverified · {label}"),
+            ),
+        }
+    } else {
+        String::new()
+    };
+    if multiple
+        && kind == UsageGroupKind::Unverified
+        && source.harness == bkpr_protocol::HarnessKind::Omp
+        && let Some(local_id) = account.local_id.as_deref()
+    {
+        write!(label, " · Credential {local_id}").unwrap();
+    }
+    let (window_times, window_rows): (Vec<_>, Vec<_>) = windows
+        .map(|(at_ms, window)| {
+            (
+                WindowTimes {
+                    clock: match window.unit {
+                        UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
+                        _ => WindowTime::Reset(window.resets_at_ms),
+                    },
+                    observed_at_ms: at_ms,
+                },
+                window_row(window, thresholds),
+            )
+        })
+        .unzip();
+    let origin = if source.live {
+        "Live source"
+    } else {
+        "Stale · source ended"
+    };
+    let (prefix, source_at_ms, empty_windows) = match &usage.observation {
+        UsageObservation::Available { source_at_ms, .. } => {
+            (origin.into(), *source_at_ms, window_rows.is_empty())
+        }
+        UsageObservation::Unavailable { reason } => {
+            (format!("Unavailable: {reason} · {origin}"), None, false)
+        }
+    };
+    let observed_at_ms = window_times
+        .iter()
+        .map(|time| time.observed_at_ms)
+        .min()
+        .unwrap_or(usage.observed_at_ms);
+    (
+        UsageAccountRow {
+            provider_id: account.provider_id.as_str().into(),
+            provider: if account.provider_name.is_empty() {
+                &account.provider_id
+            } else {
+                &account.provider_name
+            }
+            .as_str()
+            .into(),
+            account: label.into(),
+            source: provenance.into(),
+            status: Default::default(),
+            muted: !source.live,
+            windows: ModelRc::new(VecModel::from(window_rows)),
+        },
+        AccountTimes {
+            prefix,
+            observed_at_ms,
+            source_at_ms,
+            empty_windows,
+            windows: window_times,
+        },
+    )
+}
+
+/// Format the daemon's Summary and original Details with client-owned severity and clocks.
 pub fn usage_projection(
-    snapshot: &UsageSnapshot,
+    snapshot: &UsageView,
     now_ms: u64,
     thresholds: &UsageThresholds,
 ) -> UsageProjection {
-    let relevance = snapshot.selection_filter(None);
-    let mut identities: HashMap<&str, HashSet<UsageAccountKey<'_>>> = HashMap::new();
-    for source in &snapshot.sources {
-        for entry in &source.report.accounts {
-            identities
-                .entry(&entry.account.provider_id)
-                .or_default()
-                .insert(entry.account.key(&source.launch_id));
-        }
-    }
-    let mut rows = Vec::new();
-    let mut times = Vec::new();
-    let mut requirements = Vec::new();
-    for source in &snapshot.sources {
-        let provenance: slint::SharedString = format!(
-            "{} · Pane {} · Launch {}",
-            source.harness.display_name(),
-            source.pane_id,
-            source.launch_id
-        )
-        .into();
-        if let Some(requirement) = &source.report.version_requirement {
-            requirements.push(UsageRequirementRow {
-                source: if source.live {
-                    provenance.clone()
+    let (accounts, times): (Vec<_>, Vec<_>) = snapshot
+        .providers
+        .iter()
+        .flat_map(|provider| {
+            provider
+                .summary
+                .iter()
+                .map(|group| (provider.multiple_accounts, group))
+        })
+        .map(|(multiple, group)| {
+            let (source, usage) = snapshot.report(group.selected);
+            display_account(
+                source,
+                usage,
+                (group.kind, multiple),
+                if group.agents == 1 {
+                    provenance(source)
                 } else {
-                    format!("Stale · source ended · {provenance}").into()
+                    format!("{} agents", group.agents)
                 },
+                group.windows.iter().map(|&reference| {
+                    let (_, usage, window) = snapshot.window(reference);
+                    (usage.window_sample_at_ms(window), window)
+                }),
+                thresholds,
+            )
+        })
+        .unzip();
+    let (details, detail_times): (Vec<_>, Vec<_>) = snapshot
+        .providers
+        .iter()
+        .flat_map(|provider| {
+            provider.details.iter().flat_map(move |group| {
+                group
+                    .reports
+                    .iter()
+                    .map(move |&reference| (provider.multiple_accounts, reference))
+            })
+        })
+        .map(|(multiple, reference)| {
+            let (source, usage) = snapshot.report(reference);
+            let kind = UsageGroupKind::from_account(source.harness, &usage.account);
+            display_account(
+                source,
+                usage,
+                (kind, multiple),
+                provenance(source),
+                observation_windows(usage)
+                    .iter()
+                    .map(|window| (usage.window_sample_at_ms(window), window)),
+                thresholds,
+            )
+        })
+        .unzip();
+    let requirements = snapshot
+        .sources
+        .iter()
+        .filter_map(|source| {
+            let requirement = source.report.version_requirement.as_ref()?;
+            Some(UsageRequirementRow {
+                source: if source.live {
+                    provenance(source)
+                } else {
+                    format!("Stale · source ended · {}", provenance(source))
+                }
+                .into(),
                 message: format!(
                     "Usage requires {} {} or later\nReported version: {}",
                     source.harness.display_name(),
@@ -267,112 +416,29 @@ pub fn usage_projection(
                 )
                 .into(),
                 muted: !source.live,
-            });
-        }
-        for entry in &source.report.accounts {
-            let account = &entry.account;
-            let multiple = identities[account.provider_id.as_str()].len() > 1;
-            let label = if !multiple {
-                String::new()
-            } else if account.claude_profile_id(source.harness).is_some() {
-                String::from("Local profile")
-            } else if account.account_id.is_none() {
-                let mut label = String::from("Unknown account");
-                if let Some(name) = account
-                    .account_label
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                {
-                    label.push_str(" · ");
-                    label.push_str(name);
-                }
-                if let Some(id) = account.local_id.as_deref()
-                    && source.opencode_workspace_id(account).is_none()
-                {
-                    label.push_str(" · Credential ");
-                    label.push_str(id);
-                }
-                label.push_str(" · ");
-                label.push_str(&source.launch_id);
-                label
-            } else {
-                account
-                    .account_label
-                    .as_deref()
-                    .filter(|label| !label.is_empty())
-                    .or(account.account_id.as_deref())
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            let origin = if source.live {
-                "Live source"
-            } else {
-                "Stale · source ended"
-            };
-            let (prefix, source_at_ms, empty_windows, windows): (String, _, _, &[UsageWindow]) =
-                match &entry.observation {
-                    UsageObservation::Available {
-                        source_at_ms,
-                        windows,
-                    } => (origin.into(), *source_at_ms, windows.is_empty(), windows),
-                    UsageObservation::Unavailable { reason } => (
-                        format!("Unavailable: {reason} · {origin}"),
-                        None,
-                        false,
-                        &[],
-                    ),
-                };
-            let muted = !source.live || !relevance.matches(account.key(&source.launch_id));
-            rows.push(UsageAccountRow {
-                provider_id: account.provider_id.as_str().into(),
-                provider: if account.provider_name.is_empty() {
-                    &account.provider_id
-                } else {
-                    &account.provider_name
-                }
-                .as_str()
-                .into(),
-                account: label.into(),
-                source: provenance.clone(),
-                status: Default::default(),
-                muted,
-                windows: ModelRc::new(VecModel::from(
-                    windows
-                        .iter()
-                        .map(|window| window_row(window, thresholds))
-                        .collect::<Vec<_>>(),
-                )),
-            });
-            times.push(AccountTimes {
-                prefix,
-                observed_at_ms: entry.observed_at_ms,
-                source_at_ms,
-                empty_windows,
-                windows: windows
-                    .iter()
-                    .map(|window| WindowTimes {
-                        clock: match window.unit {
-                            UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
-                            _ => WindowTime::Reset(window.resets_at_ms),
-                        },
-                        observed_at_ms: window.observed_at_ms.unwrap_or(entry.observed_at_ms),
-                    })
-                    .collect(),
-            });
-        }
-    }
+            })
+        })
+        .collect::<Vec<_>>();
     let mut projection = UsageProjection {
-        accounts: ModelRc::new(VecModel::from(rows)),
+        accounts: ModelRc::new(VecModel::from(accounts)),
+        details: ModelRc::new(VecModel::from(details)),
         requirements: ModelRc::new(VecModel::from(requirements)),
-        times,
-        projected_at_ms: None,
-        next_change_at_ms: None,
+        clocks: [
+            UsageClocks {
+                accounts: times,
+                ..UsageClocks::default()
+            },
+            UsageClocks {
+                accounts: detail_times,
+                ..UsageClocks::default()
+            },
+        ],
     };
-    projection.refresh_time(now_ms);
+    projection.refresh_time(now_ms, false);
     projection
 }
 
-fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
+fn fixture_snapshot(now_ms: u64) -> UsageView {
     use bkpr_protocol::{
         HarnessKind,
         usage::{AccountUsage, UsageAccount, UsageReport, UsageSource, UsageVersionRequirement},
@@ -408,164 +474,213 @@ fn fixture_snapshot(now_ms: u64) -> UsageSnapshot {
         next_expiry_at_ms: None,
         observed_at_ms: None,
     };
-    UsageSnapshot {
+    fixture_view(vec![
+        UsageSource {
+            launch_id: "sample-codex".into(),
+            pane_id: "sample-agent".into(),
+            harness: HarnessKind::Codex,
+            live: true,
+            observed_at_ms: observed + 600_000,
+            report: UsageReport {
+                sequence: 2,
+                active: Vec::new(),
+                version_requirement: None,
+                accounts: vec![account(
+                    "openai",
+                    "OpenAI",
+                    Some("private-single"),
+                    None,
+                    "hidden@example.test",
+                    UsageObservation::Available {
+                        source_at_ms: None,
+                        windows: vec![
+                            UsageWindow {
+                                id: "five-hour".into(),
+                                label: "Five-hour allowance".into(),
+                                unit: UsageUnit::Fraction {},
+                                used: Some(0.42),
+                                remaining: Some(0.58),
+                                limit: None,
+                                resets_at_ms: Some(now_ms + 7_200_000),
+                                duration_seconds: Some(18_000),
+                                notes: vec![
+                                    "Applies only to coding models".into(),
+                                    "Model set: code-large, code-small, code-review".into(),
+                                ],
+                                limited: Some(false),
+                                next_expiry_at_ms: None,
+                                observed_at_ms: Some(observed.saturating_sub(600_000)),
+                            },
+                            window(
+                                "weekly",
+                                "Weekly allowance",
+                                UsageUnit::Fraction {},
+                                Some(0.62),
+                                None,
+                                None,
+                                Some(now_ms + 432_000_000),
+                            ),
+                            window(
+                                "review",
+                                "Code review",
+                                UsageUnit::Requests {},
+                                Some(17.0),
+                                Some(3.0),
+                                Some(20.0),
+                                None,
+                            ),
+                            UsageWindow {
+                                next_expiry_at_ms: Some(now_ms + 172_800_000),
+                                notes: vec!["Banked inventory; expiry is not a refill".into()],
+                                ..window(
+                                    "banked",
+                                    "Banked resets",
+                                    UsageUnit::Resets {},
+                                    None,
+                                    Some(5.0),
+                                    None,
+                                    None,
+                                )
+                            },
+                        ],
+                    },
+                )],
+            },
+        },
+        UsageSource {
+            launch_id: "sample-claude".into(),
+            pane_id: "sample-review".into(),
+            harness: HarnessKind::Claude,
+            live: false,
+            observed_at_ms: observed,
+            report: UsageReport {
+                sequence: 1,
+                active: Vec::new(),
+                version_requirement: None,
+                accounts: vec![account(
+                    "anthropic",
+                    "Anthropic",
+                    None,
+                    Some("personal-credential"),
+                    "Personal",
+                    UsageObservation::Available {
+                        source_at_ms: Some(observed - 60_000),
+                        windows: vec![
+                            window(
+                                "sonnet",
+                                "Sonnet weekly",
+                                UsageUnit::Tokens {},
+                                Some(120_000.0),
+                                None,
+                                Some(500_000.0),
+                                Some(now_ms + 86_400_000),
+                            ),
+                            window(
+                                "extra",
+                                "Extra usage",
+                                UsageUnit::Currency { code: "USD".into() },
+                                Some(3.5),
+                                None,
+                                Some(25.0),
+                                None,
+                            ),
+                        ],
+                    },
+                )],
+            },
+        },
+        UsageSource {
+            launch_id: "sample-claude-work".into(),
+            pane_id: "sample-work".into(),
+            harness: HarnessKind::Claude,
+            live: true,
+            observed_at_ms: observed,
+            report: UsageReport {
+                sequence: 1,
+                active: Vec::new(),
+                version_requirement: None,
+                accounts: vec![account(
+                    "anthropic",
+                    "Anthropic",
+                    None,
+                    Some("work-credential"),
+                    "Work",
+                    UsageObservation::Unavailable {
+                        reason: "Native harness has not reported limits".into(),
+                    },
+                )],
+            },
+        },
+        UsageSource {
+            launch_id: "sample-omp-old".into(),
+            pane_id: "sample-legacy".into(),
+            harness: HarnessKind::Omp,
+            live: false,
+            observed_at_ms: observed,
+            report: UsageReport {
+                sequence: 1,
+                active: Vec::new(),
+                accounts: Vec::new(),
+                version_requirement: Some(UsageVersionRequirement {
+                    actual_version: None,
+                    minimum_version: "2.0.0".into(),
+                }),
+            },
+        },
+    ])
+}
+
+// The offline preview has one Summary and Details entry per fixture observation.
+fn fixture_view(sources: Vec<UsageSource>) -> UsageView {
+    let mut view = UsageView {
         instance_id: "offline-fixture".into(),
         revision: 1,
-        sources: vec![
-            UsageSource {
-                launch_id: "sample-codex".into(),
-                pane_id: "sample-agent".into(),
-                harness: HarnessKind::Codex,
-                live: true,
-                observed_at_ms: observed + 600_000,
-                report: UsageReport {
-                    sequence: 2,
-                    active: Vec::new(),
-                    version_requirement: None,
-                    accounts: vec![account(
-                        "openai",
-                        "OpenAI",
-                        Some("private-single"),
-                        None,
-                        "hidden@example.test",
-                        UsageObservation::Available {
-                            source_at_ms: None,
-                            windows: vec![
-                                UsageWindow {
-                                    id: "five-hour".into(),
-                                    label: "Five-hour allowance".into(),
-                                    unit: UsageUnit::Fraction {},
-                                    used: Some(0.42),
-                                    remaining: Some(0.58),
-                                    limit: None,
-                                    resets_at_ms: Some(now_ms + 7_200_000),
-                                    duration_seconds: Some(18_000),
-                                    notes: vec![
-                                        "Applies only to coding models".into(),
-                                        "Model set: code-large, code-small, code-review".into(),
-                                    ],
-                                    limited: Some(false),
-                                    next_expiry_at_ms: None,
-                                    observed_at_ms: Some(observed.saturating_sub(600_000)),
-                                },
-                                window(
-                                    "weekly",
-                                    "Weekly allowance",
-                                    UsageUnit::Fraction {},
-                                    Some(0.62),
-                                    None,
-                                    None,
-                                    Some(now_ms + 432_000_000),
-                                ),
-                                window(
-                                    "review",
-                                    "Code review",
-                                    UsageUnit::Requests {},
-                                    Some(17.0),
-                                    Some(3.0),
-                                    Some(20.0),
-                                    None,
-                                ),
-                                UsageWindow {
-                                    next_expiry_at_ms: Some(now_ms + 172_800_000),
-                                    notes: vec!["Banked inventory; expiry is not a refill".into()],
-                                    ..window(
-                                        "banked",
-                                        "Banked resets",
-                                        UsageUnit::Resets {},
-                                        None,
-                                        Some(5.0),
-                                        None,
-                                        None,
-                                    )
-                                },
-                            ],
-                        },
-                    )],
-                },
-            },
-            UsageSource {
-                launch_id: "sample-claude".into(),
-                pane_id: "sample-review".into(),
-                harness: HarnessKind::Claude,
-                live: false,
-                observed_at_ms: observed,
-                report: UsageReport {
-                    sequence: 1,
-                    active: Vec::new(),
-                    version_requirement: None,
-                    accounts: vec![account(
-                        "anthropic",
-                        "Anthropic",
-                        None,
-                        Some("personal-credential"),
-                        "Personal",
-                        UsageObservation::Available {
-                            source_at_ms: Some(observed - 60_000),
-                            windows: vec![
-                                window(
-                                    "sonnet",
-                                    "Sonnet weekly",
-                                    UsageUnit::Tokens {},
-                                    Some(120_000.0),
-                                    None,
-                                    Some(500_000.0),
-                                    Some(now_ms + 86_400_000),
-                                ),
-                                window(
-                                    "extra",
-                                    "Extra usage",
-                                    UsageUnit::Currency { code: "USD".into() },
-                                    Some(3.5),
-                                    None,
-                                    Some(25.0),
-                                    None,
-                                ),
-                            ],
-                        },
-                    )],
-                },
-            },
-            UsageSource {
-                launch_id: "sample-claude-work".into(),
-                pane_id: "sample-work".into(),
-                harness: HarnessKind::Claude,
-                live: true,
-                observed_at_ms: observed,
-                report: UsageReport {
-                    sequence: 1,
-                    active: Vec::new(),
-                    version_requirement: None,
-                    accounts: vec![account(
-                        "anthropic",
-                        "Anthropic",
-                        None,
-                        Some("work-credential"),
-                        "Work",
-                        UsageObservation::Unavailable {
-                            reason: "Native harness has not reported limits".into(),
-                        },
-                    )],
-                },
-            },
-            UsageSource {
-                launch_id: "sample-omp-old".into(),
-                pane_id: "sample-legacy".into(),
-                harness: HarnessKind::Omp,
-                live: false,
-                observed_at_ms: observed,
-                report: UsageReport {
-                    sequence: 1,
-                    active: Vec::new(),
-                    accounts: Vec::new(),
-                    version_requirement: Some(UsageVersionRequirement {
-                        actual_version: None,
-                        minimum_version: "2.0.0".into(),
-                    }),
-                },
-            },
-        ],
+        sources: sources.into_iter().map(Arc::new).collect(),
+        ..UsageView::default()
+    };
+    let mut providers = std::collections::BTreeMap::<_, UsageProvider>::new();
+    for (source_index, source) in view.sources.iter().enumerate() {
+        for (index, usage) in source.report.accounts.iter().enumerate() {
+            let reference = UsageReportRef(source_index as u16, index as u8);
+            let account = view.accounts.len() as u16;
+            view.accounts.push(reference);
+            let section = providers
+                .entry(usage.account.provider_id.as_str())
+                .or_insert_with(|| UsageProvider {
+                    multiple_accounts: false,
+                    summary: Vec::new(),
+                    details: Vec::new(),
+                });
+            let kind = if usage.account.claude_profile_id(source.harness).is_some() {
+                UsageGroupKind::LocalProfile
+            } else if usage.account.account_id.is_some() {
+                UsageGroupKind::Account
+            } else {
+                UsageGroupKind::Unverified
+            };
+            section.summary.push(UsageSummary {
+                kind,
+                accounts: vec![account],
+                reports: vec![reference],
+                selected: reference,
+                windows: observation_windows(usage)
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| UsageWindowRef(reference, index as u8))
+                    .collect(),
+                agents: 1,
+            });
+            section.details.push(UsageDetail {
+                accounts: vec![account],
+                reports: vec![reference],
+                agents: 1,
+                oldest_at_ms: usage.observed_at_ms,
+            });
+            section.multiple_accounts = section.summary.len() > 1;
+        }
     }
+    view.providers = providers.into_values().collect();
+    view
 }
 
 struct FixtureUsage {
@@ -577,18 +692,14 @@ struct FixtureUsage {
 impl FixtureUsage {
     fn refresh(self: &Rc<Self>) {
         self.timer.stop();
-        if !self
-            .view
-            .upgrade()
-            .is_some_and(|view| view.get_usage_visible())
-        {
+        let Some(view) = self.view.upgrade().filter(|view| view.get_usage_visible()) else {
             return;
-        }
+        };
         let now_ms = display_now_ms();
-        let mut projection = self.projection.borrow_mut();
-        projection.refresh_time(now_ms);
-        let next = projection.next_change_at_ms();
-        drop(projection);
+        let next = self
+            .projection
+            .borrow_mut()
+            .refresh_time(now_ms, view.get_usage_details_shown());
         if !self
             .view
             .upgrade()
@@ -627,6 +738,10 @@ pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds)
         projection.accounts();
         count
     ])));
+    view.set_usage_details(ModelRc::new(VecModel::from(vec![
+        projection.details();
+        count
+    ])));
     view.set_usage_requirements(ModelRc::new(VecModel::from(vec![
         projection.requirements();
         count
@@ -654,6 +769,7 @@ pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_protocol::usage::UsageSnapshot;
     use bkpr_protocol::{
         HarnessKind,
         usage::{
@@ -662,6 +778,14 @@ mod tests {
         },
     };
     use slint::Model;
+
+    fn usage_projection(
+        snapshot: &UsageSnapshot,
+        now_ms: u64,
+        thresholds: &UsageThresholds,
+    ) -> UsageProjection {
+        super::usage_projection(&fixture_view(snapshot.sources.clone()), now_ms, thresholds)
+    }
 
     const NOW_MS: u64 = 120_000;
 
@@ -758,36 +882,63 @@ mod tests {
     }
 
     #[test]
-    fn unknown_accounts_remain_source_qualified_and_duplicate_known_accounts_stay_private() {
-        let mut snapshot = UsageSnapshot {
-            instance_id: "instance".into(),
-            revision: 1,
-            sources: vec![
-                source("one", Some("same"), "private", vec![]),
-                source("two", Some("same"), "private", vec![]),
-            ],
-        };
-        snapshot.sources[0].report.accounts[0].account.local_id = Some("credential-one".into());
-        snapshot.sources[1].report.accounts[0].account.local_id = Some("credential-two".into());
-        assert!(
-            usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-                .accounts()
-                .iter()
-                .all(|row| row.account.is_empty())
+    fn summary_follows_daemon_window_links_and_details_keep_both_originals() {
+        let mut first = source(
+            "first",
+            None,
+            "Primary",
+            vec![UsageWindow {
+                used: Some(0.7),
+                remaining: None,
+                ..window("daily", UsageUnit::Fraction {})
+            }],
         );
-        snapshot.sources.push(source("three", None, "", vec![]));
-        snapshot.sources.push(source("four", None, "", vec![]));
-        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-            .accounts()
+        let mut second = source(
+            "second",
+            None,
+            "Primary",
+            vec![UsageWindow {
+                used: Some(0.1),
+                remaining: None,
+                ..window("daily", UsageUnit::Fraction {})
+            }],
+        );
+        for source in [&mut first, &mut second] {
+            source.harness = HarnessKind::Claude;
+            let account = &mut source.report.accounts[0].account;
+            account.provider_id = "anthropic".into();
+            account.local_id = Some("claude-profile:opaque".into());
+        }
+        let mut view = fixture_view(vec![first, second]);
+        let section = &mut view.providers[0];
+        section.summary = vec![UsageSummary {
+            kind: UsageGroupKind::LocalProfile,
+            accounts: vec![0, 1],
+            reports: vec![UsageReportRef(0, 0), UsageReportRef(1, 0)],
+            selected: UsageReportRef(0, 0),
+            windows: vec![UsageWindowRef(UsageReportRef(1, 0), 0)],
+            agents: 2,
+        }];
+        let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        let summary = projection.accounts();
+        assert_eq!(summary.row_count(), 1);
+        let row = summary.row_data(0).unwrap();
+        assert_eq!(row.account, "Local profile");
+        assert_eq!(row.windows.row_data(0).unwrap().fraction, 0.1);
+        let original: Vec<_> = projection
+            .details()
             .iter()
+            .map(|row| {
+                assert_eq!(row.account, "Local profile");
+                assert!(!row.source.contains("claude-profile:"));
+                row.windows.row_data(0).unwrap().fraction
+            })
             .collect();
-        assert_eq!(rows[0].account, "private");
-        assert_eq!(rows[2].account, "Unknown account · three");
-        assert_eq!(rows[3].account, "Unknown account · four");
+        assert_eq!(original, [0.7, 0.1]);
     }
 
     #[test]
-    fn opencode_members_show_workspace_name_and_launch_without_a_credential_label() {
+    fn opencode_member_rows_show_workspace_and_launch_but_not_opaque_id() {
         let member = |launch, used| {
             let mut meter = window("Rolling", UsageUnit::Fraction {});
             meter.used = Some(used);
@@ -799,124 +950,92 @@ mod tests {
             account.local_id = Some("opaque-workspace".into());
             source
         };
-        let snapshot = UsageSnapshot {
-            instance_id: "instance".into(),
-            revision: 1,
-            sources: vec![member("one", 0.25), member("two", 0.5)],
+        let view = fixture_view(vec![member("one", 0.25), member("two", 0.50)]);
+        let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        for rows in [projection.accounts(), projection.details()] {
+            assert_eq!(rows.row_count(), 2);
+            for (row, (launch, fraction)) in rows.iter().zip([("one", 0.25), ("two", 0.50)]) {
+                assert_eq!(row.account, "Unverified · Shared workspace");
+                assert!(row.source.contains(&format!("Launch {launch}")));
+                assert!(!row.source.contains("opaque-workspace"));
+                assert_eq!(row.windows.row_data(0).unwrap().fraction, fraction);
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_details_do_not_schedule_or_reformat_when_summary_is_visible() {
+        let older = source(
+            "a",
+            Some("account"),
+            "Account",
+            vec![UsageWindow {
+                resets_at_ms: Some(NOW_MS + 1_000),
+                observed_at_ms: Some(NOW_MS - 2_000),
+                ..window("daily", UsageUnit::Fraction {})
+            }],
+        );
+        let newer = source(
+            "b",
+            Some("account"),
+            "Account",
+            vec![UsageWindow {
+                resets_at_ms: None,
+                observed_at_ms: Some(NOW_MS - 1_000),
+                ..window("daily", UsageUnit::Fraction {})
+            }],
+        );
+        let mut view = fixture_view(vec![older, newer]);
+        view.providers[0].summary.remove(0);
+        let mut projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        let details = projection.details().row_data(0).unwrap().windows;
+        assert_eq!(
+            projection.refresh_time(NOW_MS, false),
+            Some(NOW_MS + 59_000)
+        );
+        assert_eq!(projection.refresh_time(NOW_MS, true), Some(NOW_MS + 1_000));
+        assert_eq!(details.row_data(0).unwrap().reset, "Resets in <1m");
+        projection.refresh_time(NOW_MS + 2_000, false);
+        assert_eq!(details.row_data(0).unwrap().reset, "Resets in <1m");
+        projection.refresh_time(NOW_MS + 2_000, true);
+        assert_eq!(
+            details.row_data(0).unwrap().reset,
+            "Reset due · awaiting update"
+        );
+    }
+
+    #[test]
+    fn repeated_errors_keep_original_identity_and_same_launch_omp_rows_stay_distinguishable() {
+        let mut first = source("a", Some("known"), "Shared", vec![]);
+        first.report.accounts[0].observation = UsageObservation::Unavailable {
+            reason: "Retry".into(),
         };
-        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-            .accounts()
+        let mut second = source("b", None, "Shared", vec![]);
+        second.harness = HarnessKind::Omp;
+        second.report.accounts[0].observation = first.report.accounts[0].observation.clone();
+        let mut other = second.report.accounts[0].clone();
+        second.report.accounts[0].account.local_id = Some("17".into());
+        other.account.local_id = Some("18".into());
+        second.report.accounts.push(other);
+        let mut view = fixture_view(vec![first, second]);
+        let details = &mut view.providers[0].details;
+        details[0]
+            .reports
+            .extend([UsageReportRef(1, 0), UsageReportRef(1, 1)]);
+        details.truncate(1);
+        let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        let labels: Vec<_> = projection
+            .details()
             .iter()
-            .map(|row| (row.account, row.windows.row_data(0).unwrap().amounts))
+            .map(|row| row.account.to_string())
             .collect();
         assert_eq!(
-            rows,
+            labels,
             [
-                (
-                    "Unknown account · Shared workspace · one".into(),
-                    "25% used · 75% remaining · 100% limit".into(),
-                ),
-                (
-                    "Unknown account · Shared workspace · two".into(),
-                    "50% used · 50% remaining · 100% limit".into(),
-                ),
+                "Shared",
+                "Unverified · Shared · Credential 17",
+                "Unverified · Shared · Credential 18"
             ]
-        );
-    }
-
-    #[test]
-    fn claude_profile_labels_exclude_opaque_ids_for_both_live_observations() {
-        let profile_id = format!("claude-profile:{}", "b".repeat(64));
-        let profile = |launch| {
-            let mut profile = source(
-                launch,
-                None,
-                "",
-                vec![window("5 hours", UsageUnit::Fraction {})],
-            );
-            profile.harness = HarnessKind::Claude;
-            let account = &mut profile.report.accounts[0].account;
-            account.provider_id = "anthropic".into();
-            account.provider_name = "Anthropic".into();
-            account.local_id = Some(profile_id.clone());
-            profile
-        };
-        let mut unavailable = profile("unavailable");
-        unavailable.report.accounts[0].observation = UsageObservation::Unavailable {
-            reason: "No native reading".into(),
-        };
-        let snapshot = UsageSnapshot {
-            instance_id: "instance".into(),
-            revision: 1,
-            sources: vec![profile("measured"), unavailable],
-        };
-        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-            .accounts()
-            .iter()
-            .collect();
-        assert_eq!(rows[0].account, "Local profile");
-        assert_eq!(rows[1].account, "Local profile");
-        assert_eq!(rows[0].windows.row_data(0).unwrap().label, "5 hours");
-        assert!(rows[1].status.contains("No native reading"));
-    }
-
-    #[test]
-    fn same_launch_unknown_credentials_keep_independent_windows_and_honest_labels() {
-        let mut source = source(
-            "one",
-            None,
-            "",
-            vec![window("first", UsageUnit::Requests {})],
-        );
-        let mut second = source.report.accounts[0].clone();
-        source.report.accounts[0].account.local_id = Some("credential-one".into());
-        second.account.local_id = Some("credential-two".into());
-        second.observation = UsageObservation::Available {
-            source_at_ms: None,
-            windows: vec![window("second", UsageUnit::Credits {})],
-        };
-        source.report.accounts.push(second);
-        let mut snapshot = UsageSnapshot {
-            instance_id: "instance".into(),
-            revision: 1,
-            sources: vec![source],
-        };
-        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-            .accounts()
-            .iter()
-            .collect();
-        assert_eq!(
-            rows[0].account,
-            "Unknown account · Credential credential-one · one"
-        );
-        assert_eq!(
-            rows[1].account,
-            "Unknown account · Credential credential-two · one"
-        );
-        assert_eq!(rows[0].windows.row_data(0).unwrap().label, "first");
-        assert_eq!(rows[1].windows.row_data(0).unwrap().label, "second");
-        snapshot.sources[0].report.active.push(UsageSelection {
-            provider_id: "provider".into(),
-            account_id: None,
-            local_id: Some("credential-two".into()),
-        });
-        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-            .accounts()
-            .iter()
-            .collect();
-        assert!(!rows[0].muted);
-        assert!(!rows[1].muted);
-        assert_eq!(rows[0].windows.row_count(), 1);
-        assert_eq!(rows[1].windows.row_count(), 1);
-        snapshot.sources[0].report.active.clear();
-        snapshot.sources[0].report.accounts.pop();
-        assert!(
-            usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
-                .accounts()
-                .row_data(0)
-                .unwrap()
-                .account
-                .is_empty()
         );
     }
 
@@ -964,12 +1083,12 @@ mod tests {
         let accounts = projection.accounts();
         let windows = accounts.row_data(0).unwrap().windows;
         let original_amounts = windows.row_data(0).unwrap().amounts;
-        let deadline = projection.next_change_at_ms().unwrap();
-        projection.refresh_time(deadline - 1);
+        let deadline = projection.refresh_time(NOW_MS, false).unwrap();
+        projection.refresh_time(deadline - 1, false);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 20m");
-        projection.refresh_time(deadline);
+        projection.refresh_time(deadline, false);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 19m");
-        projection.refresh_time(1_320_000);
+        projection.refresh_time(1_320_000, false);
         assert_eq!(
             windows.row_data(0).unwrap().reset,
             "Reset due · awaiting update"
@@ -983,7 +1102,7 @@ mod tests {
                 .status
                 .contains("Observed 21m ago")
         );
-        projection.refresh_time(60_000);
+        projection.refresh_time(60_000, false);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 21m");
     }
 
@@ -1017,7 +1136,7 @@ mod tests {
                 .status
                 .contains("Provider age unknown")
         );
-        projection.refresh_time(NOW_MS + 1);
+        projection.refresh_time(NOW_MS + 1, false);
         let status = accounts.row_data(0).unwrap().status;
         assert!(status.contains("Observation age unknown"));
         assert!(status.contains("Provider data <1m old"));
@@ -1242,9 +1361,9 @@ mod tests {
             revision: 1,
             sources: vec![origin],
         };
-        let projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        let mut projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
         assert_eq!(projection.accounts().row_count(), 0);
-        assert!(projection.next_change_at_ms().is_none());
+        assert!(projection.refresh_time(NOW_MS, false).is_none());
         let warning = projection.requirements().row_data(0).unwrap();
         assert!(warning.source.contains("Launch one"));
         assert!(warning.message.contains("Reported version: unknown"));
@@ -1374,7 +1493,7 @@ mod tests {
                 .iter()
                 .all(|row| row.reset.is_empty() && !row.show_gauge)
         );
-        projection.refresh_time(NOW_MS + 30_000);
+        projection.refresh_time(NOW_MS + 30_000, false);
         assert_eq!(
             windows.row_data(0).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
@@ -1418,14 +1537,14 @@ mod tests {
         assert!(windows.row_data(0).unwrap().expiry.is_empty());
         assert!(windows.row_data(1).unwrap().reset.is_empty());
         assert_eq!(windows.row_data(1).unwrap().expiry, "Next expiry in <1m");
-        projection.refresh_time(NOW_MS + 30_000);
+        projection.refresh_time(NOW_MS + 30_000, false);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 9m");
         assert_eq!(
             windows.row_data(1).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
         );
         assert_eq!(windows.row_data(1).unwrap().amounts, "5 resets remaining");
-        projection.refresh_time(NOW_MS + 600_000);
+        projection.refresh_time(NOW_MS + 600_000, false);
         assert_eq!(
             windows.row_data(0).unwrap().reset,
             "Reset due · awaiting update"
@@ -1504,7 +1623,7 @@ mod tests {
             "Quantity observation age unknown"
         );
         assert_eq!(windows.row_data(5).unwrap().age, "Quantity observed 1m ago");
-        projection.refresh_time(now + 30_000);
+        projection.refresh_time(now + 30_000, false);
         assert_eq!(
             windows.row_data(0).unwrap().age,
             "Quantity observed 10m ago"

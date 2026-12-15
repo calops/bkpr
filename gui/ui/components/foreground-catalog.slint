@@ -68,8 +68,10 @@ export component ForegroundCatalog inherits Rectangle {
     in property <CatalogSessions> sessions;
     in property <CatalogOverview> overview;
     in property <[UsageAccountRow]> usage-accounts;
+    in property <[UsageAccountRow]> usage-details;
     in property <[UsageRequirementRow]> usage-requirements;
     in-out property <bool> usage-expanded;
+    in-out property <bool> usage-details-shown;
     callback toggle-usage(bool);
     in property <string> usage-notice;
     in property <bool> usage-cached;
@@ -538,11 +540,13 @@ export component ForegroundCatalog inherits Rectangle {
                 }
                 if !root.showing-opening: UsageCard {
                     accounts: root.usage-accounts;
+                    details: root.usage-details;
                     requirements: root.usage-requirements;
                     notice: root.usage-notice;
                     cached: root.usage-cached;
                     enabled: workspace-list.enabled;
                     expanded <=> root.usage-expanded;
+                    showing-details <=> root.usage-details-shown;
                     toggled(expanded) => { root.toggle-usage(expanded); }
                     in-viewport: workspace-list.intersects(self.absolute-position.y, self.height);
                     viewport-visibility-changed(visible) => { root.usage-in-viewport = visible; }

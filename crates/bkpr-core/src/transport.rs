@@ -800,8 +800,8 @@ impl BoundSocket {
                                     !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
                                 })?
                             }
-                            Operation::Usage { after, wait_ms } => {
-                                registry.request_usage(after, wait_ms, &|| {
+                            Operation::Usage { after, wait_ms, curated } => {
+                                registry.request_usage(after, wait_ms, curated, &|| {
                                     !shutdown.load(Ordering::Acquire) && peer_connected(&stream)
                                 })?
                             }

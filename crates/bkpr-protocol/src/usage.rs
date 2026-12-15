@@ -1,6 +1,9 @@
 //! Passive provider-account allowances, independent of harness status and terminal content.
 use serde::{Deserialize, Serialize};
 
+mod view;
+pub use view::*;
+
 pub mod time;
 
 /// Maximum account observations accepted from one live harness launch.
@@ -180,7 +183,7 @@ pub struct UsageSource {
     pub report: UsageReport,
 }
 
-/// Session-scoped usage view. Clients group exact identities, never labels.
+/// Original source-only reply, for peers that did not request daemon curation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSnapshot {
@@ -343,9 +346,10 @@ impl UsageAccount {
         {
             return None;
         }
-        self.local_id
-            .as_deref()
-            .filter(|id| id.starts_with(CLAUDE_PROFILE_PREFIX))
+        self.local_id.as_deref().filter(|id| {
+            id.strip_prefix(CLAUDE_PROFILE_PREFIX)
+                .is_some_and(|tag| !tag.is_empty())
+        })
     }
 
     /// Qualify unknown observations without fabricating a global account identity.
@@ -426,6 +430,21 @@ impl UsageThresholds {
     }
 }
 
+impl AccountUsage {
+    /// Return the original quantity timestamp with the legacy provider/account fallback.
+    /// A reported zero remains unknown rather than being replaced with a receipt time.
+    pub fn window_sample_at_ms(&self, window: &UsageWindow) -> u64 {
+        window
+            .observed_at_ms
+            .unwrap_or_else(|| match &self.observation {
+                UsageObservation::Available { source_at_ms, .. } => {
+                    source_at_ms.unwrap_or(self.observed_at_ms)
+                }
+                UsageObservation::Unavailable { .. } => self.observed_at_ms,
+            })
+    }
+}
+
 impl UsageWindow {
     /// Derive the used fraction from native amounts, preserving overages; zero capacity is unknown.
     pub fn used_fraction(&self) -> Option<f64> {
@@ -442,73 +461,6 @@ impl UsageWindow {
     }
 }
 
-/// Borrowed filter that applies only facts known about a native selection.
-#[derive(Clone, Copy, Debug)]
-pub struct UsageSelectionFilter<'a> {
-    launch_id: Option<&'a str>,
-    selections: &'a [UsageSelection],
-    unambiguous_provider: [bool; MAX_ACCOUNTS],
-}
-
-impl UsageSelectionFilter<'_> {
-    /// Match an account in this snapshot against an exact selection or an unambiguous provider.
-    /// Without a native selection, every account remains relevant.
-    pub fn matches(&self, account: UsageAccountKey<'_>) -> bool {
-        let Some(launch_id) = self.launch_id else {
-            return true;
-        };
-        self.selections.is_empty()
-            || self.selections.iter().zip(&self.unambiguous_provider).any(
-                |(selection, &unambiguous_provider)| {
-                    if selection.account_id.is_none() && selection.local_id.is_none() {
-                        unambiguous_provider && selection.provider_id == account.provider_id
-                    } else {
-                        selection.key(launch_id) == account
-                    }
-                },
-            )
-    }
-}
-
-impl UsageSnapshot {
-    /// Build one borrowed selection filter; unknown or retired launches don't exclude accounts.
-    pub fn selection_filter(&self, launch_id: Option<&str>) -> UsageSelectionFilter<'_> {
-        match launch_id.and_then(|id| {
-            self.sources
-                .iter()
-                .find(|source| source.live && source.launch_id == id)
-        }) {
-            Some(source) => UsageSelectionFilter {
-                launch_id: Some(&source.launch_id),
-                selections: &source.report.active,
-                unambiguous_provider: std::array::from_fn(|index| {
-                    let Some(selection) = source.report.active.get(index) else {
-                        return false;
-                    };
-                    if selection.account_id.is_some() || selection.local_id.is_some() {
-                        return false;
-                    }
-                    let mut keys = self.sources.iter().flat_map(|source| {
-                        source
-                            .report
-                            .accounts
-                            .iter()
-                            .filter(|usage| usage.account.provider_id == selection.provider_id)
-                            .map(|usage| usage.account.key(&source.launch_id))
-                    });
-                    keys.next()
-                        .is_some_and(|first| keys.all(|account| account == first))
-                }),
-            },
-            None => UsageSelectionFilter {
-                launch_id: None,
-                selections: &[],
-                unambiguous_provider: [false; MAX_ACCOUNTS],
-            },
-        }
-    }
-}
-
 impl UsageSource {
     /// Native OpenCode workspace identity, when reported for a Console or Go observation.
     /// This ID qualifies the observation within this launch; it does not identify a member.
@@ -522,108 +474,8 @@ impl UsageSource {
             None
         }
     }
-
-    /// Order observations by actual sample time, then publisher liveness and stable source identity.
-    pub fn freshness_key(&self, observed_at_ms: u64) -> (u64, bool, &str) {
-        (observed_at_ms, self.live, &self.launch_id)
-    }
 }
 
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn selection_uses_only_known_constraints_and_observation_age_precedes_liveness() {
-        let mut snapshot = UsageSnapshot {
-            instance_id: "runtime".into(),
-            revision: 1,
-            sources: vec![UsageSource {
-                launch_id: "launch".into(),
-                pane_id: "pane".into(),
-                harness: crate::HarnessKind::Omp,
-                observed_at_ms: 100,
-                live: true,
-                report: UsageReport {
-                    sequence: 1,
-                    accounts: vec![],
-                    active: vec![],
-                    version_requirement: None,
-                },
-            }],
-        };
-        let a = UsageAccountKey {
-            provider_id: "p",
-            account_id: Some("a"),
-            launch_id: None,
-            local_id: None,
-        };
-        let b = UsageAccountKey {
-            account_id: Some("b"),
-            ..a
-        };
-        let reported = |account_id: Option<&str>, local_id: Option<&str>| AccountUsage {
-            account: UsageAccount {
-                provider_id: "p".into(),
-                provider_name: "Provider".into(),
-                account_id: account_id.map(str::to_owned),
-                account_label: None,
-                local_id: local_id.map(str::to_owned),
-            },
-            observed_at_ms: 100,
-            observation: UsageObservation::Unavailable {
-                reason: "Allowance unavailable".into(),
-            },
-        };
-        snapshot.sources[0].report.accounts = vec![reported(Some("a"), None)];
-        let mut duplicate = snapshot.sources[0].clone();
-        duplicate.launch_id = "second-launch".into();
-        snapshot.sources.push(duplicate);
-        let other_provider = UsageAccountKey {
-            provider_id: "q",
-            ..a
-        };
-        assert!(snapshot.selection_filter(None).matches(other_provider));
-        assert!(
-            snapshot
-                .selection_filter(Some("launch"))
-                .matches(other_provider)
-        );
-        snapshot.sources[0].report.active.push(UsageSelection {
-            provider_id: "p".into(),
-            account_id: None,
-            local_id: None,
-        });
-        let filter = snapshot.selection_filter(Some("launch"));
-        assert!(filter.matches(a));
-        assert!(!filter.matches(other_provider));
-        snapshot.sources[1].report.accounts[0] = reported(Some("b"), None);
-        let filter = snapshot.selection_filter(Some("launch"));
-        assert!(!filter.matches(a) && !filter.matches(b));
-        snapshot.sources[0].report.active[0].account_id = Some("a".into());
-        let filter = snapshot.selection_filter(Some("launch"));
-        assert!(filter.matches(a));
-        assert!(!filter.matches(b));
-        snapshot.sources[0].report.accounts[0] = reported(None, Some("credential"));
-        snapshot.sources[1].report.accounts[0] = reported(None, Some("credential"));
-        let selected = &mut snapshot.sources[0].report.active[0];
-        selected.account_id = None;
-        selected.local_id = Some("credential".into());
-        let filter = snapshot.selection_filter(Some("launch"));
-        let local = |index: usize| {
-            let source = &snapshot.sources[index];
-            source.report.accounts[0].account.key(&source.launch_id)
-        };
-        assert!(filter.matches(local(0)));
-        assert!(!filter.matches(local(1)));
-        let older = snapshot.sources[0].clone();
-        let mut newer = older.clone();
-        newer.launch_id = "retired".into();
-        newer.live = false;
-        assert!(newer.freshness_key(200) > older.freshness_key(100));
-        assert!(older.freshness_key(200) > newer.freshness_key(200));
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

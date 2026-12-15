@@ -96,12 +96,10 @@ bucket type, amount/indicator and bare relative reset time. Equivalent five-hour
 and weekly windows use `5h` and `7d`; independent model scopes remain independent.
 Banked resets show the reported count and next expiry, never a quota refill.
 Unknown (`?`) or elapsed (`past`) expiry does not change the banked reset count.
-The summary labels each provider when several are shown. Matching reports
-without a confirmed account ID share a summary, with an agent icon and the
-number of reporting agents. OpenCode Console and Go measurements stay separate
-by reporting launch, even when they match. Details groups reports by provider,
-counts identical reports and repeated errors, and shows native reset and expiry
-times in UTC.
+The summary labels each provider when several are shown. Equivalent reports can
+share one display row without identifying the account. Measured Omp credentials
+and OpenCode members stay separate when their identity is unknown. Details shows
+the latest original reports from live launches, with resets and expiry in UTC.
 Focused panes emphasize their own reported usage. Workspace chat emphasizes
 usage associated with live agents across all windows in that workspace. Focus
 changes emphasis without changing the displayed reports or their order.
@@ -335,16 +333,17 @@ To regenerate the recording with the pinned native engine prepared, run
 `nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
 the checked-in scene and don't need Ghostty.
 **Provider usage** above the workspace cards expands to show passive native-harness
-observations. Each source retains every reported allowance window, its units,
-native scope/model notes and independent Limited status. Reset countdowns and
+observations. Summary uses the same quota groups and samples as the terminal.
+Details shows the latest original allowance windows, units, scope and Limited
+status from each live launch. Reset countdowns and
 observation ages use days/hours/minutes; a due reset never fabricates a refill.
 Used-fraction bars are green, yellow from 50%, and red from 80%; applications
 can supply another named threshold policy. Account labels appear only for
 multiple distinct identities per provider, including source-local unknown credentials.
 The overview has no focused harness, so fresh observations keep their severity
-colors regardless of a publisher's credential selection. When a reporting launch
-ends, its observations and any version warning disappear. Connection failures
-and reconnects keep cached observations without presenting them as fresh.
+colors regardless of a publisher's credential selection. The daemon withdraws a
+launch's observations when it ends. Connection loss can leave cached observations,
+which aren't shown as fresh.
 Unknown usage never means zero. Relative labels advance
 only at their next displayed-unit deadline while expanded and visible. The connected
 overview subscribes only in the foreground. Synthetic offline observations never contact a provider.

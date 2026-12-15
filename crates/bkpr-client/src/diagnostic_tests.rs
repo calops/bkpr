@@ -250,15 +250,16 @@ fn first_inline_frame_clears_loading() {
 
 #[test]
 fn usage_version_warnings_are_typed_live_once_only_and_keep_read_only_details() {
-    use bkpr_protocol::usage::{UsageReport, UsageSnapshot, UsageSource, UsageVersionRequirement};
+    use bkpr_protocol::usage::{UsageReport, UsageView, UsageSource, UsageVersionRequirement};
+    use std::sync::Arc;
     let (mut app, received) = fixture();
     attach_fixture(&mut app);
     app.options.read_only = true;
     let focused = app.state.focused.clone();
-    let snapshot = |launch: &str, harness, live, requirement| UsageSnapshot {
+    let snapshot = |launch: &str, harness, live, requirement| UsageView {
         instance_id: "usage-instance".into(),
         revision: 1,
-        sources: vec![UsageSource {
+        sources: [Arc::new(UsageSource {
             launch_id: launch.into(),
             pane_id: "focused-pane".into(),
             harness,
@@ -270,10 +271,12 @@ fn usage_version_warnings_are_typed_live_once_only_and_keep_read_only_details() 
                 active: vec![],
                 version_requirement: requirement,
             },
-        }],
+        })].into(),
+        focus: vec![Vec::new()],
+        ..UsageView::default()
     };
     let mut unrelated = snapshot("compatible", HarnessKind::Omp, true, None);
-    unrelated.sources[0]
+    Arc::make_mut(&mut Arc::make_mut(&mut unrelated.sources)[0])
         .report
         .accounts
         .push(bkpr_protocol::usage::AccountUsage {

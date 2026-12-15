@@ -1,6 +1,8 @@
+mod curation;
+
 use super::*;
 use bkpr_protocol::usage::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -10,6 +12,7 @@ const MAX_WAITERS: usize = 32;
 
 /// Bounded, volatile session observations with revision-based subscriptions.
 pub(crate) struct Service {
+    instance_id: String,
     state: Mutex<State>,
     changed: Condvar,
     waiters: Semaphore,
@@ -30,23 +33,37 @@ impl std::error::Error for WaitBusy {}
 
 /// Validated report with its serialized storage charge.
 pub(crate) struct Prepared {
-    source: UsageSource,
+    source: Arc<UsageSource>,
     bytes: usize,
 }
 struct State {
-    instance_id: String,
     revision: u64,
-    sources: BTreeMap<String, (UsageSource, usize)>,
+    sources: BTreeMap<String, (Arc<UsageSource>, usize)>,
     bytes: usize,
+    captured: Option<Arc<Revision>>,
+}
+
+/// Replaced observations that can be dropped after releasing launch authority.
+#[derive(Debug)]
+pub(crate) struct Replaced {
+    _source: Option<(Arc<UsageSource>, usize)>,
+    _revision: Option<Arc<Revision>>,
+}
+
+#[derive(Debug)]
+struct Revision {
+    sources: Arc<[Arc<UsageSource>]>,
+    curated: OnceLock<UsageView>,
 }
 impl Default for Service {
     fn default() -> Self {
         Self {
+            instance_id: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(State {
-                instance_id: uuid::Uuid::new_v4().to_string(),
                 revision: 1,
                 sources: BTreeMap::new(),
                 bytes: 0,
+                captured: None,
             }),
             changed: Condvar::new(),
             waiters: Semaphore::new(MAX_WAITERS),
@@ -70,13 +87,13 @@ impl Service {
         let mut count = Count(0);
         serde_json::to_writer(&mut count, &source)?;
         Ok(Prepared {
-            source,
+            source: Arc::new(source),
             bytes: count.0,
         })
     }
 
     /// Publish under the caller's current launch authority barrier.
-    pub(crate) fn publish(&self, prepared: Prepared) -> Result<()> {
+    pub(crate) fn publish(&self, prepared: Prepared) -> Result<Replaced> {
         let Prepared {
             source,
             bytes: source_bytes,
@@ -99,33 +116,44 @@ impl Service {
             "session usage observation capacity exhausted"
         );
         state.bytes = bytes;
-        state
+        let old = state
             .sources
             .insert(source.launch_id.clone(), (source, source_bytes));
+        let captured = self.advance(&mut state);
+        Ok(Replaced {
+            _source: old,
+            _revision: captured,
+        })
+    }
+
+    fn advance(&self, state: &mut State) -> Option<Arc<Revision>> {
         state.revision += 1;
         self.changed.notify_all();
-        Ok(())
+        state.captured.take()
     }
+
     /// Withdraw this launch's observations and wake subscribers if it had reported.
     pub(crate) fn retire(&self, launch_id: &str) {
         let mut state = self.state.lock().unwrap();
-        if let Some((_, bytes)) = state.sources.remove(launch_id) {
+        if let Some((source, bytes)) = state.sources.remove(launch_id) {
             state.bytes -= bytes;
-            state.revision += 1;
-            self.changed.notify_all();
+            let captured = self.advance(&mut state);
+            drop(state);
+            drop((source, captured));
         }
     }
-    fn snapshot(
+
+    fn baseline(
         &self,
         after: Option<UsageCursor>,
         wait_ms: u32,
         connected: &dyn Fn() -> bool,
-    ) -> Result<UsageSnapshot> {
+    ) -> Result<(u64, Option<Arc<Revision>>)> {
         ensure!(wait_ms <= MAX_WAIT_MS, "usage wait exceeds limit");
         let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
         let unchanged = |state: &State| {
             after.as_ref().is_some_and(|cursor| {
-                cursor.instance_id == state.instance_id && cursor.revision == state.revision
+                cursor.instance_id == self.instance_id && cursor.revision == state.revision
             })
         };
         let mut state = self.state.lock().unwrap();
@@ -141,7 +169,7 @@ impl Service {
                 admission = Some(
                     self.waiters
                         .try_acquire()
-                        .map_err(|_| WaitBusy(state.instance_id.clone()))?,
+                        .map_err(|_| WaitBusy(self.instance_id.clone()))?,
                 );
             }
             let wait = deadline
@@ -150,18 +178,51 @@ impl Service {
             state = self.changed.wait_timeout(state, wait).unwrap().0;
         }
         drop(admission);
-        Ok(UsageSnapshot {
-            instance_id: state.instance_id.clone(),
-            revision: state.revision,
-            sources: if unchanged(&state) {
-                Vec::new()
-            } else {
-                state
-                    .sources
+        let revision = state.revision;
+        if unchanged(&state) {
+            return Ok((revision, None));
+        }
+        let State {
+            sources, captured, ..
+        } = &mut *state;
+        let snapshot = captured.get_or_insert_with(|| {
+            Arc::new(Revision {
+                sources: sources
                     .values()
-                    .map(|(source, _)| source.clone())
-                    .collect()
-            },
+                    .map(|(source, _)| Arc::clone(source))
+                    .collect(),
+                curated: OnceLock::new(),
+            })
+        });
+        Ok((revision, Some(Arc::clone(snapshot))))
+    }
+
+    fn curated<'a>(&self, revision: u64, snapshot: &'a Revision) -> &'a UsageView {
+        snapshot.curated.get_or_init(|| {
+            curation::project(
+                self.instance_id.clone(),
+                revision,
+                Arc::clone(&snapshot.sources),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    fn snapshot(
+        &self,
+        after: Option<UsageCursor>,
+        wait_ms: u32,
+        connected: &dyn Fn() -> bool,
+    ) -> Result<UsageView> {
+        let (revision, baseline) = self.baseline(after, wait_ms, connected)?;
+        Ok(if let Some(baseline) = baseline {
+            self.curated(revision, &baseline).clone()
+        } else {
+            UsageView {
+                instance_id: self.instance_id.clone(),
+                revision,
+                ..UsageView::default()
+            }
         })
     }
 }
@@ -171,13 +232,38 @@ impl Registry {
         &self,
         after: Option<UsageCursor>,
         wait_ms: u32,
+        curated: bool,
         connected: &dyn Fn() -> bool,
     ) -> Result<Payload> {
         let service = Arc::clone(&self.inner.captures.lock().unwrap().usage);
-        Ok(Payload::Control(serde_json::to_value(
-            service.snapshot(after, wait_ms, connected)?,
-        )?))
+        let (revision, baseline) = service.baseline(after, wait_ms, connected)?;
+        let value = if curated {
+            if let Some(baseline) = baseline {
+                serde_json::to_value(service.curated(revision, &baseline))?
+            } else {
+                serde_json::to_value(UsageView {
+                    instance_id: service.instance_id.clone(),
+                    revision,
+                    ..UsageView::default()
+                })?
+            }
+        } else {
+            legacy_reply(
+                &service.instance_id,
+                revision,
+                baseline.as_ref().map_or(&[], |baseline| &baseline.sources),
+            )
+        };
+        Ok(Payload::Control(value))
     }
+}
+
+fn legacy_reply(
+    instance_id: &str,
+    revision: u64,
+    sources: &[Arc<UsageSource>],
+) -> serde_json::Value {
+    serde_json::json!({ "instance_id": instance_id, "revision": revision, "sources": sources })
 }
 
 #[cfg(test)]
@@ -233,7 +319,7 @@ mod tests {
             .snapshot(Some(cursor(&before)), 0, &|| true)
             .unwrap();
         assert!(after.revision > before.revision);
-        assert_eq!(after.sources, before.sources[1..]);
+        assert_eq!(&*after.sources, &before.sources[1..]);
         service.retire("a");
         assert_eq!(service.snapshot(None, 0, &|| true).unwrap(), after);
     }
@@ -283,7 +369,7 @@ mod tests {
                         notes: vec!["x".repeat(256); MAX_WINDOW_NOTES],
                         limited: None,
                         next_expiry_at_ms: None,
-                        observed_at_ms: None,
+                        observed_at_ms: Some(0),
                     })
                     .collect(),
             };
@@ -292,23 +378,67 @@ mod tests {
         service
             .publish(Service::prepare(large_observation("retiring")).unwrap())
             .unwrap();
+        let next = large_observation("next");
         let rejected = service
-            .publish(Service::prepare(large_observation("next")).unwrap())
+            .publish(Service::prepare(next.clone()).unwrap())
             .unwrap_err();
         assert_eq!(
             rejected.to_string(),
             "session usage observation capacity exhausted"
         );
-
         service.retire("retiring");
-        let next = large_observation("next");
         service
             .publish(Service::prepare(next.clone()).unwrap())
             .unwrap();
-        assert_eq!(service.snapshot(None, 0, &|| true).unwrap().sources, [next]);
+        let projection = service.snapshot(None, 0, &|| true).unwrap();
+        assert_eq!(projection.sources.len(), 1);
+        assert_eq!(*projection.sources[0], next);
     }
 
-    fn cursor(snapshot: &UsageSnapshot) -> UsageCursor {
+    #[test]
+    fn pre_curation_snapshot_preserves_sparse_update_sample_times() {
+        let service = Service::default();
+        let mut source = observation("a", 1);
+        let window = |id: &str, observed_at_ms| UsageWindow {
+            id: id.into(),
+            label: id.into(),
+            unit: UsageUnit::Requests {},
+            used: Some(1.0),
+            remaining: None,
+            limit: None,
+            resets_at_ms: None,
+            duration_seconds: None,
+            notes: Vec::new(),
+            limited: None,
+            next_expiry_at_ms: None,
+            observed_at_ms: Some(observed_at_ms),
+        };
+        let report = |windows| UsageObservation::Available {
+            source_at_ms: None,
+            windows,
+        };
+        source.report.accounts[0].observation =
+            report(vec![window("old", 4), window("unknown", 0)]);
+        service
+            .publish(Service::prepare(source.clone()).unwrap())
+            .unwrap();
+        source.report.sequence = 2;
+        source.report.accounts[0].observed_at_ms = 8;
+        source.report.accounts[0].observation = report(vec![
+            window("old", 4),
+            window("unknown", 0),
+            window("new", 8),
+        ]);
+        service
+            .publish(Service::prepare(source.clone()).unwrap())
+            .unwrap();
+        let (revision, baseline) = service.baseline(None, 0, &|| true).unwrap();
+        let legacy = legacy_reply(&service.instance_id, revision, &baseline.unwrap().sources);
+        let decoded: UsageSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.sources, [source]);
+    }
+
+    fn cursor(snapshot: &UsageView) -> UsageCursor {
         UsageCursor {
             instance_id: snapshot.instance_id.clone(),
             revision: snapshot.revision,
@@ -384,7 +514,7 @@ mod tests {
             assert!(after.revision > before.revision);
             assert_eq!(after.instance_id, before.instance_id);
             if retire {
-                assert!(after.sources.is_empty());
+                assert!(after.sources.is_empty() && after.providers.is_empty());
             } else {
                 assert_eq!(after.sources[0].report.sequence, 2);
                 assert_eq!(after.sources[0].report.accounts[0].observed_at_ms, 10);

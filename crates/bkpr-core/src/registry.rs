@@ -1164,9 +1164,9 @@ impl Registry {
             bkpr_protocol::control::validate_native(&request.operation)?;
         }
         match request.operation {
-            Operation::Usage { after, wait_ms } => {
+            Operation::Usage { after, wait_ms, curated } => {
                 ensure!(control.is_none(), "usage observations require user authority");
-                return self.request_usage(after, wait_ms, &|| client.as_ref().is_none_or(|c| c.is_active()));
+                return self.request_usage(after, wait_ms, curated, &|| client.as_ref().is_none_or(|c| c.is_active()));
             }
             Operation::Notifications { request } => {
                 return self.request_notifications(request, &|| {

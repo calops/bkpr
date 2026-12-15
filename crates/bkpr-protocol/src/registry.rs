@@ -95,6 +95,9 @@ pub enum Operation {
         after: Option<crate::usage::UsageCursor>,
         /// Bounded long-poll duration in milliseconds.
         wait_ms: u32,
+        /// Require the daemon-curated view instead of the original source-only reply.
+        #[serde(default)]
+        curated: bool,
     },
     /// Publish a full passive report from a managed harness launch.
     HarnessUsage {

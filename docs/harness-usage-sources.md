@@ -54,6 +54,16 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   configured aliases use native `usage.providerFor`. Merged rows retain the exact
   known account binding, while conflicting bindings remain provider-only rather
   than choosing the first row. Missing sticky identity never means first account.
+  In [19.6.1](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/auth/usage.ts#L798-L933),
+  stored probes can add a native `metadata.credentialId`; merged reports can
+  retain `credentialIds`. Local, broker-owned and lent reports may occur in the
+  same response without a per-report store identity and credential generation.
+  Runtime, configuration and environment-only Go probes lack a row ID, and
+  [Go's own report](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/usage/opencode-go.ts#L169-L178)
+  identifies the plan and endpoint, not the credential. Bkpr keeps unverified
+  measurements separate across launches and doesn't inspect credential stores.
+  An opaque native credential tag
+  is tracked in [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
   ordinary quota refill are separate facts. One typed reset inventory retains
@@ -124,10 +134,13 @@ observation time; retaining an old value is not a fresh observation. Preserve
 all independently reported windows and unknown fields. Neither a reset time
 passing nor a missing window establishes zero use or renewed availability.
 
-Use supported native provider/account-pool APIs without guessing account
-identity. When a reporting launch ends, both Summary and Details stop showing its
-observations. An older sample from a still-running launch keeps its original
-measurement time. Native selection changes emphasis, not retained observations.
+The latest user decision keeps collection and display broad for this iteration:
+use supported native provider/account-pool APIs as-is, without speculative
+exact-account filtering. The daemon presents the same ordered Summary to the
+terminal and mobile clients. Matching display values can fold without implying
+account equality. Details exposes the latest accepted report from each live launch,
+not its history. A connection failure does not refresh cached observations. Focus only
+changes terminal emphasis, not which observations appear or their order.
 
 The user rejected all statusline/footer modification routes for Claude and
 Antigravity, including preserving wrappers. Do not configure a custom statusline,

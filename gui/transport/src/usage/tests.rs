@@ -15,9 +15,18 @@ fn cursor(instance: &str, revision: u64) -> UsageCursor {
     }
 }
 
-fn snapshot(instance: &str, revision: u64, reason: Option<&str>) -> UsageSnapshot {
+fn snapshot(instance: &str, revision: u64, reason: Option<&str>) -> UsageView {
     serde_json::from_value(serde_json::json!({
         "instance_id": instance, "revision": revision,
+        "accounts": if reason.is_some() { vec![[0, 0]] } else { vec![] },
+        "focus": if reason.is_some() { vec![vec![0]] } else { vec![] },
+        "providers": reason.map(|_| vec![serde_json::json!({
+            "multiple_accounts": false,
+            "summary": [{"kind": "unverified", "accounts": [0], "reports": [[0, 0]],
+                         "selected": [0, 0], "windows": [], "agents": 1}],
+            "details": [{"accounts": [0], "reports": [[0, 0]],
+                         "oldest_at_ms": 1, "agents": 1}]
+        })]).unwrap_or_default(),
         "sources": reason.map(|reason| vec![serde_json::json!({
             "launch_id": "launch", "pane_id": "pane", "harness": "codex", "live": true,
             "observed_at_ms": 1,
@@ -30,7 +39,7 @@ fn snapshot(instance: &str, revision: u64, reason: Option<&str>) -> UsageSnapsho
     .unwrap()
 }
 
-fn success(snapshot: &UsageSnapshot) -> Response {
+fn success(snapshot: &UsageView) -> Response {
     Response {
         version: PROTOCOL_VERSION,
         ok: true,
@@ -65,7 +74,12 @@ async fn reply(stream: yamux::Stream, expected: Option<UsageCursor>, response: R
     };
     assert_eq!(authority.client_id, "observer");
     assert_eq!(authority.token, "fixture");
-    let Operation::Usage { after, wait_ms } = *request else {
+    let Operation::Usage {
+        after,
+        wait_ms,
+        curated: true,
+    } = *request
+    else {
         panic!("unexpected operation")
     };
     assert_eq!(after, expected);
@@ -85,7 +99,7 @@ async fn reply(stream: yamux::Stream, expected: Option<UsageCursor>, response: R
 async fn run(
     steps: Vec<(Option<UsageCursor>, Response)>,
     cancel_after_replies: bool,
-) -> (anyhow::Error, Vec<UsageSnapshot>, Vec<Instant>) {
+) -> (anyhow::Error, Vec<UsageView>, Vec<Instant>) {
     let (client_io, server_io) = tokio::io::duplex(MAX_METADATA);
     let (opens, requests) = mpsc::channel(1);
     let client_mux =
@@ -188,6 +202,26 @@ async fn busy_preserves_baseline_idle_and_replacement_semantics() {
     assert!(times[1].duration_since(times[0]) >= BUSY_BACKOFF);
     assert!(times[3].duration_since(times[2]) >= BUSY_BACKOFF);
     assert!(times[4].duration_since(times[3]) >= BUSY_BACKOFF * 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_projection_cannot_replace_the_last_valid_snapshot() {
+    use bkpr_protocol::usage::{UsageReportRef, UsageWindowRef};
+    let initial = snapshot("one", 1, Some("retained measurement"));
+    let mut invalid = snapshot("one", 2, Some("no measured window"));
+    invalid.providers[0].summary[0]
+        .windows
+        .push(UsageWindowRef(UsageReportRef(0, 0), 0));
+    let (error, received, _) = run(
+        vec![
+            (None, success(&initial)),
+            (Some(cursor("one", 1)), success(&invalid)),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(error.to_string(), "invalid usage window reference");
+    assert_eq!(received, [initial]);
 }
 
 #[tokio::test(start_paused = true)]

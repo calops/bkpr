@@ -242,7 +242,7 @@ impl PaneBrowser {
         self.project_usage();
     }
 
-    fn receive_usage(&self, source: &Target, snapshot: &bkpr_foreground_transport::UsageSnapshot) {
+    fn receive_usage(&self, source: &Target, snapshot: &bkpr_foreground_transport::UsageView) {
         if !self.usage.borrow().valid.get() || !self.accepts_usage(source) {
             return;
         }
@@ -317,6 +317,12 @@ impl PaneBrowser {
             .map(|projection| projection.borrow().accounts())
             .unwrap_or_default();
         self.view.set_usage_accounts(accounts);
+        self.view.set_usage_details(
+            cached
+                .as_ref()
+                .map(|projection| projection.borrow().details())
+                .unwrap_or_default(),
+        );
         self.view.set_usage_requirements(
             cached
                 .as_ref()
@@ -346,9 +352,9 @@ impl PaneBrowser {
             .and_then(|catalog| catalog.visits.front().and_then(|visit| visit.usage.clone()));
         let now_ms = display_now_ms();
         let next = projection.and_then(|projection| {
-            let mut projection = projection.borrow_mut();
-            projection.refresh_time(now_ms);
-            projection.next_change_at_ms()
+            projection
+                .borrow_mut()
+                .refresh_time(now_ms, self.view.get_usage_details_shown())
         });
         if !self.view.get_usage_visible() {
             self.usage.borrow_mut().stop_clock();
@@ -386,16 +392,18 @@ mod tests {
     use bkpr_protocol::{
         HarnessKind,
         usage::{
-            AccountUsage, UsageAccount, UsageObservation, UsageReport, UsageSnapshot, UsageSource,
-            UsageVersionRequirement,
+            AccountUsage, UsageAccount, UsageDetail, UsageGroupKind, UsageObservation,
+            UsageProvider, UsageReport, UsageReportRef, UsageSource, UsageSummary,
+            UsageVersionRequirement, UsageView,
         },
     };
 
-    fn snapshot(reason: &str) -> UsageSnapshot {
-        UsageSnapshot {
+    fn snapshot(reason: &str) -> UsageView {
+        let reference = UsageReportRef(0, 0);
+        UsageView {
             instance_id: "usage-incarnation".into(),
             revision: 1,
-            sources: vec![UsageSource {
+            sources: [Arc::new(UsageSource {
                 launch_id: "launch".into(),
                 pane_id: "pane".into(),
                 harness: HarnessKind::Codex,
@@ -419,6 +427,26 @@ mod tests {
                         },
                     }],
                 },
+            })]
+            .into(),
+            accounts: vec![reference],
+            focus: vec![vec![0]],
+            providers: vec![UsageProvider {
+                multiple_accounts: false,
+                summary: vec![UsageSummary {
+                    kind: UsageGroupKind::Unverified,
+                    accounts: vec![0],
+                    reports: vec![reference],
+                    selected: reference,
+                    windows: Vec::new(),
+                    agents: 1,
+                }],
+                details: vec![UsageDetail {
+                    accounts: vec![0],
+                    reports: vec![reference],
+                    agents: 1,
+                    oldest_at_ms: 0,
+                }],
             }],
         }
     }
@@ -504,8 +532,11 @@ mod tests {
         let owner = browser();
         let target = admit(&owner);
         owner.receive_usage(&target, &snapshot("not reported"));
-        let mut empty = snapshot("unused");
-        empty.sources.clear();
+        let empty = UsageView {
+            instance_id: "usage-incarnation".into(),
+            revision: 2,
+            ..UsageView::default()
+        };
         owner.receive_usage(&target, &empty);
         assert_eq!(owner.view.get_usage_accounts().row_count(), 0);
         assert_eq!(
@@ -519,13 +550,18 @@ mod tests {
         let owner = browser();
         let target = admit(&owner);
         let mut unsupported = snapshot("unused");
-        unsupported.sources[0].report.accounts.clear();
-        unsupported.sources[0].report.version_requirement = Some(UsageVersionRequirement {
+        let source = Arc::make_mut(&mut Arc::make_mut(&mut unsupported.sources)[0]);
+        source.report.accounts.clear();
+        source.report.version_requirement = Some(UsageVersionRequirement {
             actual_version: None,
             minimum_version: "2.0.0".into(),
         });
+        unsupported.accounts.clear();
+        unsupported.providers.clear();
+        unsupported.focus[0].clear();
         owner.receive_usage(&target, &unsupported);
         assert_eq!(owner.view.get_usage_accounts().row_count(), 0);
+        assert_eq!(owner.view.get_usage_details().row_count(), 0);
         assert!(
             owner
                 .view
@@ -535,9 +571,11 @@ mod tests {
                 .message
                 .contains("2.0.0")
         );
-        let mut withdrawn = unsupported.clone();
-        withdrawn.revision += 1;
-        withdrawn.sources.clear();
+        let withdrawn = UsageView {
+            instance_id: unsupported.instance_id.clone(),
+            revision: unsupported.revision + 1,
+            ..UsageView::default()
+        };
         owner.receive_usage(&target, &withdrawn);
         assert_eq!(owner.view.get_usage_requirements().row_count(), 0);
         unsupported.revision += 2;
@@ -545,7 +583,7 @@ mod tests {
         owner.pause_usage();
         assert!(owner.view.get_usage_cached());
         unsupported.revision += 1;
-        unsupported.sources[0]
+        Arc::make_mut(&mut Arc::make_mut(&mut unsupported.sources)[0])
             .report
             .version_requirement
             .as_mut()

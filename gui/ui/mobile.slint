@@ -458,12 +458,15 @@ export component AppWindow inherits PhoneWindow {
 
     in property <[[PaneFixture]]> added-panes;
     in property <[[UsageAccountRow]]> usage-accounts;
+    in property <[[UsageAccountRow]]> usage-details;
     in property <[[UsageRequirementRow]]> usage-requirements;
     in-out property <bool> usage-expanded;
+    in-out property <bool> usage-details-shown;
     private property <bool> usage-in-viewport;
     out property <bool> usage-visible: root.view == -1 && root.usage-expanded && root.usage-in-viewport;
     callback usage-visibility-changed(bool);
     changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
+    changed usage-details-shown => { root.usage-visibility-changed(root.usage-visible); }
     in property <[Harness]> available-agents: [Harness.codex, Harness.claude];
     in property <[[string]]> posted-messages;
     in property <[string]> drafts;
@@ -606,10 +609,12 @@ export component AppWindow inherits PhoneWindow {
                     PageHeader { title: root.session.name; host: root.session.host; back: true; }
                     UsageCard {
                         accounts: root.usage-accounts[root.session-index];
+                        details: root.usage-details[root.session-index];
                         requirements: root.usage-requirements[root.session-index];
                         notice: "Sample observations · No provider requests";
                         enabled: root.view == -1;
                         expanded <=> root.usage-expanded;
+                        showing-details <=> root.usage-details-shown;
                         in-viewport: overview.intersects(self.absolute-position.y, self.height);
                         viewport-visibility-changed(visible) => { root.usage-in-viewport = visible; }
                         reveal(y, height) => { overview.reveal(y, height); }
@@ -905,8 +910,10 @@ export component ForegroundPane inherits PhoneWindow {
     in property <CatalogSessions> catalog-sessions;
     in property <CatalogOverview> catalog-overview;
     in property <[UsageAccountRow]> usage-accounts;
+    in property <[UsageAccountRow]> usage-details;
     in property <[UsageRequirementRow]> usage-requirements;
     in-out property <bool> usage-expanded;
+    in-out property <bool> usage-details-shown;
     callback toggle-usage(bool);
     in property <string> usage-notice;
     in property <bool> usage-cached;
@@ -915,6 +922,7 @@ export component ForegroundPane inherits PhoneWindow {
         && !root.backend-prompt-open && root.usage-expanded && catalog.usage-in-viewport;
     callback usage-visibility-changed(bool);
     changed usage-visible => { root.usage-visibility-changed(root.usage-visible); }
+    changed usage-details-shown => { root.usage-visibility-changed(root.usage-visible); }
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -1128,10 +1136,11 @@ export component ForegroundPane inherits PhoneWindow {
         visible: root.manual-connection;
         enabled: root.can-connect && root.navigation-ready && !root.profile-open && !root.reading-chat && !root.watching;
         route: root.route; sessions: root.catalog-sessions; overview: root.catalog-overview;
-        usage-accounts: root.usage-accounts; usage-notice: root.usage-notice;
+        usage-accounts: root.usage-accounts; usage-details: root.usage-details; usage-notice: root.usage-notice;
         usage-requirements: root.usage-requirements;
         usage-cached: root.usage-cached;
         usage-expanded <=> root.usage-expanded;
+        usage-details-shown <=> root.usage-details-shown;
         toggle-usage(expanded) => { root.toggle-usage(expanded); }
         manage-back-openness: root.back-openness(BackPage.manage);
         workspace-back-openness: root.back-openness(BackPage.workspaces);

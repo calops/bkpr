@@ -7,7 +7,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
     Operation, RequestFailure,
-    usage::{MAX_WAIT_MS, UsageCursor, UsageSnapshot},
+    usage::{MAX_WAIT_MS, UsageCursor, UsageView},
 };
 use std::time::Duration;
 use tokio::{
@@ -27,7 +27,7 @@ pub async fn watch_usage(
     identity: &UserIdentity,
     session: &SessionInfo,
     stop: watch::Receiver<bool>,
-    updates: mpsc::Sender<UsageSnapshot>,
+    updates: mpsc::Sender<UsageView>,
 ) -> Result<()> {
     let prepared = prepare(
         config,
@@ -67,10 +67,7 @@ pub async fn watch_usage(
     .await
 }
 
-async fn subscribe(
-    client: &mut NativeClient<'_>,
-    updates: &mpsc::Sender<UsageSnapshot>,
-) -> Result<()> {
+async fn subscribe(client: &mut NativeClient<'_>, updates: &mpsc::Sender<UsageView>) -> Result<()> {
     let mut cursor: Option<UsageCursor> = None;
     let mut backoff = BUSY_BACKOFF;
     loop {
@@ -80,6 +77,7 @@ async fn subscribe(
                 &Operation::Usage {
                     after: cursor.clone(),
                     wait_ms: if cursor.is_some() { MAX_WAIT_MS } else { 0 },
+                    curated: true,
                 },
                 MAX_METADATA,
                 || Ok(()),
@@ -96,16 +94,10 @@ async fn subscribe(
             continue;
         }
         backoff = BUSY_BACKOFF;
-        let snapshot: UsageSnapshot =
+        let snapshot: UsageView =
             serde_json::from_value(control_payload(native_payload(response)?)?)
-                .context("invalid native usage snapshot")?;
-        ensure!(
-            !snapshot.instance_id.is_empty(),
-            "usage snapshot omitted incarnation"
-        );
-        for source in &snapshot.sources {
-            source.report.validate()?;
-        }
+                .context("decoding curated usage (requires a matching daemon)")?;
+        snapshot.validate()?;
         if let Some(previous) = &cursor
             && previous.instance_id == snapshot.instance_id
         {
