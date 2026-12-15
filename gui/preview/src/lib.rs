@@ -390,6 +390,10 @@ fn append_workspace(
         push_row(&messages, rows(Vec::new()));
         push_row(&drafts, SharedString::default());
     }
+    let attachments = app.get_draft_attachments();
+    for _ in 0..CHANNELS {
+        push_row(&attachments, SharedString::default());
+    }
     // Publish membership after all workspace-indexed models are ready.
     push_row(&members, workspace);
     Ok(workspace)
@@ -932,6 +936,10 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
         SharedString::default();
         threads
     ])));
+    app.set_draft_attachments(ModelRc::new(VecModel::from(vec![
+        SharedString::default();
+        threads
+    ])));
 
     let weak = app.as_weak();
     app.on_create_workspace(move |session, name| {
@@ -987,11 +995,39 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
         };
         app.get_drafts()
             .set_row_data(thread, SharedString::default());
+        app.get_draft_attachments()
+            .set_row_data(thread, SharedString::default());
         #[cfg(target_arch = "wasm32")]
         if let Some(text) = outbound {
             posted(workspace, channel, _row, &text);
         }
         true
+    });
+
+    let weak = app.as_weak();
+    app.on_attach_sample(move |workspace, channel| {
+        if let Some((app, thread)) = weak.upgrade().zip(thread_row(workspace, channel)) {
+            let attachments = app.get_draft_attachments();
+            if thread < attachments.row_count() {
+                let current = attachments.row_data(thread).unwrap_or_default();
+                let next = match current.as_str() {
+                    "" => "design-notes.txt",
+                    "design-notes.txt" => "layout-preview.png",
+                    _ => "design-notes.txt",
+                };
+                attachments.set_row_data(thread, next.into());
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    app.on_clear_attachment(move |workspace, channel| {
+        if let Some((app, thread)) = weak.upgrade().zip(thread_row(workspace, channel)) {
+            let attachments = app.get_draft_attachments();
+            if thread < attachments.row_count() {
+                attachments.set_row_data(thread, SharedString::default());
+            }
+        }
     });
 }
 
@@ -1165,7 +1201,11 @@ mod tests {
         Platform, WindowAdapter, set_platform,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     };
-    use std::rc::Rc;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
 
     struct Headless;
 
@@ -1247,6 +1287,202 @@ mod tests {
                 .amounts,
             "25% used"
         );
+    }
+
+    #[test]
+    fn fixture_attachment_state_is_local_to_each_thread() {
+        set_platform(Box::new(Headless)).unwrap();
+        let app = AppWindow::new().unwrap();
+        install_fixtures(&app, &UsageThresholds::default());
+        install_local_actions(&app, false);
+
+        let thread = thread_row(0, 0).unwrap();
+        let other = thread_row(0, 1).unwrap();
+        let attachment = |thread: usize| {
+            app.get_draft_attachments()
+                .row_data(thread)
+                .unwrap_or_default()
+        };
+        app.invoke_attach_sample(0, 0);
+        assert_eq!(attachment(thread).as_str(), "design-notes.txt");
+        assert_eq!(attachment(other).as_str(), "");
+        app.invoke_attach_sample(0, 0);
+        assert_eq!(attachment(thread).as_str(), "layout-preview.png");
+        app.invoke_clear_attachment(0, 0);
+        assert_eq!(attachment(thread).as_str(), "");
+        app.invoke_attach_sample(0, 0);
+        assert!(app.invoke_post_sample(0, 0, "Posted with fixture".into()));
+        assert_eq!(attachment(thread).as_str(), "");
+    }
+
+    #[test]
+    fn terminal_composer_grows_scrolls_and_submits_with_one_action() {
+        struct Ticking {
+            surface: Rc<MinimalSoftwareWindow>,
+            clock: Rc<Cell<Duration>>,
+        }
+        impl Platform for Ticking {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.surface.clone())
+            }
+            fn duration_since_start(&self) -> Duration {
+                self.clock.get()
+            }
+        }
+        let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        set_platform(Box::new(Ticking {
+            surface: surface.clone(),
+            clock: clock.clone(),
+        }))
+        .unwrap();
+        let view = ForegroundPane::new().unwrap();
+        surface.set_size(slint::PhysicalSize::new(393, 873));
+        view.set_manual_connection(true);
+        view.set_can_connect(true);
+        view.set_route(CatalogRoute::Pane);
+        view.set_hardware_keyboard(false);
+        view.set_terminal_input_enabled(true);
+        view.set_pane_paused(false);
+        let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+        let recorded = submitted.clone();
+        view.on_terminal_submit(move |text| {
+            recorded.borrow_mut().push(text.to_string());
+            true
+        });
+        view.show().unwrap();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 393 * 873];
+        let mut advance = |ms: u64| {
+            clock.set(clock.get() + Duration::from_millis(ms));
+            slint::platform::update_timers_and_animations();
+            surface.draw_if_needed(|renderer| {
+                let _ = renderer.render(&mut pixels, 393);
+            });
+        };
+        let click = |x: f32, y: f32| {
+            let position = slint::LogicalPosition::new(x, y);
+            for event in [
+                slint::platform::WindowEvent::PointerPressed {
+                    position,
+                    button: slint::platform::PointerEventButton::Left,
+                },
+                slint::platform::WindowEvent::PointerReleased {
+                    position,
+                    button: slint::platform::PointerEventButton::Left,
+                },
+            ] {
+                view.window().dispatch_event(event);
+            }
+        };
+        let type_text = |text: &str| {
+            view.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.into() });
+            view.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: text.into() });
+        };
+        advance(16);
+        advance(400);
+        let initial = view.get_terminal_viewport();
+        assert!(initial.rows > 10);
+        click(150.0, 833.0);
+        advance(16);
+        type_text("ls");
+        advance(16);
+        click(353.0, 833.0);
+        advance(16);
+        assert_eq!(submitted.borrow().as_slice(), ["ls".to_owned()]);
+        advance(400);
+        assert_eq!(view.get_terminal_viewport().rows, initial.rows);
+
+        click(150.0, 833.0);
+        advance(16);
+        type_text("a\nb");
+        advance(16);
+        click(353.0, 833.0);
+        advance(16);
+        assert_eq!(submitted.borrow().last().map(String::as_str), Some("ab"));
+        advance(400);
+
+        click(150.0, 833.0);
+        advance(16);
+        type_text("abcd");
+        for _ in 0..2 {
+            view.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::LeftArrow.into(),
+                });
+            view.window()
+                .dispatch_event(slint::platform::WindowEvent::KeyReleased {
+                    text: slint::platform::Key::LeftArrow.into(),
+                });
+        }
+        type_text("x\ny");
+        advance(16);
+        type_text("Z");
+        advance(16);
+        click(353.0, 833.0);
+        advance(16);
+        assert_eq!(
+            submitted.borrow().last().map(String::as_str),
+            Some("abxyZcd")
+        );
+        advance(400);
+
+        click(150.0, 833.0);
+        advance(16);
+        let draft = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty";
+        type_text(draft);
+        advance(16);
+        let growing = view.get_terminal_viewport();
+        advance(400);
+        let grown = view.get_terminal_viewport();
+        assert_eq!(grown.cols, initial.cols);
+        assert!(
+            growing.rows < initial.rows && growing.rows > grown.rows,
+            "composer height should animate through intermediate pane sizes: initial={} growing={} settled={}",
+            initial.rows,
+            growing.rows,
+            grown.rows
+        );
+        assert!(
+            grown.rows + 3 <= initial.rows,
+            "terminal composer growth did not reduce pane rows: {} -> {}",
+            initial.rows,
+            grown.rows
+        );
+        view.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Return.into(),
+            });
+        advance(16);
+        assert_eq!(submitted.borrow().last().map(String::as_str), Some(draft));
+        advance(400);
+        assert_eq!(view.get_terminal_viewport().rows, initial.rows);
+
+        click(150.0, 833.0);
+        advance(16);
+        let token = "x".repeat(220);
+        type_text(&token);
+        advance(16);
+        advance(400);
+        let wrapped = view.get_terminal_viewport();
+        assert!(
+            wrapped.rows + 3 <= initial.rows,
+            "an unbroken token must wrap and grow the composer: {} -> {}",
+            initial.rows,
+            wrapped.rows
+        );
+        view.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::Return.into(),
+            });
+        advance(16);
+        assert_eq!(
+            submitted.borrow().last().map(String::as_str),
+            Some(token.as_str())
+        );
+        advance(400);
+        assert_eq!(view.get_terminal_viewport().rows, initial.rows);
     }
 
     #[test]

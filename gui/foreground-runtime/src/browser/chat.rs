@@ -1,30 +1,80 @@
 mod composer;
 
 use super::{Catalog, Page, PaneBrowser};
+use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate,
-    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
-    download_attachment, list_workspace_channels, read_attachment_preview, read_channel_history,
-    watch_channel,
+    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage,
+    ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
+    download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
+    read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
     ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
 };
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
-use std::{collections::VecDeque, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 const HISTORY_PAGES: usize = 8;
 const RETAINED_HISTORIES: usize = 3;
 const LIVE_PAGE_ROWS: usize = 64;
 const LIVE_PAGE_BYTES: usize = 256 * 1024;
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(600);
 
 type Export = dyn Fn(&DownloadedAttachment) -> anyhow::Result<()>;
 
 pub(super) struct AttachmentExport {
     directory: PathBuf,
     publish: Box<Export>,
+}
+
+#[derive(Clone)]
+struct AttachmentTarget {
+    host: String,
+    endpoint: Arc<EndpointRequest>,
+    panes: Arc<crate::PaneCatalog>,
+    channel: ChannelEntry,
+}
+
+struct PendingUpload {
+    target: AttachmentTarget,
+    upload_id: u64,
+    temp: RemoveFile,
+    name: String,
+    mime: String,
+}
+
+struct PendingPick {
+    pick_id: i32,
+    target: AttachmentTarget,
+}
+
+#[derive(Default)]
+pub(super) struct AttachmentFlow {
+    picker: Option<Rc<dyn Fn(i32) -> anyhow::Result<()>>>,
+    next_pick: i32,
+    pending_pick: Option<PendingPick>,
+    pending_upload: Option<PendingUpload>,
+}
+
+struct RemoveFile(PathBuf);
+impl Drop for RemoveFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn discard_temp(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -517,7 +567,399 @@ impl PaneBrowser {
                 owner.save_attachment(&post, &id);
             }
         });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_attach_chat(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.request_attachment_picker();
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_clear_chat_attachment(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.clear_chat_attachment();
+            }
+        });
+        let weak = Rc::downgrade(owner);
+        owner
+            .view
+            .on_attachment_picked(move |path, name, mime, error, pick_id| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.attachment_picked(
+                        pick_id,
+                        path.to_string(),
+                        name.to_string(),
+                        mime.to_string(),
+                        error.to_string(),
+                    );
+                }
+            });
         Self::bind_composer(owner);
+    }
+
+    /// Bind the native host's OS document picker. The callback runs on the event
+    /// thread and must launch the picker without blocking; its result returns through
+    /// the window's `attachment-picked` callback with a private readable path.
+    pub fn configure_attachment_picker(
+        &self,
+        launch: impl Fn(i32) -> anyhow::Result<()> + 'static,
+    ) {
+        self.attachment.borrow_mut().picker = Some(Rc::new(launch));
+        self.view.set_chat_attachments_supported(true);
+        self.publish_selected_composer();
+    }
+
+    pub(super) fn attachment_picker_configured(&self) -> bool {
+        self.attachment.borrow().picker.is_some()
+    }
+
+    pub(super) fn attachment_pick_pending(&self) -> bool {
+        self.attachment.borrow().pending_pick.is_some()
+    }
+
+    fn publish_selected_composer(&self) {
+        let remotes = self.remotes.borrow();
+        if let Some(catalog) = remotes.selected() {
+            self.publish_composer(catalog);
+        }
+    }
+
+    fn attachment_target_current(&self, target: &AttachmentTarget) -> bool {
+        if self.page.get() != Page::History {
+            return false;
+        }
+        let remotes = self.remotes.borrow();
+        let Some(catalog) = remotes.selected() else {
+            return false;
+        };
+        catalog.row.id.as_str() == target.host
+            && Arc::ptr_eq(&catalog.endpoint, &target.endpoint)
+            && catalog
+                .panes
+                .as_ref()
+                .is_some_and(|panes| Arc::ptr_eq(panes, &target.panes))
+            && catalog.chat.selected.as_ref().is_some_and(|channel| {
+                channel.id == target.channel.id
+                    && channel.workspace_id == target.channel.workspace_id
+                    && channel.can_post
+                    && !channel.direct
+            })
+    }
+
+    fn request_attachment_picker(self: &Rc<Self>) {
+        if self.page.get() != Page::History
+            || !self.view.get_can_connect()
+            || !self.view.get_chat_live()
+        {
+            return;
+        }
+        let target = {
+            let remotes = self.remotes.borrow();
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            if catalog.endpoint.identity.uses_visit_password() {
+                return;
+            }
+            let Some(panes) = catalog.panes.clone() else {
+                return;
+            };
+            let Some(channel) = catalog.chat.selected.clone() else {
+                return;
+            };
+            if !channel.can_post || channel.direct {
+                return;
+            }
+            let draft = composer::Target::new(&panes, &channel);
+            if !catalog.composer.can_upload(draft) {
+                return;
+            }
+            AttachmentTarget {
+                host: catalog.row.id.to_string(),
+                endpoint: catalog.endpoint.clone(),
+                panes,
+                channel,
+            }
+        };
+        let (launch, pick_id) = {
+            let mut flow = self.attachment.borrow_mut();
+            if flow.pending_pick.is_some() || flow.pending_upload.is_some() {
+                return;
+            }
+            let Some(launch) = flow.picker.clone() else {
+                return;
+            };
+            flow.next_pick = flow.next_pick.wrapping_add(1);
+            if flow.next_pick == 0 {
+                flow.next_pick = 1;
+            }
+            let pick_id = flow.next_pick;
+            flow.pending_pick = Some(PendingPick { pick_id, target });
+            (launch, pick_id)
+        };
+        self.publish_selected_composer();
+        if let Err(error) = launch(pick_id) {
+            let mut flow = self.attachment.borrow_mut();
+            if flow
+                .pending_pick
+                .as_ref()
+                .is_some_and(|pending| pending.pick_id == pick_id)
+            {
+                flow.pending_pick = None;
+            }
+            drop(flow);
+            self.publish_selected_composer();
+            self.view
+                .set_chat_post_status(slint::format!("Could not open file picker: {error:#}"));
+        }
+    }
+
+    fn attachment_picked(
+        self: &Rc<Self>,
+        pick_id: i32,
+        path: String,
+        name: String,
+        mime: String,
+        error: String,
+    ) {
+        let pending = {
+            let mut flow = self.attachment.borrow_mut();
+            match flow.pending_pick.as_ref() {
+                Some(pending) if pending.pick_id == pick_id => flow.pending_pick.take(),
+                _ => None,
+            }
+        };
+        let Some(PendingPick { target, .. }) = pending else {
+            if !path.is_empty() {
+                discard_temp(Path::new(&path));
+            }
+            return;
+        };
+        if !error.is_empty() {
+            if !path.is_empty() {
+                discard_temp(Path::new(&path));
+            }
+            if self.attachment_target_current(&target) {
+                self.publish_selected_composer();
+                self.view
+                    .set_chat_post_status(slint::format!("Attachment picker failed: {error}"));
+            }
+            return;
+        }
+        if path.is_empty() {
+            self.publish_selected_composer();
+            return;
+        }
+        if !self.attachment_target_current(&target) {
+            discard_temp(Path::new(&path));
+            return;
+        }
+        let name = if name.is_empty() {
+            "attachment".to_owned()
+        } else {
+            name
+        };
+        let mime = if mime.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            mime
+        };
+        let label = name.clone();
+        let upload_id = {
+            let mut remotes = self.remotes.borrow_mut();
+            remotes.selected_mut().and_then(|catalog| {
+                let panes = catalog.panes.clone()?;
+                let channel = catalog.chat.selected.clone()?;
+                let draft = composer::Target::new(&panes, &channel);
+                catalog.composer.begin_upload(draft, label.clone())
+            })
+        };
+        let Some(upload_id) = upload_id else {
+            discard_temp(Path::new(&path));
+            self.publish_selected_composer();
+            self.view.set_chat_post_status(
+                "Could not attach file: too many drafts are retained or a post is pending.".into(),
+            );
+            return;
+        };
+        self.attachment.borrow_mut().pending_upload = Some(PendingUpload {
+            target,
+            upload_id,
+            temp: RemoveFile(PathBuf::from(path)),
+            name,
+            mime,
+        });
+        self.publish_selected_composer();
+        self.start_pending_attachment_upload();
+    }
+
+    fn start_pending_attachment_upload(self: &Rc<Self>) {
+        if self.page.get() != Page::History || !self.view.get_can_connect() {
+            return;
+        }
+        if self.runtime.borrow().chat_upload_busy() {
+            return;
+        }
+        let pending = {
+            let mut flow = self.attachment.borrow_mut();
+            let current = flow
+                .pending_upload
+                .as_ref()
+                .is_some_and(|pending| self.attachment_target_current(&pending.target));
+            if !current {
+                let had_pending = flow.pending_upload.take().is_some();
+                drop(flow);
+                if had_pending {
+                    self.publish_selected_composer();
+                }
+                return;
+            }
+            flow.pending_upload.take().expect("pending upload checked")
+        };
+        let still_uploading = {
+            let remotes = self.remotes.borrow();
+            remotes.selected().is_some_and(|catalog| {
+                let (Some(panes), Some(channel)) =
+                    (catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+                else {
+                    return false;
+                };
+                catalog
+                    .composer
+                    .is_uploading(composer::Target::new(panes, channel), pending.upload_id)
+            })
+        };
+        if !still_uploading {
+            drop(pending);
+            self.publish_selected_composer();
+            return;
+        }
+        let path = pending.temp.0.clone();
+        let cleanup = pending.temp;
+        let target = pending.target.clone();
+        let upload_id = pending.upload_id;
+        let endpoint = pending.target.endpoint;
+        let panes = pending.target.panes;
+        let channel = pending.target.channel;
+        let name = pending.name;
+        let mime = pending.mime;
+        let weak = Rc::downgrade(self);
+        let completed_target = target.clone();
+        let started = self.runtime.borrow_mut().start_chat_upload(
+            move |cancelled| async move {
+                let _cleanup = cleanup;
+                let key = new_post_key()?;
+                upload_channel_file(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &channel,
+                    &path,
+                    &name,
+                    &mime,
+                    key,
+                    UPLOAD_DEADLINE,
+                    async move {
+                        let _ = cancelled.await;
+                    },
+                )
+                .await
+            },
+            move |result| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.complete_attachment_upload(completed_target, upload_id, result);
+                    owner.start_pending_attachment_upload();
+                }
+            },
+        );
+        if let Err(error) = started {
+            self.complete_attachment_upload(target, upload_id, Err(error));
+        }
+    }
+
+    fn complete_attachment_upload(
+        self: &Rc<Self>,
+        target: AttachmentTarget,
+        upload_id: u64,
+        result: anyhow::Result<AttachmentDescriptor>,
+    ) {
+        let visible = self.attachment_target_current(&target);
+        let authority_changed = result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<bkpr_foreground_transport::AuthorityChanged>());
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        let mut remotes = self.remotes.borrow_mut();
+        let Some(catalog) = remotes.selected_mut() else {
+            return;
+        };
+        let (Some(panes), Some(channel)) = (catalog.panes.clone(), catalog.chat.selected.clone())
+        else {
+            return;
+        };
+        let draft = composer::Target::new(&panes, &channel);
+        let changed = catalog.composer.finish_upload(
+            draft,
+            upload_id,
+            result.map_err(|error| format!("{error:#}")),
+        );
+        if authority_changed {
+            drop(remotes);
+            let message = slint::format!(
+                "Connection authority changed: {}",
+                error.unwrap_or_default()
+            );
+            if self.is_selected_remote(&target.host) {
+                self.selected_authority_failed(message, "");
+            } else {
+                self.host_failed(&target.host, message, true);
+            }
+            return;
+        }
+        if changed && visible {
+            self.publish_composer(catalog);
+            if let Some(error) = error {
+                self.view
+                    .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
+            }
+        }
+    }
+
+    fn clear_chat_attachment(&self) {
+        self.cancel_attachment_work(false);
+        let mut remotes = self.remotes.borrow_mut();
+        let Some(catalog) = remotes.selected_mut() else {
+            return;
+        };
+        let (Some(panes), Some(channel)) = (catalog.panes.clone(), catalog.chat.selected.clone())
+        else {
+            return;
+        };
+        let draft = composer::Target::new(&panes, &channel);
+        if catalog.composer.clear_attachment(draft) {
+            self.publish_composer(catalog);
+        }
+    }
+
+    pub(super) fn cancel_attachment_work(&self, clear_picker: bool) {
+        self.runtime.borrow_mut().stop_chat_upload();
+        if clear_picker {
+            let mut flow = self.attachment.borrow_mut();
+            flow.pending_upload.take();
+            flow.pending_pick = None;
+        }
+        if !clear_picker {
+            return;
+        }
+        let mut remotes = self.remotes.borrow_mut();
+        if let Some(catalog) = remotes.selected_mut() {
+            catalog.composer.cancel_uploading();
+            self.publish_composer(catalog);
+        }
+    }
+
+    pub(super) fn resume_pending_attachment_upload(self: &Rc<Self>) {
+        self.start_pending_attachment_upload();
     }
 
     /// Configure an explicit user-facing file export. The directory must be
@@ -805,6 +1247,7 @@ impl PaneBrowser {
     pub(super) fn leave_reader(&self) {
         self.clear_attachment_preview();
         self.cancel_post();
+        self.cancel_attachment_work(true);
         self.resume_chat.set(false);
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.chat = Chat::default();
@@ -823,6 +1266,9 @@ impl PaneBrowser {
         self.view.invoke_restore_chat_draft(Default::default());
         self.view.set_chat_post_status(Default::default());
         self.view.set_chat_can_send(false);
+        self.view.set_chat_attachment_label("".into());
+        self.view.set_chat_attachment_ready(false);
+        self.view.set_chat_can_attach(false);
         self.view.set_chat_can_discard(false);
         self.view.set_chat_cached(false);
         self.set_chat_error("".into(), false);
@@ -1031,6 +1477,16 @@ impl PaneBrowser {
     }
 
     fn open_channel(self: &Rc<Self>, id: &str) {
+        if self
+            .remotes
+            .borrow()
+            .selected()
+            .and_then(|catalog| catalog.chat.selected.as_ref())
+            .is_some_and(|channel| channel.id.as_ref() == id)
+        {
+            return;
+        }
+        self.cancel_attachment_work(true);
         let anchor = self.reader_anchor();
         let restored_anchor = {
             let mut borrowed = self.remotes.borrow_mut();
@@ -1072,6 +1528,7 @@ impl PaneBrowser {
             self.publish_history(&chat.history, false);
             self.publish_history_controls(&chat.history);
             self.restore_composer_text(catalog);
+            self.publish_composer(catalog);
         }
         if let Some(anchor) = anchor {
             self.view
@@ -1216,6 +1673,7 @@ impl PaneBrowser {
                 self.restore_composer_text(catalog);
                 self.publish_composer(catalog);
                 drop(borrowed);
+                self.cancel_attachment_work(true);
                 self.view.set_chat_channel_id("".into());
                 self.publish_channels();
                 self.view.set_chat_live(false);

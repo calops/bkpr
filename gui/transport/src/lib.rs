@@ -52,7 +52,7 @@ mod push;
 mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
-pub use bkpr_protocol::channels::{AttachmentId, PostIntent};
+pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, PostIntent};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
 pub use bkpr_protocol::{
@@ -71,7 +71,8 @@ pub use chat::{
     AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate, DownloadedAttachment,
     HistoryBound, HistoryPage, MAX_POST_BYTES, MessageAttachment, MessageEntry,
     MessagePresentation, PostOutcome, download_attachment, list_workspace_channels, new_post_key,
-    post_channel, read_attachment_preview, read_channel_history, watch_channel,
+    post_channel, read_attachment_preview, read_channel_history, upload_channel_file,
+    watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;
@@ -1466,6 +1467,21 @@ struct NativeClient<'a> {
 }
 
 impl<'a> NativeClient<'a> {
+    /// Dispatch one bulk admission request and keep its stream positioned for raw I/O.
+    async fn request_admission(
+        &mut self,
+        operation: &Operation,
+        limit: usize,
+    ) -> Result<(NativeStream, Response)> {
+        let mut stream = open_stream(self.opens).await?.compat();
+        let payload = self
+            .codec
+            .encode_client_request(self.authority, operation)?;
+        let response =
+            native_response(&mut stream, payload, &mut self.framed, limit, || Ok(())).await?;
+        Ok((stream, response))
+    }
+
     fn fork(&self) -> Self {
         Self {
             opens: self.opens,
@@ -1543,6 +1559,13 @@ async fn native_response(
     stream.write_all(framed).await?;
     stream.flush().await?;
     // Do not half-close a native request: the helper interprets request EOF as cancellation.
+    read_native_response(stream, limit).await
+}
+
+async fn read_native_response(
+    stream: &mut (impl AsyncRead + Unpin),
+    limit: usize,
+) -> Result<Response> {
     let mut header = [0; wire::HEADER_LEN];
     stream.read_exact(&mut header).await?;
     let length = wire::frame_payload_len(&header, Kind::Response, limit)?;

@@ -275,6 +275,10 @@ export component WorkspaceChat inherits Rectangle {
     in property <bool> writable;
     in property <bool> draft-editable: true;
     in property <bool> can-send;
+    in property <bool> attachments-supported: false;
+    in property <bool> can-attach: false;
+    in property <string> attachment-label;
+    in property <bool> attachment-ready;
     in property <bool> native-focus-commits-preedit;
     in property <bool> can-discard;
     in property <string> post-status;
@@ -298,6 +302,8 @@ export component WorkspaceChat inherits Rectangle {
     callback select-channel(int);
     callback edit-draft(string) -> string;
     callback post(string);
+    callback attach();
+    callback clear-attachment();
     callback discard-draft();
     callback older();
     callback newer();
@@ -330,7 +336,8 @@ export component WorkspaceChat inherits Rectangle {
     private property <bool> can-submit: root.active && !root.channels-open
         && (root.connected
             ? root.writable && root.can-send && (composer.composing
-                ? root.native-focus-commits-preedit : composer.text != "")
+                ? root.native-focus-commits-preedit
+                : composer.text != "" || (root.attachment-ready && root.attachment-label != ""))
             : composer.text != "");
     private property <length> footer-top: composition-note.visible ? composition-note.y
         : composer.visible ? composer.y : root.height - 12px;
@@ -735,8 +742,15 @@ export component WorkspaceChat inherits Rectangle {
         editor-enabled: root.active && !root.channels-open && (!root.connected || root.writable);
         editor-read-only: root.connected && !root.draft-editable;
         action-label: root.connected ? "Send message" : "Send preview message";
+        attach-label: "Attach file";
+        attachment-label: root.attachment-label;
         can-submit: root.can-submit;
+        supports-attachments: root.attachments-supported;
+        can-attach: root.active && !root.channels-open && root.attachments-supported
+            && root.can-attach && (!root.connected || root.writable);
         commit-by-blurring: root.connected;
+        attach => { root.attach(); }
+        clear-attachment => { root.clear-attachment(); }
         edit(text) => {
             let retained = root.edit-draft(text);
             return root.connected ? retained : text;

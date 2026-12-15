@@ -1,4 +1,4 @@
-use crate::{back, device_key::DeviceKeys, downloads, push::PushPlatform};
+use crate::{attachments, back, device_key::DeviceKeys, downloads, push::PushPlatform};
 use anyhow::{Context, Result, ensure};
 use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
 use bkpr_foreground_runtime::{
@@ -324,6 +324,8 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     browser.configure_clipboard(crate::clipboard::SystemClipboard::new(&app));
     let _downloads = downloads::Binding::new(&app, &view, &browser, files.clone())
         .map_err(|error| error.to_string())?;
+    let _attachments =
+        attachments::Binding::new(&app, &view, &browser).map_err(|error| error.to_string())?;
     let remote_browser = Rc::downgrade(&browser);
     let changed = Rc::downgrade(&browser);
     let profile = SavedHost::bind(

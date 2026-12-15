@@ -525,6 +525,7 @@ pub struct PaneBrowser {
     home_lookup: RefCell<Option<crate::FiniteWork>>,
     home_target: RefCell<Option<SharedString>>,
     attachment_export: RefCell<Option<chat::AttachmentExport>>,
+    attachment: RefCell<chat::AttachmentFlow>,
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
     resume_chat: Cell<bool>,
@@ -550,6 +551,7 @@ impl PaneBrowser {
             home_lookup: RefCell::new(None),
             home_target: RefCell::new(None),
             attachment_export: RefCell::new(None),
+            attachment: RefCell::new(chat::AttachmentFlow::default()),
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
             resume_chat: Cell::new(false),
@@ -733,6 +735,7 @@ impl PaneBrowser {
         runtime.cancel_creation();
         drop(runtime);
         self.cancel_post();
+        self.cancel_attachment_work(false);
         self.cancel_refresh();
         match self.page.get() {
             Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
@@ -760,6 +763,9 @@ impl PaneBrowser {
             && self.page.get() == Page::History
         {
             self.resume_reader();
+        }
+        if self.view.get_can_connect() && self.page.get() == Page::History {
+            self.resume_pending_attachment_upload();
         }
         if self.view.get_can_connect()
             && self.resume_terminal.replace(false)
@@ -800,6 +806,7 @@ impl PaneBrowser {
 
     /// Discard every visit, keeping durable enabled intent and exact session picks.
     pub fn suspend(&self) {
+        self.cancel_attachment_work(true);
         self.backgrounded.set(false);
         self.view.invoke_back_interrupted();
         self.pause_prompts();

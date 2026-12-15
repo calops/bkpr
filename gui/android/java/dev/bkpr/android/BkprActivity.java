@@ -27,6 +27,7 @@ public final class BkprActivity extends NativeActivity {
     private boolean resumed;
     private Runnable notificationPermissionChanged;
     private final AttachmentDownloads downloads = new AttachmentDownloads(this);
+    private final AttachmentPicker attachments = new AttachmentPicker(this);
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -118,6 +119,18 @@ public final class BkprActivity extends NativeActivity {
         downloads.initialize(owner);
     }
 
+    private void launchAttachmentPicker(long owner, long request) {
+        runOnUiThread(() -> {
+            if (!resumed || !hasWindowFocus() || isDestroyed()) {
+                attachmentPicked(owner, request, "", "", "", "Document picker is not available while backgrounded.");
+                return;
+            }
+            attachments.launch(owner, request);
+        });
+    }
+
+    native void attachmentPicked(long owner, long request, String path, String name, String mime, String error);
+
     private void configureDownloads(boolean useDefault) {
         runOnUiThread(() -> {
             if (!resumed || !hasWindowFocus() || isDestroyed()) {
@@ -139,7 +152,13 @@ public final class BkprActivity extends NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == CHOOSE_DOWNLOAD_FOLDER && result == RESULT_OK && data != null) {
+        if (request == AttachmentPicker.REQUEST_CODE) {
+            if (result == RESULT_OK && data != null) {
+                attachments.choose(data);
+            } else {
+                attachments.cancel();
+            }
+        } else if (request == CHOOSE_DOWNLOAD_FOLDER && result == RESULT_OK && data != null) {
             downloads.choose(data);
         }
     }
@@ -153,6 +172,7 @@ public final class BkprActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        attachments.close();
         downloads.close();
         super.onDestroy();
     }

@@ -1,19 +1,28 @@
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, PreparedNative,
     SessionFence, UserIdentity, control_payload, exchange, native_payload,
-    observer::watch_registered, prepare, validate_identity,
+    observer::watch_registered, prepare, read_native_response, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo,
+    Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
-        AttachmentId, ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest,
-        ChannelResponse, ChannelSubscriptionStatus, ChannelSummary, MAX_PAGE_LIMIT,
+        AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
+        ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest, ChannelResponse,
+        ChannelSubscriptionStatus, ChannelSummary, MAX_ATTACHMENTS, MAX_PAGE_LIMIT,
         MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId, ParticipantKind,
         PostIntent,
     },
 };
-use std::{future::Future, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    future::Future,
+    io::{Read, Seek as _},
+    path::Path,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -176,7 +185,7 @@ pub enum PostOutcome {
     Unknown(String),
 }
 
-/// Generate a key for one user post. Store it with the original scope and body.
+/// Generate a key for one user post or file upload. Store it with the original scope and payload.
 ///
 /// Returns an error if the operating system cannot provide secure random bytes.
 pub fn new_post_key() -> Result<String> {
@@ -185,9 +194,9 @@ pub fn new_post_key() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-/// Submit exactly one plain-text user post to the selected live workspace channel.
+/// Submit one user post, with optional resolved attachments, to the selected live workspace channel.
 ///
-/// The caller retains the key bound to the original text and selection. The
+/// The caller retains the key bound to the original text, attachments and selection. The
 /// deadline and `cancelled` both cover connection through detach; a validated
 /// receipt still counts if cleanup fails or is cancelled. Cancellation closes
 /// the socket and reports ambiguity only if dispatch could have begun. Dropping
@@ -200,6 +209,7 @@ pub async fn post_channel(
     session: &SessionInfo,
     selected: &ChannelEntry,
     text: String,
+    attachments: Vec<AttachmentDescriptor>,
     idempotency_key: String,
     deadline: Duration,
     cancelled: impl Future<Output = ()>,
@@ -209,6 +219,14 @@ pub async fn post_channel(
     }
     settle_post(cancelled, async |progress| {
         validate_identity(&selected.workspace_id, "workspace ID")?;
+        ensure!(
+            attachments.len() <= MAX_ATTACHMENTS,
+            "too many attachments for one post"
+        );
+        let attachment_ids = attachments
+            .iter()
+            .map(|attachment| attachment.id.clone())
+            .collect::<Vec<_>>();
         let request = ChannelRequest::PostUser {
             channel_id: selected.id.clone(),
             post: ChannelPost {
@@ -217,7 +235,7 @@ pub async fn post_channel(
                 intent: Default::default(),
                 mentions: Vec::new(),
                 reply_to: None,
-                attachments: Vec::new(),
+                attachments: attachment_ids,
                 mention_spans: Vec::new(),
                 source: None,
                 acknowledge_reply: false,
@@ -248,7 +266,12 @@ pub async fn post_channel(
                 else {
                     unreachable!();
                 };
-                *progress = PostProgress::Resolved(post_outcome(response, &selected.id, post.text));
+                *progress = PostProgress::Resolved(post_outcome(
+                    response,
+                    &selected.id,
+                    post.text,
+                    &attachments,
+                ));
                 Ok(())
             }),
         )
@@ -257,6 +280,220 @@ pub async fn post_channel(
         Ok(())
     })
     .await
+}
+
+/// Upload one local file into the selected channel over the authenticated bulk path.
+///
+/// The caller keeps the idempotency key and owns any retry decision. Cancellation or
+/// deadline expiry closes the exchange; a missing final receipt never authorizes replay.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_channel_file(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    selected: &ChannelEntry,
+    source: &Path,
+    display_name: &str,
+    mime_type: &str,
+    idempotency_key: String,
+    deadline: Duration,
+    cancelled: impl Future<Output = ()>,
+) -> Result<AttachmentDescriptor> {
+    if !selected.can_post || selected.direct {
+        bail!("selected channel is read-only");
+    }
+    let mut file =
+        File::open(source).with_context(|| format!("opening attachment {}", source.display()))?;
+    let metadata = file.metadata().context("reading attachment metadata")?;
+    ensure!(
+        metadata.is_file(),
+        "selected attachment is not a regular file"
+    );
+    let spec = AttachmentFileSpec {
+        display_name: display_name.to_owned(),
+        mime_type: mime_type.to_owned(),
+        byte_len: metadata.len(),
+        download_only: false,
+        alt_text: None,
+    };
+    spec.validate()?;
+    let prepared = prepare_channel_session(config, pin, session)?;
+    let mut verified = None;
+    let outcome = {
+        let verified = &mut verified;
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(anyhow::anyhow!("foreground SSH upload cancelled")),
+            result = timeout(deadline, exchange(config, identity, prepared, None, async |client, _| {
+                if !verify_post_scope(client, selected).await? {
+                    bail!("selected channel is now read-only");
+                }
+                let operation = Operation::Channels {
+                    request: ChannelRequest::BeginFile {
+                        channel_id: selected.id.clone(),
+                        key: idempotency_key.clone(),
+                        spec: spec.clone(),
+                    },
+                };
+                let (mut stream, response) =
+                    client.request_admission(&operation, MAX_ACK).await?;
+                let payload = upload_payload(response)?;
+                let attachment = match payload {
+                    Payload::Channels(ChannelResponse::AttachmentResolved { attachment }) => {
+                        let digest = digest_file(&mut file)?;
+                        verify_uploaded(attachment, session, &spec, &digest)?
+                    }
+                    Payload::Control(value) => {
+                        match bulk::Admission::parse(&value) {
+                            Some(bulk::Admission::Ready) => {}
+                            Some(bulk::Admission::Active) => {
+                                bail!("upload key already has an active transfer")
+                            }
+                            Some(bulk::Admission::Missing) => {
+                                bail!("upload key was not admitted")
+                            }
+                            None => bail!("unexpected upload admission reply"),
+                        }
+                        let digest =
+                            send_bulk_file(&mut file, &mut stream, spec.byte_len).await?;
+                        let response = read_native_response(&mut stream, MAX_ACK).await?;
+                        let payload = upload_payload(response)?;
+                        let Payload::Channels(ChannelResponse::AttachmentResolved { attachment }) =
+                            payload
+                        else {
+                            bail!("upload omitted its finalized attachment receipt");
+                        };
+                        verify_uploaded(attachment, session, &spec, &digest)?
+                    }
+                    _ => bail!("unexpected upload admission response"),
+                };
+                *verified = Some(attachment);
+                Ok(())
+            })) => match result {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => Err(anyhow::anyhow!("foreground SSH upload deadline expired")),
+            },
+        }
+    };
+    if let Some(attachment) = verified {
+        return Ok(attachment);
+    }
+    outcome?;
+    bail!("upload completed without a finalized attachment")
+}
+
+fn upload_payload(response: Response) -> Result<Payload> {
+    if !response.ok {
+        let error = anyhow::anyhow!(
+            "native upload failed: {:?}",
+            response.error.as_deref().unwrap_or("no diagnostic")
+        );
+        return Err(
+            if matches!(
+                response.failure,
+                Some(RequestFailure::SessionClosing { .. })
+            ) {
+                error.context(AuthorityChanged("native upload authority ended"))
+            } else {
+                error
+            },
+        );
+    }
+    ensure!(
+        response.error.is_none() && response.failure.is_none(),
+        "contradictory native upload success receipt"
+    );
+    response
+        .result
+        .context("native upload response omitted its payload")
+}
+
+async fn send_bulk_file<R: Read, W: tokio::io::AsyncWrite + Unpin>(
+    file: &mut R,
+    stream: &mut W,
+    length: u64,
+) -> Result<[u8; 32]> {
+    let mut framing = bulk::SendFraming::new(length)?;
+    let mut buffer = vec![0; (length.min(bulk::CHUNK_BYTES as u64) as usize).max(1)];
+    while framing.remaining() > 0 {
+        let count = framing.remaining().min(bulk::CHUNK_BYTES as u64) as usize;
+        file.read_exact(&mut buffer[..count])
+            .context("reading bulk upload source")?;
+        let header = framing.chunk_header(&buffer[..count])?;
+        stream
+            .write_all(&header)
+            .await
+            .context("writing bulk upload header")?;
+        stream
+            .write_all(&buffer[..count])
+            .await
+            .context("writing bulk upload chunk")?;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => break,
+            Ok(_) => bail!("bulk upload source contains more bytes than declared"),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error).context("checking bulk upload source EOF"),
+        }
+    }
+    let fin = framing.finish()?;
+    stream
+        .write_all(&fin.encode())
+        .await
+        .context("writing bulk upload FIN")?;
+    stream.flush().await.context("flushing bulk upload")?;
+    Ok(*fin.digest())
+}
+
+fn digest_file(file: &mut File) -> Result<[u8; 32]> {
+    file.rewind().context("rewinding attachment for digest")?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).context("hashing attachment")?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut value = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(value, "{byte:02x}");
+    }
+    value
+}
+
+fn verify_uploaded(
+    attachment: AttachmentDescriptor,
+    session: &SessionInfo,
+    spec: &AttachmentFileSpec,
+    digest: &[u8; 32],
+) -> Result<AttachmentDescriptor> {
+    let file = attachment
+        .file
+        .as_ref()
+        .context("uploaded attachment omitted file metadata")?;
+    file.validate()?;
+    ensure!(
+        attachment.media_type == AttachmentMediaType::File
+            && attachment.alt_text == spec.alt_text
+            && u64::from(attachment.byte_len) == spec.byte_len
+            && file.session_id == session.session_id
+            && file.display_name == spec.display_name
+            && file.mime_type == spec.mime_type
+            && !file.download_only
+            && file.sha256 == hex_digest(digest),
+        "finalized upload does not match the selected file"
+    );
+    Ok(attachment)
 }
 
 enum PostProgress {
@@ -298,7 +535,12 @@ impl PostProgress {
     }
 }
 
-fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> PostOutcome {
+fn post_outcome(
+    response: Response,
+    channel_id: &ChannelId,
+    text: String,
+    attachments: &[AttachmentDescriptor],
+) -> PostOutcome {
     if !response.ok && response.result.is_none() {
         let diagnostic = response
             .error
@@ -321,7 +563,12 @@ fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> Pos
         && &actual == channel_id
         && message.author.kind == ParticipantKind::User
         && message.sequence != 0
-        && message.attachments.is_empty()
+        && message.attachments.len() == attachments.len()
+        && message
+            .attachments
+            .iter()
+            .zip(attachments)
+            .all(|(posted, expected)| posted == &expected.id)
         && message.intent == Default::default()
         && match (&message.coordinator_addressee, message.mentions.as_slice()) {
             (None, []) => true,
@@ -343,7 +590,19 @@ fn post_outcome(response: Response, channel_id: &ChannelId, text: String) -> Pos
                 posted_at_ms: Some(message.posted_at_ms),
                 ..MessagePresentation::default()
             },
-            attachments: Vec::new(),
+            attachments: attachments
+                .iter()
+                .map(|attachment| MessageAttachment {
+                    id: attachment.id.clone(),
+                    name: attachment
+                        .file
+                        .as_ref()
+                        .map_or_else(|| "PNG image".to_owned(), |file| file.display_name.clone()),
+                    description: attachment.alt_text.clone(),
+                    byte_len: attachment.byte_len,
+                    previewable: attachment.may_have_thumbnail(),
+                })
+                .collect(),
         });
     }
     PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
@@ -1123,6 +1382,31 @@ mod tests {
     }
 
     #[test]
+    fn upload_rejection_does_not_claim_authority_loss() {
+        let response = |failure| Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("attachment quota exhausted".into()),
+            failure,
+        };
+        for failure in [
+            None,
+            Some(RequestFailure::Busy {
+                target_id: "channel".into(),
+            }),
+        ] {
+            let error = upload_payload(response(failure)).unwrap_err();
+            assert!(!error.is::<AuthorityChanged>());
+        }
+        let error = upload_payload(response(Some(RequestFailure::SessionClosing {
+            outcome: RequestOutcome::NotDispatched,
+        })))
+        .unwrap_err();
+        assert!(error.is::<AuthorityChanged>());
+    }
+
+    #[test]
     fn post_failure_needs_positive_evidence_of_rejection_after_dispatch() {
         let channel = ChannelId("selected".into());
         let response = |failure| Response {
@@ -1139,7 +1423,7 @@ mod tests {
             }),
         ] {
             assert!(matches!(
-                post_outcome(response(failure), &channel, "exact text".into()),
+                post_outcome(response(failure), &channel, "exact text".into(), &[]),
                 PostOutcome::Unknown(_)
             ));
         }
@@ -1149,7 +1433,8 @@ mod tests {
                     outcome: RequestOutcome::NotDispatched,
                 })),
                 &channel,
-                "exact text".into()
+                "exact text".into(),
+                &[]
             ),
             PostOutcome::AuthorityChanged(_)
         ));
@@ -1237,6 +1522,7 @@ mod tests {
                 },
                 &desk,
                 "plain body".into(),
+                &[],
             )
         };
         message.mentions.push(coordinator.id.clone());
@@ -1262,6 +1548,100 @@ mod tests {
         assert!(matches!(outcome(message), PostOutcome::Unknown(_)));
     }
 
+    #[tokio::test]
+    async fn async_bulk_upload_matches_protocol_framing() {
+        let content = vec![0x5a; 64 * 1024 + 17];
+        let mut expected = Vec::new();
+        bkpr_protocol::bulk::send(
+            &mut content.as_slice(),
+            &mut expected,
+            content.len() as u64,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let (mut writer, mut reader) = tokio::io::duplex(16 * 1024);
+        let writing = tokio::spawn({
+            let content = content.clone();
+            async move {
+                let mut source = content.as_slice();
+                send_bulk_file(&mut source, &mut writer, content.len() as u64)
+                    .await
+                    .unwrap()
+            }
+        });
+        let mut actual = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut actual)
+            .await
+            .unwrap();
+        let digest = writing.await.unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(&digest[..], &expected[expected.len() - 32..]);
+    }
+
+    fn descriptor(name: &str) -> AttachmentDescriptor {
+        use bkpr_protocol::channels::{AttachmentFile, AttachmentMediaType};
+        AttachmentDescriptor {
+            id: AttachmentId(format!("attachment-{name}")),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: 7,
+            file: Some(AttachmentFile {
+                session_id: "session".into(),
+                host_path: "/tmp/file".into(),
+                display_name: name.into(),
+                mime_type: "text/plain".into(),
+                sha256: "0".repeat(64),
+                download_only: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn post_receipt_must_match_the_uploaded_attachment_references() {
+        let channel = ChannelId("selected".into());
+        let attachment = descriptor("notes.txt");
+        let ChannelResponse::History { mut messages, .. } =
+            history(channel.as_ref(), &[7], None, None)
+        else {
+            unreachable!();
+        };
+        let mut message = messages.pop().unwrap().message;
+        message.attachments.push(attachment.id.clone());
+        let response = Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: true,
+            result: Some(Payload::Channels(ChannelResponse::Posted {
+                channel_id: Some(channel.clone()),
+                message: message.clone(),
+                wake_count: 0,
+                attention: false,
+                reply_ack: None,
+            })),
+            error: None,
+            failure: None,
+        };
+        let PostOutcome::Accepted(accepted) = post_outcome(
+            response.clone(),
+            &channel,
+            "body".into(),
+            std::slice::from_ref(&attachment),
+        ) else {
+            panic!("matching attachment receipt was not accepted");
+        };
+        assert_eq!(accepted.attachments.len(), 1);
+        assert_eq!(accepted.attachments[0].id, attachment.id);
+        assert_eq!(accepted.attachments[0].name, "notes.txt");
+        assert!(matches!(
+            post_outcome(response.clone(), &channel, "body".into(), &[]),
+            PostOutcome::Unknown(_)
+        ));
+        let other = descriptor("other.txt");
+        assert!(matches!(
+            post_outcome(response, &channel, "body".into(), &[other]),
+            PostOutcome::Unknown(_)
+        ));
+    }
+
     #[test]
     fn post_needs_a_matching_receipt_and_keeps_canonical_sequence() {
         let channel = ChannelId("selected".into());
@@ -1285,7 +1665,12 @@ mod tests {
             failure: None,
         };
         let exact_text = "  explicit body  \n";
-        let outcome = post_outcome(response(Some(channel.clone())), &channel, exact_text.into());
+        let outcome = post_outcome(
+            response(Some(channel.clone())),
+            &channel,
+            exact_text.into(),
+            &[],
+        );
         let PostOutcome::Accepted(accepted) = outcome else {
             panic!("matching commit receipt was not accepted: {outcome:?}");
         };
@@ -1294,14 +1679,14 @@ mod tests {
         assert_eq!(accepted.text, exact_text);
         for channel_id in [None, Some(ChannelId("other".into()))] {
             assert!(matches!(
-                post_outcome(response(channel_id), &channel, exact_text.into()),
+                post_outcome(response(channel_id), &channel, exact_text.into(), &[]),
                 PostOutcome::Unknown(_)
             ));
         }
         let mut contradictory = response(Some(channel.clone()));
         contradictory.ok = false;
         assert!(matches!(
-            post_outcome(contradictory, &channel, exact_text.into()),
+            post_outcome(contradictory, &channel, exact_text.into(), &[]),
             PostOutcome::Unknown(_)
         ));
     }

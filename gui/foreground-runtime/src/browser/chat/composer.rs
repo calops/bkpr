@@ -1,7 +1,8 @@
 use super::{Catalog, PaneBrowser};
 use crate::{EndpointRequest, browser::Page};
 use bkpr_foreground_transport::{
-    ChannelEntry, MAX_POST_BYTES, PaneCatalog, PostOutcome, new_post_key, post_channel,
+    AttachmentDescriptor, ChannelEntry, MAX_POST_BYTES, PaneCatalog, PostOutcome, new_post_key,
+    post_channel,
 };
 use slint::SharedString;
 use std::{rc::Rc, sync::Arc};
@@ -14,10 +15,11 @@ const POST_UNKNOWN: &str = "Delivery unconfirmed. Not retried. Check history bef
 #[derive(Default)]
 pub(in crate::browser) struct Composer {
     drafts: Vec<Draft>,
+    next_upload: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Target<'a> {
+pub(in crate::browser) struct Target<'a> {
     session: &'a str,
     daemon: &'a str,
     instance: &'a str,
@@ -26,7 +28,7 @@ struct Target<'a> {
 }
 
 impl<'a> Target<'a> {
-    fn new(panes: &'a PaneCatalog, channel: &'a ChannelEntry) -> Self {
+    pub(in crate::browser) fn new(panes: &'a PaneCatalog, channel: &'a ChannelEntry) -> Self {
         Self {
             session: &panes.session.session_id,
             daemon: &panes.session.daemon_id,
@@ -45,6 +47,32 @@ struct Draft {
     channel: String,
     text: SharedString,
     phase: Phase,
+    attachment: Option<DraftAttachment>,
+}
+
+enum DraftAttachment {
+    Uploading {
+        id: u64,
+        label: String,
+    },
+    Ready {
+        descriptor: AttachmentDescriptor,
+        label: String,
+    },
+}
+
+impl DraftAttachment {
+    fn ready(&self) -> Option<&AttachmentDescriptor> {
+        match self {
+            Self::Ready { descriptor, .. } => Some(descriptor),
+            Self::Uploading { .. } => None,
+        }
+    }
+}
+
+pub(in crate::browser) struct PostRequest {
+    pub text: SharedString,
+    pub attachments: Vec<AttachmentDescriptor>,
 }
 
 enum Phase {
@@ -103,7 +131,7 @@ impl Composer {
         if let Some(index) = self.index(target) {
             let draft = &mut self.drafts[index];
             if draft.editable() {
-                if text.is_empty() {
+                if text.is_empty() && draft.attachment.is_none() {
                     self.drafts.swap_remove(index);
                 } else {
                     draft.text = text;
@@ -111,13 +139,7 @@ impl Composer {
                 }
             }
         } else if !text.is_empty() {
-            if self.drafts.len() == MAX_DRAFTS {
-                self.drafts
-                    .retain(|draft| !matches!(draft.phase, Phase::Accepted));
-                if self.drafts.len() == MAX_DRAFTS {
-                    return Err(DRAFT_CAPACITY.into());
-                }
-            }
+            self.make_room()?;
             self.drafts.push(Draft {
                 session: target.session.to_owned(),
                 daemon: target.daemon.to_owned(),
@@ -126,22 +148,207 @@ impl Composer {
                 channel: target.channel.to_owned(),
                 text,
                 phase: Phase::Idle,
+                attachment: None,
             });
         }
         Ok(())
     }
 
-    fn begin(&mut self, target: Target<'_>) -> Option<SharedString> {
+    fn has_room(&self) -> bool {
+        self.drafts.len() < MAX_DRAFTS
+            || self
+                .drafts
+                .iter()
+                .any(|draft| matches!(draft.phase, Phase::Accepted))
+    }
+
+    fn make_room(&mut self) -> Result<(), SharedString> {
+        if self.drafts.len() == MAX_DRAFTS {
+            self.drafts
+                .retain(|draft| !matches!(draft.phase, Phase::Accepted));
+            if self.drafts.len() == MAX_DRAFTS {
+                return Err(DRAFT_CAPACITY.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::browser) fn begin_upload(
+        &mut self,
+        target: Target<'_>,
+        label: String,
+    ) -> Option<u64> {
+        if self.pending().is_some() {
+            return None;
+        }
+        let index = match self.index(target) {
+            Some(index) => {
+                let draft = &self.drafts[index];
+                if !draft.editable() || draft.attachment.is_some() {
+                    return None;
+                }
+                index
+            }
+            None => {
+                self.make_room().ok()?;
+                self.drafts.push(Draft {
+                    session: target.session.to_owned(),
+                    daemon: target.daemon.to_owned(),
+                    instance: target.instance.to_owned(),
+                    workspace: target.workspace.to_owned(),
+                    channel: target.channel.to_owned(),
+                    text: SharedString::default(),
+                    phase: Phase::Idle,
+                    attachment: None,
+                });
+                self.drafts.len() - 1
+            }
+        };
+        self.next_upload = self.next_upload.wrapping_add(1);
+        let id = self.next_upload;
+        let draft = &mut self.drafts[index];
+        draft.phase = Phase::Idle;
+        draft.attachment = Some(DraftAttachment::Uploading { id, label });
+        Some(id)
+    }
+
+    pub(in crate::browser) fn finish_upload(
+        &mut self,
+        target: Target<'_>,
+        upload_id: u64,
+        result: Result<AttachmentDescriptor, String>,
+    ) -> bool {
+        let Some(index) = self.index(target) else {
+            return false;
+        };
+        let label = match &self.drafts[index].attachment {
+            Some(DraftAttachment::Uploading { id, label }) if *id == upload_id => label.clone(),
+            _ => return false,
+        };
+        match result {
+            Ok(descriptor) => {
+                self.drafts[index].attachment = Some(DraftAttachment::Ready { descriptor, label });
+            }
+            Err(_) => {
+                self.drafts[index].attachment = None;
+                if self.drafts[index].text.is_empty()
+                    && matches!(self.drafts[index].phase, Phase::Idle)
+                {
+                    self.drafts.swap_remove(index);
+                }
+            }
+        }
+        true
+    }
+
+    pub(in crate::browser) fn cancel_uploading(&mut self) -> bool {
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.drafts.len() {
+            if matches!(
+                self.drafts[index].attachment,
+                Some(DraftAttachment::Uploading { .. })
+            ) {
+                self.drafts[index].attachment = None;
+                changed = true;
+                if self.drafts[index].text.is_empty()
+                    && matches!(self.drafts[index].phase, Phase::Idle)
+                {
+                    self.drafts.swap_remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        changed
+    }
+
+    pub(in crate::browser) fn clear_attachment(&mut self, target: Target<'_>) -> bool {
+        let Some(index) = self.index(target) else {
+            return false;
+        };
+        if self.drafts[index].attachment.take().is_none() {
+            return false;
+        }
+        if self.drafts[index].text.is_empty()
+            && matches!(self.drafts[index].phase, Phase::Idle | Phase::Rejected(_))
+        {
+            self.drafts.swap_remove(index);
+        }
+        true
+    }
+
+    pub(in crate::browser) fn attachment_label(&self, target: Target<'_>) -> String {
+        match self
+            .index(target)
+            .and_then(|index| self.drafts[index].attachment.as_ref())
+        {
+            Some(DraftAttachment::Uploading { label, .. }) => {
+                slint::format!("Uploading {label}…").to_string()
+            }
+            Some(DraftAttachment::Ready { label, .. }) => label.clone(),
+            None => String::new(),
+        }
+    }
+
+    pub(in crate::browser) fn can_upload(&self, target: Target<'_>) -> bool {
+        self.pending().is_none()
+            && match self.index(target) {
+                Some(index) => {
+                    let draft = &self.drafts[index];
+                    draft.editable() && draft.attachment.is_none()
+                }
+                None => self.has_room(),
+            }
+    }
+
+    pub(in crate::browser) fn is_uploading(&self, target: Target<'_>, upload_id: u64) -> bool {
+        self.index(target).is_some_and(|index| {
+            matches!(
+                self.drafts[index].attachment,
+                Some(DraftAttachment::Uploading { id, .. }) if id == upload_id
+            )
+        })
+    }
+
+    pub(in crate::browser) fn attachment_ready(&self, target: Target<'_>) -> bool {
+        self.index(target).is_some_and(|index| {
+            self.drafts[index]
+                .attachment
+                .as_ref()
+                .is_some_and(|attachment| attachment.ready().is_some())
+        })
+    }
+
+    pub(in crate::browser) fn has_attachment(&self, target: Target<'_>) -> bool {
+        self.index(target)
+            .is_some_and(|index| self.drafts[index].attachment.is_some())
+    }
+
+    fn begin(&mut self, target: Target<'_>) -> Option<PostRequest> {
         if self.pending().is_some() {
             return None;
         }
         let index = self.index(target)?;
         let draft = &mut self.drafts[index];
-        if !draft.editable() || draft.text.trim().is_empty() {
+        if !draft.editable() {
+            return None;
+        }
+        let attachments = match &draft.attachment {
+            Some(attachment) => match attachment.ready() {
+                Some(descriptor) => vec![descriptor.clone()],
+                None => return None,
+            },
+            None => Vec::new(),
+        };
+        if draft.text.trim().is_empty() && attachments.is_empty() {
             return None;
         }
         draft.phase = Phase::Sending;
-        Some(draft.text.clone())
+        Some(PostRequest {
+            text: draft.text.clone(),
+            attachments,
+        })
     }
 
     fn finish(&mut self, phase: Phase) {
@@ -149,6 +356,7 @@ impl Composer {
         let draft = &mut self.drafts[index];
         if matches!(phase, Phase::Accepted) {
             draft.text = SharedString::default();
+            draft.attachment = None;
         }
         draft.phase = phase;
     }
@@ -262,23 +470,56 @@ impl PaneBrowser {
         let draft = target
             .and_then(|target| catalog.composer.index(target))
             .map(|index| &catalog.composer.drafts[index]);
+        let password_visit = catalog.endpoint.identity.uses_visit_password();
+        let pick_pending = self.attachment_pick_pending();
+        let mut status = draft.map(Draft::status).unwrap_or_default();
+        if password_visit {
+            let hint: SharedString = "File attachments require a saved SSH key.".into();
+            status = if status.is_empty() {
+                hint
+            } else {
+                slint::format!("{status} · {hint}")
+            };
+        }
         self.view.set_chat_writable(target.is_some());
-        self.view
-            .set_chat_post_status(draft.map(Draft::status).unwrap_or_default());
+        self.view.set_chat_post_status(status);
         self.view
             .set_chat_draft_editable(draft.is_none_or(Draft::editable));
         self.view
             .set_chat_can_discard(draft.is_some_and(|draft| matches!(draft.phase, Phase::Unknown)));
+        let attachment_label = target
+            .map(|target| catalog.composer.attachment_label(target))
+            .unwrap_or_default();
+        let attachment_ready =
+            target.is_some_and(|target| catalog.composer.attachment_ready(target));
+        let uploading = target.is_some_and(|target| catalog.composer.has_attachment(target))
+            && !attachment_ready;
+        let can_upload = target.is_some_and(|target| catalog.composer.can_upload(target));
+        self.view.set_chat_attachment_label(attachment_label.into());
+        self.view.set_chat_attachment_ready(attachment_ready);
+        self.view.set_chat_can_attach(
+            self.attachment_picker_configured()
+                && !password_visit
+                && self.page.get() == Page::History
+                && self.view.get_chat_live()
+                && target.is_some()
+                && can_upload
+                && catalog.composer.pending().is_none()
+                && !pick_pending
+                && !uploading,
+        );
         self.view.set_chat_can_send(
             self.view.get_chat_live()
                 && target.is_some()
                 && catalog.composer.pending().is_none()
-                && draft.is_none_or(Draft::editable),
+                && draft.is_none_or(Draft::editable)
+                && !pick_pending
+                && !uploading,
         );
     }
 
     fn submit_post(self: &Rc<Self>, id: &str) {
-        if !self.view.get_chat_live() {
+        if !self.view.get_chat_live() || self.attachment_pick_pending() {
             return;
         }
         let selected = {
@@ -289,18 +530,18 @@ impl PaneBrowser {
                 if !channel.can_post || channel.id.as_ref() != id {
                     return None;
                 }
-                let text = catalog.composer.begin(Target::new(&panes, &channel))?;
+                let post = catalog.composer.begin(Target::new(&panes, &channel))?;
                 self.publish_composer(catalog);
                 Some((
                     catalog.row.id.clone(),
                     catalog.endpoint.clone(),
                     panes,
                     channel,
-                    text,
+                    post,
                 ))
             })
         };
-        let Some((host, endpoint, panes, channel, text)) = selected else {
+        let Some((host, endpoint, panes, channel, post)) = selected else {
             return;
         };
         let weak = Rc::downgrade(self);
@@ -318,7 +559,8 @@ impl PaneBrowser {
                         &endpoint.identity,
                         &panes.session,
                         &channel,
-                        text.to_string(),
+                        post.text.to_string(),
+                        post.attachments.clone(),
                         key,
                         super::LOOKUP_DEADLINE,
                         async {
@@ -542,14 +784,14 @@ mod tests {
         composer.edit(elsewhere, "elsewhere draft".into()).unwrap();
         assert!(composer.index(restarted).is_none());
         assert_eq!(
-            composer.begin(elsewhere).unwrap().as_str(),
+            composer.begin(elsewhere).unwrap().text.as_str(),
             "elsewhere draft"
         );
         assert!(composer.begin(team).is_none());
         composer.finish(Phase::Accepted);
-        assert_eq!(composer.begin(team).unwrap().as_str(), "team draft");
+        assert_eq!(composer.begin(team).unwrap().text.as_str(), "team draft");
         composer.finish(Phase::Rejected("rejected".into()));
-        assert_eq!(composer.begin(desk).unwrap().as_str(), "desk draft");
+        assert_eq!(composer.begin(desk).unwrap().text.as_str(), "desk draft");
     }
 
     #[test]
@@ -568,7 +810,7 @@ mod tests {
         composer.discard_unknown(desk);
         assert!(composer.begin(desk).is_none());
         composer.edit(desk, "new post".into()).unwrap();
-        assert_eq!(composer.begin(desk).unwrap().as_str(), "new post");
+        assert_eq!(composer.begin(desk).unwrap().text.as_str(), "new post");
     }
 
     #[test]
@@ -584,14 +826,359 @@ mod tests {
                 .unwrap();
         }
         assert!(composer.edit(target("extra"), "cannot fit".into()).is_err());
-        assert_eq!(composer.begin(desk).unwrap().as_str(), exact);
+        assert!(composer.can_upload(desk));
+        assert!(!composer.can_upload(target("extra")));
+        assert_eq!(composer.begin(desk).unwrap().text.as_str(), exact);
+        assert!(!composer.can_upload(desk));
         composer.finish(Phase::Accepted);
+        assert!(composer.can_upload(target("extra")));
         composer
             .edit(target("extra"), "can now fit".into())
             .unwrap();
         assert_eq!(
-            composer.begin(target("extra")).unwrap().as_str(),
+            composer.begin(target("extra")).unwrap().text.as_str(),
             "can now fit"
         );
+    }
+
+    fn descriptor(name: &str, bytes: u32) -> AttachmentDescriptor {
+        use bkpr_protocol::channels::{AttachmentFile, AttachmentId, AttachmentMediaType};
+        AttachmentDescriptor {
+            id: AttachmentId(format!("attachment-{name}")),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: bytes,
+            file: Some(AttachmentFile {
+                session_id: "session".into(),
+                host_path: format!("/tmp/{name}").into(),
+                display_name: name.into(),
+                mime_type: "text/plain".into(),
+                sha256: "0".repeat(64),
+                download_only: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn attachment_stages_upload_posts_and_clears_with_the_draft() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let upload = composer
+            .begin_upload(desk, "notes.txt".into())
+            .expect("upload slot");
+        assert_eq!(composer.attachment_label(desk), "Uploading notes.txt…");
+        assert!(!composer.attachment_ready(desk));
+        assert!(composer.begin(desk).is_none());
+        assert!(composer.finish_upload(desk, upload, Ok(descriptor("notes.txt", 12))));
+        assert_eq!(composer.attachment_label(desk), "notes.txt");
+        assert!(composer.attachment_ready(desk));
+        let post = composer.begin(desk).expect("attachment-only post");
+        assert_eq!(post.text.as_str(), "");
+        assert_eq!(post.attachments.len(), 1);
+        composer.finish(Phase::Rejected("retry".into()));
+        assert!(composer.attachment_ready(desk));
+        assert!(composer.begin(desk).is_some());
+        composer.finish(Phase::Accepted);
+        assert!(composer.begin(desk).is_none());
+        assert!(composer.attachment_label(desk).is_empty());
+        assert!(!composer.has_attachment(desk));
+    }
+
+    #[test]
+    fn clearing_attachment_from_empty_rejected_draft_frees_capacity() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        for index in 1..MAX_DRAFTS {
+            composer
+                .edit(target(&index.to_string()), "draft".into())
+                .unwrap();
+        }
+        let upload = composer.begin_upload(desk, "notes.txt".into()).unwrap();
+        assert!(composer.finish_upload(desk, upload, Ok(descriptor("notes.txt", 12))));
+        assert!(composer.begin(desk).is_some());
+        composer.finish(Phase::Rejected("retry".into()));
+        assert!(composer.clear_attachment(desk));
+        assert!(composer.index(desk).is_none());
+        composer.edit(target("extra"), "can fit".into()).unwrap();
+    }
+
+    #[test]
+    fn attachment_upload_failure_prunes_empty_draft_and_keeps_text() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let upload = composer.begin_upload(desk, "notes.txt".into()).unwrap();
+        assert!(composer.finish_upload(desk, upload, Err("denied".into())));
+        assert!(composer.index(desk).is_none());
+        composer.edit(desk, "hello".into()).unwrap();
+        let upload = composer.begin_upload(desk, "notes.txt".into()).unwrap();
+        assert!(composer.is_uploading(desk, upload));
+        composer.cancel_uploading();
+        assert!(composer.index(desk).is_some());
+        assert_eq!(composer.attachment_label(desk), "");
+        assert!(composer.begin(desk).is_some());
+        assert!(
+            composer
+                .begin_upload(target("team"), "blocked.txt".into())
+                .is_none()
+        );
+        composer.finish(Phase::Rejected("retry".into()));
+        let upload = composer
+            .begin_upload(target("team"), "other.txt".into())
+            .unwrap();
+        assert!(composer.is_uploading(target("team"), upload));
+        assert!(composer.clear_attachment(target("team")));
+        assert!(!composer.has_attachment(target("team")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn picker_result_is_bound_to_its_original_channel_and_cleans_temp_files() {
+        use super::super::{ChannelPage, Channels};
+        use crate::browser::reconnect::tests::{browser, workspace_visit};
+        use std::{cell::Cell, collections::VecDeque};
+
+        let owner = browser();
+        let (_host, _endpoint, _panes) = workspace_visit(&owner);
+        let channel = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: bkpr_protocol::channels::ChannelId("desk".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().expect("selected visit");
+            catalog.chat.channels = Some(Channels {
+                first: ChannelPage {
+                    channels: vec![channel.clone()],
+                    next_after: None,
+                },
+                page: None,
+                recent: VecDeque::new(),
+            });
+            catalog.chat.selected = Some(channel.clone());
+        }
+        owner.page.set(Page::History);
+        owner.view.set_chat_channel_id(channel.id.as_ref().into());
+        owner.view.set_chat_live(true);
+        let launches = Rc::new(Cell::new(0));
+        let last_pick = Rc::new(Cell::new(0));
+        let count = launches.clone();
+        let picked = last_pick.clone();
+        owner.configure_attachment_picker(move |pick_id| {
+            count.set(count.get() + 1);
+            picked.set(pick_id);
+            Ok(())
+        });
+        {
+            let remotes = owner.remotes.borrow();
+            owner.publish_composer(remotes.selected().unwrap());
+        }
+        assert!(owner.view.get_chat_can_attach());
+        owner.view.invoke_attach_chat();
+        assert_eq!(launches.get(), 1);
+        let first_pick = last_pick.get();
+        assert!(!owner.view.get_chat_can_attach());
+        assert!(!owner.view.get_chat_can_send());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picked.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        owner.view.set_can_connect(false);
+        owner.view.invoke_attachment_picked(
+            path.to_string_lossy().as_ref().into(),
+            "notes.txt".into(),
+            "text/plain".into(),
+            "".into(),
+            first_pick,
+        );
+        assert!(path.exists());
+        assert_eq!(
+            owner.view.get_chat_attachment_label().as_str(),
+            "Uploading notes.txt…"
+        );
+        assert!(!owner.view.get_chat_attachment_ready());
+        assert!(!owner.view.get_chat_can_send());
+        owner.cancel_attachment_work(true);
+        assert!(!path.exists());
+        assert_eq!(owner.view.get_chat_attachment_label().as_str(), "");
+        assert!(owner.view.get_chat_can_send());
+
+        owner.view.set_can_connect(true);
+        owner.view.invoke_attach_chat();
+        let stale_pick = last_pick.get();
+        assert_ne!(stale_pick, first_pick);
+        owner.cancel_attachment_work(true);
+        owner.view.invoke_attach_chat();
+        let active_pick = last_pick.get();
+        assert_ne!(active_pick, stale_pick);
+        assert_eq!(launches.get(), 3);
+        assert!(!owner.view.get_chat_can_attach());
+        let stale = directory.path().join("stale.txt");
+        std::fs::write(&stale, b"stale").unwrap();
+        owner.view.invoke_attachment_picked(
+            stale.to_string_lossy().as_ref().into(),
+            "stale.txt".into(),
+            "text/plain".into(),
+            "".into(),
+            stale_pick,
+        );
+        assert!(!stale.exists());
+        assert!(!owner.view.get_chat_can_attach());
+        owner.view.set_can_connect(false);
+        let current = directory.path().join("current.txt");
+        std::fs::write(&current, b"current").unwrap();
+        owner.view.invoke_attachment_picked(
+            current.to_string_lossy().as_ref().into(),
+            "current.txt".into(),
+            "text/plain".into(),
+            "".into(),
+            active_pick,
+        );
+        assert_eq!(
+            owner.view.get_chat_attachment_label().as_str(),
+            "Uploading current.txt…"
+        );
+        owner.cancel_attachment_work(true);
+        assert!(!current.exists());
+
+        owner.view.set_can_connect(true);
+        owner.view.invoke_attach_chat();
+        let late_pick = last_pick.get();
+        owner.leave_reader();
+        let late = directory.path().join("late.txt");
+        std::fs::write(&late, b"late").unwrap();
+        owner.view.invoke_attachment_picked(
+            late.to_string_lossy().as_ref().into(),
+            "late.txt".into(),
+            "text/plain".into(),
+            "".into(),
+            late_pick,
+        );
+        assert!(!late.exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn focus_loss_keeps_uploading_draft_for_late_verified_receipt() {
+        use super::super::AttachmentTarget;
+        use super::super::{ChannelPage, Channels};
+        use crate::browser::reconnect::tests::{browser, workspace_visit};
+        use std::collections::VecDeque;
+
+        let owner = browser();
+        let (host, endpoint, panes) = workspace_visit(&owner);
+        let channel = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: bkpr_protocol::channels::ChannelId("desk".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().expect("selected visit");
+            catalog.chat.channels = Some(Channels {
+                first: ChannelPage {
+                    channels: vec![channel.clone()],
+                    next_after: None,
+                },
+                page: None,
+                recent: VecDeque::new(),
+            });
+            catalog.chat.selected = Some(channel.clone());
+        }
+        owner.page.set(Page::History);
+        owner.view.set_chat_channel_id(channel.id.as_ref().into());
+        owner.view.set_chat_live(true);
+        let upload_id = {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().expect("selected visit");
+            let panes = catalog.panes.clone().expect("selected panes");
+            catalog
+                .composer
+                .begin_upload(Target::new(&panes, &channel), "focus.txt".into())
+                .unwrap()
+        };
+        owner.publish_selected_composer();
+        assert_eq!(
+            owner.view.get_chat_attachment_label().as_str(),
+            "Uploading focus.txt…"
+        );
+        assert!(!owner.view.get_chat_can_send());
+        assert!(!owner.view.get_chat_can_attach());
+        owner.pause_focus();
+        owner.complete_attachment_upload(
+            AttachmentTarget {
+                host: host.to_string(),
+                endpoint,
+                panes,
+                channel: channel.clone(),
+            },
+            upload_id,
+            Ok(descriptor("focus.txt", 12)),
+        );
+        let remotes = owner.remotes.borrow();
+        let catalog = remotes.selected().expect("selected visit");
+        let panes = catalog.panes.as_ref().expect("selected panes");
+        let target = Target::new(panes, &channel);
+        assert!(catalog.composer.attachment_ready(target));
+        assert_eq!(catalog.composer.attachment_label(target), "focus.txt");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn password_visit_disables_attach_with_visible_explanation() {
+        use super::super::{ChannelPage, Channels};
+        use crate::browser::reconnect::tests::{browser, workspace_visit};
+        use bkpr_foreground_transport::UserIdentity;
+        use std::{cell::Cell, collections::VecDeque};
+
+        let owner = browser();
+        let (_host, endpoint, _panes) = workspace_visit(&owner);
+        drop(endpoint);
+        let channel = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: bkpr_protocol::channels::ChannelId("desk".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().expect("selected visit");
+            Arc::get_mut(&mut catalog.endpoint)
+                .expect("sole endpoint owner")
+                .identity = UserIdentity::password_for_visit("fixture".into()).unwrap();
+            catalog.chat.channels = Some(Channels {
+                first: ChannelPage {
+                    channels: vec![channel.clone()],
+                    next_after: None,
+                },
+                page: None,
+                recent: VecDeque::new(),
+            });
+            catalog.chat.selected = Some(channel.clone());
+        }
+        owner.page.set(Page::History);
+        owner.view.set_chat_channel_id(channel.id.as_ref().into());
+        owner.view.set_chat_live(true);
+        let launches = Rc::new(Cell::new(0));
+        let count = launches.clone();
+        owner.configure_attachment_picker(move |_| {
+            count.set(count.get() + 1);
+            Ok(())
+        });
+        owner.publish_selected_composer();
+        assert!(!owner.view.get_chat_can_attach());
+        assert!(
+            owner
+                .view
+                .get_chat_post_status()
+                .contains("File attachments require a saved SSH key.")
+        );
+        owner.view.invoke_attach_chat();
+        assert_eq!(launches.get(), 0);
     }
 }

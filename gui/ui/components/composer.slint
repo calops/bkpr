@@ -1,23 +1,81 @@
 import { ActionSurface, GlassSurface } from "controls.slint";
 import { Theme } from "theme.slint";
 
+component ComposerActionButton inherits ActionSurface {
+    in property <bool> primary;
+    in property <bool> attach-icon;
+    in property <string> caption;
+
+    width: 44px; height: 44px;
+    label: root.caption;
+    // Keep the touch target larger than the painted disc.
+    background: transparent; border-width: 0px;
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 38px; height: 38px; border-radius: 19px;
+        property <color> face: !root.primary && !root.enabled ? transparent
+            : root.primary ? (root.enabled ? Theme.ink : Theme.ink.with-alpha(0.08))
+            : Theme.ink.with-alpha(Theme.dark ? 0.10 : 0.07);
+        property <color> hover-face: root.primary
+            ? Theme.ink.mix(Theme.canvas, 0.82)
+            : Theme.ink.with-alpha(Theme.dark ? 0.18 : 0.14);
+        property <color> press-face: root.primary
+            ? Theme.ink.mix(Theme.canvas, 0.68)
+            : Theme.ink.with-alpha(Theme.dark ? 0.26 : 0.22);
+        property <color> glyph-ink: root.enabled
+            ? (root.primary ? Theme.canvas : Theme.secondary) : Theme.muted;
+        property <color> rim: root.action-has-focus ? Theme.accent : transparent;
+        animate face, glyph-ink, rim { duration: Theme.feedback; easing: Theme.curve; }
+        background: root.interaction-color(self.face, self.hover-face, self.press-face);
+        border-width: 1px; border-color: self.rim;
+        if root.attach-icon: Path {
+            width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+            commands: "M21.44 11.05 L12.25 20.24 A6 6 0 0 1 3.76 11.76 L12.95 2.57 A4 4 0 0 1 18.61 8.23 L9.41 17.43 A2 2 0 0 1 6.59 14.59 L14.41 6.78";
+            stroke: parent.glyph-ink;
+            stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
+        }
+        if !root.attach-icon: Path {
+            width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+            commands: "M12 20 V4 M5 11 L12 4 L19 11";
+            stroke: parent.glyph-ink;
+            stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
+        }
+    }
+}
+
 export component Composer inherits GlassSurface {
     in property <string> placeholder;
     in property <string> editor-label: root.placeholder;
     in property <string> action-label;
+    in property <string> attach-label: "Attach file";
+    in property <string> attachment-label;
     in property <bool> editor-enabled;
     in property <bool> editor-read-only;
     in property <bool> can-submit;
+    in property <bool> supports-attachments: false;
+    in property <bool> can-attach;
     in property <bool> literal-input;
+    in property <bool> allow-newlines: true;
     in property <bool> commit-by-blurring;
+    in property <length> min-composer-height: 56px;
+    in property <length> max-composer-height: 168px;
     in-out property <string> text <=> entry.text;
     out property <bool> editor-has-focus: entry.has-focus;
     out property <bool> composing: entry.preedit-text != "";
+    out property <bool> actions-stacked: root.stack-target || root.stack-align > 0;
+    out property <bool> overflowing: root.overflow-height > 0px;
+    out property <length> scroll-y: scroll.content-y;
+    out property <length> scroll-overflow: root.overflow-height;
     private property <bool> edit-rejected;
+    private property <length> caret-y;
+
     callback edit(string) -> string;
     edit(text) => { return text; }
     callback relinquish-focus();
     callback submit();
+    callback attach();
+    callback clear-attachment();
 
     function submit-if-ready() {
         if (!root.can-submit) { return; }
@@ -27,70 +85,289 @@ export component Composer inherits GlassSurface {
         if (!root.edit-rejected && root.can-submit) { root.submit(); }
     }
 
-    height: 56px;
+    function reveal-caret() {
+        let top = root.caret-y + scroll.content-y;
+        if (top < 0px) {
+            scroll.content-y = min(0px, -root.caret-y);
+        } else if (top + root.line-height > scroll.height) {
+            scroll.content-y = scroll.height - root.caret-y - root.line-height;
+        }
+        scroll.content-y = clamp(scroll.content-y,
+            min(0px, scroll.height - scroll.content-height), 0px);
+    }
+
+    // The native cursor callback only runs on caret movement. Re-applying the
+    // same selection after a width change makes it report the reflowed line.
+    function refresh-reflowed-caret() {
+        if (root.editor-has-focus) {
+            entry.set-selection-offsets(entry.anchor-position-byte-offset,
+                entry.cursor-position-byte-offset);
+        }
+        root.reveal-caret();
+    }
+
+    private property <length> pad-left: 20px;
+    private property <length> pad-right: 6px;
+    private property <length> pad-y: 6px;
+    private property <length> action-size: 44px;
+    private property <length> action-gap: 4px;
+    private property <length> text-gap: 6px;
+    private property <length> scroll-gutter: 4px;
+    private property <length> side-actions: root.supports-attachments
+        ? 2 * root.action-size + root.action-gap : root.action-size;
+    private property <length> action-column: root.action-size;
+    private property <length> side-room: max(0px,
+        root.width - root.pad-left - root.pad-right - root.side-actions - root.text-gap - root.scroll-gutter);
+    private property <length> line-height: max(1px, measure.font-metrics.ascent - measure.font-metrics.descent);
+    private property <float> chip-progress: root.attachment-label != "" ? 1 : 0;
+    animate chip-progress { duration: Theme.feedback; easing: Theme.curve; }
+    private property <string> chip-caption;
+    changed attachment-label => {
+        if (root.attachment-label != "") { root.chip-caption = root.attachment-label; }
+    }
+    private property <length> chip-height: 28px * root.chip-progress;
+    private property <length> chip-gap: 6px * root.chip-progress;
+    private property <length> side-content-height: max(root.line-height, measure.preferred-height);
+    private property <length> stacked-min-height: 2 * root.action-size + root.action-gap + 2 * root.pad-y;
+    private property <bool> draft-wrapped: root.side-content-height > root.line-height * 1.5;
+    private property <bool> stack-target: root.supports-attachments && root.max-composer-height >= root.stacked-min-height
+        && ((root.draft-wrapped
+                && root.side-content-height + root.chip-height + root.chip-gap + 2 * root.pad-y > root.min-composer-height)
+            || root.side-content-height + root.chip-height + root.chip-gap + 2 * root.pad-y >= root.stacked-min-height);
+    private property <float> stack-expand;
+    animate stack-expand { duration: Theme.feedback * 0.65; easing: Theme.curve; }
+    private property <float> stack-align;
+    animate stack-align { duration: Theme.feedback * 0.35; easing: Theme.curve; }
+    init => {
+        if (root.stack-target) {
+            root.stack-expand = 1;
+            root.stack-align = 1;
+        }
+    }
+    changed stack-target => {
+        if (root.stack-target) {
+            if (root.stack-expand >= 1) { root.stack-align = 1; }
+            else { root.stack-expand = 1; }
+        } else {
+            root.stack-align = 0;
+            if (root.stack-align <= 0) { root.stack-expand = 0; }
+        }
+    }
+    changed stack-expand => {
+        if (root.stack-target && root.stack-expand >= 1) { root.stack-align = 1; }
+    }
+    changed stack-align => {
+        if (!root.stack-target && root.stack-align <= 0) { root.stack-expand = 0; }
+    }
+    private property <length> text-room: root.side-room
+        + (root.supports-attachments ? (root.side-actions - root.action-column) * root.stack-align : 0px);
+    changed text-room => { root.refresh-reflowed-caret(); }
+    private property <length> text-height: max(root.line-height, entry.preferred-height);
+    private property <length> content-height: root.text-height + root.chip-height + root.chip-gap;
+    private property <length> target-height: clamp((root.stack-target || root.stack-align > 0)
+            ? max(root.stacked-min-height, root.content-height + 2 * root.pad-y)
+            : root.content-height + 2 * root.pad-y,
+        root.min-composer-height, root.max-composer-height);
+    private property <length> viewport-height: max(0px, root.height - 2 * root.pad-y - root.chip-height - root.chip-gap);
+    private property <length> overflow-height: max(0px, root.text-height - root.viewport-height);
+    private property <length> actions-y: (root.height - root.action-size) / 2;
+    private property <length> stacked-attach-y: root.pad-y;
+    private property <length> stacked-send-y: root.height - root.pad-y - root.action-size;
+    private property <length> send-y: root.actions-y + (root.stacked-send-y - root.actions-y) * root.stack-expand;
+    private property <length> attach-y: root.actions-y + (root.stacked-attach-y - root.actions-y) * root.stack-expand;
+    private property <length> send-x: root.width - root.pad-right - root.action-size;
+    private property <length> attach-x: (root.width - root.pad-right - root.side-actions)
+        + (root.side-actions - root.action-column) * root.stack-align;
+
+    height: root.target-height;
+    border-radius: min(root.height / 2, 28px);
+    animate height { duration: Theme.feedback; easing: Theme.curve; }
     focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
-    HorizontalLayout {
-        padding-left: 20px; padding-right: 6px; spacing: 6px;
-        Rectangle {
-            horizontal-stretch: 1; min-width: 0px;
+
+    // A side-action width copy of the draft measures whether the composer has
+    // grown tall enough for two aligned stacked actions.
+    measure := Text {
+        x: 0px; y: 0px;
+        width: root.side-room;
+        height: 0px;
+        opacity: 0;
+        text: root.text;
+        font-size: 15px;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+
+    attachment := Rectangle {
+        visible: root.chip-progress > 0;
+        opacity: root.chip-progress;
+        x: root.pad-left;
+        y: root.pad-y;
+        width: root.text-room;
+        height: root.chip-height;
+        border-radius: root.chip-height / 2;
+        background: Theme.pill-tint;
+        clip: true;
+        Text {
+            x: 12px;
+            width: max(0px, parent.width - 48px);
+            height: parent.height;
+            text: root.attachment-label != "" ? root.attachment-label : root.chip-caption;
+            color: Theme.secondary;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        clear-action := ActionSurface {
+            x: parent.width - 32px;
+            y: (parent.height - self.height) / 2;
+            width: 32px; height: 28px;
+            label: "Remove attachment " + root.chip-caption;
+            enabled: root.editor-enabled && !root.editor-read-only && root.attachment-label != "";
+            activated => { root.clear-attachment(); }
+            Text {
+                width: parent.width; height: parent.height;
+                text: "×";
+                color: clear-action.enabled ? Theme.secondary : Theme.muted;
+                font-size: 17px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+
+    viewport := Rectangle {
+        x: root.pad-left;
+        y: root.pad-y + root.chip-height + root.chip-gap;
+        width: root.text-room;
+        height: root.viewport-height;
+        clip: true;
+        scroll := Flickable {
+            width: parent.width;
+            height: parent.height;
+            interactive: root.overflow-height > 0px;
+            mouse-drag-pan-enabled: false;
+            content-width: self.width;
+            content-height: max(self.height, entry.preferred-height);
+            accessible-role: region;
+            accessible-label: root.editor-label;
+            accessible-description: root.overflow-height > 0px ? "Scrollable message draft" : "";
+            changed content-height => {
+                self.content-y = clamp(self.content-y,
+                    min(0px, self.height - self.content-height), 0px);
+                root.reveal-caret();
+            }
+            changed height => {
+                self.content-y = clamp(self.content-y,
+                    min(0px, self.height - self.content-height), 0px);
+                root.reveal-caret();
+            }
             if root.text == "" && !root.composing: Text {
-                width: parent.width;
+                width: parent.width; height: parent.height;
                 text: root.placeholder;
                 color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
+                accessible-role: none;
             }
             entry := TextInput {
-                width: parent.width; height: parent.height;
+                width: scroll.width;
+                height: max(scroll.height, self.preferred-height);
                 enabled: root.editor-enabled && root.visible;
                 read-only: root.editor-read-only;
-                single-line: true; color: Theme.ink;
-                font-size: 15px; vertical-alignment: center;
+                single-line: false;
+                wrap: word-wrap;
+                color: Theme.ink;
+                font-size: 15px;
+                vertical-alignment: center;
                 accessible-label: root.editor-label;
                 input-method-hints: {
                     capitalization: root.literal-input ? CapitalizationMode.none : CapitalizationMode.sentences,
                     auto-correct: !root.literal-input,
                     auto-complete: !root.literal-input,
                 };
+                cursor-position-changed(pos) => {
+                    root.caret-y = pos.y;
+                    root.reveal-caret();
+                }
                 key-pressed(event) => {
+                    let enter = event.text == Key.Return || event.text == "\u{d}";
                     if (root.literal-input) {
-                        let enter = event.text == Key.Return || event.text == "\u{d}";
                         if (event.modifiers.control || event.modifiers.meta
                             || (event.modifiers.shift && event.text == Key.Insert)
                             || (event.repeat && enter)) { return accept; }
                         if (enter) { root.submit-if-ready(); return accept; }
+                    } else if (enter && !event.modifiers.shift && !event.modifiers.control
+                        && !event.modifiers.meta && !event.modifiers.alt) {
+                        if (!event.repeat) { root.submit-if-ready(); }
+                        return accept;
                     }
                     return reject;
                 }
                 edited => {
-                    let retained = root.edit(self.text);
-                    if (self.text != retained) {
-                        root.edit-rejected = true;
-                        self.text = retained;
+                    let raw-cursor = entry.cursor-position-byte-offset;
+                    let proposed = root.allow-newlines
+                        ? self.text
+                        : self.text.replace-all("\n", "").replace-all("\u{d}", "");
+                    let retained = root.edit(proposed);
+                    let rejected = retained != proposed;
+                    let accepted = root.allow-newlines
+                        ? retained
+                        : retained.replace-all("\n", "").replace-all("\u{d}", "");
+                    if (rejected) { root.edit-rejected = true; }
+                    if (self.text != accepted) {
+                        let removed = root.allow-newlines
+                            ? 0 : self.text.character-count - proposed.character-count;
+                        self.text = accepted;
+                        if (!root.allow-newlines) {
+                            let cursor = max(0, raw-cursor - removed);
+                            entry.set-selection-offsets(cursor, cursor);
+                        }
                     }
                 }
                 accepted => { root.submit-if-ready(); }
             }
         }
-        send := ActionSurface {
-            width: 44px; label: root.action-label;
-            enabled: root.can-submit;
-            // Keep the touch target larger than the painted disc.
-            background: transparent; border-width: 0px;
-            activated => { root.submit-if-ready(); }
-            Rectangle {
-                width: 38px; height: 38px; border-radius: 19px;
-                property <color> face: !send.enabled ? Theme.ink.with-alpha(0.08) : Theme.ink;
-                property <color> glyph: send.enabled ? Theme.canvas : Theme.muted;
-                property <color> rim: send.action-has-focus ? Theme.accent : transparent;
-                animate face, glyph, rim { duration: Theme.feedback; easing: Theme.curve; }
-                background: send.interaction-color(self.face, Theme.ink.mix(Theme.canvas, 0.82), Theme.ink.mix(Theme.canvas, 0.68));
-                border-width: 1px; border-color: self.rim;
-                Path {
-                    width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
-                    commands: "M12 20 V4 M5 11 L12 4 L19 11";
-                    stroke: parent.glyph;
-                    stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
-                }
-            }
+    }
+
+    // Draw the scrollbar in the gutter beside the editor column.
+    track := Rectangle {
+        x: root.pad-left + root.text-room + 1px;
+        y: viewport.y + 2px;
+        width: 3px;
+        height: max(0px, viewport.height - 4px);
+        border-radius: 2px;
+        background: Theme.ink.with-alpha(0.06);
+        opacity: root.overflowing ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.feedback; easing: Theme.curve; }
+        thumb := Rectangle {
+            width: parent.width;
+            height: root.overflow-height > 0px
+                ? min(parent.height, max(24px, parent.height * root.viewport-height
+                    / max(1px, scroll.content-height)))
+                : 0px;
+            y: (parent.height - self.height) * clamp(-scroll.content-y
+                / max(1px, root.overflow-height), 0, 1);
+            border-radius: parent.border-radius;
+            background: Theme.muted.with-alpha(0.68);
         }
     }
+
+    if root.supports-attachments: attach := ComposerActionButton {
+        x: root.attach-x; y: root.attach-y;
+        attach-icon: true;
+        primary: false;
+        caption: root.attach-label;
+        enabled: root.can-attach;
+        activated => { root.attach(); }
+    }
+    send := ComposerActionButton {
+        x: root.send-x; y: root.send-y;
+        attach-icon: false;
+        primary: true;
+        caption: root.action-label;
+        enabled: root.can-submit;
+        activated => { root.submit-if-ready(); }
+    }
+
 }

@@ -472,6 +472,9 @@ export component AppWindow inherits PhoneWindow {
     in property <[string]> drafts;
     callback post-sample(int, int, string) -> bool;
     callback edit-draft(int, int, string);
+    callback attach-sample(int, int);
+    callback clear-attachment(int, int);
+    in property <[string]> draft-attachments;
     callback create-sample(int, Harness) -> int;
     callback create-workspace(int, string) -> string;
     callback navigated(int, int, string);
@@ -732,6 +735,9 @@ export component AppWindow inherits PhoneWindow {
                 channels: root.channels;
                 draft: root.drafts[root.thread-index];
                 posted: root.posted-messages[root.thread-index];
+                attachments-supported: true;
+                can-attach: true;
+                attachment-label: root.draft-attachments[root.thread-index];
                 back => { root.request-back(); }
                 select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
                 edit-draft(text) => {
@@ -739,6 +745,8 @@ export component AppWindow inherits PhoneWindow {
                     return text;
                 }
                 post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+                attach => { root.attach-sample(root.selected-workspace, root.channel); }
+                clear-attachment => { root.clear-attachment(root.selected-workspace, root.channel); }
             }
         }
 
@@ -987,6 +995,13 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-writable;
     in property <bool> chat-draft-editable;
     in property <bool> chat-can-send;
+    in property <bool> chat-attachments-supported;
+    in property <bool> chat-can-attach;
+    in property <string> chat-attachment-label;
+    in property <bool> chat-attachment-ready;
+    callback attach-chat();
+    callback clear-chat-attachment();
+    callback attachment-picked(string, string, string, string, int);
     in property <bool> native-focus-commits-preedit;
     in property <bool> chat-can-discard;
     in property <string> chat-post-status;
@@ -1284,6 +1299,7 @@ export component ForegroundPane inherits PhoneWindow {
                     placeholder: "Type into pane";
                     action-label: "Enter";
                     literal-input: true;
+                    allow-newlines: false;
                     commit-by-blurring: root.native-focus-commits-preedit;
                     editor-enabled: root.software-composer && root.terminal-input-enabled;
                     can-submit: self.editor-enabled && (!self.composing || root.native-focus-commits-preedit);
@@ -1307,7 +1323,14 @@ export component ForegroundPane inherits PhoneWindow {
             connected: true; writable: root.chat-writable;
             draft-editable: root.chat-draft-editable;
             native-focus-commits-preedit: root.native-focus-commits-preedit;
-            can-send: root.chat-can-send; can-discard: root.chat-can-discard; post-status: root.chat-post-status;
+            can-send: root.chat-can-send;
+            attachments-supported: root.chat-attachments-supported;
+            can-attach: root.chat-can-attach;
+            attachment-label: root.chat-attachment-label;
+            attachment-ready: root.chat-attachment-ready;
+            attach => { root.attach-chat(); }
+            clear-attachment => { root.clear-chat-attachment(); }
+            can-discard: root.chat-can-discard; post-status: root.chat-post-status;
             session-name: root.chat-session; workspace-name: root.chat-workspace;
             channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
             channels-action-label: root.chat-channels-action-label;

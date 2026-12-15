@@ -60,6 +60,7 @@
 ### Features
 
 - Improve the workspace channel composer: add icon Attach and Send buttons with right margin and responsive side-by-side/stacked layouts, widen the first-line chevron, and grow the input up to ten scrollable rows with a scrollbar. Ctrl-w now deletes the previous line's word from a line start.
+- Improve the mobile chat and terminal composer: wrap and grow up to a scrollable maximum height with caret visibility, expose shared Attach and Send actions that stack when tall, and upload picked Android documents into writable channel posts.
 - Show passive provider usage limits above the sidebar key hints through one shared fancy/plain popup, bounded to the sidebar. Preserve provider icons, conditional account labels, every reported window and complete native scope notes/restriction state. Use relative reset countdowns, one honest account age and caller-configurable 50/80%-used semantic bar colors. Keep unrelated/stale rates muted and support keyboard/mouse scrolling (#210).
 - Warn once per live harness launch when native usage reports a version/API requirement, retaining read-only Details and explicit unknown versions without changing installed programs or settings (#210).
 
