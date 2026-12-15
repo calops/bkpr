@@ -14,9 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(15);
-const BUSY_RETRY_INITIAL: Duration = Duration::from_millis(25);
-const BUSY_RETRY_MAX: Duration = Duration::from_millis(250);
+const HOOK_VALIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Lock(File);
 impl Drop for Lock {
@@ -107,37 +105,6 @@ fn save(file: &mut File, value: &Value) -> Result<()> {
     file.set_len(bytes.len() as u64)?;
     file.sync_data().context("persist Claude pointer state")
 }
-/// Retries only typed pre-dispatch `Busy` refusals for idempotent receiver
-/// registration, wake validation and outcome settlement. Other errors and
-/// uncertain outcomes propagate without replay.
-fn call_request_retrying_busy(capture: &Capture, request: Value) -> Result<Value> {
-    retry_busy(BUSY_RETRY_LIMIT, || {
-        agent::call_request(capture, request.clone())
-    })
-}
-
-fn retry_busy<T>(limit: Duration, mut call: impl FnMut() -> Result<T>) -> Result<T> {
-    let deadline = std::time::Instant::now() + limit;
-    let mut delay = BUSY_RETRY_INITIAL;
-    loop {
-        match call() {
-            Ok(value) => return Ok(value),
-            Err(error) if super::request_busy(&error) => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                std::thread::sleep(delay.min(remaining));
-                if std::time::Instant::now() >= deadline {
-                    return Err(error);
-                }
-                delay = (delay * 2).min(BUSY_RETRY_MAX);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn pointer_text(pointer: &Value) -> Result<String> {
     let id = pointer["notification_id"]
         .as_str()
@@ -155,6 +122,16 @@ pub(super) fn hook(
     output: &mut impl Write,
 ) -> Result<()> {
     let directory = directory()?;
+    hook_in(capture, value, session, output, &directory)
+}
+
+fn hook_in(
+    capture: &Capture,
+    value: &Value,
+    session: &str,
+    output: &mut impl Write,
+    directory: &Path,
+) -> Result<()> {
     let event = value["hook_event_name"].as_str().unwrap_or("");
     let busy = directory.join(format!("busy-{session}"));
     if event == "UserPromptSubmit" {
@@ -188,10 +165,24 @@ pub(super) fn hook(
     else {
         return Ok(());
     };
-    let valid = agent::call_request(
+    // Keep synchronous hooks within Claude's timeout and release the inbox state
+    // lock across admission waits; recheck the pointer before using the answer.
+    drop(file);
+    let valid = agent::call_request_within(
         capture,
         json!({"method":"wake_validate","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
+        HOOK_VALIDATE_TIMEOUT,
     )?;
+    let Some(mut file) = lock(&directory.join("state"))? else {
+        return Ok(());
+    };
+    let mut state = self::state(&mut file.0)?;
+    if state["session_id"] != session
+        || state["pointer"] != pointer
+        || !state["pointer"]["outcome"].is_null()
+    {
+        return Ok(());
+    }
     if valid["current"] != true {
         state
             .as_object_mut()
@@ -215,10 +206,22 @@ pub(super) fn hook(
 
 pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i32> {
     let directory = directory()?;
-    wait_in(capture, value, session, &directory)
+    let mut offer = |text: &str| -> Result<()> {
+        let mut output = std::io::stderr().lock();
+        writeln!(output, "{text}")?;
+        output.flush()?;
+        Ok(())
+    };
+    wait_in(capture, value, session, &directory, &mut offer)
 }
 
-fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) -> Result<i32> {
+fn wait_in(
+    capture: &Capture,
+    value: &Value,
+    session: &str,
+    directory: &Path,
+    offer: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<i32> {
     let Some(_owner) = lock(&directory.join(format!("wait-{session}")))? else {
         return Ok(0);
     };
@@ -256,9 +259,9 @@ fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) ->
             return Err(error.into());
         }
     }
-    let registered = call_request_retrying_busy(
+    let registered = agent::call_request_retrying_busy(
         capture,
-        json!({"method":"receiver_register","session_id":session,"mode":"active_turn","pid":0}),
+        &json!({"method":"receiver_register","session_id":session,"mode":"active_turn","pid":0}),
     )?;
     let receiver = registered["receiver_id"]
         .as_str()
@@ -278,9 +281,9 @@ fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) ->
                 drop(file);
                 // Reading may retire this generation before the local outcome
                 // is reported. Commit its historical receipt, never replay a wake.
-                call_request_retrying_busy(
+                agent::call_request_retrying_busy(
                     capture,
-                    json!({"method":"wake_outcome","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":pointer["outcome"]}),
+                    &json!({"method":"wake_outcome","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":pointer["outcome"]}),
                 )?;
                 let mut file = wait_lock(&directory.join("state"))?;
                 let mut current = self::state(&mut file.0)?;
@@ -298,9 +301,9 @@ fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) ->
             }
             if !directory.join(format!("busy-{session}")).exists() {
                 drop(file);
-                let valid = call_request_retrying_busy(
+                let valid = agent::call_request_retrying_busy(
                     capture,
-                    json!({"method":"wake_validate","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
+                    &json!({"method":"wake_validate","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
                 )?;
                 let mut file = wait_lock(&directory.join("state"))?;
                 let mut current = self::state(&mut file.0)?;
@@ -324,13 +327,11 @@ fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) ->
                 let outcome = json!({"state":"unknown","reason":"asyncRewake pointer offered; host exit-status consumption is unobservable"});
                 current["pointer"]["outcome"] = outcome.clone();
                 save(&mut file.0, &current)?;
-                let mut output = std::io::stderr().lock();
-                writeln!(output, "{text}")?;
-                output.flush()?;
+                offer(&text)?;
                 drop(file);
-                call_request_retrying_busy(
+                agent::call_request_retrying_busy(
                     capture,
-                    json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":outcome}),
+                    &json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":outcome}),
                 )?;
                 return Ok(2);
             }
@@ -344,9 +345,9 @@ fn wait_in(capture: &Capture, value: &Value, session: &str, directory: &Path) ->
             continue;
         }
         drop(file);
-        let mut event = agent::call_request(
+        let mut event = agent::call_request_retrying_busy(
             capture,
-            json!({"method":"receiver_subscribe","receiver_id":receiver,"wait_ms":25000}),
+            &json!({"method":"receiver_subscribe","receiver_id":receiver,"wait_ms":25000}),
         )?;
         if let Some(mut pointer) = event
             .as_object_mut()
@@ -447,6 +448,7 @@ mod tests {
     enum AdmissionFailure {
         Busy,
         Untyped,
+        Restarted,
     }
 
     #[derive(Default)]
@@ -538,28 +540,34 @@ mod tests {
                             ..
                         } => {
                             server_counts.subscribe.fetch_add(1, Ordering::AcqRel);
-                            response(
-                                Some(json!({"notification": {
-                                    "notification_id":"channel-batch-1",
-                                    "generation":1,
-                                    "session_id":SESSION,
-                                    "mode":"active_turn",
-                                    "channel_wake":{
-                                        "batch_id":"channel-batch-1",
-                                        "channel_id":"channel-1",
-                                        "pending_count":1
-                                    }
-                                }})),
-                                None,
-                                None,
-                            )
+                            if matches!(failure, AdmissionFailure::Restarted) {
+                                response(None, Some("fixture done"), None)
+                            } else {
+                                response(
+                                    Some(json!({"notification": {
+                                        "notification_id":"channel-batch-1",
+                                        "generation":1,
+                                        "session_id":SESSION,
+                                        "mode":"active_turn",
+                                        "channel_wake":{
+                                            "batch_id":"channel-batch-1",
+                                            "channel_id":"channel-1",
+                                            "pending_count":1
+                                        }
+                                    }})),
+                                    None,
+                                    None,
+                                )
+                            }
                         }
                         Operation::Agent {
                             request: AgentRequest::WakeValidate { .. },
                             ..
                         } => {
                             let attempt = server_counts.validate.fetch_add(1, Ordering::AcqRel) + 1;
-                            if attempt == 1 {
+                            if matches!(failure, AdmissionFailure::Restarted) {
+                                response(None, Some("unexpected validation"), None)
+                            } else if attempt == 1 {
                                 match failure {
                                     AdmissionFailure::Busy => busy(
                                         "channel request capacity exceeded",
@@ -570,6 +578,7 @@ mod tests {
                                         Some("channel request capacity exceeded"),
                                         None,
                                     ),
+                                    AdmissionFailure::Restarted => unreachable!(),
                                 }
                             } else {
                                 response(Some(json!({"current":true})), None, None)
@@ -580,7 +589,9 @@ mod tests {
                             ..
                         } => {
                             let attempt = server_counts.outcome.fetch_add(1, Ordering::AcqRel) + 1;
-                            if attempt == 1 {
+                            if matches!(failure, AdmissionFailure::Restarted) {
+                                response(Some(json!({"recorded":true})), None, None)
+                            } else if attempt == 1 {
                                 match failure {
                                     AdmissionFailure::Busy => {
                                         busy("channel store busy", "channel-store")
@@ -588,6 +599,7 @@ mod tests {
                                     AdmissionFailure::Untyped => {
                                         response(None, Some("channel store busy"), None)
                                     }
+                                    AdmissionFailure::Restarted => unreachable!(),
                                 }
                             } else {
                                 response(Some(json!({"recorded":true})), None, None)
@@ -603,7 +615,10 @@ mod tests {
         (stop, counts, server)
     }
 
-    fn run_wait(failure: AdmissionFailure) -> (Result<i32>, std::sync::Arc<RequestCounts>) {
+    fn run_wait(
+        failure: AdmissionFailure,
+        pointer: Option<Value>,
+    ) -> (Result<i32>, std::sync::Arc<RequestCounts>, usize) {
         use bkpr_protocol::{CaptureGrant, HarnessKind};
         use std::{
             os::unix::fs::PermissionsExt,
@@ -614,7 +629,11 @@ mod tests {
         fs::create_dir(&inbox).unwrap();
         fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700)).unwrap();
         let mut state_file = private_file(&inbox.join("state")).unwrap();
-        save(&mut state_file, &json!({"session_id":SESSION})).unwrap();
+        let mut initial = json!({"session_id":SESSION});
+        if let Some(pointer) = pointer {
+            initial["pointer"] = pointer;
+        }
+        save(&mut state_file, &initial).unwrap();
         let socket = root.path().join("capture.sock");
         let (stop, counts, server) = start_capture_server(&socket, failure);
         let capture = Capture {
@@ -630,9 +649,15 @@ mod tests {
             ended: AtomicBool::new(false),
         };
         let value = json!({"hook_event_name":"SessionStart", "session_id":SESSION});
+        let offers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let offered = std::sync::Arc::clone(&offers);
         let (done, result) = std::sync::mpsc::sync_channel(1);
         let waiter = std::thread::spawn(move || {
-            let _ = done.send(wait_in(&capture, &value, SESSION, &inbox));
+            let result = wait_in(&capture, &value, SESSION, &inbox, &mut |text| {
+                offered.lock().unwrap().push(text.to_owned());
+                Ok(())
+            });
+            let _ = done.send(result);
         });
         let result = match result.recv_timeout(Duration::from_secs(5)) {
             Ok(result) => result,
@@ -645,12 +670,12 @@ mod tests {
         stop.store(true, Ordering::Release);
         server.join().unwrap();
         waiter.join().unwrap();
-        (result, counts)
+        (result, counts, offers.lock().unwrap().len())
     }
 
     #[test]
     fn transient_admission_busy_does_not_retire_the_claude_waiter() {
-        let (result, counts) = run_wait(AdmissionFailure::Busy);
+        let (result, counts, offers) = run_wait(AdmissionFailure::Busy, None);
         assert_eq!(result.unwrap(), 2);
         assert_eq!(
             counts.validate.load(std::sync::atomic::Ordering::Acquire),
@@ -661,11 +686,12 @@ mod tests {
             counts.subscribe.load(std::sync::atomic::Ordering::Acquire),
             1
         );
+        assert_eq!(offers, 1);
     }
 
     #[test]
     fn untyped_admission_error_text_is_not_retried() {
-        let (result, counts) = run_wait(AdmissionFailure::Untyped);
+        let (result, counts, offers) = run_wait(AdmissionFailure::Untyped, None);
         let error = result.unwrap_err();
         assert!(
             error
@@ -682,5 +708,117 @@ mod tests {
             counts.subscribe.load(std::sync::atomic::Ordering::Acquire),
             1
         );
+        assert_eq!(offers, 0);
+    }
+
+    #[test]
+    fn restarted_waiter_reports_persisted_outcome_without_reoffering() {
+        let pointer = json!({
+            "receiver_id":"receiver-1",
+            "notification_id":"channel-batch-1",
+            "generation":1,
+            "session_id":SESSION,
+            "mode":"active_turn",
+            "channel_wake":{
+                "batch_id":"channel-batch-1",
+                "channel_id":"channel-1",
+                "pending_count":1
+            },
+            "outcome":{"state":"unknown","reason":"persisted"}
+        });
+        let (result, counts, offers) = run_wait(AdmissionFailure::Restarted, Some(pointer));
+        assert!(result.is_err());
+        assert_eq!(counts.outcome.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(
+            counts.validate.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert_eq!(offers, 0);
+    }
+
+    #[test]
+    fn hook_releases_inbox_state_lock_during_validation() {
+        use bkpr_protocol::{CaptureGrant, HarnessKind, Request, Response, wire};
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let inbox = root.path().join("inbox");
+        fs::create_dir(&inbox).unwrap();
+        let pointer = json!({
+            "receiver_id":"receiver-1",
+            "notification_id":"channel-batch-1",
+            "generation":1,
+            "session_id":SESSION,
+            "mode":"active_turn",
+            "channel_wake":{
+                "batch_id":"channel-batch-1",
+                "channel_id":"channel-1",
+                "pending_count":1
+            }
+        });
+        let mut state_file = private_file(&inbox.join("state")).unwrap();
+        save(
+            &mut state_file,
+            &json!({"session_id":SESSION, "pointer":pointer}),
+        )
+        .unwrap();
+        let socket = root.path().join("capture.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let probe_path = inbox.join("state");
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut codec = wire::Codec::new();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let bytes =
+                wire::read_frame(&mut stream, wire::Kind::Request, wire::MAX_REQUEST).unwrap();
+            let request: Request = wire::decode_request(&bytes).unwrap();
+            assert!(matches!(
+                request.operation,
+                bkpr_protocol::Operation::Agent {
+                    request: bkpr_protocol::AgentRequest::WakeValidate { .. },
+                    ..
+                }
+            ));
+            let free = super::lock(&probe_path).unwrap().is_some();
+            probe_tx.send(free).unwrap();
+            let response = Response {
+                version: bkpr_protocol::PROTOCOL_VERSION,
+                ok: true,
+                result: Some(json!({"current":true}).into()),
+                error: None,
+                failure: None,
+            };
+            let bytes = codec.encode_response(&response).unwrap();
+            wire::write_frame(&mut stream, wire::Kind::Response, bytes).unwrap();
+        });
+        let capture = Capture {
+            grant: CaptureGrant {
+                launch_id: "launch-1".into(),
+                token: "token-1".into(),
+                pane_id: "pane-1".into(),
+                kind: HarnessKind::Claude,
+            },
+            program: PathBuf::from("/unused/bkpr"),
+            socket,
+            revoke_on_drop: false,
+            ended: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut output = Vec::new();
+        hook_in(
+            &capture,
+            &json!({"hook_event_name":"PostToolUse", "session_id":SESSION}),
+            SESSION,
+            &mut output,
+            &inbox,
+        )
+        .unwrap();
+        assert!(probe_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(String::from_utf8(output).unwrap().contains("channel_wake"));
+        let saved: Value = serde_json::from_slice(&fs::read(inbox.join("state")).unwrap()).unwrap();
+        assert_eq!(saved["pointer"]["outcome"]["state"], "accepted");
+        server.join().unwrap();
     }
 }

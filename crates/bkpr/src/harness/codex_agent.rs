@@ -390,6 +390,17 @@ impl Drop for Receiver {
     }
 }
 
+fn receiver_request(
+    authority: &Authority,
+    selection: &Selection,
+    revision: u64,
+    request: Value,
+) -> Result<Value> {
+    super::super::agent::retry_busy(|| {
+        authority.request_selected(request.clone(), Some((selection, revision)))
+    })
+}
+
 fn receive(
     authority: &Authority,
     selection: &Selection,
@@ -414,10 +425,12 @@ fn receive(
                 .as_ref()
                 .is_none_or(|(bound, _)| *bound != revision)
             {
-                let value = authority.request_selected(
+                let value = receiver_request(
+                    authority,
+                    selection,
+                    revision,
                     json!({"method":"receiver_register", "session_id":session,
                     "mode":"future_turn", "pid":pid}),
-                    Some((selection, revision)),
                 )?;
                 registered = Some((
                     revision,
@@ -428,10 +441,12 @@ fn receive(
                 ));
             }
             let receiver = &registered.as_ref().expect("registered receiver").1;
-            let event = authority.request_selected(
+            let event = receiver_request(
+                authority,
+                selection,
+                revision,
                 json!({"method":"receiver_subscribe", "receiver_id":receiver,
                 "wait_ms":25000}),
-                Some((selection, revision)),
             )?;
             let notification = event
                 .get("notification")
@@ -450,10 +465,12 @@ fn receive(
                 notification["session_id"] == session && notification["mode"] == "future_turn",
                 "Codex notification does not match native future-turn receiver"
             );
-            if authority.request_selected(
+            if receiver_request(
+                authority,
+                selection,
+                revision,
                 json!({"method":"wake_validate", "receiver_id":receiver,
                 "notification_id":id,"generation":generation}),
-                Some((selection, revision)),
             )?["current"]
                 != true
             {
@@ -467,10 +484,12 @@ fn receive(
                 selection,
                 revision,
             );
-            authority.request_selected(
+            receiver_request(
+                authority,
+                selection,
+                revision,
                 json!({"method":"wake_outcome", "receiver_id":receiver,
                 "notification_id":id,"generation":generation,"outcome":outcome}),
-                Some((selection, revision)),
             )?;
             Ok(())
         })();
@@ -929,5 +948,73 @@ mod tests {
         let state = receiver.selection.state.lock();
         assert_eq!(state.session.as_deref(), Some("new-native-thread"));
         assert_eq!(state.revision, 1);
+    }
+
+    #[test]
+    fn receiver_request_retries_typed_busy_then_dispatches_once() -> Result<()> {
+        use bkpr_protocol::{RequestFailure, Response, wire};
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir()?;
+        let socket = root.path().join("capture.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let server = thread::spawn(move || -> Result<()> {
+            let mut codec = wire::Codec::new();
+            for attempt in 1..=2 {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let bytes = wire::read_frame(&mut stream, wire::Kind::Request, wire::MAX_REQUEST)?;
+                let request: bkpr_protocol::Request = wire::decode_request(&bytes)?;
+                assert!(matches!(
+                    request.operation,
+                    Operation::Agent {
+                        request: AgentRequest::ReceiverRegister { .. },
+                        ..
+                    }
+                ));
+                let response = if attempt == 1 {
+                    Response {
+                        version: bkpr_protocol::PROTOCOL_VERSION,
+                        ok: false,
+                        result: None,
+                        error: Some("channel request capacity exceeded".into()),
+                        failure: Some(RequestFailure::Busy {
+                            target_id: "channel-requests".into(),
+                        }),
+                    }
+                } else {
+                    Response {
+                        version: bkpr_protocol::PROTOCOL_VERSION,
+                        ok: true,
+                        result: Some(json!({"receiver_id":"receiver-1"}).into()),
+                        error: None,
+                        failure: None,
+                    }
+                };
+                let bytes = codec.encode_response(&response)?;
+                wire::write_frame(&mut stream, wire::Kind::Response, bytes)?;
+            }
+            Ok(())
+        });
+        let calls = Arc::new(Calls::default());
+        let authority = Authority {
+            socket,
+            launch_id: "launch".into(),
+            token: "token".into(),
+            calls,
+        };
+        let selection = Selection::default();
+        let result = receiver_request(
+            &authority,
+            &selection,
+            0,
+            json!({"method":"receiver_register", "session_id":"native",
+                "mode":"future_turn", "pid":1}),
+        )?;
+        assert_eq!(result["receiver_id"], "receiver-1");
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("fixture server panicked"))??;
+        Ok(())
     }
 }

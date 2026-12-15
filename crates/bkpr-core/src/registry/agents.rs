@@ -1313,6 +1313,7 @@ impl Registry {
                         &receiver_id,
                         &notification_id,
                         generation,
+                        is_connected,
                     )?
                 };
                 Ok(json!({"current":current}))
@@ -1338,6 +1339,7 @@ impl Registry {
                         peer,
                         (&receiver_id, &notification_id, generation),
                         outcome,
+                        is_connected,
                     )
                 }
             }

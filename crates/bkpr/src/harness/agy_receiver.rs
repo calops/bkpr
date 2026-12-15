@@ -297,17 +297,21 @@ fn read_response(stream: &mut impl Read) -> io::Result<(u16, Vec<u8>)> {
 pub(super) fn run() -> Result<i32> {
     let native = NativeContext::from_env()?;
     native.authenticate(&agent::request(json!({"method":"whoami"}))?)?;
-    let registration = agent::request(json!({
-        "method":"receiver_register", "session_id":native.root,
-        "mode":"active_turn", "pid":std::process::id(),
-    }))?;
+    let registration = agent::retry_busy(|| {
+        agent::request(json!({
+            "method":"receiver_register", "session_id":native.root,
+            "mode":"active_turn", "pid":std::process::id(),
+        }))
+    })?;
     let receiver_id = registration["receiver_id"]
         .as_str()
         .context("native AGY receiver registration lacks identity")?;
     loop {
-        let event = agent::request_subscription(json!({
-            "method":"receiver_subscribe", "receiver_id":receiver_id, "wait_ms":25000,
-        }))?;
+        let event = agent::retry_busy(|| {
+            agent::request_subscription(json!({
+                "method":"receiver_subscribe", "receiver_id":receiver_id, "wait_ms":25000,
+            }))
+        })?;
         let notification = event
             .get("notification")
             .context("invalid native AGY subscription response")?;
@@ -325,21 +329,25 @@ pub(super) fn run() -> Result<i32> {
             bail!("native AGY notification does not match this receiver");
         }
         let wake = NativeWake::parse(notification)?;
-        let current = agent::request(json!({
-            "method":"wake_validate", "receiver_id":receiver_id,
-            "notification_id":notification_id, "generation":generation,
-        }))?;
+        let current = agent::retry_busy(|| {
+            agent::request(json!({
+                "method":"wake_validate", "receiver_id":receiver_id,
+                "notification_id":notification_id, "generation":generation,
+            }))
+        })?;
         if current["current"] != true {
             continue;
         }
         let mut outcome = json!({});
         native.wake(&wake).report(&mut outcome);
         // Never retry: the native transport may have accepted a lost response.
-        agent::request(json!({
-            "method":"wake_outcome", "receiver_id":receiver_id,
-            "notification_id":notification_id, "generation":generation,
-            "outcome":outcome,
-        }))?;
+        agent::retry_busy(|| {
+            agent::request(json!({
+                "method":"wake_outcome", "receiver_id":receiver_id,
+                "notification_id":notification_id, "generation":generation,
+                "outcome":outcome,
+            }))
+        })?;
     }
 }
 

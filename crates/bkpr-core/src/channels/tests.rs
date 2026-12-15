@@ -4968,3 +4968,146 @@ fn admission_refusals_preserve_message_and_typed_fact() {
         Some(super::ChannelAdmission::StoreBusy)
     ));
 }
+
+#[test]
+fn admission_gate_deadline_and_cancellation_preserve_typed_facts() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Instant;
+
+    let gate = super::AdmissionGate::new(1);
+    let held = gate
+        .acquire(Instant::now() + Duration::from_secs(1), &|| false)
+        .unwrap();
+    let started = Instant::now();
+    let error = match gate.acquire(started + Duration::from_millis(30), &|| false) {
+        Ok(_) => panic!("saturated admission unexpectedly acquired"),
+        Err(error) => error,
+    };
+    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert_eq!(error.to_string(), "channel request capacity exceeded");
+    assert!(matches!(
+        error.downcast_ref::<super::ChannelAdmission>(),
+        Some(super::ChannelAdmission::Capacity)
+    ));
+    assert_eq!(gate.waiting(), 0);
+    drop(held);
+
+    let held = gate
+        .acquire(Instant::now() + Duration::from_secs(1), &|| false)
+        .unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let gate_ref = &gate;
+        let flag = Arc::clone(&cancelled);
+        let waiter = scope.spawn(move || {
+            gate_ref.acquire(Instant::now() + Duration::from_secs(2), &|| {
+                flag.load(Ordering::Acquire)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while gate.waiting() < 1 {
+            assert!(Instant::now() < deadline, "cancelled waiter did not queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        cancelled.store(true, Ordering::Release);
+        let error = match waiter.join().unwrap() {
+            Ok(_) => panic!("cancelled waiter acquired a permit"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "channel request cancelled");
+        assert!(error.downcast_ref::<super::ChannelAdmission>().is_none());
+    });
+    assert_eq!(gate.waiting(), 0);
+    drop(held);
+}
+
+#[test]
+fn admission_gate_wait_is_fifo() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Instant;
+
+    let gate = super::AdmissionGate::new(1);
+    let held = gate
+        .acquire(Instant::now() + Duration::from_secs(1), &|| false)
+        .unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (first_ready, first_ready_rx) = mpsc::sync_channel(1);
+    let (first_release, first_release_rx) = mpsc::sync_channel(1);
+    let (second_ready, second_ready_rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let gate_ref = &gate;
+        let first_order = Arc::clone(&order);
+        let first = scope.spawn(move || {
+            let permit = gate_ref
+                .acquire(Instant::now() + Duration::from_secs(2), &|| false)
+                .unwrap();
+            first_order.lock().unwrap().push(1);
+            first_ready.send(()).unwrap();
+            let _ = first_release_rx.recv_timeout(Duration::from_secs(1));
+            drop(permit);
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while gate.waiting() < 1 {
+            assert!(Instant::now() < deadline, "first waiter did not queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let gate_ref = &gate;
+        let second_order = Arc::clone(&order);
+        let second = scope.spawn(move || {
+            let _permit = gate_ref
+                .acquire(Instant::now() + Duration::from_secs(2), &|| false)
+                .unwrap();
+            second_order.lock().unwrap().push(2);
+            second_ready.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while gate.waiting() < 2 {
+            assert!(Instant::now() < deadline, "second waiter did not queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(held);
+        first_ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(second_ready_rx.try_recv().is_err());
+        first_release.send(()).unwrap();
+        second_ready_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    assert_eq!(gate.waiting(), 0);
+}
+
+#[test]
+fn store_admission_deadline_preserves_typed_busy() {
+    use std::time::Instant;
+
+    let f = Fixture::new();
+    let writer = match f
+        .engine
+        .acquire_store(Instant::now() + Duration::from_secs(1), &|| false)
+    {
+        Ok(writer) => writer,
+        Err(_) => panic!("free store was unexpectedly unavailable"),
+    };
+    let started = Instant::now();
+    let error = match f.engine.with_available_store_admission(
+        started + Duration::from_millis(30),
+        &|| false,
+        |_| Ok(()),
+    ) {
+        Ok(()) => panic!("occupied store was unexpectedly acquired"),
+        Err(error) => error,
+    };
+    assert!(started.elapsed() >= Duration::from_millis(25));
+    assert_eq!(error.to_string(), "channel store busy");
+    assert!(matches!(
+        error.downcast_ref::<super::ChannelAdmission>(),
+        Some(super::ChannelAdmission::StoreBusy)
+    ));
+    drop(writer);
+}
