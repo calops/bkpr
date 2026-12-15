@@ -280,6 +280,7 @@ impl Registry {
         receiver: &Receiver,
         connected: &dyn Fn() -> bool,
         wait_until: Instant,
+        immediate: bool,
     ) -> Result<WakeClaimPoll> {
         let recipient = recipient(launch)?;
         let workspace = self.channel_caller_workspace(launch)?;
@@ -313,6 +314,7 @@ impl Registry {
         };
         let claimed = self.inner.channels.with_wake_claim_store(
             wait_until,
+            immediate,
             &|| !connected() || self.session_end_requested(),
             &|workspace| self.delivery_workspace_open(workspace),
             |store| {

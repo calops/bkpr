@@ -1691,7 +1691,14 @@ impl Registry {
                 let poll = if role_wake {
                     self.claim_role_wake(launch, &receiver, is_connected)?
                 } else if channel {
-                    self.claim_channel_wake(launch, peer, &receiver, is_connected, deadline)?
+                    self.claim_channel_wake(
+                        launch,
+                        peer,
+                        &receiver,
+                        is_connected,
+                        deadline,
+                        immediate,
+                    )?
                 } else {
                     WakeClaimPoll::Empty
                 };

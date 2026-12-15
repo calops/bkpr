@@ -4963,6 +4963,9 @@ fn admission_refusals_preserve_message_and_typed_fact() {
     ));
     let store = super::StoreAdmission::Busy.into_error();
     assert_eq!(store.to_string(), "channel store busy");
+    assert!(store.downcast_ref::<super::ChannelAdmission>().is_none());
+    let store = super::StoreAdmission::Busy.into_admission_error();
+    assert_eq!(store.to_string(), "channel store busy");
     assert!(matches!(
         store.downcast_ref::<super::ChannelAdmission>(),
         Some(super::ChannelAdmission::StoreBusy)

@@ -165,8 +165,8 @@ fn hook_in(
     else {
         return Ok(());
     };
-    // Keep synchronous hooks within Claude's timeout and release the inbox state
-    // lock across admission waits; recheck the pointer before using the answer.
+    // Keep the validation read timeout short and release the inbox state lock
+    // across admission waits; recheck the pointer before using the answer.
     drop(file);
     let valid = agent::call_request_within(
         capture,
@@ -589,17 +589,14 @@ mod tests {
                             ..
                         } => {
                             let attempt = server_counts.outcome.fetch_add(1, Ordering::AcqRel) + 1;
-                            if matches!(failure, AdmissionFailure::Restarted) {
-                                response(Some(json!({"recorded":true})), None, None)
-                            } else if attempt == 1 {
+                            if attempt == 1 {
                                 match failure {
-                                    AdmissionFailure::Busy => {
+                                    AdmissionFailure::Busy | AdmissionFailure::Restarted => {
                                         busy("channel store busy", "channel-store")
                                     }
                                     AdmissionFailure::Untyped => {
                                         response(None, Some("channel store busy"), None)
                                     }
-                                    AdmissionFailure::Restarted => unreachable!(),
                                 }
                             } else {
                                 response(Some(json!({"recorded":true})), None, None)
@@ -727,8 +724,13 @@ mod tests {
             "outcome":{"state":"unknown","reason":"persisted"}
         });
         let (result, counts, offers) = run_wait(AdmissionFailure::Restarted, Some(pointer));
-        assert!(result.is_err());
-        assert_eq!(counts.outcome.load(std::sync::atomic::Ordering::Acquire), 1);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("fixture done"), "{error:#}");
+        assert_eq!(counts.outcome.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(
+            counts.subscribe.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
         assert_eq!(
             counts.validate.load(std::sync::atomic::Ordering::Acquire),
             0

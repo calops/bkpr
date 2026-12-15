@@ -217,10 +217,36 @@ impl AdmissionGate {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> Result<AdmissionPermit<'a>> {
+        self.acquire_inner(deadline, false, cancelled)
+    }
+
+    fn acquire_immediate<'a>(
+        &'a self,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<AdmissionPermit<'a>> {
+        self.acquire_inner(Instant::now(), true, cancelled)
+    }
+
+    fn acquire_inner<'a>(
+        &'a self,
+        deadline: Instant,
+        immediate: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<AdmissionPermit<'a>> {
         if cancelled() {
             return Err(anyhow::anyhow!("channel request cancelled"));
         }
         let mut state = self.state.lock().unwrap();
+        if immediate {
+            if state.queue.is_empty() && state.active < self.limit {
+                state.active += 1;
+                return Ok(AdmissionPermit { gate: self });
+            }
+            return Err(anyhow::Error::new(ChannelAdmission::Capacity));
+        }
+        if deadline <= Instant::now() {
+            return Err(anyhow::Error::new(ChannelAdmission::Capacity));
+        }
         if state.queue.is_empty() && state.active < self.limit {
             state.active += 1;
             return Ok(AdmissionPermit { gate: self });
@@ -230,14 +256,18 @@ impl AdmissionGate {
         state.queue.push_back(ticket);
         loop {
             if cancelled() {
-                Self::remove_waiter(&mut state, ticket);
-                self.ready.notify_all();
+                let front = Self::remove_waiter(&mut state, ticket);
+                if front && state.active < self.limit && !state.queue.is_empty() {
+                    self.ready.notify_all();
+                }
                 return Err(anyhow::anyhow!("channel request cancelled"));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                Self::remove_waiter(&mut state, ticket);
-                self.ready.notify_all();
+                let front = Self::remove_waiter(&mut state, ticket);
+                if front && state.active < self.limit && !state.queue.is_empty() {
+                    self.ready.notify_all();
+                }
                 return Err(anyhow::Error::new(ChannelAdmission::Capacity));
             }
             if state.queue.front() == Some(&ticket) && state.active < self.limit {
@@ -256,9 +286,12 @@ impl AdmissionGate {
         }
     }
 
-    fn remove_waiter(state: &mut AdmissionState, ticket: u64) {
+    fn remove_waiter(state: &mut AdmissionState, ticket: u64) -> bool {
         if let Some(index) = state.queue.iter().position(|queued| *queued == ticket) {
             state.queue.remove(index);
+            index == 0
+        } else {
+            false
         }
     }
 
@@ -414,12 +447,12 @@ impl ChannelEngine {
         {
             let started = Instant::now();
             let deadline = started + Duration::from_millis(u64::from(wait_ms));
-            let admission_deadline = if wait_ms == 0 {
-                started
+            let _permit = if wait_ms == 0 {
+                self.subscriptions.acquire_immediate(&cancelled)?
             } else {
-                deadline.min(started + PERMIT_WAIT)
+                self.subscriptions
+                    .acquire(deadline.min(started + PERMIT_WAIT), &cancelled)?
             };
-            let _permit = self.subscriptions.acquire(admission_deadline, &cancelled)?;
             return self
                 .subscribe(
                     Subscription {
@@ -656,25 +689,29 @@ impl ChannelEngine {
         self.requests.active()
     }
 
-    /// Bounded fair admission for wake claims; work runs only after both slots are held.
-    /// Admission expiry defers to the subscription waiter instead of ending its stream.
+    /// Bounded FIFO permit admission and bounded unordered store acquisition for wake
+    /// claims; work runs only after both slots are held. Admission expiry defers to the
+    /// subscription waiter instead of ending its stream.
     pub(crate) fn with_wake_claim_store<T>(
         &self,
         deadline: Instant,
+        immediate: bool,
         cancelled: &impl Fn() -> bool,
         workspace_open: &impl Fn(&str) -> bool,
         work: impl FnOnce(&mut store::Store) -> Result<T>,
     ) -> Result<Option<T>> {
         let started = Instant::now();
-        let _permit = match self
-            .requests
-            .acquire(deadline.min(started + PERMIT_WAIT), cancelled)
-        {
+        let _permit = match if immediate {
+            self.requests.acquire_immediate(cancelled)
+        } else {
+            self.requests
+                .acquire(deadline.min(started + PERMIT_WAIT), cancelled)
+        } {
             Ok(permit) => permit,
             Err(error) if error.is::<ChannelAdmission>() => return Ok(None),
             Err(error) => return Err(error),
         };
-        if deadline > started && Instant::now() >= deadline {
+        if !immediate && Instant::now() >= deadline {
             return Ok(None);
         }
         let mut writer =
@@ -683,6 +720,9 @@ impl ChannelEngine {
                 Err(StoreAdmission::Busy) => return Ok(None),
                 Err(error) => return Err(error.into_error()),
             };
+        if !immediate && Instant::now() >= deadline {
+            return Ok(None);
+        }
         writer.run(workspace_open, work).map(Some)
     }
 
@@ -805,12 +845,13 @@ impl ChannelEngine {
         };
         let started = Instant::now();
         let deadline = started + Duration::from_millis(u64::from(wait_ms));
-        let admission_deadline = match read {
-            CatalogRead::Snapshot(_) => started + PERMIT_WAIT,
-            CatalogRead::Changes(_) if wait_ms == 0 => started,
-            CatalogRead::Changes(_) => deadline.min(started + PERMIT_WAIT),
+        let _permit = match read {
+            CatalogRead::Snapshot(_) => admission.acquire(started + PERMIT_WAIT, &cancelled)?,
+            CatalogRead::Changes(_) if wait_ms == 0 => admission.acquire_immediate(&cancelled)?,
+            CatalogRead::Changes(_) => {
+                admission.acquire(deadline.min(started + PERMIT_WAIT), &cancelled)?
+            }
         };
-        let _permit = admission.acquire(admission_deadline, &cancelled)?;
         let read_deadline = if wait_ms == 0 {
             Instant::now() + STORE_WAIT
         } else {

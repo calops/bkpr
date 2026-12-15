@@ -958,10 +958,21 @@ mod tests {
         let root = tempfile::tempdir()?;
         let socket = root.path().join("capture.sock");
         let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
         let server = thread::spawn(move || -> Result<()> {
             let mut codec = wire::Codec::new();
-            for attempt in 1..=2 {
-                let (mut stream, _) = listener.accept()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut attempt = 0;
+            while attempt < 2 && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(Duration::from_secs(3)))?;
                 let bytes = wire::read_frame(&mut stream, wire::Kind::Request, wire::MAX_REQUEST)?;
                 let request: bkpr_protocol::Request = wire::decode_request(&bytes)?;
@@ -972,6 +983,7 @@ mod tests {
                         ..
                     }
                 ));
+                attempt += 1;
                 let response = if attempt == 1 {
                     Response {
                         version: bkpr_protocol::PROTOCOL_VERSION,
@@ -994,6 +1006,9 @@ mod tests {
                 let bytes = codec.encode_response(&response)?;
                 wire::write_frame(&mut stream, wire::Kind::Response, bytes)?;
             }
+            if attempt != 2 {
+                anyhow::bail!("fixture expected two receiver requests, saw {attempt}");
+            }
             Ok(())
         });
         let calls = Arc::new(Calls::default());
@@ -1010,11 +1025,11 @@ mod tests {
             0,
             json!({"method":"receiver_register", "session_id":"native",
                 "mode":"future_turn", "pid":1}),
-        )?;
-        assert_eq!(result["receiver_id"], "receiver-1");
+        );
         server
             .join()
             .map_err(|_| anyhow::anyhow!("fixture server panicked"))??;
+        assert_eq!(result?["receiver_id"], "receiver-1");
         Ok(())
     }
 }
