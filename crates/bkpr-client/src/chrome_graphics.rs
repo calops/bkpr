@@ -222,12 +222,11 @@ impl ChromeGraphics {
                         .unwrap_or(popup.background),
                     ..popup
                 };
-                let [neutral, cyan, parent] =
+                let [neutral, cyan, _] =
                     crate::appearance::chat_backgrounds(host).unwrap_or([pane.background; 3]);
                 let chat_pane = |background| DecorationStyle {
                     kind: bkpr_tui_framework::decoration::DecorationKind::RecessedOpaqueOpening,
                     background,
-                    surface: parent,
                     ..pane
                 };
                 let sidebar_edge = DecorationStyle {
@@ -780,6 +779,43 @@ mod tests {
             .collect();
         assert!(text.contains("34% used"));
     }
+    #[test]
+    fn chat_subpanes_share_the_outer_shadow_surface_and_keep_their_opening_fill() {
+        let mut host = ColorProbe {
+            foreground: Some([230; 3]),
+            background: Some([30; 3]),
+            truecolor: true,
+            ..ColorProbe::default()
+        };
+        let size = Size {
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        let styles = chrome.1.expect("decoration styles prepared");
+        let pane = styles[0];
+        let [neutral, cyan, _] = crate::appearance::chat_backgrounds(&host).unwrap();
+        for (style, fill) in [(styles[CHAT_PANE], neutral), (styles[CYAN_PANE], cyan)] {
+            assert_eq!(
+                style.kind,
+                bkpr_tui_framework::decoration::DecorationKind::RecessedOpaqueOpening
+            );
+            assert_eq!(style.surface, pane.surface);
+            assert_eq!(style.background, fill);
+            assert_eq!(style.inset_px, pane.inset_px);
+            assert_eq!(style.radius_px, pane.radius_px);
+            assert_eq!(style.lip_width_milli, pane.lip_width_milli);
+        }
+        assert_eq!(styles[NATIVE_PANE].surface, pane.surface);
+        host.background = Some([240; 3]);
+        chrome.prepare(&host, size, &[]);
+        let updated = chrome.1.expect("updated decoration styles");
+        assert_eq!(updated[CHAT_PANE].surface, updated[NATIVE_PANE].surface);
+    }
+
     #[test]
     fn hive_retains_full_gutter_extent_in_a_resource_only_layer() {
         for cell_width in [9, 10] {
