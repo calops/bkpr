@@ -24,7 +24,8 @@ pub enum EditAction {
     Backspace,
     /// Removes the following grapheme.
     Delete,
-    /// Removes whitespace and one word before the caret, staying on the current line.
+    /// Removes whitespace and one word before the caret, crossing to the
+    /// previous line when the caret is at the start of a line.
     DeletePreviousWord,
     /// Removes text from the start of the current line to the caret.
     DeleteToLineStart,
@@ -151,7 +152,16 @@ impl TextInput {
             EditAction::Backspace => removed = Some(self.previous_boundary()..at),
             EditAction::Delete => removed = Some(at..self.next_boundary()),
             EditAction::DeletePreviousWord => {
-                removed = Some(self.word_start(self.line_start())..at);
+                let line = self.line_start();
+                let first = if at == line && line > 0 {
+                    let previous_break = line - 1;
+                    self.value[..previous_break]
+                        .rfind('\n')
+                        .map_or(0, |index| index + 1)
+                } else {
+                    line
+                };
+                removed = Some(self.word_start(first)..at);
             }
             EditAction::DeleteToLineStart => removed = Some(self.line_start()..at),
             EditAction::DeleteToLineEnd => removed = Some(at..self.line_end()),
@@ -394,17 +404,96 @@ mod tests {
             Some(start..word_start)
         );
         assert_eq!(input.cursor, start);
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some(0..start)
+        );
+        assert_eq!(input.value, "tail\nlast");
+        assert_eq!(input.cursor, 0);
         assert_eq!(input.edit_with_range(EditAction::DeletePreviousWord), None);
         assert_eq!(input.edit_with_range(EditAction::End), None);
-        assert_eq!(input.cursor, start + "tail".len());
+        assert_eq!(input.cursor, "tail".len());
         assert_eq!(input.edit_with_range(EditAction::DeleteToLineEnd), None);
         assert_eq!(input.edit_with_range(EditAction::Home), None);
-        assert_eq!(input.cursor, start);
+        assert_eq!(input.cursor, 0);
         assert_eq!(
             input.edit_with_range(EditAction::DeleteToLineEnd),
-            Some(start..start + "tail".len())
+            Some(0.."tail".len())
         );
-        assert_eq!(input.value, "first\n\nlast");
+        assert_eq!(input.value, "\nlast");
+        assert_eq!(input.edit_with_range(EditAction::DeletePreviousWord), None);
+    }
+
+    #[test]
+    fn previous_word_deletion_at_a_line_start_deletes_the_previous_line_word() {
+        let mut input = TextInput::multiline(LIMIT);
+        assert!(input.insert("first e\u{301}👩‍💻\nlast"));
+        input.edit(EditAction::End);
+        input.cursor = "first e\u{301}👩‍💻\n".len();
+        let word_start = "first ".len();
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some(word_start.."first e\u{301}👩‍💻\n".len())
+        );
+        assert_eq!(input.value, "first last");
+        assert_eq!(input.cursor, word_start);
+
+        input.edit(EditAction::Clear);
+        assert!(input.insert("  alpha béta\u{301}  \nline"));
+        input.edit(EditAction::End);
+        input.cursor = "  alpha béta\u{301}  \n".len();
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some("  alpha ".len().."  alpha béta\u{301}  \n".len())
+        );
+        assert_eq!(input.value, "  alpha line");
+        assert_eq!(input.cursor, "  alpha ".len());
+
+        input.edit(EditAction::Clear);
+        assert!(input.insert("\nline"));
+        input.edit(EditAction::End);
+        input.cursor = 1;
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some(0..1)
+        );
+        assert_eq!(input.value, "line");
+        assert_eq!(input.cursor, 0);
+        assert_eq!(input.edit_with_range(EditAction::DeletePreviousWord), None);
+
+        let mut empty = TextInput::multiline(LIMIT);
+        assert_eq!(empty.edit_with_range(EditAction::DeletePreviousWord), None);
+        assert!(empty.insert(" leading"));
+        empty.edit(EditAction::End);
+        empty.cursor = 1;
+        assert_eq!(
+            empty.edit_with_range(EditAction::DeletePreviousWord),
+            Some(0..1)
+        );
+        assert_eq!(empty.value, "leading");
+        assert_eq!(empty.cursor, 0);
+    }
+
+    #[test]
+    fn previous_word_deletion_stops_at_the_immediately_preceding_line() {
+        let mut input = TextInput::multiline(LIMIT);
+        assert!(input.insert("alpha\n\nnext"));
+        input.cursor = "alpha\n\n".len();
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some("alpha\n".len().."alpha\n\n".len())
+        );
+        assert_eq!(input.value, "alpha\nnext");
+        assert_eq!(input.cursor, "alpha\n".len());
+
+        input.edit(EditAction::Clear);
+        assert!(input.insert("alpha\n   \nnext"));
+        input.cursor = "alpha\n   \n".len();
+        assert_eq!(
+            input.edit_with_range(EditAction::DeletePreviousWord),
+            Some("alpha\n".len().."alpha\n   \n".len())
+        );
+        assert_eq!(input.value, "alpha\nnext");
     }
 
     #[test]

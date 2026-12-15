@@ -629,6 +629,31 @@ impl App {
         }
     }
 
+    /// Defer a composer wheel movement behind the pending paste suffix.
+    pub(super) fn composer_paste_wheel(
+        &mut self,
+        event: &termwiz::input::MouseEvent,
+        button: bkpr_protocol::MouseButton,
+    ) -> bool {
+        if !self.composer_edits_waiting() {
+            return false;
+        }
+        let Some(edit) =
+            self.chat
+                .composer_scroll_edit(event.x, event.y, button, self.options.read_only)
+        else {
+            return false;
+        };
+        let capture = self.composer_paste.as_mut().unwrap();
+        if capture.can_defer(edit.byte_len()) {
+            capture.defer(edit);
+            true
+        } else {
+            self.release_full_composer_suffix();
+            false
+        }
+    }
+
     pub(super) fn composer_paste_key(&mut self, event: &KeyEvent) -> bool {
         if event.action == KeyAction::Release || !self.composer_paste_focused() {
             return false;
@@ -676,7 +701,7 @@ impl App {
         false
     }
 
-    fn composer_edits_waiting(&self) -> bool {
+    pub(super) fn composer_edits_waiting(&self) -> bool {
         self.composer_paste.as_ref().is_some_and(|capture| {
             capture.awaits_text()
                 && self
@@ -970,6 +995,73 @@ mod tests {
         assert_eq!(posted_text(&mut app, &second), "untouched");
         select(&mut app, &first);
         assert_eq!(posted_text(&mut app, &first), "start:word+X");
+    }
+
+    #[test]
+    fn composer_paste_wheel_waits_for_pending_paste_text() {
+        let (mut app, channel, _) = composer();
+        let draft = "line\n".repeat(12);
+        app.chat.paste(&draft, false);
+        let outer = app.chat_content(app.screen_geometry(size()).1);
+        app.chat.paint(
+            outer,
+            size(),
+            &Theme::default(),
+            false,
+            false,
+            true,
+            [ColorSource::Default; 3],
+        );
+        let rect = app.chat.composer_drop_rect().expect("painted composer");
+        let point = (rect.x - outer.x + 2, rect.y - outer.y);
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        let hits = Scene {
+            size: size(),
+            surfaces: vec![Surface {
+                palette: None,
+                id: "ui:chat",
+                content: SurfaceContent::Cells,
+                rect: outer,
+                frame: &app.chat.surface().frame,
+                selection: &[],
+                search: &[],
+                focused: true,
+                faint: false,
+            }],
+        }
+        .hit_map();
+        let wheel = MouseEvent {
+            x: outer.x + point.0,
+            y: outer.y + point.1,
+            mouse_buttons: MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
+            modifiers: Modifiers::empty(),
+        };
+        app.mouse(
+            wheel,
+            Some((MouseButton::WheelUp, MouseAction::Press)),
+            size(),
+            &[],
+            &[],
+            &hits,
+        )
+        .unwrap();
+        assert!(
+            app.composer_paste
+                .as_ref()
+                .unwrap()
+                .suffix
+                .iter()
+                .any(|edit| matches!(edit, ComposerEdit::Wheel(..)))
+        );
+        let mut marker = key("KeyZ");
+        marker.text = "Z".into();
+        assert!(app.composer_paste_key(&marker));
+        finish_read(&mut app, TEXT, "dGV4dA==");
+        assert_eq!(
+            posted_text(&mut app, &channel),
+            format!("{}lineZ\ntext", "line\n".repeat(11))
+        );
     }
 
     fn paint_posted_file(app: &mut App) -> Rect {
