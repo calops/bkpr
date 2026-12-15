@@ -284,7 +284,9 @@ pub fn usage_projection(
                     label.push_str(" · ");
                     label.push_str(name);
                 }
-                if let Some(id) = account.local_id.as_deref() {
+                if let Some(id) = account.local_id.as_deref()
+                    && source.opencode_workspace_id(account).is_none()
+                {
                     label.push_str(" · Credential ");
                     label.push_str(id);
                 }
@@ -780,6 +782,44 @@ mod tests {
         assert_eq!(rows[0].account, "private");
         assert_eq!(rows[2].account, "Unknown account · three");
         assert_eq!(rows[3].account, "Unknown account · four");
+    }
+
+    #[test]
+    fn opencode_members_show_workspace_name_and_launch_without_a_credential_label() {
+        let member = |launch, used| {
+            let mut meter = window("Rolling", UsageUnit::Fraction {});
+            meter.used = Some(used);
+            meter.remaining = Some(1.0 - used);
+            let mut source = source(launch, None, "Shared workspace", vec![meter]);
+            source.harness = HarnessKind::Opencode;
+            let account = &mut source.report.accounts[0].account;
+            account.provider_id = "opencode-go".into();
+            account.local_id = Some("opaque-workspace".into());
+            source
+        };
+        let snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![member("one", 0.25), member("two", 0.5)],
+        };
+        let rows: Vec<_> = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default())
+            .accounts()
+            .iter()
+            .map(|row| (row.account, row.windows.row_data(0).unwrap().amounts))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Unknown account · Shared workspace · one".into(),
+                    "25% used · 75% remaining · 100% limit".into(),
+                ),
+                (
+                    "Unknown account · Shared workspace · two".into(),
+                    "50% used · 50% remaining · 100% limit".into(),
+                ),
+            ]
+        );
     }
 
     #[test]

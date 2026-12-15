@@ -20,7 +20,7 @@ const info = {
 
 test('native Go blocked state does not fabricate percent; all Console budgets and per-model caps retain exact scopes', () => {
   const accounts = opencodeAllowances(info, 1234000);
-  expect(accounts.get('opencode-go')![0]).toMatchObject({ account: { account_id: 'native-workspace' }, observed_at_ms: 1234000,
+  expect(accounts.get('opencode-go')![0]).toMatchObject({ account: { account_id: null, local_id: 'native-workspace' }, observed_at_ms: 1234000,
     observation: { windows: [{ id: 'rolling', used: 0.34, limited: true, resets_at_ms: 2000000000000, duration_seconds: null },
       { id: 'weekly', used: 0.82, limited: false }, { id: 'monthly', used: 0, limited: false }] } });
   const windows = accounts.get('opencode')![0].observation.windows as UsageWindow[];
@@ -42,6 +42,41 @@ test('a native conditional model set is retained as individual notes rather than
   expect(windows[0].notes!.join('\n').length).toBeGreaterThan(256);
   expect(windows[0].notes!.filter(note => note.startsWith('Model: '))).toHaveLength(32);
   expect(windows[0].notes!.some(note => note.includes('native-provider/model-31'))).toBe(true);
+});
+
+test('a shared Console workspace does not identify a Go or budget account across launches', async () => {
+  const location = { directory: '/fixture' };
+  const measure = async (launch: string, percent: number) => {
+    const received = Promise.withResolvers<Json>();
+    const ctx = {
+      app: { version: '2.2.7' }, location,
+      client: { experimental: { usage: { limits: async () => ({
+        location, data: { ...info, go: { ...info.go, rolling: { ...info.go.rolling, percent } } },
+      }) } } },
+      ui: { model: { current: () => ({ providerID: 'opencode-go' }) }, router: { current: () => ({ type: 'home' }) } },
+    } as unknown as Plugin.Context;
+    const collector = createOpenCodeUsageCollector({
+      environment: { BKPR_CAPTURE_LAUNCH_ID: launch },
+      usage: async value => {
+        if ((value.active as { local_id?: string }[])[0]?.local_id) received.resolve(value);
+        return { accepted: true };
+      },
+    }, ctx, () => received.reject(new Error('native usage publication failed')));
+    try {
+      collector.observe();
+      return await received.promise;
+    } finally { collector.close(); }
+  };
+  const first = await measure('opencode-first-member', 20);
+  const second = await measure('opencode-second-member', 40);
+  for (const [report, used] of [[first, 0.2], [second, 0.4]] as const) {
+    expect(report.active).toEqual([{ provider_id: 'opencode-go', account_id: null, local_id: 'native-workspace' }]);
+    expect(report.accounts).toMatchObject([
+      { account: { account_id: null, local_id: 'native-workspace', account_label: 'Native workspace' },
+        observation: { windows: [{ used }, expect.anything(), expect.anything()] } },
+      { account: { account_id: null, local_id: 'native-workspace', account_label: 'Native workspace' } },
+    ]);
+  }
 });
 
 test('only a missing native quota API requests a version upgrade, not signed-out or failed reads', async () => {
