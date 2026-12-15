@@ -22,4 +22,17 @@ The official, hash-pinned UnifiedPush connector alone handles Android distributi
 
 Use the SDK prerequisites and install procedure in [README.md](README.md). Keep generated artifacts and debug signing keys in `target/gui-android`, separate from browser and native Cargo output. Verify the launched APK and touch navigation on an owned device; package inspection does not prove that the UI ran.
 
+## Verification
+
+Android UI, composer, touch, IME and picker changes must be exercised in the owned x86_64 emulator; a browser preview or APK build alone does not prove Android rendering or touch behavior. Build `x86_64` APKs with `nix develop .#mobile-android` (`bash gui/android/build-apk.sh x86_64 offline` and `foreground`), then launch with the explicit SDK license opt-in and a host `/dev/kvm` plus X11/Xwayland display:
+
+```sh
+NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
+  nix develop --impure .#mobile-android-emulator -c bash gui/android/smoke/local-emulator.sh \
+  target/gui-android/bkpr-mobile-preview-x86_64-debug.apk \
+  target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk
+```
+
+Use `.#mobile-android-stream` with `gui/android/smoke/stream-emulator.sh` when the host has no usable X11 display. Run the touch-only check with `BKPR_ANDROID_HARDWARE_KEYBOARD=no` when software composition, keyboard insets or the terminal footer are in scope, and capture oracle screenshots from the emulated app rather than only the browser preview. When the user asks to watch the run, show the visible emulator rendered in a Bkpr graphical (Xvnc/RFB) pane, or open the existing `stream-emulator.sh` noVNC viewer in a pane (for example KittyBrowser), rather than running only headless.
+
 Tagged foreground APKs use the builder's `release` profile: optimized Rust, D8 release mode and `debuggable=false`. The builder returns an aligned unsigned APK; the tagged workflow alone signs with the retained phone-test keystore. Never publish a debug build as a tagged asset or replace a published asset in place. Local and PR preview builds remain debug-signed; do not rotate the tagged signing identity when changing build profiles.

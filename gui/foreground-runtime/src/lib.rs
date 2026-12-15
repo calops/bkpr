@@ -71,6 +71,7 @@ pub struct ForegroundRuntime {
     input_generation: Rc<Cell<u64>>,
     chat_lookup: Option<FiniteWork>,
     chat_attachment: Option<FiniteWork>,
+    chat_upload: Option<WriteWork>,
     chat_post: Option<WriteWork>,
     creation: Option<WriteWork>,
 }
@@ -92,6 +93,7 @@ impl ForegroundRuntime {
             input_generation: Rc::new(Cell::new(0)),
             chat_lookup: None,
             chat_attachment: None,
+            chat_upload: None,
             chat_post: None,
             creation: None,
         })
@@ -273,6 +275,24 @@ impl ForegroundRuntime {
         FiniteWork::cancel(&mut self.chat_attachment);
     }
 
+    fn start_chat_upload<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        WriteWork::start(&mut self.chat_upload, operation, completed)
+    }
+
+    fn stop_chat_upload(&mut self) {
+        WriteWork::stop(&mut self.chat_upload);
+    }
+
+    fn chat_upload_busy(&self) -> bool {
+        self.chat_upload
+            .as_ref()
+            .is_some_and(|work| work.running.get())
+    }
+
     fn start_chat_post<T: Send + 'static, F: Future<Output = Result<T>>>(
         &mut self,
         operation: impl FnOnce(oneshot::Receiver<()>) -> F + Send + 'static,
@@ -363,15 +383,18 @@ impl ForegroundRuntime {
             _ => None,
         };
         self.pause();
+        self.stop_chat_upload();
         self.cancel_chat_post();
         self.cancel_creation();
         let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
         let attachment = self.chat_attachment.map(|lookup| lookup.worker.join());
+        let upload = self.chat_upload.map(|upload| upload.worker.join());
         let post = self.chat_post.map(|post| post.worker.join());
         let creation = self.creation.map(|creation| creation.worker.join());
         self.worker.join()?;
         chat.transpose()?;
         attachment.transpose()?;
+        upload.transpose()?;
         post.transpose()?;
         creation.transpose()?;
         outcome

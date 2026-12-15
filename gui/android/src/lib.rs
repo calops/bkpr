@@ -6,6 +6,8 @@ mod back;
 mod clipboard;
 
 #[cfg(feature = "foreground")]
+mod attachments;
+#[cfg(feature = "foreground")]
 mod device_key;
 #[cfg(feature = "foreground")]
 mod downloads;

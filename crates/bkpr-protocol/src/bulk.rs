@@ -13,7 +13,8 @@ use std::io::{ErrorKind, Read, Write};
 
 /// Largest admitted bulk transfer, inclusive, in bytes.
 pub const MAX_BYTES: u64 = crate::channels::MAX_FILE_ATTACHMENT_BYTES;
-const CHUNK_BYTES: usize = 64 * 1024;
+/// Largest data chunk in bytes.
+pub const CHUNK_BYTES: usize = 64 * 1024;
 const HEADER_BYTES: usize = 12;
 const HASH_BYTES: usize = 32;
 
@@ -69,6 +70,60 @@ impl PendingFin {
     }
 }
 
+/// Ordered body framing for a transfer of exactly `length` bytes.
+///
+/// Callers supply ordered data chunks and write each returned header before its
+/// bytes. A successful [`Self::finish`] yields the FIN to write after checking
+/// the source boundary.
+#[must_use = "a bulk body must finish with a FIN"]
+pub struct SendFraming {
+    length: u64,
+    offset: u64,
+    digest: Sha256,
+}
+
+impl SendFraming {
+    /// Start an ordered body for exactly `length` bytes.
+    pub fn new(length: u64) -> Result<Self> {
+        ensure!(length <= MAX_BYTES, "bulk transfer exceeds 1 GiB");
+        Ok(Self {
+            length,
+            offset: 0,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Bytes still required before the body is complete.
+    pub fn remaining(&self) -> u64 {
+        self.length - self.offset
+    }
+
+    /// Record one chunk and return its header for writing before the chunk bytes.
+    ///
+    /// Rejects empty, oversized or overrunning chunks without advancing the body.
+    pub fn chunk_header(&mut self, chunk: &[u8]) -> Result<[u8; HEADER_BYTES]> {
+        ensure!(!chunk.is_empty(), "bulk chunk must not be empty");
+        ensure!(chunk.len() <= CHUNK_BYTES, "bulk chunk exceeds limit");
+        ensure!(
+            chunk.len() as u64 <= self.remaining(),
+            "bulk chunk overruns transfer"
+        );
+        let header = header(self.offset, chunk.len() as u32);
+        self.digest.update(chunk);
+        self.offset += chunk.len() as u64;
+        Ok(header)
+    }
+
+    /// Finish the body after exactly `length` bytes have been recorded.
+    pub fn finish(self) -> Result<PendingFin> {
+        ensure!(self.offset == self.length, "bulk transfer incomplete");
+        Ok(PendingFin {
+            length: self.length,
+            digest: self.digest.finalize().into(),
+        })
+    }
+}
+
 /// Write exactly `length` source bytes as ordered chunks without flushing or writing FIN.
 ///
 /// Rejects lengths above [`MAX_BYTES`], premature EOF, extra source bytes and I/O
@@ -80,17 +135,15 @@ pub fn send_body<R: Read, W: Write>(
     length: u64,
 ) -> Result<PendingFin> {
     let mut slab = slab(length)?;
-    let mut hash = Sha256::new();
-    let mut offset = 0;
-    while offset < length {
-        let count = (length - offset).min(CHUNK_BYTES as u64) as usize;
+    let mut framing = SendFraming::new(length)?;
+    while framing.remaining() > 0 {
+        let count = framing.remaining().min(CHUNK_BYTES as u64) as usize;
         let chunk = &mut slab[..count];
         source.read_exact(chunk).context("reading bulk source")?;
-        hash.update(&*chunk);
-        wire.write_all(&header(offset, count as u32))
+        let header = framing.chunk_header(chunk)?;
+        wire.write_all(&header)
             .context("writing bulk chunk header")?;
         wire.write_all(chunk).context("writing bulk chunk")?;
-        offset += count as u64;
     }
 
     loop {
@@ -101,10 +154,7 @@ pub fn send_body<R: Read, W: Write>(
             Err(error) => return Err(error).context("checking bulk source EOF"),
         }
     }
-    Ok(PendingFin {
-        length,
-        digest: hash.finalize().into(),
-    })
+    framing.finish()
 }
 
 /// Receive exactly `length` bytes, returning the verified SHA-256 digest.
@@ -201,6 +251,27 @@ mod tests {
         assert_eq!(receive(&mut wire, &mut received, length).unwrap(), digest);
         assert_eq!(received, content);
         assert_eq!(wire, b"next frame");
+    }
+
+    #[test]
+    fn send_framing_checks_chunk_bounds_and_completion() {
+        assert!(SendFraming::new(MAX_BYTES + 1).is_err());
+        let mut framing = SendFraming::new(2).unwrap();
+        assert!(framing.chunk_header(&[]).is_err());
+        assert_eq!(framing.remaining(), 2);
+        assert_eq!(framing.chunk_header(&[1]).unwrap(), header(0, 1));
+        assert!(framing.chunk_header(&[2, 3]).is_err());
+        assert_eq!(framing.chunk_header(&[2]).unwrap(), header(1, 1));
+        assert_eq!(framing.remaining(), 0);
+        let fin = framing.finish().unwrap();
+        assert_eq!(
+            *fin.digest(),
+            <[u8; HASH_BYTES]>::from(Sha256::digest([1, 2]))
+        );
+
+        let mut incomplete = SendFraming::new(2).unwrap();
+        incomplete.chunk_header(&[1]).unwrap();
+        assert!(incomplete.finish().is_err());
     }
 
     #[test]
