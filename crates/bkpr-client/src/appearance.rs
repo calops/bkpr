@@ -2,10 +2,67 @@
 use bkpr_protocol::{ColorSource, Size, Style};
 use bkpr_tui_framework::{
     ColorProbe, Role, Theme, ThemeStyles,
-    color::{ColorTones, Tone},
+    color::{ColorTones, Intent, Tone},
     decoration::DecorationStyle,
     default_style,
 };
+use std::cell::Cell;
+
+type CachedGuideInk = Option<(u64, [u8; 3], [u8; 3], [u8; 3])>;
+
+thread_local! {
+    static INACTIVE_GUIDE_INK: Cell<CachedGuideInk> = const { Cell::new(None) };
+    static CHAT_DIVIDER_INK: Cell<Option<([u8; 3], [u8; 3])>> = const { Cell::new(None) };
+    static FINDER_BACKGROUND: Cell<Option<([u8; 3], [u8; 3])>> = const { Cell::new(None) };
+}
+
+fn inferred_face(base: [u8; 3], references: &[[u8; 3]], intent: Intent) -> [u8; 3] {
+    intent
+        .resolve(Some(base), Some(references))
+        .expect("inferred face inputs are present")
+}
+
+fn derive_inks(
+    styles: &mut [Style; Role::COUNT],
+    evidence: &ColorProbe,
+    foreground: [u8; 3],
+    background: [u8; 3],
+) {
+    for (role, intent) in [
+        (Role::Muted, Intent::MutedInk),
+        (Role::Border, Intent::BorderInk),
+        (Role::Title, Intent::TitleInk),
+    ] {
+        let color = inferred_face(foreground, &[background], intent);
+        let style = &mut styles[role as usize];
+        style.foreground = color;
+        style.foreground_source = ColorSource::Rgb(color);
+        style.faint = false;
+    }
+    for (role, index) in [
+        (Role::Accent, 4),
+        (Role::Success, 2),
+        (Role::Warning, 3),
+        (Role::Error, 1),
+        (Role::Info, 6),
+        (Role::Secondary, 5),
+        (Role::BrightAccent, 12),
+        (Role::BrightInfo, 14),
+    ] {
+        if let Some(color) = evidence.palette.get(&index).copied() {
+            let color = inferred_face(color, &[background], Intent::AccentInk);
+            let style = &mut styles[role as usize];
+            style.foreground = color;
+            style.foreground_source = ColorSource::Rgb(color);
+        }
+    }
+    let accent = evidence.palette.get(&4).copied().unwrap_or(foreground);
+    let inactive = styles[Role::Border as usize].foreground;
+    let ink = inferred_face(accent, &[background, inactive], Intent::FocusedInk);
+    let focused = &mut styles[Role::FocusedBorder as usize];
+    focused.foreground = ink;
+    focused.foreground_source = ColorSource::Rgb(ink);
+}
 
 /// Native PTYs and pointer coordinates use the same gutter in rich and plain modes.
 pub(crate) const PANE_BORDER: u16 = 1;
@@ -86,23 +143,26 @@ pub(crate) fn button_materials(
 }
 
 pub(crate) fn field_materials(
-    foreground: [u8; 3],
     background: [u8; 3],
     size: Size,
 ) -> bkpr_tui_framework::button::Materials {
-    control_materials(blend(foreground, background, 12), size)
+    let face = inferred_face(background, &[background], Intent::MutedFace);
+    control_materials(face, size)
 }
 
 pub(crate) fn recessed_fields(
-    host: &ColorProbe,
     size: Size,
     pane: DecorationStyle,
 ) -> bkpr_tui_framework::form::RecessedFields {
-    let accent = theme_styles(host).base[Role::Accent as usize].foreground;
+    let face = inferred_face(
+        pane.background,
+        &[pane.background, pane.surface],
+        Intent::MutedFace,
+    );
     bkpr_tui_framework::form::RecessedFields::new(
         pane,
         pane.surface,
-        [pane.background, blend(accent, pane.background, 18)],
+        [pane.background, face],
         control_radius(size),
         size.cell_width,
     )
@@ -192,16 +252,61 @@ const ROLES: [Role; Role::COUNT] = [
     Role::BrightInfo,
 ];
 
-const HOVER_MIX: u16 = 6;
-
 /// Apply the sidebar's hover contrast to a recessed list's own fill.
 pub(crate) fn hover_background(theme: &Theme, surface: ColorSource) -> ColorSource {
     match (theme.ink(Role::Base, false), surface) {
         (ColorSource::Rgb(fg), ColorSource::Rgb(surface)) => {
-            ColorSource::Rgb(blend(fg, surface, HOVER_MIX))
+            ColorSource::Rgb(inferred_face(surface, &[surface, fg], Intent::HoverFace))
         }
         _ => theme.background(Role::Hover, false),
     }
+}
+
+fn interaction_faces(background: [u8; 3], foreground: [u8; 3]) -> ([u8; 3], [u8; 3]) {
+    let hover = inferred_face(background, &[background, foreground], Intent::HoverFace);
+    let mut selected = inferred_face(background, &[background, foreground], Intent::SelectedFace);
+    if selected == hover {
+        selected = inferred_face(
+            background,
+            &[background, foreground, hover],
+            Intent::SelectedFace,
+        );
+    }
+    (hover, selected)
+}
+
+fn apply_face_background(styles: &mut ThemeStyles, evidence: &ColorProbe, background: [u8; 3]) {
+    for table in [&mut styles.base, &mut styles.panel] {
+        for role in ROLES {
+            if !matches!(role, Role::Selected | Role::Hover) {
+                let style = &mut table[role as usize];
+                style.background = background;
+                style.background_source = ColorSource::Rgb(background);
+            }
+        }
+    }
+    let Some(foreground) = evidence.foreground else {
+        return;
+    };
+    derive_inks(&mut styles.base, evidence, foreground, background);
+    derive_inks(&mut styles.panel, evidence, foreground, background);
+    let (hover, selection) = interaction_faces(background, foreground);
+    for table in [&mut styles.base, &mut styles.panel] {
+        for (role, color) in [(Role::Selected, selection), (Role::Hover, hover)] {
+            let style = &mut table[role as usize];
+            style.background = color;
+            style.background_source = ColorSource::Rgb(color);
+            style.inverse = false;
+            style.underline = 0;
+        }
+    }
+    for role in ROLES {
+        let style = &mut styles.selected[role as usize];
+        style.background = selection;
+        style.background_source = ColorSource::Rgb(selection);
+        style.inverse = false;
+    }
+    derive_inks(&mut styles.selected, evidence, foreground, selection);
 }
 
 struct Recipe<'a> {
@@ -267,43 +372,15 @@ impl Recipe<'_> {
             }
             self.styles[Role::Panel as usize].background = bg;
             self.styles[Role::Panel as usize].background_source = ColorSource::Rgb(bg);
-            for (role, percent) in [(Role::Muted, 65), (Role::Border, 30), (Role::Title, 88)] {
-                let color = blend(fg, surface, percent);
-                let style = &mut self.styles[role as usize];
-                style.foreground = color;
-                style.foreground_source = ColorSource::Rgb(color);
-                style.faint = false;
-            }
-            for (role, percent) in [(Role::Selected, 12), (Role::Hover, HOVER_MIX)] {
-                let color = blend(fg, surface, percent);
+            derive_inks(&mut self.styles, self.evidence, fg, surface);
+            let (hover, selection) = interaction_faces(surface, fg);
+            for (role, color) in [(Role::Selected, selection), (Role::Hover, hover)] {
                 let style = &mut self.styles[role as usize];
                 style.background = color;
                 style.background_source = ColorSource::Rgb(color);
                 style.inverse = false;
                 style.underline = 0;
             }
-            for (role, index) in [
-                (Role::Accent, 4),
-                (Role::Success, 2),
-                (Role::Warning, 3),
-                (Role::Error, 1),
-                (Role::Info, 6),
-                (Role::Secondary, 5),
-                (Role::BrightAccent, 12),
-                (Role::BrightInfo, 14),
-            ] {
-                if let Some(color) = self.evidence.palette.get(&index).copied() {
-                    let color = blend(color, surface, 75);
-                    let style = &mut self.styles[role as usize];
-                    style.foreground = color;
-                    style.foreground_source = ColorSource::Rgb(color);
-                }
-            }
-            let accent = self.evidence.palette.get(&4).copied().unwrap_or(fg);
-            let ink = blend(blend(accent, fg, 70), surface, 58);
-            let focused = &mut self.styles[Role::FocusedBorder as usize];
-            focused.foreground = ink;
-            focused.foreground_source = ColorSource::Rgb(ink);
         }
         self.selected = self.styles.clone();
         for role in ROLES {
@@ -314,6 +391,14 @@ impl Recipe<'_> {
             style.inverse = selection.inverse;
             style.faint = false;
         }
+        if let (true, Some(fg), Some(_)) = (
+            self.evidence.truecolor,
+            self.evidence.foreground,
+            self.evidence.background,
+        ) {
+            let selection = self.styles[Role::Selected as usize].background;
+            derive_inks(&mut self.selected, self.evidence, fg, selection);
+        }
         self.panels = self.styles.clone();
         for role in ROLES {
             if matches!(role, Role::Selected | Role::Hover | Role::Panel) {
@@ -322,6 +407,13 @@ impl Recipe<'_> {
             let style = &mut self.panels[role as usize];
             style.background = self.styles[Role::Panel as usize].background;
             style.background_source = self.styles[Role::Panel as usize].background_source;
+        }
+        if let (true, Some(fg), Some(bg)) = (
+            self.evidence.truecolor,
+            self.evidence.foreground,
+            self.evidence.background,
+        ) {
+            derive_inks(&mut self.panels, self.evidence, fg, bg);
         }
     }
 }
@@ -335,7 +427,18 @@ pub(crate) fn inactive_tree_guide_ink(theme: &Theme) -> ColorSource {
         theme.background(Role::Base, false),
     ) {
         (ColorSource::Rgb(foreground), ColorSource::Rgb(background)) => {
-            ColorSource::Rgb(blend(foreground, background, 35))
+            let key = (theme.revision(), foreground, background);
+            let color = INACTIVE_GUIDE_INK.with(|cache| {
+                if let Some((revision, cached_fg, cached_bg, color)) = cache.get()
+                    && (revision, cached_fg, cached_bg) == key
+                {
+                    return color;
+                }
+                let color = inferred_face(foreground, &[background], Intent::GuideInk);
+                cache.set(Some((key.0, foreground, background, color)));
+                color
+            });
+            ColorSource::Rgb(color)
         }
         _ => ColorSource::Palette(8),
     }
@@ -372,7 +475,7 @@ pub(crate) enum Region {
     Search,
     /// Destructive action or failure.
     Error,
-    /// Darkened pane finder body.
+    /// Distinct pane finder body neighbouring the sidebar surface.
     Finder,
     /// Rename form.
     Rename,
@@ -393,15 +496,7 @@ impl Region {
         }
         let background = host.background?;
         let accent = match self {
-            Self::Finder => {
-                // Near black there isn't room for a distinct darker face.
-                let shade = if background.into_iter().all(|c| c < 12) {
-                    background.map(|c| c + 16)
-                } else {
-                    background.map(|c| c.saturating_sub(16))
-                };
-                return Some(shade);
-            }
+            Self::Finder => return Some(finder_background(background)),
             Self::Panel => None,
             Self::Search => Some(6),
             Self::Error => Some(1),
@@ -420,19 +515,39 @@ impl Region {
     }
 }
 
+fn finder_background(background: [u8; 3]) -> [u8; 3] {
+    FINDER_BACKGROUND.with(|cache| {
+        if let Some((cached, color)) = cache.get()
+            && cached == background
+        {
+            return color;
+        }
+        let color = inferred_face(background, &[background], Intent::SurfaceNeighbour);
+        cache.set(Some((background, color)));
+        color
+    })
+}
+
 pub(crate) fn update_region_theme(theme: &mut Theme, host: &ColorProbe, region: Region) -> bool {
     theme.update(host, 256 + region as u64, |evidence| {
         let mut styles = theme_styles(evidence);
         if let Some(background) = region.background(evidence) {
-            for table in [&mut styles.base, &mut styles.panel] {
-                for role in ROLES {
-                    if !matches!(role, Role::Selected | Role::Hover) {
-                        let style = &mut table[role as usize];
-                        style.background = background;
-                        style.background_source = ColorSource::Rgb(background);
-                    }
-                }
-            }
+            apply_face_background(&mut styles, evidence, background);
+        }
+        styles
+    })
+}
+
+/// Theme the chat view against its actual list fill so selected/hover faces stay visible.
+pub(crate) fn update_chat_theme(
+    theme: &mut Theme,
+    host: &ColorProbe,
+    background: Option<[u8; 3]>,
+) -> bool {
+    theme.update(host, 512, |evidence| {
+        let mut styles = theme_styles(evidence);
+        if let Some(background) = background {
+            apply_face_background(&mut styles, evidence, background);
         }
         styles
     })
@@ -477,12 +592,26 @@ pub(crate) fn guide_background(host: &ColorProbe, accent: Option<u8>) -> Option<
 /// List, composer, and parent fills for the nested workspace chat pane.
 pub(crate) fn chat_backgrounds(host: &ColorProbe) -> Option<[[u8; 3]; 3]> {
     let parent = guide_background(host, None)?;
-    let neutral = blend([255; 3], parent, 5);
-    let composer = host
-        .palette
-        .get(&6)
-        .map_or(neutral, |&accent| mode_tint(neutral, accent, 0.22));
+    let neutral = inferred_face(parent, &[parent], Intent::ChatFill);
+    let accent = host.palette.get(&6).copied();
+    let composer = Intent::ChatComposer
+        .resolve_tinted(Some(neutral), Some(&[neutral, parent]), accent)
+        .expect("chat composer inputs are present");
     Some([neutral, composer, parent])
+}
+
+/// Divider ink that remains a visible but muted neighbour of a chat fill.
+pub(crate) fn chat_divider_ink(fill: [u8; 3]) -> [u8; 3] {
+    CHAT_DIVIDER_INK.with(|cache| {
+        if let Some((cached_fill, color)) = cache.get()
+            && cached_fill == fill
+        {
+            return color;
+        }
+        let best = inferred_face(fill, &[fill], Intent::Divider);
+        cache.set(Some((fill, best)));
+        best
+    })
 }
 
 fn theme_styles(evidence: &ColorProbe) -> ThemeStyles {
@@ -558,16 +687,529 @@ pub(crate) fn project_color_tones(background: [u8; 3]) -> ColorTones {
     }
 }
 
+pub(crate) fn muted_ink(foreground: [u8; 3], background: [u8; 3]) -> [u8; 3] {
+    inferred_face(foreground, &[background], Intent::MutedInk)
+}
+
 pub(crate) fn surface(fg: [u8; 3], bg: [u8; 3]) -> [u8; 3] {
-    // MAIN's signed six-percent shift moves every channel away from the
-    // observed ink, without imposing a dark/light/chromatic classification.
-    let offset = ((luminance(fg) - luminance(bg)) * 255.0 * 0.06).round() as i16;
-    bg.map(|channel| (i16::from(channel) - offset).clamp(0, 255) as u8)
+    inferred_face(bg, &[bg, fg], Intent::SurfaceNeighbour)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(test)]
+    fn contrast(left: [u8; 3], right: [u8; 3]) -> f64 {
+        let (left, right) = (luminance(left), luminance(right));
+        (left.max(right) + 0.05) / (left.min(right) + 0.05)
+    }
+
+    fn palette_probe(foreground: [u8; 3], background: [u8; 3]) -> ColorProbe {
+        let mut host = ColorProbe {
+            truecolor: true,
+            foreground: Some(foreground),
+            background: Some(background),
+            ..ColorProbe::default()
+        };
+        host.palette.insert(1, [210, 70, 80]);
+        host.palette.insert(2, [80, 190, 110]);
+        host.palette.insert(3, [215, 175, 65]);
+        host.palette.insert(4, [70, 120, 220]);
+        host.palette.insert(5, [185, 95, 200]);
+        host.palette.insert(6, [65, 190, 195]);
+        host.palette.insert(12, [100, 160, 240]);
+        host.palette.insert(14, [80, 210, 220]);
+        host
+    }
+
+    #[test]
+    fn inferred_faces_stay_distinct_across_light_and_dark_palette_extremes() {
+        for (foreground, background) in [
+            ([255; 3], [0; 3]),
+            ([0; 3], [255; 3]),
+            ([250; 3], [5; 3]),
+            ([5; 3], [250; 3]),
+        ] {
+            let host = palette_probe(foreground, background);
+            let mut theme = Theme::default();
+            update_theme(&mut theme, &host);
+            let base = theme.style(Role::Base);
+            let ColorSource::Rgb(surface) = base.background_source else {
+                panic!("complete evidence must resolve the base surface");
+            };
+            assert_ne!(surface, background, "{background:?}");
+            assert!(
+                contrast(surface, background) > 1.0,
+                "{background:?} -> {surface:?}"
+            );
+            for role in [
+                Role::Muted,
+                Role::Border,
+                Role::Title,
+                Role::FocusedBorder,
+                Role::Accent,
+                Role::Success,
+                Role::Warning,
+                Role::Error,
+                Role::Info,
+                Role::Secondary,
+                Role::BrightAccent,
+                Role::BrightInfo,
+            ] {
+                let style = theme.style(role);
+                assert!(matches!(style.foreground_source, ColorSource::Rgb(_)));
+                assert!(
+                    contrast(style.foreground, surface) > 1.0,
+                    "{role:?} {:?} against {surface:?}",
+                    style.foreground
+                );
+            }
+            for role in [Role::Selected, Role::Hover] {
+                let face = theme.style(role).background;
+                assert!(
+                    contrast(face, surface) > 1.0,
+                    "{role:?} {face:?} against {surface:?}"
+                );
+                assert!(contrast(face, foreground) > 1.0);
+            }
+            assert_ne!(
+                theme.style(Role::Selected).background,
+                theme.style(Role::Hover).background
+            );
+            let hover = hover_background(&theme, base.background_source);
+            let ColorSource::Rgb(hover) = hover else {
+                panic!("complete evidence must resolve the hover face");
+            };
+            assert!(contrast(hover, surface) > 1.0);
+            let other = [120, 80, 200];
+            let ColorSource::Rgb(other_hover) = hover_background(&theme, ColorSource::Rgb(other))
+            else {
+                panic!("complete evidence must resolve a contrasting hover face");
+            };
+            assert_ne!(other_hover, other);
+            assert!(contrast(other_hover, other) > 1.0);
+            let finder = Region::Finder.background(&host).unwrap();
+            assert!(
+                contrast(finder, background) > 1.0,
+                "finder {finder:?} against {background:?}"
+            );
+            let chat = chat_backgrounds(&host).unwrap();
+            assert!(
+                contrast(chat[0], chat[2]) > 1.0,
+                "chat neutral {:?} against parent {:?}",
+                chat[0],
+                chat[2]
+            );
+            let size = Size {
+                cols: 40,
+                rows: 10,
+                cell_width: 9,
+                cell_height: 18,
+            };
+            let field = field_materials(background, size).styles()[0].background;
+            assert!(
+                contrast(field, background) > 1.0,
+                "field {field:?} against {background:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn border_ink_and_interaction_faces_stay_visible_near_white() {
+        let host = palette_probe([105; 3], [255; 3]);
+        let mut theme = Theme::default();
+        update_theme(&mut theme, &host);
+        let panel = theme.panel_style(Role::Border);
+        assert!(contrast(panel.foreground, panel.background) > 1.0);
+        let base = theme.style(Role::Base);
+        assert!(contrast(theme.style(Role::Border).foreground, base.background) > 1.0);
+
+        let white_host = palette_probe([255; 3], [247; 3]);
+        update_theme(&mut theme, &white_host);
+        let base = theme.style(Role::Base);
+        let selected = theme.style(Role::Selected).background;
+        let hover = theme.style(Role::Hover).background;
+        for face in [selected, hover] {
+            assert_ne!(face, base.background);
+            assert_ne!(face, white_host.foreground.unwrap());
+            assert!(contrast(face, base.background) > 1.0);
+            assert!(contrast(face, white_host.foreground.unwrap()) > 1.0);
+        }
+        assert_ne!(selected, hover);
+    }
+
+    #[test]
+    fn coincident_defaults_still_derive_a_distinct_surface() {
+        for surface_color in [[0; 3], [255; 3]] {
+            let host = palette_probe(surface_color, surface_color);
+            let mut theme = Theme::default();
+            update_theme(&mut theme, &host);
+            let base = theme.style(Role::Base).background;
+            assert_ne!(base, surface_color);
+            assert_ne!(surface(surface_color, surface_color), surface_color);
+        }
+    }
+
+    #[test]
+    fn chat_faces_stay_distinct_at_light_dark_and_coincident_extremes() {
+        let (min_divider, max_divider) = Intent::Divider.bounds();
+        let divider_metric = Intent::Divider.metric();
+        for accent in [true, false] {
+            for (foreground, background) in [
+                ([255; 3], [0; 3]),
+                ([0; 3], [255; 3]),
+                ([250; 3], [5; 3]),
+                ([5; 3], [250; 3]),
+                ([0; 3], [0; 3]),
+                ([255; 3], [255; 3]),
+                ([20, 40, 160], [20, 40, 160]),
+            ] {
+                let mut host = palette_probe(foreground, background);
+                if !accent {
+                    host.palette.remove(&6);
+                }
+                let [neutral, composer, parent] = chat_backgrounds(&host).unwrap();
+                assert_ne!(neutral, parent, "{background:?} accent={accent}");
+                assert!(contrast(neutral, parent) > 1.0, "{background:?}");
+                assert_ne!(composer, neutral, "{background:?} accent={accent}");
+                assert!(contrast(composer, neutral) > 1.0, "{background:?}");
+                assert_ne!(composer, parent, "{background:?} accent={accent}");
+                assert!(contrast(composer, parent) > 1.0, "{background:?}");
+                for fill in [neutral, composer] {
+                    let divider = chat_divider_ink(fill);
+                    let delta = divider
+                        .into_iter()
+                        .zip(fill)
+                        .map(|(a, b)| a.abs_diff(b))
+                        .max()
+                        .unwrap();
+                    assert!(delta > 0, "{background:?} accent={accent}");
+                    assert!(
+                        delta <= 32,
+                        "{background:?} accent={accent}: {fill:?} -> {divider:?}"
+                    );
+                    let contrast = divider_metric.measure(divider, fill);
+                    assert!(
+                        (min_divider..=max_divider).contains(&contrast),
+                        "{background:?} accent={accent}: {fill:?} -> {divider:?} ΔE {contrast}"
+                    );
+                    let fill_spread =
+                        fill.into_iter().max().unwrap() - fill.into_iter().min().unwrap();
+                    let divider_spread =
+                        divider.into_iter().max().unwrap() - divider.into_iter().min().unwrap();
+                    if fill_spread <= 4 {
+                        assert!(divider_spread <= fill_spread + 2, "{fill:?} -> {divider:?}");
+                    }
+                }
+            }
+        }
+        for fill in [
+            [0; 3],
+            [255; 3],
+            [5, 5, 20],
+            [255, 255, 254],
+            [247, 243, 232],
+            [20, 40, 160],
+            [255, 0, 0],
+        ] {
+            let divider = chat_divider_ink(fill);
+            let delta = divider
+                .into_iter()
+                .zip(fill)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            let ratio = divider_metric.measure(divider, fill);
+            assert!((1..=32).contains(&delta), "{fill:?} -> {divider:?}");
+            assert!(
+                (min_divider..=max_divider).contains(&ratio),
+                "{fill:?} -> {divider:?}"
+            );
+            let fill_spread = fill.into_iter().max().unwrap() - fill.into_iter().min().unwrap();
+            let divider_spread =
+                divider.into_iter().max().unwrap() - divider.into_iter().min().unwrap();
+            if fill_spread <= 4 {
+                assert!(divider_spread <= fill_spread + 2, "{fill:?} -> {divider:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inferred_face_audit_stays_within_intent_bounds_across_extremes() {
+        fn expected_metric(intent: Intent) -> bkpr_tui_framework::color::Metric {
+            use bkpr_tui_framework::color::Metric;
+            match intent {
+                Intent::SurfaceNeighbour
+                | Intent::Divider
+                | Intent::ChatFill
+                | Intent::ChatComposer
+                | Intent::MutedFace
+                | Intent::BorderInk
+                | Intent::FocusedInk
+                | Intent::GuideInk
+                | Intent::HoverFace
+                | Intent::SelectedFace => Metric::OkLab,
+                Intent::MutedInk | Intent::TitleInk | Intent::AccentInk => Metric::Contrast,
+            }
+        }
+        fn assert_bounds(label: &str, color: [u8; 3], references: &[[u8; 3]], intent: Intent) {
+            let (minimum, maximum) = intent.bounds();
+            let metric = intent.metric();
+            assert_eq!(metric, expected_metric(intent), "{intent:?}");
+            let floor = references
+                .iter()
+                .map(|&reference| metric.measure(color, reference))
+                .fold(f64::INFINITY, f64::min);
+            let ceiling = metric.measure(color, references[0]);
+            assert!(
+                floor >= minimum && ceiling <= maximum,
+                "{label}: {color:?} against {references:?} floor {floor} ceiling {ceiling}, intent {intent:?}"
+            );
+        }
+
+        for accent_present in [true, false] {
+            for (foreground, background) in [
+                ([255; 3], [0; 3]),
+                ([0; 3], [255; 3]),
+                ([250; 3], [5; 3]),
+                ([5; 3], [250; 3]),
+                ([0; 3], [0; 3]),
+                ([255; 3], [255; 3]),
+                ([255, 0, 0], [255, 0, 0]),
+                ([20, 40, 160], [20, 40, 160]),
+            ] {
+                let mut host = palette_probe(foreground, background);
+                if !accent_present {
+                    host.palette.remove(&6);
+                }
+                let mut theme = Theme::default();
+                update_theme(&mut theme, &host);
+                let surface = theme.style(Role::Base).background;
+                assert_bounds(
+                    "surface",
+                    surface,
+                    &[background, foreground],
+                    Intent::SurfaceNeighbour,
+                );
+                for (role, intent) in [
+                    (Role::Muted, Intent::MutedInk),
+                    (Role::Border, Intent::BorderInk),
+                    (Role::Title, Intent::TitleInk),
+                    (Role::Accent, Intent::AccentInk),
+                    (Role::Success, Intent::AccentInk),
+                    (Role::Warning, Intent::AccentInk),
+                    (Role::Error, Intent::AccentInk),
+                    (Role::Info, Intent::AccentInk),
+                    (Role::Secondary, Intent::AccentInk),
+                    (Role::BrightAccent, Intent::AccentInk),
+                    (Role::BrightInfo, Intent::AccentInk),
+                    (Role::FocusedBorder, Intent::FocusedInk),
+                ] {
+                    if role == Role::Info && !accent_present {
+                        continue;
+                    }
+                    let style = theme.style(role);
+                    assert_bounds(
+                        role_label(role),
+                        style.foreground,
+                        &[style.background],
+                        intent,
+                    );
+                }
+                let focused = theme.style(Role::FocusedBorder);
+                let inactive = theme.style(Role::Border);
+                assert_bounds(
+                    "focused border",
+                    focused.foreground,
+                    &[focused.background, inactive.foreground],
+                    Intent::FocusedInk,
+                );
+                for role in [Role::Selected, Role::Hover] {
+                    let face = theme.style(role).background;
+                    let intent = if role == Role::Selected {
+                        Intent::SelectedFace
+                    } else {
+                        Intent::HoverFace
+                    };
+                    assert_bounds(role_label(role), face, &[surface, foreground], intent);
+                }
+                let [neutral, _, _] = chat_backgrounds(&host).unwrap();
+                let mut chat_theme = Theme::default();
+                update_chat_theme(&mut chat_theme, &host, Some(neutral));
+                for role in [Role::Selected, Role::Hover] {
+                    let face = chat_theme.style(role).background;
+                    let intent = if role == Role::Selected {
+                        Intent::SelectedFace
+                    } else {
+                        Intent::HoverFace
+                    };
+                    assert_bounds(role_label(role), face, &[neutral, foreground], intent);
+                }
+                for role in [Role::Muted, Role::Border, Role::Title, Role::Accent] {
+                    let style = theme.selected_style(role);
+                    let intent = match role {
+                        Role::Muted => Intent::MutedInk,
+                        Role::Border => Intent::BorderInk,
+                        Role::Title => Intent::TitleInk,
+                        _ => Intent::AccentInk,
+                    };
+                    assert_bounds(
+                        role_label(role),
+                        style.foreground,
+                        &[style.background],
+                        intent,
+                    );
+                }
+                let size = Size {
+                    cols: 40,
+                    rows: 10,
+                    cell_width: 9,
+                    cell_height: 18,
+                };
+                for (role, intent) in [
+                    (Role::Muted, Intent::MutedInk),
+                    (Role::Border, Intent::BorderInk),
+                    (Role::Title, Intent::TitleInk),
+                    (Role::Accent, Intent::AccentInk),
+                    (Role::Success, Intent::AccentInk),
+                    (Role::Warning, Intent::AccentInk),
+                    (Role::Error, Intent::AccentInk),
+                    (Role::Info, Intent::AccentInk),
+                    (Role::Secondary, Intent::AccentInk),
+                    (Role::BrightAccent, Intent::AccentInk),
+                    (Role::BrightInfo, Intent::AccentInk),
+                    (Role::FocusedBorder, Intent::FocusedInk),
+                ] {
+                    if role == Role::Info && !accent_present {
+                        continue;
+                    }
+                    let style = theme.panel_style(role);
+                    assert_bounds(
+                        role_label(role),
+                        style.foreground,
+                        &[style.background],
+                        intent,
+                    );
+                    let style = theme.selected_style(role);
+                    assert_bounds(
+                        role_label(role),
+                        style.foreground,
+                        &[style.background],
+                        intent,
+                    );
+                }
+                let field = field_materials(background, size).styles()[0].background;
+                assert_bounds("field", field, &[background], Intent::MutedFace);
+                if let Some(styles) = decoration_styles(&host, size) {
+                    let pane = styles[0];
+                    let fields = recessed_fields(size, pane);
+                    let recessed = fields.styles()[1].background;
+                    assert_bounds(
+                        "recessed",
+                        recessed,
+                        &[pane.background, pane.surface],
+                        Intent::MutedFace,
+                    );
+                }
+                if let Some(finder) = Region::Finder.background(&host) {
+                    assert_bounds("finder", finder, &[background], Intent::SurfaceNeighbour);
+                    let mut region_theme = Theme::default();
+                    update_region_theme(&mut region_theme, &host, Region::Finder);
+                    for role in [Role::Selected, Role::Hover] {
+                        let intent = if role == Role::Selected {
+                            Intent::SelectedFace
+                        } else {
+                            Intent::HoverFace
+                        };
+                        let face = region_theme.style(role).background;
+                        assert_bounds(role_label(role), face, &[finder, foreground], intent);
+                    }
+                }
+                if let ColorSource::Rgb(guide) = inactive_tree_guide_ink(&theme)
+                    && let ColorSource::Rgb(guide_background) = theme.background(Role::Base, false)
+                {
+                    assert_bounds("guide", guide, &[guide_background], Intent::GuideInk);
+                }
+                let [neutral, composer, parent] = chat_backgrounds(&host).unwrap();
+                assert_bounds("chat fill", neutral, &[parent], Intent::ChatFill);
+                assert_bounds(
+                    "chat composer",
+                    composer,
+                    &[neutral, parent],
+                    Intent::ChatComposer,
+                );
+                assert_bounds(
+                    "chat divider",
+                    chat_divider_ink(neutral),
+                    &[neutral],
+                    Intent::Divider,
+                );
+                assert_bounds(
+                    "chat composer divider",
+                    chat_divider_ink(composer),
+                    &[composer],
+                    Intent::Divider,
+                );
+            }
+        }
+    }
+
+    fn role_label(role: Role) -> &'static str {
+        match role {
+            Role::Muted => "muted",
+            Role::Border => "border",
+            Role::Title => "title",
+            Role::Accent => "accent",
+            Role::Success => "success",
+            Role::Warning => "warning",
+            Role::Error => "error",
+            Role::Info => "info",
+            Role::Secondary => "secondary",
+            Role::BrightAccent => "bright accent",
+            Role::BrightInfo => "bright info",
+            Role::FocusedBorder => "focused border",
+            Role::Selected => "selected",
+            Role::Hover => "hover",
+            Role::Base | Role::Panel => "base",
+        }
+    }
+
+    #[test]
+    fn missing_rgb_evidence_keeps_native_fallbacks() {
+        let plain = ColorProbe::default();
+        assert_eq!(Region::Finder.background(&plain), None);
+        assert_eq!(Region::Search.background(&plain), None);
+        assert_eq!(guide_background(&plain, Some(4)), None);
+        assert_eq!(chat_backgrounds(&plain), None);
+        let theme = Theme::default();
+        assert_eq!(
+            hover_background(&theme, ColorSource::Default),
+            ColorSource::Default
+        );
+        assert_eq!(
+            hover_background(&theme, ColorSource::Rgb([20; 3])),
+            ColorSource::Default
+        );
+        assert_eq!(inactive_tree_guide_ink(&theme), ColorSource::Palette(8));
+
+        let mut partial = ColorProbe {
+            truecolor: true,
+            foreground: Some([240; 3]),
+            ..ColorProbe::default()
+        };
+        assert_eq!(Region::Finder.background(&partial), None);
+        assert_eq!(Region::Search.background(&partial), None);
+        assert_eq!(guide_background(&partial, Some(4)), None);
+        assert_eq!(chat_backgrounds(&partial), None);
+        partial.background = Some([16; 3]);
+        partial.truecolor = false;
+        assert_eq!(Region::Finder.background(&partial), None);
+        assert_eq!(Region::Search.background(&partial), None);
+        assert_eq!(guide_background(&partial, Some(4)), None);
+        assert_eq!(chat_backgrounds(&partial), None);
+    }
+
     #[test]
     fn static_material_requires_observed_defaults_and_truecolor() {
         let size = Size {
