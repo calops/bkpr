@@ -328,14 +328,8 @@ impl Action {
             }
             Self::Navigate(Navigation::First) => "first item",
             Self::Navigate(Navigation::Last) => "last item",
-            Self::Navigate(Navigation::PagePrevious) if context == Context::Finder => {
-                "preview page up"
-            }
-            Self::Navigate(Navigation::PageNext) if context == Context::Finder => {
-                "preview page down"
-            }
-            Self::Navigate(Navigation::PagePrevious) => "previous page",
-            Self::Navigate(Navigation::PageNext) => "next page",
+            Self::Navigate(Navigation::PagePrevious) => "page up",
+            Self::Navigate(Navigation::PageNext) => "page down",
             Self::CycleView if matches!(context, Context::Recovery | Context::RecoveryDetails) => {
                 "list / details"
             }
@@ -346,7 +340,7 @@ impl Action {
             Self::ToggleFoldSidebar => "fold / unfold workspace",
             Self::ActivateSelected => "activate",
             Self::CreateWorkspace => "new workspace",
-            Self::CreateTerminal => "new terminal",
+            Self::CreateTerminal => "new window",
             Self::RenameSelected => "rename",
             Self::CloseSelected => "close",
             Self::AttachDisplay => "attach display",
@@ -521,6 +515,8 @@ const CHAT_INVITE: u32 = 1 << 26;
 const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
 const USAGE: u32 = 1 << 29;
+// Shared presentation rows apply wherever their actions are bound.
+const ALL_CONTEXTS: u32 = u32::MAX;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
 const CHAT_VIEW: u32 = CHAT_COMPOSER | CHAT_CHANNELS;
 const ALT: u16 = 4;
@@ -1747,29 +1743,32 @@ struct PresentationGroup {
     contexts: u32,
     actions: &'static [Action],
     description: &'static str,
-    priority: u8,
+    priority: Option<u8>,
 }
 
-// Membership, order and row priority are product policy, not label heuristics.
-// Descriptions remain truthful when capability filtering leaves a partial group.
+// Membership and order are product policy, not label heuristics. A `None`
+// priority inherits the lowest priority of the matching context bindings, so
+// one shared group keeps each mode's ordering. A group with one surviving
+// member uses that action's description so partial groups stay truthful; its
+// priority still belongs to the group.
 static PRESENTATION_GROUPS: &[PresentationGroup] = &[
     PresentationGroup {
         contexts: CREATE | EDIT | FINDER | THEME | RECOVERY,
         actions: &[A::Edit(EditAction::Left), A::Edit(EditAction::Right)],
         description: "move cursor",
-        priority: 20,
+        priority: Some(20),
     },
     PresentationGroup {
         contexts: CREATE | EDIT | FINDER | THEME | RECOVERY,
         actions: &[A::Edit(EditAction::Home), A::Edit(EditAction::End)],
         description: "jump to start/end",
-        priority: 21,
+        priority: Some(21),
     },
     PresentationGroup {
         contexts: CREATE | EDIT | FINDER | THEME | RECOVERY,
         actions: &[A::Edit(EditAction::Backspace), A::Edit(EditAction::Delete)],
         description: "erase",
-        priority: 22,
+        priority: Some(22),
     },
     PresentationGroup {
         contexts: CHAT_COMPOSER,
@@ -1778,7 +1777,7 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             A::Chat(ChatAction::Edit(EditAction::End)),
         ],
         description: "start/end of line",
-        priority: 13,
+        priority: Some(13),
     },
     PresentationGroup {
         contexts: CHAT_COMPOSER,
@@ -1787,7 +1786,7 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             A::Chat(ChatAction::Edit(EditAction::Right)),
         ],
         description: "move cursor",
-        priority: 20,
+        priority: Some(20),
     },
     PresentationGroup {
         contexts: CHAT_COMPOSER,
@@ -1796,19 +1795,25 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             A::Chat(ChatAction::Edit(EditAction::Delete)),
         ],
         description: "erase",
-        priority: 23,
+        priority: Some(23),
     },
     PresentationGroup {
         contexts: SIDEBAR,
         actions: &[A::LeaveSidebar, A::ToggleSidebar],
         description: "return to app",
-        priority: 0,
+        priority: Some(0),
     },
     PresentationGroup {
         contexts: SIDEBAR | SESSIONS,
         actions: &[A::FoldSidebar, A::UnfoldSidebar, A::ToggleFoldSidebar],
         description: "fold/unfold workspace",
-        priority: 13,
+        priority: Some(13),
+    },
+    PresentationGroup {
+        contexts: ALL_CONTEXTS,
+        actions: &[A::CreateWorkspace, A::CreateTerminal],
+        description: "new workspace/window",
+        priority: Some(20),
     },
     PresentationGroup {
         contexts: PREFIX,
@@ -1819,7 +1824,7 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             A::FocusPane(D::Down),
         ],
         description: "focus pane",
-        priority: 2,
+        priority: Some(2),
     },
     PresentationGroup {
         contexts: PREFIX,
@@ -1830,7 +1835,7 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             A::MovePane(D::Down),
         ],
         description: "move pane",
-        priority: 6,
+        priority: Some(6),
     },
     PresentationGroup {
         contexts: RESIZE,
@@ -1853,7 +1858,7 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             },
         ],
         description: "resize by 1 cell",
-        priority: 10,
+        priority: Some(10),
     },
     PresentationGroup {
         contexts: RESIZE,
@@ -1876,73 +1881,60 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
             },
         ],
         description: "resize by 5 cells",
-        priority: 20,
+        priority: Some(20),
     },
     PresentationGroup {
         contexts: RECOVERY,
         actions: &[A::Navigate(N::Previous), A::Navigate(N::Next)],
         description: "select conversation",
-        priority: 10,
+        priority: Some(10),
     },
     PresentationGroup {
         contexts: SIDEBAR | SESSIONS | FINDER | CHOOSER | THEME,
         actions: &[A::Navigate(N::Previous), A::Navigate(N::Next)],
         description: "select item",
-        priority: 10,
+        priority: Some(10),
     },
     PresentationGroup {
         contexts: DETAILS,
         actions: &[A::Navigate(N::Previous), A::Navigate(N::Next)],
         description: "scroll details",
-        priority: 10,
+        priority: Some(10),
     },
     PresentationGroup {
         contexts: SIDEBAR | SESSIONS | CHOOSER | DETAILS,
         actions: &[A::Navigate(N::First), A::Navigate(N::Last)],
         description: "jump to start/end",
-        priority: 33,
+        priority: Some(33),
     },
     PresentationGroup {
-        contexts: SIDEBAR | SESSIONS | DETAILS | THEME | RECOVERY,
-        actions: &[A::Navigate(N::PagePrevious), A::Navigate(N::PageNext)],
-        description: "change page",
-        priority: 35,
-    },
-    PresentationGroup {
-        contexts: FINDER,
-        actions: &[A::Navigate(N::PagePrevious), A::Navigate(N::PageNext)],
-        description: "scroll preview",
-        priority: 35,
+        contexts: ALL_CONTEXTS,
+        actions: &[
+            A::Navigate(N::PagePrevious),
+            A::History(H::PageUp),
+            A::Navigate(N::PageNext),
+            A::History(H::PageDown),
+        ],
+        description: "page up/down",
+        priority: None,
     },
     PresentationGroup {
         contexts: PREFIX,
         actions: &[A::PreviousWorkspace, A::NextWorkspace],
         description: "switch workspace",
-        priority: 16,
+        priority: Some(16),
     },
     PresentationGroup {
         contexts: HISTORY,
         actions: &[A::History(H::LineUp), A::History(H::LineDown)],
         description: "scroll history",
-        priority: 10,
-    },
-    PresentationGroup {
-        contexts: APPLICATION,
-        actions: &[A::History(H::PageUp), A::History(H::PageDown)],
-        description: "scroll history",
-        priority: 10,
-    },
-    PresentationGroup {
-        contexts: HISTORY,
-        actions: &[A::History(H::PageUp), A::History(H::PageDown)],
-        description: "scroll history",
-        priority: 12,
+        priority: Some(10),
     },
     PresentationGroup {
         contexts: SEARCH,
         actions: &[A::NextMatch, A::PreviousMatch],
         description: "find next/previous",
-        priority: 10,
+        priority: Some(10),
     },
 ];
 
@@ -1982,7 +1974,18 @@ pub fn hints_with(context: Context, supported: impl Fn(Action) -> bool) -> Vec<H
                     } else {
                         group.description
                     };
-                    (description, group.priority)
+                    let priority = group.priority.unwrap_or_else(|| {
+                        BINDINGS
+                            .iter()
+                            .filter(|candidate| {
+                                candidate.available(context)
+                                    && group.actions.contains(&candidate.action)
+                            })
+                            .map(|candidate| candidate.priority)
+                            .min()
+                            .unwrap_or(binding.priority)
+                    });
+                    (description, priority)
                 },
             );
             hints.push(Hint {
@@ -2014,6 +2017,9 @@ pub fn hints_with(context: Context, supported: impl Fn(Action) -> bool) -> Vec<H
             let order = PRESENTATION_GROUPS[index].actions;
             hint.members
                 .sort_by_key(|member| order.iter().position(|action| *action == member.action));
+            if hint.members.len() == 1 {
+                hint.description = hint.members[0].action.description(context);
+            }
         }
     }
     hints.sort_by_key(|hint| hint.priority);
@@ -2031,6 +2037,40 @@ pub struct Guide {
     pub columns: u16,
     pub expanded: Vec<String>,
     pub expanded_roles: Vec<RoleSpan>,
+}
+
+/// Split description text at spaces and after slashes so slash-joined labels
+/// can wrap without changing their wording or dropping the whole row.
+fn description_words(line: &str) -> Box<dyn Iterator<Item = textwrap::core::Word<'_>> + '_> {
+    let mut start = 0;
+    let mut in_whitespace = false;
+    let mut chars = line.char_indices();
+    Box::new(std::iter::from_fn(move || {
+        for (idx, ch) in chars.by_ref() {
+            if in_whitespace && ch != ' ' {
+                let word = textwrap::core::Word::from(&line[start..idx]);
+                start = idx;
+                in_whitespace = false;
+                return Some(word);
+            }
+            if ch == '/' {
+                let end = idx + ch.len_utf8();
+                if !line[end..].starts_with(' ') {
+                    let word = textwrap::core::Word::from(&line[start..end]);
+                    start = end;
+                    in_whitespace = false;
+                    return Some(word);
+                }
+            }
+            in_whitespace = ch == ' ';
+        }
+        if start < line.len() {
+            let word = textwrap::core::Word::from(&line[start..]);
+            start = line.len();
+            return Some(word);
+        }
+        None
+    }))
 }
 
 struct Body<'a> {
@@ -2081,6 +2121,7 @@ impl<'a> Body<'a> {
         .clamp(1, columns - 3);
         let description_columns = columns - key_columns - 2;
         let options = textwrap::Options::new(description_columns)
+            .word_separator(textwrap::WordSeparator::Custom(description_words))
             .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit)
             .word_splitter(textwrap::WordSplitter::NoHyphenation)
             .break_words(false);
@@ -2676,7 +2717,9 @@ mod tests {
             for row in &rows {
                 if let Some(group) = row.group {
                     let declaration = &PRESENTATION_GROUPS[group];
-                    assert_eq!(row.priority, declaration.priority);
+                    if let Some(priority) = declaration.priority {
+                        assert_eq!(row.priority, priority);
+                    }
                     let positions: Vec<_> = row
                         .members
                         .iter()
@@ -2692,6 +2735,216 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paging_hints_share_one_row_across_modes() {
+        use Context::*;
+        let navigate = |context| {
+            matches!(
+                context,
+                Usage
+                    | Sidebar { .. }
+                    | Sessions
+                    | Finder
+                    | Details
+                    | Theme
+                    | Recovery
+                    | RecoveryDetails
+                    | ChatDropdown
+            )
+        };
+        let cases = [
+            (Application, "Shift-(PgUp, PgDn)", 10),
+            (Usage, "PgUp, PgDn", 3),
+            (Sidebar { selected: true }, "PgUp, PgDn", 35),
+            (Sidebar { selected: false }, "PgUp, PgDn", 35),
+            (Sessions, "PgUp, PgDn", 35),
+            (Finder, "PgUp, PgDn", 35),
+            (Details, "PgUp, PgDn", 35),
+            (Theme, "PgUp, PgDn", 35),
+            (Recovery, "PgUp, PgDn", 35),
+            (RecoveryDetails, "PgUp, PgDn", 35),
+            (History, "PgUp/Shift-PgUp, PgDn/Shift-PgDn", 12),
+            (RoleConsent, "PgUp, PgDn", 4),
+            (Chat, "PgUp, PgDn", 6),
+            (ChatChannels, "PgUp, PgDn", 6),
+            (ChatMention, "PgUp, PgDn", 6),
+            (ChatSlash, "PgUp, PgDn", 6),
+            (ChatInvite, "PgUp, PgDn", 6),
+            (ChatMembers, "PgUp, PgDn", 6),
+            (ChatDropdown, "PgUp, PgDn", 9),
+        ];
+        for (context, keys, priority) in cases {
+            let rows = hints(context);
+            let paging: Vec<_> = rows
+                .iter()
+                .filter(|row| row.description == "page up/down")
+                .collect();
+            assert_eq!(paging.len(), 1, "{context:?}");
+            let row = paging[0];
+            assert_eq!(row.members.len(), 2, "{context:?}");
+            assert_eq!(row.priority, priority, "{context:?}");
+            let expected = if navigate(context) {
+                [A::Navigate(N::PagePrevious), A::Navigate(N::PageNext)]
+            } else {
+                [A::History(H::PageUp), A::History(H::PageDown)]
+            };
+            assert_eq!(
+                row.members
+                    .iter()
+                    .map(|member| member.action)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{context:?}"
+            );
+            let guide = render_hints(std::slice::from_ref(row), 120, 120, 8, None);
+            assert_eq!(
+                guide.expanded[0].trim(),
+                format!("{keys}  page up/down"),
+                "{context:?}"
+            );
+            let modifiers = if context == Application { SHIFT } else { 0 };
+            assert_eq!(
+                lookup(context, &event("PageUp", "", modifiers, KeyAction::Press)),
+                Some(expected[0]),
+                "{context:?}"
+            );
+            assert_eq!(
+                lookup(context, &event("PageDown", "", modifiers, KeyAction::Press)),
+                Some(expected[1]),
+                "{context:?}"
+            );
+            if context == Application {
+                for key in ["PageUp", "PageDown"] {
+                    assert_eq!(
+                        lookup(context, &event(key, "", 0, KeyAction::Press)),
+                        None,
+                        "Application paging requires Shift"
+                    );
+                }
+            }
+            if context == History {
+                assert_eq!(
+                    lookup(context, &event("PageUp", "", SHIFT, KeyAction::Press)),
+                    Some(expected[0])
+                );
+                assert_eq!(
+                    lookup(context, &event("PageDown", "", SHIFT, KeyAction::Press)),
+                    Some(expected[1])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_and_terminal_creation_share_one_hint_row() {
+        let selected = Context::Sidebar { selected: true };
+        let rows = hints(selected);
+        let creation: Vec<_> = rows
+            .iter()
+            .filter(|row| row.description == "new workspace/window")
+            .collect();
+        assert_eq!(creation.len(), 1);
+        let row = creation[0];
+        assert_eq!(row.members.len(), 2);
+        assert_eq!(row.members[0].action, A::CreateWorkspace);
+        assert_eq!(row.members[0].aliases, [plain("n")]);
+        assert_eq!(row.members[1].action, A::CreateTerminal);
+        assert_eq!(row.members[1].aliases, [plain("N")]);
+        assert_eq!(row.priority, 20);
+        let guide = render_hints(std::slice::from_ref(row), 38, 120, 8, None);
+        assert_eq!(guide.expanded[0].trim(), "n, N  new workspace/window");
+        assert_eq!(keycaps(&guide.expanded, &guide.expanded_roles), ["n", "N"]);
+        assert_eq!(
+            lookup(selected, &event("KeyN", "n", 0, KeyAction::Press)),
+            Some(A::CreateWorkspace)
+        );
+        assert_eq!(
+            lookup(selected, &event("KeyN", "N", SHIFT, KeyAction::Press)),
+            Some(A::CreateTerminal)
+        );
+        for context in [Context::Sessions, Context::Sidebar { selected: false }] {
+            let rows = hints(context);
+            let creation: Vec<_> = rows
+                .iter()
+                .filter(|row| row.description == "new workspace")
+                .collect();
+            assert_eq!(creation.len(), 1, "{context:?}");
+            let row = creation[0];
+            assert_eq!(row.members.len(), 1, "{context:?}");
+            assert_eq!(row.members[0].action, A::CreateWorkspace);
+            assert_eq!(row.members[0].aliases, [plain("n")]);
+            assert_eq!(row.priority, 20, "{context:?}");
+            let guide = render_hints(std::slice::from_ref(row), 38, 120, 8, None);
+            assert_eq!(guide.expanded[0].trim(), "n  new workspace", "{context:?}");
+            assert_eq!(
+                lookup(context, &event("KeyN", "n", 0, KeyAction::Press)),
+                Some(A::CreateWorkspace)
+            );
+            assert_eq!(
+                lookup(context, &event("KeyN", "N", SHIFT, KeyAction::Press)),
+                None,
+                "{context:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_hint_groups_keep_group_priority_and_drop_filtered_members() {
+        let sidebar = Context::Sidebar { selected: true };
+        let paging = hints_with(sidebar, |action| action == A::Navigate(N::PageNext))
+            .into_iter()
+            .find(|row| row.description == "page down")
+            .unwrap();
+        assert_eq!(paging.members.len(), 1);
+        assert_eq!(paging.members[0].action, A::Navigate(N::PageNext));
+        assert_eq!(paging.members[0].aliases, [plain("PgDn")]);
+        assert_eq!(paging.priority, 35);
+        let guide = render_hints(std::slice::from_ref(&paging), 38, 120, 8, None);
+        assert_eq!(guide.expanded[0].trim(), "PgDn  page down");
+
+        let chat = hints_with(Context::Chat, |action| action == A::History(H::PageUp))
+            .into_iter()
+            .find(|row| row.description == "page up")
+            .unwrap();
+        assert_eq!(chat.members.len(), 1);
+        assert_eq!(chat.members[0].action, A::History(H::PageUp));
+        assert_eq!(chat.priority, 6);
+        let guide = render_hints(std::slice::from_ref(&chat), 38, 120, 8, None);
+        assert_eq!(guide.expanded[0].trim(), "PgUp  page up");
+
+        let creation = hints_with(sidebar, |action| action == A::CreateTerminal)
+            .into_iter()
+            .find(|row| row.description == "new window")
+            .unwrap();
+        assert_eq!(creation.members.len(), 1);
+        assert_eq!(creation.members[0].action, A::CreateTerminal);
+        assert_eq!(creation.members[0].aliases, [plain("N")]);
+        assert_eq!(creation.priority, 20);
+        let guide = render_hints(std::slice::from_ref(&creation), 38, 120, 8, None);
+        assert_eq!(guide.expanded[0].trim(), "N  new window");
+
+        let workspace = hints_with(sidebar, |action| action == A::CreateWorkspace)
+            .into_iter()
+            .find(|row| row.description == "new workspace")
+            .unwrap();
+        assert_eq!(workspace.members.len(), 1);
+        assert_eq!(workspace.priority, 20);
+        let guide = render_hints(std::slice::from_ref(&workspace), 38, 120, 8, None);
+        assert_eq!(guide.expanded[0].trim(), "n  new workspace");
+    }
+
+    #[test]
+    fn creation_hint_remains_visible_in_narrow_plain_sidebar() {
+        let context = Context::Sidebar { selected: true };
+        let guide = render_with(context, 32, 32, 24, |_| true, None);
+        let rows: Vec<_> = guide.expanded.iter().map(|row| row.trim()).collect();
+        assert!(
+            rows.iter().any(|row| row.ends_with("workspace/")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.trim() == "window"), "{rows:?}");
     }
 
     fn wrapping_group() -> Hint {
