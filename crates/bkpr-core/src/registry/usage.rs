@@ -263,6 +263,51 @@ mod tests {
         assert!(after.sources.iter().any(|s| s.launch_id == "1" && s.live));
     }
 
+    #[test]
+    fn retirement_refunds_storage_bytes() {
+        let service = Service::default();
+        let large_observation = |id| {
+            let mut source = observation(id, 1);
+            source.report.accounts[0].observation = UsageObservation::Available {
+                source_at_ms: None,
+                windows: (0..5)
+                    .map(|index| UsageWindow {
+                        id: index.to_string(),
+                        label: "Native quota".into(),
+                        unit: UsageUnit::Requests {},
+                        used: Some(1.0),
+                        remaining: None,
+                        limit: None,
+                        resets_at_ms: None,
+                        duration_seconds: None,
+                        notes: vec!["x".repeat(256); MAX_WINDOW_NOTES],
+                        limited: None,
+                        next_expiry_at_ms: None,
+                        observed_at_ms: None,
+                    })
+                    .collect(),
+            };
+            source
+        };
+        service
+            .publish(Service::prepare(large_observation("retiring")).unwrap())
+            .unwrap();
+        let rejected = service
+            .publish(Service::prepare(large_observation("next")).unwrap())
+            .unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "session usage observation capacity exhausted"
+        );
+
+        service.retire("retiring");
+        let next = large_observation("next");
+        service
+            .publish(Service::prepare(next.clone()).unwrap())
+            .unwrap();
+        assert_eq!(service.snapshot(None, 0, &|| true).unwrap().sources, [next]);
+    }
+
     fn cursor(snapshot: &UsageSnapshot) -> UsageCursor {
         UsageCursor {
             instance_id: snapshot.instance_id.clone(),

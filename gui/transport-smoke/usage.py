@@ -312,12 +312,24 @@ def main():
             publish(inventory, 'unknown banked inventory receipt')
             proof['inventory_unknown'] = window.observe_label(ui, identifier, 'Usage unknown', 'unknown-banked',
                 time.monotonic() + 10, present=('Next expiry unknown',), absent=('resets remaining',))
+            before = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0)
+            launch_id = source['launch_id']
+            require(any(candidate['launch_id'] == launch_id for candidate in before['sources']),
+                    'Fixture launch disappeared before exit')
+            cursor = {'instance_id': before['instance_id'], 'revision': before['revision']}
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
+            retired = host.request(host.session_endpoint, 'usage', after=cursor, wait_ms=5000)
+            require(retired['instance_id'] == cursor['instance_id'] and retired['revision'] > cursor['revision']
+                    and all(candidate['launch_id'] != launch_id for candidate in retired['sources']),
+                    'Backend did not withdraw the exact retired launch in a newer snapshot')
+            proof['retired_snapshot'] = retired
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
                            deadline=time.monotonic() + 10)
-            proof['retired'] = window.observe_label(ui, identifier, 'source ended', 'stale-usage',
-                time.monotonic() + 30, present=('61% used', 'Five hour', 'Weekly', 'Overage'))
+            proof['retired'] = window.observe_label(ui, identifier, 'No usage reported by native harnesses',
+                'retired-usage', time.monotonic() + 30, present=('Provider usage',),
+                absent=('Fixture Provider', '61% used', 'Five hour', 'Weekly', 'Overage',
+                        'Banked resets', 'Daily', 'source ended'))
             ui.terminate()
             ui.wait(timeout=10)
             host.stop()
