@@ -115,12 +115,10 @@ observation time; retaining an old value is not a fresh observation. Preserve
 all independently reported windows and unknown fields. Neither a reset time
 passing nor a missing window establishes zero use or renewed availability.
 
-The latest user decision keeps collection and display broad for this iteration:
-use supported native provider/account-pool APIs as-is, without speculative
-exact-account filtering or an upstream dependency. Frontends display everything
-the backend has, including ended cached sources with explicit stale/muted
-presentation. Native selection changes emphasis, not retained observations.
-Never guess account identity or freshen old data during a failure.
+Use supported native provider/account-pool APIs without guessing account
+identity. When a reporting launch ends, both Summary and Details stop showing its
+observations. An older sample from a still-running launch keeps its original
+measurement time. Native selection changes emphasis, not retained observations.
 
 The user rejected all statusline/footer modification routes for Claude and
 Antigravity, including preserving wrappers. Do not configure a custom statusline,
@@ -145,7 +143,7 @@ same asset lists and publisher.
 `capture usage --stdin` validates a bounded full report and requires positive
 backend acceptance through the existing launch-authenticated capture transport.
 Usage publication does not require conversation binding or confer semantic
-status. Launch retirement, not one-shot helper EOF, determines source liveness.
+status. Launch retirement withdraws the report; one-shot helper EOF doesn't.
 The helper also accepts `--harness HARNESS --capture-file PATH` after `--stdin`.
 `capture usage-context` accepts the same private-file arguments and returns only
 launch ID, pane ID and harness as plain JSON. Both reuse the native private-file
