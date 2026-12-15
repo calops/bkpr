@@ -12,8 +12,11 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const RETRY_LIMIT: Duration = Duration::from_secs(20);
+const RETRY_DELAY: Duration = Duration::from_millis(200);
 
 struct Lock(File);
 impl Drop for Lock {
@@ -179,6 +182,40 @@ pub(super) fn hook(
     save(&mut file.0, &state)
 }
 
+/// Only for requests the daemon may safely receive twice. No prompt hook restarts
+/// the waiter of an idle session, so a briefly busy store must not end it.
+fn retry<T>(limit: Duration, delay: Duration, mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match request() {
+            Err(_) if Instant::now() < deadline => std::thread::sleep(delay),
+            result => return result,
+        }
+    }
+}
+
+/// Offer the pointer to Claude's asyncRewake API and return the waiter's exit status.
+fn offer(
+    mut file: Lock,
+    mut state: Value,
+    output: &mut impl Write,
+    report: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<i32> {
+    let text = pointer_text(&state["pointer"])?;
+    // stderr is only an offer. We cannot observe the host consuming the later
+    // exit(2); never call it accepted.
+    let outcome = json!({"state":"unknown","reason":"asyncRewake pointer offered; host exit-status consumption is unobservable"});
+    state["pointer"]["outcome"] = outcome.clone();
+    save(&mut file.0, &state)?;
+    writeln!(output, "{text}")?;
+    output.flush()?;
+    drop(file);
+    // Only exit status 2 wakes Claude, so a failed report must not change it. The
+    // next waiter commits the saved outcome.
+    let _ = report(&outcome);
+    Ok(2)
+}
+
 pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i32> {
     let directory = directory()?;
     let Some(_owner) = lock(&directory.join(format!("wait-{session}")))? else {
@@ -204,7 +241,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
         private_file(&directory.join(format!("busy-{session}")))?;
     }
     // Native sync and async hooks may start concurrently. Only startup is bounded.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let mut file = wait_lock(&directory.join("state"))?;
         if state(&mut file.0)?["session_id"] == session {
@@ -212,7 +249,7 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
         }
         drop(file);
         changes
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .context("Claude root inbox hook did not initialize")?;
         if let Some(error) = watcher_error.lock().expect("watcher error lock").take() {
             return Err(error.into());
@@ -240,10 +277,12 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
                 drop(file);
                 // Reading may retire this generation before the local outcome
                 // is reported. Commit its historical receipt, never replay a wake.
-                agent::call_request(
-                    capture,
-                    json!({"method":"wake_outcome","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":pointer["outcome"]}),
-                )?;
+                retry(RETRY_LIMIT, RETRY_DELAY, || {
+                    agent::call_request(
+                        capture,
+                        json!({"method":"wake_outcome","receiver_id":pointer["receiver_id"],"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":pointer["outcome"]}),
+                    )
+                })?;
                 let mut file = wait_lock(&directory.join("state"))?;
                 let mut current = self::state(&mut file.0)?;
                 if current["session_id"] == session
@@ -260,10 +299,12 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
             }
             if !directory.join(format!("busy-{session}")).exists() {
                 drop(file);
-                let valid = agent::call_request(
-                    capture,
-                    json!({"method":"wake_validate","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
-                )?;
+                let valid = retry(RETRY_LIMIT, RETRY_DELAY, || {
+                    agent::call_request(
+                        capture,
+                        json!({"method":"wake_validate","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"]}),
+                    )
+                })?;
                 let mut file = wait_lock(&directory.join("state"))?;
                 let mut current = self::state(&mut file.0)?;
                 if current["pointer"] != pointer {
@@ -280,21 +321,12 @@ pub(super) fn wait(capture: &Capture, value: &Value, session: &str) -> Result<i3
                 if directory.join(format!("busy-{session}")).exists() {
                     continue;
                 }
-                let text = pointer_text(&pointer)?;
-                // stderr is only an offer to Claude's asyncRewake API. We cannot
-                // observe the host consuming the later exit(2); never call it accepted.
-                let outcome = json!({"state":"unknown","reason":"asyncRewake pointer offered; host exit-status consumption is unobservable"});
-                current["pointer"]["outcome"] = outcome.clone();
-                save(&mut file.0, &current)?;
-                let mut output = std::io::stderr().lock();
-                writeln!(output, "{text}")?;
-                output.flush()?;
-                drop(file);
-                agent::call_request(
-                    capture,
-                    json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":outcome}),
-                )?;
-                return Ok(2);
+                return offer(file, current, &mut std::io::stderr().lock(), |outcome| {
+                    agent::call_request(
+                        capture,
+                        json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":pointer["notification_id"],"generation":pointer["generation"],"outcome":outcome}),
+                    )
+                });
             }
             drop(file);
             changes
@@ -391,6 +423,44 @@ mod tests {
         both["channel_wake"] = json!({"batch_id":"batch","channel_id":"channel","pending_count":1});
         assert!(pointer_text(&both).is_err());
     }
+
+    #[test]
+    fn offered_wake_survives_a_failed_outcome_report() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state");
+        let file = lock(&path).unwrap().unwrap();
+        let wake = json!({"batch_id":"batch", "channel_id":"channel", "pending_count":1});
+        let pointer = json!({"notification_id":"notification", "channel_wake":wake});
+        let mut output = Vec::new();
+        let status = offer(file, json!({"pointer":pointer}), &mut output, |_| {
+            bail!("channel store busy")
+        });
+        assert_eq!(status.unwrap(), 2);
+        let offered: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(offered, json!({"channel_wake":wake}));
+        let saved = state(&mut lock(&path).unwrap().unwrap().0).unwrap();
+        assert_eq!(saved["pointer"]["outcome"]["state"], "unknown");
+    }
+
+    #[test]
+    fn transient_request_failures_are_retried_within_a_bound() {
+        let mut attempts = 0;
+        let result = retry(Duration::from_secs(60), Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 3 {
+                bail!("channel store busy");
+            }
+            Ok(attempts)
+        });
+        assert_eq!(result.unwrap(), 3);
+        assert!(
+            retry(Duration::ZERO, Duration::ZERO, || -> Result<()> {
+                bail!("gone")
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn lock_release_is_explicit_even_with_duplicated_descriptor() {
         let root = tempfile::tempdir().unwrap();
