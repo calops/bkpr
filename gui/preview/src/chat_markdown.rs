@@ -22,7 +22,7 @@ pub struct AttachmentCaption<'a> {
     pub glyph: Option<&'a str>,
 }
 
-/// Render exact committed captions as bold, underlined, theme-colored StyledText links.
+/// Render only the label inside each committed caption as a bold, theme-colored native link.
 /// The caller must authorize each action in the displayed post before acting. Invalid ranges
 /// stay inert; source that would hide an authorized caption is shown literally.
 pub fn chat_markdown_with_attachments<'a>(
@@ -38,7 +38,8 @@ pub fn chat_markdown_with_attachments<'a>(
                 range.start < range.end
                     && body
                         .get(range.clone())
-                        .is_some_and(|text| !text.contains(['\r', '\n']))
+                        .and_then(attachment_label)
+                        .is_some_and(|label| !label.is_empty() && !label.contains(['\r', '\n']))
                     && !action_key.is_empty()
                     && action_key
                         .bytes()
@@ -410,19 +411,19 @@ fn styled_fragment(
         .map(|(span, key)| (span.clone(), *key, span.start))
         .collect();
     let mut edits = Vec::new();
-    let mut font_depth = 0usize;
+    let mut style_depth = 0usize;
     for (event, range) in Parser::new_ext(&normalized, INLINE_OPTIONS).into_offset_iter() {
         let protected = match event {
-            // StyledText's authored font color can override its link brush.
-            Event::InlineHtml(html) if html.starts_with("<font") => {
-                font_depth += 1;
+            // Authored HTML can override the native link tint or underline the decoration.
+            Event::InlineHtml(html) if html.starts_with("<font") || html.starts_with("<u") => {
+                style_depth += 1;
                 false
             }
-            Event::InlineHtml(html) if html.as_ref() == "</font>" => {
-                font_depth = font_depth.saturating_sub(1);
+            Event::InlineHtml(html) if matches!(html.as_ref(), "</font>" | "</u>") => {
+                style_depth = style_depth.saturating_sub(1);
                 false
             }
-            Event::Text(_) if font_depth == 0 => {
+            Event::Text(_) if style_depth == 0 => {
                 for (caption, _, covered) in &mut candidates {
                     if range.start <= *covered && *covered < range.end {
                         *covered = range.end.min(caption.end);
@@ -466,6 +467,10 @@ fn styled_fragment(
     })
 }
 
+fn attachment_label(caption: &str) -> Option<&str> {
+    caption.strip_prefix('[')?.strip_suffix(']')
+}
+
 fn has_target(captions: &[AttachmentCaption<'_>], target: &str) -> bool {
     captions.iter().any(|caption| caption.action_key == target)
 }
@@ -489,19 +494,19 @@ fn styled_edited(
     for (range, caption) in edits {
         push_source(&mut markdown, source.get(end..range.start)?);
         if let Some(caption) = caption {
-            markdown.push_str("<u>");
-            let start = markdown.len();
-            markdown.push_str("[**");
             if let Some(glyph) = caption.glyph {
                 push_literal(&mut markdown, glyph);
                 markdown.push(' ');
             }
-            push_literal(&mut markdown, source.get(range.clone())?);
+            markdown.push_str(r"\[");
+            let start = markdown.len();
+            markdown.push_str("[**");
+            push_literal(&mut markdown, attachment_label(source.get(range.clone())?)?);
             markdown.push_str("**](<");
             markdown.push_str(caption.action_key);
             markdown.push_str(">)");
             generated.push((start..markdown.len(), caption.action_key));
-            markdown.push_str("</u>");
+            markdown.push_str(r"\]");
         } else {
             push_literal(&mut markdown, source.get(range.clone())?);
         }
@@ -571,17 +576,21 @@ mod tests {
     }
 
     #[test]
-    fn styles_only_the_exact_committed_utf8_span() {
+    fn links_only_the_label_inside_the_exact_committed_caption() {
         let body = "**Café** [File 1] then [File 1], *done*.";
-        let rendered =
-            chat_markdown_with_attachments(body, [caption(body, "[File 1]", "bkpr-inline:m:0")]);
+        let rendered = chat_markdown_with_attachments(
+            body,
+            [AttachmentCaption {
+                glyph: Some("◆"),
+                ..caption(body, "[File 1]", "bkpr-inline:m:0")
+            }],
+        );
         let actual = rendered.row_data(0).unwrap().text;
         let expected = StyledText::from_markdown(
-            r"**Café** [File 1] then <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>, *done*.",
+            r"**Café** [File 1] then ◆ \[[**File 1**](<bkpr-inline:m:0>)\], *done*.",
         )
         .unwrap();
         assert_eq!(actual, expected);
-        assert_ne!(actual, styled(body));
     }
 
     #[test]
@@ -602,8 +611,7 @@ mod tests {
             assert_eq!(rendered.row_data(0).unwrap().text, styled(expected));
             assert_eq!(
                 rendered.row_data(1).unwrap().text,
-                StyledText::from_markdown(r"Then <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>.")
-                    .unwrap()
+                StyledText::from_markdown(r"Then \[[**File 1**](<bkpr-inline:m:0>)\].").unwrap()
             );
         }
     }
@@ -616,7 +624,7 @@ mod tests {
         assert_eq!(
             actual.row_data(0).unwrap().text,
             StyledText::from_markdown(
-                r"\<bkpr\-inline\:m\:0\> *before* <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>",
+                r"\<bkpr\-inline\:m\:0\> *before* \[[**File 1**](<bkpr-inline:m:0>)\]",
             )
             .unwrap()
         );
@@ -630,7 +638,7 @@ mod tests {
         assert_eq!(
             actual.row_data(0).unwrap().text,
             StyledText::from_markdown(
-                r"\<mark\>Text\<\/mark\> <u>[**\[Image 1\]**](<bkpr-inline:m:0>)</u>"
+                r"\<mark\>Text\<\/mark\> \[[**Image 1**](<bkpr-inline:m:0>)\]"
             )
             .unwrap()
         );
@@ -647,7 +655,7 @@ mod tests {
         assert_eq!(
             rendered.row_data(0).unwrap().text,
             StyledText::from_markdown(
-                r#"\[authored\]\(https\:\/\/example\.test \"<u>[**\[File 1\]**](<one>)</u>\"\)"#
+                r#"\[authored\]\(https\:\/\/example\.test \"\[[**File 1**](<one>)\]\"\)"#
             )
             .unwrap()
         );
@@ -655,7 +663,7 @@ mod tests {
         assert_eq!(code.kind, ChatBlockKind::Code);
         assert_eq!(
             code.text,
-            StyledText::from_markdown(r"café <u>[**\[File 2\]**](<two>)</u>").unwrap()
+            StyledText::from_markdown(r"café \[[**File 2**](<two>)\]").unwrap()
         );
     }
 
@@ -669,11 +677,11 @@ mod tests {
         let rendered = chat_markdown_with_attachments(body, captions);
         assert_eq!(
             rendered.row_data(0).unwrap().text,
-            StyledText::from_markdown(r"Header <u>[**\[File 1\]**](<one>)</u>").unwrap()
+            StyledText::from_markdown(r"Header \[[**File 1**](<one>)\]").unwrap()
         );
         assert_eq!(
             rendered.row_data(1).unwrap().text,
-            StyledText::from_markdown("Quote\nnext <u>[**\\[File 2\\]**](<two>)</u>\n").unwrap()
+            StyledText::from_markdown("Quote\nnext \\[[**File 2**](<two>)\\]\n").unwrap()
         );
         let row = rendered
             .row_data(2)
@@ -684,11 +692,11 @@ mod tests {
         assert_eq!(row.cells.row_data(0).unwrap().text, styled("`a|b`"));
         assert_eq!(
             row.cells.row_data(1).unwrap().text,
-            StyledText::from_markdown(r"<u>[**\[File 3\]**](<three>)</u>").unwrap()
+            StyledText::from_markdown(r"\[[**File 3**](<three>)\]").unwrap()
         );
         assert_eq!(
             rendered.row_data(3).unwrap().text,
-            StyledText::from_markdown(r"\`literal <u>[**\[File 4\]**](<four>)</u>\`").unwrap()
+            StyledText::from_markdown(r"\`literal \[[**File 4**](<four>)\]\`").unwrap()
         );
     }
 
@@ -707,15 +715,13 @@ mod tests {
         );
         assert_eq!(
             rendered.row_data(0).unwrap().text,
-            StyledText::from_markdown(
-                r#"\[first\]\: \/before \"<u>[**◆ \[File 1\]**](<first>)</u>\""#
-            )
-            .unwrap()
+            StyledText::from_markdown(r#"\[first\]\: \/before \"◆ \[[**File 1**](<first>)\]\""#)
+                .unwrap()
         );
         assert_eq!(rendered.row_data(1).unwrap().text, styled("**Visible**"));
         assert_eq!(
             rendered.row_data(2).unwrap().text,
-            StyledText::from_markdown(r#"\[last\]\: \/after \"<u>[**\[Image 2\]**](<last>)</u>\""#)
+            StyledText::from_markdown(r#"\[last\]\: \/after \"\[[**Image 2**](<last>)\]\""#)
                 .unwrap()
         );
     }
@@ -735,7 +741,7 @@ mod tests {
         assert_eq!(
             table_source.text,
             StyledText::from_markdown(
-                r"\| Name \|&#10;\| \-\-\- \|&#10;\| <u>[**\[File 1\]**](<one>)</u> \| <u>[**\[File 2\]**](<two>)</u> \|&#10;",
+                r"\| Name \|&#10;\| \-\-\- \|&#10;\| \[[**File 1**](<one>)\] \| \[[**File 2**](<two>)\] \|&#10;",
             )
             .unwrap()
         );
@@ -757,7 +763,7 @@ mod tests {
         assert_eq!(
             code.text,
             StyledText::from_markdown(
-                r"&#32;&#32;&#32;&#32;café <u>[**\[File 1\]**](<one>)</u>&#10;&#10;<u>[**\[Image 2\]**](<two>)</u>",
+                r"&#32;&#32;&#32;&#32;café \[[**File 1**](<one>)\]&#10;&#10;\[[**Image 2**](<two>)\]",
             )
             .unwrap()
         );
@@ -783,7 +789,7 @@ mod tests {
         assert_eq!(
             rendered.row_data(0).unwrap().text,
             StyledText::from_markdown(
-                r#"\<font color\=\"red\"\><u>[**\[File 1\]**](<inside>)</u>\<\/font\> then <u>[**\[File 1\]**](<outside>)</u>"#,
+                r#"\<font color\=\"red\"\>\[[**File 1**](<inside>)\]\<\/font\> then \[[**File 1**](<outside>)\]"#,
             )
             .unwrap()
         );
@@ -792,9 +798,29 @@ mod tests {
         assert_eq!(
             outside_only.row_data(0).unwrap().text,
             StyledText::from_markdown(
-                r#"<font color="red">[File 1]</font> then <u>[**\[File 1\]**](<outside>)</u>"#,
+                r#"<font color="red">[File 1]</font> then \[[**File 1**](<outside>)\]"#,
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn authored_underline_does_not_bleed_onto_the_caption_brackets() {
+        let body = "<u >[File 1]</u>\n\n<u>Normal</u> [File 2]";
+        let rendered = chat_markdown_with_attachments(
+            body,
+            [
+                caption(body, "[File 1]", "one"),
+                caption(body, "[File 2]", "two"),
+            ],
+        );
+        assert_eq!(
+            rendered.row_data(0).unwrap().text,
+            styled(r"\<u \>\[[**File 1**](<one>)\]\<\/u\>")
+        );
+        assert_eq!(
+            rendered.row_data(1).unwrap().text,
+            styled(r"<u>Normal</u> \[[**File 2**](<two>)\]")
         );
     }
 
