@@ -184,6 +184,207 @@ fn read_agent(
     )
 }
 
+fn stop_for_recovery(registry: &Registry, server: &ServerGuard) {
+    use bkpr_protocol::administration as admin;
+    let session = registry.session_info();
+    let mut stream = UnixStream::connect(&server.socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    admin::write_request(
+        &mut stream,
+        &admin::Request::Stop {
+            expected: admin::Identity::Session {
+                session_id: session.session_id.clone(),
+                daemon_id: session.daemon_id.clone(),
+                session_instance_id: session.session_instance_id.clone(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        admin::read_response(&mut stream).unwrap(),
+        admin::Response::Stopped {}
+    );
+}
+
+fn recover_as_fixture(
+    registry: &Registry,
+    root: &Path,
+    pane_id: &str,
+    native: &str,
+    gate: bool,
+) -> PathBuf {
+    // Use the fixture executable for the process only. Registry still owns the
+    // automatic layout restoration, reservation and authenticated participant handoff.
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let window = workspace.windows.iter().find(|window| {
+        matches!(&window.layout, Some(LayoutNode::Leaf { pane_id: id }) if id == pane_id)
+    }).unwrap();
+    let expected = registry
+        .recovery_candidates()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.pane_id == pane_id)
+        .unwrap()
+        .harness;
+    let spec = launch_spec(root, "first", native);
+    if gate {
+        fs::write(spec.home.join("hold-native-bind"), []).unwrap();
+    }
+    if native != expected.conversation_id {
+        fs::write(spec.home.join("expect-bind-refused"), []).unwrap();
+    }
+    let home = spec.home.clone();
+    registry
+        .spawn_inner(
+            SpawnTarget::Restore {
+                pane_id: pane_id.into(),
+                workspace_id: workspace.id,
+                window_id: window.id.clone(),
+            },
+            spec,
+            Some(recovery::ResumeAttempt {
+                source: pane_id.into(),
+                expected,
+                workspace: None,
+            }),
+            None,
+        )
+        .unwrap();
+    await_file(&home.join("native-ready"));
+    home
+}
+
+fn assign_fixture_coordinator(registry: &Registry, launch: &Launch) -> RoleGrant {
+    let (client, _stream) = registry.test_role_client();
+    activity(registry, &client, true);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    grant(user(registry, &client, set(&workspace, Some(launch))).unwrap())
+}
+
+#[test]
+fn coordinator_recovery_replaces_the_tenure_but_not_its_archived_authority() {
+    let root = private_root();
+    let (registry, server, first, _) = open_channel_pair(root.path());
+    let original = assign_fixture_coordinator(&registry, &first);
+    let desk = desk_channel(&registry, &original.workspace_id);
+    let old_post = agent_channel(
+        &registry,
+        &first,
+        post(&desk, "old delegation", PostIntent::Note),
+    )
+    .unwrap();
+    agent_channel(
+        &registry,
+        &first,
+        post(&original.channel_id, "private archive", PostIntent::Note),
+    )
+    .unwrap();
+    let session_id = registry.session_info().session_id.clone();
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    drop(registry);
+
+    let (registry, _server) = open(root.path());
+    assert_eq!(registry.session_info().session_id, session_id);
+    let (client, _stream) = registry.test_role_client();
+    let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", true);
+    assert!(snapshot(&registry, &client).0.is_empty());
+    assert!(channel(&registry, None, history(&original.channel_id)).is_ok());
+    fs::write(home.join("release-native-bind"), []).unwrap();
+    let recovered = live(&registry, &home);
+    let (grants, approvals) = snapshot(&registry, &client);
+    let [restored] = grants.as_slice() else {
+        panic!("expected exactly one recovered grant")
+    };
+    assert!(approvals.is_empty());
+    assert_eq!(restored.workspace_id, original.workspace_id);
+    assert_ne!(restored.id, original.id);
+    assert_ne!(restored.channel_id, original.channel_id);
+    assert_eq!(restored.holder, binding(&recovered));
+    assert_ne!(restored.holder.launch_id, original.holder.launch_id);
+    assert_eq!(
+        restored.holder.participant_id,
+        original.holder.participant_id
+    );
+    assert!(channel(&registry, Some(&recovered), history(&original.channel_id)).is_err());
+    let old = read_agent(&registry, &recovered, &desk, &old_post).unwrap();
+    assert_eq!(old["message"]["role"]["grant_id"], original.id.0);
+    assert!(old["current_delegation"].is_null());
+    assert!(channel(&registry, Some(&recovered), history(&restored.channel_id)).is_ok());
+}
+
+#[test]
+fn coordinator_recovery_does_not_override_an_explicit_clear_or_replacement() {
+    for replace in [false, true] {
+        let root = private_root();
+        let (registry, server, first, _) = open_channel_pair(root.path());
+        let original = assign_fixture_coordinator(&registry, &first);
+        stop_for_recovery(&registry, &server);
+        drop(server);
+        drop(registry);
+
+        let (registry, _server) = open(root.path());
+        let (client, _stream) = registry.test_role_client();
+        activity(&registry, &client, true);
+        let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", true);
+        let replacement = replace.then(|| {
+            let other = add_channel_peer(&registry, launch_spec(root.path(), "new", "replacement"));
+            grant(
+                user(
+                    &registry,
+                    &client,
+                    set(&original.workspace_id, Some(&other)),
+                )
+                .unwrap(),
+            )
+        });
+        if !replace {
+            user(&registry, &client, set(&original.workspace_id, None)).unwrap();
+        }
+        fs::write(home.join("release-native-bind"), []).unwrap();
+        let recovered = live(&registry, &home);
+        assert!(status(&registry, &recovered)["grant"].is_null());
+        assert_eq!(
+            snapshot(&registry, &client).0,
+            replacement.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn coordinator_recovery_is_spent_even_when_the_automatic_bind_fails() {
+    let root = private_root();
+    let (registry, server, first, _) = open_channel_pair(root.path());
+    assign_fixture_coordinator(&registry, &first);
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    drop(registry);
+
+    let (registry, server) = open(root.path());
+    let home = recover_as_fixture(
+        &registry,
+        root.path(),
+        &first.grant.pane_id,
+        "different",
+        false,
+    );
+    await_file(&home.join("bind-refused"));
+    let (client, _stream) = registry.test_role_client();
+    assert!(snapshot(&registry, &client).0.is_empty());
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    drop(registry);
+    fs::remove_file(home.join("expect-bind-refused")).unwrap();
+
+    let (registry, _server) = open(root.path());
+    recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", false);
+    let recovered = live(&registry, &home);
+    assert_eq!(recovered.channel_participant, first.channel_participant);
+    assert!(status(&registry, &recovered)["grant"].is_null());
+}
+
 #[test]
 fn user_invites_add_exact_live_members_without_replacing_concurrent_edits() {
     use bkpr_protocol::channels::ChannelChangeKind;

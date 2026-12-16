@@ -195,6 +195,7 @@ impl Registry {
                     &event,
                     CaptureEvent::Bind { .. } | CaptureEvent::Unbind { .. }
                 );
+                let mut coordinator = None;
                 let binding_changed = if matches!(event, CaptureEvent::End) {
                     launch.control.revoke();
                     self.agent_retire(std::slice::from_ref(&launch_id));
@@ -213,14 +214,13 @@ impl Registry {
                     self.inner.agents.check_health()?;
                     self.capture_pane(&launch.grant.pane_id)?;
                     if let Some(descriptor) = &descriptor {
-                        let state = self.inner.state.lock().unwrap();
-                        if let Some(attempt) = state.resuming.get(&launch.grant.pane_id) {
-                            ensure!(
-                                attempt.expected.kind == descriptor.kind
-                                    && attempt.expected.conversation_id
-                                        == descriptor.conversation_id,
-                                "native resume bound a different conversation"
-                            );
+                        let mut state = self.inner.state.lock().unwrap();
+                        if state.resuming.get(&launch.grant.pane_id).is_some_and(|attempt| {
+                            attempt.expected.kind != descriptor.kind
+                                || attempt.expected.conversation_id != descriptor.conversation_id
+                        }) {
+                            state.discard_coordinator_resume(&launch.grant.pane_id);
+                            bail!("native resume bound a different conversation");
                         }
                         ensure!(
                             !state
@@ -236,7 +236,7 @@ impl Registry {
                     let binding_changed = self.agent_capture_event(&launch_id, &token, event)?;
                     let result = (|| -> Result<()> {
                         if let Some(descriptor) = descriptor {
-                            self.recovery_bind(
+                            coordinator = self.recovery_bind(
                                 &launch,
                                 descriptor,
                                 automatic_binding,
@@ -264,11 +264,13 @@ impl Registry {
                     if binding_changed {
                         self.role_launches_changed();
                     }
-                    let captures = self.inner.captures.lock().unwrap();
-                    Ok(json!({
-                        "accepted":true,
-                        "binding":captures.launches[&launch_id].binding_snapshot(),
-                    }))
+                    let binding = self.inner.captures.lock().unwrap().launches[&launch_id]
+                        .binding_snapshot();
+                    drop(_transaction);
+                    if let Some((workspace, target)) = coordinator {
+                        self.restore_coordinator(workspace, target);
+                    }
+                    Ok(json!({"accepted":true, "binding":binding}))
                 } else {
                     Ok(json!({"accepted":true}))
                 }

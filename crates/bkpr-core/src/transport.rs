@@ -138,6 +138,7 @@ impl Drop for PredecodeReader {
 pub(crate) struct Stop {
     pub(crate) flag: Arc<AtomicBool>,
     pub(crate) closing: Arc<AtomicBool>,
+    pub(crate) checkpoint: Arc<AtomicBool>,
     wake: Arc<UnixStream>,
     readers: Arc<PredecodeReaders>,
 }
@@ -149,6 +150,7 @@ impl Stop {
             Self {
                 flag: Arc::new(AtomicBool::new(false)),
                 closing: Arc::new(AtomicBool::new(false)),
+                checkpoint: Arc::new(AtomicBool::new(false)),
                 wake: Arc::new(write),
                 readers: Arc::new(PredecodeReaders::default()),
             },
@@ -159,6 +161,10 @@ impl Stop {
         self.closing.store(true, Ordering::Release);
         self.flag.store(true, Ordering::Release);
         let _ = (&*self.wake).write_all(b"\0");
+    }
+    pub(crate) fn request_checkpoint(&self) {
+        self.checkpoint.store(true, Ordering::Release);
+        self.request();
     }
     fn register_reader(&self, stream: &UnixStream) -> Result<PredecodeReader> {
         let mut state = self.readers.state.lock().unwrap();
@@ -204,8 +210,9 @@ impl Service {
             Self::Host(_) => None,
         }
     }
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&self, checkpoint: bool) -> Result<()> {
         match self {
+            Self::Session(registry) if checkpoint => registry.shutdown_preserving_coordinators(),
             Self::Session(registry) => registry.shutdown(),
             Self::Host(host) => host.shutdown(),
         }
@@ -486,6 +493,10 @@ impl BoundSocket {
     ) -> Result<()> {
         let mut signals = SignalRegistrations::default();
         for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signals.0.push(signal_hook::flag::register(
+                signal,
+                stop.checkpoint.clone(),
+            )?);
             signals
                 .0
                 .push(signal_hook::flag::register(signal, stop.flag.clone())?);
@@ -949,7 +960,7 @@ impl BoundSocket {
         stop.cancel_readers();
         decode_work.cancel();
         startup.finish();
-        let cleanup = service.shutdown();
+        let cleanup = service.shutdown(serving.is_ok() && stop.checkpoint.load(Ordering::Acquire));
         let bootstrapped = bootstrap
             .map(|thread| {
                 thread

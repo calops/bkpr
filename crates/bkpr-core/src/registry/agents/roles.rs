@@ -1,6 +1,6 @@
 use super::*;
 use crate::registry::sessions::ClientLease;
-use bkpr_protocol::channels::{ChannelId, ChannelMentionBinding, Participant};
+use bkpr_protocol::channels::{ChannelId, ChannelMentionBinding, Participant, ParticipantId};
 use bkpr_protocol::roles::{
     APPROVAL_TIMEOUT_MS, RoleApproval, RoleEvent, RoleEventKind, RoleGrant, RoleGrantId,
     RoleOrigin, RoleRequest, RoleRequestId, RoleResponse, RoleWake, RoleWakeChange, WorkspaceRole,
@@ -10,6 +10,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_PENDING: usize = 64;
 const MAX_RECEIPTS: usize = 256;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::registry) struct CoordinatorCheckpoint {
+    pub(in crate::registry) session_id: String,
+    pub(in crate::registry) assignments: BTreeMap<String, CoordinatorResume>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::registry) struct CoordinatorResume {
+    pub(in crate::registry) pane_id: String,
+    kind: HarnessKind,
+    conversation_id: String,
+    participant: ParticipantId,
+    origin: RoleOrigin,
+}
+
+impl CoordinatorResume {
+    pub(in crate::registry) fn matches(
+        &self,
+        pane: &str,
+        native: &HarnessRecovery,
+        participant: &ParticipantId,
+    ) -> bool {
+        self.pane_id == pane
+            && self.kind == native.kind
+            && self.conversation_id == native.conversation_id
+            && self.participant == *participant
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +212,131 @@ impl RoleService {
 }
 
 impl Registry {
+    pub(in crate::registry) fn checkpoint_coordinators(
+        &self,
+    ) -> Result<Option<CoordinatorCheckpoint>> {
+        {
+            let _transaction = self.inner.transaction.lock().unwrap();
+            if !self.inner.roles.grants_present.load(Ordering::Acquire) {
+                self.inner.state.lock().unwrap().closing = true;
+                return Ok(None);
+            }
+        }
+        // Take the store before the registry transaction, just as Set and Decide do.
+        self.inner.channels.with_channel_store(&|| false, |store| {
+            let _transaction = self.inner.transaction.lock().unwrap();
+            let mut state = self.inner.state.lock().unwrap();
+            healthy(&state)?;
+            if self.session_end_requested() || state.closing {
+                return Ok(None);
+            }
+            let agents = self.inner.agents.state.lock().unwrap();
+            let captures = self.inner.captures.lock().unwrap();
+            let assignments: BTreeMap<_, _> = store
+                .role_grants()
+                .filter_map(|grant| {
+                    let workspace = &grant.workspace_id;
+                    if !workspace_exists(&state, workspace)
+                        || state.closing_workspaces.contains(workspace)
+                    {
+                        return None;
+                    }
+                    let launch = captures.launches.get(&grant.holder.launch_id)?;
+                    let pane = channel_pane(&state, &launch.grant.pane_id)?;
+                    let (current, _) = live_channel_agent(
+                        &state,
+                        pane,
+                        workspace,
+                        &agents,
+                        &captures,
+                        Some(&grant.holder.participant_id),
+                    )?;
+                    if !std::ptr::eq(current, launch)
+                        || current.binding_generation != grant.holder.binding_generation
+                    {
+                        return None;
+                    }
+                    let native = current.managed.conversation.as_ref()?;
+                    let descriptor = state.record.automatic.get(&pane.id)?;
+                    let saved = state.record.channel_participants.get(&pane.id)?;
+                    if descriptor.kind != current.grant.kind
+                        || descriptor.conversation_id != native.id
+                        || saved.workspace_id != *workspace
+                        || saved.id != grant.holder.participant_id
+                    {
+                        return None;
+                    }
+                    Some((
+                        workspace.clone(),
+                        CoordinatorResume {
+                            pane_id: pane.id.clone(),
+                            kind: descriptor.kind,
+                            conversation_id: native.id.clone(),
+                            participant: saved.id.clone(),
+                            origin: grant.origin,
+                        },
+                    ))
+                })
+                .collect();
+            state.closing = true;
+            Ok((!assignments.is_empty()).then(|| CoordinatorCheckpoint {
+                session_id: self.inner.session.session_id.clone(),
+                assignments,
+            }))
+        })
+    }
+
+    pub(in crate::registry) fn restore_coordinator(
+        &self,
+        workspace: String,
+        target: ChannelMentionBinding,
+    ) {
+        let restored =
+            self.inner
+                .channels
+                .with_channel_store(&|| self.session_end_requested(), |store| {
+                    let _binding =
+                        self.fence_user_mentions(&workspace, std::slice::from_ref(&target))?;
+                    let Some(saved) = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pending_coordinators
+                        .remove(&workspace)
+                    else {
+                        return Ok(());
+                    };
+                    if store.role_grant(&workspace).is_some() {
+                        return Ok(());
+                    }
+                    let (participant, _) = self.resolve_role_target(&workspace, &target)?;
+                    let grant = new_grant(
+                        workspace.clone(),
+                        WorkspaceRole::Coordinator,
+                        target,
+                        participant.display_name,
+                        saved.origin,
+                    );
+                    let former = store.set_role(grant.clone())?;
+                    self.inner
+                        .roles
+                        .grants_present
+                        .store(true, Ordering::Release);
+                    self.role_grant_changed(&workspace, former, Some(&grant));
+                    Ok(())
+                });
+        if let Err(error) = restored {
+            self.inner
+                .state
+                .lock()
+                .unwrap()
+                .pending_coordinators
+                .remove(&workspace);
+            eprintln!("bkprd: could not restore Coordinator: {error:#}");
+        }
+    }
+
     pub(in crate::registry) fn role_roster_changed(&self) {
         self.publish_role_event(RoleEventKind::Roster, None);
     }
@@ -366,6 +520,12 @@ impl Registry {
                                 .role_grant(&workspace_id)
                                 .filter(|grant| grant.holder.launch_id == target.launch_id)
                             {
+                                self.inner
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .pending_coordinators
+                                    .remove(&workspace_id);
                                 return Ok(RoleResponse::Updated {
                                     grant: Some(grant.clone()),
                                 });
@@ -390,6 +550,12 @@ impl Registry {
                             }
                             None
                         };
+                        self.inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pending_coordinators
+                            .remove(&workspace_id);
                         roles
                             .grants_present
                             .store(store.role_grants().next().is_some(), Ordering::Release);
@@ -479,7 +645,6 @@ impl Registry {
                                 approvals.recipient.clone()
                             }
                         };
-                        drop(binding);
                         let former = match prepared {
                             Ok(former) => former,
                             Err(error) => {
@@ -488,7 +653,14 @@ impl Registry {
                                 return Err(error);
                             }
                         };
+                        self.inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pending_coordinators
+                            .remove(&workspace);
                         roles.grants_present.store(true, Ordering::Release);
+                        drop(binding);
                         self.role_grant_changed(&workspace, former, Some(&grant));
                         Ok(RoleResponse::Updated { grant: Some(grant) })
                     }

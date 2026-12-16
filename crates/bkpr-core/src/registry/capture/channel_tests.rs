@@ -45,6 +45,9 @@ fn channel_peer_fixture() {
     );
     await_file(&home.join("native-ready"));
     fs::write(home.join("native-pid"), _native.0.id().to_string()).unwrap();
+    if home.join("hold-native-bind").exists() {
+        await_file(&home.join("release-native-bind"));
+    }
     let response = wire(
         &socket,
         Operation::HarnessEvent {
@@ -62,6 +65,17 @@ fn channel_peer_fixture() {
         format!("bind: {}", response["error"]),
     )
     .unwrap();
+    if home.join("expect-bind-refused").exists() {
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("different conversation")
+        );
+        fs::write(home.join("bind-refused"), []).unwrap();
+        return;
+    }
     assert_eq!(response["ok"], true, "{response}");
     fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();
     fs::rename(home.join("bound.tmp"), home.join("bound")).unwrap();

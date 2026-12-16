@@ -13,7 +13,7 @@ use channel_wakes::ChannelLane;
 mod role_wakes;
 mod roles;
 use role_wakes::{RoleLane, is_role_wake};
-pub(super) use roles::RoleService;
+pub(super) use roles::{CoordinatorCheckpoint, CoordinatorResume, RoleService};
 
 const WAKE_BATCH_LEASE_MS: u64 = 30_000;
 const WAKE_CLAIM_RETRY: Duration = Duration::from_millis(100);
