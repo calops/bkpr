@@ -123,7 +123,23 @@ impl PaneGeometry {
     }
 }
 
+fn inset_geometry(geometry: DecorationGeometry, inset: [u32; 2]) -> Option<DecorationGeometry> {
+    let [ix, iy] = inset.map(i64::from);
+    let [left, top, right, bottom] = geometry.bounds_px;
+    let bounds_px = [
+        left.checked_add(ix)?,
+        top.checked_add(iy)?,
+        right.checked_sub(ix)?,
+        bottom.checked_sub(iy)?,
+    ];
+    (bounds_px[0] < bounds_px[2] && bounds_px[1] < bounds_px[3]).then_some(DecorationGeometry {
+        bounds_px,
+        ..geometry
+    })
+}
+
 const NATIVE_PANE: usize = 0;
+const RAISED_PANE: usize = 1;
 const SIDEBAR_EDGE_PANE: usize = 11;
 const CHAT_PANE: usize = 12;
 const CYAN_PANE: usize = 13;
@@ -465,17 +481,44 @@ impl ChromeGraphics {
                 .place(&self.0, frame, index, base, style, exclusions)
     }
 
-    /// Paint a pane with the shared raised popup material in its existing
-    /// rectangle. Callers exclude native content and captions so only the
-    /// raised frame is decorated; terminal cells and hit geometry are unchanged.
+    /// Paint a pane with the shared raised popup material, inset to the same
+    /// contour as recessed panes so the bevel hugs the content. The pane rect,
+    /// clip, terminal cells and hit geometry are unchanged; callers exclude the
+    /// native content rectangle so only the frame/padding band is decorated.
     pub(crate) fn decorate_raised_pane(
         &self,
         frame: &mut Frame,
         rect: Rect,
+        index: usize,
         base: u32,
         exclusions: &[Rect],
     ) -> bool {
-        self.decorate_window_in_clipped(frame, rect, true, base, exclusions)
+        let Some(styles) = self.1.as_ref() else {
+            return false;
+        };
+        let Some((&pane, &geometry)) = self
+            .3
+            .workspace
+            .rects
+            .get(index)
+            .zip(self.3.workspace.placements.get(index))
+        else {
+            return false;
+        };
+        if pane != rect || rect.width < 3 || rect.height < 3 {
+            return false;
+        }
+        let Some(geometry) = inset_geometry(geometry, styles[NATIVE_PANE].inset_px) else {
+            return false;
+        };
+        self.0.decorate_window_with_geometry(
+            frame,
+            rect,
+            styles[RAISED_PANE],
+            base,
+            exclusions,
+            geometry,
+        )
     }
 
     /// Paint the tiled sections in the native graphics frame, beneath any overlays.
@@ -759,12 +802,6 @@ mod tests {
             width: 28,
             height: 7,
         };
-        let badge = Rect {
-            x: 6,
-            y: 2,
-            width: 6,
-            height: 1,
-        };
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
         chrome.prepare_panes(size, std::iter::once(rect));
@@ -779,7 +816,7 @@ mod tests {
         let mut raised = bkpr_tui_framework::blank(size);
         bkpr_tui_framework::text(&mut raised, 9, 5, "native terminal content", false);
         let original = raised.clone();
-        assert!(chrome.decorate_raised_pane(&mut raised, rect, 64, &[body, badge]));
+        assert!(chrome.decorate_raised_pane(&mut raised, rect, 0, 64, &[body]));
         assert_eq!(raised.rows, original.rows);
         assert_eq!(raised.cursor, original.cursor);
         assert_eq!(raised.images.len(), 1);
@@ -802,27 +839,36 @@ mod tests {
                 top + i64::from(placement.height),
             ]
         };
-        let excluded = [pixel_bounds(body), pixel_bounds(badge)];
+        let pane = pixel_bounds(rect);
+        let body_px = pixel_bounds(body);
         for placement in &raised.placements {
             let [left, top, right, bottom] = bounds(placement);
-            for [el, et, er, eb] in excluded {
-                assert!(
-                    right <= el || left >= er || bottom <= et || top >= eb,
-                    "raised material covers excluded content or caption: {placement:?}"
-                );
-            }
+            assert!(
+                left >= pane[0] && top >= pane[1] && right <= pane[2] && bottom <= pane[3],
+                "raised halo must stay clipped to the pane rect: {placement:?}"
+            );
+            assert!(
+                right <= body_px[0]
+                    || left >= body_px[2]
+                    || bottom <= body_px[1]
+                    || top >= body_px[3],
+                "raised material covers native content: {placement:?}"
+            );
         }
-        let pane = pixel_bounds(rect);
         assert!(
             raised.placements.iter().any(|placement| {
                 let [left, top, right, bottom] = bounds(placement);
-                left < pane[0] || top < pane[1] || right > pane[2] || bottom > pane[3]
+                left < body_px[0] || top < body_px[1] || right > body_px[2] || bottom > body_px[3]
             }),
-            "raised material should keep its shared popup outer halo"
+            "raised material should occupy the frame/padding band"
         );
+        let geometry = chrome.3.workspace.placements[0];
+        let inset = inset_geometry(geometry, [10, 20]).expect("inset raised geometry");
+        assert_eq!(inset.bounds_px, [60, 50, 360, 210]);
+        assert_eq!(inset.clip_px, geometry.clip_px);
 
         let mut recessed = bkpr_tui_framework::blank(size);
-        assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body, badge]));
+        assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body]));
         assert!(!std::sync::Arc::ptr_eq(
             &raised.images[0],
             &recessed.images[0]
@@ -832,7 +878,7 @@ mod tests {
         chrome.prepare(&host, size, &[]);
         let mut plain = bkpr_tui_framework::blank(size);
         let plain_original = plain.clone();
-        assert!(!chrome.decorate_raised_pane(&mut plain, rect, 64, &[body, badge]));
+        assert!(!chrome.decorate_raised_pane(&mut plain, rect, 0, 64, &[body]));
         assert_eq!(plain, plain_original);
     }
 

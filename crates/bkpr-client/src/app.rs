@@ -7838,7 +7838,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let rects: &[(String, Rect)] = zoom_rects
                 .as_ref()
                 .map_or(layout_rects.as_slice(), |entries| &entries[..]);
-            let zoom_cue = zoomed_rect.and_then(bkpr_tui_framework::window::zoom_label);
             let chat_frame = app.chat.visible().then(|| app.screen_geometry(size).1);
             let zoom_extra = app
                 .state
@@ -8021,26 +8020,19 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let pane_placement_base = 0x10000;
             next_pane_graphics.clear();
             let sidebar_width = app.screen_geometry(size).0.width;
-            let mut zoom_exclusion_rects = [Rect::default(); 2];
-            let zoom_exclusions: &[Rect] =
-                if let Some(body) = zoomed_rect.map(|rect| app.pane_content(rect)) {
-                    zoom_exclusion_rects[0] = body;
-                    let count = if let Some((band, _)) = zoom_cue.as_ref() {
-                        zoom_exclusion_rects[1] = *band;
-                        2
-                    } else {
-                        1
-                    };
-                    &zoom_exclusion_rects[..count]
-                } else {
-                    &[]
-                };
+            let zoom_body = zoomed_rect.map(|rect| app.pane_content(rect));
             for (index, rect) in frames.enumerate() {
                 let raised = Some(rect) == zoomed_rect;
-                let exclusions: &[Rect] = if raised { zoom_exclusions } else { &[] };
+                let exclusions: &[Rect] = if raised { zoom_body.as_slice() } else { &[] };
                 let base = pane_placement_base + index as u32 * 64;
                 let decorated = if raised {
-                    graphics.decorate_raised_pane(&mut chrome_surface.frame, rect, base, exclusions)
+                    graphics.decorate_raised_pane(
+                        &mut chrome_surface.frame,
+                        rect,
+                        index,
+                        base,
+                        exclusions,
+                    )
                 } else {
                     graphics.decorate_pane(
                         &mut chrome_surface.frame,

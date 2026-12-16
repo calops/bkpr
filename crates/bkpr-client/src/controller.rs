@@ -1152,10 +1152,18 @@ pub(crate) fn tree_popup_target(
     }
 }
 
-fn zoom_label(state: &Controller, rects: &[(String, Rect)]) -> Option<(Rect, &'static str)> {
+fn zoom_label(
+    state: &Controller,
+    rects: &[(String, Rect)],
+    pane_graphics: &[Rect],
+) -> Option<(Rect, &'static str)> {
     let pane = state.zoom_pane()?;
     let (_, rect) = rects.iter().find(|(id, _)| id == pane)?;
-    bkpr_tui_framework::window::zoom_label(*rect)
+    // Ready raised material is the fancy zoom cue; plain/fallback borders keep
+    // the text badge instead of reserving a title band over the material.
+    (!pane_graphics.contains(rect))
+        .then(|| bkpr_tui_framework::window::zoom_label(*rect))
+        .flatten()
 }
 
 pub struct ChromeContext<'a> {
@@ -1753,7 +1761,7 @@ fn render_chrome(
         }
     }
     bkpr_tui_framework::window::tiled_border_rows(size, &inactive, active, &mut lines);
-    if let Some((rect, label)) = zoom_label(state, rects) {
+    if let Some((rect, label)) = zoom_label(state, rects, pane_graphics) {
         lines.push((rect, label.to_owned(), false));
     }
     surface.paint(size, lines, Some(cursor));
@@ -2162,7 +2170,7 @@ pub(crate) fn theme_tree_chrome(
             );
         }
     }
-    if let Some((rect, _)) = zoom_label(state, rects) {
+    if let Some((rect, _)) = zoom_label(state, rects, pane_graphics) {
         spans.push(RoleSpan {
             rect,
             role: Role::Warning,
@@ -5280,7 +5288,9 @@ mod tests {
                 .map(|cell| cell.text.as_str())
                 .collect::<String>()
         };
-        for (pane_graphics, graphical) in [(&[][..], false), (std::slice::from_ref(&area), true)] {
+        for (pane_graphics, material_ready) in
+            [(&[][..], false), (std::slice::from_ref(&area), true)]
+        {
             let mut surface = capture_surface();
             let context = || FixtureChrome {
                 size,
@@ -5299,7 +5309,6 @@ mod tests {
                 |_| None,
                 &mut Vec::new(),
             );
-            assert_eq!(label_row(&surface), " ZOOM ");
             let mut theme = Theme::default();
             crate::appearance::update_theme(&mut theme, &Default::default());
             style_fixture(
@@ -5311,19 +5320,25 @@ mod tests {
                 &[],
                 &mut Vec::new(),
             );
-            assert_eq!(
-                surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x + 2)]
-                    .style
-                    .foreground_source,
-                theme.ink(Role::Warning, false)
-            );
-            if graphical {
+            let row = &surface.frame.rows[usize::from(area.y)];
+            if material_ready {
                 assert!(
-                    surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x)]
-                        .text
-                        .trim()
-                        .is_empty(),
+                    label_row(&surface).trim().is_empty(),
+                    "raised fancy material replaces the border and ZOOM label"
+                );
+                assert_ne!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
+                );
+                assert!(
+                    row.cells[usize::from(area.x)].text.trim().is_empty(),
                     "fancy material replaces the border glyphs"
+                );
+            } else {
+                assert_eq!(label_row(&surface), " ZOOM ");
+                assert_eq!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
                 );
             }
         }
