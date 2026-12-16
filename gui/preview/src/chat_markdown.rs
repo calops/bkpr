@@ -349,9 +349,9 @@ fn split_nested(
     }
     let mut blocks = Vec::new();
     let mut cursor = outer.start;
-    let text_block = |piece: &str| -> Option<ChatBlock> {
+    let text_block = |piece: &str, starts_line: bool| -> Option<ChatBlock> {
         if quoted {
-            let cleaned = quote_body(piece);
+            let cleaned = quote_body_from(piece, starts_line);
             let cleaned = cleaned.trim();
             (!cleaned.is_empty()).then(|| ChatBlock {
                 kind: ChatBlockKind::Quote,
@@ -370,13 +370,15 @@ fn split_nested(
         if image.span.start < cursor {
             continue;
         }
-        if let Some(block) = text_block(&body[cursor..image.span.start]) {
+        let starts_line = cursor == outer.start || body[..cursor].ends_with('\n');
+        if let Some(block) = text_block(&body[cursor..image.span.start], starts_line) {
             blocks.push(block);
         }
         blocks.push(image_block(image, attachment));
         cursor = image.span.end;
     }
-    if let Some(block) = text_block(&body[cursor..outer.end]) {
+    let starts_line = cursor == outer.start || body[..cursor].ends_with('\n');
+    if let Some(block) = text_block(&body[cursor..outer.end], starts_line) {
         blocks.push(block);
     }
     (!blocks.is_empty()).then_some(blocks)
@@ -387,17 +389,29 @@ fn styled(source: &str) -> StyledText {
 }
 
 fn quote_body(source: &str) -> Cow<'_, str> {
+    quote_body_from(source, true)
+}
+
+fn quote_body_from(source: &str, starts_line: bool) -> Cow<'_, str> {
     fn unquote(line: &str) -> &str {
         line.trim_start_matches(' ')
             .strip_prefix('>')
             .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
     }
     if !source.contains('\n') {
-        return unquote(source).into();
+        return if starts_line {
+            unquote(source).into()
+        } else {
+            source.into()
+        };
     }
     let mut result = String::with_capacity(source.len());
-    for line in source.split_inclusive('\n') {
-        result.push_str(unquote(line));
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        if index == 0 && !starts_line {
+            result.push_str(line);
+        } else {
+            result.push_str(unquote(line));
+        }
     }
     result.into()
 }
@@ -533,6 +547,26 @@ mod tests {
                 .map(|block| block.image_slot)
                 .collect::<Vec<_>>(),
             vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn quoted_text_after_an_inline_image_keeps_literal_greater_than() {
+        let attachments = [attachment("img-1", "Fallback", true)];
+        let body = "> before ![Quote](attachment:img-1) >literal\n> >quoted marker\n> tail ![Again](attachment:img-1) >after";
+        let rendered = blocks(body, &attachments);
+        let texts: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Quote)
+            .map(|block| block.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                styled("before"),
+                styled(">literal\n>quoted marker\ntail"),
+                styled(">after"),
+            ]
         );
     }
 

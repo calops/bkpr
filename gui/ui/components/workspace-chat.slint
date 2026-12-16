@@ -23,7 +23,7 @@ export struct ChatPreview {
     post: string, attachment: string, busy: bool, saving: bool, status: string, raster: image,
 }
 export struct ChatImageState {
-    image: image, available: bool, busy: bool, failed: bool, status: string,
+    image: image, available: bool, busy: bool, failed: bool, status: string, aspect: float,
 }
 export global ChatImages {
     in-out property <int> projection: 1;
@@ -40,6 +40,7 @@ component ChatImageSlot inherits ActionSurface {
     in property <int> occurrence: 0;
     in property <bool> full: true;
     in property <bool> watching: true;
+    in property <bool> track-height: false;
     in property <length> viewport-top;
     in property <length> viewport-height;
     enabled: root.watching;
@@ -56,6 +57,9 @@ component ChatImageSlot inherits ActionSurface {
         && root.absolute-position.y + max(1px, root.height) > root.viewport-top
         && root.absolute-position.y < root.viewport-top + max(1px, root.viewport-height);
     callback visibility(int, int, bool);
+    callback height-changed(length);
+    private property <length> current-height: root.height;
+    private property <length> last-height: 0px;
     function report() {
         let visible = root.watching && root.on-screen;
         let visit = ChatImages.visit;
@@ -66,7 +70,16 @@ component ChatImageSlot inherits ActionSurface {
             root.visibility(root.occurrence, visit, visible);
         }
     }
-    init => { root.report(); }
+    init => { root.last-height = root.current-height; root.report(); }
+    changed current-height => {
+        let previous = root.last-height;
+        if (root.track-height && previous > 0px && root.current-height != previous) {
+            if (root.absolute-position.y + previous <= root.viewport-top + 1px) {
+                root.height-changed(root.current-height - previous);
+            }
+        }
+        root.last-height = root.current-height;
+    }
     changed on-screen => { root.report(); }
     changed observed-visit => { root.report(); }
     changed post-id => { root.has-reported = false; root.report(); }
@@ -104,6 +117,7 @@ component MarkdownBlock inherits VerticalLayout {
     in property <length> viewport-height;
     callback open-image();
     callback image-visible(int, int, bool);
+    callback image-height-changed(length);
     padding-top: root.block.blank-lines * 9px;
     property <bool> code: root.block.kind == ChatBlockKind.code;
     property <bool> quote: root.block.kind == ChatBlockKind.quote;
@@ -118,16 +132,17 @@ component MarkdownBlock inherits VerticalLayout {
         slot := ChatImageSlot {
             width: parent.width;
             private property <length> height-limit: min(260px, self.width * 0.75);
-            height: self.image-state.available
-                ? min(self.height-limit, self.width * self.image-state.image.height
-                    / max(1, self.image-state.image.width))
+            height: self.image-state.aspect > 0.0
+                ? min(self.height-limit, self.width * self.image-state.aspect)
                 : self.height-limit;
             post-id: root.post-id; attachment-id: root.block.attachment; full: true;
             occurrence: root.block.image-slot;
             label: "Open image: " + root.block.label;
             watching: root.images-available;
+            track-height: true;
             viewport-top: root.viewport-top; viewport-height: root.viewport-height;
             visibility(occurrence, visit, visible) => { root.image-visible(occurrence, visit, visible); }
+            height-changed(delta) => { root.image-height-changed(delta); }
             activated => { root.open-image(); }
             if slot.image-state.available: Image {
                 width: parent.width; height: parent.height;
@@ -135,22 +150,26 @@ component MarkdownBlock inherits VerticalLayout {
                 image-fit: contain;
                 accessible-role: none;
             }
-            if !slot.image-state.available: VerticalLayout {
+            if !slot.image-state.available: Rectangle {
                 x: 10px; width: max(0px, parent.width - 20px);
-                y: max(0px, (parent.height - self.preferred-height) / 2);
-                height: self.preferred-height;
-                alignment: center; spacing: 2px;
-                if root.block.label != "": Text {
-                    text: root.block.label; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                    horizontal-alignment: center; accessible-role: none;
-                }
-                if slot.image-state.busy: Text {
-                    text: "Loading image…"; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                    horizontal-alignment: center; accessible-role: none;
-                }
-                if !slot.image-state.busy && slot.image-state.failed && slot.image-state.status != "": Text {
-                    text: slot.image-state.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-                    horizontal-alignment: center; accessible-live-region: polite;
+                y: max(0px, (parent.height - fallback.preferred-height) / 2);
+                height: min(parent.height, fallback.preferred-height);
+                clip: true;
+                fallback := VerticalLayout {
+                    width: parent.width; height: self.preferred-height;
+                    alignment: center; spacing: 2px;
+                    if root.block.label != "": Text {
+                        text: root.block.label; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        horizontal-alignment: center; accessible-role: none;
+                    }
+                    if slot.image-state.busy: Text {
+                        text: "Loading image…"; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        horizontal-alignment: center; accessible-role: none;
+                    }
+                    if !slot.image-state.busy && slot.image-state.failed && slot.image-state.status != "": Text {
+                        text: slot.image-state.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                        horizontal-alignment: center; accessible-live-region: polite;
+                    }
                 }
             }
         }
@@ -309,6 +328,7 @@ component Post inherits VerticalLayout {
     callback preview-attachment(string);
     callback open-image(string);
     callback image-visible(string, bool, int, int, bool);
+    callback image-height-changed(length);
     spacing: 5px;
     HorizontalLayout {
         spacing: 8px;
@@ -339,6 +359,7 @@ component Post inherits VerticalLayout {
             image-visible(occurrence, visit, visible) => {
                 root.image-visible(block.attachment, true, occurrence, visit, visible);
             }
+            image-height-changed(delta) => { root.image-height-changed(delta); }
         }
     }
     for attachment[index] in root.attachments: AttachmentCard {
@@ -368,6 +389,7 @@ component HistoryPosts inherits VerticalLayout {
     callback preview-attachment(string, string);
     callback open-image(string, string);
     callback image-visible(string, string, bool, int, int, bool);
+    callback image-height-changed(length);
     spacing: 19px;
     for row in root.rows: Post {
         post-id: row.id;
@@ -385,6 +407,7 @@ component HistoryPosts inherits VerticalLayout {
         image-visible(id, full, occurrence, visit, visible) => {
             root.image-visible(row.id, id, full, occurrence, visit, visible);
         }
+        image-height-changed(delta) => { root.image-height-changed(delta); }
     }
 }
 
@@ -501,12 +524,13 @@ export component WorkspaceChat inherits Rectangle {
     callback save-attachment(string, string);
     callback open-image(string, string);
     callback image-visible(string, string, bool, int, int, bool);
-    public function focus-back() { back-button.focus-action(); }
-    public function focus-content() { scroll-keys.focus(); }
+    public function focus-back() { if (root.input-enabled) { back-button.focus-action(); } }
+    public function focus-content() { if (root.input-enabled && root.active) { scroll-keys.focus(); } }
     public function prepare-to-leave() {
-        if (root.connected && composer.editor-has-focus) { scroll-keys.focus(); }
+        if (root.connected && root.input-enabled && composer.editor-has-focus) { scroll-keys.focus(); }
     }
     public function restore-anchor(offset: length, following: bool) {
+        root.pending-image-anchor = 0px;
         root.scroll-channel = root.channel-id;
         root.applied-history-revision = root.history-revision;
         root.applied-insertion = root.insertion-height;
@@ -541,6 +565,7 @@ export component WorkspaceChat inherits Rectangle {
     private property <int> loading-direction;
     private property <length> applied-insertion;
     private property <int> applied-history-revision;
+    private property <length> pending-image-anchor: 0px;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
     in-out property <bool> channels-open;
     out property <float> normal-menu-openness: root.channels-open ? 1 : 0;
@@ -572,8 +597,13 @@ export component WorkspaceChat inherits Rectangle {
         if (root.can-page && root.has-newer) {
             root.anchor-pending = false;
             root.loading-direction = 1;
-            scroll-keys.focus();
+            if (root.input-enabled) { scroll-keys.focus(); }
             root.newer();
+        }
+    }
+    function adjust-image-anchor(delta: length) {
+        if (root.active && root.connected && !root.follow-latest && !root.anchor-pending) {
+            root.pending-image-anchor += delta;
         }
     }
     function observe-scroll() {
@@ -588,6 +618,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     function show-latest() {
         root.anchor-pending = false;
+        root.pending-image-anchor = 0px;
         root.follow-latest = true;
         root.set-scroll-position(thread.bottom);
     }
@@ -615,7 +646,7 @@ export component WorkspaceChat inherits Rectangle {
         if (root.active) {
             if (root.connected) {
                 root.apply-restored-anchor();
-                scroll-keys.focus();
+                if (root.input-enabled) { scroll-keys.focus(); }
             }
             else { root.show-latest(); }
         } else if (root.connected) { root.set-scroll-position(thread.content-y); }
@@ -631,6 +662,7 @@ export component WorkspaceChat inherits Rectangle {
     changed history-revision => {
         if (root.applied-history-revision == root.history-revision) { return; }
         root.anchor-pending = false;
+        root.pending-image-anchor = 0px;
         root.applied-history-revision = root.history-revision;
         root.applied-insertion = 0px;
         if (root.inserted.length > 0) {
@@ -655,7 +687,7 @@ export component WorkspaceChat inherits Rectangle {
         if (!root.busy) {
             root.apply-restored-anchor();
             root.loading-direction = 0;
-            if (root.active && root.connected && !root.channels-open && !composer.editor-has-focus) { scroll-keys.focus(); }
+            if (root.active && root.connected && root.input-enabled && !root.channels-open && !composer.editor-has-focus) { scroll-keys.focus(); }
         }
     }
 
@@ -702,6 +734,16 @@ export component WorkspaceChat inherits Rectangle {
             property <length> top: root.connected && root.has-older ? -2px : 0px;
             property <length> bottom: self.height - self.content-height;
             changed bottom => {
+                if (root.pending-image-anchor != 0px) {
+                    let delta = root.pending-image-anchor;
+                    root.pending-image-anchor = 0px;
+                    if (root.active && root.connected && !root.follow-latest && !root.anchor-pending) {
+                        root.set-scroll-position(thread.content-y - delta);
+                    } else if (root.anchor-pending) { root.apply-restored-anchor(); }
+                    else if (root.active && root.follow-latest) { root.show-latest(); }
+                    else if (self.content-y < self.bottom) { root.user-scrolling = false; }
+                    return;
+                }
                 if (root.anchor-pending) { root.apply-restored-anchor(); }
                 else if (root.active && root.follow-latest) { root.show-latest(); }
                 else if (self.content-y < self.bottom) { root.user-scrolling = false; }
@@ -721,7 +763,7 @@ export component WorkspaceChat inherits Rectangle {
                     width: max(0px, parent.width - 2 * ChatFormatting.gutter); height: self.preferred-height;
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
-                    preview: root.preview; attachments-available: root.active && root.live;
+                    preview: root.preview; attachments-available: root.active && root.live && root.input-enabled;
                     images-available: root.active && root.live && root.images-enabled;
                     viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                     export-supported: root.export-supported;
@@ -731,13 +773,14 @@ export component WorkspaceChat inherits Rectangle {
                     image-visible(post, id, full, occurrence, visit, visible) => {
                         root.image-visible(post, id, full, occurrence, visit, visible);
                     }
+                    image-height-changed(delta) => { root.adjust-image-anchor(delta); }
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
                     padding: ChatFormatting.gutter; padding-bottom: root.height - root.footer-top + 16px;
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
-                        rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;
+                        rows: page.rows; preview: root.preview; attachments-available: root.active && root.live && root.input-enabled;
                         images-available: root.active && root.live && root.images-enabled;
                         viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                         export-supported: root.export-supported;
@@ -747,6 +790,7 @@ export component WorkspaceChat inherits Rectangle {
                         image-visible(post, id, full, occurrence, visit, visible) => {
                             root.image-visible(post, id, full, occurrence, visit, visible);
                         }
+                        image-height-changed(delta) => { root.adjust-image-anchor(delta); }
                     }
                     for item in root.samples: Post {
                         author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;
@@ -808,7 +852,7 @@ export component WorkspaceChat inherits Rectangle {
             if !root.busy && root.error-message != "" && root.can-retry: ChannelTab {
                 width: 68px;
                 label: "Retry"; accessible-label: "Retry channel history";
-                enabled: root.active && !root.channels-open;
+                enabled: root.active && root.input-enabled && !root.channels-open;
                 activated => {
                     scroll-keys.focus();
                     root.retry();
@@ -817,7 +861,7 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     jump := GlassIconButton {
-        private property <bool> offered: root.active && !root.channels-open
+        private property <bool> offered: root.active && root.input-enabled && !root.channels-open
             && (!root.follow-latest || root.has-newer) && (thread.bottom < thread.top || root.has-newer);
         private property <float> presence: self.offered ? 1 : 0;
         animate presence { duration: Theme.feedback; easing: Theme.curve; }
@@ -830,7 +874,7 @@ export component WorkspaceChat inherits Rectangle {
         enabled: self.offered && !root.busy && (!root.has-newer || (root.live && root.error-message == ""));
         activated => { scroll-keys.focus(); root.jump-to-bottom(); }
     }
-    if root.channels-open: TouchArea { clicked => { root.back(); } }
+    if root.channels-open: TouchArea { enabled: root.channels-open && root.input-enabled; clicked => { root.back(); } }
     rail := GlassSurface {
         x: back-button.x; width: root.width - 2 * self.x; height: back-button.height;
         y: back-button.y + back-button.height + 8px;
@@ -855,7 +899,7 @@ export component WorkspaceChat inherits Rectangle {
             padding: 3px;
             for choice[index] in root.channels: ChannelTab {
                 visible: index < root.tab-count; width: index > 2 ? 0px : index == 2 ? rail.long-tab : rail.short-tab;
-                label: choice.label; selected: root.channel == index; enabled: root.active && index < root.tab-count;
+                label: choice.label; selected: root.channel == index; enabled: root.active && root.input-enabled && index < root.tab-count;
                 activated => {
                     if (root.connected && root.channel != index) { scroll-keys.focus(); }
                     root.channels-open = false;
@@ -864,7 +908,7 @@ export component WorkspaceChat inherits Rectangle {
             }
             if root.channel-menu: ChannelTab {
                 label: "…"; accessible-label: root.channel > 2 ? "All channels · " + root.channel-name : "All channels";
-                enabled: root.active; selected: root.channel > 2;
+                enabled: root.active && root.input-enabled; selected: root.channel > 2;
                 activated => {
                     if (root.channels-open) { root.back(); }
                     else {
@@ -888,7 +932,7 @@ export component WorkspaceChat inherits Rectangle {
                 height: 42px; tint: root.channel == index ? Theme.hover : Theme.canvas;
                 ChannelTab {
                     label-padding: 12px;
-                    label: choice.label; selected: root.channel == index; enabled: root.channels-open;
+                    label: choice.label; selected: root.channel == index; enabled: root.channels-open && root.input-enabled;
                     activated => { root.channels-open = false; root.select-channel(index); }
                 }
             }
@@ -897,7 +941,7 @@ export component WorkspaceChat inherits Rectangle {
                 ChannelTab {
                     label-padding: 12px;
                     label: root.channels-action-label;
-                    enabled: root.channels-open && !root.busy;
+                    enabled: root.channels-open && root.input-enabled && !root.busy;
                     activated => { root.channels-action(); }
                 }
             }
@@ -905,7 +949,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     back-button := BackButton {
         label: root.channels-open ? "Close channels" : "Back to workspaces";
-        enabled: root.active;
+        enabled: root.active && root.input-enabled;
         activated => { root.back(); }
     }
     WorkspaceBreadcrumb {
@@ -930,7 +974,7 @@ export component WorkspaceChat inherits Rectangle {
             }
             if root.can-discard: ChannelTab {
                 width: 106px; label: "Discard draft";
-                enabled: root.active && !root.channels-open;
+                enabled: root.active && root.input-enabled && !root.channels-open;
                 activated => { root.discard-draft(); }
             }
         }
@@ -958,7 +1002,7 @@ export component WorkspaceChat inherits Rectangle {
             let retained = root.edit-draft(text);
             return root.connected ? retained : text;
         }
-        relinquish-focus => { scroll-keys.focus(); }
+        relinquish-focus => { if (root.input-enabled) { scroll-keys.focus(); } }
         submit => { root.post(self.text); }
     }
 }

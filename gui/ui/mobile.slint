@@ -1071,7 +1071,8 @@ export component ForegroundPane inherits PhoneWindow {
         if (root.hardware-input || pane-keys.has-focus) { root.focus-pane-or-navigation(); }
     }
     function focus-pane-or-navigation() {
-        if (root.hardware-input) { pane-keys.focus(); }
+        if (root.viewer-open) { viewer.focus-viewer(); }
+        else if (root.hardware-input) { pane-keys.focus(); }
         else { root.focus-navigation(); }
     }
     in property <bool> key-busy;
@@ -1182,7 +1183,10 @@ export component ForegroundPane inherits PhoneWindow {
             && !connected-chat.channels-open) { connected-chat.focus-content(); }
     }
     changed profile-initial => { root.invalidate-back-preview(); }
-    public function restore-navigation-focus() { root.focus-navigation(); }
+    public function restore-navigation-focus() {
+        if (root.viewer-open) { viewer.focus-viewer(); }
+        else { root.focus-navigation(); }
+    }
     public function set-viewer-content(post: string, attachment: string, title: string, fallback: string) {
         root.viewer-post = post;
         root.viewer-attachment = attachment;

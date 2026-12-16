@@ -8,11 +8,10 @@
 use super::super::{Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentId, ChannelEntry, PaneCatalog, download_attachment_with_progress,
-    read_attachment_preview,
+    AttachmentId, ChannelEntry, PaneCatalog, read_attachment, read_attachment_preview,
 };
 use bkpr_mobile_preview::{ChatImageState, ChatImages, ChatPreview};
-use bkpr_protocol::{PixelFormat, image_source::decode_png_rgba};
+use bkpr_protocol::{PixelFormat, image_source::decode_png_rgba_into};
 use slint::{
     ComponentHandle as _, Image, Model as _, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
 };
@@ -20,7 +19,6 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
-    io::{Read, Seek, SeekFrom},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -44,6 +42,8 @@ const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROJECTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+static NEXT_IMAGES: AtomicU64 = AtomicU64::new(1);
+static NEXT_USE: AtomicU64 = AtomicU64::new(1);
 
 /// Channel- and post-scoped image identity. Keys never cross an immutable post.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +73,8 @@ impl Key {
 
 #[derive(Clone)]
 struct ImageTarget {
+    host: String,
+    owner: u64,
     endpoint: Arc<EndpointRequest>,
     panes: Arc<PaneCatalog>,
     channel: ChannelEntry,
@@ -95,6 +97,29 @@ impl ImageTarget {
             self.description.clone()
         }
     }
+
+    fn fence(&self) -> RequestFence {
+        RequestFence {
+            host: self.host.clone(),
+            owner: self.owner,
+            endpoint: self.endpoint.clone(),
+            panes: self.panes.clone(),
+            channel_id: self.channel.id.as_ref().to_owned(),
+            post: self.post.clone(),
+            attachment: self.attachment.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RequestFence {
+    host: String,
+    owner: u64,
+    endpoint: Arc<EndpointRequest>,
+    panes: Arc<PaneCatalog>,
+    channel_id: String,
+    post: String,
+    attachment: String,
 }
 
 struct Pixels {
@@ -107,24 +132,53 @@ enum Loaded {
     Empty,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadErrorKind {
+    Permanent,
+    Transient,
+    Authority,
+}
+
 struct LoadError {
     status: String,
-    permanent: bool,
+    kind: LoadErrorKind,
 }
 
 impl LoadError {
     fn permanent(status: impl Into<String>) -> Self {
         Self {
             status: status.into(),
-            permanent: true,
+            kind: LoadErrorKind::Permanent,
         }
     }
 
     fn transient(status: impl Into<String>) -> Self {
         Self {
             status: status.into(),
-            permanent: false,
+            kind: LoadErrorKind::Transient,
         }
+    }
+
+    fn from_transport(context: &str, error: anyhow::Error) -> Self {
+        if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
+            Self {
+                status: format!("{error:#}"),
+                kind: LoadErrorKind::Authority,
+            }
+        } else {
+            Self {
+                status: format!("{context}: {error:#}"),
+                kind: LoadErrorKind::Transient,
+            }
+        }
+    }
+
+    fn is_authority(&self) -> bool {
+        self.kind == LoadErrorKind::Authority
+    }
+
+    fn is_permanent(&self) -> bool {
+        self.kind == LoadErrorKind::Permanent
     }
 }
 
@@ -140,6 +194,7 @@ fn empty_image_state() -> ChatImageState {
         busy: false,
         failed: false,
         status: "".into(),
+        aspect: 0.0,
     }
 }
 
@@ -200,10 +255,16 @@ fn decode_original_png(bytes: &[u8]) -> Result<Loaded, LoadError> {
             MAX_DECODED_BYTES / (1024 * 1024)
         )));
     }
-    let rgba = decode_png_rgba(bytes, width, height, PixelFormat::Rgba, decoded_len)
-        .map_err(|error| LoadError::permanent(format!("Could not decode PNG image: {error:#}")))?;
-    let pixels = SharedPixelBuffer::clone_from_slice(&rgba, width, height);
-    drop(rgba);
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    decode_png_rgba_into(
+        bytes,
+        width,
+        height,
+        PixelFormat::Rgba,
+        decoded_len,
+        pixels.make_mut_bytes(),
+    )
+    .map_err(|error| LoadError::permanent(format!("Could not decode PNG image: {error:#}")))?;
     Ok(Loaded::Pixels(Pixels {
         pixels,
         bytes: decoded_len,
@@ -426,6 +487,7 @@ struct InFlight {
 #[derive(Default)]
 struct Store {
     slots: HashMap<Key, Slot>,
+    aspects: HashMap<Key, f32>,
     preview: Option<Key>,
     viewer: Option<Key>,
     tick: u64,
@@ -434,6 +496,7 @@ struct Store {
     visit: i32,
     dirty: Vec<Key>,
     in_flight: [Option<InFlight>; 2],
+    paused: bool,
 }
 
 impl Drop for Store {
@@ -448,6 +511,7 @@ impl Drop for Store {
 
 impl Store {
     fn state(&self, key: &Key) -> ChatImageState {
+        let aspect = self.aspects.get(key).copied().unwrap_or(0.0);
         match self.slots.get(key).map(|slot| &slot.state) {
             Some(State::Ready { image, .. }) => ChatImageState {
                 image: image.clone(),
@@ -455,17 +519,23 @@ impl Store {
                 busy: false,
                 failed: false,
                 status: "".into(),
+                aspect,
             },
             Some(State::Loading { .. }) => ChatImageState {
                 busy: true,
+                aspect,
                 ..empty_image_state()
             },
             Some(State::Failed { status, .. }) => ChatImageState {
                 failed: true,
                 status: status.as_str().into(),
+                aspect,
                 ..empty_image_state()
             },
-            _ => empty_image_state(),
+            _ => ChatImageState {
+                aspect,
+                ..empty_image_state()
+            },
         }
     }
 
@@ -486,7 +556,7 @@ impl Store {
     }
 
     fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
+        self.tick = NEXT_USE.fetch_add(1, Ordering::Relaxed);
         self.tick
     }
 
@@ -634,6 +704,51 @@ impl Store {
         }
     }
 
+    fn unpinned_ready_totals(&self) -> (usize, usize) {
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for (key, slot) in &self.slots {
+            if let State::Ready { bytes: size, .. } = &slot.state
+                && !self.pinned(key)
+            {
+                bytes = bytes.saturating_add(*size);
+                count += 1;
+            }
+        }
+        (bytes, count)
+    }
+
+    fn oldest_unpinned_ready_victim(&self) -> Option<(u64, Key)> {
+        let mut victim: Option<(u64, Key)> = None;
+        for (key, slot) in &self.slots {
+            if !matches!(&slot.state, State::Ready { .. }) || self.pinned(key) {
+                continue;
+            }
+            let candidate = (slot.last_used, key.clone());
+            if victim.as_ref().is_none_or(|current| {
+                candidate.0 < current.0
+                    || (candidate.0 == current.0 && candidate.1.post < current.1.post)
+                    || (candidate.0 == current.0
+                        && candidate.1.post == current.1.post
+                        && candidate.1.attachment < current.1.attachment)
+            }) {
+                victim = Some(candidate);
+            }
+        }
+        victim
+    }
+
+    fn oldest_unpinned_ready_tick(&self) -> Option<u64> {
+        self.oldest_unpinned_ready_victim().map(|(tick, _)| tick)
+    }
+
+    fn evict_oldest_unpinned_ready(&mut self) -> bool {
+        let Some((_, key)) = self.oldest_unpinned_ready_victim() else {
+            return false;
+        };
+        self.remove_slot(&key)
+    }
+
     fn ensure_slot(&mut self, key: &Key) -> bool {
         if self.slots.contains_key(key) {
             return true;
@@ -690,6 +805,9 @@ impl Store {
     }
 
     fn pump(&mut self) -> Vec<StartRequest> {
+        if self.paused {
+            return Vec::new();
+        }
         let mut requests = Vec::new();
         for full in [true, false] {
             let lane = usize::from(full);
@@ -815,6 +933,12 @@ impl Store {
         let _ = self.change_preview(None, false);
     }
 
+    fn needs_explicit_start(&self, key: &Key) -> bool {
+        self.slots
+            .get(key)
+            .is_some_and(|slot| matches!(slot.state, State::Idle))
+    }
+
     fn change_preview(&mut self, key: Option<Key>, pump: bool) -> Vec<StartRequest> {
         let old = self.preview.take();
         if old == key {
@@ -831,7 +955,9 @@ impl Store {
                 return if pump { self.pump() } else { Vec::new() };
             }
             self.retry_transient(key);
-            self.cancel_current_lane_background(key.lane());
+            if self.needs_explicit_start(key) {
+                self.cancel_current_lane_background(key.lane());
+            }
         }
         if pump { self.pump() } else { Vec::new() }
     }
@@ -852,11 +978,14 @@ impl Store {
                 return self.pump();
             }
             self.retry_transient(key);
-            self.cancel_current_lane_background(key.lane());
+            if self.needs_explicit_start(key) {
+                self.cancel_current_lane_background(key.lane());
+            }
         }
         self.pump()
     }
 
+    #[cfg(test)]
     fn fence_views(&mut self) -> bool {
         self.visit = self.visit.wrapping_add(1);
         let keys: Vec<Key> = self.slots.keys().cloned().collect();
@@ -873,6 +1002,7 @@ impl Store {
     }
 
     fn pause_loading(&mut self) -> bool {
+        self.paused = true;
         self.visit = self.visit.wrapping_add(1);
         let keys: Vec<Key> = self.slots.keys().cloned().collect();
         let mut changed = false;
@@ -888,6 +1018,10 @@ impl Store {
         changed
     }
 
+    fn resume(&mut self) {
+        self.paused = false;
+    }
+
     fn retain(&mut self) -> bool {
         let changed = self.preview.is_some() || self.viewer.is_some();
         self.preview = None;
@@ -896,6 +1030,7 @@ impl Store {
     }
 
     fn start_wanted(&mut self) -> Vec<StartRequest> {
+        self.paused = false;
         self.pump()
     }
 
@@ -913,6 +1048,7 @@ impl Store {
         let changed = !self.slots.is_empty()
             || self.preview.is_some()
             || self.viewer.is_some()
+            || !self.aspects.is_empty()
             || self.total_bytes != 0
             || self.ready_count != 0;
         for (_, slot) in self.slots.drain() {
@@ -920,14 +1056,58 @@ impl Store {
                 cancel.cancel();
             }
         }
+        self.aspects.clear();
         self.preview = None;
         self.viewer = None;
+        self.paused = false;
         self.total_bytes = 0;
         self.ready_count = 0;
         self.in_flight = [None, None];
         self.dirty.clear();
         self.visit = self.visit.wrapping_add(1);
         changed
+    }
+
+    fn retain_posts(&mut self, present: &HashSet<String>) -> (bool, bool) {
+        self.visit = self.visit.wrapping_add(1);
+        let preview_dropped = self
+            .preview
+            .as_ref()
+            .is_some_and(|key| !present.contains(&key.post));
+        let viewer_dropped = self
+            .viewer
+            .as_ref()
+            .is_some_and(|key| !present.contains(&key.post));
+        if preview_dropped {
+            self.preview = None;
+        }
+        if viewer_dropped {
+            self.viewer = None;
+        }
+        let keys: Vec<Key> = self.slots.keys().cloned().collect();
+        for key in keys {
+            if present.contains(&key.post) {
+                continue;
+            }
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.visible.clear();
+            }
+            self.cancel_loading_to_idle(&key);
+            let remove = self.slots.get(&key).is_some_and(|slot| {
+                !matches!(&slot.state, State::Ready { .. }) && !self.roles_explicit(&key)
+            });
+            if remove {
+                self.remove_slot(&key);
+            }
+        }
+        self.aspects.retain(|key, _| {
+            present.contains(&key.post)
+                || self
+                    .slots
+                    .get(key)
+                    .is_some_and(|slot| matches!(slot.state, State::Ready { .. }))
+        });
+        (preview_dropped, viewer_dropped)
     }
 
     fn finish(
@@ -949,39 +1129,40 @@ impl Store {
         if matches {
             match outcome {
                 Ok(Some((image, bytes))) => {
+                    let (unpinned_bytes, unpinned_entries) = self.unpinned_ready_totals();
+                    let pinned_bytes = self.total_bytes.saturating_sub(unpinned_bytes);
+                    let pinned_entries = self.ready_count.saturating_sub(unpinned_entries);
+                    let fits = pinned_bytes.saturating_add(bytes) <= MAX_CACHE_BYTES
+                        && pinned_entries.saturating_add(1) <= MAX_CACHE_ENTRIES;
                     let tick = self.next_tick();
-                    self.total_bytes = self.total_bytes.saturating_add(bytes);
-                    self.ready_count += 1;
-                    if let Some(slot) = self.slots.get_mut(key) {
-                        slot.last_used = tick;
-                        slot.state = State::Ready { image, bytes };
+                    if !fits {
+                        if let Some(slot) = self.slots.get_mut(key) {
+                            slot.last_used = tick;
+                            slot.state = State::Failed {
+                                status: "Image memory is full; close another image and try again."
+                                    .into(),
+                                permanent: false,
+                            };
+                        }
+                    } else {
+                        let size = image.size();
+                        let aspect = if size.width > 0 {
+                            size.height as f32 / size.width as f32
+                        } else {
+                            0.0
+                        };
+                        if aspect > 0.0 {
+                            self.aspects.insert(key.clone(), aspect);
+                        }
+                        self.total_bytes = self.total_bytes.saturating_add(bytes);
+                        self.ready_count += 1;
+                        if let Some(slot) = self.slots.get_mut(key) {
+                            slot.last_used = tick;
+                            slot.state = State::Ready { image, bytes };
+                        }
+                        self.evict_ready(key);
                     }
                     self.mark(key);
-                    self.evict_ready(key);
-                    if self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
-                        let rejected = if let Some(slot) = self.slots.get_mut(key) {
-                            if let State::Ready { bytes, .. } = std::mem::replace(
-                                &mut slot.state,
-                                State::Failed {
-                                    status:
-                                        "Image memory is full; close another image and try again."
-                                            .into(),
-                                    permanent: false,
-                                },
-                            ) {
-                                Some(bytes)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(bytes) = rejected {
-                            self.total_bytes = self.total_bytes.saturating_sub(bytes);
-                            self.ready_count = self.ready_count.saturating_sub(1);
-                        }
-                        self.mark(key);
-                    }
                 }
                 Ok(None) => {
                     let tick = self.next_tick();
@@ -993,11 +1174,12 @@ impl Store {
                 }
                 Err(error) => {
                     let tick = self.next_tick();
+                    let permanent = error.is_permanent();
                     if let Some(slot) = self.slots.get_mut(key) {
                         slot.last_used = tick;
                         slot.state = State::Failed {
                             status: error.status,
-                            permanent: error.permanent,
+                            permanent,
                         };
                     }
                     self.mark(key);
@@ -1012,36 +1194,24 @@ impl Store {
 fn full_operation(target: ImageTarget) -> ImageOp {
     Box::new(move || {
         Box::pin(async move {
-            let file = tempfile::tempfile().map_err(|error| {
-                LoadError::transient(format!("Could not prepare image file: {error}"))
-            })?;
-            let downloaded = download_attachment_with_progress(
+            let attachment = read_attachment(
                 &target.endpoint.config,
                 &target.endpoint.pin,
                 &target.endpoint.identity,
                 &target.panes.session,
                 &target.channel,
                 AttachmentId(target.attachment.clone()),
-                file,
                 FULL_DEADLINE,
                 MAX_SOURCE_BYTES,
-                |_, _| {},
             )
             .await
-            .map_err(|error| LoadError::transient(format!("Could not load image: {error:#}")))?;
-            if !downloaded.mime_type.eq_ignore_ascii_case("image/png") {
+            .map_err(|error| LoadError::from_transport("Could not load image", error))?;
+            if !attachment.mime_type.eq_ignore_ascii_case("image/png") {
                 return Err(LoadError::permanent(
                     "Original attachment is not a PNG image.",
                 ));
             }
-            let mut file = downloaded.file;
-            file.seek(SeekFrom::Start(0))
-                .map_err(|error| LoadError::transient(format!("Could not read image: {error}")))?;
-            let mut bytes = Vec::new();
-            file.take(MAX_SOURCE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| LoadError::transient(format!("Could not read image: {error}")))?;
-            decode_original_png(&bytes)
+            decode_original_png(&attachment.bytes)
         })
     })
 }
@@ -1059,9 +1229,7 @@ fn thumbnail_operation(target: ImageTarget) -> ImageOp {
                 THUMBNAIL_DEADLINE,
             )
             .await
-            .map_err(|error| {
-                LoadError::transient(format!("Could not load thumbnail: {error:#}"))
-            })?;
+            .map_err(|error| LoadError::from_transport("Could not load thumbnail", error))?;
             let Some(preview) = preview else {
                 return Ok(Loaded::Empty);
             };
@@ -1081,6 +1249,7 @@ fn thumbnail_operation(target: ImageTarget) -> ImageOp {
 
 /// Per-channel image cache and workers. Dropped with the active or retained chat visit.
 pub(super) struct Images {
+    id: u64,
     store: RefCell<Store>,
     model: Rc<VecModel<ChatImageState>>,
     rows: RefCell<HashMap<Key, usize>>,
@@ -1091,6 +1260,7 @@ pub(super) struct Images {
 impl Default for Images {
     fn default() -> Self {
         Self {
+            id: NEXT_IMAGES.fetch_add(1, Ordering::Relaxed),
             store: RefCell::new(Store::default()),
             model: Rc::new(VecModel::from(Vec::new())),
             rows: RefCell::new(HashMap::new()),
@@ -1101,6 +1271,34 @@ impl Default for Images {
 }
 
 impl Images {
+    fn owner(&self) -> u64 {
+        self.id
+    }
+
+    fn drop_lanes(&self) {
+        self.thumb.borrow_mut().take();
+        self.full.borrow_mut().take();
+    }
+
+    fn cache_totals(&self) -> (usize, usize) {
+        let store = self.store.borrow();
+        (store.total_bytes, store.ready_count)
+    }
+
+    fn unpinned_ready_totals(&self) -> (usize, usize) {
+        self.store.borrow().unpinned_ready_totals()
+    }
+
+    fn oldest_unpinned_ready_tick(&self) -> Option<u64> {
+        self.store.borrow().oldest_unpinned_ready_tick()
+    }
+
+    fn evict_oldest_unpinned_ready(&self) -> bool {
+        let evicted = self.store.borrow_mut().evict_oldest_unpinned_ready();
+        self.flush();
+        evicted
+    }
+
     pub(super) fn resolve(&self, post: &str, attachment: &str, full: bool) -> i32 {
         let key = Key::new(post, attachment, full);
         if let Some(&index) = self.rows.borrow().get(&key) {
@@ -1170,19 +1368,26 @@ impl Images {
         requests
     }
 
-    fn fence_views(&self) {
-        self.store.borrow_mut().fence_views();
+    pub(super) fn retain_posts(&self, present: &HashSet<String>) -> (bool, bool) {
+        let dropped = self.store.borrow_mut().retain_posts(present);
         self.flush();
+        dropped
+    }
+
+    fn resume(&self) {
+        self.store.borrow_mut().resume();
     }
 
     pub(super) fn pause_loading(&self) -> bool {
         let changed = self.store.borrow_mut().pause_loading();
+        self.drop_lanes();
         self.flush();
         changed
     }
 
     pub(super) fn retain(&self) -> bool {
         let changed = self.store.borrow_mut().retain();
+        self.drop_lanes();
         self.flush();
         changed
     }
@@ -1201,6 +1406,7 @@ impl Images {
 
     pub(super) fn clear(&self) -> bool {
         let changed = self.store.borrow_mut().clear();
+        self.drop_lanes();
         self.reset_projection();
         changed
     }
@@ -1227,13 +1433,7 @@ impl Images {
         request: StartRequest,
         op: ImageOp,
         result: oneshot::Sender<ImageOutcome>,
-    ) -> bool {
-        let job = Job {
-            cancel: request.cancel,
-            op,
-            result,
-            explicit: request.explicit,
-        };
+    ) -> Result<(), oneshot::Sender<ImageOutcome>> {
         let lane_cell = if request.key.full {
             &self.full
         } else {
@@ -1248,15 +1448,20 @@ impl Images {
             };
             match Lane::start(name) {
                 Ok(started) => *lane = Some(started),
-                Err(_) => return false,
+                Err(_) => return Err(result),
             }
         }
-        lane.as_ref().is_some_and(|lane| lane.push(job).is_ok())
+        let job = Job {
+            cancel: request.cancel,
+            op,
+            result,
+            explicit: request.explicit,
+        };
+        match lane.as_ref().expect("started lane").push(job) {
+            Ok(()) => Ok(()),
+            Err(job) => Err(job.result),
+        }
     }
-}
-
-pub(super) fn fence_chat_images(images: &Images) {
-    images.fence_views();
 }
 
 impl PaneBrowser {
@@ -1416,6 +1621,25 @@ impl PaneBrowser {
         self.publish_chat_image_visit();
     }
 
+    pub(super) fn reconcile_chat_images(&self, present: &HashSet<String>) -> (bool, bool) {
+        let dropped = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return (false, false);
+            };
+            let Some(catalog) = remotes.selected() else {
+                return (false, false);
+            };
+            catalog.chat.images.retain_posts(present)
+        };
+        if dropped.0 {
+            self.view.set_chat_preview(ChatPreview::default());
+        }
+        if dropped.1 {
+            self.reset_chat_viewer_props();
+        }
+        dropped
+    }
+
     pub(super) fn retain_chat_images(&self) {
         self.view.set_chat_live(false);
         {
@@ -1475,6 +1699,8 @@ impl PaneBrowser {
         }
         let byte_len = u64::try_from(file.byte_len).ok()?;
         Some(ImageTarget {
+            host: catalog.row.id.as_str().to_owned(),
+            owner: catalog.chat.images.owner(),
             endpoint: catalog.endpoint.clone(),
             panes,
             channel,
@@ -1509,10 +1735,12 @@ impl PaneBrowser {
     }
 
     fn start_chat_image_job(self: &Rc<Self>, request: StartRequest, target: ImageTarget) {
+        let fence = target.fence();
         if request.key.full
             && let Some(status) = source_limit_status(target.byte_len)
         {
             self.complete_chat_image(
+                fence,
                 request.key,
                 request.attempt,
                 Err(LoadError::permanent(status)),
@@ -1528,25 +1756,25 @@ impl PaneBrowser {
         let weak = Rc::downgrade(self);
         let key = request.key.clone();
         let attempt = request.attempt;
+        let completion_fence = fence.clone();
         let spawned = slint::spawn_local(async move {
             let outcome = match receiver.await {
                 Ok(outcome) => outcome,
                 Err(_) => Err(LoadError::transient("Image loader is unavailable.")),
             };
             if let Some(owner) = weak.upgrade() {
-                owner.complete_chat_image(key, attempt, outcome);
+                owner.complete_chat_image(completion_fence, key, attempt, outcome);
             }
         });
         if spawned.is_err() {
             self.complete_chat_image(
+                fence,
                 request.key,
                 request.attempt,
-                Err(LoadError::permanent("Image event loop is unavailable.")),
+                Err(LoadError::transient("Image event loop is unavailable.")),
             );
             return;
         }
-        let key = request.key.clone();
-        let attempt = request.attempt;
         let submitted = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
@@ -1556,22 +1784,192 @@ impl PaneBrowser {
             };
             catalog.chat.images.submit(request, op, sender)
         };
-        if !submitted {
-            self.complete_chat_image(
-                key,
-                attempt,
-                Err(LoadError::permanent(
-                    "Image loader is busy; close another image and try again.",
-                )),
-            );
+        if let Err(sender) = submitted {
+            let _ = sender.send(Err(LoadError::transient(
+                "Image loader is busy; close another image and try again.",
+            )));
         }
     }
 
-    fn complete_chat_image(self: &Rc<Self>, key: Key, attempt: u64, result: ImageOutcome) {
-        let outcome = result.map(|loaded| match loaded {
-            Loaded::Empty => None,
-            Loaded::Pixels(Pixels { pixels, bytes }) => Some((Image::from_rgba8(pixels), bytes)),
-        });
+    fn image_request_is_current(&self, fence: &RequestFence, key: &Key) -> bool {
+        if self.page.get() != Page::History || !self.view.get_can_connect() {
+            return false;
+        }
+        let Ok(remotes) = self.remotes.try_borrow() else {
+            return false;
+        };
+        let Some(catalog) = remotes.selected() else {
+            return false;
+        };
+        key.post == fence.post
+            && key.attachment == fence.attachment
+            && catalog.row.id.as_str() == fence.host
+            && catalog.chat.images.owner() == fence.owner
+            && Arc::ptr_eq(&catalog.endpoint, &fence.endpoint)
+            && catalog
+                .panes
+                .as_ref()
+                .is_some_and(|panes| panes.session == fence.panes.session)
+            && catalog
+                .chat
+                .selected
+                .as_ref()
+                .is_some_and(|channel| channel.id.as_ref() == fence.channel_id)
+            && catalog
+                .chat
+                .history
+                .pages
+                .iter()
+                .flat_map(|page| page.model.iter())
+                .find(|row| row.id.as_str() == key.post)
+                .and_then(|row| {
+                    row.attachments
+                        .iter()
+                        .find(|attachment| attachment.id.as_str() == key.attachment)
+                })
+                .is_some_and(|attachment| attachment.previewable)
+    }
+
+    fn handle_image_authority_failure(self: &Rc<Self>, fence: &RequestFence, error: &LoadError) {
+        let current = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            remotes.get(&fence.host).is_some_and(|catalog| {
+                Arc::ptr_eq(&catalog.endpoint, &fence.endpoint)
+                    && catalog
+                        .panes
+                        .as_ref()
+                        .is_none_or(|panes| panes.session == fence.panes.session)
+            })
+        };
+        if !current {
+            return;
+        }
+        let message = slint::format!("Connection authority changed: {}", error.status);
+        if self.is_selected_remote(&fence.host) {
+            self.selected_authority_failed(message, "");
+        } else {
+            self.host_failed(&fence.host, message, true);
+        }
+    }
+
+    fn image_cache_totals(&self) -> (usize, usize) {
+        let remotes = self.remotes.borrow();
+        let mut totals = (0usize, 0usize);
+        let mut add = |images: &Images| {
+            let (bytes, entries) = images.cache_totals();
+            totals.0 = totals.0.saturating_add(bytes);
+            totals.1 = totals.1.saturating_add(entries);
+        };
+        for catalog in &remotes.connected {
+            add(&catalog.chat.images);
+            if let Some(retained) = catalog.retained_chat.as_ref() {
+                add(&retained.chat.images);
+            }
+        }
+        totals
+    }
+
+    fn image_unpinned_totals(&self) -> (usize, usize) {
+        let remotes = self.remotes.borrow();
+        let mut totals = (0usize, 0usize);
+        let mut add = |images: &Images| {
+            let (bytes, entries) = images.unpinned_ready_totals();
+            totals.0 = totals.0.saturating_add(bytes);
+            totals.1 = totals.1.saturating_add(entries);
+        };
+        for catalog in &remotes.connected {
+            add(&catalog.chat.images);
+            if let Some(retained) = catalog.retained_chat.as_ref() {
+                add(&retained.chat.images);
+            }
+        }
+        totals
+    }
+
+    fn evict_oldest_image_ready(&self) -> bool {
+        let mut remotes = self.remotes.borrow_mut();
+        let mut oldest: Option<(u64, usize, bool)> = None;
+        for (index, catalog) in remotes.connected.iter().enumerate() {
+            if let Some(tick) = catalog.chat.images.oldest_unpinned_ready_tick()
+                && oldest.is_none_or(|(current, _, _)| tick < current)
+            {
+                oldest = Some((tick, index, false));
+            }
+            if let Some(retained) = catalog.retained_chat.as_ref()
+                && let Some(tick) = retained.chat.images.oldest_unpinned_ready_tick()
+                && oldest.is_none_or(|(current, _, _)| tick < current)
+            {
+                oldest = Some((tick, index, true));
+            }
+        }
+        let Some((_, index, retained)) = oldest else {
+            return false;
+        };
+        let catalog = &mut remotes.connected[index];
+        if retained {
+            catalog
+                .retained_chat
+                .as_mut()
+                .is_some_and(|retained| retained.chat.images.evict_oldest_unpinned_ready())
+        } else {
+            catalog.chat.images.evict_oldest_unpinned_ready()
+        }
+    }
+
+    fn ensure_image_room(&self, incoming_bytes: usize) -> bool {
+        let (total_bytes, total_entries) = self.image_cache_totals();
+        let (unpinned_bytes, unpinned_entries) = self.image_unpinned_totals();
+        let pinned_bytes = total_bytes.saturating_sub(unpinned_bytes);
+        let pinned_entries = total_entries.saturating_sub(unpinned_entries);
+        if pinned_bytes.saturating_add(incoming_bytes) > MAX_CACHE_BYTES
+            || pinned_entries.saturating_add(1) > MAX_CACHE_ENTRIES
+        {
+            return false;
+        }
+        loop {
+            let (bytes, entries) = self.image_cache_totals();
+            if bytes.saturating_add(incoming_bytes) <= MAX_CACHE_BYTES
+                && entries.saturating_add(1) <= MAX_CACHE_ENTRIES
+            {
+                return true;
+            }
+            if !self.evict_oldest_image_ready() {
+                return false;
+            }
+        }
+    }
+
+    fn complete_chat_image(
+        self: &Rc<Self>,
+        fence: RequestFence,
+        key: Key,
+        attempt: u64,
+        result: ImageOutcome,
+    ) {
+        if let Err(error) = &result
+            && error.is_authority()
+        {
+            self.handle_image_authority_failure(&fence, error);
+            return;
+        }
+        if !self.image_request_is_current(&fence, &key) {
+            return;
+        }
+        let outcome = match result {
+            Ok(Loaded::Empty) => Ok(None),
+            Ok(Loaded::Pixels(Pixels { pixels, bytes })) => {
+                if self.ensure_image_room(bytes) {
+                    Ok(Some((Image::from_rgba8(pixels), bytes)))
+                } else {
+                    Err(LoadError::transient(
+                        "Image memory is full; close another image and try again.",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        };
         let (state, requests) = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
@@ -1579,6 +1977,11 @@ impl PaneBrowser {
             let Some(catalog) = remotes.selected() else {
                 return;
             };
+            if catalog.chat.images.owner() != fence.owner
+                || !Arc::ptr_eq(&catalog.endpoint, &fence.endpoint)
+            {
+                return;
+            }
             catalog.chat.images.finish(&key, attempt, outcome)
         };
         if let Some(state) = state
@@ -1642,10 +2045,11 @@ impl PaneBrowser {
             let Some(catalog) = remotes.selected() else {
                 return;
             };
-            catalog
-                .chat
-                .images
-                .set_visible(key, occurrence, visible, visit)
+            let images = &catalog.chat.images;
+            if visible {
+                images.resume();
+            }
+            images.set_visible(key, occurrence, visible, visit)
         };
         self.launch_image_requests(requests);
     }
@@ -1681,6 +2085,7 @@ impl PaneBrowser {
                 return;
             };
             let images = &catalog.chat.images;
+            images.resume();
             let requests = images.set_preview(Some(key.clone()));
             let state = images.state(&key);
             (state, requests)
@@ -1753,6 +2158,7 @@ impl PaneBrowser {
             let Some(catalog) = remotes.selected() else {
                 return;
             };
+            catalog.chat.images.resume();
             catalog.chat.images.set_viewer(Some(key))
         };
         self.view.invoke_set_viewer_open(true);
@@ -1798,7 +2204,7 @@ mod tests {
         assert!(source_limit_status(MAX_SOURCE_BYTES).is_none());
         assert!(source_limit_status(MAX_SOURCE_BYTES + 1).is_some());
         let error = decode_original_png(b"not a png").err().unwrap();
-        assert!(error.permanent);
+        assert!(error.is_permanent());
         assert!(error.status.contains("not a PNG"));
         let mut header = PNG_HEADER.to_vec();
         header.extend_from_slice(&(MAX_DIMENSION + 1).to_be_bytes());
@@ -1920,6 +2326,10 @@ mod tests {
         let new_visit = store.visit;
         assert_ne!(new_visit, visit);
         assert!(store.set_visible(&fresh, 1, false, visit).is_empty());
+        assert!(store.set_visible(&fresh, 1, true, visit).is_empty());
+        let stale = Key::full("post", "stale");
+        assert!(store.set_visible(&stale, 1, true, visit).is_empty());
+        assert!(!store.slots.contains_key(&stale));
         let requests = store.set_visible(&fresh, 1, true, new_visit);
         assert_eq!(requests.len(), 1);
         assert!(!requests[0].explicit);
@@ -1950,6 +2360,313 @@ mod tests {
             store.slots.get(&second).map(|slot| &slot.state),
             Some(State::Idle)
         ));
+    }
+
+    #[test]
+    fn thumbnail_and_full_lanes_load_independently() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let full = Key::full("post", "image");
+        let thumb = Key::new("post", "image", false);
+        let full_request = store
+            .set_visible(&full, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        let thumb_request = store
+            .set_visible(&thumb, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(store.in_flight[1].as_ref().unwrap().key, full);
+        assert_eq!(store.in_flight[0].as_ref().unwrap().key, thumb);
+        assert!(!full_request.cancel.is_cancelled());
+        assert!(!thumb_request.cancel.is_cancelled());
+
+        let viewer = Key::full("post", "viewer");
+        let requests = store.set_viewer(Some(viewer.clone()));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key, viewer);
+        assert!(full_request.cancel.is_cancelled());
+        assert!(!thumb_request.cancel.is_cancelled());
+        assert_eq!(store.in_flight[0].as_ref().unwrap().key, thumb);
+    }
+
+    #[test]
+    fn pause_blocks_completed_work_until_resumed() {
+        let mut store = Store::default();
+        let viewer = Key::full("post", "viewer");
+        let request = store
+            .set_viewer(Some(viewer.clone()))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(store.pause_loading());
+        assert!(request.cancel.is_cancelled());
+        assert!(store.paused);
+        let (_, requests) = store.finish(
+            &viewer,
+            request.attempt,
+            Err(LoadError::transient("cancelled")),
+        );
+        assert!(requests.is_empty());
+        assert!(store.in_flight.iter().all(Option::is_none));
+        let visible = Key::full("post", "visible");
+        assert!(store.set_visible(&visible, 0, true, store.visit).is_empty());
+        store.resume();
+        let requests = store.start_wanted();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key, viewer);
+    }
+
+    #[test]
+    fn evicted_image_keeps_known_aspect_ratio() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let first = Key::full("post", "wide");
+        let request = store
+            .set_visible(&first, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(
+            &first,
+            request.attempt,
+            Ok(Some((image(4, 2), MAX_CACHE_BYTES - 16))),
+        );
+        assert_eq!(store.state(&first).aspect, 0.5);
+        assert!(store.set_visible(&first, 0, false, visit).is_empty());
+        let second = Key::new("post", "thumb", false);
+        let request = store
+            .set_visible(&second, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&second, request.attempt, Ok(Some((image(1, 1), 32))));
+        assert!(!store.state(&first).available);
+        assert!((store.state(&first).aspect - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn rejecting_an_unfit_image_does_not_evict_healthy_cache() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let pinned = Key::full("post", "pinned");
+        let request = store
+            .set_visible(&pinned, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(
+            &pinned,
+            request.attempt,
+            Ok(Some((image(1, 1), MAX_CACHE_BYTES - 16))),
+        );
+        let healthy = Key::full("post", "healthy");
+        let request = store
+            .set_visible(&healthy, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&healthy, request.attempt, Ok(Some((image(1, 1), 16))));
+        assert!(store.state(&healthy).available);
+        assert!(store.set_visible(&healthy, 0, false, visit).is_empty());
+        let unfit = Key::full("post", "unfit");
+        let request = store
+            .set_visible(&unfit, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&unfit, request.attempt, Ok(Some((image(1, 1), 64))));
+        assert!(store.state(&unfit).failed);
+        assert!(store.state(&healthy).available);
+        assert!(store.state(&pinned).available);
+        assert!(store.total_bytes <= MAX_CACHE_BYTES);
+    }
+
+    #[test]
+    fn opening_cached_original_does_not_preempt_background_load() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let cached = Key::full("post", "cached");
+        let request = store
+            .set_visible(&cached, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&cached, request.attempt, Ok(Some((image(1, 1), 4))));
+        assert!(store.set_visible(&cached, 0, false, visit).is_empty());
+        let background = Key::full("post", "background");
+        let background_request = store
+            .set_visible(&background, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        let requests = store.set_preview(Some(cached.clone()));
+        assert!(requests.is_empty());
+        assert!(!background_request.cancel.is_cancelled());
+        assert!(matches!(
+            store.slots.get(&background).map(|slot| &slot.state),
+            Some(State::Loading { .. })
+        ));
+        let fresh = Key::full("post", "fresh");
+        let requests = store.set_viewer(Some(fresh.clone()));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key, fresh);
+        assert!(background_request.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn transient_failures_retry_on_new_demand() {
+        let mut store = Store::default();
+        let key = Key::full("post", "image");
+        let request = store
+            .set_viewer(Some(key.clone()))
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&key, request.attempt, Err(LoadError::transient("busy")));
+        assert!(store.state(&key).failed);
+        assert!(store.set_viewer(None).is_empty());
+        let requests = store.set_viewer(Some(key.clone()));
+        assert_eq!(requests.len(), 1);
+        assert!(store.state(&key).busy);
+    }
+
+    #[test]
+    fn history_retention_releases_absent_preview_and_viewer_pins() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let present = Key::full("keep", "image");
+        let request = store
+            .set_visible(&present, 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        store.finish(&present, request.attempt, Ok(Some((image(2, 1), 8))));
+        let preview = Key::full("gone-preview", "image");
+        let viewer = Key::full("gone-viewer", "image");
+        let _ = store.set_preview(Some(preview.clone()));
+        let _ = store.set_viewer(Some(viewer.clone()));
+        let present_posts = HashSet::from(["keep".to_owned()]);
+        let (preview_dropped, viewer_dropped) = store.retain_posts(&present_posts);
+        assert!(preview_dropped);
+        assert!(viewer_dropped);
+        assert!(store.preview.is_none());
+        assert!(store.viewer.is_none());
+        assert!(store.state(&present).available);
+        assert!(!store.slots.contains_key(&preview));
+        assert!(!store.slots.contains_key(&viewer));
+    }
+
+    #[test]
+    fn transport_authority_errors_are_typed_separately() {
+        let authority = LoadError::from_transport(
+            "Could not load image",
+            anyhow::Error::new(bkpr_foreground_transport::AuthorityChanged("pin mismatch")),
+        );
+        assert!(authority.is_authority());
+        assert!(!authority.is_permanent());
+        let transient =
+            LoadError::from_transport("Could not load image", anyhow::anyhow!("network"));
+        assert!(!transient.is_authority());
+        assert!(!transient.is_permanent());
+    }
+
+    #[test]
+    fn aggregate_cache_budget_evicts_connected_visit_cache() {
+        let owner = crate::browser::reconnect::tests::browser();
+        let _ = crate::browser::reconnect::tests::workspace_visit(&owner);
+        let key = Key::full("retained-post", "large");
+        {
+            let remotes = owner.remotes.borrow();
+            let images = &remotes.connected[0].chat.images;
+            let visit = images.visit();
+            let request = images
+                .set_visible(key.clone(), 0, true, visit)
+                .into_iter()
+                .next()
+                .unwrap();
+            images.store.borrow_mut().finish(
+                &key,
+                request.attempt,
+                Ok(Some((image(1, 1), 40 * 1024 * 1024))),
+            );
+            images.store.borrow_mut().set_visible(&key, 0, false, visit);
+            images.retain();
+        }
+        assert_eq!(owner.image_cache_totals().0, 40 * 1024 * 1024);
+        let _ = crate::browser::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.ensure_image_room(32 * 1024 * 1024));
+        assert_eq!(owner.image_cache_totals().0, 0);
+        let remotes = owner.remotes.borrow();
+        assert!(!remotes.connected[0].chat.images.state(&key).available);
+    }
+
+    #[test]
+    fn stale_authority_failure_does_not_retire_a_replaced_session() {
+        let owner = crate::browser::reconnect::tests::browser();
+        let (host, endpoint, panes) = crate::browser::reconnect::tests::workspace_visit(&owner);
+        let owner_id = owner
+            .remotes
+            .borrow()
+            .selected()
+            .unwrap()
+            .chat
+            .images
+            .owner();
+        let stale_panes = PaneCatalog {
+            session: bkpr_foreground_transport::SessionInfo {
+                session_instance_id: "stale-instance".into(),
+                ..(*panes).clone().session
+            },
+            ..(*panes).clone()
+        };
+        let error = LoadError {
+            status: "SSH host key pin mismatch".into(),
+            kind: LoadErrorKind::Authority,
+        };
+        let stale = RequestFence {
+            host: host.as_str().to_owned(),
+            owner: owner_id,
+            endpoint: endpoint.clone(),
+            panes: Arc::new(stale_panes),
+            channel_id: "".into(),
+            post: "".into(),
+            attachment: "".into(),
+        };
+        owner.handle_image_authority_failure(&stale, &error);
+        assert!(owner.remotes.borrow().get(host.as_str()).is_some());
+        let matching = RequestFence {
+            host: host.as_str().to_owned(),
+            owner: owner_id,
+            endpoint,
+            panes,
+            channel_id: "".into(),
+            post: "".into(),
+            attachment: "".into(),
+        };
+        owner.handle_image_authority_failure(&matching, &error);
+        assert!(owner.remotes.borrow().get(host.as_str()).is_none());
+    }
+
+    #[test]
+    fn pausing_and_retaining_drop_image_worker_lanes() {
+        let images = Images::default();
+        let key = Key::full("post", "image");
+        let visit = images.visit();
+        let request = images
+            .set_visible(key.clone(), 0, true, visit)
+            .into_iter()
+            .next()
+            .unwrap();
+        let (sender, _receiver) = oneshot::channel();
+        let op: ImageOp = Box::new(|| Box::pin(async { Ok(Loaded::Empty) }));
+        assert!(images.submit(request, op, sender).is_ok());
+        assert!(images.full.borrow().is_some());
+        images.retain();
+        assert!(images.full.borrow().is_none());
+        assert!(images.thumb.borrow().is_none());
     }
 
     #[test]
@@ -1994,7 +2711,7 @@ mod tests {
             .set_visible(key.clone(), 0, true, images.visit())
             .remove(0);
         images.finish(&key, request.attempt, Ok(Some((image(2, 1), 8))));
-        let _ = images.store.borrow_mut().fence_views();
+        images.retain_posts(&HashSet::from([key.post.clone()]));
         images.reset_projection();
 
         let row = images.resolve(&key.post, &key.attachment, true);

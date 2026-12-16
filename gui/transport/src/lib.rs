@@ -68,11 +68,12 @@ pub use catalog::{
     create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
-    AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate, DownloadedAttachment,
-    HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MAX_POST_BYTES, MessageAttachment,
-    MessageEntry, MessagePresentation, PostOutcome, download_attachment,
+    AttachmentBytes, AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate,
+    DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MAX_POST_BYTES,
+    MessageAttachment, MessageEntry, MessagePresentation, PostOutcome, download_attachment,
     download_attachment_with_progress, list_workspace_channels, new_post_key, post_channel,
-    read_attachment_preview, read_channel_history, upload_channel_file, watch_channel,
+    read_attachment, read_attachment_preview, read_channel_history, upload_channel_file,
+    watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;

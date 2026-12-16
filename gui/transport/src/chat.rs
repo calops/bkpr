@@ -830,6 +830,16 @@ pub struct DownloadedAttachment {
     pub mime_type: String,
 }
 
+/// Verified original bytes of one channel attachment in memory.
+pub struct AttachmentBytes {
+    /// Exact bytes authenticated by the attachment descriptor digest.
+    pub bytes: Vec<u8>,
+    /// Sender's display basename, never a path.
+    pub name: String,
+    /// Declared media type, not a safety guarantee.
+    pub mime_type: String,
+}
+
 /// Largest attachment file the native bulk transfer admits, inclusive.
 pub const MAX_ATTACHMENT_BYTES: u64 = bulk::MAX_BYTES;
 
@@ -914,7 +924,85 @@ pub async fn download_attachment_with_progress(
     max_bytes: u64,
     progress: impl FnMut(u64, u64) + Send + 'static,
 ) -> Result<DownloadedAttachment> {
-    use std::io::{Read, Seek};
+    use std::io::Seek;
+    receive_attachment(
+        config,
+        pin,
+        identity,
+        session,
+        channel,
+        attachment_id,
+        destination,
+        deadline,
+        max_bytes,
+        progress,
+        |mut destination, name, mime_type| {
+            destination.rewind()?;
+            Ok(DownloadedAttachment {
+                file: destination,
+                name,
+                mime_type,
+            })
+        },
+    )
+    .await
+}
+
+/// Read an attachment into bounded process memory under the selected channel's
+/// current read authority. Verifies the exact session, attachment, length,
+/// ordered FIN, and SHA-256 before returning any bytes.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_attachment(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    channel: &ChannelEntry,
+    attachment_id: AttachmentId,
+    deadline: Duration,
+    max_bytes: u64,
+) -> Result<AttachmentBytes> {
+    receive_attachment(
+        config,
+        pin,
+        identity,
+        session,
+        channel,
+        attachment_id,
+        Vec::new(),
+        deadline,
+        max_bytes,
+        |_, _| {},
+        |bytes, name, mime_type| {
+            Ok(AttachmentBytes {
+                bytes,
+                name,
+                mime_type,
+            })
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_attachment<D, T>(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    channel: &ChannelEntry,
+    attachment_id: AttachmentId,
+    destination: D,
+    deadline: Duration,
+    max_bytes: u64,
+    progress: impl FnMut(u64, u64) + Send + 'static,
+    finish: impl FnOnce(D, String, String) -> Result<T> + Send + 'static,
+) -> Result<T>
+where
+    D: std::io::Write + Send + 'static,
+    T: Send + 'static,
+{
+    use std::io::Read;
     use tokio_util::{compat::FuturesAsyncReadCompatExt as _, io::SyncIoBridge};
 
     let request = ChannelRequest::ReadFile {
@@ -923,7 +1011,7 @@ pub async fn download_attachment_with_progress(
     };
     request.validate()?;
     let prepared = prepare_channel_session(config, pin, session)?;
-    let (_, download) = timeout(
+    let (_, received) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
             let mut stream = super::open_stream(client.opens).await?.compat();
@@ -960,29 +1048,29 @@ pub async fn download_attachment_with_progress(
                     bkpr_protocol::bulk::receive(&mut bridge, &mut output, total)?
                 };
                 ensure!(bridge.read(&mut [0])? == 0, "bytes after attachment FIN");
-                let expected = file.sha256.as_bytes();
-                ensure!(
-                    expected.len() == 64
-                        && digest.iter().enumerate().all(|(index, &byte)| {
-                            let hex = b"0123456789abcdef";
-                            expected[2 * index] == hex[usize::from(byte >> 4)]
-                                && expected[2 * index + 1] == hex[usize::from(byte & 15)]
-                        }),
-                    "attachment digest differs from its descriptor"
-                );
-                destination.rewind()?;
-                Ok(DownloadedAttachment {
-                    file: destination,
-                    name: file.display_name,
-                    mime_type: file.mime_type,
-                })
+                verify_attachment_digest(&file.sha256, &digest)?;
+                finish(destination, file.display_name, file.mime_type)
             })
             .await?
         }),
     )
     .await
     .context("attachment download deadline expired")??;
-    Ok(download)
+    Ok(received)
+}
+
+fn verify_attachment_digest(expected: &str, digest: &[u8; 32]) -> Result<()> {
+    let expected = expected.as_bytes();
+    ensure!(
+        expected.len() == 64
+            && digest.iter().enumerate().all(|(index, &byte)| {
+                let hex = b"0123456789abcdef";
+                expected[2 * index] == hex[usize::from(byte >> 4)]
+                    && expected[2 * index + 1] == hex[usize::from(byte & 15)]
+            }),
+        "attachment digest differs from its descriptor"
+    );
+    Ok(())
 }
 
 async fn read_channels(

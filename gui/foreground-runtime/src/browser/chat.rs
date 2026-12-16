@@ -16,7 +16,7 @@ use bkpr_mobile_preview::{
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -1693,7 +1693,6 @@ impl PaneBrowser {
             return;
         };
         let chat = &mut catalog.chat;
-        images::fence_chat_images(&chat.images);
         let history = &mut chat.history;
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
@@ -1775,6 +1774,7 @@ impl PaneBrowser {
             }
         }
         self.publish_history_controls(history);
+        let present = rebuilt.then(|| present_posts(history));
         if opening {
             self.view.set_chat_cached(false);
             self.view.set_chat_live(true);
@@ -1782,7 +1782,8 @@ impl PaneBrowser {
             self.publish_composer(catalog);
         }
         drop(borrowed);
-        if rebuilt {
+        if let Some(present) = present {
+            self.reconcile_chat_images(&present);
             self.rebuild_chat_image_projection();
         } else {
             self.publish_chat_image_visit();
@@ -1840,7 +1841,6 @@ impl PaneBrowser {
                         let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
                             return;
                         };
-                        images::fence_chat_images(&chat.images);
                         let (publish, inserted) = match bound {
                             HistoryBound::Before(_) => {
                                 let inserted =
@@ -1863,8 +1863,10 @@ impl PaneBrowser {
                         if publish {
                             owner.publish_history(&chat.history, inserted);
                         }
+                        let present = publish.then(|| present_posts(&chat.history));
                         drop(borrowed);
-                        if publish {
+                        if let Some(present) = present {
+                            owner.reconcile_chat_images(&present);
                             owner.rebuild_chat_image_projection();
                         } else {
                             owner.publish_chat_image_visit();
@@ -1899,6 +1901,15 @@ impl PaneBrowser {
         self.view
             .set_chat_history_revision(self.view.get_chat_history_revision().wrapping_add(1));
     }
+}
+
+fn present_posts(history: &History) -> HashSet<String> {
+    history
+        .pages
+        .iter()
+        .flat_map(|page| page.model.iter())
+        .map(|row| row.id.as_str().to_owned())
+        .collect()
 }
 
 fn channel_order(channel: &ChannelEntry) -> (u8, &str) {
