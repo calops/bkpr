@@ -112,6 +112,7 @@ fn other(f: &ControlFixture) -> (CaptureGrant, Peer) {
 }
 fn draft(key: &str) -> ChannelPost {
     ChannelPost {
+        attachment_spans: Vec::new(),
         text: format!("body-{key}"),
         idempotency_key: key.into(),
         intent: Default::default(),

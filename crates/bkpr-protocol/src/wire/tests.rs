@@ -545,6 +545,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
             AgentRequest::ChannelDirectPost {
                 launch_id: "recipient".into(),
                 post: Box::new(ChannelPost {
+                    attachment_spans: Vec::new(),
                     idempotency_key: "key".into(),
                     text: "質問\n".into(),
                     intent: crate::channels::PostIntent::Note,
@@ -571,6 +572,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
         (
             AgentRequest::Channels {
                 request: Box::new(ChannelRequest::History {
+                    supports_attachment_spans: false,
                     channel_id: ChannelId("channel".into()),
                     before: None,
                     after: Some(0),

@@ -562,6 +562,7 @@ fn channel(
 
 fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -574,6 +575,7 @@ fn post(id: &ChannelId, text: &str, intent: PostIntent) -> ChannelRequest {
     ChannelRequest::Post {
         channel_id: id.clone(),
         post: ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: text.into(),
             text: text.into(),
             intent,
@@ -1644,6 +1646,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             &registry,
             None,
             ChannelRequest::Read {
+                supports_attachment_spans: false,
                 supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
@@ -1662,6 +1665,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                 None,
                 ChannelRequest::Read {
                     supports_file_attachments: true,
+                    supports_attachment_spans: false,
                     channel_id: selector,
                     message_id,
                 },
@@ -2445,6 +2449,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
             channel_id: serde_json::from_value(user["post"]["reply_target"]["channel_id"].clone())
                 .unwrap(),
             post: ChannelPost {
+                attachment_spans: Vec::new(),
                 text: "reply sent in one call".into(),
                 idempotency_key: "singleton-reply".into(),
                 intent: PostIntent::Report,
@@ -2489,6 +2494,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &registry,
         &b,
         ChannelRequest::History {
+            supports_attachment_spans: false,
             supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,
@@ -4026,6 +4032,7 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
     AgentRequest::ChannelDirectPost {
         launch_id: launch_id.into(),
         post: Box::new(ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: key.into(),
             text: text.into(),
             intent: PostIntent::Note,

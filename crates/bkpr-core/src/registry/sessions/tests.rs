@@ -476,6 +476,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
         channel_id: channel.clone(),
         bindings: Vec::new(),
         post: ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: "lost-post".into(),
             text: "report".into(),
             intent: Default::default(),
@@ -494,6 +495,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
     };
     let Payload::Channels(ChannelResponse::History { messages, .. }) =
         receive(&mut open(ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel,
             before: None,
             after: None,

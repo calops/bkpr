@@ -2142,6 +2142,7 @@ fn channel_history_reopens_on_the_same_session_only() {
     let post = ChannelRequest::Post {
         channel_id: channel.id.clone(),
         post: ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: "review-1".into(),
             text: "Ready for review.".into(),
             intent: Default::default(),
@@ -2163,6 +2164,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         &endpoint.socket,
         &authority,
         ChannelRequest::History {
+            supports_attachment_spans: false,
             supports_file_attachments: true,
             channel_id: channel.id.clone(),
             before: None,
@@ -2199,6 +2201,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         }
     ));
     let read = ChannelRequest::Read {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: channel.id,
         message_id: message.id.clone(),

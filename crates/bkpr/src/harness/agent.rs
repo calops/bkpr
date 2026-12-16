@@ -15,7 +15,7 @@ use bkpr_protocol::{
     display::{DisplayAction, DisplayTarget},
     roles::WorkspaceRole,
 };
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -533,6 +533,7 @@ impl ChannelToolRequest {
                 after,
                 limit,
             } => ChannelRequest::History {
+                supports_attachment_spans: false,
                 supports_file_attachments: true,
                 channel_id,
                 before,
@@ -1048,38 +1049,15 @@ pub(super) fn tool_result(
         // membership or wake access into a generic launch-owned cached result.
         Ok(value) if is_channel_reply(&value) => {
             let text = if value["kind"] == "message_page" || value["post"].is_object() {
-                serde_json::to_string(&ChannelPageText(&value))
-                    .expect("serializable channel page JSON")
+                // Keep routing and labels on separate lines from bodies and paths:
+                // the harness may cap the displayed width of an individual line.
+                serde_json::to_string_pretty(&value).expect("serializable channel page JSON")
             } else {
                 value.to_string()
             };
             output::envelope(value, text, false)
         }
         result => pages.present(result, origin, authenticate),
-    }
-}
-
-struct ChannelPageText<'a>(&'a Value);
-
-impl Serialize for ChannelPageText<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let Some(fields) = self.0.as_object() else {
-            return self.0.serialize(serializer);
-        };
-        // Tool text may be clipped by the harness. Show both pages before bulky descriptors.
-        const LEAD: [&str; 4] = ["attachment_labels", "text", "post", "source"];
-        let mut map = serializer.serialize_map(Some(fields.len()))?;
-        for key in LEAD {
-            if let Some(value) = fields.get(key) {
-                map.serialize_entry(key, &ChannelPageText(value))?;
-            }
-        }
-        for (key, value) in fields {
-            if !LEAD.contains(&key.as_str()) {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
     }
 }
 
@@ -1875,19 +1853,24 @@ mod tests {
     }
 
     #[test]
-    fn channel_result_text_keeps_both_pages_ahead_of_large_descriptors() {
+    fn long_wake_pages_keep_labels_and_routing_visible() {
         let reply = json!({
             "batch_id": "wake",
             "channel_id": "channel",
             "pending_count": 1,
+            "messages": [{"id": "wake-message", "addressed": true}],
             "post": {
-                "text": "東京",
+                "text": "\\\t\"\n".repeat(1024),
                 "attachment_labels": ["[Image 1]"],
                 "attachments": [{"file": {"host_path": "p".repeat(4090)}}],
+                "next_offset": 4096,
+                "reply_target": {"channel_id": "channel", "reply_to": "wake-message"},
                 "source": {
-                    "text": "original",
+                    "text": "東京",
                     "attachment_labels": ["[File 1]"],
                     "attachments": [{"file": {"host_path": "q".repeat(4090)}}],
+                    "next_offset": 6,
+                    "reply_target": {"channel_id": "original-channel", "reply_to": "original-message"},
                 },
             },
         });
@@ -1896,8 +1879,23 @@ mod tests {
         });
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
-        assert!(text.find("[Image 1]").unwrap() < 120);
-        assert!(text.find("[File 1]").unwrap() < 120);
+        assert_eq!(result["structuredContent"], reply);
+        let visible: String = text
+            .lines()
+            .map(|line| &line[..line.floor_char_boundary(765)])
+            .collect::<Vec<_>>()
+            .join("\n");
+        for marker in [
+            "\"[Image 1]\"",
+            "\"[File 1]\"",
+            "\"id\": \"wake-message\"",
+            "\"reply_to\": \"wake-message\"",
+            "\"reply_to\": \"original-message\"",
+            "\"next_offset\": 4096",
+            "\"next_offset\": 6",
+        ] {
+            assert!(visible.contains(marker), "missing {marker}");
+        }
     }
 
     #[test]

@@ -2132,6 +2132,7 @@ impl Coordinator {
                         .checked_observation_payload_async(
                             Operation::Channels {
                                 request: ChannelRequest::Read {
+                                    supports_attachment_spans: true,
                                     supports_file_attachments: true,
                                     channel_id,
                                     message_id: message_id.clone(),
@@ -3284,7 +3285,8 @@ mod tests {
                 reply(
                     &mut stream,
                     Payload::Channels(ChannelResponse::Message {
-                        message: ChannelMessage {
+                        message: Box::new(ChannelMessage {
+                            attachment_spans: Vec::new(),
                             message: MessageSummary {
                                 id: expected.message_id,
                                 sequence,
@@ -3306,7 +3308,7 @@ mod tests {
                             text: "Ready for review?".into(),
                             attachments: Vec::new(),
                             current_delegation: None,
-                        },
+                        }),
                     }),
                 );
                 lifetime

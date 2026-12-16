@@ -620,6 +620,7 @@ fn desk_keeps_the_admitted_coordinator_in_wakes_history_and_exact_retries() {
     assert!(subscribe(&registry, &first, &first_receiver).is_null());
     assert_eq!(request(original), receipt);
     let ChannelResponse::Message { mut message } = request(ChannelRequest::Read {
+        supports_attachment_spans: false,
         channel_id: desk.clone(),
         message_id: admitted.id.clone(),
         supports_file_attachments: true,

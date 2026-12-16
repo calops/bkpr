@@ -232,6 +232,7 @@ pub async fn post_channel(
         let request = ChannelRequest::PostUser {
             channel_id: selected.id.clone(),
             post: ChannelPost {
+                attachment_spans: Vec::new(),
                 idempotency_key,
                 text,
                 intent: Default::default(),
@@ -734,6 +735,7 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
     };
     Operation::Channels {
         request: ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel_id.clone(),
             before,
             after,
@@ -1230,6 +1232,7 @@ fn project_history(
         next_before,
         next_after,
         cursor,
+        ..
     } = response
     else {
         bail!("native channel history returned an unexpected response");
@@ -1705,9 +1708,11 @@ mod tests {
         next_after: Option<u64>,
     ) -> ChannelResponse {
         ChannelResponse::History {
+            supports_attachment_spans: false,
             messages: sequences
                 .iter()
                 .map(|&sequence| ChannelMessage {
+                    attachment_spans: Vec::new(),
                     message: MessageSummary {
                         id: MessageId(format!("message-{sequence}")),
                         sequence,

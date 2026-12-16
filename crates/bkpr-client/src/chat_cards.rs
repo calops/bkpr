@@ -245,7 +245,7 @@ impl Cards {
             pointer,
             focused: self
                 .focus
-                .filter(|(target, _)| *target == key)
+                .filter(|(target, index)| *target == key && *index != REFERENCE_ACTION)
                 .map(|(_, i)| i),
             pressed: press.and_then(|(_, hit)| match hit {
                 Hit::FileAction(target, i) if target == key => Some(i),
@@ -595,6 +595,7 @@ mod tests {
         assert!(!fixture.paint.has_hit(Hit::FileAction(KEY, 0)));
 
         fixture.reset_frame();
+        fixture.paint.cards.set_focus(Some((KEY, REFERENCE_ACTION)));
         fixture.paint.button_pointer = Some((idle.outer().x, idle.outer().y));
         let next = top as u16 + tile::Dimensions::HEIGHT;
         use bkpr_tui_framework::text;

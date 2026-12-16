@@ -1,5 +1,9 @@
 use super::{Chat, Draft, Send};
-use crate::{app::composer_files::DraftFile, channel_files::TransferClient, transport::Endpoint};
+use crate::{
+    app::{chat_draft::DraftAttachment, composer_files::DraftFile},
+    channel_files::TransferClient,
+    transport::Endpoint,
+};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::{
     AttachmentId, ChannelId, ChannelRequest, MAX_ATTACHMENTS, MAX_UNPOSTED_ATTACHMENT_BYTES,
@@ -18,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub(in crate::app) struct DraftTarget {
     pub(super) channel: ChannelId,
     id: uuid::Uuid,
+    caret: usize,
 }
 
 struct Flight {
@@ -48,21 +53,23 @@ impl Drop for UploadFlight {
 
 pub(in crate::app) struct UploadJob {
     channel: ChannelId,
-    files: Vec<DraftFile>,
+    files: Vec<DraftAttachment>,
     request: ChannelRequest,
+    include_spans: bool,
     flight: Arc<Flight>,
 }
 
 impl UploadFlight {
     pub(super) fn start(
         channel: ChannelId,
-        files: &[DraftFile],
+        files: &[DraftAttachment],
         request: ChannelRequest,
+        include_spans: bool,
     ) -> (Self, UploadJob) {
         let flight = Arc::new(Flight {
             cancel: CancellationToken::new(),
             done: 0.into(),
-            total: files.iter().map(DraftFile::size).sum(),
+            total: files.iter().map(|attachment| attachment.file.size()).sum(),
             post: Mutex::new(None),
             posting: AtomicBool::new(false),
         });
@@ -74,6 +81,7 @@ impl UploadFlight {
                 channel,
                 files: files.to_vec(),
                 request,
+                include_spans,
                 flight,
             },
         )
@@ -130,7 +138,7 @@ impl UploadJob {
         post.attachments.reserve(self.files.len());
         let mut completed = 0;
         let mut published = Instant::now();
-        for file in self.files {
+        for DraftAttachment { bytes, file } in self.files {
             ensure!(!self.flight.cancel.is_cancelled(), "upload canceled");
             let id = upload(&file, &self.channel, &self.flight.cancel, &mut |bytes| {
                 if published.elapsed() >= Duration::from_millis(100) {
@@ -144,8 +152,18 @@ impl UploadJob {
             .with_context(|| format!("{}: upload failed", file.name()))?;
             completed += file.size();
             self.flight.done.store(completed, Ordering::Relaxed);
+            if self.include_spans {
+                post.attachment_spans
+                    .push(bkpr_protocol::channels::ChannelAttachmentSpan {
+                        start: bytes.start as u32,
+                        end: bytes.end as u32,
+                        attachment_id: id.clone(),
+                    });
+            }
             post.attachments.push(id);
         }
+        post.attachment_spans
+            .sort_unstable_by_key(|span| span.start);
         let mut exact = self.flight.post.lock().unwrap();
         ensure!(
             !self.flight.cancel.is_cancelled(),
@@ -191,10 +209,11 @@ impl Chat {
             return None;
         }
         let channel = &self.active.as_ref()?.id;
-        let id = self.drafts.entry(channel.clone()).or_default().id;
+        let draft = self.drafts.entry(channel.clone()).or_default();
         Some(DraftTarget {
             channel: channel.clone(),
-            id,
+            id: draft.id,
+            caret: draft.input.cursor,
         })
     }
 
@@ -219,9 +238,14 @@ impl Chat {
     }
 
     pub(in crate::app) fn begin_stage(&mut self, target: &DraftTarget) -> bool {
-        let started = self
-            .matching_draft(target)
-            .is_some_and(|draft| !std::mem::replace(&mut draft.staging, true));
+        let started = self.matching_draft(target).is_some_and(|draft| {
+            if draft.staging.is_some() {
+                false
+            } else {
+                draft.staging = Some(target.caret);
+                true
+            }
+        });
         if started {
             self.redraw_target(target);
         }
@@ -233,7 +257,7 @@ impl Chat {
             .drafts
             .get_mut(&target.channel)
             .filter(|draft| draft.id == target.id)
-            && std::mem::take(&mut draft.staging)
+            && draft.staging.take().is_some()
         {
             self.redraw_target(target);
         }
@@ -263,6 +287,7 @@ impl Chat {
         if draft
             .files
             .iter()
+            .map(|attachment| &attachment.file)
             .chain(&files)
             .map(DraftFile::size)
             .sum::<u64>()
@@ -270,9 +295,8 @@ impl Chat {
         {
             return Err("Choose attachments totaling at most 4 GiB per draft");
         }
-        draft.files.extend(files);
-        draft.completion = None;
-        draft.error = None;
+        let at = draft.staging.unwrap_or(target.caret);
+        draft.insert_attachments(at, files)?;
         self.redraw_target(target);
         Ok(())
     }

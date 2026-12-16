@@ -738,6 +738,7 @@ fn post_and_read(
             ChannelRequest::PostUser {
                 channel_id: channel.clone(),
                 post: ChannelPost {
+                    attachment_spans: Vec::new(),
                     idempotency_key: Uuid::new_v4().to_string(),
                     text: POST_TEXT.into(),
                     intent: Default::default(),
@@ -765,6 +766,7 @@ fn post_and_read(
         channel_request(
             endpoint,
             ChannelRequest::Read {
+                supports_attachment_spans: false,
                 channel_id: channel.clone(),
                 message_id: message.id.clone(),
                 supports_file_attachments: true,

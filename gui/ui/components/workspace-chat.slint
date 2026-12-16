@@ -12,7 +12,7 @@ export struct ChatBlock {
     text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
 }
 export struct ChatAttachment {
-    id: string, reference: string, image: bool, name: string, description: string, size: string, previewable: bool,
+    id: string, name: string, description: string, size: string, previewable: bool,
 }
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
@@ -88,15 +88,9 @@ component AttachmentCard inherits Rectangle {
     in property <bool> available;
     in property <bool> export-supported;
     in property <bool> transfer-active;
-    in property <bool> reveal-preview;
     private property <bool> preview-open: root.preview.attachment != "" && !root.preview.saving;
-    private property <bool> reveal-open: root.reveal-preview && root.preview-open;
     callback save();
     callback toggle();
-    callback reveal(length, length);
-    changed reveal-open => {
-        if (root.reveal-open) { root.reveal(root.absolute-position.y, root.height); }
-    }
     border-width: 1px; border-color: Theme.rule; border-radius: Theme.tile-radius;
     background: Theme.pill-tint;
     min-height: details.preferred-height;
@@ -166,9 +160,6 @@ component Post inherits VerticalLayout {
     in property <bool> transfer-active;
     callback save-attachment(string);
     callback preview-attachment(string);
-    callback reveal-attachment(length, length);
-    private property <string> reveal-preview-id;
-    changed post-id => { root.reveal-preview-id = ""; }
     spacing: 5px;
     HorizontalLayout {
         spacing: 8px;
@@ -190,39 +181,6 @@ component Post inherits VerticalLayout {
         if root.source: MessageTag { label: "Linked context"; tint: Theme.accent; }
         if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
     }
-    if root.attachments.length > 0: Flickable {
-        min-width: 0px;
-        height: references.preferred-height;
-        content-height: self.height;
-        content-width: max(self.width, references.width);
-        interactive: self.content-width > self.width;
-        references := HorizontalLayout {
-            x: 0px;
-            y: 0px;
-            width: self.preferred-width;
-            height: self.preferred-height;
-            spacing: 5px;
-            for attachment in root.attachments: PillButton {
-                caption: attachment.reference;
-                private property <bool> expanded: root.preview.attachment == attachment.id && !root.preview.saving;
-                label: attachment.reference + ": " + (attachment.previewable
-                    ? ChatFormatting.preview-label(self.expanded) : ChatFormatting.save-file-label);
-                activation-key: "reference:" + root.post-id + ":" + attachment.id;
-                icon: attachment.image ? @image-url("../icons/attachment-image.svg") : @image-url("../icons/attachment-file.svg");
-                primary: true;
-                ink: attachment.image ? Theme.info : Theme.green;
-                enabled: root.attachments-available && !root.transfer-active && (attachment.previewable || root.export-supported);
-                activated => {
-                    if attachment.previewable {
-                        root.reveal-preview-id = self.expanded ? "" : attachment.id;
-                        root.preview-attachment(attachment.id);
-                    } else {
-                        root.save-attachment(attachment.id);
-                    }
-                }
-            }
-        }
-    }
     if root.body.length > 0: VerticalLayout {
         for block in root.body: MarkdownBlock { block: block; }
     }
@@ -230,11 +188,9 @@ component Post inherits VerticalLayout {
         action-key: root.post-id + ":" + attachment.id;
         attachment: attachment; available: root.attachments-available;
         export-supported: root.export-supported; transfer-active: root.transfer-active;
-        reveal-preview: root.reveal-preview-id == attachment.id;
         save => { root.save-attachment(attachment.id); }
         preview: root.preview.attachment == attachment.id ? root.preview : {};
-        toggle => { root.reveal-preview-id = ""; root.preview-attachment(attachment.id); }
-        reveal(y, height) => { root.reveal-attachment(y, height); }
+        toggle => { root.preview-attachment(attachment.id); }
     }
 }
 
@@ -245,7 +201,6 @@ component HistoryPosts inherits VerticalLayout {
     in property <bool> export-supported;
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
-    callback reveal-attachment(length, length);
     spacing: 19px;
     for row in root.rows: Post {
         post-id: row.id;
@@ -257,7 +212,6 @@ component HistoryPosts inherits VerticalLayout {
         export-supported: root.export-supported; transfer-active: root.preview.saving && root.preview.busy;
         save-attachment(id) => { root.save-attachment(row.id, id); }
         preview-attachment(id) => { root.preview-attachment(row.id, id); }
-        reveal-attachment(y, height) => { root.reveal-attachment(y, height); }
     }
 }
 
@@ -421,17 +375,6 @@ export component WorkspaceChat inherits Rectangle {
             thread.scroll-to({ x: 0px, y: -root.observed-scroll-y }, ScrollBehavior.instant);
         } else {
             thread.content-y = root.observed-scroll-y;
-        }
-    }
-    function reveal-attachment(y: length, height: length) {
-        let top = rail.absolute-position.y + rail.height;
-        let bottom = root.absolute-position.y + root.footer-top;
-        if (y < top || y + height > bottom) {
-            let was-following = root.follow-latest;
-            root.anchor-pending = false;
-            root.follow-latest = false;
-            root.set-scroll-position(thread.content-y + top - y);
-            root.follow-latest = was-following && root.at-bottom;
         }
     }
     function apply-restored-anchor() {
@@ -604,7 +547,6 @@ export component WorkspaceChat inherits Rectangle {
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
-                    reveal-attachment(y, height) => { root.reveal-attachment(y, height); }
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
@@ -615,7 +557,6 @@ export component WorkspaceChat inherits Rectangle {
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }
-                        reveal-attachment(y, height) => { root.reveal-attachment(y, height); }
                     }
                     for item in root.samples: Post {
                         author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;

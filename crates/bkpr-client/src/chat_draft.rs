@@ -40,10 +40,16 @@ fn slash_options(value: &str) -> Option<(usize, &'static [&'static str])> {
         .then_some((start, options))
 }
 
+#[derive(Clone)]
+pub(super) struct DraftAttachment {
+    pub(super) bytes: Range<usize>,
+    pub(super) file: super::composer_files::DraftFile,
+}
+
 pub(super) struct Draft {
     pub(super) id: uuid::Uuid,
-    pub(super) files: Vec<super::composer_files::DraftFile>,
-    pub(super) staging: bool,
+    pub(super) files: Vec<DraftAttachment>,
+    pub(super) staging: Option<usize>,
     pub input: TextInput,
     mentions: Vec<Mention>,
     pub completion: Option<Completion>,
@@ -57,7 +63,7 @@ impl Default for Draft {
         Self {
             id: uuid::Uuid::new_v4(),
             files: Vec::new(),
-            staging: false,
+            staging: None,
             input: TextInput::multiline(MAX_POST_BYTES),
             mentions: Vec::new(),
             completion: None,
@@ -138,7 +144,17 @@ impl Draft {
         if !typed {
             self.completion = None;
         }
-        let Some(inserted) = self.input.insert_with_range(value) else {
+        let cursor = self.input.cursor;
+        let atomic_edge = self
+            .files
+            .iter()
+            .any(|file| file.bytes.start == cursor || file.bytes.end == cursor);
+        let inserted = if atomic_edge {
+            self.input.replace_range(cursor..cursor, value)
+        } else {
+            self.input.insert_with_range(value)
+        };
+        let Some(inserted) = inserted else {
             return false;
         };
         self.error = None;
@@ -177,7 +193,10 @@ impl Draft {
     }
 
     pub(super) fn edit(&mut self, action: EditAction) {
-        if let Some(removed) = self.input.edit_with_range(action) {
+        if let Some(removed) = self
+            .input
+            .edit_with_atomic_ranges(action, self.files.iter().map(|file| file.bytes.clone()))
+        {
             self.error = None;
             if self
                 .completion
@@ -199,17 +218,115 @@ impl Draft {
 
     fn splice(&mut self, removed: Range<usize>, inserted: usize) {
         let delta = inserted as isize - removed.len() as isize;
-        self.mentions.retain_mut(|mention| {
-            if mention.bytes.end <= removed.start {
+        let remap = |bytes: &mut Range<usize>| {
+            if bytes.end <= removed.start {
                 true
-            } else if mention.bytes.start >= removed.end {
-                mention.bytes.start = mention.bytes.start.saturating_add_signed(delta);
-                mention.bytes.end = mention.bytes.end.saturating_add_signed(delta);
+            } else if bytes.start >= removed.end {
+                bytes.start = bytes.start.saturating_add_signed(delta);
+                bytes.end = bytes.end.saturating_add_signed(delta);
                 true
             } else {
                 false
             }
-        });
+        };
+        self.mentions
+            .retain_mut(|mention| remap(&mut mention.bytes));
+        let before = self.files.len();
+        self.files.retain_mut(|file| remap(&mut file.bytes));
+        if self.files.len() != before {
+            // The eight-slot limit keeps every ordinal one byte.
+            for (slot, file) in self.files.iter().enumerate() {
+                let digit = file.bytes.end - 2;
+                let label = file.file.caption(slot);
+                self.input
+                    .value
+                    .replace_range(digit..digit + 1, &label[label.len() - 2..label.len() - 1]);
+            }
+        }
+        if let Some(anchor) = &mut self.staging {
+            *anchor = if *anchor >= removed.end {
+                anchor.saturating_add_signed(delta)
+            } else {
+                (*anchor).min(removed.start)
+            };
+        }
+    }
+
+    pub(super) fn remove_attachment(&mut self, index: usize) {
+        let Some(file) = self.files.get(index) else {
+            return;
+        };
+        let bytes = file.bytes.clone();
+        let cursor = self.input.cursor;
+        self.input.replace_range(bytes.clone(), "");
+        self.input.cursor = if cursor >= bytes.end {
+            cursor - bytes.len()
+        } else {
+            cursor.min(bytes.start)
+        };
+        self.splice(bytes, 0);
+        self.error = None;
+        self.completion = None;
+    }
+
+    pub(super) fn clear_attachments(&mut self) {
+        while let Some(last) = self.files.len().checked_sub(1) {
+            self.remove_attachment(last);
+        }
+    }
+
+    pub(super) fn insert_attachments(
+        &mut self,
+        at: usize,
+        files: Vec<super::composer_files::DraftFile>,
+    ) -> Result<(), &'static str> {
+        let mut text = String::new();
+        let mut staged = Vec::with_capacity(files.len());
+        for (index, file) in files.into_iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            let start = at + text.len();
+            text.push_str(&file.caption(self.files.len() + index));
+            staged.push(DraftAttachment {
+                bytes: start..at + text.len(),
+                file,
+            });
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let cursor = self.input.cursor;
+        let Some(inserted) = self.input.replace_range(at..at, &text) else {
+            return Err("Not enough space in the message to insert the attachment");
+        };
+        self.splice(at..at, inserted.len());
+        self.input.cursor = cursor + if cursor >= at { inserted.len() } else { 0 };
+        self.files.extend(staged);
+        self.completion = None;
+        self.error = None;
+        Ok(())
+    }
+
+    fn units(&self) -> impl Iterator<Item = (usize, &str)> {
+        let text = &self.input.value;
+        let mut offset = 0;
+        std::iter::from_fn(move || {
+            let next = self
+                .files
+                .iter()
+                .filter(|file| file.bytes.start >= offset)
+                .min_by_key(|file| file.bytes.start);
+            let unit = if let Some(file) = next.filter(|file| file.bytes.start == offset) {
+                &text[file.bytes.clone()]
+            } else {
+                let end = next.map_or(text.len(), |file| file.bytes.start);
+                text[offset..end].graphemes(true).next()?
+            };
+            let start = offset;
+            offset += unit.len();
+            Some((start, unit))
+        })
     }
 
     fn query(&self) -> Option<&str> {
@@ -441,6 +558,7 @@ impl Draft {
         }
         mention_spans.sort_unstable_by_key(|span| span.start);
         let post = ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: uuid::Uuid::new_v4().to_string(),
             text: self.input.value.clone(),
             intent: PostIntent::Note,
@@ -483,7 +601,7 @@ impl Draft {
         }
         let mut lines = 1usize;
         let mut width = 0usize;
-        for value in self.input.value.graphemes(true) {
+        for (_, value) in self.units() {
             if value == "\n" {
                 lines += 1;
                 if lines > maximum {
@@ -510,7 +628,7 @@ impl Draft {
         let mut lines = Vec::new();
         let mut start = 0;
         let mut width = 0;
-        for (index, value) in self.input.value.grapheme_indices(true) {
+        for (index, value) in self.units() {
             if value == "\n" {
                 lines.push(start..index);
                 start = index + 1;
@@ -545,7 +663,7 @@ impl Draft {
         let mut lines = 1usize;
         let mut caret_line = 0usize;
         let mut width = 0usize;
-        for (index, value) in self.input.value.grapheme_indices(true) {
+        for (index, value) in self.units() {
             if value == "\n" {
                 lines += 1;
                 if index < caret {
@@ -603,7 +721,11 @@ impl Draft {
                     .next_back()
                     .map_or(0, |(offset, _)| offset);
         }
-        self.input.cursor = cursor;
+        self.input.cursor = self
+            .files
+            .iter()
+            .find(|file| file.bytes.start < cursor && cursor < file.bytes.end)
+            .map_or(cursor, |file| file.bytes.start);
         self.completion = None;
     }
 

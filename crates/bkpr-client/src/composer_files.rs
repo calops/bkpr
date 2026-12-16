@@ -73,6 +73,28 @@ impl DraftFile {
     pub(super) fn name(&self) -> &str {
         &self.0.name
     }
+    pub(super) fn attachment_kind(&self) -> bkpr_protocol::channels::AttachmentKind {
+        use bkpr_protocol::channels::AttachmentKind;
+        if self
+            .0
+            .mime
+            .split_once('/')
+            .is_some_and(|(family, _)| family.eq_ignore_ascii_case("image"))
+        {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        }
+    }
+
+    pub(super) fn caption(&self, slot: usize) -> String {
+        let kind = match self.attachment_kind() {
+            bkpr_protocol::channels::AttachmentKind::Image => "Image",
+            bkpr_protocol::channels::AttachmentKind::File => "File",
+        };
+        format!("[{kind} {}]", slot + 1)
+    }
+
     pub(super) fn size(&self) -> u64 {
         self.0.size
     }

@@ -33,6 +33,7 @@ pub const CAP_DISPLAY_ACCESS: u64 = 256;
 pub(super) const CAP_DISPLAY_WHEEL_NOTCH: u64 = 512;
 pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
 pub(super) const CAP_CURATED_USAGE: u64 = 2048;
+pub(super) const CAP_CHANNEL_ATTACHMENT_SPANS: u64 = 8192;
 
 #[cfg(test)]
 mod curated_usage_tests {
@@ -105,6 +106,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_DISPLAY_WHEEL_NOTCH
             | CAP_CHANNEL_REPLY_ACK
             | CAP_CURATED_USAGE
+            | CAP_CHANNEL_ATTACHMENT_SPANS
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -254,7 +256,12 @@ fn post_capabilities(post: g::ChannelPostRef<'_>) -> u64 {
     } else {
         CAP_CHANNEL_REPLY_ACK
     };
-    source | reply_ack
+    let spans = if matches!(post.attachment_spans(), Ok(None)) {
+        0
+    } else {
+        CAP_CHANNEL_ATTACHMENT_SPANS
+    };
+    source | reply_ack | spans
 }
 
 /// Read one owned payload after admitting its header; reject truncation or allocation failure.

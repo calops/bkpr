@@ -272,6 +272,72 @@ pub struct ChannelResolvedMentionSpan {
     pub participant: Participant,
 }
 
+/// An inline caption for one committed attachment, never authority to access a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelAttachmentSpan {
+    /// Inclusive UTF-8 byte offset in the original body.
+    pub start: u32,
+    /// Exclusive UTF-8 byte offset in the original body.
+    pub end: u32,
+    /// Exact entry in the same post's attachment list.
+    pub attachment_id: AttachmentId,
+}
+
+impl ChannelAttachmentSpan {
+    /// Validate bounded, unique, ordered spans against the body and its authorized file references.
+    pub fn validate_all(
+        spans: &[Self],
+        text: &str,
+        attachments: &[AttachmentId],
+        mentions: impl Iterator<Item = (u32, u32)> + Clone,
+    ) -> Result<()> {
+        ensure!(
+            spans.len() <= MAX_ATTACHMENTS,
+            "too many inline attachment spans"
+        );
+        let mut end = 0;
+        for (index, span) in spans.iter().enumerate() {
+            ensure!(
+                span.start >= end
+                    && span.start < span.end
+                    && text.get(span.start as usize..span.end as usize).is_some(),
+                "invalid inline attachment span"
+            );
+            let slot = attachments
+                .iter()
+                .position(|id| id == &span.attachment_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("inline attachment must reference a file in this post")
+                })?;
+            ensure!(
+                !spans[..index]
+                    .iter()
+                    .any(|other| other.attachment_id == span.attachment_id),
+                "duplicate inline attachment"
+            );
+            let caption = &text[span.start as usize..span.end as usize];
+            let number = b'1' + slot as u8;
+            ensure!(
+                caption
+                    .as_bytes()
+                    .strip_prefix(b"[Image ")
+                    .or_else(|| caption.as_bytes().strip_prefix(b"[File "))
+                    == Some(&[number, b']']),
+                "inline attachment must annotate its numbered caption"
+            );
+            ensure!(
+                !mentions
+                    .clone()
+                    .any(|(start, end)| start < span.end && end > span.start),
+                "inline attachments cannot overlap mentions"
+            );
+            end = span.end;
+        }
+        Ok(())
+    }
+}
+
 /// A post retry is equivalent only when its authenticated author, channel and every field match.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +361,9 @@ pub struct ChannelPost {
     /// Sorted nonoverlapping display annotations for entries in `mentions`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mention_spans: Vec<ChannelMentionSpan>,
+    /// Optional positioned captions in the original body, sorted by byte offset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_spans: Vec<ChannelAttachmentSpan>,
     /// Optional context link; posting does not resolve or verify the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Box<ChannelSource>>,
@@ -320,6 +389,12 @@ impl ChannelPost {
             valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
         }
         valid_references(&self.mentions, self.reply_to.as_ref(), &self.attachments)?;
+        ChannelAttachmentSpan::validate_all(
+            &self.attachment_spans,
+            &self.text,
+            &self.attachments,
+            self.mention_spans.iter().map(|span| (span.start, span.end)),
+        )?;
         valid_mention_spans(
             self.mention_spans
                 .iter()
@@ -753,6 +828,9 @@ pub struct ChannelMessage {
     pub text: String,
     /// Metadata for the attachment references in `message`, in the same order.
     pub attachments: Vec<AttachmentDescriptor>,
+    /// Validated inline captions from the exact authored body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_spans: Vec<ChannelAttachmentSpan>,
     /// Exact historical tenure still current in the viewing workspace at admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_delegation: Option<crate::roles::RoleGrantId>,
@@ -793,6 +871,11 @@ impl ChannelMessage {
                 holder.id.as_ref().len() + holder.display_name.len()
             })
             + self.current_delegation.as_ref().map_or(0, |id| id.0.len())
+            + self
+                .attachment_spans
+                .iter()
+                .map(|span| size_of::<u32>() * 2 + span.attachment_id.as_ref().len())
+                .sum::<usize>()
             + message
                 .attachments
                 .iter()
@@ -822,7 +905,15 @@ impl ChannelMessage {
                     .all(|(descriptor, id)| descriptor.id == *id),
             "channel attachment descriptors do not match post references"
         );
-        Ok(())
+        ChannelAttachmentSpan::validate_all(
+            &self.attachment_spans,
+            &self.text,
+            &self.message.attachments,
+            self.message
+                .mention_spans
+                .iter()
+                .map(|span| (span.start, span.end)),
+        )
     }
 }
 
@@ -930,6 +1021,9 @@ pub enum ChannelRequest {
         /// Opt in to bulk file descriptors, which legacy decoders cannot read.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_file_attachments: bool,
+        /// Request positioned attachment metadata without requiring an upgrade.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_attachment_spans: bool,
     },
     /// Read one message, without moving the caller's read position.
     Read {
@@ -940,6 +1034,9 @@ pub enum ChannelRequest {
         /// Opt in to bulk file descriptors, which legacy decoders cannot read.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_file_attachments: bool,
+        /// Request positioned attachment metadata without requiring an upgrade.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_attachment_spans: bool,
     },
     /// Advance this participant's read position, independent of notification delivery.
     MarkRead {
@@ -1144,11 +1241,14 @@ pub enum ChannelResponse {
         next_after: Option<u64>,
         /// Subscribe after this position to reconcile changes since this snapshot.
         cursor: ChannelCursor,
+        /// This daemon can commit positioned attachments; sent only to opted-in readers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_attachment_spans: bool,
     },
     /// One retained post ready to render.
     Message {
         /// Original body, committed metadata and lightweight attachment descriptors.
-        message: ChannelMessage,
+        message: Box<ChannelMessage>,
     },
     /// Confirm the effective read position for the authenticated participant.
     ReadPosition {

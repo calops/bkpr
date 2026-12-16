@@ -135,11 +135,15 @@ pub struct RowView<'a, 'layout> {
 impl<'a, 'layout> RowView<'a, 'layout> {
     /// Printable runs in display order without copying text or allocating run storage.
     pub fn runs(self) -> impl Iterator<Item = Run<'a>> {
-        self.line.into_iter().flat_map(LineView::runs).chain(
-            self.cells
-                .iter()
-                .flat_map(move |cell| cell.runs(self.document)),
-        )
+        self.line
+            .into_iter()
+            .flat_map(LineView::runs)
+            .chain(
+                self.cells
+                    .iter()
+                    .flat_map(move |cell| cell.runs(self.document)),
+            )
+            .flat_map(move |run| self.document.split_atom_runs(run))
     }
 
     /// Fill a code row's complete rectangle using the shared recessed panel style.
@@ -225,6 +229,13 @@ pub struct Document {
     tables: Vec<table::Table>,
     images: Vec<ImageLink>,
     hyperlinks: Vec<String>,
+    atoms: Vec<InlineAtom>,
+}
+
+#[derive(Debug)]
+struct InlineAtom {
+    text: Range<usize>,
+    source: Range<usize>,
 }
 
 /// An inert Markdown image destination; clients resolve only authorized resources.
@@ -248,6 +259,59 @@ impl Document {
     /// Unknown languages retain their literal code and supplied language label.
     pub fn parse_highlighted(source: &str) -> Self {
         Self::parse_with_syntax(source, true)
+    }
+
+    /// Parse Markdown with atomic ASCII captions at exact, sorted source byte ranges.
+    /// Keep a caption literal even where its brackets would otherwise parse as Markdown.
+    /// Captions in non-display syntax keep their ordinary attachment cards.
+    pub fn parse_highlighted_with_atoms(source: &str, ranges: &[Range<usize>]) -> Self {
+        if ranges.is_empty() {
+            return Self::parse_highlighted(source);
+        }
+        let mut masked = source.to_owned();
+        let mut previous = 0;
+        for range in ranges {
+            if range.start < previous
+                || !source.get(range.clone()).is_some_and(|text| {
+                    !text.is_empty() && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+                })
+            {
+                return Self::parse_highlighted(source);
+            }
+            masked.replace_range(range.clone(), &"X".repeat(range.len()));
+            previous = range.end;
+        }
+        let mut document = Self::parse_highlighted(&masked);
+        if !document.restore_atoms(source, ranges) {
+            // Masking may change hidden destinations, not just displayed text.
+            // Keep the original Markdown and attach only provably visible captions.
+            document = Self::parse_highlighted(source);
+            document.restore_atoms(source, ranges);
+        }
+        document
+    }
+
+    fn restore_atoms(&mut self, source: &str, ranges: &[Range<usize>]) -> bool {
+        let mut complete = true;
+        for range in ranges {
+            let Some(text_start) = self.spans.iter().find_map(|span| {
+                let from = span.source?;
+                (from <= range.start && range.end <= from + span.text.len())
+                    .then(|| span.text.start + range.start - from)
+            }) else {
+                complete = false;
+                continue;
+            };
+            let text = text_start..text_start + range.len();
+            self.text
+                .replace_range(text.clone(), &source[range.clone()]);
+            self.atoms.push(InlineAtom {
+                text,
+                source: range.clone(),
+            });
+        }
+        self.atoms.sort_unstable_by_key(|atom| atom.text.start);
+        complete
     }
 
     fn parse_with_syntax(source: &str, highlight: bool) -> Self {
@@ -456,6 +520,7 @@ impl Document {
             logical.verbatim,
             start,
             spans,
+            &self.atoms,
         );
         (
             RowRange {
@@ -553,6 +618,38 @@ impl Document {
         }
     }
 
+    fn split_atom_runs<'a>(&'a self, run: Run<'a>) -> impl Iterator<Item = Run<'a>> {
+        let mut offset = 0;
+        std::iter::from_fn(move || {
+            if offset == run.text.len() {
+                return None;
+            }
+            let start = offset;
+            let end = run.source.as_ref().map_or(run.text.len(), |source| {
+                let at = source.start + offset;
+                let next = self.atoms.partition_point(|atom| atom.source.end <= at);
+                self.atoms.get(next).map_or(run.text.len(), |atom| {
+                    let boundary = if atom.source.start <= at {
+                        atom.source.end
+                    } else {
+                        atom.source.start
+                    };
+                    (boundary - source.start).min(run.text.len())
+                })
+            });
+            offset = end;
+            Some(Run {
+                text: &run.text[start..end],
+                style: run.style,
+                source: run
+                    .source
+                    .as_ref()
+                    .map(|source| source.start + start..source.start + end),
+                hyperlink: run.hyperlink,
+            })
+        })
+    }
+
     fn link_target(&self, index: Option<usize>) -> Option<&str> {
         index.map(|index| self.hyperlinks[index].as_str())
     }
@@ -602,7 +699,14 @@ struct Cut {
     replace: bool,
 }
 
-fn row_cut(rest: &str, columns: usize, verbatim: bool, start: usize, mut spans: &[Span]) -> Cut {
+fn row_cut(
+    rest: &str,
+    columns: usize,
+    verbatim: bool,
+    start: usize,
+    mut spans: &[Span],
+    atoms: &[InlineAtom],
+) -> Cut {
     let breakable = |offset, glyph: &str, spans: &mut &[Span]| {
         !verbatim && glyph == " " && !span_at(spans, start + offset).style.inline_code
     };
@@ -610,7 +714,39 @@ fn row_cut(rest: &str, columns: usize, verbatim: bool, start: usize, mut spans: 
     let mut cell_bytes = 0;
     let mut word_break: Option<(usize, usize)> = None;
     let mut in_space = false;
-    let mut glyphs = rest.grapheme_indices(true);
+    let mut offset = 0;
+    let mut atoms = &atoms[atoms.partition_point(|atom| atom.text.start < start)..];
+    let mut chunk = "".grapheme_indices(true);
+    let mut chunk_start = 0;
+    let mut glyphs = std::iter::from_fn(|| {
+        loop {
+            if let Some((byte, glyph)) = chunk.next() {
+                return Some((chunk_start + byte, glyph));
+            }
+            if offset == rest.len() {
+                return None;
+            }
+            let atom = atoms
+                .first()
+                .filter(|atom| atom.text.end - start <= rest.len());
+            if let Some(atom) = atom.filter(|atom| atom.text.start - start == offset) {
+                let from = offset;
+                offset = atom.text.end - start;
+                atoms = &atoms[1..];
+                let text = &rest[from..offset];
+                if text.width() <= columns {
+                    return Some((from, text));
+                }
+                // A caption wider than the viewport must remain readable as text.
+                chunk_start = from;
+                chunk = text.grapheme_indices(true);
+            } else {
+                chunk_start = offset;
+                offset = atom.map_or(rest.len(), |atom| atom.text.start - start);
+                chunk = rest[chunk_start..offset].grapheme_indices(true);
+            }
+        }
+    });
     while let Some((offset, glyph)) = glyphs.next() {
         let cells = glyph.width();
         // A canonical cell accepts at most 8192 text bytes, including any

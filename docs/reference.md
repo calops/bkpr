@@ -1609,8 +1609,14 @@ Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 
-**Posted files.** Files in one message sit side by side and wrap at the width
-of the conversation. Each card shows the filename, media type and readable size,
+**Posted files.** Attach inserts an inline `[Image N]` or `[File N]` at the
+caret. Arrow keys move over it; deleting it removes the pending file. The
+staged-file picker removes the same item. Posted references appear where they
+were inserted and open the exact attachment. Typed lookalikes are ordinary
+text. Older endpoints show the caption as text and retain the file's card.
+
+Files in one message sit side by side and wrap at the width of the
+conversation. Each card shows the filename, media type and readable size,
 never a snapshot path. A file without a PNG thumbnail shows its filetype icon
 in the preview slot. Terminals that demonstrate text scaling use a three-row
 icon, or a two-row icon when only that fits. Other terminals show the ordinary

@@ -373,6 +373,7 @@ pub(super) enum Completion {
     History {
         entries: Vec<view::Entry>,
         older: bool,
+        supports_attachment_spans: bool,
     },
 }
 
@@ -406,6 +407,7 @@ impl Job {
             ChannelResponse::History {
                 messages,
                 next_before,
+                supports_attachment_spans,
                 ..
             } => Completion::History {
                 entries: {
@@ -416,6 +418,7 @@ impl Job {
                         .collect()
                 },
                 older: next_before.is_some(),
+                supports_attachment_spans,
             },
             response => Completion::Response(response),
         })
@@ -460,6 +463,7 @@ impl Feedback {
 
 #[derive(Default)]
 pub(super) struct Chat {
+    supports_attachment_spans: bool,
     catalog: HashMap<ChannelId, ChannelSummary>,
     catalog_ready: bool,
     attention: HashMap<String, usize>,
@@ -806,7 +810,7 @@ impl Chat {
             && let Some(draft) = self.drafts.get_mut(&summary.id)
             && !draft.files.is_empty()
         {
-            draft.files.clear();
+            draft.clear_attachments();
             if self
                 .active
                 .as_ref()
@@ -1243,8 +1247,7 @@ impl Chat {
         if let Some(draft) = self.draft()
             && index < draft.files.len()
         {
-            draft.files.remove(index);
-            draft.error = None;
+            draft.remove_attachment(index);
             self.file_cursor = draft.files.len().checked_sub(1).map(|last| index.min(last));
             self.invalidate_file_buttons();
             self.redraw();
@@ -1413,9 +1416,9 @@ impl Chat {
             ChatAction::MarkRead => !read_only && self.active.is_some(),
             ChatAction::Attach => {
                 self.can_target_draft(read_only)
-                    && self
-                        .current_draft()
-                        .is_none_or(|draft| !draft.staging && draft.files.len() < MAX_ATTACHMENTS)
+                    && self.current_draft().is_none_or(|draft| {
+                        draft.staging.is_none() && draft.files.len() < MAX_ATTACHMENTS
+                    })
             }
             ChatAction::MoveFile(_) | ChatAction::RemoveFile => {
                 self.can_target_draft(read_only)
@@ -1437,7 +1440,9 @@ impl Chat {
                 self.writable(read_only)
                     && send.is_none()
                     && !self.completing()
-                    && self.current_draft().is_none_or(|draft| !draft.staging)
+                    && self
+                        .current_draft()
+                        .is_none_or(|draft| draft.staging.is_none())
             }
             ChatAction::Newline | ChatAction::Edit(_) => self.writable(read_only) && send.is_none(),
             ChatAction::Choose if !self.channel_chooser && self.completing() => {
@@ -1639,15 +1644,23 @@ impl Chat {
         let Some(draft) = self.matching_draft(target) else {
             return false;
         };
+        let files = draft.files.len();
         for edit in edits {
             edit.apply(draft);
         }
+        let removed = draft.files.len() != files;
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.id == target.channel)
         {
-            self.redraw_composer();
+            if removed {
+                self.file_cursor = None;
+                self.invalidate_file_buttons();
+                self.redraw();
+            } else {
+                self.redraw_composer();
+            }
         }
         true
     }
@@ -1759,8 +1772,15 @@ impl Chat {
             }
             Some(Action::Chat(ChatAction::Edit(edit))) => {
                 if let Some(draft) = self.draft() {
+                    let files = draft.files.len();
                     draft.edit(edit);
-                    self.redraw_composer();
+                    if draft.files.len() != files {
+                        self.file_cursor = None;
+                        self.invalidate_file_buttons();
+                        self.redraw();
+                    } else {
+                        self.redraw_composer();
+                    }
                 }
             }
             Some(Action::Chat(ChatAction::Choose)) if !self.channel_chooser => {
@@ -1909,7 +1929,7 @@ impl Chat {
             None if retry => return Effect::None,
             None => {
                 let draft = self.drafts.entry(id.clone()).or_default();
-                if draft.staging {
+                if draft.staging.is_some() {
                     draft.error = Some("Wait for the attachment selection before sending".into());
                     return Effect::None;
                 }
@@ -1947,7 +1967,12 @@ impl Chat {
             }
         };
         if !retry && let Some(draft) = self.drafts.get(&id).filter(|d| !d.files.is_empty()) {
-            let (flight, job) = UploadFlight::start(id.clone(), &draft.files, request);
+            let (flight, job) = UploadFlight::start(
+                id.clone(),
+                &draft.files,
+                request,
+                self.supports_attachment_spans,
+            );
             self.sends.insert(id.clone(), Send::Uploading(flight));
             return Effect::Submit(JobKind::Send(id), Job::Upload(job));
         }
@@ -2188,6 +2213,7 @@ impl Chat {
                 return Some((
                     JobKind::History { epoch, load },
                     Job::Request(ChannelRequest::History {
+                        supports_attachment_spans: true,
                         supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
@@ -2363,7 +2389,6 @@ impl Chat {
             });
         }
         if let JobKind::SelectDraftFile(target) = kind {
-            self.end_stage(&target);
             let failed = match result {
                 Ok(Completion::DraftFile(file)) => self
                     .stage_files(&target, vec![file])
@@ -2372,6 +2397,7 @@ impl Chat {
                 Err(error) => Some(format!("Couldn't select file: {}", error_text(&error))),
                 Ok(_) => Some("Couldn't select file: unexpected worker response".into()),
             };
+            self.end_stage(&target);
             if let Some(error) = failed {
                 self.draft_failure(&target, error);
             }
@@ -2386,7 +2412,12 @@ impl Chat {
                     active.history.load = None;
                 }
                 match result {
-                    Ok(Completion::History { entries, older }) => {
+                    Ok(Completion::History {
+                        entries,
+                        older,
+                        supports_attachment_spans,
+                    }) => {
+                        self.supports_attachment_spans |= supports_attachment_spans;
                         active.history.apply(load, entries, older)
                     }
                     Err(error) => active.history.error = Some(error_text(&error)),
@@ -2593,8 +2624,11 @@ impl Chat {
                             }
                             if let Some(draft) = self.drafts.get_mut(&channel) {
                                 draft.error = Some(
-                                    if let Some(file) =
-                                        draft.files.iter().find(|file| file.needs_reselection())
+                                    if let Some(file) = draft
+                                        .files
+                                        .iter()
+                                        .map(|attachment| &attachment.file)
+                                        .find(|file| file.needs_reselection())
                                     {
                                         format!(
                                             "Remove the file, then use Attach again · {} changed or is unavailable",
@@ -2893,6 +2927,7 @@ pub(super) mod tests {
             .map(|_| super::super::composer_files::DraftFile::select(large.path()).unwrap())
             .collect();
         chat.stage_files(&target, files).unwrap();
+        let body = chat.drafts[&id].input.value.clone();
 
         let mut spool = super::super::composer_files::Spool::new().unwrap();
         spool.write_chunk(b"x").unwrap();
@@ -2901,7 +2936,59 @@ pub(super) mod tests {
             .unwrap();
         assert!(chat.stage_files(&target, vec![extra]).is_err());
         assert_eq!(chat.drafts[&id].files.len(), count);
-        assert_eq!(chat.drafts[&id].input.value, "keep the draft caption");
+        assert_eq!(chat.drafts[&id].input.value, body);
+    }
+
+    #[test]
+    fn positioned_draft_files_share_exact_caret_edits_and_send_slots() {
+        let (mut chat, _) = open_chat();
+        chat.supports_attachment_spans = true;
+        chat.paste("前:  後 [File 1]", false);
+        chat.draft().unwrap().input.cursor = "前: ".len();
+        let target = chat.draft_target(false).unwrap();
+        assert!(chat.begin_stage(&target));
+        chat.draft().unwrap().input.cursor = 0;
+        chat.paste("é ", false);
+        let file = |name: &str| {
+            let mut spool = super::super::composer_files::Spool::new().unwrap();
+            spool.write_chunk(b"attachment fixture").unwrap();
+            spool.finish(name.into(), "text/plain".into()).unwrap()
+        };
+        chat.stage_files(&target, vec![file("first"), file("second")])
+            .unwrap();
+        chat.end_stage(&target);
+        let draft = chat.draft().unwrap();
+        assert_eq!(draft.input.value, "é 前: [File 1] [File 2] 後 [File 1]");
+        assert_eq!(draft.input.cursor, "é ".len());
+        draft.input.cursor = draft.files[0].bytes.end;
+        draft.edit(EditAction::Backspace);
+        assert_eq!(draft.input.value, "é 前:  [File 1] 後 [File 1]");
+        assert_eq!(draft.files[0].file.name(), "second");
+        let Effect::Submit(_, Job::Upload(job)) = chat.send(false) else {
+            panic!("expected exactly the surviving attachment to upload");
+        };
+        let request = job
+            .prepare_post_with(
+                || {},
+                |file, _, _, _| {
+                    assert_eq!(file.name(), "second");
+                    Ok(AttachmentId("exact-second-file".into()))
+                },
+            )
+            .unwrap();
+        let ChannelRequest::PostUser { post, .. } = request else {
+            panic!("expected a user post")
+        };
+        assert_eq!(post.attachments, [AttachmentId("exact-second-file".into())]);
+        let [span] = post.attachment_spans.as_slice() else {
+            panic!("expected only the real caption to be bound")
+        };
+        assert_eq!(span.start as usize, "é 前:  ".len());
+        assert_eq!(
+            &post.text[span.start as usize..span.end as usize],
+            "[File 1]"
+        );
+        assert_eq!(span.attachment_id, post.attachments[0]);
     }
 
     #[test]
@@ -2964,7 +3051,7 @@ pub(super) mod tests {
                 "coordinator caption"
             );
             assert_eq!(chat.drafts[&other_id].files.len(), 1);
-            assert_eq!(chat.drafts[&other_id].input.value, "other draft");
+            assert_eq!(chat.drafts[&other_id].input.value, "other draft[File 1]");
             assert!(matches!(
                 &chat.sends[&coordinator_id],
                 Send::Unknown(original) if original == &request
@@ -3231,7 +3318,7 @@ pub(super) mod tests {
             .unwrap();
         chat.end_stage(&target);
         chat.stage_files(&target, vec![file]).unwrap();
-        assert_eq!(chat.drafts[&id].files[0].size(), 8);
+        assert_eq!(chat.drafts[&id].files[0].file.size(), 8);
         assert!(chat.drafts[&other_id].files.is_empty());
         assert_eq!(chat.drafts[&other_id].input.value, "untouched");
         chat.select(id.clone());
@@ -3345,6 +3432,7 @@ pub(super) mod tests {
         history.entries.push_back(view::Entry::new(
             CopyAction::Save,
             ChannelMessage {
+                attachment_spans: Vec::new(),
                 message,
                 text: "original message".into(),
                 attachments: vec![file],
@@ -3417,6 +3505,7 @@ pub(super) mod tests {
                     .push_front(view::Entry::new(
                         CopyAction::Save,
                         ChannelMessage {
+                            attachment_spans: Vec::new(),
                             message: posted(41),
                             text: "different message".into(),
                             attachments: Vec::new(),
@@ -3464,6 +3553,7 @@ pub(super) mod tests {
                     entries: vec![view::Entry::new(
                         CopyAction::Save,
                         ChannelMessage {
+                            attachment_spans: Vec::new(),
                             message,
                             text: "Preview".into(),
                             attachments: vec![AttachmentDescriptor {
@@ -3477,6 +3567,7 @@ pub(super) mod tests {
                         }
                     )],
                     older: false,
+                    supports_attachment_spans: false,
                 }),
             )
             .is_none()
@@ -3667,6 +3758,7 @@ pub(super) mod tests {
         let entry = view::Entry::new(
             CopyAction::Save,
             ChannelMessage {
+                attachment_spans: Vec::new(),
                 message: posted(5),
                 text: "older".into(),
                 attachments: Vec::new(),
@@ -3676,6 +3768,7 @@ pub(super) mod tests {
         let page = Completion::History {
             entries: vec![entry],
             older: true,
+            supports_attachment_spans: false,
         };
         assert!(chat.complete(&key, Ok(page)).is_none());
         assert!(chat.next_job(false).is_none());

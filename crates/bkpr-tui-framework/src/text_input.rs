@@ -132,14 +132,58 @@ impl TextInput {
     /// Applies an action and returns the exact removed byte range in the old
     /// value. Navigation and empty deletions return `None`.
     pub fn edit_with_range(&mut self, action: EditAction) -> Option<Range<usize>> {
-        self.cursor = self.normalized_cursor();
+        self.edit_with_atomic_ranges(action, std::iter::empty())
+    }
+
+    /// Edit without splitting caller-owned tokens. Ranges must be disjoint, nonempty
+    /// UTF-8 ranges in the current value. Navigation skips token interiors;
+    /// deleting any part deletes the whole token.
+    pub fn edit_with_atomic_ranges(
+        &mut self,
+        action: EditAction,
+        atoms: impl Iterator<Item = Range<usize>> + Clone,
+    ) -> Option<Range<usize>> {
+        if !atoms
+            .clone()
+            .any(|atom| self.cursor == atom.start || self.cursor == atom.end)
+        {
+            self.cursor = self.normalized_cursor();
+        }
         let at = self.cursor;
+        let previous = || {
+            let atom = atoms
+                .clone()
+                .filter(|atom| atom.end <= at)
+                .max_by_key(|atom| atom.end);
+            if let Some(atom) = atom.as_ref().filter(|atom| atom.end == at) {
+                return atom.start;
+            }
+            let start = atom.map_or(0, |atom| atom.end);
+            self.value[start..at]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(start, |(i, _)| start + i)
+        };
+        let next = || {
+            let atom = atoms
+                .clone()
+                .filter(|atom| atom.start >= at)
+                .min_by_key(|atom| atom.start);
+            if let Some(atom) = atom.as_ref().filter(|atom| atom.start == at) {
+                return atom.end;
+            }
+            let end = atom.map_or(self.value.len(), |atom| atom.start);
+            self.value[at..end]
+                .graphemes(true)
+                .next()
+                .map_or(end, |glyph| at + glyph.len())
+        };
         let mut removed = None;
         match action {
             EditAction::Home => self.cursor = self.line_start(),
             EditAction::End => self.cursor = self.line_end(),
-            EditAction::Left => self.cursor = self.previous_boundary(),
-            EditAction::Right => self.cursor = self.next_boundary(),
+            EditAction::Left => self.cursor = previous(),
+            EditAction::Right => self.cursor = next(),
             EditAction::WordLeft => self.cursor = self.word_start(0),
             EditAction::WordRight => {
                 self.cursor = word_edge(
@@ -149,8 +193,8 @@ impl TextInput {
                     self.value.len(),
                 );
             }
-            EditAction::Backspace => removed = Some(self.previous_boundary()..at),
-            EditAction::Delete => removed = Some(at..self.next_boundary()),
+            EditAction::Backspace => removed = Some(previous()..at),
+            EditAction::Delete => removed = Some(at..next()),
             EditAction::DeletePreviousWord => {
                 let line = self.line_start();
                 let first = if at == line && line > 0 {
@@ -170,9 +214,28 @@ impl TextInput {
                 removed = Some(0..self.value.len());
             }
         }
-        let removed = removed.filter(|range| !range.is_empty())?;
-        self.replace_bytes(removed.clone(), "");
-        Some(removed)
+        if let Some(mut range) = removed.filter(|range| !range.is_empty()) {
+            for atom in atoms {
+                if atom.start < range.end && atom.end > range.start {
+                    range.start = range.start.min(atom.start);
+                    range.end = range.end.max(atom.end);
+                }
+            }
+            self.replace_bytes(range.clone(), "");
+            Some(range)
+        } else {
+            for atom in atoms {
+                if atom.start < self.cursor && self.cursor < atom.end {
+                    self.cursor = if self.cursor < at {
+                        atom.start
+                    } else {
+                        atom.end
+                    };
+                    break;
+                }
+            }
+            None
+        }
     }
 
     fn replace_bytes(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
@@ -204,18 +267,6 @@ impl TextInput {
         )
     }
 
-    fn previous_boundary(&self) -> usize {
-        self.value[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-    fn next_boundary(&self) -> usize {
-        self.value[self.cursor..]
-            .graphemes(true)
-            .next()
-            .map_or(self.value.len(), |g| self.cursor + g.len())
-    }
     fn normalized_cursor(&self) -> usize {
         if self.cursor >= self.value.len() {
             return self.value.len();

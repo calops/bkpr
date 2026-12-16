@@ -436,6 +436,7 @@ mod tests {
                 request: ChannelRequest::Post {
                     channel_id: ChannelId("channel".into()),
                     post: ChannelPost {
+                        attachment_spans: Vec::new(),
                         idempotency_key: "request".into(),
                         text: String::new(),
                         intent: Default::default(),
