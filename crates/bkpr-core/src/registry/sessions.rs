@@ -93,7 +93,7 @@ pub(super) fn open_session(root: &Path, name: &str, daemon_id: &str) -> Result<S
     })
 }
 
-/// Native admission refused the requested authority before entering application dispatch.
+/// Native registration or attachment authority was lost, independently of dispatch.
 #[derive(Debug)]
 pub(crate) struct NativeAuthorityFailure(
     pub(crate) bkpr_protocol::RequestAuthorityLoss,
@@ -442,10 +442,33 @@ impl Registry {
                     && crate::transport::lifetime_connected(&client.lifetime)
             }),
             Operation::Channels { request } => {
+                use bkpr_protocol::channels::{
+                    ChannelRequest, ChannelResponse, ChannelSubscriptionStatus,
+                };
+
                 Self::admit_user_client(&client)?;
-                self.request_channels(request, &|| {
+                let subscribe = matches!(&request, ChannelRequest::Subscribe { .. });
+                let reply = self.request_channels(request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
-                })
+                })?;
+                if subscribe
+                    && client.detached()
+                    && matches!(
+                        &reply,
+                        Payload::Channels(ChannelResponse::Changes {
+                            status: ChannelSubscriptionStatus::Closed,
+                            ..
+                        })
+                    )
+                {
+                    // Subscribe also returns Closed when its cancellation predicate
+                    // fires. A retired lease says nothing about the channel itself.
+                    return Err(NativeAuthorityFailure::retired(
+                        "client attachment retired during channel subscription",
+                    )
+                    .into());
+                }
+                Ok(reply)
             }
             Operation::Roles { request } => {
                 Self::admit_user_client(&client)?;

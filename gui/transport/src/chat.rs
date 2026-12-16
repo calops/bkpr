@@ -1,7 +1,8 @@
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, NativeRejection,
     PreparedNative, SessionFence, UserIdentity, control_payload, exchange, native_payload,
-    observer::watch_registered, prepare, read_native_response, validate_identity,
+    observer::{native_detached, watch_read_result, watch_registered_with_events},
+    prepare, read_native_response, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
@@ -172,9 +173,20 @@ pub async fn watch_channel(
         return Ok(());
     }
     let prepared = prepare_channel_session(config, pin, session)?;
-    watch_registered(config, identity, prepared, stop, &updates, async |client| {
-        observe_channel(client, &selected.id, &updates).await
-    })
+    watch_registered_with_events(
+        config,
+        identity,
+        prepared,
+        stop,
+        &updates,
+        async |client, lifetime| {
+            watch_read_result(
+                native_detached(lifetime),
+                observe_channel(client, &selected.id, &updates),
+            )
+            .await
+        },
+    )
     .await
 }
 
@@ -398,10 +410,11 @@ fn upload_payload(response: Response) -> Result<Payload> {
             response.error.as_deref().unwrap_or("no diagnostic")
         );
         return Err(
-            if response.result.is_none()
-                && let Some(authority) = super::rejected_native_authority(response.failure.as_ref())
-            {
-                error.context(authority)
+            if matches!(
+                response.failure,
+                Some(RequestFailure::SessionClosing { .. })
+            ) {
+                error.context(AuthorityChanged("native upload authority ended"))
             } else {
                 error
             },
@@ -553,12 +566,9 @@ fn post_outcome(
             .error
             .unwrap_or_else(|| "native post failed".to_owned());
         return match response.failure {
-            Some(
-                RequestFailure::SessionClosing {
-                    outcome: RequestOutcome::NotDispatched,
-                }
-                | RequestFailure::AuthorityChanged { .. },
-            ) => PostOutcome::AuthorityChanged(diagnostic),
+            Some(RequestFailure::SessionClosing {
+                outcome: RequestOutcome::NotDispatched,
+            }) => PostOutcome::AuthorityChanged(diagnostic),
             Some(RequestFailure::Busy { .. }) => PostOutcome::Rejected(diagnostic),
             // An untyped error can itself be the daemon's fallback after a committed reply
             // failed to encode. It doesn't prove that nothing posted.
@@ -966,7 +976,7 @@ async fn observe_channel(
     .await?;
     let mut through = last_post(&page);
     let mut cursor = page.cursor.clone();
-    let mut more = false;
+    let mut awaiting_status = false;
     let mut history_has_more = false;
     delivery.send(ChannelUpdate::Snapshot(page)).await?;
     delivery.mark_current().await?;
@@ -981,14 +991,16 @@ async fn observe_channel(
                         channel_id: channel_id.clone(),
                         after: Some(cursor),
                         limit: MAX_PAGE_LIMIT,
-                        wait_ms: if more { 0 } else { MAX_WAIT_MS },
+                        wait_ms: if awaiting_status { 0 } else { MAX_WAIT_MS },
                     },
                 },
             )
             .await?;
         let batch = project_changes(response, channel_id, previous)?;
         cursor = batch.cursor;
-        more = batch.more;
+        // A continued change page can report Active even after closure. History
+        // may advance the cursor past metadata, but only Subscribe settles status.
+        awaiting_status = batch.more;
         let mut remaining = batch.posts;
         // A post contributes one public change. This bounds catch-up by this batch
         // even while more posts arrive, and reserves queue capacity before each read.
@@ -1021,7 +1033,6 @@ async fn observe_channel(
                 );
                 through = last_post(&page);
                 cursor = page.cursor.clone();
-                more = false;
                 history_has_more = false;
                 delivery.send(ChannelUpdate::Snapshot(page)).await?;
                 break;
@@ -1033,7 +1044,6 @@ async fn observe_channel(
                 // This history snapshot covers every post through its own cursor,
                 // including commits after the subscription reply.
                 cursor = page.cursor.clone();
-                more = false;
             }
             delivery.send(ChannelUpdate::Appended(page)).await?;
         }
@@ -1043,7 +1053,7 @@ async fn observe_channel(
         }
         // A capped history page can advertise posts beyond this Subscribe batch.
         // Renew from the change cursor, not the newer cursor of uncovered history.
-        if delivery.retrying && !more && !history_has_more {
+        if delivery.retrying && !awaiting_status && !history_has_more {
             delivery.mark_current().await?;
         }
     }
@@ -1755,6 +1765,79 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn history_shortcuts_must_confirm_status_after_a_continued_change_page() {
+        use ChannelChangeKind::{Post, Settings};
+        use ChannelSubscriptionStatus::{Active, Closed};
+        use ChannelUpdate::{Appended, Closed as WatchClosed, Current, Retrying, Snapshot};
+
+        let start = 10;
+        let first_page = start + u64::from(MAX_PAGE_LIMIT);
+        let head = first_page + 3;
+        let first_changes: Vec<_> = (start + 1..=first_page)
+            .map(|sequence| {
+                let kind = if sequence <= start + 2 {
+                    Post
+                } else {
+                    Settings
+                };
+                (sequence, kind)
+            })
+            .collect();
+
+        for replace in [false, true] {
+            let retained: &[u64] = if replace { &[7] } else { &[6, 7] };
+            let steps = [
+                (
+                    history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                    history_reply(start, &[5], None),
+                ),
+                (subscribe_after(start, MAX_WAIT_MS), busy()),
+                (
+                    subscribe_after(start, MAX_WAIT_MS),
+                    read_success(changes(
+                        WATCH_CHANNEL,
+                        first_page,
+                        &first_changes,
+                        true,
+                        Active,
+                    )),
+                ),
+                (
+                    history_read(HistoryBound::After(5), 2),
+                    history_reply(head, retained, None),
+                ),
+            ];
+            let replacement = replace.then(|| {
+                (
+                    history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                    history_reply(head, retained, None),
+                )
+            });
+            // Only metadata follows the first change page. History covers all
+            // posts at head, so confirm closure there without replaying metadata.
+            let final_status = (
+                subscribe_after(head, 0),
+                read_success(changes(WATCH_CHANNEL, head, &[], false, Closed)),
+            );
+            let received =
+                watch_script(steps.into_iter().chain(replacement).chain([final_status])).await;
+            let [Snapshot(_), Current, Retrying, history, WatchClosed] = received.as_slice() else {
+                panic!("unexpected watch updates: {received:?}");
+            };
+            let page = match (replace, history) {
+                (false, Appended(page)) | (true, Snapshot(page)) => page,
+                _ => panic!("unexpected catch-up: {history:?}"),
+            };
+            assert!(
+                page.messages
+                    .iter()
+                    .map(|post| post.sequence)
+                    .eq(retained.iter().copied())
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn byte_limited_catch_up_queues_every_page_before_current_or_closed() {
         use ChannelChangeKind::Post;
         use ChannelSubscriptionStatus::{Active, Closed};
@@ -1888,6 +1971,9 @@ mod tests {
             None,
             Some(RequestFailure::SessionClosing {
                 outcome: RequestOutcome::Unknown,
+            }),
+            Some(RequestFailure::AuthorityChanged {
+                reason: bkpr_protocol::RequestAuthorityLoss::AttachmentRetired,
             }),
         ] {
             assert!(matches!(

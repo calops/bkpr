@@ -3,7 +3,7 @@ mod composer;
 use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage,
+    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelId, ChannelPage,
     ChannelUpdate, DownloadedAttachment, HistoryBound, HistoryPage, MessageEntry, PostIntent,
     download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
     read_channel_history, upload_channel_file, watch_channel,
@@ -77,19 +77,36 @@ fn discard_temp(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-#[derive(Clone, Copy)]
-enum Lookup {
-    Channels,
-    MoreChannels,
-    History(i32),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogLookup {
+    Initial,
+    Page,
+}
+
+enum Retry {
+    Watch,
+    Catalog(CatalogLookup),
+    History(HistoryBound),
 }
 
 #[derive(Default)]
-enum LookupState {
+enum LookupState<T> {
     #[default]
     Idle,
     Pending,
-    Failed(Lookup, slint::SharedString),
+    Failed(T, slint::SharedString),
+}
+
+impl<T> LookupState<T> {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    fn cancel_pending(&mut self) {
+        if self.pending() {
+            *self = Self::Idle;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,7 +117,7 @@ enum WatchState {
     Current,
     Recovering,
     Failed(slint::SharedString),
-    Closed,
+    Closed(ChannelId),
 }
 
 impl WatchState {
@@ -122,7 +139,8 @@ pub(super) struct Chat {
     history: History,
     inactive: VecDeque<ChannelHistory>,
     watch: WatchState,
-    lookup: LookupState,
+    catalog_lookup: LookupState<CatalogLookup>,
+    history_lookup: LookupState<HistoryBound>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,9 +181,7 @@ impl Catalog {
         }
         let mut chat = std::mem::take(&mut self.chat);
         chat.watch = WatchState::Stopped;
-        if matches!(chat.lookup, LookupState::Pending) {
-            chat.lookup = LookupState::Idle;
-        }
+        chat.cancel_pending_lookups();
         self.retained_chat = Some(RetainedChat {
             workspace: workspace.workspace_id.clone(),
             chat,
@@ -238,6 +254,33 @@ impl Channels {
 }
 
 impl Chat {
+    fn cancel_pending_lookups(&mut self) {
+        self.catalog_lookup.cancel_pending();
+        self.history_lookup.cancel_pending();
+    }
+
+    fn retry(&self) -> Option<(Retry, &slint::SharedString)> {
+        if let WatchState::Failed(error) = &self.watch {
+            Some((Retry::Watch, error))
+        } else if let LookupState::Failed(bound, error) = &self.history_lookup {
+            Some((Retry::History(*bound), error))
+        } else if let LookupState::Failed(lookup, error) = &self.catalog_lookup {
+            Some((Retry::Catalog(*lookup), error))
+        } else {
+            None
+        }
+    }
+
+    fn clear_obsolete_history_failure(&mut self) -> bool {
+        if let LookupState::Failed(bound, _) = self.history_lookup
+            && !self.history.has_bound(bound)
+        {
+            self.history_lookup = LookupState::Idle;
+            return true;
+        }
+        false
+    }
+
     fn switch_to(&mut self, selected: ChannelEntry, anchor: Anchor) -> Option<Anchor> {
         let retained = self
             .inactive
@@ -462,6 +505,14 @@ impl History {
         }
     }
 
+    fn has_bound(&self, bound: HistoryBound) -> bool {
+        match bound {
+            HistoryBound::Before(sequence) => self.older == Some(sequence),
+            HistoryBound::Latest => self.newer,
+            HistoryBound::After(_) => false,
+        }
+    }
+
     // Returns whether the viewport needs to compensate for a new leading page.
     fn prepend(&mut self, messages: Vec<MessageEntry>, older: Option<u64>) -> bool {
         self.older = older;
@@ -555,10 +606,9 @@ impl PaneBrowser {
         owner.view.on_page_chat_channels(move || {
             if let Some(owner) = weak.upgrade()
                 && owner.view.get_can_connect()
-                && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
             {
-                owner.load_channels(false);
+                owner.load_channels(CatalogLookup::Page);
             }
         });
         let weak = Rc::downgrade(owner);
@@ -566,19 +616,26 @@ impl PaneBrowser {
             if let Some(owner) = weak.upgrade()
                 && owner.view.get_can_connect()
                 && owner.view.get_chat_live()
-                && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
             {
-                owner.load_history(direction);
+                let bound = owner.remotes.borrow().selected().and_then(|catalog| {
+                    let chat = &catalog.chat;
+                    if matches!(chat.history_lookup, LookupState::Idle) {
+                        chat.history.bound(direction)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bound) = bound {
+                    owner.load_history(bound);
+                }
             }
         });
         let weak = Rc::downgrade(owner);
         owner.view.on_retry_chat(move || {
             if let Some(owner) = weak.upgrade()
                 && owner.view.get_can_connect()
-                && !owner.view.get_chat_busy()
                 && owner.page.get() == Page::History
-                && owner.view.get_chat_can_retry()
             {
                 owner.retry_chat();
             }
@@ -1232,9 +1289,7 @@ impl PaneBrowser {
         if resume {
             catalog.chat.watch = WatchState::Stopped;
         }
-        if matches!(catalog.chat.lookup, LookupState::Pending) {
-            catalog.chat.lookup = LookupState::Idle;
-        }
+        catalog.chat.cancel_pending_lookups();
         self.publish_watch_state(catalog);
         resume
     }
@@ -1242,37 +1297,29 @@ impl PaneBrowser {
     pub(super) fn pause_channel_catalog(&self) {
         self.page.set(Page::History);
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-            catalog.chat.lookup =
-                LookupState::Failed(Lookup::Channels, "Channel lookup paused.".into());
+            catalog.chat.catalog_lookup =
+                LookupState::Failed(CatalogLookup::Initial, "Channel lookup paused.".into());
             self.publish_chat_activity(&catalog.chat);
         }
     }
 
     fn retry_chat(self: &Rc<Self>) {
-        let lookup = {
-            let borrowed = self.remotes.borrow();
-            let Some(chat) = borrowed.selected().map(|catalog| &catalog.chat) else {
-                return;
-            };
-            if matches!(chat.watch, WatchState::Failed(_)) {
-                None
-            } else if let LookupState::Failed(lookup, _) = chat.lookup {
-                Some(lookup)
-            } else {
-                return;
-            }
-        };
-        match lookup {
-            None => self.watch_history(),
-            Some(Lookup::Channels) => self.load_channels(true),
-            Some(Lookup::MoreChannels) => self.load_channels(false),
-            Some(Lookup::History(direction)) => self.load_history(direction),
+        let retry = self
+            .remotes
+            .borrow()
+            .selected()
+            .and_then(|catalog| catalog.chat.retry().map(|(retry, _)| retry));
+        match retry {
+            Some(Retry::Watch) => self.watch_history(),
+            Some(Retry::Catalog(lookup)) => self.load_channels(lookup),
+            Some(Retry::History(bound)) => self.load_history(bound),
+            None => (),
         }
     }
 
     pub(super) fn resume_reader(self: &Rc<Self>, resume: ResumeChat) {
         match resume {
-            ResumeChat::Channels => self.load_channels(true),
+            ResumeChat::Channels => self.load_channels(CatalogLookup::Initial),
             ResumeChat::Watch => self.watch_history(),
         }
     }
@@ -1304,6 +1351,9 @@ impl PaneBrowser {
         self.view.set_chat_history(Default::default());
         self.view.set_chat_inserted(Default::default());
         self.view.set_chat_busy(false);
+        self.view.set_chat_channels_busy(false);
+        self.view.set_chat_history_busy(false);
+        self.view.set_chat_history_failed(false);
         self.view.set_chat_live(false);
         self.view.set_chat_writable(false);
         self.view.invoke_restore_chat_draft(Default::default());
@@ -1354,17 +1404,21 @@ impl PaneBrowser {
                 self.publish_channels();
                 self.view.set_chat_cached(true);
                 self.page.set(Page::LoadingChannels);
-                self.load_channels(true);
+                self.load_channels(CatalogLookup::Initial);
             }
             return;
         }
         self.set_loading(Page::LoadingChannels, "Reading workspace channels…");
         self.view.set_reading_chat(true);
-        self.load_channels(true);
+        self.load_channels(CatalogLookup::Initial);
     }
 
-    fn load_channels(self: &Rc<Self>, initial: bool) {
+    fn load_channels(self: &Rc<Self>, lookup: CatalogLookup) {
+        let initial = lookup == CatalogLookup::Initial;
         let selected = self.remotes.borrow().selected().and_then(|c| {
+            if c.chat.catalog_lookup.pending() {
+                return None;
+            }
             let after = if initial {
                 None
             } else {
@@ -1385,7 +1439,7 @@ impl PaneBrowser {
         if initial {
             self.page.set(Page::LoadingChannels);
         }
-        self.begin_chat_lookup();
+        self.begin_catalog_lookup();
         let weak = Rc::downgrade(self);
         let operation = move || async move {
             list_workspace_channels(
@@ -1403,16 +1457,18 @@ impl PaneBrowser {
             if let Some(owner) = weak.upgrade()
                 && owner.is_selected_remote(&host)
             {
-                owner.complete_channels(result, first, initial);
+                owner.complete_channels(result, first, lookup);
             }
         };
         let result = if initial {
             self.runtime.borrow_mut().lookup(operation, completed)
         } else {
-            self.runtime.borrow_mut().lookup_chat(operation, completed)
+            self.runtime
+                .borrow_mut()
+                .lookup_chat_catalog(operation, completed)
         };
         if let Err(error) = result {
-            self.complete_channels(Err(error), first, initial);
+            self.complete_channels(Err(error), first, lookup);
         }
     }
 
@@ -1420,12 +1476,13 @@ impl PaneBrowser {
         self: &Rc<Self>,
         result: anyhow::Result<ChannelPage>,
         first: bool,
-        initial: bool,
+        lookup: CatalogLookup,
     ) {
         if !matches!(self.page.get(), Page::LoadingChannels | Page::History) {
             return;
         }
         self.page.set(Page::History);
+        let initial = lookup == CatalogLookup::Initial;
         match result {
             Ok(mut page) => {
                 page.channels
@@ -1435,6 +1492,9 @@ impl PaneBrowser {
                     let Some(c) = borrowed.selected_mut() else {
                         return;
                     };
+                    if let WatchState::Closed(id) = &c.chat.watch {
+                        page.channels.retain(|channel| channel.id != *id);
+                    }
                     let preferred = if initial {
                         page.channels.first().map(|channel| channel.id.clone())
                     } else {
@@ -1458,7 +1518,7 @@ impl PaneBrowser {
                     if let Some(channels) = &mut c.chat.channels {
                         channels.reconcile_recent();
                     }
-                    c.chat.lookup = LookupState::Idle;
+                    c.chat.catalog_lookup = LookupState::Idle;
                     self.publish_chat_activity(&c.chat);
                     preferred
                 };
@@ -1470,15 +1530,17 @@ impl PaneBrowser {
                     self.open_channel(id.as_ref());
                 }
             }
-            Err(error) => self.lookup_failed(
-                error,
-                "Channels unavailable",
-                if initial {
-                    Lookup::Channels
-                } else {
-                    Lookup::MoreChannels
-                },
-            ),
+            Err(error) => {
+                if !self.retire_changed_chat_authority(&error)
+                    && let Some(catalog) = self.remotes.borrow_mut().selected_mut()
+                {
+                    catalog.chat.catalog_lookup = LookupState::Failed(
+                        lookup,
+                        slint::format!("Channels unavailable: {error:#}"),
+                    );
+                    self.publish_chat_activity(&catalog.chat);
+                }
+            }
         }
     }
 
@@ -1549,11 +1611,12 @@ impl PaneBrowser {
                 return;
             };
             channels.visit(selected.clone());
-            chat.lookup = LookupState::Idle;
+            chat.catalog_lookup = LookupState::Idle;
+            chat.history_lookup = LookupState::Idle;
             chat.watch = WatchState::Stopped;
             chat.switch_to(selected, anchor)
         };
-        self.runtime.borrow_mut().cancel_chat_lookup();
+        self.runtime.borrow_mut().cancel_chat_lookups();
         self.cancel_attachment_work(true);
         self.clear_attachment_preview();
         self.show_channel(restored_anchor);
@@ -1627,10 +1690,8 @@ impl PaneBrowser {
             move |result| {
                 if let Some(owner) = completion_owner.upgrade()
                     && owner.is_selected_remote(&completion_host)
-                    && owner.is_channel(finished.as_ref())
-                    && let Err(error) = result
                 {
-                    owner.watch_failed(error);
+                    owner.complete_channel_watch(&finished, result);
                 }
             },
         );
@@ -1645,37 +1706,42 @@ impl PaneBrowser {
             && self.view.get_chat_channel_id().as_str() == id
     }
 
-    fn watch_failed(self: &Rc<Self>, error: anyhow::Error) {
-        if !self
-            .remotes
-            .borrow()
-            .selected()
-            .is_some_and(|c| c.chat.watch.active())
-            || self.retire_changed_chat_authority(&error)
-        {
+    fn complete_channel_watch(self: &Rc<Self>, id: &ChannelId, result: anyhow::Result<()>) {
+        let Err(error) = result else { return };
+        if self.page.get() != Page::History || !self.view.get_can_connect() {
             return;
         }
-        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+        // The generation-owned task drains Closed before delivering its result.
+        let same_channel = self.view.get_chat_channel_id().as_str() == id.as_ref()
+            || self.remotes.borrow().selected().is_some_and(
+                |catalog| matches!(&catalog.chat.watch, WatchState::Closed(closed) if closed == id),
+            );
+        if same_channel {
+            self.watch_failed(error);
+        }
+    }
+
+    fn watch_failed(self: &Rc<Self>, error: anyhow::Error) {
+        if !self.retire_changed_chat_authority(&error)
+            && let Some(catalog) = self.remotes.borrow_mut().selected_mut()
+            && catalog.chat.watch.active()
+        {
             catalog.chat.watch =
                 WatchState::Failed(slint::format!("Live updates stopped: {error:#}"));
             self.publish_watch_state(catalog);
         }
     }
 
-    fn begin_chat_lookup(&self) {
+    fn begin_catalog_lookup(&self) {
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-            catalog.chat.lookup = LookupState::Pending;
+            catalog.chat.catalog_lookup = LookupState::Pending;
             self.publish_chat_activity(&catalog.chat);
         }
     }
 
-    fn lookup_failed(self: &Rc<Self>, error: anyhow::Error, context: &str, lookup: Lookup) {
-        if self.retire_changed_chat_authority(&error) {
-            return;
-        }
+    fn begin_history_lookup(&self) {
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-            catalog.chat.lookup =
-                LookupState::Failed(lookup, slint::format!("{context}: {error:#}"));
+            catalog.chat.history_lookup = LookupState::Pending;
             self.publish_chat_activity(&catalog.chat);
         }
     }
@@ -1692,16 +1758,20 @@ impl PaneBrowser {
     }
 
     fn publish_chat_activity(&self, chat: &Chat) {
-        self.view.set_chat_busy(
-            matches!(chat.watch, WatchState::Opening)
-                || matches!(chat.lookup, LookupState::Pending),
-        );
-        let (error, retry) = match (&chat.watch, &chat.lookup) {
-            (WatchState::Closed, _) => ("Channel is no longer available.".into(), false),
-            (WatchState::Failed(error), _) | (_, LookupState::Failed(_, error)) => {
-                (error.clone(), true)
-            }
-            _ => (Default::default(), false),
+        let history_busy =
+            matches!(chat.watch, WatchState::Opening) || chat.history_lookup.pending();
+        let channels_busy = chat.catalog_lookup.pending();
+        self.view.set_chat_busy(history_busy || channels_busy);
+        self.view.set_chat_history_busy(history_busy);
+        self.view.set_chat_channels_busy(channels_busy);
+        self.view
+            .set_chat_history_failed(matches!(chat.history_lookup, LookupState::Failed(..)));
+        let (error, retry) = if let Some((_, error)) = chat.retry() {
+            (error.clone(), true)
+        } else if matches!(chat.watch, WatchState::Closed(_)) {
+            ("Channel is no longer available.".into(), false)
+        } else {
+            (Default::default(), false)
         };
         self.set_chat_error(error, retry);
     }
@@ -1721,7 +1791,6 @@ impl PaneBrowser {
             return;
         };
         let chat = &mut catalog.chat;
-        let history = &mut chat.history;
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
             ChannelUpdate::Appended(page) => (page, false),
@@ -1738,30 +1807,31 @@ impl PaneBrowser {
                 return;
             }
             ChannelUpdate::Closed => {
+                let Some(closed) = chat.selected.take() else {
+                    return;
+                };
                 self.clear_attachment_preview();
-                chat.watch = WatchState::Closed;
-                chat.lookup = LookupState::Idle;
-                if let Some(closed) = chat.selected.take() {
-                    if let Some(panes) = catalog.panes.as_deref()
-                        && catalog.composer.close(panes, &closed)
-                    {
-                        self.runtime.borrow_mut().cancel_chat_post();
-                    }
-                    if let Some(channels) = chat.channels.as_mut() {
-                        channels.recent.retain(|entry| entry.id != closed.id);
-                        channels
-                            .first
-                            .channels
-                            .retain(|channel| channel.id != closed.id);
-                        if let Some(page) = channels.page.as_mut() {
-                            page.channels.retain(|channel| channel.id != closed.id);
-                        }
+                if let Some(panes) = catalog.panes.as_deref()
+                    && catalog.composer.close(panes, &closed)
+                {
+                    self.runtime.borrow_mut().cancel_chat_post();
+                }
+                if let Some(channels) = chat.channels.as_mut() {
+                    channels.recent.retain(|entry| entry.id != closed.id);
+                    channels
+                        .first
+                        .channels
+                        .retain(|channel| channel.id != closed.id);
+                    if let Some(page) = channels.page.as_mut() {
+                        page.channels.retain(|channel| channel.id != closed.id);
                     }
                 }
-                self.runtime.borrow_mut().cancel_chat_lookup();
-                *history = History::default();
-                self.publish_history(history, false);
-                self.publish_history_controls(history);
+                self.runtime.borrow_mut().cancel_chat_history();
+                chat.watch = WatchState::Closed(closed.id);
+                chat.history_lookup = LookupState::Idle;
+                chat.history = History::default();
+                self.publish_history(&chat.history, false);
+                self.publish_history_controls(&chat.history);
                 self.restore_composer_text(catalog);
                 self.publish_watch_state(catalog);
                 drop(borrowed);
@@ -1771,6 +1841,7 @@ impl PaneBrowser {
                 return;
             }
         };
+        let history = &mut chat.history;
         if snapshot && (history.pages.is_empty() || page.messages.is_empty()) {
             let changed = !history.loaded || !history.pages.is_empty() || !page.messages.is_empty();
             history.latest(page.messages, page.next_before);
@@ -1778,8 +1849,7 @@ impl PaneBrowser {
                 self.publish_history(history, false);
             }
         } else {
-            let follows = !matches!(chat.lookup, LookupState::Pending)
-                && self.view.get_chat_following_latest();
+            let follows = !chat.history_lookup.pending() && self.view.get_chat_following_latest();
             let batch = if snapshot {
                 LiveBatch::Snapshot {
                     older: page.next_before,
@@ -1804,6 +1874,9 @@ impl PaneBrowser {
         if snapshot && !matches!(chat.watch, WatchState::Current) {
             self.view.set_chat_cached(history.loaded);
         }
+        if chat.clear_obsolete_history_failure() {
+            self.publish_chat_activity(chat);
+        }
     }
 
     fn publish_history_controls(&self, history: &History) {
@@ -1811,24 +1884,26 @@ impl PaneBrowser {
         self.view.set_chat_newer(history.newer);
     }
 
-    fn load_history(self: &Rc<Self>, direction: i32) {
+    fn load_history(self: &Rc<Self>, bound: HistoryBound) {
         let selected = self.remotes.borrow().selected().and_then(|c| {
+            if c.chat.history_lookup.pending() || !c.chat.history.has_bound(bound) {
+                return None;
+            }
             Some((
                 c.row.id.clone(),
                 c.endpoint.clone(),
                 c.panes.clone()?,
                 c.chat.selected.clone()?,
-                c.chat.history.bound(direction)?,
                 c.chat.history.last(),
             ))
         });
-        let Some((host, endpoint, panes, channel, bound, requested_tail)) = selected else {
+        let Some((host, endpoint, panes, channel, requested_tail)) = selected else {
             return;
         };
         let expected = channel.id.clone();
-        self.begin_chat_lookup();
+        self.begin_history_lookup();
         let weak = Rc::downgrade(self);
-        let result = self.runtime.borrow_mut().lookup_chat(
+        let result = self.runtime.borrow_mut().lookup_chat_history(
             move || async move {
                 read_channel_history(
                     &endpoint.config,
@@ -1846,49 +1921,61 @@ impl PaneBrowser {
                 if !owner.is_selected_remote(&host) || !owner.is_channel(expected.as_ref()) {
                     return;
                 }
-                owner.complete_history(result, direction, bound, requested_tail);
+                owner.complete_history(result, bound, requested_tail);
             },
         );
         if let Err(error) = result {
-            self.complete_history(Err(error), direction, bound, requested_tail);
+            self.complete_history(Err(error), bound, requested_tail);
         }
     }
 
     fn complete_history(
         self: &Rc<Self>,
         result: anyhow::Result<HistoryPage>,
-        direction: i32,
         bound: HistoryBound,
         requested_tail: u64,
     ) {
-        let page = match result {
-            Ok(page) => page,
-            Err(error) => {
-                self.lookup_failed(error, "History unavailable", Lookup::History(direction));
-                return;
-            }
-        };
+        if result
+            .as_ref()
+            .is_err_and(|error| self.retire_changed_chat_authority(error))
+        {
+            return;
+        }
         let mut borrowed = self.remotes.borrow_mut();
         let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
             return;
         };
-        let (publish, inserted) = match bound {
-            HistoryBound::Before(_) => {
-                let inserted = chat.history.prepend(page.messages, page.next_before);
-                (inserted, inserted)
+        chat.history_lookup = LookupState::Idle;
+        match result {
+            Ok(page) => {
+                match bound {
+                    HistoryBound::Before(_) => {
+                        if chat.history.has_bound(bound)
+                            && chat.history.prepend(page.messages, page.next_before)
+                        {
+                            self.publish_history(&chat.history, true);
+                        }
+                    }
+                    HistoryBound::Latest => {
+                        chat.history.complete_latest(
+                            page.messages,
+                            page.next_before,
+                            requested_tail,
+                        );
+                        self.publish_history(&chat.history, false);
+                    }
+                    HistoryBound::After(_) => {
+                        unreachable!("mobile paging jumps straight to latest")
+                    }
+                }
+                self.publish_history_controls(&chat.history);
             }
-            HistoryBound::Latest => {
-                chat.history
-                    .complete_latest(page.messages, page.next_before, requested_tail);
-                (true, false)
+            Err(error) if chat.history.has_bound(bound) => {
+                chat.history_lookup =
+                    LookupState::Failed(bound, slint::format!("History unavailable: {error:#}"));
             }
-            HistoryBound::After(_) => unreachable!("mobile paging jumps straight to latest"),
-        };
-        self.publish_history_controls(&chat.history);
-        if publish {
-            self.publish_history(&chat.history, inserted);
+            Err(_) => (),
         }
-        chat.lookup = LookupState::Idle;
         self.publish_chat_activity(chat);
     }
 
@@ -2047,7 +2134,11 @@ mod tests {
         let (owner, _) = selected_chat();
         owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
         owner.apply_channel_update(ChannelUpdate::Current);
-        owner.complete_channels(Err(anyhow::anyhow!("catalog unavailable")), false, false);
+        owner.complete_channels(
+            Err(anyhow::anyhow!("catalog unavailable")),
+            false,
+            CatalogLookup::Page,
+        );
         assert!(owner.view.get_chat_can_retry());
 
         // The headless fixture refuses SSH job scheduling. The resulting notice
@@ -2073,10 +2164,168 @@ mod tests {
         let remotes = owner.remotes.borrow();
         let chat = &remotes.selected().unwrap().chat;
         assert!(matches!(
-            chat.lookup,
-            LookupState::Failed(Lookup::MoreChannels, _)
+            chat.catalog_lookup,
+            LookupState::Failed(CatalogLookup::Page, _)
         ));
         assert_eq!(bodies(&chat.history), expected(["1", "2", "3"]));
+    }
+
+    #[test]
+    fn following_history_replaces_a_gap_while_more_channels_is_pending() {
+        let (owner, _) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        owner.view.invoke_restore_chat_anchor(0.0, true);
+        owner.begin_catalog_lookup();
+        owner.apply_channel_update(ChannelUpdate::Retrying);
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(10..=12, Some(10))));
+        owner.apply_channel_update(ChannelUpdate::Current);
+
+        assert!(!owner.view.get_chat_newer());
+        assert_eq!(
+            bodies(&owner.remotes.borrow().selected().unwrap().chat.history),
+            expected(["10", "11", "12"])
+        );
+        // Catalog work still owns its pending receipt, but the transcript can page.
+        owner.view.invoke_read_page(-1);
+        let error = owner.view.get_chat_error();
+        assert!(error.as_str().starts_with("History unavailable:"));
+        assert!(owner.view.get_chat_channels_busy());
+    }
+
+    #[test]
+    fn jump_to_latest_retry_disappears_when_live_history_catches_up() {
+        let (owner, _) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        owner.apply_channel_update(ChannelUpdate::Appended(history_page(5..=5, None)));
+        assert!(owner.view.get_chat_newer());
+        owner.begin_history_lookup();
+        owner.complete_history(
+            Err(anyhow::anyhow!("latest page refused")),
+            HistoryBound::Latest,
+            3,
+        );
+        assert!(owner.view.get_chat_can_retry());
+
+        owner.apply_channel_update(ChannelUpdate::Appended(history_page(4..=5, None)));
+        assert!(!owner.view.get_chat_newer());
+        assert!(!owner.view.get_chat_can_retry());
+        assert!(owner.view.get_chat_error().is_empty());
+        assert_eq!(
+            bodies(&owner.remotes.borrow().selected().unwrap().chat.history),
+            expected(["1", "2", "3", "4", "5"])
+        );
+    }
+
+    #[test]
+    fn replacing_an_older_bound_keeps_the_independent_catalog_error() {
+        let (owner, _) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(3..=4, Some(3))));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        owner.view.invoke_restore_chat_anchor(0.0, true);
+        owner.complete_channels(
+            Err(anyhow::anyhow!("catalog refused")),
+            false,
+            CatalogLookup::Page,
+        );
+        let catalog_error = owner.view.get_chat_error();
+        owner.begin_history_lookup();
+        owner.complete_history(
+            Err(anyhow::anyhow!("older page refused")),
+            HistoryBound::Before(3),
+            4,
+        );
+        let error = owner.view.get_chat_error();
+        assert!(error.as_str().contains("older page refused"));
+
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(10..=11, Some(10))));
+        assert!(owner.view.get_chat_older());
+        assert!(owner.view.get_chat_can_retry());
+        assert_eq!(owner.view.get_chat_error(), catalog_error);
+
+        owner.view.invoke_read_page(-1);
+        let error = owner.view.get_chat_error();
+        assert!(error.as_str().starts_with("History unavailable:"));
+        assert!(!error.as_str().contains("older page refused"));
+    }
+
+    #[test]
+    fn more_channels_failure_after_close_retries_the_catalog() {
+        let (owner, _) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        owner.begin_catalog_lookup();
+        owner.apply_channel_update(ChannelUpdate::Closed);
+        assert!(owner.view.get_chat_channels_busy());
+        assert!(!owner.view.get_chat_can_retry());
+        assert_eq!(
+            owner.view.get_chat_error().as_str(),
+            "Channel is no longer available."
+        );
+
+        owner.complete_channels(
+            Err(anyhow::anyhow!("catalog refused")),
+            false,
+            CatalogLookup::Page,
+        );
+        assert!(owner.view.get_chat_can_retry());
+        let error = owner.view.get_chat_error();
+        assert!(error.as_str().contains("catalog refused"));
+        owner.view.invoke_retry_chat();
+        let retry = owner.view.get_chat_error();
+        assert!(retry.as_str().starts_with("Channels unavailable:"));
+        assert!(!retry.as_str().contains("catalog refused"));
+        assert!(owner.view.get_chat_channel_id().is_empty());
+        assert_eq!(owner.view.get_chat_channels().row_count(), 0);
+    }
+
+    #[test]
+    fn paging_after_close_cannot_restore_the_closed_channel() {
+        let (owner, _) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        let mut page = owner
+            .remotes
+            .borrow()
+            .selected()
+            .unwrap()
+            .chat
+            .channels
+            .as_ref()
+            .unwrap()
+            .first
+            .clone();
+        page.channels.push(ChannelEntry {
+            id: ChannelId("other".into()),
+            name: "#other".into(),
+            ..page.channels[0].clone()
+        });
+        owner.begin_catalog_lookup();
+        owner.apply_channel_update(ChannelUpdate::Closed);
+        owner.complete_channels(Ok(page), true, CatalogLookup::Page);
+        let choices = owner.view.get_chat_channels();
+        assert_eq!(choices.row_count(), 1);
+        assert_eq!(choices.row_data(0).unwrap().id.as_str(), "other");
+    }
+
+    #[test]
+    fn closed_watch_preserves_typed_authority_loss_for_its_own_channel() {
+        let (owner, host) = selected_chat();
+        owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        owner.apply_channel_update(ChannelUpdate::Closed);
+
+        let desk = ChannelId("desk".into());
+        owner.complete_channel_watch(&desk, Err(anyhow::anyhow!("end of stream")));
+        let other = ChannelId("other".into());
+        let lost = || bkpr_foreground_transport::AuthorityChanged("session changed").into();
+        owner.complete_channel_watch(&other, Err(lost()));
+        assert!(owner.remotes.borrow().get(host.as_str()).is_some());
+        assert!(!owner.view.get_chat_can_retry());
+
+        owner.complete_channel_watch(&desk, Err(lost()));
+        assert!(owner.remotes.borrow().get(host.as_str()).is_none());
     }
 
     #[test]
@@ -2084,11 +2333,10 @@ mod tests {
         let (owner, _) = selected_chat();
         owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(3..=4, Some(3))));
         owner.apply_channel_update(ChannelUpdate::Current);
-        owner.begin_chat_lookup();
+        owner.begin_history_lookup();
         owner.apply_channel_update(ChannelUpdate::Retrying);
         owner.complete_history(
             Err(anyhow::anyhow!("older page refused")),
-            -1,
             HistoryBound::Before(3),
             4,
         );
@@ -2115,7 +2363,7 @@ mod tests {
             .invoke_edit_chat_draft("desk".into(), "unsent draft".into());
         assert!(owner.view.get_chat_can_send());
 
-        owner.begin_chat_lookup();
+        owner.begin_history_lookup();
         owner.apply_channel_update(ChannelUpdate::Retrying);
         owner.apply_channel_update(ChannelUpdate::Appended(history_page(5..=5, None)));
         assert!(owner.view.get_chat_busy());
@@ -2124,12 +2372,7 @@ mod tests {
         assert!(!owner.view.get_chat_can_send());
 
         let finish_lookup = || {
-            owner.complete_history(
-                Ok(history_page(1..=2, None)),
-                -1,
-                HistoryBound::Before(3),
-                4,
-            );
+            owner.complete_history(Ok(history_page(1..=2, None)), HistoryBound::Before(3), 4);
         };
         if current_first {
             owner.apply_channel_update(ChannelUpdate::Appended(history_page(6..=6, None)));
@@ -2172,7 +2415,7 @@ mod tests {
         let (owner, _) = selected_chat();
         owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
         owner.apply_channel_update(ChannelUpdate::Current);
-        owner.begin_chat_lookup();
+        owner.begin_history_lookup();
         owner.apply_channel_update(ChannelUpdate::Retrying);
         assert_eq!(owner.view.get_chat_channels().row_count(), 1);
         owner.apply_channel_update(ChannelUpdate::Closed);
@@ -2193,7 +2436,7 @@ mod tests {
         let (owner, host) = selected_chat();
         owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
         owner.apply_channel_update(ChannelUpdate::Current);
-        owner.begin_chat_lookup();
+        owner.begin_history_lookup();
         owner.apply_channel_update(ChannelUpdate::Retrying);
         owner.watch_failed(bkpr_foreground_transport::AuthorityChanged("session changed").into());
 

@@ -283,11 +283,9 @@ pub async fn create_shell(
                     && matches!(
                         response.failure,
                         Some(RequestFailure::Busy { .. })
-                            | Some(
-                                RequestFailure::SessionClosing {
-                                    outcome: RequestOutcome::NotDispatched,
-                                } | RequestFailure::AuthorityChanged { .. }
-                            )
+                            | Some(RequestFailure::SessionClosing {
+                                outcome: RequestOutcome::NotDispatched,
+                            })
                     )
                 {
                     *progress = CreationProgress::BeforeDispatch;

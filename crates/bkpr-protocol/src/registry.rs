@@ -716,9 +716,9 @@ pub enum RequestFailure {
         /// Identity of the occupied target.
         target_id: String,
     },
-    /// The registered authority was refused before application dispatch.
+    /// The selected authority is no longer available. This says nothing about dispatch or delivery.
     AuthorityChanged {
-        /// The exact admission check that refused the request.
+        /// The authority that changed.
         reason: RequestAuthorityLoss,
     },
 }

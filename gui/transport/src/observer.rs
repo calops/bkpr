@@ -9,6 +9,7 @@ use bkpr_protocol::{
     SessionInfo, Size, scene_wire,
     wire::{self, Kind},
 };
+use futures::FutureExt as _;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncReadExt,
@@ -189,6 +190,29 @@ pub(super) async fn watch_registered<T: Send>(
     .await
 }
 
+/// Observe a read-only watch, preserving a ready typed refusal over lifetime EOF.
+pub(super) async fn watch_read_result(
+    lifetime: impl Future<Output = Result<()>>,
+    work: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        result = lifetime => {
+            if result.as_ref().is_err_and(|error| error.is::<AuthorityChanged>()) {
+                return result;
+            }
+            // A plain EOF/invalid lifetime event is not authority evidence. Do not
+            // let it mask a ready typed refusal from the work stream.
+            match work.as_mut().now_or_never() {
+                Some(Err(error)) if error.is::<AuthorityChanged>() => Err(error),
+                _ => result,
+            }
+        }
+        result = &mut work => result,
+    }
+}
+
 /// Run a registered foreground watch whose consumer handles native lifetime events.
 pub(super) async fn watch_registered_with_events<T: Send>(
     config: &Config,
@@ -241,7 +265,8 @@ async fn watch_stopped<T>(stop: &mut watch::Receiver<bool>, updates: &mpsc::Send
     }
 }
 
-async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
+/// Wait for positive native attachment revocation or a lifetime transport error.
+pub(super) async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
     let event = read_client_event(lifetime).await?;
     ensure!(
         event.event == "client_detached",
@@ -569,7 +594,7 @@ impl PaneCursor {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaneCursor, PaneLifecycle, deliver_scene};
+    use super::{AuthorityChanged, PaneCursor, PaneLifecycle, deliver_scene, watch_read_result};
     use bkpr_protocol::{
         Cell, ColorSource, Cursor, CursorShape, Frame, Image, ImageKey, ImageLayer, PanePayload,
         Payload, PixelFormat, Placement, Row, Size, Style, scene_wire,
@@ -769,6 +794,34 @@ mod tests {
             drop(update);
         }
         assert_eq!(delivery.await, accept);
+    }
+
+    #[tokio::test]
+    async fn readonly_watch_keeps_ready_authority_evidence_on_lifetime_eof() {
+        let eof = || std::future::ready(Err(anyhow::anyhow!("native watch lifetime closed")));
+        let refusal =
+            || std::future::ready(Err(AuthorityChanged("native attachment was revoked").into()));
+        let typed = watch_read_result(eof(), refusal()).await.unwrap_err();
+        assert_eq!(
+            typed
+                .downcast_ref::<AuthorityChanged>()
+                .map(|error| error.0),
+            Some("native attachment was revoked")
+        );
+
+        let ordinary = watch_read_result(eof(), std::future::ready(Ok(())))
+            .await
+            .unwrap_err();
+        assert!(!ordinary.is::<AuthorityChanged>());
+
+        let detached = std::future::ready(Err(AuthorityChanged("takeover event").into()));
+        let event = watch_read_result(detached, refusal()).await.unwrap_err();
+        assert_eq!(
+            event
+                .downcast_ref::<AuthorityChanged>()
+                .map(|error| error.0),
+            Some("takeover event")
+        );
     }
 
     #[tokio::test]

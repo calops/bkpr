@@ -97,7 +97,7 @@ pub struct Codec {
 pub struct ReplySupport {
     /// The reply may contain graphical layout nodes and metadata.
     pub graphical_panes: bool,
-    /// The reply may carry a typed pre-dispatch authority refusal.
+    /// The reply may carry typed evidence of lost authority.
     pub authority_failure: bool,
 }
 impl Codec {
@@ -118,8 +118,13 @@ impl Codec {
     /// Opt in to typed authority refusals in replies to encoded requests.
     /// Older daemons ignore the advertisement.
     pub fn with_authority_failures(mut self) -> Self {
-        self.reply_support.authority_failure = true;
+        self.set_authority_failure_support(true);
         self
+    }
+
+    /// Set whether subsequently encoded requests accept typed authority failures.
+    pub fn set_authority_failure_support(&mut self, supported: bool) {
+        self.reply_support.authority_failure = supported;
     }
 
     /// Encode an unframed request, rejecting unsupported versions or exceeded codec limits.

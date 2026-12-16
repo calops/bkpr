@@ -14,8 +14,8 @@ use p256::{
     pkcs8::DecodePublicKey as _,
 };
 use russh::{
-    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, Sig, client, keys,
-    keys::ssh_encoding::Encode as _,
+    Channel, ChannelId as SshChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind,
+    Sig, client, keys, keys::ssh_encoding::Encode as _,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -52,7 +52,7 @@ mod push;
 mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
-pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, PostIntent};
+pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, ChannelId, PostIntent};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
 pub use bkpr_protocol::{
@@ -1163,7 +1163,7 @@ impl client::Handler for PinnedHost {
 
     async fn exit_status(
         &mut self,
-        _: ChannelId,
+        _: SshChannelId,
         status: u32,
         _: &mut client::Session,
     ) -> Result<()> {
@@ -1179,7 +1179,7 @@ impl client::Handler for PinnedHost {
 
     async fn exit_signal(
         &mut self,
-        _: ChannelId,
+        _: SshChannelId,
         _: Sig,
         _: bool,
         _: &str,
@@ -1192,7 +1192,7 @@ impl client::Handler for PinnedHost {
         Ok(())
     }
 
-    async fn channel_close(&mut self, _: ChannelId, _: &mut client::Session) -> Result<()> {
+    async fn channel_close(&mut self, _: SshChannelId, _: &mut client::Session) -> Result<()> {
         if let Some(exit) = self.exit.take() {
             let _ = exit.send(Err(anyhow::anyhow!(
                 "SSH channel closed before helper exit status"
@@ -1474,6 +1474,7 @@ impl<'a> NativeClient<'a> {
         limit: usize,
     ) -> Result<(NativeStream, Response)> {
         let mut stream = open_stream(self.opens).await?.compat();
+        self.codec.set_authority_failure_support(false);
         let payload = self
             .codec
             .encode_client_request(self.authority, operation)?;
@@ -1485,7 +1486,7 @@ impl<'a> NativeClient<'a> {
     fn fork(&self) -> Self {
         Self {
             opens: self.opens,
-            codec: wire::Codec::new().with_authority_failures(),
+            codec: wire::Codec::new(),
             framed: Vec::new(),
             authority: self.authority,
         }
@@ -1513,6 +1514,16 @@ impl<'a> NativeClient<'a> {
         limit: usize,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<Response> {
+        use bkpr_protocol::channels::ChannelRequest;
+
+        self.codec.set_authority_failure_support(matches!(
+            operation,
+            Operation::Channels {
+                request: ChannelRequest::List { .. }
+                    | ChannelRequest::History { .. }
+                    | ChannelRequest::Subscribe { .. }
+            }
+        ));
         native_response(
             stream,
             self.codec
@@ -1934,6 +1945,106 @@ mod tests {
         );
         assert!(response.is_err());
         assert!(dispatch_possible);
+    }
+
+    #[tokio::test]
+    async fn native_authority_reply_opt_in_stays_off_pane_writes() {
+        use bkpr_protocol::{
+            ClipboardResponse,
+            channels::{ChannelId, ChannelRequest},
+        };
+
+        let (opens, _requests) = mpsc::channel(1);
+        let authority = ClientAuthority {
+            client_id: "client".into(),
+            token: "fixture".into(),
+        };
+        let mut client = NativeClient {
+            opens: &opens,
+            codec: wire::Codec::new().with_authority_failures(),
+            framed: Vec::new(),
+            authority: &authority,
+        };
+
+        let read = |request| Operation::Channels { request };
+        let pane = |request| Operation::Pane {
+            pane_id: "pane".into(),
+            request,
+        };
+        for (operation, opt_in) in [
+            (
+                read(ChannelRequest::List {
+                    workspace_id: "workspace".into(),
+                    after: None,
+                    limit: 1,
+                }),
+                true,
+            ),
+            (
+                pane(PaneRequest::Input {
+                    view_id: "view".into(),
+                    data: b"exact".to_vec(),
+                }),
+                false,
+            ),
+            (
+                read(ChannelRequest::History {
+                    channel_id: ChannelId("desk".into()),
+                    before: None,
+                    after: None,
+                    limit: 1,
+                    supports_file_attachments: true,
+                }),
+                true,
+            ),
+            (
+                pane(PaneRequest::Clipboard {
+                    view_id: "view".into(),
+                    request_id: "clipboard".into(),
+                    response: ClipboardResponse::denied(),
+                }),
+                false,
+            ),
+            (
+                read(ChannelRequest::Subscribe {
+                    channel_id: ChannelId("desk".into()),
+                    after: None,
+                    limit: 1,
+                    wait_ms: 0,
+                }),
+                true,
+            ),
+        ] {
+            let (mut client_io, mut peer) = tokio::io::duplex(MAX_ACK);
+            let (response, support) = tokio::join!(
+                client.request_on(&mut client_io, &operation, MAX_ACK, || Ok(())),
+                async {
+                    let mut header = [0; wire::HEADER_LEN];
+                    peer.read_exact(&mut header).await.unwrap();
+                    let size = wire::frame_payload_len(&header, Kind::Request, MAX_ACK).unwrap();
+                    let mut body = vec![0; size];
+                    peer.read_exact(&mut body).await.unwrap();
+                    let (_, support) =
+                        wire::decode_request_with_reply_support(&body, &mut |_| Ok(())).unwrap();
+                    let mut codec = wire::Codec::new();
+                    let body = codec
+                        .encode_response(&Response {
+                            version: PROTOCOL_VERSION,
+                            ok: true,
+                            result: Some(Payload::Control(serde_json::json!({}))),
+                            error: None,
+                            failure: None,
+                        })
+                        .unwrap();
+                    peer.write_all(&wire::encode_frame(Kind::Response, body).unwrap())
+                        .await
+                        .unwrap();
+                    support
+                },
+            );
+            assert!(response.unwrap().ok);
+            assert_eq!(support.authority_failure, opt_in);
+        }
     }
 
     #[tokio::test]
