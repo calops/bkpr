@@ -1,7 +1,7 @@
 //! Original program image payloads carried inline by `planus_v1_sources` scenes.
 use crate::{Image, ImageSourceEncoding, PixelFormat};
 use anyhow::{Context, Result, ensure};
-use std::io::Read;
+use std::io::{BufRead, Read, Seek};
 
 /// Inline scene encoding whose images may carry their original PNG/zlib payload instead of pixels.
 pub const SOURCES_SCENE_ENCODING: &str = "planus_v1_sources";
@@ -48,8 +48,9 @@ pub fn decode_png_rgba(
     format: PixelFormat,
     decoded_len: usize,
 ) -> Result<Vec<u8>> {
+    let opened = open_png(body, width, height, format, decoded_len)?;
     let mut pixels = vec![0; decoded_len];
-    decode_png_rgba_into(body, width, height, format, decoded_len, &mut pixels)?;
+    decode_opened_png(opened, decoded_len, &mut pixels)?;
     Ok(pixels)
 }
 
@@ -67,11 +68,27 @@ pub fn decode_png_rgba_into(
     decoded_len: usize,
     output: &mut [u8],
 ) -> Result<()> {
+    ensure!(output.len() == decoded_len, "PNG output length mismatch");
+    let opened = open_png(body, width, height, format, decoded_len)?;
+    decode_opened_png(opened, decoded_len, output)
+}
+
+struct OpenedPng<R: BufRead + Seek> {
+    reader: png::Reader<R>,
+    color: png::ColorType,
+}
+
+fn open_png(
+    body: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    decoded_len: usize,
+) -> Result<OpenedPng<std::io::Cursor<&[u8]>>> {
     ensure!(
         format == PixelFormat::Rgba,
         "PNG image must be declared RGBA"
     );
-    ensure!(output.len() == decoded_len, "PNG output length mismatch");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(body));
     decoder.set_transformations(
         png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
@@ -81,7 +98,7 @@ pub fn decode_png_rgba_into(
             .checked_add(1024 * 1024)
             .context("PNG size limit")?,
     });
-    let mut reader = decoder.read_info()?;
+    let reader = decoder.read_info()?;
     let info = reader.info();
     ensure!(
         info.width == width && info.height == height && !info.is_animated(),
@@ -93,13 +110,6 @@ pub fn decode_png_rgba_into(
     match color {
         png::ColorType::Rgba => {
             ensure!(output_len == decoded_len, "PNG decoded length mismatch");
-            let frame = reader.next_frame(output)?;
-            ensure!(
-                frame.buffer_size() == decoded_len,
-                "PNG decoded length mismatch"
-            );
-            // Forwarded bytes must be a complete file: read through IEND, checking every chunk CRC.
-            reader.finish()?;
         }
         png::ColorType::GrayscaleAlpha => {
             let source_len = decoded_len / 2;
@@ -107,12 +117,35 @@ pub fn decode_png_rgba_into(
                 decoded_len.is_multiple_of(2) && output_len == source_len,
                 "PNG decoded length mismatch"
             );
-            let frame = reader.next_frame(&mut output[..source_len])?;
+        }
+        _ => anyhow::bail!("unexpected PNG output color type"),
+    }
+    Ok(OpenedPng { reader, color })
+}
+
+fn decode_opened_png<R: BufRead + Seek>(
+    mut opened: OpenedPng<R>,
+    decoded_len: usize,
+    output: &mut [u8],
+) -> Result<()> {
+    match opened.color {
+        png::ColorType::Rgba => {
+            let frame = opened.reader.next_frame(output)?;
+            ensure!(
+                frame.buffer_size() == decoded_len,
+                "PNG decoded length mismatch"
+            );
+            // Forwarded bytes must be a complete file: read through IEND, checking every chunk CRC.
+            opened.reader.finish()?;
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let source_len = decoded_len / 2;
+            let frame = opened.reader.next_frame(&mut output[..source_len])?;
             ensure!(
                 frame.buffer_size() == source_len,
                 "PNG decoded length mismatch"
             );
-            reader.finish()?;
+            opened.reader.finish()?;
             // Expand from the tail so each destination write only overwrites
             // source pixels that have already been consumed.
             for pixel in (0..source_len / 2).rev() {
@@ -262,6 +295,10 @@ mod tests {
         let ga: Vec<u8> = (0..width * height)
             .flat_map(|pixel| [pixel as u8 * 11, 255 - pixel as u8 * 7])
             .collect();
+        let expected: Vec<u8> = ga
+            .chunks_exact(2)
+            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .collect();
         let mut png_bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
@@ -291,7 +328,8 @@ mod tests {
             &mut direct,
         )
         .unwrap();
-        assert_eq!(direct, decoded);
+        assert_eq!(decoded, expected);
+        assert_eq!(direct, expected);
         assert!(
             decode_png_rgba_into(
                 &png_bytes,
@@ -303,6 +341,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn legacy_decode_validates_before_allocating() {
+        let error = decode_png_rgba(b"not a png", 1, 1, PixelFormat::Rgb, usize::MAX).unwrap_err();
+        assert!(format!("{error:#}").contains("must be declared RGBA"));
+        let error = decode_png_rgba(b"not a png", 1, 1, PixelFormat::Rgba, usize::MAX).unwrap_err();
+        assert!(format!("{error:#}").contains("PNG size limit"));
     }
 
     #[test]
