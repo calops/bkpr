@@ -574,54 +574,61 @@ mod live_input {
 
     #[test]
     fn enhanced_paste_event_keeps_its_origin_while_returning_target_to_live() {
-        let fixture = Fixture::new("\\033[?5522h");
-        let target = fixture.attach(true, true);
-        let other = fixture.attach(true, true);
-        fixture.history(&target);
-        fixture.history(&other);
-        let other_offset = fixture.offset(&other);
-        let accepted = fixture
-            .pane
-            .request(Request::PasteContents {
-                view_id: target.clone(),
-                contents: vec![ClipboardContent {
-                    mime: "image/png".into(),
-                    data: vec![0, 1, 2, 3],
-                }],
-                location: ClipboardLocation::Standard,
-                allow_unsafe: false,
-            })
-            .unwrap()
-            .into_json()
-            .unwrap();
-        assert_eq!(accepted["accepted"], true);
-        assert!(accepted["write_id"].as_u64().is_some());
-        assert_eq!(fixture.offset(&target), 0);
-        assert_eq!(fixture.offset(&other), other_offset);
-        let grants = fixture.pane.shared.paste.lock().unwrap();
-        assert_eq!(grants.origins.len(), 1);
-        assert_eq!(grants.origins.values().next().unwrap().view_id, target);
-        drop(grants);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let event = loop {
-            let bytes = std::fs::read(fixture.root.path().join("input")).unwrap();
-            if bytes.ends_with(b"\x1b\\") {
-                break bytes;
+        for attached in [false, true] {
+            let fixture = Fixture::new("\\033[?5522h");
+            let target = fixture.attach(true, true);
+            let other = fixture.attach(true, true);
+            fixture.history(&target);
+            fixture.history(&other);
+            let other_offset = fixture.offset(&other);
+            let accepted = fixture
+                .pane
+                .request(Request::PasteContents {
+                    view_id: target.clone(),
+                    contents: vec![ClipboardContent {
+                        mime: "image/png".into(),
+                        data: vec![0, 1, 2, 3],
+                    }],
+                    location: ClipboardLocation::Standard,
+                    allow_unsafe: false,
+                })
+                .unwrap()
+                .into_json()
+                .unwrap();
+            assert_eq!(accepted["accepted"], true);
+            assert!(accepted["write_id"].as_u64().is_some());
+            assert_eq!(fixture.offset(&target), 0);
+            assert_eq!(fixture.offset(&other), other_offset);
+            let grants = fixture.pane.shared.paste.lock().unwrap();
+            assert_eq!(grants.origins.len(), 1);
+            assert_eq!(grants.origins.values().next().unwrap().view_id, target);
+            drop(grants);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let event = loop {
+                let bytes = std::fs::read(fixture.root.path().join("input")).unwrap();
+                if bytes.ends_with(b"\x1b\\") {
+                    break bytes;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "enhanced paste event did not arrive"
+                );
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert!(event.starts_with(b"\x1b]5522;type=read:status=OK"));
+            if attached {
+                fixture
+                    .pane
+                    .request(Request::Terminate { view_id: target })
+                    .unwrap();
+            } else {
+                fixture.pane.terminate_unattached().unwrap();
             }
-            assert!(
-                Instant::now() < deadline,
-                "enhanced paste event did not arrive"
+            assert!(fixture.pane.shared.paste.lock().unwrap().origins.is_empty());
+            assert_eq!(
+                std::fs::read(fixture.root.path().join("input")).unwrap(),
+                event
             );
-            thread::sleep(Duration::from_millis(2));
-        };
-        assert!(event.starts_with(b"\x1b]5522;type=read:status=OK"));
-        fixture
-            .pane
-            .request(Request::Terminate { view_id: target })
-            .unwrap();
-        assert_eq!(
-            std::fs::read(fixture.root.path().join("input")).unwrap(),
-            event
-        );
+        }
     }
 }

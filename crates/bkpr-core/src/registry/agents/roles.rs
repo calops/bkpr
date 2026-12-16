@@ -152,8 +152,11 @@ pub(in crate::registry) struct RoleService {
     grants_present: AtomicBool,
     check_retired: AtomicBool,
     wake: std::sync::OnceLock<crossbeam_channel::Sender<()>>,
+    restore_not_before: Mutex<Option<Instant>>,
     #[cfg(test)]
     prepare_barrier: Mutex<Option<Arc<SpawnBarrier>>>,
+    #[cfg(test)]
+    restore_busy: Mutex<Option<std::sync::mpsc::SyncSender<&'static str>>>,
 }
 
 impl RoleService {
@@ -196,6 +199,14 @@ impl RoleService {
     #[cfg(test)]
     pub(in crate::registry) fn pause_prepare(&self, barrier: Arc<SpawnBarrier>) {
         *self.prepare_barrier.lock().unwrap() = Some(barrier);
+    }
+
+    #[cfg(test)]
+    pub(in crate::registry) fn notify_restore_busy(
+        &self,
+        seen: std::sync::mpsc::SyncSender<&'static str>,
+    ) {
+        *self.restore_busy.lock().unwrap() = Some(seen);
     }
 
     #[cfg(test)]
@@ -297,7 +308,17 @@ impl Registry {
         self.session_end_requested() || self.inner.state.lock().unwrap().closing
     }
 
-    fn restore_coordinator_at(&self, clock: Instant) -> Option<Instant> {
+    fn restore_coordinator(&self) -> Option<Instant> {
+        let roles = &self.inner.roles;
+        {
+            let mut retry_at = roles.restore_not_before.lock().unwrap();
+            if let Some(not_before) = *retry_at
+                && Instant::now() < not_before
+            {
+                return Some(not_before);
+            }
+            *retry_at = None;
+        }
         let (workspace, target) = self
             .inner
             .state
@@ -311,60 +332,79 @@ impl Registry {
                     .clone()
                     .map(|target| (workspace.clone(), target))
             })?;
-        let restored =
-            self.inner
-                .channels
-                .try_channel_store(&|| self.role_service_closed(), |store| {
-                    let binding =
-                        self.fence_user_mentions(&workspace, std::slice::from_ref(&target))?;
-                    let saved = self
-                        .inner
-                        .state
-                        .lock()
-                        .unwrap()
-                        .pending_coordinators
-                        .remove(&workspace);
-                    let Some(saved) = saved.filter(|saved| saved.binding.as_ref() == Some(&target))
-                    else {
-                        return Ok(());
-                    };
-                    if store.role_grant(&workspace).is_some() {
-                        return Ok(());
-                    }
-                    let (participant, _) = self.resolve_role_target(&workspace, &target)?;
-                    let grant = new_grant(
-                        workspace.clone(),
-                        WorkspaceRole::Coordinator,
-                        target.clone(),
-                        participant.display_name,
-                        saved.origin,
-                    );
-                    let former = store.set_role(grant.clone()).inspect_err(|error| {
-                        eprintln!("bkprd: could not restore Coordinator: {error:#}");
-                    })?;
-                    self.inner
-                        .roles
-                        .grants_present
-                        .store(true, Ordering::Release);
-                    drop(binding);
-                    self.role_grant_changed(&workspace, former, Some(&grant));
-                    Ok(())
-                });
-        if let Err(error) = restored {
-            if error.is::<crate::channels::ChannelAdmission>()
-                && self.channel_binding_live(&target.launch_id, target.binding_generation)
-            {
-                return Some(clock + ROLE_RETRY);
+        let restored = self.inner.channels.try_channel_store(
+            &|| self.role_service_closed(),
+            |store| -> Result<()> {
+                let saved = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_coordinators
+                    .remove(&workspace);
+                let Some(saved) = saved.filter(|saved| saved.binding.as_ref() == Some(&target))
+                else {
+                    return Ok(());
+                };
+                if store.role_grant(&workspace).is_some() {
+                    return Ok(());
+                }
+                let Ok(binding) =
+                    self.fence_user_mentions(&workspace, std::slice::from_ref(&target))
+                else {
+                    return Ok(());
+                };
+                let Ok((participant, _)) = self.resolve_role_target(&workspace, &target) else {
+                    return Ok(());
+                };
+                let grant = new_grant(
+                    workspace.clone(),
+                    WorkspaceRole::Coordinator,
+                    target.clone(),
+                    participant.display_name,
+                    saved.origin,
+                );
+                let former = store.set_role(grant.clone())?;
+                self.inner
+                    .roles
+                    .grants_present
+                    .store(true, Ordering::Release);
+                drop(binding);
+                self.role_grant_changed(&workspace, former, Some(&grant));
+                Ok(())
+            },
+        );
+        if let Err(error) = &restored
+            && let Some(_admission) = error.downcast_ref::<crate::channels::ChannelAdmission>()
+            && self.channel_binding_live(&target.launch_id, target.binding_generation)
+        {
+            let retry_at = Instant::now() + ROLE_RETRY;
+            *roles.restore_not_before.lock().unwrap() = Some(retry_at);
+            #[cfg(test)]
+            if let Some(seen) = roles.restore_busy.lock().unwrap().take() {
+                let _ = seen.try_send(_admission.target_id());
             }
-            self.inner
-                .state
-                .lock()
-                .unwrap()
-                .pending_coordinators
-                .remove(&workspace);
+            return Some(retry_at);
+        }
+        match restored {
+            Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(error))) => eprintln!("bkprd: could not restore Coordinator: {error:#}"),
+            unavailable => {
+                self.inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pending_coordinators
+                    .remove(&workspace);
+                if let Err(error) = unavailable
+                    && !error.is::<crate::channels::ChannelAdmission>()
+                {
+                    eprintln!("bkprd: could not restore Coordinator: {error:#}");
+                }
+            }
         }
         // At most one tenure commit per turn, even when many workspaces bind together.
-        self.inner.roles.signal();
+        roles.signal();
         None
     }
 
@@ -1029,7 +1069,7 @@ impl Registry {
                 return Some(deadline.map_or(retry, |deadline| deadline.min(retry)));
             }
         }
-        match (deadline, self.restore_coordinator_at(clock)) {
+        match (deadline, self.restore_coordinator()) {
             (Some(approval), Some(restore)) => Some(approval.min(restore)),
             (approval, restore) => approval.or(restore),
         }

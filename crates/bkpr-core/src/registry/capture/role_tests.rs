@@ -300,7 +300,10 @@ fn coordinator_recovery_replaces_the_tenure_but_not_its_archived_authority() {
     )
     .unwrap();
     let session_id = registry.session_info().session_id.clone();
-    stop_for_recovery(&registry, &server);
+    registry
+        .inner
+        .channels
+        .with_request_capacity_exhausted(|| stop_for_recovery(&registry, &server));
     drop(server);
     drop(registry);
 
@@ -310,16 +313,21 @@ fn coordinator_recovery_replaces_the_tenure_but_not_its_archived_authority() {
     let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", true);
     assert!(snapshot(&registry, &client).0.is_empty());
     assert!(channel(&registry, None, history(&original.channel_id)).is_ok());
-    // Exhaust both the normal permit lane and its store while the native
-    // subprocess binds; its receipt must let it reach the live marker anyway.
+    // The marker follows the native bind receipt. Keep the writer busy until
+    // the role worker has actually tried to redeem the binding.
+    let (observed, busy) = std::sync::mpsc::sync_channel(1);
+    registry.inner.roles.notify_restore_busy(observed);
     let recovered = registry
         .inner
         .channels
         .with_stopping_store(|_store| {
-            Ok(registry.inner.channels.with_request_capacity_exhausted(|| {
-                fs::write(home.join("release-native-bind"), []).unwrap();
-                live(&registry, &home)
-            }))
+            fs::write(home.join("release-native-bind"), []).unwrap();
+            let recovered = live(&registry, &home);
+            assert_eq!(
+                busy.recv_timeout(Duration::from_secs(3)).unwrap(),
+                "channel-store"
+            );
+            Ok(recovered)
         })
         .unwrap();
     let restored = await_coordinator(&registry, &client);

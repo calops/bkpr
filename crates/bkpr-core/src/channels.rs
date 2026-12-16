@@ -298,10 +298,23 @@ impl AdmissionGate {
 
     #[cfg(test)]
     fn hold_for_test(&self, count: usize) -> Vec<AdmissionPermit<'_>> {
-        let mut state = self.state.lock().unwrap();
-        assert!(state.queue.is_empty());
-        assert!(state.active + count <= self.limit);
-        state.active += count;
+        assert!(count <= self.limit);
+        let state = self.state.lock().unwrap();
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, PERMIT_WAIT, |state| {
+                state.active != 0 || !state.queue.is_empty()
+            })
+            .unwrap();
+        assert_eq!(
+            state.active, 0,
+            "could not isolate ordinary channel permits"
+        );
+        assert!(
+            state.queue.is_empty(),
+            "ordinary channel requests are still queued"
+        );
+        state.active = count;
         (0..count).map(|_| AdmissionPermit { gate: self }).collect()
     }
 
@@ -640,12 +653,19 @@ impl ChannelEngine {
     pub(crate) fn try_channel_store<T>(
         &self,
         cancelled: &impl Fn() -> bool,
-        work: impl FnOnce(&mut store::Store) -> Result<T>,
-    ) -> Result<T> {
-        let _permit = self.requests.acquire_immediate(cancelled)?;
-        self.with_available_store_admission(Instant::now(), cancelled, |writer| {
-            work(writer.store.as_mut().unwrap())
-        })
+        work: impl FnOnce(&mut store::Store) -> T,
+    ) -> Result<Option<T>> {
+        let _permit = match self.requests.acquire_immediate(cancelled) {
+            Ok(permit) => permit,
+            Err(_) if cancelled() => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut writer = match self.acquire_store(Instant::now(), cancelled) {
+            Ok(writer) => writer,
+            Err(StoreAdmission::Cancelled) => return Ok(None),
+            Err(error) => return Err(error.into_admission_error()),
+        };
+        Ok(Some(work(writer.store.as_mut().unwrap())))
     }
 
     /// After closing admission, wait for the already admitted writer without

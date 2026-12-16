@@ -693,9 +693,24 @@ impl Pane {
             .map_err(anyhow::Error::msg)
     }
     fn terminate_unattached(&self) -> Result<()> {
+        ensure!(
+            !self.shared.forgotten.load(Ordering::Acquire),
+            "pane was forgotten"
+        );
+        self.prepare_termination();
+        let _serial = self.shared.requests.lock().unwrap();
+        ensure!(
+            !self.shared.forgotten.load(Ordering::Acquire),
+            "pane was forgotten"
+        );
         self.cancel_clipboard(None);
         self.command_authorized(Mutation::Terminate, None, None)?;
         Ok(())
+    }
+
+    fn prepare_termination(&self) {
+        revoke_paste(&self.shared, None);
+        self.cancel_clipboard(None);
     }
 
     fn retry_cleanup(&self, explicit: bool) -> Result<CommandOutcome> {
@@ -856,10 +871,10 @@ impl Pane {
             {
                 revoke_paste(&self.shared, Some(view_id))
             }
-            Request::Shutdown => revoke_paste(&self.shared, None),
+            Request::Shutdown => self.prepare_termination(),
             Request::Terminate { view_id } => {
                 self.shared.authority.lock().unwrap().input(view_id)?;
-                revoke_paste(&self.shared, None);
+                self.prepare_termination();
             }
             _ => {}
         }
@@ -894,11 +909,6 @@ impl Pane {
                 if !spec.clipboard || !spec.visible =>
             {
                 self.cancel_clipboard(Some(view_id))
-            }
-            Request::Shutdown => self.cancel_clipboard(None),
-            Request::Terminate { view_id } => {
-                self.shared.authority.lock().unwrap().input(view_id)?;
-                self.cancel_clipboard(None);
             }
             _ => {}
         }
