@@ -10,10 +10,28 @@ use bkpr_protocol::{
 };
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Matcher, Utf32Str};
+use std::fmt;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Queries are bounded in UTF-8 bytes; oversized insertions are rejected atomically.
 const QUERY_LIMIT: usize = 4096;
+
+/// Result-row movement requested by a caller-owned navigation binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListMove {
+    /// Preceding row.
+    Previous,
+    /// Following row.
+    Next,
+    /// First row.
+    First,
+    /// Last row.
+    Last,
+    /// Previous viewport page.
+    PagePrevious,
+    /// Following viewport page.
+    PageNext,
+}
 
 /// Action requested from the owner of a focused search list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,12 +92,16 @@ struct Item<T> {
 }
 
 impl<T> Item<T> {
-    fn new(value: T, label: String) -> Self {
+    fn new(value: T, label: String, searchable: bool) -> Self {
         let label = window::clean(&label);
-        let chars = label
-            .graphemes(true)
-            .filter_map(|grapheme| grapheme.chars().next())
-            .collect();
+        let chars = if searchable {
+            label
+                .graphemes(true)
+                .filter_map(|grapheme| grapheme.chars().next())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             value,
             label,
@@ -103,8 +125,9 @@ struct ResultRow {
 pub struct SearchList<T> {
     items: Vec<Item<T>>,
     title: Option<String>,
+    query_visible: bool,
     input: TextInput,
-    matcher: Matcher,
+    matcher: Option<Matcher>,
     results: Vec<ResultRow>,
     selected: usize,
     scroll: usize,
@@ -112,44 +135,111 @@ pub struct SearchList<T> {
     match_cells: Vec<(u16, u16)>,
     mouse_activation: MouseActivation,
     select_on_hover: bool,
+    fit_end: bool,
     layout: ListLayout,
 }
 
+impl<T> fmt::Debug for SearchList<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchList")
+            .field("items", &self.items.len())
+            .field("results", &self.results.len())
+            .field("selected", &self.selected)
+            .field("scroll", &self.scroll)
+            .field("query_visible", &self.query_visible)
+            .finish()
+    }
+}
+
 impl<T: Clone + Eq> SearchList<T> {
-    /// Builds choices in input order, selecting `initial` when present or the first choice.
-    /// Labels are sanitized for terminal display; an empty list needs no placeholder value.
-    pub fn new(items: impl IntoIterator<Item = (T, String)>, initial: Option<&T>) -> Self {
-        let items: Vec<_> = items
-            .into_iter()
-            .map(|(value, label)| Item::new(value, label))
-            .collect();
-        let selected = initial
-            .and_then(|initial| items.iter().position(|item| &item.value == initial))
-            .unwrap_or(0);
+    fn assemble(items: Vec<Item<T>>, selected: usize, query_visible: bool) -> Self {
         let mut list = Self {
             items,
             title: None,
+            query_visible,
             input: TextInput::new(String::new(), QUERY_LIMIT),
-            matcher: Matcher::default(),
+            matcher: None,
             results: Vec::new(),
             selected,
             scroll: 0,
             roles: Vec::new(),
             match_cells: Vec::new(),
-            mouse_activation: MouseActivation::default(),
-            select_on_hover: true,
+            mouse_activation: if query_visible {
+                MouseActivation::default()
+            } else {
+                MouseActivation::Accept
+            },
+            select_on_hover: query_visible,
+            fit_end: false,
             layout: ListLayout::default(),
         };
-        list.rank();
+        if query_visible {
+            list.rank();
+        } else {
+            list.results = (0..list.items.len())
+                .map(|item| ResultRow {
+                    item,
+                    score: 0,
+                    matches: Vec::new(),
+                })
+                .collect();
+        }
         list
+    }
+
+    /// Builds choices in input order, selecting `initial` when present or the first choice.
+    /// Labels are sanitized for terminal display; an empty list needs no placeholder value.
+    pub fn new(items: impl IntoIterator<Item = (T, String)>, initial: Option<&T>) -> Self {
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|(value, label)| Item::new(value, label, true))
+            .collect();
+        let selected = initial
+            .and_then(|initial| items.iter().position(|item| &item.value == initial))
+            .unwrap_or(0);
+        Self::assemble(items, selected, true)
+    }
+
+    /// Build a caller-ordered selection list without a query editor or fuzzy ranking.
+    /// Use for asynchronous completions or other externally filtered results; selection,
+    /// scrolling, pointer geometry, painting and theming stay in this component.
+    /// Labels are sanitized for terminal display; input order is retained and query
+    /// editing or pasting is ignored.
+    pub fn suggestions(items: impl IntoIterator<Item = (T, String)>) -> Self {
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|(value, label)| Item::new(value, label, false))
+            .collect();
+        Self::assemble(items, 0, false)
     }
 
     /// Replace choices without changing query text or the selected matching identity.
     /// If that identity disappears or stops matching, select the first result.
     pub fn replace_items(&mut self, items: impl IntoIterator<Item = (T, String)>) {
+        if !self.query_visible {
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|(value, label)| Item::new(value, label, false))
+                .collect();
+            let selected = self
+                .selected()
+                .and_then(|selected| items.iter().position(|item| &item.value == selected));
+            self.items = items;
+            self.results = (0..self.items.len())
+                .map(|item| ResultRow {
+                    item,
+                    score: 0,
+                    matches: Vec::new(),
+                })
+                .collect();
+            self.selected = selected.unwrap_or(0);
+            self.scroll = 0;
+            return;
+        }
         let items: Vec<_> = items
             .into_iter()
-            .map(|(value, label)| Item::new(value, label))
+            .map(|(value, label)| Item::new(value, label, true))
             .collect();
         let selected = self
             .selected()
@@ -165,6 +255,12 @@ impl<T: Clone + Eq> SearchList<T> {
     /// Set pointer acceptance independently of keyboard Enter submission.
     pub fn set_mouse_activation(&mut self, activation: MouseActivation) {
         self.mouse_activation = activation;
+    }
+
+    /// Preserve trailing whole graphemes with a leading ellipsis for truncated
+    /// suggestion labels. Useful when sibling paths share a long prefix.
+    pub fn set_fit_end(&mut self, enabled: bool) {
+        self.fit_end = enabled;
     }
 
     /// Choose whether motion changes selection; disable for explicit-action lists.
@@ -199,6 +295,17 @@ impl<T: Clone + Eq> SearchList<T> {
 
     /// Derive content from current dimensions, including before the first paint.
     pub fn content_layout(&self, size: Size) -> ContentLayout {
+        if !self.query_visible {
+            return ContentLayout {
+                results: Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.cols,
+                    height: size.rows,
+                },
+                ..ContentLayout::default()
+            };
+        }
         let cards = match self.layout {
             ListLayout::Inline => None,
             ListLayout::Cards { details } => crate::picker::PickerLayout::new(size, details),
@@ -270,10 +377,30 @@ impl<T: Clone + Eq> SearchList<T> {
     }
 
     /// Inserts bounded query text, reranking only when its content changes.
+    /// Caller-ordered suggestion lists ignore pasted query text.
     pub fn paste(&mut self, text: &str) {
+        if !self.query_visible {
+            return;
+        }
         if self.input.insert(text) {
             self.changed();
         }
+    }
+
+    /// Move selection by a caller-owned navigation action on the painted rows.
+    /// Returns whether the selected row changed. Empty lists retain no selection.
+    pub fn navigate(&mut self, navigation: ListMove, size: Size) -> bool {
+        let before = self.selected;
+        let page = self.capacity(size).max(1) as isize;
+        match navigation {
+            ListMove::Previous => self.move_selection(-1, size),
+            ListMove::Next => self.move_selection(1, size),
+            ListMove::First => self.select_index(0, size),
+            ListMove::Last => self.select_index(usize::MAX, size),
+            ListMove::PagePrevious => self.move_selection(-page, size),
+            ListMove::PageNext => self.move_selection(page, size),
+        }
+        self.selected != before
     }
 
     /// All events belong to this focused widget; releases do not edit or accept.
@@ -283,6 +410,32 @@ impl<T: Clone + Eq> SearchList<T> {
             return SearchListIntent::None;
         }
         let modifiers = event.modifiers & 15;
+        if !self.query_visible {
+            match (modifiers, event.key.as_str()) {
+                (0, "Escape") => return SearchListIntent::Cancel,
+                (0, "Enter") => {
+                    return if self.selected().is_some() {
+                        SearchListIntent::Accept
+                    } else {
+                        SearchListIntent::None
+                    };
+                }
+                (0, "ArrowUp") | (2, "KeyP") => {
+                    self.move_selection(-1, size);
+                }
+                (0, "ArrowDown") | (2, "KeyN") => {
+                    self.move_selection(1, size);
+                }
+                (0, "PageUp") => {
+                    self.move_selection(-(self.capacity(size).max(1) as isize), size);
+                }
+                (0, "PageDown") => {
+                    self.move_selection(self.capacity(size).max(1) as isize, size);
+                }
+                _ => {}
+            }
+            return SearchListIntent::None;
+        }
         let edit = match (modifiers, event.key.as_str()) {
             (0, "Escape") => return SearchListIntent::Cancel,
             (0, "Enter") => {
@@ -293,19 +446,19 @@ impl<T: Clone + Eq> SearchList<T> {
                 };
             }
             (0, "ArrowUp") | (2, "KeyP") => {
-                self.navigate(-1, size);
+                self.move_selection(-1, size);
                 return SearchListIntent::None;
             }
             (0, "ArrowDown") | (2, "KeyN") => {
-                self.navigate(1, size);
+                self.move_selection(1, size);
                 return SearchListIntent::None;
             }
             (0, "PageUp") => {
-                self.navigate(-(self.capacity(size).max(1) as isize), size);
+                self.move_selection(-(self.capacity(size).max(1) as isize), size);
                 return SearchListIntent::None;
             }
             (0, "PageDown") => {
-                self.navigate(self.capacity(size).max(1) as isize, size);
+                self.move_selection(self.capacity(size).max(1) as isize, size);
                 return SearchListIntent::None;
             }
             (0, "ArrowLeft") | (2, "KeyB") => Some(EditAction::Left),
@@ -345,11 +498,11 @@ impl<T: Clone + Eq> SearchList<T> {
         if event.action == MouseAction::Press {
             match event.button {
                 MouseButton::WheelUp => {
-                    self.navigate(-1, size);
+                    self.move_selection(-1, size);
                     return SearchListIntent::None;
                 }
                 MouseButton::WheelDown => {
-                    self.navigate(1, size);
+                    self.move_selection(1, size);
                     return SearchListIntent::None;
                 }
                 _ => {}
@@ -391,7 +544,7 @@ impl<T: Clone + Eq> SearchList<T> {
         let mut lines = Vec::with_capacity(usize::from(size.rows));
         let mut cursor = None;
         let layout = self.content_layout(size);
-        if layout.input.width > 0 && layout.input.height > 0 {
+        if self.query_visible && layout.input.width > 0 && layout.input.height > 0 {
             if layout.title.height > 0 {
                 let rect = layout.title;
                 lines.push((rect, self.title.clone().unwrap_or_default(), false));
@@ -440,54 +593,64 @@ impl<T: Clone + Eq> SearchList<T> {
                     role: Role::Error,
                 });
             }
-            if self.results.is_empty() && self.capacity(size) > 0 {
-                let rect = self.row_rect(size, 0);
-                lines.push((rect, "No matches".to_owned(), false));
-                self.roles.push(RoleSpan {
-                    rect,
-                    role: Role::Muted,
-                });
-            }
-            for (visible, result) in self
-                .results
-                .iter()
-                .skip(self.scroll)
-                .take(self.capacity(size))
+        }
+        if self.results.is_empty() && self.capacity(size) > 0 {
+            let rect = self.row_rect(size, 0);
+            lines.push((rect, "No matches".to_owned(), false));
+            self.roles.push(RoleSpan {
+                rect,
+                role: Role::Muted,
+            });
+        }
+        for (visible, result) in self
+            .results
+            .iter()
+            .skip(self.scroll)
+            .take(self.capacity(size))
+            .enumerate()
+        {
+            let rect = self.row_rect(size, visible);
+            let y = rect.y;
+            let item = &self.items[result.item];
+            let display = item
+                .presentation
+                .as_ref()
+                .map_or(item.label.as_str(), |(text, _)| text.as_str());
+            let fitted = if self.fit_end && display_width(display) > usize::from(rect.width) {
+                window::fit_end(display, rect.width)
+            } else {
+                window::fit(display, rect.width)
+            };
+            let mut label = fitted;
+            let used = display_width(&label);
+            label.extend(std::iter::repeat_n(' ', usize::from(rect.width) - used));
+            lines.push((
+                self.row_rect(size, visible),
+                label,
+                self.scroll + visible == self.selected,
+            ));
+            let mut x = usize::from(rect.x);
+            let suffix_fitted = self.fit_end && display_width(display) > usize::from(rect.width);
+            for (index, grapheme) in display
+                .graphemes(true)
                 .enumerate()
+                .filter(|_| !suffix_fitted)
             {
-                let rect = self.row_rect(size, visible);
-                let y = rect.y;
-                let item = &self.items[result.item];
-                let display = item
+                let width = unicode_width::UnicodeWidthStr::width(grapheme);
+                if x + width > usize::from(rect.x + rect.width) {
+                    break;
+                }
+                let source = item
                     .presentation
                     .as_ref()
-                    .map_or(item.label.as_str(), |(text, _)| text.as_str());
-                let mut label = window::fit(display, rect.width);
-                let used = display_width(&label);
-                label.extend(std::iter::repeat_n(' ', usize::from(rect.width) - used));
-                lines.push((
-                    self.row_rect(size, visible),
-                    label,
-                    self.scroll + visible == self.selected,
-                ));
-                let mut x = usize::from(rect.x);
-                for (index, grapheme) in display.graphemes(true).enumerate() {
-                    let width = unicode_width::UnicodeWidthStr::width(grapheme);
-                    if x + width > usize::from(rect.x + rect.width) {
-                        break;
-                    }
-                    let source = item
-                        .presentation
-                        .as_ref()
-                        .map_or(Some(index as u32), |(_, map)| {
-                            map.get(index).copied().flatten()
-                        });
-                    if source.is_some_and(|source| result.matches.binary_search(&source).is_ok()) {
-                        self.match_cells
-                            .extend((x..x + width).map(|column| (column as u16, y)));
-                    }
-                    x += width;
+                    .map_or(Some(index as u32), |(_, map)| {
+                        map.get(index).copied().flatten()
+                    });
+                if source.is_some_and(|source| result.matches.binary_search(&source).is_ok()) {
+                    self.match_cells
+                        .extend((x..x + width).map(|column| (column as u16, y)));
                 }
+                x += width;
             }
         }
         surface.paint(size, lines, cursor);
@@ -528,11 +691,16 @@ impl<T: Clone + Eq> SearchList<T> {
         }
     }
 
-    fn navigate(&mut self, delta: isize, size: Size) {
+    fn move_selection(&mut self, delta: isize, size: Size) {
         self.selected = self
             .selected
             .saturating_add_signed(delta)
             .min(self.results.len().saturating_sub(1));
+        self.reveal(self.capacity(size));
+    }
+
+    fn select_index(&mut self, index: usize, size: Size) {
+        self.selected = index.min(self.results.len().saturating_sub(1));
         self.reveal(self.capacity(size));
     }
 
@@ -568,29 +736,42 @@ impl<T: Clone + Eq> SearchList<T> {
                 )
             })
             .collect();
-        self.results.clear();
-        'candidate: for (index, item) in self.items.iter().enumerate() {
+        let Self {
+            items,
+            matcher,
+            results,
+            ..
+        } = self;
+        results.clear();
+        if terms.is_empty() {
+            results.extend(items.iter().enumerate().map(|(index, _)| ResultRow {
+                item: index,
+                score: 0,
+                matches: Vec::new(),
+            }));
+            return;
+        }
+        let matcher = matcher.get_or_insert_with(Matcher::default);
+        'candidate: for (index, item) in items.iter().enumerate() {
             let mut score = 0_u32;
             let mut matches = Vec::new();
             for term in &terms {
-                let Some(value) = term.indices(
-                    Utf32Str::Unicode(&item.chars),
-                    &mut self.matcher,
-                    &mut matches,
-                ) else {
+                let Some(value) =
+                    term.indices(Utf32Str::Unicode(&item.chars), matcher, &mut matches)
+                else {
                     continue 'candidate;
                 };
                 score = score.saturating_add(u32::from(value));
             }
             matches.sort_unstable();
             matches.dedup();
-            self.results.push(ResultRow {
+            results.push(ResultRow {
                 item: index,
                 score,
                 matches,
             });
         }
-        self.results.sort_unstable_by(|left, right| {
+        results.sort_unstable_by(|left, right| {
             right
                 .score
                 .cmp(&left.score)
@@ -1042,5 +1223,72 @@ mod tests {
             list.handle_key(&key("Enter", 0, ""), dimensions),
             SearchListIntent::Accept
         );
+    }
+
+    #[test]
+    fn suggestions_can_keep_distinguishing_path_suffixes() {
+        let mut list = SearchList::suggestions([
+            (0u8, "/tmp/very/long/shared/alpha/".to_owned()),
+            (1, "/tmp/very/long/shared/beta/".to_owned()),
+        ]);
+        list.set_fit_end(true);
+        let dimensions = size(16, 2);
+        let mut surface = UiSurface::new(dimensions);
+        list.paint(&mut surface, dimensions);
+        let row = |y: usize| {
+            surface.frame.rows[y]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        let first = row(0);
+        let second = row(1);
+        assert!(first.trim_end().starts_with('…'), "{first:?}");
+        assert!(first.contains("alpha/"), "{first:?}");
+        assert!(second.contains("beta/"), "{second:?}");
+        assert_ne!(first.trim_end(), second.trim_end());
+        assert_eq!(list.selected(), Some(&0));
+    }
+
+    #[test]
+    fn suggestions_preserve_caller_order_without_a_query_row() {
+        let mut list = SearchList::suggestions([
+            (0u8, "/tmp/beta".to_owned()),
+            (1, "/tmp/alpha".to_owned()),
+            (2, "/tmp/gamma".to_owned()),
+        ]);
+        let dimensions = size(20, 2);
+        let layout = list.content_layout(dimensions);
+        assert_eq!(layout.input, Rect::default());
+        assert_eq!(
+            layout.results,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 2
+            }
+        );
+        assert_eq!(list.selected(), Some(&0));
+        assert!(list.navigate(ListMove::Next, dimensions));
+        assert_eq!(list.selected(), Some(&1));
+        let mut surface = UiSurface::new(dimensions);
+        list.paint(&mut surface, dimensions);
+        assert!(!surface.frame.cursor.visible);
+        assert!(!surface.frame.rows[0].cells[0].style.inverse);
+        assert!(surface.frame.rows[1].cells[0].style.inverse);
+        let row = mouse(1.0, 0.0, MouseAction::Press, MouseButton::Left);
+        assert_eq!(
+            list.handle_mouse(&row, dimensions),
+            SearchListIntent::Accept
+        );
+        assert_eq!(list.selected(), Some(&0));
+        list.paste("no-match");
+        list.handle_key(&key("KeyX", 0, "x"), dimensions);
+        assert_eq!(list.input.value, "");
+        assert_eq!(list.results.len(), 3);
+        list.replace_items([(2u8, "/tmp/gamma".to_owned()), (3, "/tmp/delta".to_owned())]);
+        assert_eq!(list.selected(), Some(&2));
     }
 }

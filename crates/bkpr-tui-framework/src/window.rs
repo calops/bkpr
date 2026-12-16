@@ -85,6 +85,37 @@ pub fn fit(value: &str, width: u16) -> String {
     result
 }
 
+/// Fit sanitized text by preserving the trailing whole graphemes and prefixing
+/// an ellipsis when the full value exceeds `width` cells.
+pub fn fit_end(value: &str, width: u16) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let value = if value.chars().all(printable) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(clean(value))
+    };
+    if crate::text_width(value.as_ref()) <= usize::from(width) {
+        return value.into_owned();
+    }
+    let budget = usize::from(width).saturating_sub(1);
+    let mut used = 0;
+    let mut start = value.len();
+    for (index, grapheme) in value.grapheme_indices(true).rev() {
+        let cells = unicode_width::UnicodeWidthStr::width(grapheme);
+        if used + cells > budget {
+            break;
+        }
+        used += cells;
+        start = index;
+    }
+    let mut fitted = String::with_capacity(value.len() - start + '…'.len_utf8());
+    fitted.push('…');
+    fitted.push_str(&value[start..]);
+    fitted
+}
+
 /// Append at most `width` cells without joining leading marks to the preceding text.
 pub(crate) fn push_fit(result: &mut String, value: &str, width: u16) -> usize {
     let value = if value.chars().all(printable) {
@@ -1082,5 +1113,15 @@ mod tests {
                 height: 8
             }
         );
+    }
+    #[test]
+    fn suffix_fit_keeps_grapheme_summed_output_within_requested_cells() {
+        for (value, width) in [("لا", 1), ("aلا", 2), ("abcلا", 3)] {
+            let fitted = fit_end(value, width);
+            assert!(
+                crate::text_width(&fitted) <= usize::from(width),
+                "{value:?} -> {fitted:?} exceeds {width}"
+            );
+        }
     }
 }

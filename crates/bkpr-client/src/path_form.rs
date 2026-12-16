@@ -3,16 +3,13 @@ use crate::{
     chrome_graphics::{ChromeGraphics, FormControlFace},
     keyguide::{self, Action as KeyAction, ChatAction, Context},
 };
-use bkpr_protocol::{Cursor, CursorShape, Frame, KeyEvent, MouseAction, MouseButton};
+use bkpr_protocol::{Frame, KeyEvent, MouseAction, MouseButton, Size};
+use bkpr_tui_framework::dialog::{Dialog, Face};
 use bkpr_tui_framework::{
-    Rect, Role, RoleSpan, TextInput, Theme, UiSurface,
+    Rect, Role, TextInput, Theme, UiSurface,
     button::{Choice, ChoiceLabels, ChoiceRow, State},
-    form::input_line,
 };
-use std::{
-    cell::{Ref, RefCell},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use termwiz::input::MouseEvent;
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -33,46 +30,56 @@ pub(in crate::app) enum Action {
 pub(in crate::app) struct PathForm {
     title: &'static str,
     submit: &'static str,
-    base: Option<BaseHint>,
+    base: Option<String>,
     input: TextInput,
     rejection: Option<&'static str>,
     choices: ChoiceRow,
 }
 
-struct BaseHint {
-    text: String,
-    wrapped: RefCell<(u16, Vec<String>)>,
-}
-
-impl BaseHint {
-    fn lines(&self, width: u16) -> Ref<'_, [String]> {
-        let width = width.saturating_sub(2 * u16::from(width >= 5)).max(1);
-        if self.wrapped.borrow().0 != width {
-            *self.wrapped.borrow_mut() = (
-                width,
-                bkpr_tui_framework::window::wrap_cells(&self.text, width).collect(),
-            );
-        }
-        Ref::map(self.wrapped.borrow(), |(_, rows)| rows.as_slice())
+fn build_dialog<'a>(
+    title: &'a str,
+    submit: &'static str,
+    base: Option<&'a str>,
+    input: &'a TextInput,
+    rejection: Option<&'a str>,
+    writable: bool,
+) -> Dialog<'a> {
+    let error = rejection.or_else(|| input.error());
+    let mut dialog = Dialog::new(title)
+        .gap()
+        .field("", input, writable, writable);
+    if let Some(error) = error {
+        dialog = dialog.text(error, Role::Error);
     }
+    if let Some(base) = base {
+        dialog = dialog.text(base, Role::Muted);
+    } else if error.is_none() {
+        dialog = dialog.text("Client-local path · no shell expansion", Role::Muted);
+    }
+    dialog.gap().choices(ChoiceLabels {
+        cancel: "Cancel",
+        affirm: submit,
+    })
 }
 
 impl PathForm {
-    /// Preferred outer height, including the border, input, destination hint and buttons.
-    pub(in crate::app) fn preferred_height(&self, width: u16) -> u16 {
-        let hint_rows = self.base.as_ref().map_or(1, |base| {
-            base.lines(width).len() + usize::from(self.error().is_some())
-        });
-        u16::try_from(5 + hint_rows).unwrap_or(u16::MAX)
+    /// Preferred content-area size including margins, input, hints and actions.
+    pub(in crate::app) fn preferred_size(&self, max: Size) -> Size {
+        build_dialog(
+            self.title,
+            self.submit,
+            self.base.as_deref(),
+            &self.input,
+            self.rejection,
+            true,
+        )
+        .preferred_size(max)
     }
 
     /// Display the client folder used for relative destinations without modifying the field.
     pub(in crate::app) fn with_base(mut self, path: &Path) -> Self {
         let display = super::display_label(path.as_os_str().as_encoded_bytes());
-        self.base = Some(BaseHint {
-            text: format!("Client Downloads: {display}"),
-            wrapped: RefCell::default(),
-        });
+        self.base = Some(format!("Client Downloads: {display}"));
         self
     }
 
@@ -95,10 +102,6 @@ impl PathForm {
         self.input = TextInput::new(value, MAX_PATH_BYTES);
         self.rejection = Some(error);
         self.cancel_press();
-    }
-
-    fn error(&self) -> Option<&str> {
-        self.rejection.or_else(|| self.input.error())
     }
 
     /// Insert text literally or reject the entire insertion if it contains controls.
@@ -173,101 +176,53 @@ impl PathForm {
         }
     }
 
-    /// Paint the prompt into the existing modal text and below-text effects surfaces.
+    /// Paint the prompt through the shared content-fitted dialog component.
     pub(in crate::app) fn paint(
         &mut self,
         surface: &mut UiSurface,
-        effects: &mut Frame,
+        size: Size,
         theme: &Theme,
         graphics: &ChromeGraphics,
         writable: bool,
     ) {
-        let size = effects.size;
-        let inset = u16::from(size.cols >= 5);
-        let row = |y| Rect {
-            x: inset,
-            y,
-            width: size.cols - inset * 2,
-            height: 1,
-        };
-        let mut lines = Vec::with_capacity(5);
-        let mut spans = Vec::with_capacity(5);
-        let mut add = |line: (Rect, String, bool), role| {
-            spans.push(RoleSpan { rect: line.0, role });
-            lines.push(line);
-        };
-        let field_row = u16::from(size.rows >= 3);
-        if field_row != 0 {
-            add((row(0), self.title.into(), false), Role::Title);
-        }
-        let mut place = graphics.form_control_painter();
-        let rect = row(field_row);
-        let graphical = place(
-            effects,
-            rect,
-            State::Idle,
-            FormControlFace::Recessed { focused: writable },
+        let Self {
+            title,
+            submit,
+            base,
+            input,
+            rejection,
+            choices,
+        } = self;
+        let can_submit =
+            writable && !input.value.is_empty() && rejection.is_none() && input.error().is_none();
+        let dialog = build_dialog(
+            title,
+            submit,
+            base.as_deref(),
+            &*input,
+            *rejection,
+            writable,
         );
-        let (field, caret) = input_line(rect, &self.input, graphical);
-        for line in field {
-            add(line, if writable { Role::Base } else { Role::Muted });
-        }
-        let hint = self.error();
-        let hint_rows = size.rows.saturating_sub(3);
-        if hint_rows != 0 {
-            if let Some(error) = hint {
-                add((row(2), error.into(), false), Role::Error);
+        let layout = dialog.layout(size);
+        let mut place_control = graphics.form_control_painter();
+        let mut place = |frame: &mut Frame, rect: Rect, face: Face| match face {
+            Face::Field { focused } => place_control(
+                frame,
+                rect,
+                State::Idle,
+                FormControlFace::Recessed { focused },
+            ),
+            Face::Choice { state, choice } => {
+                place_control(frame, rect, state, FormControlFace::from(choice))
             }
-            if let Some(base) = &self.base {
-                let first = 2 + u16::from(hint.is_some());
-                for (index, text) in base
-                    .lines(size.cols)
-                    .iter()
-                    .take(usize::from(hint_rows - u16::from(hint.is_some())))
-                    .enumerate()
-                {
-                    add(
-                        (row(first + index as u16), text.clone(), false),
-                        Role::Muted,
-                    );
-                }
-            } else if hint.is_none() {
-                add(
-                    (
-                        row(2),
-                        "Client-local path · no shell expansion".into(),
-                        false,
-                    ),
-                    Role::Muted,
-                );
-            }
-        }
-        let cursor = caret.filter(|_| writable).map(|x| Cursor {
-            x,
-            y: field_row,
-            visible: true,
-            blinking: true,
-            shape: CursorShape::Bar,
-            color: None,
-        });
-        surface.paint(size, lines, cursor);
-        surface.apply_theme(theme, Role::Panel, &spans);
-        let enabled = [true, self.can_submit(writable)];
-        self.choices.paint(
-            &mut surface.frame,
-            Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: size.rows,
-            },
-            ChoiceLabels {
-                cancel: "Cancel",
-                affirm: self.submit,
-            },
-            theme.style(Role::Accent),
-            enabled,
-            |_, rect, state, choice| place(effects, rect, state, FormControlFace::from(choice)),
+        };
+        let enabled = [true, can_submit];
+        dialog.paint(
+            surface,
+            theme,
+            &layout,
+            Some((&mut *choices, enabled)),
+            &mut place,
         );
     }
 }
@@ -287,26 +242,39 @@ mod tests {
                 cell_height: 18,
             };
             let mut form = PathForm::new("Attach local file", "Select file", path.into());
+            let preferred = form.preferred_size(Size {
+                cols: 36,
+                rows: screen.rows.saturating_sub(2),
+                ..screen
+            });
             let placement = bkpr_tui_framework::overlay::Placement::centered(
                 screen,
                 38,
-                form.preferred_height(36),
+                preferred.rows.saturating_add(2),
             );
             let content = placement.content.size(screen);
             let mut surface = UiSurface::new(content);
             form.paint(
                 &mut surface,
-                &mut bkpr_tui_framework::graphics_frame(content),
+                content,
                 &Theme::default(),
                 &ChromeGraphics::new(None).unwrap(),
                 true,
             );
-            let row = surface.frame.rows.last().unwrap();
-            let label: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+            let (button_y, label) = surface
+                .frame
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    let label: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                    label.contains("Select file").then_some((y as u16, label))
+                })
+                .expect("visible confirm label");
             let x = label.find("Select file").expect("visible confirm label") as u16;
             let mouse = MouseEvent {
                 x,
-                y: content.rows - 1,
+                y: button_y,
                 mouse_buttons: termwiz::input::MouseButtons::LEFT,
                 modifiers: termwiz::input::Modifiers::empty(),
             };
@@ -332,36 +300,40 @@ mod tests {
         let width = 38;
         let mut form = PathForm::new("Save attachment", "Download", "手紙.txt".into())
             .with_base(Path::new("/home/alice/Téléchargements"));
+        let preferred = form.preferred_size(Size {
+            cols: width - 2,
+            rows: screen.rows.saturating_sub(2),
+            ..screen
+        });
         let placement = bkpr_tui_framework::overlay::Placement::centered(
             screen,
             width,
-            form.preferred_height(width - 2),
+            preferred.rows.saturating_add(2),
         );
         let content = placement.content.size(screen);
         let mut surface = UiSurface::new(content);
         form.paint(
             &mut surface,
-            &mut bkpr_tui_framework::graphics_frame(content),
+            content,
             &Theme::default(),
             &ChromeGraphics::new(None).unwrap(),
             true,
         );
-        let row = surface.frame.rows.last().expect("visible action row");
-        let x = row
-            .cells
+        let (button_y, label) = surface
+            .frame
+            .rows
             .iter()
-            .position(|cell| cell.text == "D")
-            .expect("visible Download");
-        assert_eq!(
-            row.cells[x..x + 8]
-                .iter()
-                .map(|cell| cell.text.as_str())
-                .collect::<String>(),
-            "Download"
-        );
+            .enumerate()
+            .find_map(|(y, row)| {
+                let label: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                label.contains("[Download]").then_some((y as u16, label))
+            })
+            .expect("visible action row");
+        assert!(label.contains("[Download]"));
+        let x = (label.find("Download").expect("visible Download") + 1) as u16;
         let mouse = MouseEvent {
-            x: x as u16,
-            y: content.rows - 1,
+            x,
+            y: button_y,
             mouse_buttons: termwiz::input::MouseButtons::LEFT,
             modifiers: termwiz::input::Modifiers::empty(),
         };
@@ -373,6 +345,51 @@ mod tests {
             form.mouse(mouse, MouseAction::Release, MouseButton::Left, true),
             Action::Submit("手紙.txt".into())
         );
+    }
+
+    #[test]
+    fn compact_attachment_prompt_keeps_the_path_field_and_actions_visible() {
+        let screen = Size {
+            cols: 80,
+            rows: 9,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let mut form = PathForm::new("Attach local file", "Select file", "résumé.txt".into());
+        let max_content = Size {
+            cols: 74,
+            rows: 5,
+            ..screen
+        };
+        let preferred = form.preferred_size(max_content);
+        let content = Size {
+            rows: preferred.rows.min(max_content.rows),
+            ..preferred
+        };
+        let mut surface = UiSurface::new(content);
+        form.paint(
+            &mut surface,
+            content,
+            &Theme::default(),
+            &ChromeGraphics::new(None).unwrap(),
+            true,
+        );
+        let text: String = surface
+            .frame
+            .rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("résumé.txt"), "{text}");
+        assert!(text.contains("Select file"), "{text}");
+        assert!(surface.frame.cursor.visible);
+        assert!(surface.frame.cursor.y < content.rows);
     }
 
     #[test]
